@@ -2125,7 +2125,8 @@ fn class_call(
         // bit 3: a Promise that is still pending when the loop has no more work comes back as a pending marker
         // (`{"__thaw_tjs_pending__": handle}`) that compiled code links to a native promise (see `PENDING_KEY`)
         let result = if flags & 8 != 0 && await_promise && !want_handle {
-            let kept = awaited_or_pending(it, result)?;
+            // the frame suspends on the marker's native link: the host only drains jobs, it does not run the loop
+            let kept = settled_now(it, result)?;
             if it.is_promise(&kept) && it.promise_state(&kept).is_none() {
                 return Ok(pending_marker_json(store_handle(package_handle, kept)));
             }
@@ -5232,6 +5233,21 @@ fn awaited_held(it: &mut Interp, v: Value) -> Result<Value, HostError> {
         }
     }
     Ok(out)
+}
+
+/// The value of `v` if its jobs settle it now; a Promise still pending is returned as it is, without driving
+/// timers, sockets or other realms (the caller suspends on it instead).
+fn settled_now(it: &mut Interp, v: Value) -> Result<Value, HostError> {
+    if !it.is_promise(&v) {
+        return Ok(v);
+    }
+    it.mark_handled(&v);
+    it.run_jobs().map_err(|c| classify(it, c))?;
+    match it.promise_state(&v) {
+        Some(Ok(v)) => Ok(v),
+        Some(Err(e)) => Err(classify(it, Ctl::Throw(e))),
+        None => Ok(v),
+    }
 }
 
 /// `awaited` for a `\u{4}` call: a promise still pending when the loop runs out of work is returned as it is.
