@@ -4542,6 +4542,37 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     server.cast()
 }
 
+/// `shouldUpgradeCallback` of each server created with an options object, keyed by the
+/// `Server` record address. Read by the `'upgrade'` dispatch.
+// ponytail: side table so `ServerState` (built in many tests) keeps its shape.
+static SHOULD_UPGRADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+#[allow(dead_code)]
+fn should_upgrade_callback(server: usize) -> Option<usize> {
+    let table = SHOULD_UPGRADE.lock().ok()?;
+    table.iter().find(|(key, _)| *key == server).map(|(_, callback)| *callback)
+}
+
+/// `http.createServer({ shouldUpgradeCallback }, listener)`.
+#[no_mangle]
+pub extern "C" fn __thaw_createServerWithOptions(
+    callback: *const c_void,
+    should_upgrade: *const c_void,
+) -> *const c_void {
+    let server = createServer(callback);
+    if !server.is_null() && !should_upgrade.is_null() {
+        let state = unsafe { (*server.cast::<Server>()).listen.cast::<NativeClosure>().as_ref() }
+            .map(|closure| closure.context as usize);
+        if let Some(state) = state {
+            thaw_arena::replace_reference(state, 0, should_upgrade as usize);
+        }
+        if let Ok(mut table) = SHOULD_UPGRADE.lock() {
+            table.push((server as usize, should_upgrade as usize));
+        }
+    }
+    server
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
