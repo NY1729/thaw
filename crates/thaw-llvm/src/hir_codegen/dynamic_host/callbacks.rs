@@ -7,7 +7,7 @@
 // takes a byte-buffer parameter keeps the legacy wrapper; speed up the graph
 // encoder's byte path to drop this.
 pub(super) fn json_callback_wants_graph(params: &[HirType]) -> bool {
-    let takes_byte_buffer = params.iter().any(|param| *param == HirType::Bytes
+    let takes_byte_buffer = params.iter().any(|param| param.is_bytes()
         || matches!(param, HirType::Array(element) if **element == HirType::F64));
     fn contains_collection(ty: &HirType) -> bool {
         match ty {

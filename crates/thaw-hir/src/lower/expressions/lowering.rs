@@ -2408,7 +2408,7 @@ impl<'a> FnLowerer<'a> {
                     // value dispatch below; only `Uint8Array`/`Array`
                     // need this dedicated native-shape check.
                     if matches!(class.sym.as_ref(), "Uint8Array" | "Array" | "ArrayBuffer" | "DataView")
-                        && self.infer_expr_type_inner(&value)? == HirType::Bytes
+                        && self.infer_expr_type_inner(&value)?.is_bytes()
                     {
                         let name = format!("__thaw_instanceof_value_{}", self.next_binding);
                         self.next_binding += 1;
@@ -3877,7 +3877,7 @@ impl<'a> FnLowerer<'a> {
                             args: vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(key_expr) }],
                             type_args: None,
                         }))?;
-                        if object_type == HirType::Bytes {
+                        if object_type.is_bytes() {
                             return Ok(HirExpr::EvalThen(Box::new(object), Box::new(denied)));
                         }
                         let key = match &member.prop {
@@ -4581,9 +4581,9 @@ impl<'a> FnLowerer<'a> {
                 // below would otherwise turn the buffer into a number array.
                 {
                     let (c, a) = (self.infer_expr_type_inner(&consequent)?, self.infer_expr_type_inner(&alternate)?);
-                    if c == HirType::Bytes && a == HirType::Json {
+                    if c.is_bytes() && a == HirType::Json {
                         consequent = self.coerce_to_declared(&HirType::Json, consequent)?;
-                    } else if a == HirType::Bytes && c == HirType::Json {
+                    } else if a.is_bytes() && c == HirType::Json {
                         alternate = self.coerce_to_declared(&HirType::Json, alternate)?;
                     }
                 }
@@ -4596,7 +4596,7 @@ impl<'a> FnLowerer<'a> {
                     if c == a || absent(&c) || absent(&a) {
                         (c, a)
                     } else {
-                        let erase_top = |ty: HirType| if ty == HirType::Bytes { HirType::Array(Box::new(HirType::F64)) } else { ty };
+                        let erase_top = |ty: HirType| if ty.is_bytes() { HirType::Array(Box::new(HirType::F64)) } else { ty };
                         (erase_top(c), erase_top(a))
                     }
                 };
@@ -7082,7 +7082,7 @@ impl<'a> FnLowerer<'a> {
     /// `buffer as any`: a byte buffer asserted to `any` is the `any` value (a `Value::Bytes`
     /// aliasing the view), not a still-typed buffer.
     fn bytes_as_any(&mut self, value: HirExpr, type_ann: &TsType) -> Result<HirExpr, String> {
-        if any_like_assertion_target(type_ann) == Some(false) && self.infer_expr_type_inner(&value)? == HirType::Bytes {
+        if any_like_assertion_target(type_ann) == Some(false) && self.infer_expr_type_inner(&value)?.is_bytes() {
             return self.coerce_to_declared(&HirType::Json, value);
         }
         Ok(value)

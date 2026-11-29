@@ -409,6 +409,12 @@ pub fn recursive_key_for_layout(ty: &HirType) -> Option<Symbol> {
 }
 
 impl HirType {
+    /// Whether this is the byte-buffer type (`Buffer` / `Uint8Array` / `ArrayBuffer` / `DataView`). Every check goes
+    /// through here so the type can later carry its kind (`Bytes(kind)`) without touching the call sites again.
+    pub fn is_bytes(&self) -> bool {
+        matches!(self, HirType::Bytes)
+    }
+
     /// Type equality that treats a `Recursive` back-edge and the layout it names as the same type
     /// (`Server` and a `Server` whose `listen` result was unrolled one level are one type). Unrolling is
     /// bounded: past the depth limit the two sides are taken as equal (they were equal down to it).

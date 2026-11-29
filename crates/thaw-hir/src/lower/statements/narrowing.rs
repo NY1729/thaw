@@ -1137,7 +1137,7 @@ impl<'a> FnLowerer<'a> {
             return Err("function mixes value-returning and bare `return` statements".into());
         }
         // A body that only returns byte buffers returns a `Bytes` (not its erased `number[]`).
-        if values.iter().all(|value| self.infer_expr_type_inner(value).is_ok_and(|ty| ty == HirType::Bytes)) {
+        if values.iter().all(|value| self.infer_expr_type_inner(value).is_ok_and(|ty| ty.is_bytes())) {
             return Ok(HirType::Bytes);
         }
         let mut members = Vec::new();

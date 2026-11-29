@@ -1314,13 +1314,13 @@ impl<'a> FnLowerer<'a> {
                         Some("__thaw_bytes_to_array")
                     }
                     (HirType::Array(want), HirType::Array(have))
-                        if **want == HirType::Bytes
+                        if want.is_bytes()
                             && matches!(have.as_ref(), HirType::Array(e) if **e == HirType::F64) =>
                     {
                         Some("__thaw_bytes_narrow_list")
                     }
                     (HirType::Array(want), HirType::Array(have))
-                        if **have == HirType::Bytes
+                        if have.is_bytes()
                             && matches!(want.as_ref(), HirType::Array(e) if **e == HirType::F64) =>
                     {
                         Some("__thaw_bytes_widen_list")
@@ -2011,7 +2011,7 @@ impl<'a> FnLowerer<'a> {
             // needed here specifically to tell a `Buffer`/`Uint8Array`
             // apart from an ordinary `number[]` of the same runtime
             // layout.
-            if self.infer_expr_type_inner(&value)? == HirType::Bytes {
+            if self.infer_expr_type_inner(&value)?.is_bytes() {
                 // A `Value::Bytes` aliasing the native view (no copy).
                 return Ok(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_from_bytes".into())), vec![value]));
             }
@@ -2478,7 +2478,7 @@ impl<'a> FnLowerer<'a> {
             // `c ? new Uint8Array(..) : null` is a `Nullable(JsValue)` (a live handle); a byte
             // payload converts the present value only, keeping the absence.
             if let HirType::Nullable(source) = self.infer_expr_type(&value)? {
-                if **payload == HirType::Bytes && matches!(*source, HirType::JsValue | HirType::Json) {
+                if payload.is_bytes() && matches!(*source, HirType::JsValue | HirType::Json) {
                     let name = format!("__thaw_nullable_bytes_{}", self.next_binding);
                     self.next_binding += 1;
                     let actual = HirType::Nullable(source.clone());
