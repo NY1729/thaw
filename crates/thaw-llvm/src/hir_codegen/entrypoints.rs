@@ -678,6 +678,14 @@ impl<'ctx> HirCompiler<'ctx> {
             )
         });
         self.builder.build_call(register_fn, &[limit_slot.into()], "stack_guard_register").unwrap();
+        // Native code that calls a user callback (an `http.Server` handler) learns through this slot that it threw.
+        self.builder
+            .build_call(
+                self.module.get_function("thaw_runtime_register_exception_slot").unwrap(),
+                &[self.pending_exception().as_pointer_value().into()],
+                "register_exception_slot",
+            )
+            .unwrap();
         let reporter = if self.uses_thaw_js {
             self.module
                 .get_function("thaw_tjs_emit_unhandled_rejection_result")
