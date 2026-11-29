@@ -552,6 +552,8 @@ pub struct HirCompiler<'ctx> {
     /// Non-arrow Json receivers and live Json literals create owned boxes
     /// that may escape through generated globals or captured arena cells.
     tracks_owned_json_roots: bool,
+    /// Whether the most recent terminal checkpoint found a pending exception (its listeners may have handled it).
+    terminal_had_exception: Option<inkwell::values::IntValue<'ctx>>,
     /// `thaw_arena_poll` calls emitted at loop headers, pruned by `prune_arena_polls`.
     arena_polls: Vec<inkwell::values::InstructionValue<'ctx>>,
     /// Emit the stack-overflow prologue guard; whole-program (`compile_program`) builds only.
@@ -899,6 +901,7 @@ impl<'ctx> HirCompiler<'ctx> {
             tracks_physical_object_layouts: false,
             tracks_object_integrity: false,
             tracks_owned_json_roots: false,
+            terminal_had_exception: None,
             arena_polls: Vec::new(),
             stack_guard: false,
             compiling_js_dynamic_arguments: false,
