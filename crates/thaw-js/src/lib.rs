@@ -4002,7 +4002,10 @@ impl Interp {
             }
             return Ok(r);
         }
-        let proto = match self.get(new_target, "prototype")? {
+        // a closure marked `@@lateproto` (DataView) reads `newTarget.prototype` itself, after its own argument checks
+        let late = !matches!(new_target, Value::Object(n) if Rc::ptr_eq(n, fo))
+            && find_own(fo, "@@lateproto").is_some();
+        let proto = match self.get(if late { f } else { new_target }, "prototype")? {
             Value::Object(p) => p,
             _ => self.object_proto.clone(),
         };
@@ -6297,7 +6300,7 @@ impl Interp {
                         return self
                             .throw_error("TypeError", "Cannot convert a BigInt value to a number")
                     }
-                    a::UnaryOp::Plus => Value::Number(self.tonum_numeric(&v)?),
+                    a::UnaryOp::Plus => Value::Number(self.tonum(&v)?),
                     a::UnaryOp::Tilde => match &v {
                         Value::BigInt(b) => bigint::big(-(**b).clone() - 1),
                         _ => Value::Number(!to_int32(self.tonum_numeric(&v)?) as f64),
