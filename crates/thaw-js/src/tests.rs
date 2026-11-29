@@ -7649,10 +7649,10 @@ fn push_on_plain_array_is_unchanged() {
 }
 
 #[test]
-fn push_on_non_array_non_proxy_still_throws() {
+fn push_on_a_plain_object_is_generic() {
     assert_eq!(
-        one("try { Array.prototype.push.call({}, 1); console.log('no'); } catch (e) { console.log(e.name, e.message); }"),
-        "TypeError push on non-array"
+        one("var o = {}; try { console.log(Array.prototype.push.call(o, 1), o.length, o[0]); } catch (e) { console.log(e.name, e.message); }"),
+        "1 1 1"
     );
 }
 
