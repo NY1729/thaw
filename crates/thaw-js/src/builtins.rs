@@ -2633,6 +2633,9 @@ impl Interp {
         }
         g.declare("Array", array, true);
         self.set_native(&ap, "push", |it, this, args| {
+            if !is_plain_array_receiver(this) {
+                return generic_array_mutator(it, this, args, "push");
+            }
             let Value::Object(o) = this else {
                 return it.throw_error("TypeError", "push on non-array");
             };
@@ -2675,6 +2678,9 @@ impl Interp {
             Ok(Value::Number(items.len() as f64))
         });
         self.set_native(&ap, "pop", |it, this, _| {
+            if !is_plain_array_receiver(this) {
+                return generic_array_mutator(it, this, &[], "pop");
+            }
             if let Value::Object(o) = this {
                 // ponytail: throws before mutating; Node pops the element first, then its length Set throws
                 if o.len_ro.get() {
@@ -2712,6 +2718,9 @@ impl Interp {
             Ok(Value::Undefined)
         });
         self.set_native(&ap, "shift", |it, this, _| {
+            if !is_plain_array_receiver(this) {
+                return generic_array_mutator(it, this, &[], "shift");
+            }
             it.sparse_unsupported(this)?;
             if let Value::Object(o) = this {
                 // ponytail: throws before mutating; Node shifts the element first, then its length Set throws
@@ -2737,6 +2746,9 @@ impl Interp {
             Ok(Value::Undefined)
         });
         self.set_native(&ap, "unshift", |it, this, args| {
+            if !is_plain_array_receiver(this) {
+                return generic_array_mutator(it, this, args, "unshift");
+            }
             it.sparse_unsupported(this)?;
             if let Value::Object(o) = this {
                 if o.len_ro.get() {
@@ -4283,6 +4295,114 @@ fn generic_array_search(it: &mut Interp, this: &Value, args: &[Value], mode: u8)
         k += 1.0;
     }
     Ok(not_found)
+}
+
+/// `push`/`pop`/`shift`/`unshift` over a receiver that is not an array (an array-like object, a wrapper): the
+/// spec steps with Get/Set/HasProperty/DeletePropertyOrThrow, every write strict.
+fn generic_array_mutator(it: &mut Interp, this: &Value, args: &[Value], which: &str) -> R<Value> {
+    let o = match this {
+        Value::Object(_) => this.clone(),
+        Value::Undefined | Value::Null => {
+            return it.throw_error(
+                "TypeError",
+                &format!("Array.prototype.{which} called on null or undefined"),
+            )
+        }
+        p => Value::Object(it.box_primitive(p.clone())),
+    };
+    const MAX: f64 = 9007199254740991.0;
+    let l = it.get(&o, "length")?;
+    let n = it.tonum(&l)?;
+    let len = if n.is_nan() {
+        0.0
+    } else {
+        n.trunc().clamp(0.0, MAX)
+    };
+    let key = |k: f64| (k as u64).to_string();
+    let set = |it: &mut Interp, k: &str, v: Value| it.set_impl(&o, k, v, true);
+    let del = |it: &mut Interp, k: &str| -> R<()> {
+        let Value::Object(ob) = &o else { return Ok(()) };
+        if !crate::reflect::delete_own(it, ob, k)? {
+            return it.throw_error(
+                "TypeError",
+                &format!("Cannot delete property '{k}' of [object Object]"),
+            );
+        }
+        Ok(())
+    };
+    match which {
+        "push" => {
+            let argc = args.len() as f64;
+            if len + argc > MAX {
+                return it.throw_error("TypeError", "Pushing elements past 2^53-1 length");
+            }
+            for (i, v) in args.iter().enumerate() {
+                set(it, &key(len + i as f64), v.clone())?;
+            }
+            set(it, "length", Value::Number(len + argc))?;
+            Ok(Value::Number(len + argc))
+        }
+        "pop" => {
+            if len == 0.0 {
+                set(it, "length", Value::Number(0.0))?;
+                return Ok(Value::Undefined);
+            }
+            let k = key(len - 1.0);
+            let v = it.get(&o, &k)?;
+            del(it, &k)?;
+            set(it, "length", Value::Number(len - 1.0))?;
+            Ok(v)
+        }
+        "shift" => {
+            if len == 0.0 {
+                set(it, "length", Value::Number(0.0))?;
+                return Ok(Value::Undefined);
+            }
+            let first = it.get(&o, "0")?;
+            let mut k = 1.0;
+            while k < len {
+                let (from, to) = (key(k), key(k - 1.0));
+                if it.has_property(&o, &from)? {
+                    let v = it.get(&o, &from)?;
+                    set(it, &to, v)?;
+                } else {
+                    del(it, &to)?;
+                }
+                k += 1.0;
+            }
+            del(it, &key(len - 1.0))?;
+            set(it, "length", Value::Number(len - 1.0))?;
+            Ok(first)
+        }
+        _ => {
+            let argc = args.len() as f64;
+            if argc > 0.0 {
+                if len + argc > MAX {
+                    return it.throw_error("TypeError", "Invalid array length");
+                }
+                let mut k = len;
+                while k > 0.0 {
+                    let (from, to) = (key(k - 1.0), key(k + argc - 1.0));
+                    if it.has_property(&o, &from)? {
+                        let v = it.get(&o, &from)?;
+                        set(it, &to, v)?;
+                    } else {
+                        del(it, &to)?;
+                    }
+                    k -= 1.0;
+                }
+                for (j, v) in args.iter().enumerate() {
+                    set(it, &key(j as f64), v.clone())?;
+                }
+            }
+            set(it, "length", Value::Number(len + argc))?;
+            Ok(Value::Number(len + argc))
+        }
+    }
+}
+
+fn is_plain_array_receiver(this: &Value) -> bool {
+    matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
 }
 
 /// The descriptor fields that were present (`Some`), as `Object.defineProperty` reads them.
