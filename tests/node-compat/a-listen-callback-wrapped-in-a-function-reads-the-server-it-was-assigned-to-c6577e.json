@@ -1,0 +1,5 @@
+{
+  "name": "a listen callback wrapped in a function reads the server it was assigned to",
+  "expect": "matched",
+  "source": "import http from 'http';\ntype Fn = (...a: any[]) => any;\nfunction wrap(fn: Fn): any { return function (...a: any[]) { return fn(...a); }; }\nfunction main(): void {\n  const s0 = http.createServer((req, res) => { res.end(); });\n  const s = s0.listen(0, '127.0.0.1', wrap(() => {\n    console.log('listening', s.address().port > 0);\n    s.close();\n  }));\n}\n"
+}

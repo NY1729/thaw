@@ -1,0 +1,5 @@
+{
+  "name": "a dynamic listen call returns the receiver server itself",
+  "expect": "matched",
+  "source": "import http from 'http';\nfunction main(): void {\n  const s0: any = http.createServer((req: any, res: any) => { res.end(); });\n  const s: any = s0.listen(0, '127.0.0.1', () => {\n    console.log(s.address().port > 0);\n    s0.close();\n  });\n  console.log(s === s0, typeof s.address);\n}\n"
+}

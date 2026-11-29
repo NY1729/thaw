@@ -2956,7 +2956,9 @@ impl FnLowerer<'_> {
                     }
                     let ty = HirType::Object(fields.iter().map(|(name, _)| (name.clone(), HirType::Json)).collect());
                     let json = self.wrap_native_value_as_json(HirExpr::ObjectLit(values), ty)?;
-                    self.retain_dynamic_storage_value(json)?
+                    let json = self.retain_dynamic_storage_value(json)?;
+                    // A method returning its own receiver later hands JS this same view back.
+                    HirExpr::Call(Box::new(HirExpr::Var("__thaw_register_native_identity".into())), vec![current, json])
                 }
             }
             HirType::Optional(payload) => HirExpr::Conditional(
