@@ -1683,6 +1683,10 @@ impl Interp {
     }
 
     fn loop_alive(&self) -> bool {
+        // a native-called callback threw: the compiled program's terminal checkpoint reports it and exits
+        if crate::host::native_callback_failed() {
+            return false;
+        }
         self.rt.timers.iter().any(|t| t.refd)
             || self.rt.immediates.iter().any(|i| i.refd)
             || crate::child::active()

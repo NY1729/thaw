@@ -6492,6 +6492,22 @@ fn native_unhandled_failure() -> bool {
     false
 }
 
+/// Whether a native-called user callback (an `http.Server` handler) threw: the loop then stops, leaving the
+/// uncaught error to the compiled program's terminal checkpoint. False without a compiled runtime.
+#[cfg(unix)]
+pub(crate) fn native_callback_failed() -> bool {
+    // SAFETY: the symbol is the compiled runtime's `extern "C" fn() -> u8`, looked up like the other natives.
+    unsafe {
+        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_runtime_callback_failed".as_ptr());
+        !sym.is_null() && std::mem::transmute::<*mut c_void, extern "C" fn() -> u8>(sym)() != 0
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn native_callback_failed() -> bool {
+    false
+}
+
 /// `thaw_runtime_abort_pending_work` (exported by thaw-rt-dylib): drops pending timers and fd watchers so a
 /// fatal exit does not keep a listening server serving. No-op without a compiled runtime.
 #[cfg(unix)]
@@ -8085,6 +8101,9 @@ pub extern "C" fn thaw_tjs_run_event_loop() -> i32 {
         }
         // a realm error, or a rejection the runtime reported with no handler (Node exits 1): end the loop
         // now, even with a live server, so the fatal exit runs (the reporter's flag is peeked, not cleared)
+        if native_callback_failed() {
+            break;
+        }
         fatal = status != 0 || native_unhandled_failure();
         if fatal {
             break;

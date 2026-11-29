@@ -22,6 +22,8 @@ unsafe extern "C" {
         context: *mut u8,
     ) -> u64;
     fn thaw_runtime_unwatch_fd(id: u64) -> bool;
+    /// Non-zero (and all queued async work dropped) when the user callback that just returned left a pending exception.
+    fn thaw_runtime_callback_exception_check() -> u8;
     fn thaw_runtime_run_one_event() -> bool;
     /// Lets a host event loop that is not `thaw_http_run_servers` (a JS engine's) poll the servers.
     fn thaw_runtime_set_server_poll_hook(hook: extern "C" fn() -> u8);
@@ -1449,6 +1451,7 @@ fn deliver_request_body_events(context: &mut RequestContext) {
             let code = *(callback as *const *const c_void);
             let callback_fn: Callback = std::mem::transmute(code);
             callback_fn(callback, empty_chunk);
+            thaw_runtime_callback_exception_check();
         }
     }
 }
@@ -1571,6 +1574,7 @@ fn deliver_request_body_listeners(body_complete: bool, context_ptr: *mut Request
                 let code = *(callback as *const *const c_void);
                 let callback_fn: Callback = std::mem::transmute(code);
                 callback_fn(callback, chunk);
+                thaw_runtime_callback_exception_check();
             }
         }
     }
@@ -1586,6 +1590,7 @@ fn deliver_request_body_listeners(body_complete: bool, context_ptr: *mut Request
                 let code = *(callback as *const *const c_void);
                 let callback_fn: Callback = std::mem::transmute(code);
                 callback_fn(callback, empty_chunk);
+                thaw_runtime_callback_exception_check();
             }
         }
     }
@@ -1676,6 +1681,7 @@ fn deliver_pending_response_events() -> bool {
             let code = *(callback as *const *const c_void);
             let callback_fn: Callback = std::mem::transmute(code);
             callback_fn(callback);
+            thaw_runtime_callback_exception_check();
         }
     }
     ran
@@ -2443,6 +2449,7 @@ fn run_server_callback(
         let code = *(callback as *const *const c_void);
         let callback_fn: Callback = std::mem::transmute(code);
         callback_fn(callback, request_ptr, response_ptr);
+        thaw_runtime_callback_exception_check();
     }
     // Deliver whatever's now buffered (from just above, since nothing
     // else could have read more off the socket in between) to any
@@ -2911,6 +2918,7 @@ fn emit_event(listeners: &Mutex<Vec<EventListener>>) {
             let code = *(callback as *const *const c_void);
             let callback_fn: Callback = std::mem::transmute(code);
             callback_fn(callback);
+            thaw_runtime_callback_exception_check();
         }
     }
 }
@@ -2976,6 +2984,7 @@ fn emit_error(listeners: &Mutex<Vec<EventListener>>, error: &ServerError) {
             let code = *(callback as *const *const c_void);
             let callback_fn: Callback = std::mem::transmute(code);
             callback_fn(callback, &native);
+            thaw_runtime_callback_exception_check();
         }
     }
 }

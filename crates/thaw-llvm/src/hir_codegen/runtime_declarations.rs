@@ -4251,6 +4251,11 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_runtime_register_exception_slot",
+            self.context.void_type().fn_type(&[self.context.ptr_type(AddressSpace::default()).into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_runtime_abort_pending_work",
             self.context.void_type().fn_type(&[], false),
             Some(Linkage::External),
