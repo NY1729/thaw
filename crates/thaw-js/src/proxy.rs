@@ -562,7 +562,15 @@ impl Interp {
                 cur = p.proto.borrow().clone();
             }
         }
-        let is_index = matches!(&*o.kind.borrow(), Kind::Array(items) if key == "length" || array_index(key).is_some_and(|i| array_has_index(o, items, i)));
+        let is_index = match &*o.kind.borrow() {
+            Kind::Array(items) => {
+                key == "length" || array_index(key).is_some_and(|i| array_has_index(o, items, i))
+            }
+            Kind::Wrapper(Value::Str(st)) => {
+                key == "length" || array_index(key).is_some_and(|i| i < st.len16())
+            }
+            _ => false,
+        };
         if matches!(&*o.kind.borrow(), Kind::Global) {
             // a context's global: the sandbox's chain answers first (its vars, its names, Object.prototype)
             if let Some(sb) = crate::vm::sandbox_of(o) {
