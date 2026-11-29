@@ -4144,6 +4144,58 @@ impl<'a> FnLowerer<'a> {
             return self.lower_call(&routed);
         }
 
+        // `http.createServer(options, listener?)`: the native server takes only the listener, so the
+        // options literal is dropped, except `shouldUpgradeCallback`, which goes to the
+        // `__thaw_createServerWithOptions` variant.
+        // ponytail: other option keys are ignored (the server keeps fixed limits); wire them when needed.
+        if callee_name == "createServer"
+            && matches!(call.args.first(), Some(first) if first.spread.is_none() && matches!(first.expr.as_ref(), Expr::Object(_)))
+            && call.args.len() <= 2
+            && self.signatures.get(&callee_name).is_some_and(|signature| {
+                matches!(signature.params.as_slice(), [HirType::Function(..) | HirType::CallableFunction(..)])
+            })
+        {
+            let Expr::Object(options) = call.args[0].expr.as_ref() else { unreachable!() };
+            let should_upgrade = options.props.iter().find_map(|prop| match prop {
+                swc_ecma_ast::PropOrSpread::Prop(prop) => match prop.as_ref() {
+                    swc_ecma_ast::Prop::KeyValue(kv)
+                        if matches!(&kv.key, swc_ecma_ast::PropName::Ident(key) if key.sym == *"shouldUpgradeCallback") =>
+                    {
+                        Some(kv.value.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            let listener = call.args.get(1).cloned().unwrap_or_else(|| swc_ecma_ast::ExprOrSpread {
+                spread: None,
+                expr: Box::new(Expr::Arrow(swc_ecma_ast::ArrowExpr {
+                    span: call.span,
+                    ctxt: Default::default(),
+                    params: Vec::new(),
+                    body: Box::new(swc_ecma_ast::ArrowFunctionBody::Expr(Box::new(Expr::Ident(
+                        swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span),
+                    )))),
+                    is_async: false,
+                    is_generator: false,
+                    type_params: None,
+                    return_type: None,
+                })),
+            });
+            let mut routed = call.clone();
+            routed.args = vec![listener];
+            if let Some(should_upgrade) = should_upgrade {
+                if self.signatures.contains_key("__thaw_createServerWithOptions") {
+                    routed.args.push(swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade });
+                    routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                        "__thaw_createServerWithOptions".into(),
+                        call.span,
+                    ))));
+                }
+            }
+            return self.lower_call(&routed);
+        }
+
         let signature = self.signatures.get(&callee_name).cloned();
         let value_overloads = self.scope.get(&callee_name).and_then(|ty| match ty {
             HirType::OverloadedFunction(public, _) => Some(public.clone()),
