@@ -128,6 +128,22 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              };
              ClientRequest.prototype._dispatch = function(callback, streaming) {
                this._dispatched = true;
+               // `options.createConnection(options, oncreate)`: the socket is returned, handed to `oncreate(err, socket)`
+               // (now or later), or both; the first one wins. A throw or an `oncreate` error is the request's 'error'.
+               if (typeof this._options.createConnection === 'function' && !this._userConnection) {
+                 var owner = this, dispatchArguments = arguments, settled = false, userOptions = Object.assign({}, this._options, { host: this._options.hostname, port: this._options.port });
+                 var failCreate = function(error) { owner.destroyed = true; queueMicrotask(function() { owner.emit('error', error); }); };
+                 var deliver = function(error, userSocket) {
+                   if (settled) return; settled = true;
+                   if (error) { failCreate(error); return; }
+                   owner._userConnection = userSocket; owner._options._transport = { createConnection: function() { return userSocket; } };
+                   owner._dispatch.apply(owner, dispatchArguments);
+                 };
+                 var created;
+                 try { created = this._options.createConnection(userOptions, deliver); } catch (error) { settled = true; failCreate(error); return; }
+                 if (created) deliver(null, created);
+                 return;
+               }
                var request = this, body = streaming ? Buffer.alloc(0) : Buffer.concat(this._chunks);
                var framed = !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding'), framing = '', bodyless = ['GET', 'HEAD', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT'].indexOf(String(this.method).toUpperCase()) >= 0;
                var userChunked = !streaming && /chunked/i.test(String(this.getHeader('transfer-encoding') || ''));
