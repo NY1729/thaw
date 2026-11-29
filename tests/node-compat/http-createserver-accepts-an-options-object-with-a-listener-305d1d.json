@@ -1,0 +1,5 @@
+{
+  "name": "http createServer accepts an options object with a listener",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nfunction main(): void {\n  const server = http.createServer({ keepAliveTimeout: 1000, shouldUpgradeCallback: (req: any): boolean => true }, (req: any, res: any): void => {\n    res.end('ok ' + req.url);\n  });\n  server.listen(0, (): void => {\n    http.get({ port: (server.address() as any).port, path: '/x' }, (res: any): void => {\n      let body = '';\n      res.on('data', (c: any): void => { body += c; });\n      res.on('end', (): void => { console.log(res.statusCode, body); server.close(); });\n    });\n  });\n}\n"
+}
