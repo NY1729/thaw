@@ -1,0 +1,5 @@
+{
+  "name": "chained on calls on a natively typed server return the same server",
+  "expect": "matched",
+  "source": "import http from 'http';\nfunction main(): void {\n  const srv = http.createServer((req, res) => { res.end(); });\n  const t = srv.on('close', () => {});\n  const u = t.on('close', () => {});\n  console.log(t === srv, u === srv, u === t);\n  console.log(srv.on('a', () => {}).on('b', () => {}) === srv);\n}\n"
+}
