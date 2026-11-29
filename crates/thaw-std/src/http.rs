@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn thaw_runtime_unwatch_fd(id: u64) -> bool;
     /// Non-zero (and all queued async work dropped) when the user callback that just returned left a pending exception.
     fn thaw_runtime_callback_exception_check() -> u8;
+    fn thaw_runtime_callback_failed() -> u8;
     fn thaw_runtime_run_one_event() -> bool;
     /// Lets a host event loop that is not `thaw_http_run_servers` (a JS engine's) poll the servers.
     fn thaw_runtime_set_server_poll_hook(hook: extern "C" fn() -> u8);
@@ -2815,6 +2816,11 @@ pub extern "C" fn thaw_http_run_servers() {
         // Any handler continuation whose connection was torn down mid-flight
         // has fully unwound by now: free the husks it left behind.
         drain_pending_context_frees();
+        // A callback threw: return to the terminal checkpoint, which reports it (or hands it to a listener).
+        if unsafe { thaw_runtime_callback_failed() } != 0 {
+            arm_idle_wakeup(None);
+            return;
+        }
         arm_idle_wakeup(sweep_idle_connections());
         let (empty, pending_event) = dispatch_server_events(active_servers());
         if empty && ACTIVE_CONNECTIONS.load(Ordering::Acquire) == 0 {

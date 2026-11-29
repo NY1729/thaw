@@ -1142,7 +1142,16 @@ impl<'ctx> HirCompiler<'ctx> {
         let function = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let fatal = self.context.append_basic_block(function, "terminal_fatal_exit");
         let after_fatal = self.context.append_basic_block(function, "terminal_after_fatal_exit");
-        self.builder.build_conditional_branch(reported_failure, fatal, after_fatal).unwrap();
+        let handled = self.context.append_basic_block(function, "terminal_exception_handled");
+        self.builder.build_conditional_branch(reported_failure, fatal, handled).unwrap();
+        // The error was handled by an `uncaughtException` listener (or there was none): loops that stopped on a
+        // failed native callback resume.
+        self.builder.position_at_end(handled);
+        self.builder.build_call(
+            self.module.get_function("thaw_runtime_callback_failed_clear").unwrap(), &[],
+            "clear_callback_failure",
+        ).unwrap();
+        self.builder.build_unconditional_branch(after_fatal).unwrap();
         self.builder.position_at_end(fatal);
         self.builder.build_call(
             self.module.get_function("thaw_runtime_abort_pending_work").unwrap(), &[],
