@@ -424,6 +424,7 @@ pub(crate) fn shared_bytes(shared: Rc<RefCell<Vec<u8>>>) -> Bytes {
         sab: None,
         charged: Cell::new(0),
         max: None,
+        external: RefCell::new(None),
     })
 }
 
