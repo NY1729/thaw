@@ -170,18 +170,23 @@ pub(crate) const PRELUDE: &str = r#"
   var nativeSort = AP.sort;
   var slowSort = function (cmp) {
     'use strict';
-    var a = this, defined = [], undef = 0, holes = 0;
-    if (a.length > 1 && Array.isArray(a) && Object.isFrozen(a)) throw new TypeError("Cannot assign to read only property '0' of object '[object Array]'");
-    if (a == null) throw new TypeError('Array.prototype.sort called on null or undefined');
-    // read from a snapshot (`slice` refuses a sparse tail, see `sparse_unsupported`): the reads precede every call of `cmp`
-    var snap = Array.prototype.slice.call(a);
-    for (var i = 0; i < snap.length; i++) { if (!(i in snap)) holes++; else if (snap[i] === undefined) undef++; else defined.push(snap[i]); }
-    var f = cmp === undefined ? function (x, y) { x = String(x); y = String(y); return x < y ? -1 : x > y ? 1 : 0; } : cmp;
+    if (this === null || this === undefined) throw new TypeError('Array.prototype.sort called on null or undefined');
+    var a = Object(this), defined = [], undef = 0, len = arrLen(a);
+    if (len > 1 && Array.isArray(a) && Object.isFrozen(a)) throw new TypeError("Cannot assign to read only property '0' of object '[object Array]'");
+    if (Array.isArray(a) && __thaw_array_has_tail(a)) throw new RangeError('Invalid array length');
+    // SortIndexedProperties: live HasProperty/Get reads first (getters run now), then the comparator, then the writes
+    var seen = 0;
+    for (var i = 0; i < len; i++) {
+      if (!(i in a)) continue;
+      var v = a[i]; seen++;
+      if (v === undefined) undef++; else defined.push(v);
+    }
+    var f = cmp === undefined ? function (x, y) { x = `${x}`; y = `${y}`; return x < y ? -1 : x > y ? 1 : 0; } : cmp;
     var n = defined.length, src = defined, dst = new Array(n);
     for (var w = 1; w < n; w *= 2) {
       for (var lo = 0; lo < n; lo += 2 * w) {
         var mid = Math.min(lo + w, n), hi = Math.min(lo + 2 * w, n), i1 = lo, j = mid, k = lo;
-        while (i1 < mid && j < hi) dst[k++] = f(src[j], src[i1]) < 0 ? src[j++] : src[i1++];
+        while (i1 < mid && j < hi) { var r = +f(src[j], src[i1]); dst[k++] = r < 0 ? src[j++] : src[i1++]; }
         while (i1 < mid) dst[k++] = src[i1++];
         while (j < hi) dst[k++] = src[j++];
       }
@@ -189,7 +194,7 @@ pub(crate) const PRELUDE: &str = r#"
     }
     for (var m = 0; m < n; m++) a[m] = src[m];
     for (var u = 0; u < undef; u++) a[n + u] = undefined;
-    for (var h = 0; h < holes; h++) delete a[n + undef + h];
+    for (var h = n + undef; h < len; h++) delete a[h];
     return a;
   };
   def(AP, 'sort', function sort(cmp) {
@@ -2633,6 +2638,9 @@ impl Interp {
         }
         g.declare("Array", array, true);
         self.set_native(&ap, "push", |it, this, args| {
+            if !is_plain_array_receiver(this) {
+                return generic_array_mutator(it, this, args, "push");
+            }
             let Value::Object(o) = this else {
                 return it.throw_error("TypeError", "push on non-array");
             };
@@ -2675,6 +2683,9 @@ impl Interp {
             Ok(Value::Number(items.len() as f64))
         });
         self.set_native(&ap, "pop", |it, this, _| {
+            if !is_plain_array_receiver(this) {
+                return generic_array_mutator(it, this, &[], "pop");
+            }
             if let Value::Object(o) = this {
                 // ponytail: throws before mutating; Node pops the element first, then its length Set throws
                 if o.len_ro.get() {
@@ -2712,6 +2723,9 @@ impl Interp {
             Ok(Value::Undefined)
         });
         self.set_native(&ap, "shift", |it, this, _| {
+            if !is_plain_array_receiver(this) {
+                return generic_array_mutator(it, this, &[], "shift");
+            }
             it.sparse_unsupported(this)?;
             if let Value::Object(o) = this {
                 // ponytail: throws before mutating; Node shifts the element first, then its length Set throws
@@ -2737,6 +2751,9 @@ impl Interp {
             Ok(Value::Undefined)
         });
         self.set_native(&ap, "unshift", |it, this, args| {
+            if !is_plain_array_receiver(this) {
+                return generic_array_mutator(it, this, args, "unshift");
+            }
             it.sparse_unsupported(this)?;
             if let Value::Object(o) = this {
                 if o.len_ro.get() {
@@ -2799,6 +2816,11 @@ impl Interp {
         });
         self.set_native(&ap, "reverse", |it, this, _| {
             it.array_this(this, "reverse")?;
+            if !is_dense_array_receiver(this)
+                && !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Proxy(_)) || crate::array_has_sparse_tail(o))
+            {
+                return generic_array_reverse_splice(it, this, &[], false);
+            }
             it.sparse_unsupported(this)?;
             if let Value::Object(o) = this {
                 // a frozen array refuses the first write (index 0) when there are two or more elements
@@ -2815,6 +2837,11 @@ impl Interp {
         });
         self.set_native(&ap, "splice", |it, this, args| {
             it.array_this(this, "splice")?;
+            if !is_dense_array_receiver(this)
+                && !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Proxy(_)) || crate::array_has_sparse_tail(o))
+            {
+                return generic_array_reverse_splice(it, this, args, true);
+            }
             it.sparse_unsupported(this)?;
             let Value::Object(o) = this else {
                 return Ok(Value::Undefined);
@@ -4283,6 +4310,278 @@ fn generic_array_search(it: &mut Interp, this: &Value, args: &[Value], mode: u8)
         k += 1.0;
     }
     Ok(not_found)
+}
+
+/// `push`/`pop`/`shift`/`unshift` over a receiver that is not an array (an array-like object, a wrapper): the
+/// spec steps with Get/Set/HasProperty/DeletePropertyOrThrow, every write strict.
+fn generic_array_mutator(it: &mut Interp, this: &Value, args: &[Value], which: &str) -> R<Value> {
+    let o = match this {
+        Value::Object(_) => this.clone(),
+        Value::Undefined | Value::Null => {
+            return it.throw_error(
+                "TypeError",
+                &format!("Array.prototype.{which} called on null or undefined"),
+            )
+        }
+        p => Value::Object(it.box_primitive(p.clone())),
+    };
+    const MAX: f64 = 9007199254740991.0;
+    let l = it.get(&o, "length")?;
+    let n = it.tonum(&l)?;
+    let len = if n.is_nan() {
+        0.0
+    } else {
+        n.trunc().clamp(0.0, MAX)
+    };
+    let key = |k: f64| (k as u64).to_string();
+    let set = |it: &mut Interp, k: &str, v: Value| it.set_impl(&o, k, v, true);
+    let del = |it: &mut Interp, k: &str| -> R<()> {
+        let Value::Object(ob) = &o else { return Ok(()) };
+        if !crate::reflect::delete_own(it, ob, k)? {
+            return it.throw_error(
+                "TypeError",
+                &format!("Cannot delete property '{k}' of [object Object]"),
+            );
+        }
+        Ok(())
+    };
+    match which {
+        "push" => {
+            let argc = args.len() as f64;
+            if len + argc > MAX {
+                return it.throw_error("TypeError", "Pushing elements past 2^53-1 length");
+            }
+            for (i, v) in args.iter().enumerate() {
+                set(it, &key(len + i as f64), v.clone())?;
+            }
+            set(it, "length", Value::Number(len + argc))?;
+            Ok(Value::Number(len + argc))
+        }
+        "pop" => {
+            if len == 0.0 {
+                set(it, "length", Value::Number(0.0))?;
+                return Ok(Value::Undefined);
+            }
+            let k = key(len - 1.0);
+            let v = it.get(&o, &k)?;
+            del(it, &k)?;
+            set(it, "length", Value::Number(len - 1.0))?;
+            Ok(v)
+        }
+        "shift" => {
+            if len == 0.0 {
+                set(it, "length", Value::Number(0.0))?;
+                return Ok(Value::Undefined);
+            }
+            let first = it.get(&o, "0")?;
+            let mut k = 1.0;
+            while k < len {
+                let (from, to) = (key(k), key(k - 1.0));
+                if it.has_property(&o, &from)? {
+                    let v = it.get(&o, &from)?;
+                    set(it, &to, v)?;
+                } else {
+                    del(it, &to)?;
+                }
+                k += 1.0;
+            }
+            del(it, &key(len - 1.0))?;
+            set(it, "length", Value::Number(len - 1.0))?;
+            Ok(first)
+        }
+        _ => {
+            let argc = args.len() as f64;
+            if argc > 0.0 {
+                if len + argc > MAX {
+                    return it.throw_error("TypeError", "Invalid array length");
+                }
+                let mut k = len;
+                while k > 0.0 {
+                    let (from, to) = (key(k - 1.0), key(k + argc - 1.0));
+                    if it.has_property(&o, &from)? {
+                        let v = it.get(&o, &from)?;
+                        set(it, &to, v)?;
+                    } else {
+                        del(it, &to)?;
+                    }
+                    k -= 1.0;
+                }
+                for (j, v) in args.iter().enumerate() {
+                    set(it, &key(j as f64), v.clone())?;
+                }
+            }
+            set(it, "length", Value::Number(len + argc))?;
+            Ok(Value::Number(len + argc))
+        }
+    }
+}
+
+fn is_plain_array_receiver(this: &Value) -> bool {
+    matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
+}
+
+/// `reverse` / `splice` over a receiver that is not a plain dense array (an array-like object, a wrapper, an array
+/// with holes or accessor elements): the spec steps with HasProperty, Get, Set and DeletePropertyOrThrow.
+fn generic_array_reverse_splice(
+    it: &mut Interp,
+    this: &Value,
+    args: &[Value],
+    splice: bool,
+) -> R<Value> {
+    let o = match this {
+        Value::Object(_) => this.clone(),
+        Value::Undefined | Value::Null => {
+            return it.throw_error(
+                "TypeError",
+                "Array.prototype method called on null or undefined",
+            )
+        }
+        p => Value::Object(it.box_primitive(p.clone())),
+    };
+    const MAX: f64 = 9007199254740991.0;
+    let l = it.get(&o, "length")?;
+    let n = it.tonum(&l)?;
+    let len = if n.is_nan() {
+        0.0
+    } else {
+        n.trunc().clamp(0.0, MAX)
+    };
+    let key = |k: f64| (k as u64).to_string();
+    let set = |it: &mut Interp, k: &str, v: Value| it.set_impl(&o, k, v, true);
+    let del = |it: &mut Interp, k: &str| -> R<()> {
+        let Value::Object(ob) = &o else { return Ok(()) };
+        if !crate::reflect::delete_own(it, ob, k)? {
+            return it.throw_error(
+                "TypeError",
+                &format!("Cannot delete property '{k}' of [object Object]"),
+            );
+        }
+        Ok(())
+    };
+    let int = |it: &mut Interp, v: &Value| -> R<f64> {
+        let n = it.tonum(v)?;
+        Ok(if n.is_nan() { 0.0 } else { n.trunc() })
+    };
+    if !splice {
+        let middle = (len / 2.0).floor();
+        let mut lower = 0.0;
+        while lower != middle {
+            let upper = len - lower - 1.0;
+            let (lk, uk) = (key(lower), key(upper));
+            let lower_exists = it.has_property(&o, &lk)?;
+            let lower_v = if lower_exists {
+                Some(it.get(&o, &lk)?)
+            } else {
+                None
+            };
+            let upper_exists = it.has_property(&o, &uk)?;
+            let upper_v = if upper_exists {
+                Some(it.get(&o, &uk)?)
+            } else {
+                None
+            };
+            match (lower_v, upper_v) {
+                (Some(lv), Some(uv)) => {
+                    set(it, &lk, uv)?;
+                    set(it, &uk, lv)?;
+                }
+                (None, Some(uv)) => {
+                    set(it, &lk, uv)?;
+                    del(it, &uk)?;
+                }
+                (Some(lv), None) => {
+                    del(it, &lk)?;
+                    set(it, &uk, lv)?;
+                }
+                (None, None) => {}
+            }
+            lower += 1.0;
+        }
+        return Ok(o);
+    }
+    let rel = int(it, &arg(args, 0))?;
+    let start = if rel < 0.0 {
+        (len + rel).max(0.0)
+    } else {
+        rel.min(len)
+    };
+    let items: &[Value] = args.get(2..).unwrap_or(&[]);
+    let delete_count = match args.len() {
+        0 => 0.0,
+        1 => len - start,
+        _ => int(it, &args[1])?.clamp(0.0, len - start),
+    };
+    let item_count = items.len() as f64;
+    if len + item_count - delete_count > MAX {
+        return it.throw_error("TypeError", "Invalid array length");
+    }
+    let removed = it.array_species_create(&o, delete_count as usize)?;
+    let mut plain = Vec::new();
+    let mut k = 0.0;
+    while k < delete_count {
+        let from = key(start + k);
+        if it.has_property(&o, &from)? {
+            let v = it.get(&o, &from)?;
+            match &removed {
+                Some(a) => it.create_data_index(a, k as usize, v)?,
+                None => {
+                    plain.resize(k as usize, Value::Hole);
+                    plain.push(v);
+                }
+            }
+        }
+        k += 1.0;
+    }
+    let result = match removed {
+        Some(a) => a,
+        None => {
+            plain.resize(delete_count as usize, Value::Hole);
+            it.array(plain)
+        }
+    };
+    it.set_impl(&result, "length", Value::Number(delete_count), true)?;
+    if item_count < delete_count {
+        let mut k = start;
+        while k < len - delete_count {
+            let (from, to) = (key(k + delete_count), key(k + item_count));
+            if it.has_property(&o, &from)? {
+                let v = it.get(&o, &from)?;
+                set(it, &to, v)?;
+            } else {
+                del(it, &to)?;
+            }
+            k += 1.0;
+        }
+        let mut k = len;
+        while k > len - delete_count + item_count {
+            del(it, &key(k - 1.0))?;
+            k -= 1.0;
+        }
+    } else if item_count > delete_count {
+        let mut k = len - delete_count;
+        while k > start {
+            let (from, to) = (key(k + delete_count - 1.0), key(k + item_count - 1.0));
+            if it.has_property(&o, &from)? {
+                let v = it.get(&o, &from)?;
+                set(it, &to, v)?;
+            } else {
+                del(it, &to)?;
+            }
+            k -= 1.0;
+        }
+    }
+    for (i, v) in items.iter().enumerate() {
+        set(it, &key(start + i as f64), v.clone())?;
+    }
+    set(it, "length", Value::Number(len - delete_count + item_count))?;
+    Ok(result)
+}
+
+/// An array whose dense slots can be handled by the native fast paths (no hole that a prototype element could fill).
+fn is_dense_array_receiver(this: &Value) -> bool {
+    matches!(this, Value::Object(o)
+        if !array_snapshot_unsafe(o)
+        && matches!(&*o.kind.borrow(), Kind::Array(items) if !items.iter().any(|v| matches!(v, Value::Hole))))
 }
 
 /// The descriptor fields that were present (`Some`), as `Object.defineProperty` reads them.
