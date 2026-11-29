@@ -1,0 +1,5 @@
+{
+  "name": "chained dynamic on calls return the same server object",
+  "expect": "matched",
+  "source": "import http from 'http';\nfunction main(): void {\n  const srv: any = http.createServer((req: any, res: any) => { res.end(); });\n  const t: any = srv.on('close', () => {});\n  const u: any = t.on('close', () => {});\n  console.log(t === srv, u === srv, u === t);\n  console.log(srv.on('a', () => {}).on('b', () => {}) === srv);\n}\n"
+}

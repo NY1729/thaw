@@ -1656,6 +1656,29 @@ impl<'ctx> HirCompiler<'ctx> {
                         self.compile_dynamic_value_placeholder_unchecked(result)?
                     };
                     self.compile_json_array_push_owned(result_json, result)?;
+                } else if graph_wire && matches!(ret, HirType::Object(_) | HirType::Recursive(_)) {
+                    // A native object already projected to Json (a method returning its own
+                    // receiver) goes back as that same container, not as a fresh unbranded copy.
+                    let known = self.builder.build_call(
+                        self.module.get_function("thaw_json_native_identity_get").unwrap(),
+                        &[result.into_pointer_value().into()], "native_result_identity",
+                    ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
+                        .ok_or("native identity lookup returned no result")?.into_pointer_value();
+                    let found = self.builder.build_is_not_null(known, "native_result_known")
+                        .map_err(|error| error.to_string())?;
+                    let function = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let hit = self.context.append_basic_block(function, "native_result_hit");
+                    let miss = self.context.append_basic_block(function, "native_result_miss");
+                    let done = self.context.append_basic_block(function, "native_result_done");
+                    self.builder.build_conditional_branch(found, hit, miss)
+                        .map_err(|error| error.to_string())?;
+                    self.builder.position_at_end(hit);
+                    self.compile_json_array_push_owned(result_json, known.into())?;
+                    self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+                    self.builder.position_at_end(miss);
+                    self.compile_json_array_push_native_with_undefined(result_json, result, ret, true)?;
+                    self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+                    self.builder.position_at_end(done);
                 } else if graph_wire && matches!(ret,
                     HirType::Function(params, _) | HirType::CallableFunction(params, _, _, _)
                         if matches!(params.first(), Some(HirType::NonArrowReceiver(inner))
