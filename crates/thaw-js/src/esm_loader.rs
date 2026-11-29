@@ -155,7 +155,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(
             it.out.join("|"),
-            "42 43 bump,v [object Module] false|ERR_MODULE_NOT_FOUND"
+            "ERR_MODULE_NOT_FOUND|42 43 bump,v [object Module] false"
         );
     }
 }
