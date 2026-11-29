@@ -247,7 +247,7 @@ const BUFFER_PRELUDE: &str = r#"
   }
   def(TextDecoder.prototype, 'decode', function (input) {
     if (input === undefined) return '';
-    var bytes = input instanceof ArrayBuffer ? new Uint8Array(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    var bytes = isAB(input) ? new Uint8Array(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     var s;
     if (this.encoding === 'utf-8') {
       s = dec8(bytes, 0, bytes.length, this.fatal);
@@ -275,6 +275,8 @@ const BUFFER_PRELUDE: &str = r#"
   def(Buffer.prototype, 'constructor', Buffer);
   def(Buffer.prototype, '__isBuffer', true);
   Object.setPrototypeOf(Buffer, U8);
+  // An ArrayBuffer of any package realm (`instanceof` is realm-bound; the internal class tag is not).
+  function isAB(v) { return v instanceof ArrayBuffer || (v !== null && typeof v === 'object' && Object.prototype.toString.call(v) === '[object ArrayBuffer]'); }
   function wrap(u8) { Object.setPrototypeOf(u8, Buffer.prototype); return u8; }
   function normEnc(e) {
     e = e === undefined || e === null ? 'utf8' : String(e).toLowerCase();
@@ -306,7 +308,7 @@ const BUFFER_PRELUDE: &str = r#"
   def(Buffer, 'from', function (v, a, b) {
     if (typeof v === 'string') return wrap(fromString(v, a));
     // no length: a view to the buffer's end (length-tracking when it is resizable, as in Node)
-    if (v instanceof ArrayBuffer) return wrap(new U8(v, a === undefined ? 0 : a, b));
+    if (isAB(v)) return wrap(new U8(v, a === undefined ? 0 : a, b));
     if (ArrayBuffer.isView(v)) return wrap(new U8(Array.from(v)));
     if (v && typeof v === 'object') {
       if (v.type === 'Buffer' && Array.isArray(v.data)) return wrap(new U8(v.data));
