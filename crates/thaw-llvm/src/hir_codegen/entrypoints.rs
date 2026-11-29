@@ -796,6 +796,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .builder
             .build_is_not_null(pending, "process_exception_failed")
             .unwrap();
+        self.terminal_had_exception = Some(has_exception);
         let (exception_failure, reported, native_handler_error, listener_error) = if self.uses_thaw_js {
             let emission = self.builder.build_call(
                 self.module.get_function("thaw_tjs_emit_uncaught_result").unwrap(),
@@ -1147,6 +1148,12 @@ impl<'ctx> HirCompiler<'ctx> {
         // The error was handled by an `uncaughtException` listener (or there was none): loops that stopped on a
         // failed native callback resume.
         self.builder.position_at_end(handled);
+        // Only an exception the listeners just handled resumes the loops; a checkpoint with nothing pending must not
+        // clear the flag of an earlier fatal one.
+        let had_exception = self.terminal_had_exception.take().unwrap();
+        let clear = self.context.append_basic_block(function, "terminal_clear_callback_failure");
+        self.builder.build_conditional_branch(had_exception, clear, after_fatal).unwrap();
+        self.builder.position_at_end(clear);
         self.builder.build_call(
             self.module.get_function("thaw_runtime_callback_failed_clear").unwrap(), &[],
             "clear_callback_failure",
