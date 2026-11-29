@@ -708,6 +708,12 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     var len = byteLength === undefined ? total - off : toIndex(byteLength);
     if (len < 0 || off + len > total) throw new RangeError('Invalid DataView length ' + len);
     if (buffer instanceof ArrayBuffer && detGet.call(buffer)) throw new TypeError('Cannot perform DataView constructor on a detached ArrayBuffer');
+    // GetPrototypeFromConstructor comes after the argument checks (the engine leaves it to us, see `@@lateproto`)
+    if (new.target !== DataView) {
+      var np = new.target.prototype;
+      Object.setPrototypeOf(this, (typeof np === 'object' && np !== null) || typeof np === 'function' ? np : DataView.prototype);
+      if (buffer instanceof ArrayBuffer && detGet.call(buffer)) throw new TypeError('Cannot perform DataView constructor on a detached ArrayBuffer');
+    }
     // no length on a resizable buffer: the view tracks the buffer's end (spec: length-tracking)
     var track = byteLength === undefined && buffer instanceof ArrayBuffer && resizableGet.call(buffer);
     def(this, '__buf', buffer);
@@ -799,6 +805,7 @@ pub(crate) const EXTRAS_LATE: &str = r#"
   });
   def(DataView.prototype, Symbol.toStringTag, 'DataView');
   def(DataView.prototype, 'constructor', DataView);
+  Object.defineProperty(DataView, '@@lateproto', { value: true });
   globalThis.DataView = DataView;
   // ArrayBuffer.isView is native (typed arrays only); DataView is a JS class, so widen it here.
   var nativeIsView = ArrayBuffer.isView;
