@@ -1093,6 +1093,38 @@ pub extern "C" fn thaw_runtime_abort_pending_work() {
     FD_WATCHERS.with(|watchers| watchers.borrow_mut().clear());
 }
 
+/// The compiled program's pending-exception slot (`__thaw_pending_exception`), registered at process entry so native
+/// code that calls a user callback (an `http.Server` handler) can tell that the callback threw.
+static EXCEPTION_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[no_mangle]
+pub extern "C" fn thaw_runtime_register_exception_slot(slot: *const *const c_char) {
+    EXCEPTION_SLOT.store(slot as usize, std::sync::atomic::Ordering::Release);
+}
+
+/// Called by native code right after it ran a user callback. When the callback left a pending exception this
+/// drops all queued async work (as a throwing timer callback does), so the terminal checkpoint reports the
+/// uncaught error and exits 1 instead of the loop serving on with the exception unseen. Returns whether it threw.
+#[no_mangle]
+pub extern "C" fn thaw_runtime_callback_exception_check() -> u8 {
+    let slot = EXCEPTION_SLOT.load(std::sync::atomic::Ordering::Acquire) as *const *const c_char;
+    if slot.is_null() || unsafe { slot.read_volatile() }.is_null() {
+        return 0;
+    }
+    thaw_runtime_abort_pending_work();
+    CALLBACK_FAILED.store(true, std::sync::atomic::Ordering::Release);
+    1
+}
+
+/// Set once a native-called user callback threw (see `thaw_runtime_callback_exception_check`): a host event loop that
+/// interleaves its own work (thaw-js) stops on it so the terminal checkpoint can report the uncaught error.
+static CALLBACK_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn thaw_runtime_callback_failed() -> u8 {
+    u8::from(CALLBACK_FAILED.load(std::sync::atomic::Ordering::Acquire))
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_runtime_shutdown_wait() {
     // Only native timers pending: sleep to the next one instead of polling every millisecond.
