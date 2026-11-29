@@ -8,19 +8,31 @@ pub(crate) const EXTRAS: &str = r#"
     Object.defineProperty(o, name, { value: f, writable: true, enumerable: false, configurable: true });
   }
   var AP = Array.prototype;
+  // ArraySpeciesCreate for the JS-defined methods: [] unless a script installed another constructor
+  function arrSpecies(o, n) {
+    if (!Array.isArray(o)) return [];
+    var c = o.constructor;
+    if ((typeof c === 'object' && c !== null) || typeof c === 'function') { c = c[Symbol.species]; if (c === null) c = undefined; }
+    if (c === undefined || c === Array) return [];
+    if (typeof c !== 'function') throw new TypeError('object.constructor[Symbol.species] is not a constructor');
+    return new c(n);
+  }
+  function addTo(r, def, n, v) {
+    if (def) r.push(v); else Object.defineProperty(r, n, { value: v, writable: true, enumerable: true, configurable: true });
+  }
   def(AP, 'flatMap', function flatMap(f, t) {
     'use strict';
-    var o = arrThis(this, 'flatMap'), len = arrLen(o), r = [];
-    if (Array.isArray(o) && __thaw_array_has_tail(o)) throw new RangeError('Invalid array length');
+    var o = arrThis(this, 'flatMap'), len = arrLen(o);
     if (typeof f !== 'function') throw new TypeError('flatMap mapper function is not callable');
+    if (Array.isArray(o) && __thaw_array_has_tail(o)) throw new RangeError('Invalid array length');
+    var r = arrSpecies(o, 0), plain = Array.isArray(r) && Object.getPrototypeOf(r) === Array.prototype && r.length === 0, n = 0;
     for (var i = 0; i < len; i++) {
       if (!(i in o)) continue;
       var v = f.call(t, o[i], i, o);
-      if (Array.isArray(v)) { var vl = arrLen(v); for (var j = 0; j < vl; j++) if (j in v) r.push(v[j]); } else r.push(v);
+      if (Array.isArray(v)) { var vl = arrLen(v); for (var j = 0; j < vl; j++) if (j in v) addTo(r, plain, n++, v[j]); } else addTo(r, plain, n++, v);
     }
     return r;
   });
-
   def(AP, 'toString', function () { return this.join(','); });
   def(AP, 'entries', function () { var r = []; for (var i = 0; i < this.length; i++) r.push([i, this[i]]); return r; });
   def(AP, 'keys', function () { var r = []; for (var i = 0; i < this.length; i++) r.push(i); return r; });
@@ -44,15 +56,16 @@ pub(crate) const EXTRAS: &str = r#"
   });
   def(AP, 'flat', function flat() {
     'use strict';
-    var o = arrThis(this, 'flat'), len = arrLen(o), d = arguments[0], r = [];
-    if (Array.isArray(o) && __thaw_array_has_tail(o)) throw new RangeError('Invalid array length'); // a sparse tail is not walked
+    var o = arrThis(this, 'flat'), len = arrLen(o), d = arguments[0];
+    if (Array.isArray(o) && __thaw_array_has_tail(o)) throw new RangeError('Invalid array length');
     var depth = 1;
     if (d !== undefined) { d = +d; depth = d !== d ? 0 : Math.trunc(d); }
+    var r = arrSpecies(o, 0), plain = Array.isArray(r) && Object.getPrototypeOf(r) === Array.prototype && r.length === 0, n = 0;
     (function walk(a, alen, dep) {
       for (var i = 0; i < alen; i++) {
         if (!(i in a)) continue;
         var e = a[i];
-        if (dep > 0 && Array.isArray(e)) walk(e, arrLen(e), dep - 1); else r.push(e);
+        if (dep > 0 && Array.isArray(e)) walk(e, arrLen(e), dep - 1); else addTo(r, plain, n++, e);
       }
     })(o, len, depth);
     return r;
