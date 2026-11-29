@@ -1,0 +1,5 @@
+{
+  "name": "unannotated response setHeader and on calls return the response itself",
+  "expect": "matched",
+  "source": "import http from 'http';\nfunction main(): void {\n  const srv = http.createServer((req, res) => {\n    const a = res.setHeader('x-a', '1').setHeader('x-b', '2');\n    const b = res.on('finish', () => {}).once('close', () => {}).off('close', () => {});\n    console.log(a === res, b === res, res.getHeader('x-b'));\n    res.end('ok');\n  });\n  srv.listen(0, '127.0.0.1', () => {\n    const port = (srv.address() as any).port;\n    http.get({ port, host: '127.0.0.1' }, (r: any) => {\n      r.on('data', () => {});\n      r.on('end', () => { srv.close(); });\n    });\n  });\n}\n"
+}
