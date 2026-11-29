@@ -1,0 +1,5 @@
+{
+  "name": "http response writeHead on an any-typed handler response then server close ends the process",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nimport * as net from 'node:net';\nfunction wrap(fn: any): any { return fn; }\nfunction main(): void {\n  const holder: any[] = [];\n  const server = http.createServer(wrap((req: any, res: any): void => {\n    res.writeHead(200, { 'Content-Type': 'text/plain' });\n    res.write('Hello');\n    res.end();\n    console.log('handled ' + req.url);\n    holder[0].close((): void => { console.log('closed'); });\n  }));\n  holder.push(server);\n  server.listen(0, (): void => {\n    const c = net.createConnection((server.address() as any).port);\n    c.on('connect', (): void => {\n      c.write('GET /x HTTP/1.1\\r\\nHost: h\\r\\n\\r\\n');\n      c.end();\n    });\n  });\n}\n"
+}
