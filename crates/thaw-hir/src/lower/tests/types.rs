@@ -6294,3 +6294,18 @@ fn a_recursive_back_edge_equals_its_one_level_unrolled_layout() {
     let other = HirType::Object(vec![("value".to_string(), HirType::Str)]);
     assert!(!node.same_modulo_recursive(&other));
 }
+
+#[test]
+fn a_const_captured_by_a_wrapped_callback_in_its_own_initializer_lowers() {
+    let program = lower(
+        r#"
+        function wrap(fn: (...a: any[]) => any): any { return fn; }
+        function run(cb: any): number { return 1; }
+        function main(): void {
+            const n = run(wrap(() => n));
+            console.log(n);
+        }
+        "#,
+    );
+    assert!(program.functions.iter().any(|function| function.name == "main"));
+}
