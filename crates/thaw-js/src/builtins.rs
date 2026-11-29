@@ -4678,6 +4678,9 @@ fn generic_concat(
             _ => false,
         };
         if spreadable {
+            if matches!(&e, Value::Object(x) if crate::array_has_sparse_tail(x)) {
+                return it.throw_error("RangeError", "Invalid array length");
+            }
             let l = it.get(&e, "length")?;
             let ln = it.tonum(&l)?;
             let len = if ln.is_nan() {
