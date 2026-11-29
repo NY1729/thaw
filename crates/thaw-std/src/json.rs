@@ -1239,6 +1239,7 @@ unsafe extern "C" {
     fn thaw_bytes_console_info(buffer: *const u8, field: f64) -> f64;
     fn thaw_bytes_data(buffer: *const u8) -> *mut u8;
     fn thaw_bytes_byte_offset(buffer: *const u8) -> f64;
+    fn thaw_bytes_buffer(buffer: *const u8) -> *mut u8;
     fn thaw_bytes_console_target(buffer: *const u8) -> *mut u8;
 }
 
@@ -1259,6 +1260,66 @@ impl BytesRef {
             unsafe { std::slice::from_raw_parts_mut(data, len) }
         }
     }
+}
+
+thread_local! {
+    /// Byte stores handed to thaw-js by reference (`{"x": ...}` graph nodes), keyed by pin id: the entry keeps
+    /// the native store alive (its arena root) until the JS store that aliases it drops (`thaw_bytes_unpin`).
+    static BYTES_PINS: RefCell<HashMap<u64, Rc<BytesRef>>> = RefCell::new(HashMap::new());
+    static NEXT_BYTES_PIN: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Pins `bytes` and returns the id thaw-js passes back to `thaw_bytes_unpin`.
+fn pin_bytes(bytes: &Rc<BytesRef>) -> u64 {
+    let id = NEXT_BYTES_PIN.with(|next| next.replace(next.get() + 1));
+    BYTES_PINS.with(|pins| pins.borrow_mut().insert(id, Rc::clone(bytes)));
+    id
+}
+
+/// thaw-js dropped (or detached) the store aliasing pin `id`: release the native store. An unknown id is ignored.
+#[no_mangle]
+pub extern "C" fn thaw_bytes_unpin(id: u64) {
+    // Dropped after the borrow ends: releasing the arena root may re-enter this module.
+    let released = BYTES_PINS.with(|pins| pins.borrow_mut().remove(&id));
+    drop(released);
+}
+
+/// The number of byte stores currently pinned for thaw-js (leak checks).
+#[no_mangle]
+pub extern "C" fn thaw_bytes_pin_count() -> u64 {
+    BYTES_PINS.with(|pins| pins.borrow().len() as u64)
+}
+
+/// The graph wire node of a pinned byte store: `{"x":{"p","sl","o","l","k","pin"}}` - the whole store's address and
+/// length, the view's offset and length in it, its kind (0 Buffer, 1 ArrayBuffer, 2 DataView, 3 Uint8Array) and the pin.
+fn write_bytes_node(bytes: &Rc<BytesRef>, out: &mut Vec<u8>) {
+    let (whole, offset, length) = unsafe {
+        (
+            thaw_bytes_buffer(bytes.record),
+            thaw_bytes_byte_offset(bytes.record) as usize,
+            bytes.len(),
+        )
+    };
+    let (store, store_len) = if whole.is_null() {
+        (std::ptr::null_mut(), 0)
+    } else {
+        unsafe {
+            (
+                thaw_bytes_data(whole),
+                thaw_bytes_console_info(whole, 1.0) as usize,
+            )
+        }
+    };
+    let pin = pin_bytes(bytes);
+    out.extend_from_slice(
+        format!(
+            "{{\"x\":{{\"p\":{},\"sl\":{store_len},\"o\":{offset},\"l\":{length},\"k\":{},\"pin\":{pin},\"u\":{}}}}}",
+            store as usize,
+            bytes.kind(),
+            thaw_bytes_unpin as extern "C" fn(u64) as usize
+        )
+        .as_bytes(),
+    );
 }
 
 /// A copy of a `Bytes` value with its own store and the same kind (`structuredClone`).
@@ -4376,6 +4437,16 @@ fn write_graph_token(
     ids: &mut HashMap<usize, usize>,
     nodes: &mut Vec<Value>,
 ) {
+    // A native byte view crosses by reference: one `x` node per view record (thaw-js aliases the store).
+    if let Value::Bytes(bytes) = value {
+        let key = bytes.record as usize;
+        let index = *ids.entry(key).or_insert_with(|| {
+            nodes.push(value.clone());
+            nodes.len() - 1
+        });
+        out.extend_from_slice(format!("{{\"r\":{index}}}").as_bytes());
+        return;
+    }
     if let Some(wrapper) = bytes_wrapper(value) {
         // An ArrayBuffer / DataView / Uint8Array carries its kind in the wrapper's `type` (the graph
         // `b` node then adds `"k"`); the bytes are a copy, thaw-js has its own store.
@@ -4464,6 +4535,11 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
             out.push(b',');
         }
         let node = nodes[index].clone();
+        if let Value::Bytes(bytes) = &node {
+            write_bytes_node(bytes, &mut out);
+            index += 1;
+            continue;
+        }
         if is_branded_wrapper(&node) {
             if let Some(handle) = node
                 .as_object()
@@ -17972,5 +18048,36 @@ mod handle_zero_undefined_tests {
         })
         .join()
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bytes_pin_tests {
+    use super::*;
+
+    #[test]
+    fn a_pinned_store_is_released_by_unpin_and_unknown_ids_are_ignored() {
+        let before = thaw_bytes_pin_count();
+        // A fake record: the pin table never dereferences it.
+        let bytes = Rc::new(BytesRef {
+            record: 0x1000 as *const u8,
+            _root: thaw_arena::ArenaRoot::new(0x1000),
+        });
+        let first = pin_bytes(&bytes);
+        let second = pin_bytes(&bytes);
+        assert_ne!(first, second);
+        assert_eq!(thaw_bytes_pin_count(), before + 2);
+        thaw_bytes_unpin(first);
+        assert_eq!(thaw_bytes_pin_count(), before + 1);
+        thaw_bytes_unpin(first);
+        thaw_bytes_unpin(u64::MAX);
+        assert_eq!(
+            thaw_bytes_pin_count(),
+            before + 1,
+            "a repeated or unknown id changes nothing"
+        );
+        thaw_bytes_unpin(second);
+        assert_eq!(thaw_bytes_pin_count(), before);
+        assert_eq!(Rc::strong_count(&bytes), 1);
     }
 }

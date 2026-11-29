@@ -1540,9 +1540,9 @@ impl Package {
                     return Err(not_callable(it, format!("`{path}` is not a function")));
                 }
                 let r = it.call(&f, &this, args).map_err(|c| classify(it, c))?;
-                // an async export: await only until its promise settles, not until the loop is idle
+                // an awaited async export: the caller suspends on the pending marker, the host only drains jobs
                 if pending_ok {
-                    awaited_or_pending(it, r)?
+                    settled_now(it, r)?
                 } else {
                     awaited(it, r)?
                 }
@@ -2501,6 +2501,61 @@ fn graph_node(
         [(k, token)] if k == "m" || k == "s" => {
             let items = graph_token(it, token, nodes, cx)?;
             construct_global(it, if k == "m" { "Map" } else { "Set" }, &[items])?
+        }
+        // `{"x":{p,sl,o,l,k,pin,u}}`: a byte store of the compiled program, aliased (no copy). `p`/`sl` are the whole store's
+        // address and length, `o`/`l` the view's offset and length, `k` the kind (0 Buffer, 1 ArrayBuffer, 2 DataView,
+        // 3 Uint8Array); the program keeps the store pinned until this side's store drops (`thaw_bytes_unpin`).
+        [(k, Native::Object(parts))] if k == "x" => {
+            let number = |name: &str| match parts.iter().find(|(key, _)| key == name) {
+                Some((_, Native::Number(n))) => *n,
+                _ => 0.0,
+            };
+            let (ptr, store_len, off, len, kind, pin) = (
+                number("p") as usize as *mut u8,
+                number("sl") as usize,
+                number("o") as usize,
+                number("l") as usize,
+                number("k") as u8,
+                number("pin") as u64,
+            );
+            if off.checked_add(len).is_none_or(|end| end > store_len) {
+                return Err("malformed byte store node".into());
+            }
+            // `u` is the address of the program's `thaw_bytes_unpin` (carried on the wire so this crate needs no link
+            // dependency on it; 0 when the writer pinned nothing).
+            let unpin = number("u") as usize;
+            let release: Box<dyn FnOnce()> = Box::new(move || {
+                if unpin != 0 {
+                    // SAFETY: the same process wrote the address of an `extern "C" fn(u64)`.
+                    let unpin: extern "C" fn(u64) = unsafe { std::mem::transmute(unpin) };
+                    unpin(pin);
+                }
+            });
+            // SAFETY: the compiled program's store is valid for `store_len` bytes and stays pinned until `release`.
+            match kind {
+                1 | 2 => {
+                    let ab = unsafe { it.array_buffer_external(ptr, store_len, release) };
+                    if kind == 2 {
+                        let args = [ab, Value::Number(off as f64), Value::Number(len as f64)];
+                        construct_global(it, "DataView", &args).unwrap_or(Value::Undefined)
+                    } else {
+                        ab
+                    }
+                }
+                _ => {
+                    let view = unsafe { it.u8_external(ptr, store_len, off, len, release) };
+                    if kind == 0 {
+                        let global = it.global.clone();
+                        let proto = it
+                            .lookup(&global, "Buffer")
+                            .and_then(|b| it.get(&b, "prototype").ok());
+                        if let (Value::Object(o), Some(Value::Object(p))) = (&view, proto) {
+                            *o.proto.borrow_mut() = Some(p);
+                        }
+                    }
+                    view
+                }
+            }
         }
         // `{"b":[0..255,...]}`: a branded Buffer/ArrayBuffer wrapper from compiled code, rebuilt as a `Buffer` exactly
         // like the `__thaw_tjs_bytes__` arm of `to_value`.
@@ -10015,6 +10070,60 @@ mod graph_bytes_node_tests {
         let (_, v) = decode_wire(r#"{"root":{"r":0},"nodes":[{"b":[104,105]}]}"#).unwrap();
         assert_eq!(Interp::view_bytes(&v), Some(vec![104, 105]));
         assert!(Interp::typed_of(&v).is_some());
+    }
+
+    /// The wire of one `x` node over `backing` (the whole store), viewing `len` bytes at `off` as kind `kind`.
+    fn x_wire(backing: &mut [u8], off: usize, len: usize, kind: u8) -> String {
+        format!(
+            r#"{{"root":{{"r":0}},"nodes":[{{"x":{{"p":{},"sl":{},"o":{off},"l":{len},"k":{kind},"pin":0,"u":0}}}}]}}"#,
+            backing.as_mut_ptr() as usize,
+            backing.len()
+        )
+    }
+
+    #[test]
+    fn graph_x_node_aliases_the_programs_store_without_a_copy() {
+        let mut backing = vec![1u8, 2, 3, 4, 5, 6];
+        let wire = x_wire(&mut backing, 1, 3, 3);
+        let (_, view) = decode_wire(&wire).unwrap();
+        assert_eq!(Interp::view_bytes(&view), Some(vec![2, 3, 4]));
+        backing[2] = 9;
+        assert_eq!(
+            Interp::view_bytes(&view),
+            Some(vec![2, 9, 4]),
+            "the program's write is visible"
+        );
+        let typed = Interp::typed_of(&view).expect("a Uint8Array");
+        typed.data.borrow_mut()[1] = 7;
+        assert_eq!(
+            backing,
+            [1, 7, 9, 4, 5, 6],
+            "a write through the view reaches the program's store"
+        );
+    }
+
+    #[test]
+    fn graph_x_node_kinds_decode_to_their_views() {
+        let mut backing = vec![0u8; 8];
+        for (kind, off, len) in [(0u8, 0usize, 8usize), (1, 0, 8), (2, 2, 4), (3, 4, 2)] {
+            let wire = x_wire(&mut backing, off, len, kind);
+            let (_, value) = decode_wire(&wire).unwrap_or_else(|e| panic!("kind {kind}: {e}"));
+            match kind {
+                1 => assert_eq!(
+                    Interp::bytes_of_buffer(&value).map(|b| b.borrow().len()),
+                    Some(8)
+                ),
+                2 => assert!(matches!(value, Value::Object(_))),
+                _ => assert_eq!(Interp::view_bytes(&value).map(|b| b.len()), Some(len)),
+            }
+        }
+    }
+
+    #[test]
+    fn graph_x_node_outside_its_store_is_rejected() {
+        let mut backing = vec![0u8; 4];
+        let wire = x_wire(&mut backing, 3, 4, 3);
+        assert!(decode_wire(&wire).is_err());
     }
 
     #[test]
