@@ -138,17 +138,33 @@ pub(crate) const PRELUDE: &str = r#"
     for (; i < this.length; i++) if (i in this) acc = f(acc, this[i], i, this);
     return acc;
   });
-  def(AP, 'reduceRight', function (f, init) {
-    var i = this.length - 1, acc = init;
-    if (arguments.length < 2) { while (i >= 0 && !(i in this)) i--; if (i < 0) throw new TypeError('Reduce of empty array with no initial value'); acc = this[i]; i--; }
-    for (; i >= 0; i--) if (i in this) acc = f(acc, this[i], i, this);
+  function arrObj(t, name) { if (t === null || t === undefined) throw new TypeError('Array.prototype.' + name + ' called on null or undefined'); return Object(t); }
+  function arrLen(o) { var n = +o.length; return n !== n ? 0 : Math.min(Math.max(Math.trunc(n), 0), 9007199254740991); }
+  function relIdx(v, len, dflt) {
+    if (v === undefined) return dflt;
+    v = +v; v = v !== v ? 0 : Math.trunc(v);
+    return v < 0 ? Math.max(len + v, 0) : Math.min(v, len);
+  }
+  def(AP, 'reduceRight', function reduceRight(f, init) {
+    'use strict';
+    var o = arrObj(this, 'reduceRight'), len = arrLen(o);
+    if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function');
+    var i = len - 1, acc = init;
+    if (arguments.length < 2) {
+      while (i >= 0 && !(i in o)) i--;
+      if (i < 0) throw new TypeError('Reduce of empty array with no initial value');
+      acc = o[i]; i--;
+    }
+    for (; i >= 0; i--) if (i in o) acc = f(acc, o[i], i, o);
     return acc;
   });
-  def(AP, 'fill', function (v, s, e) {
-    var n = this.length; s = s === undefined ? 0 : (s < 0 ? Math.max(n + s, 0) : Math.min(s, n));
-    e = e === undefined ? n : (e < 0 ? Math.max(n + e, 0) : Math.min(e, n));
-    if (s < e && Array.isArray(this) && Object.isFrozen(this)) throw new TypeError("Cannot assign to read only property '" + s + "' of object '[object Array]'");
-    for (var i = s; i < e; i++) this[i] = v; return this;
+  def(AP, 'fill', function fill(v, s, e) {
+    'use strict';
+    var o = arrObj(this, 'fill'), len = arrLen(o);
+    var k = relIdx(s, len, 0), fin = relIdx(e, len, len);
+    if (k < fin && Array.isArray(o) && Object.isFrozen(o)) throw new TypeError("Cannot assign to read only property '" + k + "' of object '[object Array]'");
+    for (; k < fin; k++) o[k] = v;
+    return o;
   });
   // native stable sort for plain dense arrays; it returns undefined (before touching anything) for any other receiver
   var nativeSort = AP.sort;
@@ -1539,6 +1555,17 @@ impl Interp {
     /// The guard for a builtin that still reads an array's dense slots directly (`array_items`, `items`).
     /// An array with a sparse tail would silently lose its elements past the dense slots, so it throws the
     /// stopgap RangeError instead until that builtin works on the generic (live Get/Has) path.
+    /// ToObject(this) for an `Array.prototype` method: null and undefined are a TypeError.
+    pub(crate) fn array_this(&mut self, this: &Value, method: &str) -> R<()> {
+        if matches!(this, Value::Undefined | Value::Null) {
+            return self.throw_error(
+                "TypeError",
+                &format!("Array.prototype.{method} called on null or undefined"),
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn sparse_unsupported(&mut self, v: &Value) -> R<()> {
         match v {
             Value::Object(o) if array_has_sparse_tail(o) => {
@@ -2706,6 +2733,7 @@ impl Interp {
             Ok(this.clone())
         });
         self.set_native(&ap, "reverse", |it, this, _| {
+            it.array_this(this, "reverse")?;
             it.sparse_unsupported(this)?;
             if let Value::Object(o) = this {
                 // a frozen array refuses the first write (index 0) when there are two or more elements
@@ -2721,6 +2749,7 @@ impl Interp {
             Ok(this.clone())
         });
         self.set_native(&ap, "splice", |it, this, args| {
+            it.array_this(this, "splice")?;
             it.sparse_unsupported(this)?;
             let Value::Object(o) = this else {
                 return Ok(Value::Undefined);
@@ -2759,6 +2788,7 @@ impl Interp {
             Ok(it.array(removed))
         });
         self.set_native(&ap, "join", |it, this, args| {
+            it.array_this(this, "join")?;
             let sep = match arg(args, 0) {
                 Value::Undefined => ",".into(),
                 v => it.to_str(&v),
@@ -2767,6 +2797,7 @@ impl Interp {
         });
         for (name, last) in [("indexOf", false), ("lastIndexOf", true)] {
             self.set_native(&ap, name, move |it, this, args| {
+                it.array_this(this, name)?;
                 if let Value::Object(o) = this {
                     if crate::array_snapshot_unsafe(o) {
                         return Ok(Value::Number(live_search(it, this, args, last)?));
@@ -2800,6 +2831,7 @@ impl Interp {
             });
         }
         self.set_native(&ap, "includes", |it, this, args| {
+            it.array_this(this, "includes")?;
             it.sparse_unsupported(this)?;
             let needle = arg(args, 0);
             let same_zero = |v: &Value| strict_equals(v, &needle) || matches!((v, &needle), (Value::Number(x), Value::Number(y)) if x.is_nan() && y.is_nan());
@@ -2838,6 +2870,7 @@ impl Interp {
             Ok(Value::Bool(items.iter().skip(from).any(same_zero)))
         });
         self.set_native(&ap, "slice", |it, this, args| {
+            it.array_this(this, "slice")?;
             let is_array =
                 matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)));
             if is_array {
@@ -2882,6 +2915,7 @@ impl Interp {
             Ok(it.array(out))
         });
         self.set_native(&ap, "concat", |it, this, args| {
+            it.array_this(this, "concat")?;
             it.sparse_unsupported(this)?;
             let mut items = match it.proxy_array_elements(this)? {
                 Some(items) => items,
@@ -3859,6 +3893,18 @@ impl Interp {
     /// callback loop in the evaluator costs several interpreted calls per element).
     pub(crate) fn install_array_iteration(&mut self) {
         let ap = self.array_proto.clone();
+        // ToObject(this): null and undefined throw, a primitive is boxed (callbacks receive the object)
+        fn this_object(it: &mut Interp, this: &Value, method: &str) -> R<Value> {
+            match this {
+                Value::Undefined | Value::Null => it.throw_error(
+                    "TypeError",
+                    &format!("Array.prototype.{method} called on null or undefined"),
+                ),
+                Value::Object(_) => Ok(this.clone()),
+                p => Ok(Value::Object(it.box_primitive(p.clone()))),
+            }
+        }
+        // LengthOfArrayLike: ToLength of `length`, converted fallibly
         fn length_of(it: &mut Interp, this: &Value) -> R<usize> {
             if let Value::Object(o) = this {
                 if let Kind::Array(items) = &*o.kind.borrow() {
@@ -3866,22 +3912,28 @@ impl Interp {
                 }
             }
             let l = it.get(this, "length")?;
-            Ok(it.num(&l).max(0.0) as usize)
+            let n = it.tonum(&l)?;
+            Ok(if n.is_nan() {
+                0.0
+            } else {
+                n.trunc().clamp(0.0, 9007199254740991.0)
+            } as usize)
         }
         // an element still present at index `i` (the callback may have shrunk the array). An accessor or
         // attribute element (side table) is present and read live through `get_index`.
         fn element(it: &mut Interp, this: &Value, i: usize) -> R<Option<Value>> {
             if let Value::Object(o) = this {
-                let present = match &*o.kind.borrow() {
+                let own = match &*o.kind.borrow() {
                     Kind::Array(items) => {
                         if let Some(v) = items.get(i).filter(|v| !matches!(v, Value::Hole)) {
                             return Ok(Some(v.clone()));
                         }
                         crate::array_has_index(o, items, i)
                     }
-                    _ => true,
+                    _ => false,
                 };
-                if !present {
+                // an own side-table element is read live; anything else is a HasProperty over the whole chain
+                if !own && !it.has_property(this, &i.to_string())? {
                     return Ok(None);
                 }
             }
@@ -3902,8 +3954,10 @@ impl Interp {
         }
         self.set_native(&ap, "forEach", |it, this, args| {
             let (f, t) = (arg(args, 0), arg(args, 1));
+            let this = &this_object(it, this, "forEach")?;
+            let len = length_of(it, this)?;
             callback(it, &f, "forEach")?;
-            for i in 0..length_of(it, this)? {
+            for i in 0..len {
                 if let Some(v) = element(it, this, i)? {
                     it.call(&f, &t, &[v, Value::Number(i as f64), this.clone()])?;
                 }
@@ -3912,8 +3966,9 @@ impl Interp {
         });
         self.set_native(&ap, "map", |it, this, args| {
             let (f, t) = (arg(args, 0), arg(args, 1));
-            callback(it, &f, "map")?;
+            let this = &this_object(it, this, "map")?;
             let len = length_of(it, this)?;
+            callback(it, &f, "map")?;
             if len >= MAX_DENSE_ARRAY_LEN {
                 return it.throw_error("RangeError", "Invalid array length");
             }
@@ -3930,9 +3985,11 @@ impl Interp {
         });
         self.set_native(&ap, "filter", |it, this, args| {
             let (f, t) = (arg(args, 0), arg(args, 1));
+            let this = &this_object(it, this, "filter")?;
+            let len = length_of(it, this)?;
             callback(it, &f, "filter")?;
             let mut out = Vec::new();
-            for i in 0..length_of(it, this)? {
+            for i in 0..len {
                 if let Some(v) = element(it, this, i)? {
                     if it
                         .call(&f, &t, &[v.clone(), Value::Number(i as f64), this.clone()])?
@@ -3947,8 +4004,10 @@ impl Interp {
         for (name, stop_on) in [("some", true), ("every", false)] {
             self.set_native(&ap, name, move |it, this, args| {
                 let (f, t) = (arg(args, 0), arg(args, 1));
+                let this = &this_object(it, this, name)?;
+                let len = length_of(it, this)?;
                 callback(it, &f, name)?;
-                for i in 0..length_of(it, this)? {
+                for i in 0..len {
                     if let Some(v) = element(it, this, i)? {
                         if it
                             .call(&f, &t, &[v, Value::Number(i as f64), this.clone()])?
@@ -3965,8 +4024,10 @@ impl Interp {
         for (name, want_index) in [("find", false), ("findIndex", true)] {
             self.set_native(&ap, name, move |it, this, args| {
                 let (f, t) = (arg(args, 0), arg(args, 1));
+                let this = &this_object(it, this, name)?;
+                let len = length_of(it, this)?;
                 callback(it, &f, name)?;
-                for i in 0..length_of(it, this)? {
+                for i in 0..len {
                     let v = element(it, this, i)?.unwrap_or(Value::Undefined);
                     if it
                         .call(&f, &t, &[v.clone(), Value::Number(i as f64), this.clone()])?
@@ -3988,8 +4049,9 @@ impl Interp {
         }
         self.set_native(&ap, "reduce", |it, this, args| {
             let f = arg(args, 0);
-            callback(it, &f, "reduce")?;
+            let this = &this_object(it, this, "reduce")?;
             let len = length_of(it, this)?;
+            callback(it, &f, "reduce")?;
             let mut i = 0;
             let mut acc = if args.len() >= 2 {
                 args[1].clone()

@@ -8,13 +8,15 @@ pub(crate) const EXTRAS: &str = r#"
     Object.defineProperty(o, name, { value: f, writable: true, enumerable: false, configurable: true });
   }
   var AP = Array.prototype;
-  if (!AP.flatMap) def(AP, 'flatMap', function (f, t) {
-    var r = [];
-    Array.prototype.slice.call(this); // refuses a sparse tail (`sparse_unsupported`): the loop below is dense-only in cost
-    for (var i = 0; i < this.length; i++) {
-      if (!(i in this)) continue;
-      var v = f.call(t, this[i], i, this);
-      if (Array.isArray(v)) { for (var j = 0; j < v.length; j++) r.push(v[j]); } else r.push(v);
+  def(AP, 'flatMap', function flatMap(f, t) {
+    'use strict';
+    var o = arrThis(this, 'flatMap'), len = arrLen(o), r = [];
+    if (Array.isArray(o) && __thaw_array_has_tail(o)) throw new RangeError('Invalid array length');
+    if (typeof f !== 'function') throw new TypeError('flatMap mapper function is not callable');
+    for (var i = 0; i < len; i++) {
+      if (!(i in o)) continue;
+      var v = f.call(t, o[i], i, o);
+      if (Array.isArray(v)) { var vl = arrLen(v); for (var j = 0; j < vl; j++) if (j in v) r.push(v[j]); } else r.push(v);
     }
     return r;
   });
@@ -23,19 +25,36 @@ pub(crate) const EXTRAS: &str = r#"
   def(AP, 'entries', function () { var r = []; for (var i = 0; i < this.length; i++) r.push([i, this[i]]); return r; });
   def(AP, 'keys', function () { var r = []; for (var i = 0; i < this.length; i++) r.push(i); return r; });
   def(AP, 'values', function () { return this.slice(); });
-  def(AP, 'at', function (i) { i = Math.trunc(i) || 0; if (i < 0) i += this.length; return this[i]; });
-  def(AP, 'findLast', function (f, t) { for (var i = this.length - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return this[i]; });
-  def(AP, 'findLastIndex', function (f, t) { for (var i = this.length - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return i; return -1; });
-  def(AP, 'flat', function (d) {
-    d = d === undefined ? 1 : d;
-    var r = [];
-    (function walk(a, depth) {
-      if (Array.isArray(a)) Array.prototype.slice.call(a); // refuses a sparse tail (`sparse_unsupported`)
-      for (var i = 0; i < a.length; i++) {
+  function arrThis(t, name) { if (t === null || t === undefined) throw new TypeError('Array.prototype.' + name + ' called on null or undefined'); return Object(t); }
+  function arrLen(o) { var n = +o.length; return n !== n ? 0 : Math.min(Math.max(Math.trunc(n), 0), 9007199254740991); }
+  def(AP, 'at', function at(i) {
+    'use strict';
+    var o = arrThis(this, 'at'), len = arrLen(o), rel = +i; rel = rel !== rel ? 0 : Math.trunc(rel);
+    var k = rel >= 0 ? rel : len + rel;
+    return k < 0 || k >= len ? undefined : o[k];
+  });
+  [['findLast', false], ['findLastIndex', true]].forEach(function (d) {
+    def(AP, d[0], { [d[0]]: function (f, t) {
+      'use strict';
+      var o = arrThis(this, d[0]), len = arrLen(o);
+      if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function');
+      for (var i = len - 1; i >= 0; i--) { var v = o[i]; if (f.call(t, v, i, o)) return d[1] ? i : v; }
+      return d[1] ? -1 : undefined;
+    } }[d[0]]);
+  });
+  def(AP, 'flat', function flat() {
+    'use strict';
+    var o = arrThis(this, 'flat'), len = arrLen(o), d = arguments[0], r = [];
+    if (Array.isArray(o) && __thaw_array_has_tail(o)) throw new RangeError('Invalid array length'); // a sparse tail is not walked
+    var depth = 1;
+    if (d !== undefined) { d = +d; depth = d !== d ? 0 : Math.trunc(d); }
+    (function walk(a, alen, dep) {
+      for (var i = 0; i < alen; i++) {
         if (!(i in a)) continue;
-        if (Array.isArray(a[i]) && depth > 0) walk(a[i], depth - 1); else r.push(a[i]);
+        var e = a[i];
+        if (dep > 0 && Array.isArray(e)) walk(e, arrLen(e), dep - 1); else r.push(e);
       }
-    })(this, d);
+    })(o, len, depth);
     return r;
   });
   // The copying methods start from `slice` (which refuses a sparse tail) and turn each hole into undefined:
@@ -298,9 +317,9 @@ pub(crate) const EXTRAS: &str = r#"
     if (self === null || self === undefined) throw new TypeError('Array.prototype.' + name + ' called on null or undefined');
     return Object(self);
   }
-  def(AP, 'entries', function entries() { return arrayIter(liveArray(this, 'entries'), 'entries'); });
-  def(AP, 'keys', function keys() { return arrayIter(liveArray(this, 'keys'), 'keys'); });
-  def(AP, 'values', function values() { return arrayIter(liveArray(this, 'values'), 'values'); });
+  def(AP, 'entries', function entries() { 'use strict'; return arrayIter(liveArray(this, 'entries'), 'entries'); });
+  def(AP, 'keys', function keys() { 'use strict'; return arrayIter(liveArray(this, 'keys'), 'keys'); });
+  def(AP, 'values', function values() { 'use strict'; return arrayIter(liveArray(this, 'values'), 'values'); });
   def(AP, Symbol.iterator, AP.values);
   var origValues = AP.values, origNext = iterProto('Array Iterator').next;
   // whether an array may be read directly: its iteration protocol is unmodified (collections.rs array_iter_intact)
