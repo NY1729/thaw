@@ -2303,6 +2303,14 @@ impl<'a> FnLowerer<'a> {
         let right_for_observable_absence = right.clone();
         let base = if let Some(identity) = caught_identity {
             identity
+        } else if matches!(lhs_type, HirType::Object(_) | HirType::Recursive(_))
+            && matches!(rhs_type, HirType::Object(_) | HirType::Recursive(_))
+            && (lhs_type.contains_recursive() || rhs_type.contains_recursive())
+            && lhs_type.same_modulo_recursive(&rhs_type)
+        {
+            // One native layout seen at two unrolling depths (a Recursive-typed receiver's method
+            // result): the same allocation compares by pointer, not through a function-field walk.
+            HirExpr::BinOp(BinOp::EqEqEq, Box::new(left.clone()), Box::new(right.clone()))
         } else if tagged_function_pair {
             self.function_present_pair(left.clone(), &lhs_type, right.clone(), &rhs_type, true)?
         } else if let Some(result) =
