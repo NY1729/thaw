@@ -4550,7 +4550,10 @@ static SHOULD_UPGRADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 #[allow(dead_code)]
 fn should_upgrade_callback(server: usize) -> Option<usize> {
     let table = SHOULD_UPGRADE.lock().ok()?;
-    table.iter().find(|(key, _)| *key == server).map(|(_, callback)| *callback)
+    table
+        .iter()
+        .find(|(key, _)| *key == server)
+        .map(|(_, callback)| *callback)
 }
 
 /// `http.createServer({ shouldUpgradeCallback }, listener)`.
@@ -4561,8 +4564,13 @@ pub extern "C" fn __thaw_createServerWithOptions(
 ) -> *const c_void {
     let server = createServer(callback);
     if !server.is_null() && !should_upgrade.is_null() {
-        let state = unsafe { (*server.cast::<Server>()).listen.cast::<NativeClosure>().as_ref() }
-            .map(|closure| closure.context as usize);
+        let state = unsafe {
+            (*server.cast::<Server>())
+                .listen
+                .cast::<NativeClosure>()
+                .as_ref()
+        }
+        .map(|closure| closure.context as usize);
         if let Some(state) = state {
             thaw_arena::replace_reference(state, 0, should_upgrade as usize);
         }
