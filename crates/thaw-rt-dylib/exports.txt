@@ -607,6 +607,7 @@ thaw_runtime_drain_detached
 thaw_runtime_exception_report_text
 thaw_runtime_park_ready
 thaw_runtime_poll_one
+thaw_runtime_ready_pending
 thaw_runtime_report_uncaught
 thaw_runtime_report_unhandled
 thaw_runtime_report_unhandled_rejection
@@ -616,7 +617,6 @@ thaw_runtime_run_until_idle
 thaw_runtime_run_until_resolved
 thaw_runtime_set_js_job_hooks
 thaw_runtime_set_js_turn_hook
-thaw_runtime_ready_pending
 thaw_runtime_set_server_poll_hook
 thaw_runtime_shutdown_wait
 thaw_runtime_unwatch_fd

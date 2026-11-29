@@ -1245,12 +1245,13 @@ pub unsafe extern "C" fn thaw_runtime_run_until_resolved(promise: *const ThawPro
         if unsafe { thaw_promise_state(promise) } != 0 {
             continue;
         }
+        // A reported unhandled rejection is fatal (Node exits 1): timers no longer run, so sleeping to the
+        // next one would spin forever.
+        if UNHANDLED_FAILURE.with(Cell::get) {
+            return std::ptr::null();
+        }
         // thaw-js work (a socket, a timer, a watched Promise) is turned here, not slept through
-        // (a reported unhandled rejection is fatal: no further thaw-js timers may run)
-        let turned = JS_TURN_HOOK
-            .with(Cell::get)
-            .filter(|_| !UNHANDLED_FAILURE.with(Cell::get))
-            .map_or(0, |turn| turn());
+        let turned = JS_TURN_HOOK.with(Cell::get).map_or(0, |turn| turn());
         if turned == 2 {
             // a watched Promise settled: its continuation is queued
             continue;
