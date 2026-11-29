@@ -1567,6 +1567,18 @@ impl Interp {
         original: &Value,
         length: usize,
     ) -> R<Option<Value>> {
+        match self.array_species_ctor(original)? {
+            Some(c) => Ok(Some(self.construct_with(
+                &c,
+                &[Value::Number(length as f64)],
+                &c,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The constructor ArraySpeciesCreate would call (`None`: the default Array); runs the lookups only.
+    pub(crate) fn array_species_ctor(&mut self, original: &Value) -> R<Option<Value>> {
         let is_array = {
             let v = self.proxy_unwrap(original, "IsArray")?;
             matches!(&v, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)))
@@ -1602,8 +1614,7 @@ impl Interp {
                 "object.constructor[Symbol.species] is not a constructor",
             );
         }
-        let r = self.construct_with(&c, &[Value::Number(length as f64)], &c)?;
-        Ok(Some(r))
+        Ok(Some(c))
     }
 
     /// CreateDataPropertyOrThrow(object, index, value) on a species-made array.
@@ -2590,8 +2601,19 @@ impl Interp {
                 let subject = it.proxy_unwrap(&arg(args, 0), "isArray")?;
                 Ok(Value::Bool(matches!(subject, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)))))
             });
-            self.set_native(o, "of", |it, _, args| Ok(it.array(args.to_vec())));
-            self.set_native(o, "from", |it, _, args| {
+            self.set_native(o, "of", |it, this, args| {
+                let Some(c) = custom_array_ctor(it, this) else {
+                    return Ok(it.array(args.to_vec()));
+                };
+                let a = it.construct_with(&c, &[Value::Number(args.len() as f64)], &c)?;
+                for (i, v) in args.iter().enumerate() {
+                    it.create_data_index(&a, i, v.clone())?;
+                }
+                it.set_impl(&a, "length", Value::Number(args.len() as f64), true)?;
+                Ok(a)
+            });
+            self.set_native(o, "from", |it, this, args| {
+                let custom = custom_array_ctor(it, this);
                 let src = arg(args, 0);
                 let (map_fn, this_arg) = (arg(args, 1), arg(args, 2));
                 if !matches!(map_fn, Value::Undefined) && !map_fn.is_callable() {
@@ -2632,6 +2654,15 @@ impl Interp {
                             push(it, v)?;
                         }
                     }
+                }
+                if let Some(c) = custom {
+                    let n = out.len();
+                    let a = it.construct_with(&c, &[], &c)?;
+                    for (i, v) in out.into_iter().enumerate() {
+                        it.create_data_index(&a, i, v)?;
+                    }
+                    it.set_impl(&a, "length", Value::Number(n as f64), true)?;
+                    return Ok(a);
                 }
                 Ok(it.array(out))
             });
@@ -4165,7 +4196,7 @@ impl Interp {
         }
         // slice/splice/concat build their result through ArraySpeciesCreate: the default result is computed first,
         // then copied into the species-made array when a script installed a custom constructor
-        for (name, initial_zero) in [("slice", false), ("splice", false), ("concat", true)] {
+        for (name, initial_zero) in [("slice", false), ("splice", false)] {
             let Some((Slot::Data(inner), _)) = find_own(&ap, name) else {
                 continue;
             };
@@ -4189,6 +4220,32 @@ impl Interp {
                 }
                 it.set(&a, "length", Value::Number(n as f64))?;
                 Ok(a)
+            });
+        }
+        // concat: the native fast path serves plain dense arrays and primitives (nothing observable can differ);
+        // everything else takes the spec steps (IsConcatSpreadable, HasProperty/Get, ArraySpeciesCreate)
+        if let Some((Slot::Data(inner), _)) = find_own(&ap, "concat") {
+            self.set_native(&ap, "concat", move |it, this, args| {
+                it.array_this(this, "concat")?;
+                let key = it.well_known_key("isConcatSpreadable");
+                let this_obj = it_object(it, this);
+                let ctor = it.array_species_ctor(&this_obj)?;
+                let mut fast = ctor.is_none() && is_dense_array_receiver(this);
+                if fast {
+                    for v in std::iter::once(this).chain(args.iter()) {
+                        if let Value::Object(_) = v {
+                            let spread = it.get(v, &key)?;
+                            if !matches!(spread, Value::Undefined) || !is_dense_array_receiver(v) {
+                                fast = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if fast {
+                    return it.call(&inner, this, args);
+                }
+                generic_concat(it, this, args, &key, ctor)
             });
         }
         self.set_native(&ap, "reduce", |it, this, args| {
@@ -4582,6 +4639,111 @@ fn is_dense_array_receiver(this: &Value) -> bool {
     matches!(this, Value::Object(o)
         if !array_snapshot_unsafe(o)
         && matches!(&*o.kind.borrow(), Kind::Array(items) if !items.iter().any(|v| matches!(v, Value::Hole))))
+}
+
+/// `concat` by the spec steps: IsConcatSpreadable, LengthOfArrayLike, HasProperty/Get per element, the result from
+/// ArraySpeciesCreate (or a plain array), and the final strict `length` write.
+fn generic_concat(
+    it: &mut Interp,
+    this: &Value,
+    args: &[Value],
+    spreadable_key: &str,
+    ctor: Option<Value>,
+) -> R<Value> {
+    const MAX: f64 = 9007199254740991.0;
+    let o = match this {
+        Value::Object(_) => this.clone(),
+        p => Value::Object(it.box_primitive(p.clone())),
+    };
+    let species = match ctor {
+        Some(c) => Some(it.construct_with(&c, &[Value::Number(0.0)], &c)?),
+        None => None,
+    };
+    let mut plain: Vec<Value> = Vec::new();
+    let mut n = 0.0_f64;
+    let items: Vec<Value> = std::iter::once(o.clone())
+        .chain(args.iter().cloned())
+        .collect();
+    for e in items {
+        let spreadable = match &e {
+            Value::Object(_) if !is_symbol_object(&e) => {
+                let s = it.get(&e, spreadable_key)?;
+                if matches!(s, Value::Undefined) {
+                    let v = it.proxy_unwrap(&e, "IsArray")?;
+                    matches!(&v, Value::Object(x) if matches!(&*x.kind.borrow(), Kind::Array(_)))
+                } else {
+                    s.truthy()
+                }
+            }
+            _ => false,
+        };
+        if spreadable {
+            if matches!(&e, Value::Object(x) if crate::array_has_sparse_tail(x)) {
+                return it.throw_error("RangeError", "Invalid array length");
+            }
+            let l = it.get(&e, "length")?;
+            let ln = it.tonum(&l)?;
+            let len = if ln.is_nan() {
+                0.0
+            } else {
+                ln.trunc().clamp(0.0, MAX)
+            };
+            if n + len > MAX {
+                return it.throw_error("TypeError", "Invalid array length");
+            }
+            let mut k = 0.0;
+            while k < len {
+                let ks = (k as u64).to_string();
+                if it.has_property(&e, &ks)? {
+                    let v = it.get(&e, &ks)?;
+                    match &species {
+                        Some(a) => it.create_data_index(a, (n + k) as usize, v)?,
+                        None => {
+                            if n + k >= MAX_DENSE_ARRAY_LEN as f64 {
+                                return it.throw_error("RangeError", "Invalid array length");
+                            }
+                            plain.resize((n + k) as usize, Value::Hole);
+                            plain.push(v);
+                        }
+                    }
+                }
+                k += 1.0;
+            }
+            n += len;
+        } else {
+            if n >= MAX {
+                return it.throw_error("TypeError", "Invalid array length");
+            }
+            match &species {
+                Some(a) => it.create_data_index(a, n as usize, e)?,
+                None => {
+                    plain.resize(n as usize, Value::Hole);
+                    plain.push(e);
+                }
+            }
+            n += 1.0;
+        }
+    }
+    let result = match species {
+        Some(a) => a,
+        None => {
+            if n >= MAX_DENSE_ARRAY_LEN as f64 {
+                return it.throw_error("RangeError", "Invalid array length");
+            }
+            plain.resize(n as usize, Value::Hole);
+            it.array(plain)
+        }
+    };
+    it.set_impl(&result, "length", Value::Number(n), true)?;
+    Ok(result)
+}
+
+/// `Array.from` / `Array.of` called with a constructor other than the intrinsic `Array` as `this`.
+fn custom_array_ctor(it: &mut Interp, this: &Value) -> Option<Value> {
+    let array = it.lookup(&it.global.clone(), "Array");
+    let is_intrinsic =
+        matches!((this, &array), (Value::Object(a), Some(Value::Object(b))) if Rc::ptr_eq(a, b));
+    (this.is_constructor() && !is_intrinsic).then(|| this.clone())
 }
 
 /// The descriptor fields that were present (`Some`), as `Object.defineProperty` reads them.
@@ -5272,5 +5434,12 @@ fn index_search(items: &[Value], last: bool, needle: &Value, from: Option<f64>) 
             .skip(from)
             .position(|v| strict_equals(v, needle))
             .map(|p| p + from)
+    }
+}
+
+fn it_object(it: &mut Interp, this: &Value) -> Value {
+    match this {
+        Value::Object(_) => this.clone(),
+        p => Value::Object(it.box_primitive(p.clone())),
     }
 }
