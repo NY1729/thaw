@@ -675,6 +675,8 @@ struct ServerResponse {
     has_header: *const NativeClosure,
     remove_header: *const NativeClosure,
     write_head: *const NativeClosure,
+    /// `response.writeHead` for a dynamically typed (`any`) response: the status message is optional there.
+    write_head_dynamic: *const NativeClosure,
     flush_headers: *const NativeClosure,
     on: *const NativeClosure,
     once: *const NativeClosure,
@@ -808,6 +810,7 @@ struct RequestContext {
     res_has_header: NativeClosure,
     res_remove_header: NativeClosure,
     res_write_head: NativeClosure,
+    res_write_head_dynamic: NativeClosure,
     res_flush_headers: NativeClosure,
     res_on: NativeClosure,
     res_once: NativeClosure,
@@ -872,6 +875,7 @@ impl RequestContext {
                 has_header: std::ptr::null(),
                 remove_header: std::ptr::null(),
                 write_head: std::ptr::null(),
+                write_head_dynamic: std::ptr::null(),
                 flush_headers: std::ptr::null(),
                 on: std::ptr::null(),
                 once: std::ptr::null(),
@@ -968,6 +972,10 @@ impl RequestContext {
                 response_write_head as *const c_void,
                 std::ptr::null_mut(),
             ),
+            res_write_head_dynamic: NativeClosure::new(
+                response_write_head_dynamic as *const c_void,
+                std::ptr::null_mut(),
+            ),
             res_flush_headers: NativeClosure::new(
                 response_flush_headers as *const c_void,
                 std::ptr::null_mut(),
@@ -1059,6 +1067,7 @@ impl RequestContext {
             &mut context.res_has_header,
             &mut context.res_remove_header,
             &mut context.res_write_head,
+            &mut context.res_write_head_dynamic,
             &mut context.res_flush_headers,
             &mut context.res_on,
             &mut context.res_once,
@@ -1073,6 +1082,7 @@ impl RequestContext {
         context.response.has_header = &context.res_has_header;
         context.response.remove_header = &context.res_remove_header;
         context.response.write_head = &context.res_write_head;
+        context.response.write_head_dynamic = &context.res_write_head_dynamic;
         context.response.flush_headers = &context.res_flush_headers;
         context.response.on = &context.res_on;
         context.response.once = &context.res_once;
@@ -2006,6 +2016,23 @@ unsafe extern "C" fn response_write_head(
     context.response.headers_sent = 1;
     frame_as_stream_unless_sized(context);
     true
+}
+
+/// `response.writeHead(status[, message][, headers])` as a dynamically typed value sees it: the second argument is
+/// the status message only when it is a string, otherwise it is the headers.
+unsafe extern "C" fn response_write_head_dynamic(
+    environment: *const c_void,
+    status: f64,
+    first: *const Value,
+    second: *const Value,
+) -> bool {
+    if !first.is_null()
+        && CStr::from_ptr(crate::json::thaw_json_typeof(first)).to_bytes() == b"string"
+    {
+        let message = crate::json::thaw_json_as_string(first as *mut Value);
+        return response_write_head(environment, status, message, second);
+    }
+    response_write_head(environment, status, std::ptr::null(), first)
 }
 
 /// Node has already committed the head once `writeHead`/`flushHeaders` ran: without a `Content-Length`
