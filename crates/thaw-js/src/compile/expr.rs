@@ -482,7 +482,7 @@ fn unary_value(it: &mut Interp, op: a::UnaryOp, v: &Value) -> R<Value> {
         U::Plus if matches!(v, Value::BigInt(_)) => {
             return it.throw_error("TypeError", "Cannot convert a BigInt value to a number")
         }
-        U::Plus => Value::Number(it.tonum_numeric(v)?),
+        U::Plus => Value::Number(it.tonum(v)?),
         U::Tilde => match v {
             Value::BigInt(b) => bigint::big(-(**b).clone() - 1),
             _ => Value::Number(!to_int32(it.tonum_numeric(v)?) as f64),
