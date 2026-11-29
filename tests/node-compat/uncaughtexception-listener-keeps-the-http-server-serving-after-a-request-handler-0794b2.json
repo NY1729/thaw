@@ -1,0 +1,5 @@
+{
+  "name": "uncaughtException listener keeps the http server serving after a request handler throws",
+  "expect": "matched",
+  "source": "import http from 'http';\nfunction main(): void {\n  let n = 0;\n  process.on('uncaughtException', (e: any) => { console.log('caught ' + String(e.message)); });\n  const server = http.createServer((req: any, res: any) => {\n    n++;\n    console.log('req ' + n);\n    if (n === 1) throw new Error('boom');\n    res.end('ok');\n  });\n  server.listen(0, () => {\n    const port = (server.address() as any).port;\n    const r1: any = http.get({ port, path: '/1' }, () => {}); r1.on('error', () => {}); setTimeout(() => r1.destroy(), 50);\n    setTimeout(() => {\n      http.get({ port, path: '/2' }, (r: any) => { r.on('data', () => {}); r.on('end', () => { console.log('second ok'); server.close(); }); });\n    }, 100);\n  });\n}\n"
+}
