@@ -11,6 +11,7 @@ pub(crate) const EXTRAS: &str = r#"
   def(AP, 'flatMap', function flatMap(f, t) {
     'use strict';
     var o = arrThis(this, 'flatMap'), len = arrLen(o), r = [];
+    if (Array.isArray(o) && __thaw_array_has_tail(o)) throw new RangeError('Invalid array length');
     if (typeof f !== 'function') throw new TypeError('flatMap mapper function is not callable');
     for (var i = 0; i < len; i++) {
       if (!(i in o)) continue;
@@ -44,6 +45,7 @@ pub(crate) const EXTRAS: &str = r#"
   def(AP, 'flat', function flat() {
     'use strict';
     var o = arrThis(this, 'flat'), len = arrLen(o), d = arguments[0], r = [];
+    if (Array.isArray(o) && __thaw_array_has_tail(o)) throw new RangeError('Invalid array length'); // a sparse tail is not walked
     var depth = 1;
     if (d !== undefined) { d = +d; depth = d !== d ? 0 : Math.trunc(d); }
     (function walk(a, alen, dep) {

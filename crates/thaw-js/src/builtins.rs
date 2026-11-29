@@ -162,6 +162,7 @@ pub(crate) const PRELUDE: &str = r#"
     'use strict';
     var o = arrObj(this, 'fill'), len = arrLen(o);
     var k = relIdx(s, len, 0), fin = relIdx(e, len, len);
+    if (k < fin && Array.isArray(o) && Object.isFrozen(o)) throw new TypeError("Cannot assign to read only property '" + k + "' of object '[object Array]'");
     for (; k < fin; k++) o[k] = v;
     return o;
   });
