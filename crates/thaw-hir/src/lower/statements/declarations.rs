@@ -13,6 +13,41 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// The type `init` lowers to when the name it is bound to is still unknown (`Dynamic`) inside it, or
+    /// `None` when that lowering fails. Used to pre-bind a self-referencing `const` with its real type.
+    fn trial_initializer_type(&mut self, init: &Expr, name: &str) -> Option<HirType> {
+        let resolved = self.resolve_binding(name);
+        let previous = self.scope.get(&resolved).cloned();
+        // The callback sees `name` with the type being guessed, and that can change what the initializer is
+        // (a typed call becomes a dynamic one): iterate from `Dynamic` until the guess reproduces itself.
+        let mut guess = HirType::Dynamic;
+        let mut settled = None;
+        for _ in 0..3 {
+            self.scope.insert(resolved.clone(), guess.clone());
+            self.bindings.entry(resolved.clone()).or_default().push(resolved.clone());
+            let ty = self.lower_expr(init).ok().and_then(|lowered| self.infer_expr_type(&lowered).ok());
+            if let Some(stack) = self.bindings.get_mut(&resolved) {
+                stack.pop();
+            }
+            let Some(ty) = ty else { break };
+            let ty = storage_type(swc_common::DUMMY_SP, ty);
+            if ty.same_modulo_recursive(&guess) {
+                settled = Some(ty);
+                break;
+            }
+            guess = ty;
+        }
+        match previous {
+            Some(previous) => {
+                self.scope.insert(resolved, previous);
+            }
+            None => {
+                self.scope.remove(&resolved);
+            }
+        }
+        settled
+    }
+
     fn initializer_callback_references(expression: &Expr, name: &str) -> bool {
         use swc_ecma_visit::{Visit, VisitWith};
 
@@ -847,9 +882,11 @@ impl<'a> FnLowerer<'a> {
                             };
                             let receiver = self.lower_expr(&member.obj).ok()?;
                             let receiver_type = self.infer_expr_type(&receiver).ok()?;
-                            // A method called on a dynamic receiver yields a dynamic value.
+                            // A method called on a dynamic receiver (a namespace import, an `any` object)
+                            // yields whatever the call really returns: type the initializer once with the
+                            // name left dynamic, falling back to a dynamic value.
                             if receiver_type == HirType::Json {
-                                return Some(HirType::Json);
+                                return Some(self.trial_initializer_type(init, &name).unwrap_or(HirType::Json));
                             }
                             let HirType::Object(fields) = receiver_type else {
                                 return None;
@@ -885,6 +922,8 @@ impl<'a> FnLowerer<'a> {
                             )
                             })
                     })();
+                    // The pre-bound type must be the storage type the value ends up with.
+                    let predicted = predicted.map(|ty| storage_type(binding.id.span, ty));
                     match annotated.clone() {
                         Some(declared) => Some(match &predicted {
                             Some(value) => Self::live_handle_storage(declared, value),
@@ -1282,10 +1321,11 @@ impl<'a> FnLowerer<'a> {
                     ty.clone()
                 };
                 if let Some(pre_bound) = &recursive_binding_type {
-                    debug_assert_eq!(
-                        pre_bound, &storage_type,
-                        "self-referencing `{name}` pre-bound with a type that differs from its storage type"
-                    );
+                    if !pre_bound.same_modulo_recursive(&storage_type) {
+                        return Err(format!(
+                            "`{name}` is used inside its own initializer before its type is known: the callback was typed {pre_bound:?} but the value is {storage_type:?}"
+                        ));
+                    }
                 }
                 let hir_name = if let Some(hir_name) = recursive_binding {
                     self.scope.insert(hir_name.clone(), storage_type.clone());

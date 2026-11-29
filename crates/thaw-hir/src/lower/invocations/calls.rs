@@ -2993,6 +2993,12 @@ impl<'a> FnLowerer<'a> {
                     Some((object_expr, object_ty, "<expression>".to_string()))
                 };
                 if let Some((object_expr, object_ty, object_label)) = lowered_object {
+                    // A receiver typed by a recursive back-edge (`const s = srv.listen(..); s.address()`) is the
+                    // layout it names: its methods are native closures, not dynamic members.
+                    let object_ty = match object_ty {
+                        HirType::Recursive(_) => object_ty.expand(),
+                        other => other,
+                    };
                     let requested_property = property.as_str();
                     // An element read that only looks optional (the native types are more
                     // conservative than TypeScript's) before calling a method-bearing object.

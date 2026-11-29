@@ -1,0 +1,5 @@
+{
+  "name": "a server const captured by an any-wrapped handler passed to createServer",
+  "expect": "matched",
+  "source": "import http from 'http';\nfunction wrap(fn: any): any { return fn; }\nfunction main(): void {\n  const server = http.createServer(wrap((req: any, res: any) => {\n    res.end('x');\n    server.close();\n  }));\n  server.listen(0, '127.0.0.1', () => {\n    http.get({ host: '127.0.0.1', port: (server.address() as any).port }, (r: any) => { r.resume(); console.log('got'); });\n  });\n  setTimeout(() => process.exit(0), 600);\n}\n"
+}
