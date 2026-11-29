@@ -39,3 +39,34 @@ function main(): void {
     assert_eq!(code, Some(0), "stderr: {stderr}");
     assert_eq!(stdout, "c801ff\n");
 }
+
+/// An exception thrown inside a request handler is uncaught: stderr names it, the process exits 1 (it used to be
+/// swallowed and the server kept the process alive forever), through a typed handler and an `any` wrapper alike.
+#[test]
+fn node_http_handler_exception_is_uncaught_and_exits_one() {
+    for (name, handler) in [
+        ("http-handler-throw-typed", "(req: any, res: any) => { console.log('handled'); throw new Error('boom'); }"),
+        (
+            "http-handler-throw-wrapped",
+            "wrap((req: any, res: any) => { console.log('handled'); (res as any).noSuchMethod(); })",
+        ),
+    ] {
+        let source = format!(
+            r#"import * as http from 'node:http';
+import * as net from 'node:net';
+function wrap(fn: any): any {{ return fn; }}
+function main(): void {{
+  const server = http.createServer({handler});
+  server.listen(0, () => {{
+    const c = net.connect((server.address() as any).port);
+    c.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n');
+  }});
+}}
+"#
+        );
+        let (stdout, stderr, code) = run_http_bytes_program(name, &source);
+        assert_eq!(code, Some(1), "{name}: stderr: {stderr}");
+        assert_eq!(stdout, "handled\n", "{name}");
+        assert!(stderr.contains("boom") || stderr.contains("not a function"), "{name}: {stderr}");
+    }
+}
