@@ -1103,17 +1103,24 @@ pub extern "C" fn thaw_runtime_register_exception_slot(slot: *const *const c_cha
 }
 
 /// Called by native code right after it ran a user callback. When the callback left a pending exception this
-/// drops all queued async work (as a throwing timer callback does), so the terminal checkpoint reports the
-/// uncaught error and exits 1 instead of the loop serving on with the exception unseen. Returns whether it threw.
+/// flags the failure so the host loops return to the terminal checkpoint, which reports the uncaught error (or hands it to
+/// an `uncaughtException` listener) instead of the loop serving on with the exception unseen. Returns whether it threw.
 #[no_mangle]
 pub extern "C" fn thaw_runtime_callback_exception_check() -> u8 {
     let slot = EXCEPTION_SLOT.load(std::sync::atomic::Ordering::Acquire) as *const *const c_char;
     if slot.is_null() || unsafe { slot.read_volatile() }.is_null() {
         return 0;
     }
-    thaw_runtime_abort_pending_work();
+    // No abort here: the terminal checkpoint first offers the error to `process.on('uncaughtException')`
+    // listeners and only aborts pending work when none handled it.
     CALLBACK_FAILED.store(true, std::sync::atomic::Ordering::Release);
     1
+}
+
+/// The terminal checkpoint handled the callback's error (an `uncaughtException` listener ran): loops resume.
+#[no_mangle]
+pub extern "C" fn thaw_runtime_callback_failed_clear() {
+    CALLBACK_FAILED.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// Set once a native-called user callback threw (see `thaw_runtime_callback_exception_check`): a host event loop that
