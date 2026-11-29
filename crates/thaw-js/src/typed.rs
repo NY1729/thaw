@@ -241,7 +241,6 @@ pub(crate) fn sab_store(block: Arc<SabBlock>) -> Bytes {
 /// SAFETY (the caller): `ptr` is valid for `len` bytes, and stays valid and unmoved until `release` has run.
 /// The store never frees, reallocates or resizes that memory (SabBlock invariant 1; `Store::drop` forgets the
 /// alias, `detach_bytes` does the same, `resize_bytes` refuses). `ptr` may be dangling when `len` is 0.
-#[allow(dead_code)] // the wire decoders that use it come with the next stage
 pub(crate) unsafe fn new_external_bytes(
     ptr: *mut u8,
     len: usize,
@@ -990,7 +989,6 @@ impl Interp {
     /// # Safety
     ///
     /// As `new_external_bytes`.
-    #[allow(dead_code)] // the wire decoders that use it come with the next stage
     pub(crate) unsafe fn array_buffer_external(
         &self,
         ptr: *mut u8,
@@ -998,6 +996,25 @@ impl Interp {
         release: Box<dyn FnOnce()>,
     ) -> Value {
         Value::Object(self.new_array_buffer(unsafe { new_external_bytes(ptr, len, release) }))
+    }
+
+    /// A `Uint8Array` over `len` bytes at offset `off` of the `store_len`-byte store at `ptr` that the caller's program
+    /// owns (no copy); see `new_external_bytes`.
+    ///
+    /// # Safety
+    ///
+    /// As `new_external_bytes`; `off + len <= store_len`.
+    pub(crate) unsafe fn u8_external(
+        &self,
+        ptr: *mut u8,
+        store_len: usize,
+        off: usize,
+        len: usize,
+        release: Box<dyn FnOnce()>,
+    ) -> Value {
+        let data: Bytes = unsafe { new_external_bytes(ptr, store_len, release) };
+        let abuf = self.new_array_buffer(data.clone());
+        self.new_typed(Ty::U8, abuf, data, off, len, false)
     }
 
     /// A `Uint8Array` over a copy of `bytes`.
