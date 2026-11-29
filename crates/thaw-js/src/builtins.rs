@@ -1555,6 +1555,71 @@ impl Interp {
     /// The guard for a builtin that still reads an array's dense slots directly (`array_items`, `items`).
     /// An array with a sparse tail would silently lose its elements past the dense slots, so it throws the
     /// stopgap RangeError instead until that builtin works on the generic (live Get/Has) path.
+    /// ArraySpeciesCreate(original, length): `None` when the default `Array` applies (the caller builds its own
+    /// array), else the object the species constructor made.
+    pub(crate) fn array_species_create(
+        &mut self,
+        original: &Value,
+        length: usize,
+    ) -> R<Option<Value>> {
+        let is_array = {
+            let v = self.proxy_unwrap(original, "IsArray")?;
+            matches!(&v, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)))
+        };
+        if !is_array {
+            return Ok(None);
+        }
+        let mut c = self.get(original, "constructor")?;
+        let array_ctor = self.lookup(&self.global.clone(), "Array");
+        if matches!((&c, &array_ctor), (Value::Object(a), Some(Value::Object(b))) if Rc::ptr_eq(a, b))
+        {
+            // the intrinsic Array: its @@species is the identity getter unless a script changed it
+            let key = self.well_known_key("species");
+            let sp = self.get(&c, &key)?;
+            if matches!((&sp, &array_ctor), (Value::Object(a), Some(Value::Object(b))) if Rc::ptr_eq(a, b))
+            {
+                return Ok(None);
+            }
+            c = sp;
+        } else if matches!(c, Value::Object(_)) && !is_symbol_object(&c) {
+            let key = self.well_known_key("species");
+            c = self.get(&c, &key)?;
+            if matches!(c, Value::Null) {
+                c = Value::Undefined;
+            }
+        }
+        if matches!(c, Value::Undefined) {
+            return Ok(None);
+        }
+        if !c.is_constructor() {
+            return self.throw_error(
+                "TypeError",
+                "object.constructor[Symbol.species] is not a constructor",
+            );
+        }
+        let r = self.construct_with(&c, &[Value::Number(length as f64)], &c)?;
+        Ok(Some(r))
+    }
+
+    /// CreateDataPropertyOrThrow(object, index, value) on a species-made array.
+    pub(crate) fn create_data_index(&mut self, target: &Value, i: usize, v: Value) -> R<()> {
+        let Value::Object(o) = target else {
+            return self.throw_error("TypeError", "Cannot add property to a non-object");
+        };
+        let d = self.plain();
+        put(&d, "value", v);
+        put(&d, "writable", Value::Bool(true));
+        put(&d, "enumerable", Value::Bool(true));
+        put(&d, "configurable", Value::Bool(true));
+        if !crate::reflect::define(self, o, &i.to_string(), &Value::Object(d))? {
+            return self.throw_error(
+                "TypeError",
+                &format!("Cannot add property {i}, object is not extensible"),
+            );
+        }
+        Ok(())
+    }
+
     /// ToObject(this) for an `Array.prototype` method: null and undefined are a TypeError.
     pub(crate) fn array_this(&mut self, this: &Value, method: &str) -> R<()> {
         if matches!(this, Value::Undefined | Value::Null) {
@@ -2798,6 +2863,9 @@ impl Interp {
         for (name, last) in [("indexOf", false), ("lastIndexOf", true)] {
             self.set_native(&ap, name, move |it, this, args| {
                 it.array_this(this, name)?;
+                if !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
+                    return generic_array_search(it, this, args, u8::from(last));
+                }
                 if let Value::Object(o) = this {
                     if crate::array_snapshot_unsafe(o) {
                         return Ok(Value::Number(live_search(it, this, args, last)?));
@@ -2832,6 +2900,9 @@ impl Interp {
         }
         self.set_native(&ap, "includes", |it, this, args| {
             it.array_this(this, "includes")?;
+            if !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
+                return generic_array_search(it, this, args, 2);
+            }
             it.sparse_unsupported(this)?;
             let needle = arg(args, 0);
             let same_zero = |v: &Value| strict_equals(v, &needle) || matches!((v, &needle), (Value::Number(x), Value::Number(y)) if x.is_nan() && y.is_nan());
@@ -3969,18 +4040,27 @@ impl Interp {
             let this = &this_object(it, this, "map")?;
             let len = length_of(it, this)?;
             callback(it, &f, "map")?;
-            if len >= MAX_DENSE_ARRAY_LEN {
+            let species = it.array_species_create(this, len)?;
+            if species.is_none() && len >= MAX_DENSE_ARRAY_LEN {
                 return it.throw_error("RangeError", "Invalid array length");
             }
-            let mut out = Vec::with_capacity(len);
+            let mut out = Vec::new();
             for i in 0..len {
-                match element(it, this, i)? {
-                    Some(v) => {
-                        out.push(it.call(&f, &t, &[v, Value::Number(i as f64), this.clone()])?)
+                if let Some(v) = element(it, this, i)? {
+                    let r = it.call(&f, &t, &[v, Value::Number(i as f64), this.clone()])?;
+                    match &species {
+                        Some(a) => it.create_data_index(a, i, r)?,
+                        None => {
+                            out.resize(i, Value::Hole);
+                            out.push(r);
+                        }
                     }
-                    None => out.push(Value::Hole),
                 }
             }
+            if let Some(a) = species {
+                return Ok(a);
+            }
+            out.resize(len, Value::Hole);
             Ok(it.array(out))
         });
         self.set_native(&ap, "filter", |it, this, args| {
@@ -3988,18 +4068,27 @@ impl Interp {
             let this = &this_object(it, this, "filter")?;
             let len = length_of(it, this)?;
             callback(it, &f, "filter")?;
+            let species = it.array_species_create(this, 0)?;
             let mut out = Vec::new();
+            let mut to = 0;
             for i in 0..len {
                 if let Some(v) = element(it, this, i)? {
                     if it
                         .call(&f, &t, &[v.clone(), Value::Number(i as f64), this.clone()])?
                         .truthy()
                     {
-                        out.push(v);
+                        match &species {
+                            Some(a) => it.create_data_index(a, to, v)?,
+                            None => out.push(v),
+                        }
+                        to += 1;
                     }
                 }
             }
-            Ok(it.array(out))
+            match species {
+                Some(a) => Ok(a),
+                None => Ok(it.array(out)),
+            }
         });
         for (name, stop_on) in [("some", true), ("every", false)] {
             self.set_native(&ap, name, move |it, this, args| {
@@ -4047,6 +4136,34 @@ impl Interp {
                 })
             });
         }
+        // slice/splice/concat build their result through ArraySpeciesCreate: the default result is computed first,
+        // then copied into the species-made array when a script installed a custom constructor
+        for (name, initial_zero) in [("slice", false), ("splice", false), ("concat", true)] {
+            let Some((Slot::Data(inner), _)) = find_own(&ap, name) else {
+                continue;
+            };
+            self.set_native(&ap, name, move |it, this, args| {
+                let result = it.call(&inner, this, args)?;
+                let n = match &result {
+                    Value::Object(o) => match &*o.kind.borrow() {
+                        Kind::Array(items) => items.len(),
+                        _ => return Ok(result.clone()),
+                    },
+                    _ => return Ok(result),
+                };
+                let Some(a) = it.array_species_create(this, if initial_zero { 0 } else { n })?
+                else {
+                    return Ok(result);
+                };
+                for i in 0..n {
+                    if let Some(v) = element(it, &result, i)? {
+                        it.create_data_index(&a, i, v)?;
+                    }
+                }
+                it.set(&a, "length", Value::Number(n as f64))?;
+                Ok(a)
+            });
+        }
         self.set_native(&ap, "reduce", |it, this, args| {
             let f = arg(args, 0);
             let this = &this_object(it, this, "reduce")?;
@@ -4082,6 +4199,90 @@ impl Interp {
             Ok(acc)
         });
     }
+}
+
+/// `indexOf` / `lastIndexOf` / `includes` over any array-like (spec steps with HasProperty and Get, in order).
+/// `mode`: 0 indexOf, 1 lastIndexOf, 2 includes.
+fn generic_array_search(it: &mut Interp, this: &Value, args: &[Value], mode: u8) -> R<Value> {
+    let o = match this {
+        Value::Object(_) => this.clone(),
+        p => Value::Object(it.box_primitive(p.clone())),
+    };
+    let l = it.get(&o, "length")?;
+    let n = it.tonum(&l)?;
+    let len = if n.is_nan() {
+        0.0
+    } else {
+        n.trunc().clamp(0.0, 9007199254740991.0)
+    };
+    let not_found = if mode == 2 {
+        Value::Bool(false)
+    } else {
+        Value::Number(-1.0)
+    };
+    if len == 0.0 {
+        return Ok(not_found);
+    }
+    let needle = arg(args, 0);
+    let int = |it: &mut Interp, v: &Value| -> R<f64> {
+        let n = it.tonum(v)?;
+        Ok(if n.is_nan() { 0.0 } else { n.trunc() })
+    };
+    let matches_at = |it: &mut Interp, k: f64| -> R<Option<bool>> {
+        let key = (k as u64).to_string();
+        if mode != 2 && !it.has_property(&o, &key)? {
+            return Ok(None);
+        }
+        let v = it.get(&o, &key)?;
+        let same = if mode == 2 {
+            strict_equals(&v, &needle)
+                || matches!((&v, &needle), (Value::Number(x), Value::Number(y)) if x.is_nan() && y.is_nan())
+        } else {
+            strict_equals(&v, &needle)
+        };
+        Ok(Some(same))
+    };
+    if mode == 1 {
+        let from = if args.len() > 1 {
+            int(it, &args[1])?
+        } else {
+            len - 1.0
+        };
+        let mut k = if from == f64::NEG_INFINITY {
+            return Ok(not_found);
+        } else if from >= 0.0 {
+            from.min(len - 1.0)
+        } else {
+            len + from
+        };
+        while k >= 0.0 {
+            if matches_at(it, k)? == Some(true) {
+                return Ok(Value::Number(k + 0.0));
+            }
+            k -= 1.0;
+        }
+        return Ok(not_found);
+    }
+    let from = int(it, &arg(args, 1))?;
+    if from == f64::INFINITY {
+        return Ok(not_found);
+    }
+    let mut k = if from >= 0.0 {
+        from
+    } else {
+        (len + from).max(0.0)
+    };
+    while k < len {
+        if matches_at(it, k)? == Some(true) {
+            return Ok(if mode == 2 {
+                Value::Bool(true)
+            } else {
+                Value::Number(k + 0.0)
+            });
+        }
+        k += 1.0;
+    }
+    Ok(not_found)
 }
 
 /// The descriptor fields that were present (`Some`), as `Object.defineProperty` reads them.
