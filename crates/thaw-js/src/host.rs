@@ -1540,9 +1540,9 @@ impl Package {
                     return Err(not_callable(it, format!("`{path}` is not a function")));
                 }
                 let r = it.call(&f, &this, args).map_err(|c| classify(it, c))?;
-                // an async export: await only until its promise settles, not until the loop is idle
+                // an awaited async export: the caller suspends on the pending marker, the host only drains jobs
                 if pending_ok {
-                    awaited_or_pending(it, r)?
+                    settled_now(it, r)?
                 } else {
                     awaited(it, r)?
                 }
