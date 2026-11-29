@@ -145,6 +145,7 @@ struct ErrorFactoryOperations {
 
 impl Drop for HostLease {
     fn drop(&mut self) {
+        forget_native_identity(self.handle);
         without_typed_decode_scope(|| (self.release)(self.handle));
     }
 }
@@ -12103,6 +12104,78 @@ pub extern "C" fn thaw_json_array_slice(value: *mut Value, start: i64) -> *mut V
 #[no_mangle]
 pub extern "C" fn thaw_json_object_new() -> *mut Value {
     leak(Value::shared_object(indexmap::IndexMap::new()))
+}
+
+/// `(pointer -> (lease handle, lease), lease handle -> pointer)`.
+type NativeIdentities = (
+    HashMap<usize, (u64, std::rc::Weak<HostLease>)>,
+    HashMap<u64, usize>,
+);
+
+thread_local! {
+    /// Native object pointer -> the JS lease it was projected to (`any`), and the reverse by lease
+    /// handle. An entry is deleted when that lease is released (`HostLease::drop`), so a pointer
+    /// can never be matched against a lease that no longer stands for it.
+    static NATIVE_IDENTITIES: RefCell<NativeIdentities> =
+        RefCell::new((HashMap::new(), HashMap::new()));
+}
+
+/// Deletes the identity entry of a released lease.
+fn forget_native_identity(handle: u64) {
+    // `try_with`: a lease can drop during thread teardown, after the table is gone.
+    let _ = NATIVE_IDENTITIES.try_with(|table| {
+        if let Ok(mut table) = table.try_borrow_mut() {
+            let (by_pointer, by_handle) = &mut *table;
+            // Several `HostLease`s can stand for one handle: only the drop of the registered
+            // one (its `Rc` is already dead here) deletes the entry.
+            if let Some(&pointer) = by_handle.get(&handle) {
+                if by_pointer
+                    .get(&pointer)
+                    .is_some_and(|(held, weak)| *held == handle && weak.strong_count() == 0)
+                {
+                    by_pointer.remove(&pointer);
+                    by_handle.remove(&handle);
+                }
+            }
+        }
+    });
+}
+
+/// Remembers that the JS lease `json` is the projection of the native object at `pointer`; returns `json`.
+#[no_mangle]
+pub extern "C" fn thaw_json_native_identity_register(
+    pointer: *mut u8,
+    json: *mut Value,
+) -> *mut Value {
+    // SAFETY: the compiler passes a live Json box.
+    if let (false, Some(Value::Host(lease))) = (pointer.is_null(), unsafe { json.as_ref() }) {
+        NATIVE_IDENTITIES.with(|table| {
+            let (by_pointer, by_handle) = &mut *table.borrow_mut();
+            if let Some((old, _)) =
+                by_pointer.insert(pointer as usize, (lease.handle, Rc::downgrade(lease)))
+            {
+                by_handle.remove(&old);
+            }
+            by_handle.insert(lease.handle, pointer as usize);
+        });
+    }
+    json
+}
+
+/// The live JS lease projected from the native object at `pointer` (a new box sharing it), or null.
+#[no_mangle]
+pub extern "C" fn thaw_json_native_identity_get(pointer: *mut u8) -> *mut Value {
+    NATIVE_IDENTITIES.with(|table| {
+        match table
+            .borrow()
+            .0
+            .get(&(pointer as usize))
+            .and_then(|(_, weak)| weak.upgrade())
+        {
+            Some(lease) => leak(Value::Host(lease)),
+            None => std::ptr::null_mut(),
+        }
+    })
 }
 
 /// A native fixed-layout owner wrapper without accessors (`any` object literal) cannot grow,
