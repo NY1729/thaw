@@ -166,6 +166,7 @@ impl<'ctx> HirCompiler<'ctx> {
             "__thaw_json_host_from_borrowed_dynamic" =>
                 self.compile_host_json_from_borrowed_dynamic(args),
             "__thaw_lookup_native_object" => self.compile_lookup_native_object(args),
+            "__thaw_register_native_identity" => self.compile_register_native_identity(args),
             "__thaw_lookup_native_projector" => self.compile_lookup_native_projector(args),
             "__thaw_native_view_target" => self.compile_native_view_target(args),
             // The live-owner marker passes its original value through; only the thaw-js typed call sends the handle.
@@ -674,6 +675,22 @@ impl<'ctx> HirCompiler<'ctx> {
         self.mark_pending_native_text(error)?;
         self.branch_on_pending_exception()?;
         Ok(self.context.bool_type().const_int(1, false).into())
+    }
+
+    fn compile_register_native_identity(
+        &mut self,
+        args: &[HirExpr],
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let [owner, json] = args else {
+            return Err("native identity registration expects an owner and its Json view".into());
+        };
+        let owner = self.compile_expr(owner)?.into_pointer_value();
+        let json = self.compile_expr(json)?;
+        self.builder.build_call(
+            self.module.get_function("thaw_json_native_identity_register").unwrap(),
+            &[owner.into(), json.into()], "register_native_identity",
+        ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
+            .ok_or_else(|| "native identity registration returned no value".to_string())
     }
 
     fn compile_lookup_native_object(

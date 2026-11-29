@@ -3167,6 +3167,7 @@ impl<'a> FnLowerer<'a> {
                     "callDynamicValueMixed" => return Ok(HirType::Json),
                     "callDynamicValueMixedExact" => return Ok(HirType::Json),
                     "callDynamicValueMixedNativeJson" => return Ok(HirType::Json),
+                    "__thaw_register_native_identity" => return Ok(HirType::Json),
                     "__thaw_lookup_native_object" =>
                         return Ok(HirType::Optional(Box::new(HirType::JsValue))),
                     // Owner behind a live view: the witness argument only carries the element type.
