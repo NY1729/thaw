@@ -1057,10 +1057,19 @@ pub extern "C" fn thaw_runtime_run_until_idle() -> usize {
     count
 }
 
-/// Whether a ready continuation (a promise job) is queued: thaw-js runs them between its timer callbacks.
+/// A microtask checkpoint for thaw-js between its timer callbacks: runs the queued promise jobs, then reports a
+/// late-handled rejection (as `thaw_runtime_poll_one` does once the queue is empty), without starting any timer.
 #[no_mangle]
-pub extern "C" fn thaw_runtime_ready_pending() -> u8 {
-    u8::from(READY_CONTINUATIONS.with(|ready| !ready.borrow().is_empty()))
+pub extern "C" fn thaw_runtime_microtask_checkpoint() {
+    loop {
+        if READY_CONTINUATIONS.with(|ready| ready.borrow().is_empty()) {
+            report_pending_rejection_handled();
+            if READY_CONTINUATIONS.with(|ready| ready.borrow().is_empty()) {
+                return;
+            }
+        }
+        thaw_runtime_poll_one();
+    }
 }
 
 /// Timers and fd waits can become ready after an idle drain returns zero.
