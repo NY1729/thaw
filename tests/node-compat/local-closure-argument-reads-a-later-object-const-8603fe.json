@@ -1,0 +1,5 @@
+{
+  "name": "local closure argument reads a later object const",
+  "expect": "matched",
+  "source": "function wrap(cb: () => number): () => number { return cb; }\nfunction main(): void {\n  const first = wrap(() => later.x + 1);\n  const later = { x: 41 };\n  console.log(first());\n}\n"
+}
