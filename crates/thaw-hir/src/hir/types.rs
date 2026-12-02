@@ -344,15 +344,32 @@ pub struct HirParam {
 /// A complete expected descriptor is a byte prefix of a wider allocation's
 /// descriptor only when every preceding field name and HIR type matches.
 pub fn native_object_layout_token(fields: &[(Symbol, HirType)]) -> String {
+    use std::fmt::Write;
+    // Streams `Debug` text into two FNV-1a hashes: the token is compared byte for byte (and as a prefix
+    // per field), never decoded, and a field's type text can be hundreds of KB once a layout whose
+    // methods return itself is unrolled, so it is hashed instead of hex-encoded.
+    struct Fnv(u64, u64);
+    impl Write for Fnv {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            for byte in text.bytes() {
+                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                self.1 =
+                    (self.1 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3) ^ (self.1 >> 29);
+            }
+            Ok(())
+        }
+    }
     // The token passes through a static C string ABI. Hex encoding avoids a
     // user property name containing NUL truncating the trusted layout test.
     let mut token = String::new();
     for (name, ty) in fields {
-        let type_name = format!("{ty:?}");
+        let mut hash = Fnv(0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4);
+        let _ = write!(hash, "{ty:?}");
+        let type_name = format!("h{:016x}{:016x}", hash.0, hash.1);
         for part in [name.as_bytes(), type_name.as_bytes()] {
-            token.push_str(&format!("{}:", part.len()));
+            let _ = write!(token, "{}:", part.len());
             for byte in part {
-                token.push_str(&format!("{byte:02x}"));
+                let _ = write!(token, "{byte:02x}");
             }
         }
     }
