@@ -336,6 +336,8 @@ pub(crate) const EXTRAS: &str = r#"
   def(AP, Symbol.iterator, AP.values);
   var origValues = AP.values, origNext = iterProto('Array Iterator').next;
   // whether an array may be read directly: its iteration protocol is unmodified (collections.rs array_iter_intact)
+  // the originals, for the native fast check (collections.rs array_iter_intact)
+  def(globalThis, '__thaw_array_iter_orig', [origValues, origNext, iterProto('Array Iterator')]);
   def(globalThis, '__thaw_array_iter_intact', function () {
     return AP[Symbol.iterator] === origValues && iterProto('Array Iterator').next === origNext;
   });

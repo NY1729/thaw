@@ -14,6 +14,26 @@ pub fn lower_using(source: &str, module: &mut Module) {
     module.visit_mut_with(&mut Lower { next: 0 });
 }
 
+/// Whether `module` calls `super(...)` outside every nested non-arrow function and class (an early error in eval code
+/// unless the caller is a derived constructor).
+pub fn has_super_call(module: &Module) -> bool {
+    struct Find(bool);
+    impl swc_ecma_visit::Visit for Find {
+        fn visit_call_expr(&mut self, c: &CallExpr) {
+            if matches!(c.callee, Callee::Super(_)) {
+                self.0 = true;
+            }
+            swc_ecma_visit::VisitWith::visit_children_with(c, self);
+        }
+        fn visit_function(&mut self, _: &Function) {}
+        fn visit_class(&mut self, _: &Class) {}
+    }
+    use swc_ecma_visit::VisitWith;
+    let mut f = Find(false);
+    module.visit_with(&mut f);
+    f.0
+}
+
 struct Lower {
     next: usize,
 }
