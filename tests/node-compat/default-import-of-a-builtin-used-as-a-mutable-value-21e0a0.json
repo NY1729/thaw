@@ -1,0 +1,5 @@
+{
+  "name": "default import of a builtin used as a mutable value",
+  "expect": "matched",
+  "source": "import fs from 'node:fs';\nfunction main(): void {\n  const o: any = fs;\n  o.marker = 5;\n  console.log(typeof o.existsSync, (fs as any).marker, fs.existsSync('/'));\n}\n"
+}
