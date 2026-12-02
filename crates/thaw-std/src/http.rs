@@ -941,7 +941,7 @@ impl RequestContext {
                 std::ptr::null_mut(),
             ),
             end_bytes: NativeClosure::new(
-                response_end_bytes as *const c_void,
+                response_end_bytes_this as *const c_void,
                 std::ptr::null_mut(),
             ),
             _raw_body: body.to_vec(),
@@ -973,11 +973,11 @@ impl RequestContext {
                 std::ptr::null_mut(),
             ),
             res_write_head: NativeClosure::new(
-                response_write_head as *const c_void,
+                response_write_head_this as *const c_void,
                 std::ptr::null_mut(),
             ),
             res_write_head_dynamic: NativeClosure::new(
-                response_write_head_dynamic as *const c_void,
+                response_write_head_dynamic_this as *const c_void,
                 std::ptr::null_mut(),
             ),
             res_flush_headers: NativeClosure::new(
@@ -1031,9 +1031,9 @@ impl RequestContext {
                 std::ptr::null_mut(),
             ),
             write: NativeClosure::new(response_write as *const c_void, std::ptr::null_mut()),
-            end: NativeClosure::new(response_end as *const c_void, std::ptr::null_mut()),
+            end: NativeClosure::new(response_end_this as *const c_void, std::ptr::null_mut()),
             end_encoded: NativeClosure::new(
-                response_end_encoded as *const c_void,
+                response_end_encoded_this as *const c_void,
                 std::ptr::null_mut(),
             ),
             _method: CString::new(method).unwrap_or_default(),
@@ -1622,6 +1622,54 @@ unsafe fn response_record(environment: *const c_void) -> *const c_void {
 unsafe fn request_context(environment: *const c_void) -> &'static mut RequestContext {
     let closure = &*(environment as *const NativeClosure);
     &mut *(closure.context as *mut RequestContext)
+}
+
+/// The `ServerResponse` members Node defines as returning the response (`end`, `writeHead`,
+/// `prependListener`, ...): the plain closures above keep their status result for internal callers; these
+/// are the ones the response record exposes.
+unsafe extern "C" fn response_end_this(
+    environment: *const c_void,
+    chunk: *const c_char,
+) -> *const c_void {
+    response_end(environment, chunk);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_end_encoded_this(
+    environment: *const c_void,
+    content: *const c_char,
+    encoding: *const c_char,
+) -> *const c_void {
+    response_end_encoded(environment, content, encoding);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_end_bytes_this(
+    environment: *const c_void,
+    chunk: *const u8,
+) -> *const c_void {
+    response_end_bytes(environment, chunk);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_write_head_this(
+    environment: *const c_void,
+    status: f64,
+    message: *const c_char,
+    headers: *const Value,
+) -> *const c_void {
+    response_write_head(environment, status, message, headers);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_write_head_dynamic_this(
+    environment: *const c_void,
+    status: f64,
+    first: *const Value,
+    second: *const Value,
+) -> *const c_void {
+    response_write_head_dynamic(environment, status, first, second);
+    response_record(environment)
 }
 
 /// A response event name Node emits on `ServerResponse` that this runtime can deliver.
@@ -2945,17 +2993,22 @@ unsafe fn arm_socket_timeout(
     (object, connection)
 }
 
-unsafe extern "C" fn socket_set_timeout(environment: *const c_void, ms: f64) -> bool {
-    let (_, _) = arm_socket_timeout(environment, ms);
-    true
+/// Node's `socket.setTimeout` / `destroy` return the socket: the record this closure belongs to.
+unsafe fn socket_record(object: *const SocketObject) -> *const c_void {
+    std::ptr::addr_of!((*object).record).cast()
+}
+
+unsafe extern "C" fn socket_set_timeout(environment: *const c_void, ms: f64) -> *const c_void {
+    let (object, _) = arm_socket_timeout(environment, ms);
+    socket_record(object)
 }
 
 unsafe extern "C" fn socket_set_timeout_with_callback(
     environment: *const c_void,
     ms: f64,
     callback: *const c_void,
-) -> bool {
-    let (_, connection) = arm_socket_timeout(environment, ms);
+) -> *const c_void {
+    let (object, connection) = arm_socket_timeout(environment, ms);
     if let Some(connection) = connection {
         if !callback.is_null() {
             connection
@@ -2963,15 +3016,15 @@ unsafe extern "C" fn socket_set_timeout_with_callback(
                 .push(RequestListener::new(callback as usize));
         }
     }
-    true
+    socket_record(object)
 }
 
-unsafe extern "C" fn socket_destroy(environment: *const c_void) -> bool {
-    let (_, connection) = socket_connection(environment);
+unsafe extern "C" fn socket_destroy(environment: *const c_void) -> *const c_void {
+    let (object, connection) = socket_connection(environment);
     if let Some(connection) = connection {
         mark_client_gone(connection);
     }
-    true
+    socket_record(object)
 }
 
 /// Node answers a stalled request head/body (headersTimeout/requestTimeout) with a 408 before closing;
