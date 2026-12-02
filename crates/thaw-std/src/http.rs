@@ -351,6 +351,9 @@ fn http_date_at(secs: i64) -> String {
 }
 
 /// Node's header order: caller headers, `Date`, `Connection`, `Keep-Alive`, then the body framing.
+/// Marks `response.removeHeader('connection')`: the head then carries no `Connection` line at all.
+const OMIT_CONNECTION: &str = "\u{1}omit-connection";
+
 fn render_head(
     status: u16,
     reason: Option<&str>,
@@ -365,6 +368,9 @@ fn render_head(
         reason.replace(['\r', '\n'], "")
     );
     for (name, value) in headers {
+        if name == OMIT_CONNECTION {
+            continue;
+        }
         head.push_str(&name.replace(['\r', '\n'], ""));
         head.push_str(": ");
         head.push_str(&value.replace(['\r', '\n'], ""));
@@ -376,11 +382,23 @@ fn render_head(
     {
         head.push_str(&format!("Date: {}\r\n", http_date()));
     }
-    head.push_str(if keep_alive {
-        "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n"
+    let user_connection = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Connection"))
+        .map(|(_, value)| value.to_ascii_lowercase());
+    if headers.iter().any(|(name, _)| name == OMIT_CONNECTION) && user_connection.is_none() {
+        // removed by the handler: no `Connection` line, the connection persists as the request dictates
+    } else if let Some(value) = user_connection {
+        if value.contains("keep-alive") {
+            head.push_str("Keep-Alive: timeout=5\r\n");
+        }
     } else {
-        "Connection: close\r\n"
-    });
+        head.push_str(if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n"
+        } else {
+            "Connection: close\r\n"
+        });
+    }
     head.push_str(framing);
     head.push_str("\r\n");
     head
@@ -1521,7 +1539,7 @@ fn sync_request_body_buffer(connection: &mut ConnectionState, context: &mut Requ
                     context.abandoned = true;
                     if connection.response.is_empty() && !context.headers_sent {
                         if let Some(stream) = connection.stream.as_mut() {
-                            let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest));
+                            let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest { code: "HPE_INVALID_CONSTANT", at: 0 }));
                         }
                     }
                     mark_client_gone(connection);
@@ -1916,6 +1934,9 @@ unsafe extern "C" fn response_set_header(
 }
 
 fn set_response_header(context: &mut RequestContext, name: String, values: Vec<String>) {
+    if name.eq_ignore_ascii_case("connection") {
+        context.state.headers.retain(|(existing, _)| existing != OMIT_CONNECTION);
+    }
     context
         .state
         .headers
@@ -1948,6 +1969,9 @@ unsafe extern "C" fn response_get_header(
 fn response_header_groups(context: &RequestContext) -> Vec<(String, Vec<String>)> {
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for (name, value) in &context.state.headers {
+        if name == OMIT_CONNECTION {
+            continue;
+        }
         let lower = name.to_ascii_lowercase();
         match groups.iter_mut().find(|(key, _)| *key == lower) {
             Some((_, values)) => values.push(value.clone()),
@@ -1992,6 +2016,9 @@ unsafe extern "C" fn response_remove_header(
         .state
         .headers
         .retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+    if name.eq_ignore_ascii_case("connection") {
+        context.state.headers.push((OMIT_CONNECTION.to_string(), String::new()));
+    }
     true
 }
 
@@ -3277,6 +3304,11 @@ fn unframed_body(http10: bool, headers: &[(String, String)]) -> bool {
 }
 
 fn http10_keep_alive(connection: &mut ConnectionState, headers: &[(String, String)]) {
+    if headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("Connection") && value.to_ascii_lowercase().contains("close")
+    }) {
+        connection.keep_alive = false;
+    }
     if connection.http10
         && !headers
             .iter()
@@ -3446,13 +3478,25 @@ fn parse_head(head: &[u8]) -> (String, String, bool, BodyPlan, Vec<(String, Stri
 #[derive(Debug, PartialEq)]
 enum Reject {
     /// `400 Bad Request` + `Connection: close` (an llhttp `HPE_*` error).
-    BadRequest,
+    BadRequest {
+        /// llhttp's `HPE_*` name, as `err.code` on a `clientError`.
+        code: &'static str,
+        /// Offset of the byte llhttp stopped at (`err.bytesParsed`).
+        at: usize,
+    },
     /// `431 Request Header Fields Too Large` (`HPE_HEADER_OVERFLOW`).
     HeaderTooLarge,
     /// An HTTP/1.1 request without `Host`.
     MissingHost,
     /// `CONNECT` without a `connect` listener: Node closes the socket without a response.
     CloseSilently,
+}
+
+/// How many leading bytes of `token` some known method still starts with (where llhttp's method parser fails).
+fn method_prefix_len(token: &[u8]) -> usize {
+    (1..=token.len())
+        .take_while(|&length| KNOWN_METHODS.iter().any(|known| known.as_bytes().starts_with(&token[..length])))
+        .count()
 }
 
 const KNOWN_METHODS: &[&str] = &[
@@ -3521,7 +3565,10 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
             return Err(Reject::HeaderTooLarge);
         }
         if newline == 0 || buffer[start + newline - 1] != b'\r' {
-            return Err(Reject::BadRequest);
+            return Err(Reject::BadRequest {
+                code: if first { "HPE_INVALID_VERSION" } else { "HPE_CR_EXPECTED" },
+                at: start + newline,
+            });
         }
         let line = &buffer[start..start + newline - 1];
         start = end;
@@ -3531,23 +3578,39 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
             let (Some(method), Some(target), Some(version), None) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
             else {
-                return Err(Reject::BadRequest);
+                // llhttp stops at the first byte that no known method continues; a complete token
+                // that is not followed by a well-formed target/version fails later.
+                let token = line.split(|&byte| byte == b' ').next().unwrap_or(&[]);
+                let at = method_prefix_len(token);
+                return Err(Reject::BadRequest {
+                    code: if at < token.len() || !KNOWN_METHODS.iter().any(|known| known.as_bytes() == token) {
+                        "HPE_INVALID_METHOD"
+                    } else {
+                        "HPE_INVALID_VERSION"
+                    },
+                    at: if at < token.len() { at } else { line.len() },
+                });
             };
-            let method = std::str::from_utf8(method).map_err(|_| Reject::BadRequest)?;
-            if !KNOWN_METHODS.contains(&method)
-                || target.is_empty()
-                || target.iter().any(|&byte| byte <= b' ' || byte == 0x7f)
-                || !(version == b"HTTP/1.1" || version == b"HTTP/1.0")
-            {
-                return Err(Reject::BadRequest);
+            let method = std::str::from_utf8(method).unwrap_or("");
+            if !KNOWN_METHODS.contains(&method) {
+                return Err(Reject::BadRequest { code: "HPE_INVALID_METHOD", at: method_prefix_len(method.as_bytes()) });
+            }
+            if target.is_empty() || target.iter().any(|&byte| byte <= b' ' || byte == 0x7f) {
+                return Err(Reject::BadRequest { code: "HPE_INVALID_URL", at: method.len() + 1 });
+            }
+            if !(version == b"HTTP/1.1" || version == b"HTTP/1.0") {
+                return Err(Reject::BadRequest { code: "HPE_INVALID_VERSION", at: method.len() + target.len() + 2 });
             }
             http11 = version == b"HTTP/1.1";
             connect = method == "CONNECT";
             continue;
         }
         if line.is_empty() {
-            if content_lengths > 1 || (has_te && (content_lengths > 0 || !te_chunked_last)) {
-                return Err(Reject::BadRequest);
+            if content_lengths > 1 || (has_te && content_lengths > 0) {
+                return Err(Reject::BadRequest { code: "HPE_UNEXPECTED_CONTENT_LENGTH", at: start });
+            }
+            if has_te && !te_chunked_last {
+                return Err(Reject::BadRequest { code: "HPE_INVALID_TRANSFER_ENCODING", at: start });
             }
             if http11 && !has_host {
                 return Err(Reject::MissingHost);
@@ -3557,21 +3620,23 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
             }
             return Ok(Some(start));
         }
+        let line_start = end - newline - 1;
+        let token_error = |at: usize| Reject::BadRequest { code: "HPE_INVALID_HEADER_TOKEN", at };
         if line[0] == b' ' || line[0] == b'\t' {
-            return Err(Reject::BadRequest);
+            return Err(token_error(line_start));
         }
         let Some(colon) = line.iter().position(|&byte| byte == b':') else {
-            return Err(Reject::BadRequest);
+            return Err(token_error(line_start + line.len()));
         };
         let (name, value) = (&line[..colon], &line[colon + 1..]);
         if name.is_empty() || !name.iter().all(|&byte| is_token_byte(byte)) {
-            return Err(Reject::BadRequest);
+            return Err(token_error(line_start + name.iter().position(|&byte| !is_token_byte(byte)).unwrap_or(0)));
         }
         if value
             .iter()
             .any(|&byte| (byte < b' ' && byte != b'\t') || byte == 0x7f)
         {
-            return Err(Reject::BadRequest);
+            return Err(token_error(line_start + colon + 1));
         }
         let name = String::from_utf8_lossy(name).to_ascii_lowercase();
         let value = String::from_utf8_lossy(value)
@@ -3581,7 +3646,7 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
             "content-length" => {
                 content_lengths += 1;
                 if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(Reject::BadRequest);
+                    return Err(Reject::BadRequest { code: "HPE_INVALID_CONTENT_LENGTH", at: line_start + colon + 1 });
                 }
             }
             "transfer-encoding" => {
@@ -3601,7 +3666,7 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
 fn rejection_bytes(reject: &Reject) -> Vec<u8> {
     match reject {
         Reject::CloseSilently => Vec::new(),
-        Reject::BadRequest => b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".to_vec(),
+        Reject::BadRequest { .. } => b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".to_vec(),
         Reject::HeaderTooLarge => {
             b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n".to_vec()
         }
@@ -3615,6 +3680,16 @@ fn rejection_bytes(reject: &Reject) -> Vec<u8> {
 
 /// Answers a refused head and closes: nothing reaches the handler.
 fn reject_request(connection: &mut ConnectionState, reject: &Reject) -> Option<bool> {
+    let (code, at) = match reject {
+        Reject::BadRequest { code, at } => (Some(*code), *at),
+        Reject::HeaderTooLarge => (Some("HPE_HEADER_OVERFLOW"), connection.request.len()),
+        _ => (None, 0),
+    };
+    if let Some(code) = code {
+        if hand_over_client_error(connection, code, at) {
+            return Some(false);
+        }
+    }
     connection.response = rejection_bytes(reject);
     connection.written = 0;
     connection.keep_alive = false;
@@ -3844,7 +3919,7 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
                 // Node answers only after parsing the bytes that follow a `Connection: close` request, so a
                 // response finished from an `end` listener loses to the parser error.
                 if let Some(stream) = connection.stream.as_mut() {
-                    let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest));
+                    let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest { code: "HPE_INVALID_CONSTANT", at: 0 }));
                 }
                 finish_connection(connection);
                 return false;
@@ -3858,7 +3933,7 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
             if !connection.keep_alive && request_has_leftover(connection) {
                 // The handler is still running, so Node's parser error wins: 400 and the handler's response is dropped.
                 if let Some(stream) = connection.stream.as_mut() {
-                    let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest));
+                    let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest { code: "HPE_INVALID_CONSTANT", at: 0 }));
                 }
                 connection.response_ctx = context;
                 finish_connection(connection);
@@ -4095,6 +4170,7 @@ struct Server {
     on: *const NativeClosure,
     on_error: *const NativeClosure,
     on_upgrade: *const NativeClosure,
+    on_client_error: *const NativeClosure,
     set_should_upgrade: *const NativeClosure,
     listen_with_host_callback: *const NativeClosure,
     address: *const NativeClosure,
@@ -4468,6 +4544,10 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         server_on_upgrade as *const c_void,
         state.cast(),
     )));
+    let on_client_error = Box::into_raw(Box::new(NativeClosure::new(
+        server_on_client_error as *const c_void,
+        state.cast(),
+    )));
     let set_should_upgrade = Box::into_raw(Box::new(NativeClosure::new(
         server_set_should_upgrade as *const c_void,
         state.cast(),
@@ -4499,6 +4579,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         on,
         on_error,
         on_upgrade,
+        on_client_error,
         set_should_upgrade,
         listen_with_host_callback,
         address,
@@ -4527,6 +4608,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         on,
         on_error,
         on_upgrade,
+        on_client_error,
         set_should_upgrade,
         listen_with_host_callback,
         address,
@@ -4562,8 +4644,9 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
 /// `shouldUpgradeCallback` of each server created with an options object, keyed by `ServerState` address.
 // ponytail: side tables so `ServerState` (built in many tests) keeps its shape.
 static SHOULD_UPGRADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-/// `(ServerState address, is_connect_event, callback)` for `server.on('upgrade' | 'connect', cb)`.
-static UPGRADE_LISTENERS: Mutex<Vec<(usize, bool, usize)>> = Mutex::new(Vec::new());
+/// `(ServerState address, kind, callback)` for `server.on('upgrade' | 'connect' | 'clientError', cb)`;
+/// kind is 0 for upgrade, 1 for connect, 2 for clientError.
+static UPGRADE_LISTENERS: Mutex<Vec<(usize, u8, usize)>> = Mutex::new(Vec::new());
 
 /// `http.createServer({ shouldUpgradeCallback }, listener)` lowers to `createServer(listener).__thaw_setShouldUpgrade(cb)`.
 unsafe extern "C" fn server_set_should_upgrade(
@@ -4588,12 +4671,80 @@ unsafe extern "C" fn server_on_upgrade(
 ) -> *const c_void {
     let closure = &*(environment as *const NativeClosure);
     let state = &*(closure.context as *const ServerState);
-    let connect = string_from_ptr(event) == "connect";
+    let kind = u8::from(string_from_ptr(event) == "connect");
     thaw_arena::replace_reference(closure.context as usize, 0, callback as usize);
     if let Ok(mut table) = UPGRADE_LISTENERS.lock() {
-        table.push((closure.context as usize, connect, callback as usize));
+        table.push((closure.context as usize, kind, callback as usize));
     }
     server_record(state)
+}
+
+unsafe extern "C" fn server_on_client_error(
+    environment: *const c_void,
+    _event: *const c_char,
+    callback: *const c_void,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    thaw_arena::replace_reference(closure.context as usize, 0, callback as usize);
+    if let Ok(mut table) = UPGRADE_LISTENERS.lock() {
+        table.push((closure.context as usize, 2, callback as usize));
+    }
+    server_record(state)
+}
+
+/// llhttp's message for an `HPE_*` code (`err.message` is `Parse Error: <reason>`).
+fn parse_error_reason(code: &str) -> &'static str {
+    match code {
+        "HPE_INVALID_METHOD" => "Invalid method encountered",
+        "HPE_INVALID_URL" => "Invalid URL",
+        "HPE_INVALID_VERSION" => "Invalid HTTP version",
+        "HPE_CR_EXPECTED" => "Missing expected CR after header value",
+        "HPE_INVALID_HEADER_TOKEN" => "Invalid header token",
+        "HPE_UNEXPECTED_CONTENT_LENGTH" => "Content-Length can't be present with Transfer-Encoding",
+        "HPE_INVALID_TRANSFER_ENCODING" => "Request has invalid `Transfer-Encoding`",
+        "HPE_INVALID_CONTENT_LENGTH" => "Invalid character in Content-Length",
+        "HPE_HEADER_OVERFLOW" => "Header overflow",
+        _ => "Invalid constant string",
+    }
+}
+
+/// A refused head with a `clientError` listener: the socket and what was read go to the listener
+/// (`(info JSON, fd)`; thaw-js turns them into `(err, socket)`) instead of Node's default 400.
+fn hand_over_client_error(connection: &mut ConnectionState, code: &str, at: usize) -> bool {
+    let state_key = connection.server as usize;
+    let listeners: Vec<usize> = match UPGRADE_LISTENERS.lock() {
+        Ok(table) => table
+            .iter()
+            .filter(|(state, kind, _)| *state == state_key && *kind == 2)
+            .map(|(_, _, callback)| *callback)
+            .collect(),
+        Err(_) => return false,
+    };
+    if listeners.is_empty() {
+        return false;
+    }
+    let raw: String = connection.request.iter().map(|byte| format!("{byte:02x}")).collect();
+    let info = format!(
+        "{{\"code\":\"{code}\",\"reason\":\"{reason}\",\"bytesParsed\":{at},\"raw\":\"{raw}\"}}",
+        reason = parse_error_reason(code)
+    );
+    let Some(stream) = connection.stream.take() else {
+        return false;
+    };
+    let fd = std::os::fd::IntoRawFd::into_raw_fd(stream);
+    finish_connection(connection);
+    type Listener = unsafe extern "C" fn(*const c_void, *const c_char, f64);
+    for callback in listeners {
+        let info = thaw_arena::owned_string(&info).cast_const();
+        unsafe {
+            let code = *(callback as *const *const c_void);
+            let listener: Listener = std::mem::transmute(code);
+            listener(callback as *const c_void, info, f64::from(fd));
+            thaw_runtime_callback_exception_check();
+        }
+    }
+    true
 }
 
 /// An `Upgrade` request (or `CONNECT`) with a listener (and an accepting `shouldUpgradeCallback`):
@@ -4620,7 +4771,7 @@ fn try_handover_upgrade(connection_ptr: *mut ConnectionState) -> Option<bool> {
         .lock()
         .ok()?
         .iter()
-        .filter(|(state, is_connect, _)| *state == state_key && *is_connect == connect)
+        .filter(|(state, kind, _)| *state == state_key && (*kind == 1) == connect && *kind != 2)
         .map(|(_, _, callback)| *callback)
         .collect();
     let should_upgrade = if connect {
@@ -5858,7 +6009,7 @@ mod tests {
             "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
             "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity\r\n\r\n",
         ] {
-            assert_eq!(ok(bad), Err(Reject::BadRequest), "{bad:?}");
+            assert!(matches!(ok(bad), Err(Reject::BadRequest { .. })), "{bad:?}");
         }
         assert_eq!(ok("GET / HTTP/1.1\r\n\r\n"), Err(Reject::MissingHost));
         assert_eq!(ok("GET / HTTP/1.0\r\n\r\n"), Ok(Some(18)));

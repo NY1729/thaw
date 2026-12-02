@@ -433,6 +433,7 @@ const DYNAMIC_HELPERS: &str = r#"
   put('__thaw_strict_equal_bigint_dynamic', function (digits, v) { return typeof v === 'bigint' && v === BigInt(digits); });
   put('__thaw_native_loose_equal', function (l, r, lk, rk) { return (lk === 1 ? BigInt(l) : l) == (rk === 1 ? BigInt(r) : r); });
   put('__thaw_instanceof_dynamic_value', function (v, target) { return typeof target === 'function' ? v instanceof target : false; });
+  put('__thaw_adopt_client_error', function (info) { var parsed = JSON.parse(info), error = new Error('Parse Error: ' + parsed.reason); error.bytesParsed = parsed.bytesParsed; error.code = parsed.code; error.reason = parsed.reason; error.rawPacket = Buffer.from(parsed.raw, 'hex'); return error; });
   put('__thaw_instanceof_dynamic_value_by_name', function (name, v) { var c = globalThis[name]; return typeof c === 'function' && v instanceof c; });
 })();
 "#;

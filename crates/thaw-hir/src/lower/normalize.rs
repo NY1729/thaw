@@ -3414,14 +3414,20 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
             type_args: None,
         })
     }
-    fn wrap(callback: Expr, span: swc_common::Span) -> Option<Box<Expr>> {
+    /// `client_error`: the listener is `(err, socket)` fed `(info, fd)`; otherwise `(request, socket, head)` fed `(request, fd, head hex)`.
+    fn wrap(callback: Expr, span: swc_common::Span, client_error: bool) -> Option<Box<Expr>> {
+        let slots: &[(usize, &str, &str)] = if client_error {
+            &[(0, "__thaw_adopt_client_error", "__thaw_info"), (1, "__thaw_adopt_socket", "__thaw_fd")]
+        } else {
+            &[(1, "__thaw_adopt_socket", "__thaw_fd"), (2, "__thaw_adopt_head", "__thaw_head")]
+        };
         match callback {
             Expr::Arrow(mut arrow) => {
-                if arrow.is_async || arrow.params.len() < 2 {
+                if arrow.is_async || arrow.params.len() < if client_error { 1 } else { 2 } {
                     return Some(Box::new(Expr::Arrow(arrow)));
                 }
                 let mut stmts = Vec::new();
-                for (index, adopt, raw) in [(1, "__thaw_adopt_socket", "__thaw_fd"), (2, "__thaw_adopt_head", "__thaw_head")] {
+                for &(index, adopt, raw) in slots {
                     if index >= arrow.params.len() {
                         continue;
                     }
@@ -3455,17 +3461,28 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
                     span,
                     ctxt: Default::default(),
                     callee: Callee::Expr(Box::new(Expr::Ident(callee))),
-                    args: vec![
-                        var("__thaw_req"),
-                        ExprOrSpread { spread: None, expr: Box::new(adopt_call(span, "__thaw_adopt_socket", "__thaw_fd")) },
-                        ExprOrSpread { spread: None, expr: Box::new(adopt_call(span, "__thaw_adopt_head", "__thaw_head")) },
-                    ],
+                    args: if client_error {
+                        slots
+                            .iter()
+                            .map(|&(_, adopt, raw)| ExprOrSpread { spread: None, expr: Box::new(adopt_call(span, adopt, raw)) })
+                            .collect()
+                    } else {
+                        vec![
+                            var("__thaw_req"),
+                            ExprOrSpread { spread: None, expr: Box::new(adopt_call(span, "__thaw_adopt_socket", "__thaw_fd")) },
+                            ExprOrSpread { spread: None, expr: Box::new(adopt_call(span, "__thaw_adopt_head", "__thaw_head")) },
+                        ]
+                    },
                     type_args: None,
                 });
                 Some(Box::new(Expr::Arrow(ArrowExpr {
                     span,
                     ctxt: Default::default(),
-                    params: vec![param("__thaw_req"), param("__thaw_fd"), param("__thaw_head")],
+                    params: if client_error {
+                        vec![param("__thaw_info"), param("__thaw_fd")]
+                    } else {
+                        vec![param("__thaw_req"), param("__thaw_fd"), param("__thaw_head")]
+                    },
                     body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody {
                         span,
                         stmts: vec![Stmt::Expr(ExprStmt { span, expr: Box::new(call) })],
@@ -3500,17 +3517,18 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
                 || call.args.len() != 2
                 || call.args.iter().any(|argument| argument.spread.is_some())
                 || !self.is_server(&member.obj)
-                || !matches!(call.args[0].expr.as_ref(), Expr::Lit(Lit::Str(event)) if event.value == *"upgrade" || event.value == *"connect")
+                || !matches!(call.args[0].expr.as_ref(), Expr::Lit(Lit::Str(event)) if event.value == *"upgrade" || event.value == *"connect" || event.value == *"clientError")
             {
                 return;
             }
+            let client_error = matches!(call.args[0].expr.as_ref(), Expr::Lit(Lit::Str(event)) if event.value == *"clientError");
             let span = call.span;
             let placeholder = Box::new(Expr::Lit(Lit::Null(Null { span })));
             let callback = std::mem::replace(&mut call.args[1].expr, placeholder);
-            match wrap(*callback.clone(), span) {
+            match wrap(*callback.clone(), span, client_error) {
                 Some(wrapped) => {
                     call.args[1].expr = wrapped;
-                    prop.sym = "__thaw_onUpgrade".into();
+                    prop.sym = if client_error { "__thaw_onClientError" } else { "__thaw_onUpgrade" }.into();
                 }
                 None => call.args[1].expr = callback,
             }

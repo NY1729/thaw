@@ -3450,6 +3450,7 @@ impl<'a> FnLowerer<'a> {
                 | "clearImmediate"
                 | "__thaw_adopt_socket"
                 | "__thaw_adopt_head"
+                | "__thaw_adopt_client_error"
         ) && !self.scope.contains_key(&callee_name)
             && !self.signatures.contains_key(&callee_name)
         {
@@ -3484,7 +3485,7 @@ impl<'a> FnLowerer<'a> {
                         Box::new(HirExpr::Var("getDynamicValue".into())),
                         vec![HirExpr::Lit(HirLit::Str(if callee_name == "__thaw_adopt_socket" {
                             // the socket must come from the user-visible `node:net` realm (`instanceof net.Socket`)
-                            "node:net::__thaw_adopt_socket".to_string()
+                            format!("node:net::{callee_name}")
                         } else {
                             callee_name
                         }))],

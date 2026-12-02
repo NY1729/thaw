@@ -1,0 +1,5 @@
+{
+  "name": "http server clientError listener gets the parse error and the socket",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nimport * as net from 'node:net';\nfunction main(): void {\n  const server = http.createServer((req: any, res: any): void => { res.end(); });\n  server.on('clientError', (err: any, socket: any): void => {\n    console.log(err instanceof Error, err.code, err.bytesParsed, err.message, JSON.stringify(err.rawPacket.toString()), socket instanceof net.Socket);\n    socket.end('HTTP/1.1 400 Bad Request\\r\\n\\r\\n');\n    server.close();\n  });\n  server.listen(0, (): void => {\n    http.get({ port: (server.address() as any).port, path: '/' }, (res: any): void => {\n      console.log('status', res.statusCode);\n      res.resume();\n      res.once('end', (): void => {\n        const client = net.connect((server.address() as any).port);\n        client.end('Oopsie-doopsie\\r\\n');\n        let chunks = '';\n        client.on('data', (chunk: any): void => { chunks += chunk; });\n        client.once('end', (): void => { console.log(JSON.stringify(chunks)); });\n      });\n    });\n  });\n}\n"
+}
