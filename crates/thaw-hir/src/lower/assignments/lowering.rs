@@ -261,7 +261,7 @@ impl<'a> FnLowerer<'a> {
         };
         let result = match target {
             Target::Index(array, index)
-                if self.infer_expr_type_inner(&array)? == HirType::Bytes =>
+                if self.infer_expr_type_inner(&array)?.is_bytes() =>
             {
                 self.lower_bytes_index_write(array, *index, value)?
             }
@@ -280,7 +280,7 @@ impl<'a> FnLowerer<'a> {
     /// A temp that re-binds an index-assignment receiver must stay `Bytes`
     /// so the write still routes through `lower_bytes_index_write`.
     fn keep_bytes_type(&mut self, array: &HirExpr, erased: HirType) -> Result<HirType, String> {
-        Ok(if self.infer_expr_type_inner(array)? == HirType::Bytes {
+        Ok(if self.infer_expr_type_inner(array)?.is_bytes() {
             HirType::Bytes
         } else {
             erased

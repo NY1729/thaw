@@ -303,7 +303,7 @@ impl<'a> FnLowerer<'a> {
                     // (a plain array uses `===` / a loop). Both sides are
                     // read as raw byte arrays in the runtime.
                     let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
-                    if self.infer_expr_type_inner(&receiver)? != HirType::Bytes {
+                    if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
                         return Err(
                             "`.equals()` is only supported on a Buffer / Uint8Array".into(),
                         );
@@ -373,7 +373,7 @@ impl<'a> FnLowerer<'a> {
                     // arguments, then joins with ",": `arr.map(x => x.toLocaleString(..)).join(",")`.
                     // `infer_expr_type` normalizes `Bytes` to `Array(F64)`, so a
                     // Buffer must be excluded here (it falls through to the utf8 decode).
-                    let is_bytes = self.infer_expr_type_inner(&receiver)? == HirType::Bytes;
+                    let is_bytes = self.infer_expr_type_inner(&receiver)?.is_bytes();
                     if let HirType::Array(element) = &receiver_type {
                         if !is_bytes && (matches!(element.as_ref(), HirType::F64) || **element == date_object_type()) {
                             use swc_common::DUMMY_SP;
@@ -455,7 +455,7 @@ impl<'a> FnLowerer<'a> {
                     // `utf8`) instead of comma-joining like a plain number
                     // array. `infer_expr_type` normalizes `Bytes` away, so
                     // ask for the un-normalized receiver type.
-                    if self.infer_expr_type_inner(&receiver)? == HirType::Bytes {
+                    if self.infer_expr_type_inner(&receiver)?.is_bytes() {
                         // `buf.toString(encoding, start, end)`: decode only the
                         // `[start, end)` byte range (copied out first).
                         if call.args.len() >= 2 && call.args.iter().all(|argument| argument.spread.is_none()) {

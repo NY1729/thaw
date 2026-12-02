@@ -3859,7 +3859,7 @@ impl<'a> FnLowerer<'a> {
                         if matches!(
                             prop.sym.as_ref(),
                             "byteLength" | "byteOffset" | "buffer" | "maxByteLength" | "resizable" | "detached"
-                        ) && self.infer_expr_type_inner(&obj)? == HirType::Bytes =>
+                        ) && self.infer_expr_type_inner(&obj)?.is_bytes() =>
                     {
                         Ok(if prop.sym == *"byteLength" || prop.sym == *"maxByteLength" {
                             HirExpr::ArrayLen(Box::new(obj))

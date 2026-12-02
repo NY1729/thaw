@@ -88,7 +88,7 @@ impl<'a> FnLowerer<'a> {
             _ => self.lower_expr(expr)?,
         };
         let actual = self.infer_expr_type(&value)?;
-        let is_bytes = self.infer_expr_type_inner(&value)? == HirType::Bytes;
+        let is_bytes = self.infer_expr_type_inner(&value)?.is_bytes();
         // Timer records retain their JS arguments after this call returns. Send native
         // collections through their existing owner-backed views instead of JSON snapshots.
         let view = if is_bytes {
@@ -165,7 +165,7 @@ impl<'a> FnLowerer<'a> {
         let mut bytes_bindings = HashSet::new();
         for (name, ty, source) in bindings {
             if matches!(ty, HirType::Array(element) if **element == HirType::F64)
-                && self.infer_expr_type_inner(source).is_ok_and(|inner| inner == HirType::Bytes)
+                && self.infer_expr_type_inner(source).is_ok_and(|inner| inner.is_bytes())
             {
                 self.scope.insert(name.clone(), HirType::Bytes);
                 bytes_bindings.insert(name.clone());
