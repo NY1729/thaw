@@ -1773,6 +1773,8 @@ pub struct Interp {
     eval_rhs: FxMap<(u32, u32), bool>,
     /// By function position: an object-literal method whose body reaches `super`.
     pub(crate) uses_super: FxMap<(u32, u32), bool>,
+    /// By the position of a statement list's first `let`/`const`/class: the names to put in their TDZ.
+    tdz_names: FxMap<(u32, u32), Rc<[Rc<str>]>>,
     /// Shared `Rc<str>` for every name declared by `let`/`const`/class/hoisted function/catch/destructuring,
     /// so re-executing a declaration reuses one allocation. Per Interp: never shared across threads.
     // ponytail: grows with distinct declared names; eval-generated names are unbounded, cap it if that shows.
@@ -1979,6 +1981,7 @@ impl Interp {
             loop_captures: FxMap::default(),
             eval_rhs: FxMap::default(),
             uses_super: FxMap::default(),
+            tdz_names: FxMap::default(),
             names: Default::default(),
             run_id: 0,
             native_bundles: 0,
@@ -4448,21 +4451,31 @@ impl Interp {
                 let g = self.global_object.clone();
                 return self.refuse_write(strict, &g, name, Refusal::GetterOnly);
             }
+            // `Some(None)`: the binding is in its temporal dead zone
             let outcome = s.vars.borrow_mut().get_mut(name).map(|b| {
+                if matches!(b.value, Value::Hole) {
+                    return None;
+                }
                 if b.mutable {
                     b.value = value.clone();
                 }
-                b.mutable
+                Some(b.mutable)
             });
             match outcome {
-                Some(true) => {
+                Some(Some(true)) => {
                     if std::ptr::eq(s, &*self.global) {
                         self.publish_global(name);
                     }
                     return Ok(());
                 }
-                Some(false) => {
+                Some(Some(false)) => {
                     return self.throw_error("TypeError", "Assignment to constant variable.")
+                }
+                Some(None) => {
+                    return self.throw_error(
+                        "ReferenceError",
+                        &format!("Cannot access '{name}' before initialization"),
+                    )
                 }
                 None => cur = s.parent.as_deref(),
             }
@@ -4927,6 +4940,7 @@ impl Interp {
             sc.strict.set(true);
             sc
         });
+        self.declare_tdz(stmts, strict.as_ref().unwrap_or(&global));
         match &strict {
             None => self.hoist_functions(stmts, &global)?,
             Some(sc) => {
@@ -5567,7 +5581,53 @@ impl Interp {
         Ok(())
     }
 
+    /// Puts the `let`/`const`/class names of a statement list in their temporal dead zone (`Value::Hole`)
+    /// until the declaration runs.
+    fn declare_tdz(&mut self, stmts: &[a::Stmt], scope: &Rc<Scope>) {
+        let first = stmts.iter().find_map(|s| match s {
+            a::Stmt::Decl(a::Decl::Var(v)) if !matches!(v.kind, a::VarDeclKind::Var) => {
+                Some(v.span.lo.0)
+            }
+            a::Stmt::Decl(a::Decl::Class(c)) => Some(c.class.span.lo.0),
+            _ => None,
+        });
+        let Some(lo) = first else { return };
+        let key = (self.run_id, lo);
+        let names = match self.tdz_names.get(&key) {
+            Some(n) => n.clone(),
+            None => {
+                let n: Rc<[Rc<str>]> = lexical_names(stmts).into();
+                self.tdz_names.insert(key, n.clone());
+                n
+            }
+        };
+        for n in names.iter() {
+            scope.declare_rc(n.clone(), Value::Hole, true);
+        }
+    }
+
+    /// The scope a `for` head's right-hand side (or a lexical `init`) is evaluated in: the head's own
+    /// `let`/`const` names are in their TDZ there.
+    fn head_tdz_scope(&mut self, head: &a::ForHead, scope: &Rc<Scope>) -> Rc<Scope> {
+        let a::ForHead::VarDecl(v) = head else {
+            return scope.clone();
+        };
+        if matches!(v.kind, a::VarDeclKind::Var) {
+            return scope.clone();
+        }
+        let tdz = Scope::new(Some(scope.clone()));
+        let mut names = Vec::new();
+        for d in &v.decls {
+            compile::pat_names(&d.name, &mut names);
+        }
+        for n in names {
+            tdz.declare_rc(self.intern(&n), Value::Hole, true);
+        }
+        tdz
+    }
+
     fn exec_stmts(&mut self, stmts: &[a::Stmt], scope: &Rc<Scope>) -> R<()> {
+        self.declare_tdz(stmts, scope);
         self.hoist_functions(stmts, scope)?;
         for s in stmts {
             self.exec(s, scope)?;
@@ -5589,6 +5649,7 @@ impl Interp {
             return Ok(());
         }
         let inner = Scope::new(Some(scope.clone()));
+        self.declare_tdz(stmts, &inner);
         self.hoist_functions(stmts, &inner)?;
         self.exec_block_stmts(stmts, &inner)
     }
@@ -5857,7 +5918,18 @@ impl Interp {
                 };
                 let mut cur = Scope::new(Some(scope.clone()));
                 match &f.init {
-                    Some(a::VarDeclOrExpr::VarDecl(v)) => self.exec_var(v, &cur)?,
+                    Some(a::VarDeclOrExpr::VarDecl(v)) => {
+                        if !matches!(v.kind, a::VarDeclKind::Var) {
+                            let mut names = Vec::new();
+                            for d in &v.decls {
+                                compile::pat_names(&d.name, &mut names);
+                            }
+                            for n in names {
+                                cur.declare_rc(self.intern(&n), Value::Hole, true);
+                            }
+                        }
+                        self.exec_var(v, &cur)?
+                    }
                     Some(a::VarDeclOrExpr::Expr(e)) => {
                         self.eval(e, &cur)?;
                     }
@@ -5885,7 +5957,8 @@ impl Interp {
                 Ok(())
             }
             a::Stmt::ForOf(f) => {
-                let iterable = self.eval(&f.right, scope)?;
+                let head_scope = self.head_tdz_scope(&f.left, scope);
+                let iterable = self.eval(&f.right, &head_scope)?;
                 if f.is_await {
                     if let Some((iterator, next)) = self.get_async_iterator(&iterable)? {
                         loop {
@@ -5982,7 +6055,8 @@ impl Interp {
                 Ok(())
             }
             a::Stmt::ForIn(f) => {
-                let target = self.eval(&f.right, scope)?;
+                let head_scope = self.head_tdz_scope(&f.left, scope);
+                let target = self.eval(&f.right, &head_scope)?;
                 let keys = self.for_in_keys(&target);
                 for key in keys {
                     self.check_deadline()?;
@@ -6448,11 +6522,11 @@ impl Interp {
             a::PropName::Ident(i) => i.sym.as_ref().into(),
             a::PropName::Str(s) => builtins::wtf8_to_str(&s.value).into(),
             a::PropName::Num(n) => number_to_string(n.value).into(),
+            a::PropName::BigInt(b) => b.value.to_string().into(),
             a::PropName::Computed(c) => {
                 let v = self.eval(&c.expr, scope)?;
                 self.prop_key(&v)?
             }
-            _ => return unsupported("property name"),
         })
     }
 
@@ -6468,7 +6542,17 @@ impl Interp {
                     a::Expr::Ident(i) if scope.in_with => self
                         .with_ref_get(scope, &i.sym)?
                         .map_or(Value::Undefined, |(v, _)| v),
-                    a::Expr::Ident(i) => self.lookup_ident(scope, i).unwrap_or(Value::Undefined),
+                    a::Expr::Ident(i) => match self.lookup_ident(scope, i) {
+                        // a `let`/`const` in its TDZ: `typeof` throws too
+                        Some(Value::Hole) => {
+                            return self.throw_error(
+                                "ReferenceError",
+                                &format!("Cannot access '{}' before initialization", &*i.sym),
+                            )
+                        }
+                        Some(v) => v,
+                        None => Value::Undefined,
+                    },
                     other => self.eval(other, scope)?,
                 };
                 Ok(Value::str(match &v {
@@ -8538,7 +8622,9 @@ fn literal_proto_entry(obj: &Obj, key: &a::PropName, name: &str, v: &Value) -> b
         return false;
     }
     match v {
-        Value::Object(proto) => *obj.proto.borrow_mut() = Some(proto.clone()),
+        Value::Object(proto) if !is_symbol_object(v) => {
+            *obj.proto.borrow_mut() = Some(proto.clone())
+        }
         Value::Null => *obj.proto.borrow_mut() = None,
         _ => {}
     }

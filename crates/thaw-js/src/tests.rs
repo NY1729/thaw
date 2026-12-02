@@ -13632,3 +13632,17 @@ fn for_of_over_a_typed_array_sees_stores() {
         "1,9,3"
     );
 }
+
+#[test]
+fn lexical_bindings_are_in_their_tdz_until_declared() {
+    assert_eq!(
+        one("var r=[]; try{ x=1 }catch(e){r.push(e.name)}; try{ [x]=[1] }catch(e){r.push(e.name)}; \
+             try{ typeof x }catch(e){r.push(e.name)}; { try{ y }catch(e){r.push(e.name)} let y=2 } \
+             try{ for (let z of [z]) ; }catch(e){r.push(e.name)}; let x; console.log(r.join())"),
+        "ReferenceError,ReferenceError,ReferenceError,ReferenceError,ReferenceError"
+    );
+    assert_eq!(
+        one("function f(){ return g() } let v=1; function g(){ return v } console.log(f())"),
+        "1"
+    );
+}
