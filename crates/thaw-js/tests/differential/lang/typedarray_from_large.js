@@ -9,3 +9,6 @@ console.log(Array.from(Int16Array.from(new Uint8Array([5, 6]))));
 const proto = new Uint8Array([7, 8]);
 proto[Symbol.iterator] = function* () { yield 9; };
 console.log(Array.from(Uint8Array.from(proto)));
+class MyArray extends Array {}
+const sub = MyArray.from(Buffer.alloc(300000, 1));
+console.log(sub.length, sub instanceof MyArray, sub[299999], Object.keys(sub).length);
