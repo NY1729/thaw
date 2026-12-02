@@ -62,9 +62,15 @@ impl Interp {
         let proto_parent = match &parent {
             None => Some(self.object_proto.clone()),
             Some(Value::Null) => None,
-            Some(p) if p.is_callable() => match self.get(p, "prototype")? {
-                Value::Object(pp) => Some(pp),
-                _ => None,
+            Some(p) if p.is_constructor() => match self.get(p, "prototype")? {
+                Value::Object(pp) if !is_symbol_object(&Value::Object(pp.clone())) => Some(pp),
+                Value::Null => None,
+                _ => {
+                    return self.throw_error(
+                        "TypeError",
+                        "Class extends value does not have valid prototype property",
+                    )
+                }
             },
             Some(_) => {
                 return self.throw_error(
@@ -196,6 +202,13 @@ impl Interp {
                         proto_scope.clone()
                     };
                     let key = self.prop_name(&cm.key, &mscope)?;
+                    // the constructor's `prototype` is non-configurable: DefinePropertyOrThrow refuses a static one
+                    if cm.is_static && &*key == "prototype" {
+                        return self.throw_error(
+                            "TypeError",
+                            "Classes may not have a static property named 'prototype'",
+                        );
+                    }
                     let fname = self.fn_name_of_key(&key);
                     let shown: Rc<str> = match cm.kind {
                         a::MethodKind::Getter => format!("get {fname}").into(),
