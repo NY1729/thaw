@@ -75,3 +75,34 @@ console.log(p[s](2, { breakLength: 80 }));"#),
         .join("|")
     );
 }
+
+#[test]
+fn search_params_brand_checks_run_before_argument_checks() {
+    assert_eq!(
+        one(r#"
+var sp = new URLSearchParams();
+var it = sp.keys();
+var out = [];
+function t(f) { try { f(); out.push('no throw'); } catch (e) { out.push(e.code + ':' + e.message); } }
+t(function () { sp.get.call(undefined); });
+t(function () { sp.get(); });
+t(function () { sp.forEach.call(undefined); });
+t(function () { it.next.call(undefined); });
+t(function () { sp.toString.call({}); });
+out.push(Object.prototype.toString.call(new URL('http://a/')));
+out.push(Object.prototype.toString.call(sp), Object.prototype.toString.call(it));
+console.log(out.join('|'));
+"#),
+        [
+            "ERR_INVALID_THIS:Value of \"this\" must be of type URLSearchParams",
+            "ERR_MISSING_ARGS:The \"name\" argument must be specified",
+            "ERR_INVALID_THIS:Value of \"this\" must be of type URLSearchParams",
+            "ERR_INVALID_THIS:Value of \"this\" must be of type URLSearchParamsIterator",
+            "ERR_INVALID_THIS:Value of \"this\" must be of type URLSearchParams",
+            "[object URL]",
+            "[object URLSearchParams]",
+            "[object URLSearchParams Iterator]",
+        ]
+        .join("|")
+    );
+}
