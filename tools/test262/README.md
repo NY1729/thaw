@@ -42,3 +42,11 @@ Flaky tolerance: `compare.py` re-runs every would-be regression once and drops t
 `.github/workflows/test262.yml`: label `thaw-js-measure` or manual dispatch; one build job, one matrix job per shard,
 a failing shard fails the `ratchet` aggregate job (the required check), details in the job summary. To bump test262, edit `TEST262_COMMIT` and regenerate
 the baseline with `--update-baseline` in the same change.
+
+## intl402 (advisory, `--features intl` build)
+
+`.github/workflows/test262.yml` also has `build-intl` + `ratchet-intl`: a second release build with `--features intl`, run on
+`test/intl402` (`shards-intl.json`) and ratcheted against `baseline-intl.json` / `failing-intl.txt.gz`. It runs only on manual
+dispatch or with the PR label `test262-intl` and is not part of the gating `test262 ratchet` check. Locally:
+`SHARDS_FILE=tools/test262/shards-intl.json bash tools/test262/run-shard.sh intl402 OUT.jsonl 3`, then
+`T262_BASELINE_SUFFIX=-intl python3 -I tools/test262/compare.py OUT.jsonl [--update-baseline]`.

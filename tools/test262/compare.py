@@ -8,8 +8,9 @@ the results are compared, so a shard can be checked on its own. --update-baselin
 import sys, os, json, gzip, subprocess, tempfile, argparse, collections
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BASE = os.path.join(HERE, 'baseline.json')
-FAILING = os.path.join(HERE, 'failing.txt.gz')
+SUF = os.environ.get('T262_BASELINE_SUFFIX', '')  # '-intl': baseline-intl.json / failing-intl.txt.gz (intl build)
+BASE = os.path.join(HERE, f'baseline{SUF}.json')
+FAILING = os.path.join(HERE, f'failing{SUF}.txt.gz')
 BAD = ('fail', 'crash', 'timeout')
 
 

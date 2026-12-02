@@ -1,0 +1,216 @@
+{
+ "areas": {
+  "intl402/Array": {
+   "pass": 1,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/BigInt": {
+   "pass": 9,
+   "fail": 2,
+   "skip": 0
+  },
+  "intl402/Collator": {
+   "pass": 50,
+   "fail": 14,
+   "skip": 1
+  },
+  "intl402/Date": {
+   "pass": 10,
+   "fail": 2,
+   "skip": 0
+  },
+  "intl402/DateTimeFormat": {
+   "pass": 110,
+   "fail": 70,
+   "skip": 66
+  },
+  "intl402/DisplayNames": {
+   "pass": 33,
+   "fail": 23,
+   "skip": 1
+  },
+  "intl402/DurationFormat": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 109
+  },
+  "intl402/FallbackSymbol": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 1
+  },
+  "intl402/Intl": {
+   "pass": 23,
+   "fail": 43,
+   "skip": 0
+  },
+  "intl402/ListFormat": {
+   "pass": 39,
+   "fail": 41,
+   "skip": 1
+  },
+  "intl402/Locale": {
+   "pass": 63,
+   "fail": 126,
+   "skip": 1
+  },
+  "intl402/Number": {
+   "pass": 5,
+   "fail": 2,
+   "skip": 0
+  },
+  "intl402/NumberFormat": {
+   "pass": 139,
+   "fail": 111,
+   "skip": 1
+  },
+  "intl402/PluralRules": {
+   "pass": 38,
+   "fail": 14,
+   "skip": 1
+  },
+  "intl402/RelativeTimeFormat": {
+   "pass": 54,
+   "fail": 25,
+   "skip": 1
+  },
+  "intl402/Segmenter": {
+   "pass": 57,
+   "fail": 20,
+   "skip": 2
+  },
+  "intl402/String": {
+   "pass": 13,
+   "fail": 6,
+   "skip": 0
+  },
+  "intl402/Temporal": {
+   "pass": 0,
+   "fail": 0,
+   "skip": 2040
+  },
+  "intl402/TypedArray": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/constructors-string-and-single-element-array.js": {
+   "pass": 1,
+   "fail": 0,
+   "skip": 0
+  },
+  "intl402/constructors-taint-Object-prototype-2.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/constructors-taint-Object-prototype.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/default-locale-is-canonicalized.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/default-locale-is-supported.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/fallback-locales-are-supported.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/language-tags-canonicalized.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/language-tags-invalid.js": {
+   "pass": 1,
+   "fail": 0,
+   "skip": 0
+  },
+  "intl402/language-tags-valid.js": {
+   "pass": 1,
+   "fail": 0,
+   "skip": 0
+  },
+  "intl402/language-tags-with-underscore.js": {
+   "pass": 1,
+   "fail": 0,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-consistent-with-resolvedOptions.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-default-locale-and-zxx-locale.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-duplicate-elements-removed.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-empty-and-undefined.js": {
+   "pass": 1,
+   "fail": 0,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-locales-arg-coered-to-object.js": {
+   "pass": 1,
+   "fail": 0,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-locales-arg-empty-array.js": {
+   "pass": 1,
+   "fail": 0,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-returned-array-elements-are-not-frozen.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-taint-Array-2.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-taint-Array.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-test-option-localeMatcher.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-throws-if-element-not-string-or-object.js": {
+   "pass": 1,
+   "fail": 0,
+   "skip": 0
+  },
+  "intl402/supportedLocalesOf-unicode-extensions-ignored.js": {
+   "pass": 0,
+   "fail": 1,
+   "skip": 0
+  }
+ },
+ "commit": "e2b437ac833d745b9b0a4f84830d95cc53928794",
+ "test262": "2a1ade303f72d3de80565c921d685222405c32ce",
+ "totals": {
+  "pass": 652,
+  "fail": 517,
+  "skip": 2225
+ }
+}

@@ -113,3 +113,63 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: test "${{ needs.shard.result }}" = success
+
+  # intl402 against the `--features intl` build. Advisory (not part of the gating `test262 ratchet` check) and heavy
+  # (second release build), so it runs only on manual dispatch or when the PR has the `test262-intl` label.
+  build-intl:
+    name: build thaw-js-node (intl)
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test262-intl')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache cargo registry and release build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: test262-intl-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/thaw-js/**', 'crates/thaw-node-builtins/**', 'crates/thaw-parser/**', 'crates/thaw-arena/**', 'crates/thaw-intl/**') }}
+          restore-keys: |
+            test262-intl-${{ runner.os }}-
+      - run: cargo build --release -p thaw-js --bin thaw-js-node --features intl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thaw-js-node-intl
+          path: target/release/thaw-js-node
+          retention-days: 1
+
+  ratchet-intl:
+    name: test262 intl402 (advisory)
+    needs: build-intl
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: thaw-js-node-intl
+          path: ${{ runner.temp }}/bin
+      - name: Fetch test262 at the pinned commit
+        run: bash tools/test262/fetch.sh "$RUNNER_TEMP/test262"
+      - name: Run intl402 and ratchet against baseline-intl.json
+        env:
+          TEST262_DIR: ${{ runner.temp }}/test262
+          SHARDS_FILE: tools/test262/shards-intl.json
+          T262_BASELINE_SUFFIX: -intl
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/thaw-js-node"
+          export THAW_JS_NODE="$RUNNER_TEMP/bin/thaw-js-node"
+          bash tools/test262/run-shard.sh intl402 "$RUNNER_TEMP/results.jsonl" 4
+          rc=0
+          python3 -I tools/test262/compare.py "$RUNNER_TEMP/results.jsonl" > "$RUNNER_TEMP/ratchet.md" || rc=$?
+          { echo "### intl402: ratchet exit $rc"; cat "$RUNNER_TEMP/ratchet.md"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test262-results-intl402
+          path: ${{ runner.temp }}/results.jsonl
+          if-no-files-found: ignore
