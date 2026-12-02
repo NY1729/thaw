@@ -1,6 +1,6 @@
 use crate::json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -2945,17 +2945,17 @@ unsafe fn arm_socket_timeout(
     (object, connection)
 }
 
-unsafe extern "C" fn socket_set_timeout(environment: *const c_void, ms: f64) -> *const c_void {
-    let (object, _) = arm_socket_timeout(environment, ms);
-    std::ptr::addr_of!((*object).record).cast()
+unsafe extern "C" fn socket_set_timeout(environment: *const c_void, ms: f64) -> bool {
+    let (_, _) = arm_socket_timeout(environment, ms);
+    true
 }
 
 unsafe extern "C" fn socket_set_timeout_with_callback(
     environment: *const c_void,
     ms: f64,
     callback: *const c_void,
-) -> *const c_void {
-    let (object, connection) = arm_socket_timeout(environment, ms);
+) -> bool {
+    let (_, connection) = arm_socket_timeout(environment, ms);
     if let Some(connection) = connection {
         if !callback.is_null() {
             connection
@@ -2963,15 +2963,15 @@ unsafe extern "C" fn socket_set_timeout_with_callback(
                 .push(RequestListener::new(callback as usize));
         }
     }
-    std::ptr::addr_of!((*object).record).cast()
+    true
 }
 
-unsafe extern "C" fn socket_destroy(environment: *const c_void) -> *const c_void {
-    let (object, connection) = socket_connection(environment);
+unsafe extern "C" fn socket_destroy(environment: *const c_void) -> bool {
+    let (_, connection) = socket_connection(environment);
     if let Some(connection) = connection {
         mark_client_gone(connection);
     }
-    std::ptr::addr_of!((*object).record).cast()
+    true
 }
 
 /// Node answers a stalled request head/body (headersTimeout/requestTimeout) with a 408 before closing;
@@ -4323,33 +4323,33 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-const HUSK_GRACE: Duration = Duration::from_secs(30);
-
-thread_local! {
-    static HUSK_BORN: RefCell<HashMap<usize, Instant>> = RefCell::new(HashMap::new());
+impl RequestContext {
+    /// Drops everything heavy and keeps the small fixed shell (records, closures, C strings).
+    /// A handler may still call `res.*` from a later timer; the closures live in this box, so it is never
+    /// freed (a use-after-free otherwise) and `abandoned` makes those calls no-ops.
+    // ponytail: leaks ~1-1.5 KB per request aborted while its handler was pending; the real fix is
+    // generation handles with arena-owned closures.
+    fn hollow(&mut self) {
+        self.state = ResponseState {
+            headers: Vec::new(),
+            body: Vec::new(),
+            ended: self.state.ended,
+            wrote: self.state.wrote,
+            chunk_ends: Vec::new(),
+        };
+        self.request_data_listeners = Vec::new();
+        self.request_end_listeners = Vec::new();
+        self.response_listeners = Vec::new();
+        self.request_close_listeners = Vec::new();
+    }
 }
 
 fn drain_pending_context_frees() {
     deliver_pending_response_events();
     let stale = PENDING_CONTEXT_FREE.with(|list| std::mem::take(&mut *list.borrow_mut()));
     for context in stale {
-        // A handler may still call `res.*` from a later timer: an abandoned context stays a husk for a grace period.
-        // ponytail: 30 s grace, then freed; a callback older than that would read freed memory.
-        let young = HUSK_BORN.with(|born| {
-            let mut born = born.borrow_mut();
-            match born.get(&(context as usize)) {
-                Some(at) if at.elapsed() < HUSK_GRACE => true,
-                Some(_) => {
-                    born.remove(&(context as usize));
-                    false
-                }
-                None => false,
-            }
-        });
-        if young {
-            PENDING_CONTEXT_FREE.with(|list| list.borrow_mut().push(context));
-        } else if unsafe { (*context).delivery_depth } == 0 {
-            unsafe { drop(Box::from_raw(context)) };
+        if unsafe { (*context).delivery_depth } == 0 {
+            unsafe { (*context).hollow() };
         } else {
             PENDING_CONTEXT_FREE.with(|list| list.borrow_mut().push(context));
         }
@@ -4405,10 +4405,6 @@ fn finish_connection(connection: &mut ConnectionState) {
             (*connection.response_ctx).connection = std::ptr::null_mut();
             (*connection.response_ctx).abandoned = true;
         }
-        HUSK_BORN.with(|born| {
-            born.borrow_mut()
-                .insert(connection.response_ctx as usize, Instant::now())
-        });
         PENDING_CONTEXT_FREE.with(|list| list.borrow_mut().push(connection.response_ctx));
         connection.response_ctx = std::ptr::null_mut();
     }
@@ -6104,8 +6100,6 @@ mod tests {
             }
             assert_eq!(server.connections.load(Ordering::Acquire), 0);
         }
-        // this test checks reclamation, not the husk grace period
-        HUSK_BORN.with(|born| born.borrow_mut().clear());
         drain_pending_context_frees();
         assert!(probe.response_ended.load(Ordering::Acquire));
         assert!(probe.listener_retained.load(Ordering::Acquire));
