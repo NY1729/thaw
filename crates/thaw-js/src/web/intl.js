@@ -482,8 +482,8 @@
     if (kind === 'ZonedDateTime' && !tf.allowZoned) throw new TypeError('Temporal.ZonedDateTime is not supported by DateTimeFormat; use toLocaleString');
     const styled = dtf._dateStyle !== undefined || dtf._timeStyle !== undefined;
     if (styled) {
-      const bad = (kind === 'PlainDate' && dtf._timeStyle !== undefined) || (kind === 'PlainTime' && dtf._dateStyle !== undefined) ||
-        ((kind === 'PlainYearMonth' || kind === 'PlainMonthDay') && true);
+      const bad = ((kind === 'PlainDate' || kind === 'PlainYearMonth' || kind === 'PlainMonthDay') && dtf._timeStyle !== undefined) ||
+        (kind === 'PlainTime' && dtf._dateStyle !== undefined);
       if (bad) throw new TypeError('style option conflicts with Temporal.' + kind);
     }
     const d = Object.create(dtf);
