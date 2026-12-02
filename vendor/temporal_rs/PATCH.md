@@ -5,3 +5,4 @@
 - Used by thaw-js with default features off and `tzdb` on (jiff-tzdb data, the same tzdata thaw-js already bundles).
   The default `sys-local` feature (web-time, iana-time-zone) stays off; thaw-js supplies its own clock and host time zone.
 - plain_date.rs: `iso_year`/`iso_month`/`iso_day` are `pub` (thaw-js reads the ISO fields of a PlainDate).
+- lib.rs of both crates: `#![allow(clippy::all, clippy::pedantic, clippy::restriction, warnings)]` (workspace clippy -D warnings).

@@ -242,6 +242,8 @@
 //! [ixdtf]: https://www.rfc-editor.org/rfc/rfc9557.txt
 //! [proposal]: https://github.com/tc39/proposal-temporal
 //! [spec]: https://tc39.es/proposal-temporal/
+// thaw: vendored code is not linted (clippy -D warnings applies to path dependencies)
+#![allow(clippy::all, clippy::pedantic, clippy::restriction, warnings)]
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/boa-dev/boa/main/assets/logo.svg",
     html_favicon_url = "https://raw.githubusercontent.com/boa-dev/boa/main/assets/logo.svg"
