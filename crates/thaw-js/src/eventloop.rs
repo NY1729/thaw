@@ -241,7 +241,8 @@ impl Rt {
 }
 
 /// Node's `process.kill` signal names with their Linux numbers (the Node `process.kill` signal table).
-const PROCESS_SIGNALS: [(&str, i32); 15] = [
+#[cfg(unix)]
+const PROCESS_SIGNALS: &[(&str, i32)] = &[
     ("SIGHUP", libc::SIGHUP),
     ("SIGINT", libc::SIGINT),
     ("SIGQUIT", libc::SIGQUIT),
@@ -258,6 +259,37 @@ const PROCESS_SIGNALS: [(&str, i32); 15] = [
     ("SIGSTOP", libc::SIGSTOP),
     ("SIGTSTP", libc::SIGTSTP),
 ];
+
+/// Windows (libuv) signal numbers; only SIGINT, SIGTERM, SIGABRT and SIGSEGV can be hooked through the CRT.
+#[cfg(windows)]
+const PROCESS_SIGNALS: &[(&str, i32)] = &[
+    ("SIGHUP", 1),
+    ("SIGINT", libc::SIGINT),
+    ("SIGQUIT", 3),
+    ("SIGILL", 4),
+    ("SIGABRT", libc::SIGABRT),
+    ("SIGFPE", 8),
+    ("SIGKILL", 9),
+    ("SIGSEGV", libc::SIGSEGV),
+    ("SIGTERM", libc::SIGTERM),
+    ("SIGBREAK", 21),
+];
+
+/// Signals whose default action cannot (or must not) be replaced by a listener.
+fn signal_not_hookable(sig: i32) -> bool {
+    #[cfg(unix)]
+    return matches!(
+        sig,
+        libc::SIGKILL
+            | libc::SIGSTOP
+            | libc::SIGSEGV
+            | libc::SIGABRT
+            | libc::SIGPIPE
+            | libc::SIGCHLD
+    );
+    #[cfg(windows)]
+    return !matches!(sig, libc::SIGINT | libc::SIGTERM);
+}
 
 static PENDING_SIGNALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static HOOKED_SIGNALS: std::sync::atomic::AtomicU64 =
@@ -276,16 +308,8 @@ impl Interp {
         if crate::worker::is_worker(self) {
             return Ok(());
         }
-        for (name, sig) in PROCESS_SIGNALS {
-            if matches!(
-                sig,
-                libc::SIGKILL
-                    | libc::SIGSTOP
-                    | libc::SIGSEGV
-                    | libc::SIGABRT
-                    | libc::SIGPIPE
-                    | libc::SIGCHLD
-            ) {
+        for &(name, sig) in PROCESS_SIGNALS {
+            if signal_not_hookable(sig) {
                 continue;
             }
             if HOOKED_SIGNALS.load(Relaxed) & (1 << sig) == 0 && self.has_process_listeners(name) {
@@ -298,7 +322,7 @@ impl Interp {
         // A realm consumes only the signals it has a listener for: another realm on this thread (or a test's
         // interpreter) polling first must not swallow a signal it cannot deliver.
         let mut emitted = false;
-        for (name, sig) in PROCESS_SIGNALS {
+        for &(name, sig) in PROCESS_SIGNALS {
             if PENDING_SIGNALS.load(Relaxed) & (1 << sig) != 0 && self.has_process_listeners(name) {
                 PENDING_SIGNALS.fetch_and(!(1 << sig), Relaxed);
                 self.emit(name, &[Value::str(name), Value::Number(sig as f64)])?;
@@ -331,7 +355,7 @@ pub(crate) fn process_rss_bytes() -> u64 {
         .ok()
         .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
         .unwrap_or(0);
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let page = crate::sys::page_size();
     pages * page
 }
 
@@ -2571,26 +2595,30 @@ impl Interp {
             });
         }
         put_hidden(&p, "memoryUsage", memory_usage);
+        #[cfg(unix)]
         self.set_native(&p, "getuid", |_, _, _| {
             Ok(Value::Number(unsafe { libc::getuid() } as f64))
         });
+        #[cfg(unix)]
         self.set_native(&p, "geteuid", |_, _, _| {
             Ok(Value::Number(unsafe { libc::geteuid() } as f64))
         });
+        #[cfg(unix)]
         self.set_native(&p, "getgid", |_, _, _| {
             Ok(Value::Number(unsafe { libc::getgid() } as f64))
         });
+        #[cfg(unix)]
         self.set_native(&p, "getegid", |_, _, _| {
             Ok(Value::Number(unsafe { libc::getegid() } as f64))
         });
         self.set_native(&p, "umask", |it, _, a| {
             let mask = match arg(a, 0) {
                 Value::Undefined => None,
-                Value::Number(n) => Some(n as libc::mode_t),
+                Value::Number(n) => Some(n as crate::sys::mode_t),
                 v => {
                     let text = it.to_str(&v).to_string();
                     match u32::from_str_radix(text.trim(), 8) {
-                        Ok(m) => Some(m as libc::mode_t),
+                        Ok(m) => Some(m as crate::sys::mode_t),
                         Err(_) => {
                             return Err(node_error(
                                 it,
@@ -2606,10 +2634,10 @@ impl Interp {
             };
             // Setting a mask returns the previous one; a read sets 0 and restores it.
             let old = match mask {
-                Some(m) => unsafe { libc::umask(m) },
+                Some(m) => crate::sys::umask(m),
                 None => {
-                    let cur = unsafe { libc::umask(0) };
-                    unsafe { libc::umask(cur) };
+                    let cur = crate::sys::umask(0);
+                    crate::sys::umask(cur);
                     cur
                 }
             };
@@ -2662,7 +2690,15 @@ impl Interp {
                 it.rt.ticks.push_back((it.rt.actx.clone(), deliver, vec![]));
                 return Ok(Value::Bool(true));
             }
-            if unsafe { libc::kill(pid, number) } != 0 {
+            if cfg!(windows) {
+                return Err(node_error(
+                    it,
+                    "Error",
+                    "ERR_UNSUPPORTED_OPERATION",
+                    "unsupported on Windows: process.kill",
+                ));
+            }
+            if crate::sys::kill(pid, number) != 0 {
                 let raw = std::io::Error::last_os_error()
                     .raw_os_error()
                     .unwrap_or(libc::EINVAL);

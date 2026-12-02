@@ -22,12 +22,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, TcpStream};
 use std::os::raw::c_char;
-use std::os::unix::io::RawFd;
+mod sys;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use sys::{poll, pollfd, RawFd, POLLIN, POLLNVAL, POLLOUT};
 use thaw_arena::NativeStr as CStr;
 
 use rustls::pki_types::ServerName;
@@ -385,14 +388,14 @@ fn poll_fd_waits(timeout: Option<Duration>) -> usize {
         waits
             .borrow()
             .iter()
-            .map(|wait| libc::pollfd {
+            .map(|wait| pollfd {
                 fd: wait.fd,
                 events: (if wait.interests & THAW_FD_READABLE != 0 {
-                    libc::POLLIN
+                    POLLIN
                 } else {
                     0
                 }) | (if wait.interests & THAW_FD_WRITABLE != 0 {
-                    libc::POLLOUT
+                    POLLOUT
                 } else {
                     0
                 }),
@@ -401,7 +404,7 @@ fn poll_fd_waits(timeout: Option<Duration>) -> usize {
             .collect::<Vec<_>>()
     });
     FD_WATCHERS.with(|watchers| {
-        pollfds.extend(watchers.borrow().iter().map(|watcher| libc::pollfd {
+        pollfds.extend(watchers.borrow().iter().map(|watcher| pollfd {
             fd: watcher.fd,
             events: poll_events(watcher.interests),
             revents: 0,
@@ -425,13 +428,7 @@ fn poll_fd_waits(timeout: Option<Duration>) -> usize {
         (None, None) => None,
     };
     let timeout_ms = fd_poll_timeout_ms(timeout);
-    let ready = unsafe {
-        libc::poll(
-            pollfds.as_mut_ptr(),
-            pollfds.len() as libc::nfds_t,
-            timeout_ms,
-        )
-    };
+    let ready = unsafe { poll(pollfds.as_mut_ptr(), pollfds.len(), timeout_ms) };
     if ready < 0 {
         return 0;
     }
@@ -458,7 +455,7 @@ fn poll_fd_waits(timeout: Option<Duration>) -> usize {
     for (promise, events, timed_out) in completed {
         if timed_out && events == 0 {
             reject_native_text(promise, FD_TIMEOUT_ERROR.as_ptr());
-        } else if events & libc::POLLNVAL != 0 {
+        } else if events & POLLNVAL != 0 {
             reject_native_text(promise, INVALID_FD_ERROR.as_ptr());
         } else {
             thaw_promise_resolve(promise, std::ptr::dangling::<u8>());
@@ -496,11 +493,11 @@ fn has_fd_waits() -> bool {
 
 fn poll_events(interests: u8) -> i16 {
     (if interests & THAW_FD_READABLE != 0 {
-        libc::POLLIN
+        POLLIN
     } else {
         0
     }) | (if interests & THAW_FD_WRITABLE != 0 {
-        libc::POLLOUT
+        POLLOUT
     } else {
         0
     })
@@ -514,6 +511,10 @@ pub extern "C" fn thaw_runtime_watch_fd(
     context: *mut u8,
 ) -> u64 {
     if fd < 0 || interests == 0 || interests & !(THAW_FD_READABLE | THAW_FD_WRITABLE) != 0 {
+        return 0;
+    }
+    // ponytail: no fd readiness on Windows until a pseudo-fd table exists; registration fails instead of never firing.
+    if cfg!(windows) {
         return 0;
     }
     let id = NEXT_FD_WATCHER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1026,6 +1027,11 @@ fn thaw_runtime_wait_fd_until(
     let promise = thaw_promise_new();
     if fd < 0 || interests == 0 || interests & !(THAW_FD_READABLE | THAW_FD_WRITABLE) != 0 {
         reject_native_text(promise, INVALID_FD_ERROR.as_ptr());
+        return promise;
+    }
+    if cfg!(windows) {
+        let _ = deadline;
+        reject_native_text(promise, sys::UNSUPPORTED_FD.as_ptr());
         return promise;
     }
     FD_WAITS.with(|waits| {
