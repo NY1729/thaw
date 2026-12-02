@@ -3385,23 +3385,14 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
     use swc_ecma_visit::{VisitMut, VisitMutWith};
     #[derive(Default)]
     struct Rewrite {
-        http: HashSet<String>,
-        create: HashSet<String>,
         servers: HashSet<String>,
-        any_namespace: bool,
     }
     impl Rewrite {
         fn is_create(&self, expr: &Expr) -> bool {
-            let Expr::Call(call) = expr else { return false };
-            let Callee::Expr(callee) = &call.callee else { return false };
-            match callee.as_ref() {
-                Expr::Ident(name) => self.create.contains(name.sym.as_ref()),
-                Expr::Member(member) => {
-                    matches!(member.obj.as_ref(), Expr::Ident(obj) if self.any_namespace || self.http.contains(obj.sym.as_ref()))
-                        && matches!(&member.prop, MemberProp::Ident(prop) if prop.sym == *"createServer")
-                }
-                _ => false,
-            }
+            // node:http's `createServer` is the bare `createServer` here; other modules' servers are
+            // distinct symbols (`node_https_createServer`, typed wrappers), so they are never rewritten.
+            matches!(expr, Expr::Call(call) if matches!(&call.callee, Callee::Expr(callee)
+                if matches!(callee.as_ref(), Expr::Ident(name) if name.sym == *"createServer")))
         }
         fn is_server(&self, expr: &Expr) -> bool {
             match expr {
@@ -3494,6 +3485,9 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
             if let (Pat::Ident(name), Some(init)) = (&declarator.name, &declarator.init) {
                 if self.is_create(init) {
                     self.servers.insert(name.id.sym.to_string());
+                } else {
+                    // a same-named binding of anything else (an https server, say) is not ours
+                    self.servers.remove(name.id.sym.as_ref());
                 }
             }
         }
@@ -3523,8 +3517,6 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
         }
     }
     // By now the imports are gone; the native `node:http` declarations carry `__thaw_createServerOnce`.
-    // ponytail: any `x.createServer(..)` then counts, so a program that also imports `node:https` and
-    // listens for its 'upgrade' misroutes; tag the receiver by import when that matters.
     struct Marker(bool);
     impl swc_ecma_visit::Visit for Marker {
         fn visit_fn_decl(&mut self, decl: &FnDecl) {
@@ -3536,8 +3528,7 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
     if !marker.0 {
         return module.clone();
     }
-    let mut rewrite = Rewrite { any_namespace: true, ..Rewrite::default() };
-    rewrite.create.insert("createServer".into());
+    let mut rewrite = Rewrite::default();
     let mut module = module.clone();
     module.visit_mut_with(&mut rewrite);
     module

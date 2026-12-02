@@ -4668,9 +4668,9 @@ fn try_handover_upgrade(connection_ptr: *mut ConnectionState) -> Option<bool> {
     // ponytail: the request record is leaked; the listener may keep it indefinitely.
     let request = Box::leak(request);
     type Listener = unsafe extern "C" fn(*const c_void, *const IncomingMessage, f64, *const c_char);
-    // ponytail: the fd is adopted once, so only the first listener runs; share the thaw-js socket for more.
-    if let Some(&callback) = listeners.first() {
-        let head = thaw_arena::owned_string(head_hex).cast_const();
+    // every listener adopts the same fd; thaw-js hands them one shared socket
+    for callback in listeners {
+        let head = thaw_arena::owned_string(&head_hex).cast_const();
         unsafe {
             let code = *(callback as *const *const c_void);
             let listener: Listener = std::mem::transmute(code);
