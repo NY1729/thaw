@@ -2591,6 +2591,8 @@ struct ServerState {
     connections: AtomicUsize,
     listening_listeners: Mutex<Vec<EventListener>>,
     close_listeners: Mutex<Vec<EventListener>>,
+    /// `server.on('timeout')` / `server.setTimeout(ms, cb)` listeners.
+    timeout_listeners: Mutex<Vec<EventListener>>,
     error_listeners: Mutex<Vec<EventListener>>,
     pending_listening: AtomicBool,
     pending_errors: Mutex<Vec<ServerError>>,
@@ -2697,6 +2699,12 @@ struct ConnectionState {
     // the outermost ready callback returns.
     ready_depth: usize,
     retired: bool,
+    /// Last socket read/write; `server.timeout` counts inactivity from here.
+    last_activity: Instant,
+    /// `head_deadline` is the keep-alive idle window (silent close), not a request-head deadline (408).
+    idle_keepalive: bool,
+    /// The server 'timeout' event already fired for this inactivity span.
+    timeout_fired: bool,
     deferred_box_free: bool,
 }
 
@@ -2737,15 +2745,71 @@ fn sweep_idle_connections() -> Option<Instant> {
     let now = Instant::now();
     let tracked: Vec<usize> = tracked_connections().lock().unwrap().clone();
     let mut next = None::<Instant>;
+    let mut soonest = |deadline: Instant| next = Some(next.map_or(deadline, |c| c.min(deadline)));
     for address in tracked {
+        if !tracked_connections().lock().unwrap().contains(&address) {
+            continue;
+        }
         let connection = unsafe { &mut *(address as *mut ConnectionState) };
+        if let Some(server) = unsafe { connection.server.as_ref() } {
+            let record = server.record.load(Ordering::Acquire);
+            let ms = if record == 0 {
+                0.0
+            } else {
+                unsafe { (*(record as *const Server)).timeout }
+            };
+            if ms > 0.0 && !connection.timeout_fired && !connection.idle_keepalive {
+                let due = connection.last_activity + Duration::from_millis(ms as u64);
+                if due <= now {
+                    connection.timeout_fired = true;
+                    if server.timeout_listeners.lock().unwrap().is_empty() {
+                        finish_connection(connection);
+                        continue;
+                    }
+                    emit_event(&server.timeout_listeners);
+                    if connection.retired {
+                        continue;
+                    }
+                } else {
+                    soonest(due);
+                }
+            }
+        }
         match connection.head_deadline {
-            Some(deadline) if deadline <= now => finish_connection(connection),
-            Some(deadline) => next = Some(next.map_or(deadline, |current| current.min(deadline))),
+            Some(deadline) if deadline <= now => {
+                // Node emits the server 'timeout' for an idle keep-alive socket and keeps it only when handled.
+                if let Some(server) = unsafe { connection.server.as_ref() }.filter(|server| {
+                    connection.idle_keepalive
+                        && !server.timeout_listeners.lock().unwrap().is_empty()
+                }) {
+                    connection.head_deadline = None;
+                    emit_event(&server.timeout_listeners);
+                    continue;
+                }
+                send_request_timeout(connection);
+                finish_connection(connection);
+            }
+            Some(deadline) => soonest(deadline),
             None => {}
         }
     }
     next
+}
+
+/// Node answers a stalled request head/body (headersTimeout/requestTimeout) with a 408 before closing;
+/// a silent connection or an idle keep-alive one is closed without a response.
+fn send_request_timeout(connection: &mut ConnectionState) {
+    if connection.idle_keepalive
+        || !connection.response.is_empty()
+        || connection.streaming
+        || connection.awaiting_handler
+        || !connection.response_ctx.is_null()
+    {
+        return;
+    }
+    if let Some(stream) = connection.stream.as_mut() {
+        let _ = stream.write(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n");
+    }
 }
 
 thread_local! {
@@ -3066,7 +3130,7 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
         response_ctx: std::ptr::null_mut(),
         streaming: false,
         response_ended: false,
-        head_deadline: Some(Instant::now() + knob_timeout(server, |s| s.headers_timeout)),
+        head_deadline: Some(Instant::now() + head_timeout(server)),
         head_end: 0,
         body_plan: BodyPlan::None,
         consumed: 0,
@@ -3076,6 +3140,9 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
         client_gone: false,
         ready_depth: 0,
         retired: false,
+        last_activity: Instant::now(),
+        idle_keepalive: false,
+        timeout_fired: false,
         deferred_box_free: false,
     }));
     let watcher = unsafe {
@@ -3207,6 +3274,10 @@ extern "C" fn connection_ready(context: *mut u8, _events: i16) {
     let _ready_lease = unsafe { ConnectionReadyLease::new(connection_ptr) };
     if unsafe { (*connection_ptr).retired } {
         return;
+    }
+    unsafe {
+        (*connection_ptr).last_activity = Instant::now();
+        (*connection_ptr).timeout_fired = false;
     }
     loop {
         let parked = unsafe {
@@ -3706,7 +3777,15 @@ fn read_request(connection_ptr: *mut ConnectionState) -> bool {
                 finish_connection(connection);
                 return false;
             }
-            Ok(length) => connection.request.extend_from_slice(&chunk[..length]),
+            Ok(length) => {
+                if connection.idle_keepalive {
+                    // The next request started: its head now has headersTimeout, not the idle window.
+                    connection.idle_keepalive = false;
+                    connection.head_deadline = unsafe { connection.server.as_ref() }
+                        .map(|server| Instant::now() + head_timeout(server));
+                }
+                connection.request.extend_from_slice(&chunk[..length])
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return false,
             Err(_) => {
                 finish_connection(connection);
@@ -3760,6 +3839,13 @@ fn knob_timeout(server: &ServerState, knob: fn(&Server) -> f64) -> Duration {
     }
 }
 
+/// Window for a request head: the smaller non-zero of `headersTimeout` and `requestTimeout`.
+fn head_timeout(server: &ServerState) -> Duration {
+    let headers = knob_timeout(server, |s| s.headers_timeout);
+    let request = knob_timeout(server, |s| s.request_timeout);
+    headers.min(request)
+}
+
 /// Idle keep-alive window (`server.keepAliveTimeout`); `None` when 0 (never closes).
 fn keep_alive_deadline(connection: &ConnectionState) -> Option<Instant> {
     let record = unsafe { connection.server.as_ref() }
@@ -3769,7 +3855,8 @@ fn keep_alive_deadline(connection: &ConnectionState) -> Option<Instant> {
     } else {
         unsafe { (*(record as *const Server)).keep_alive_timeout }
     };
-    (ms > 0.0).then(|| Instant::now() + Duration::from_millis(ms as u64))
+    // Node 22 adds a 1 s buffer to the keep-alive window.
+    (ms > 0.0).then(|| Instant::now() + Duration::from_millis(ms as u64 + 1000))
 }
 
 thread_local! {
@@ -4002,6 +4089,9 @@ fn write_response(connection: &mut ConnectionState) -> FlushResult {
         // Waiting for the next request now: the read-side timeout applies
         // again (doubling as a keep-alive idle timeout).
         connection.head_deadline = keep_alive_deadline(connection);
+        connection.idle_keepalive = true;
+        connection.last_activity = Instant::now();
+        connection.timeout_fired = false;
         return if rewatch_connection(connection, THAW_FD_READABLE) {
             FlushResult::KeptAlive
         } else {
@@ -4137,6 +4227,8 @@ struct Server {
     get_connections: *const NativeClosure,
     ref_: *const NativeClosure,
     unref: *const NativeClosure,
+    set_timeout: *const NativeClosure,
+    set_timeout_with_callback: *const NativeClosure,
     /// Boolean slot is a whole machine word, like `IncomingMessage::complete`.
     listening: u64,
     timeout: f64,
@@ -4386,6 +4478,26 @@ unsafe extern "C" fn server_ref(environment: *const c_void) -> *const c_void {
     server_record(&*(closure.context as *const ServerState))
 }
 
+/// `server.setTimeout(ms)`: the per-socket inactivity limit; returns the server.
+unsafe extern "C" fn server_set_timeout(environment: *const c_void, ms: f64) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    let record = server_record(state);
+    (*(record as *mut Server)).timeout = ms.max(0.0);
+    record
+}
+
+unsafe extern "C" fn server_set_timeout_with_callback(
+    environment: *const c_void,
+    ms: f64,
+    callback: *const c_void,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    add_event_listener(&state.timeout_listeners, callback, false);
+    server_set_timeout(environment, ms)
+}
+
 unsafe extern "C" fn server_close(environment: *const c_void) -> *const c_void {
     let closure = &*(environment as *const NativeClosure);
     let state = &*(closure.context as *const ServerState);
@@ -4415,6 +4527,7 @@ unsafe extern "C" fn server_on(
     match string_from_ptr(event).as_str() {
         "listening" => add_event_listener(&state.listening_listeners, callback, false),
         "close" => add_event_listener(&state.close_listeners, callback, false),
+        "timeout" => add_event_listener(&state.timeout_listeners, callback, false),
         _ => {}
     }
     server_record(state)
@@ -4462,6 +4575,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         connections: AtomicUsize::new(0),
         listening_listeners: Mutex::new(Vec::new()),
         close_listeners: Mutex::new(Vec::new()),
+        timeout_listeners: Mutex::new(Vec::new()),
         error_listeners: Mutex::new(Vec::new()),
         pending_listening: AtomicBool::new(false),
         pending_errors: Mutex::new(Vec::new()),
@@ -4514,6 +4628,8 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     let get_connections = extra(server_get_connections as *const c_void);
     let ref_ = extra(server_ref as *const c_void);
     let unref = extra(server_ref as *const c_void);
+    let set_timeout = extra(server_set_timeout as *const c_void);
+    let set_timeout_with_callback = extra(server_set_timeout_with_callback as *const c_void);
     let server = Box::into_raw(Box::new(Server {
         listen,
         listen_with_callback,
@@ -4529,6 +4645,8 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         get_connections,
         ref_,
         unref,
+        set_timeout,
+        set_timeout_with_callback,
         listening: 0,
         timeout: 0.0,
         headers_timeout: 60000.0,
@@ -4555,6 +4673,8 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         get_connections as *mut NativeClosure,
         ref_ as *mut NativeClosure,
         unref as *mut NativeClosure,
+        set_timeout as *mut NativeClosure,
+        set_timeout_with_callback as *mut NativeClosure,
     ] {
         thaw_arena::replace_reference(closure as usize, 0, state_address);
     }
@@ -4574,6 +4694,11 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
             state_address,
             0,
             &(*state).error_listeners as *const Mutex<Vec<EventListener>> as usize,
+        );
+        thaw_arena::replace_reference(
+            state_address,
+            0,
+            &(*state).timeout_listeners as *const Mutex<Vec<EventListener>> as usize,
         );
     }
     server.cast()
@@ -4660,6 +4785,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(true),
             pending_errors: Mutex::new(Vec::new()),
@@ -5141,6 +5267,7 @@ mod tests {
             connections: AtomicUsize::new(1),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),
@@ -5174,6 +5301,9 @@ mod tests {
             client_gone: false,
             ready_depth: 0,
             retired: false,
+            last_activity: Instant::now(),
+            idle_keepalive: false,
+            timeout_fired: false,
             deferred_box_free: false,
         }));
         track_connection(connection);
@@ -5529,6 +5659,7 @@ mod tests {
             connections: AtomicUsize::new(1),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),
@@ -5559,6 +5690,9 @@ mod tests {
             client_gone: false,
             ready_depth: 0,
             retired: false,
+            last_activity: Instant::now(),
+            idle_keepalive: false,
+            timeout_fired: false,
             deferred_box_free: false,
         }));
         track_connection(connection);
@@ -5645,6 +5779,9 @@ mod tests {
             client_gone: false,
             ready_depth: 0,
             retired: false,
+            last_activity: Instant::now(),
+            idle_keepalive: false,
+            timeout_fired: false,
             deferred_box_free: false,
         };
         assert!(!client_hung_up(&mut connection));
@@ -6188,6 +6325,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),
@@ -6246,6 +6384,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),
@@ -6340,6 +6479,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),
@@ -6476,6 +6616,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),

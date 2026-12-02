@@ -274,12 +274,32 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                EventEmitter.call(this);
                if (typeof options === 'function') { listener = options; options = {}; }
                options = options || {};
-               this.requestTimeout = 300000; this.headersTimeout = 60000; this.keepAliveTimeout = 5000;
+               this.requestTimeout = options.requestTimeout === undefined ? 300000 : options.requestTimeout; this.headersTimeout = options.headersTimeout === undefined ? Math.min(60000, this.requestTimeout || 60000) : options.headersTimeout; this.keepAliveTimeout = options.keepAliveTimeout === undefined ? 5000 : options.keepAliveTimeout;
                this.maxHeadersCount = null; this.listening = false; this.timeout = 0;
                var transport = options._transport || net, server = this, accept = function(socket) {
                  socket._httpKeepAliveTimeout = server.keepAliveTimeout;
                  (server._sockets || (server._sockets = new Set())).add(socket); socket.once('close', function() { server._sockets.delete(socket); });
                  var pending = Buffer.alloc(0), active = null, terminal = false, inputEnded = false, draining = false, rerun = false, socketClosed = false, handlerThrew = null; socket._httpIdle = function() { return !active && !pending.length && !terminal; }; if (server.timeout) socket.setTimeout(server.timeout); socket.on('timeout', function() { if (!server.emit('timeout', socket)) socket.destroy(); });
+                 var idleTimer = null, waitTimer = null, timerPhase = null, reqStart = null, fresh = true;
+                 function stopTimer(timer) { if (timer) clearTimeout(timer); return null; }
+                 function stopTimers() { idleTimer = stopTimer(idleTimer); waitTimer = stopTimer(waitTimer); timerPhase = null; }
+                 function limit(ms) { return ms > 0 ? ms : Infinity; }
+                 function expire() { stopTimers(); if (terminal || socket.destroyed) return; if (active && active.response.headersSent) { socket.destroy(); return; } socket.end('HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n'); }
+                 function checkTimers() {
+                   if (terminal || socket.destroyed) { stopTimers(); return; }
+                   if (active) fresh = false;
+                   var phase = active ? (active.bodyDone ? 'run' : 'body') : (pending.length || fresh) ? 'head' : 'idle';
+                   if (phase === 'head' || phase === 'body') {
+                     if (reqStart === null) reqStart = Date.now();
+                     if (phase !== timerPhase) {
+                       waitTimer = stopTimer(waitTimer); timerPhase = phase;
+                       var ms = (phase === 'head' ? Math.min(limit(server.headersTimeout), limit(server.requestTimeout)) : limit(server.requestTimeout)) - (Date.now() - reqStart);
+                       if (ms < Infinity) waitTimer = setTimeout(expire, Math.max(ms, 0));
+                     }
+                   } else { waitTimer = stopTimer(waitTimer); timerPhase = null; reqStart = null; }
+                   idleTimer = stopTimer(idleTimer);
+                   if (phase === 'idle' && server.keepAliveTimeout > 0) idleTimer = setTimeout(function() { idleTimer = null; if (!terminal && !active && !pending.length && !server.emit('timeout', socket)) socket.destroy(); }, server.keepAliveTimeout + 1000);
+                 }
                  function updateGate() { if (typeof socket._setHttpReadPaused !== 'function') return; var state = active, request = state && state.request, response = state && state.response, terminalClose = Boolean(state && state.bodyDone && response.writableEnded && !response._keepAlive); socket._setHttpReadPaused(Boolean(request && (request._bodyBytes >= 16384 || request._blockedPipes() || (state.bodyDone && (request._bodyBytes || request._decoderTail || (!state.responseReusable && !terminalClose)))))); }
                  function fail(error, alreadyTerminal) {
                    if (terminal && !alreadyTerminal) return;
@@ -395,11 +415,12 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                        active = null;
                      }
                    } catch (error) { if (terminal) throw error; if (handlerThrew) { handlerThrew = null; throw error; } fail(error); }
-                   finally { draining = false; if (socketClosed && active && active.bodyDone && !active.request._bodyBytes && !active.request._decoderTail) { active.request._bodyResume = null; active.request._bodyReadGate = null; active = null; pending = Buffer.alloc(0); terminal = true; } updateGate(); if (inputEnded && !terminal && !active && !pending.length && socket.writable && !socket.destroyed) socket.end(); if (server._closing && !terminal && !active && !pending.length && socket.writable && !socket.destroyed) socket.end(); if (rerun && !terminal) { rerun = false; queueMicrotask(consume); } }
+                   finally { draining = false; checkTimers(); if (socketClosed && active && active.bodyDone && !active.request._bodyBytes && !active.request._decoderTail) { active.request._bodyResume = null; active.request._bodyReadGate = null; active = null; pending = Buffer.alloc(0); terminal = true; } updateGate(); if (inputEnded && !terminal && !active && !pending.length && socket.writable && !socket.destroyed) socket.end(); if (server._closing && !terminal && !active && !pending.length && socket.writable && !socket.destroyed) socket.end(); if (rerun && !terminal) { rerun = false; queueMicrotask(consume); } }
                  }
                  socket.on('data', function(chunk) { if (terminal) return; var state = active; if (state && state.bodyDone && state.response.writableEnded && !state.response._keepAlive) return; pending = Buffer.concat([pending, Buffer.from(chunk)]); consume(); });
                  socket.on('end', function() { if (terminal) return; inputEnded = true; consume(); });
-                 socket.on('close', function() { if (terminal) return; socketClosed = true; if (inputEnded && active && !active.bodyDone && active.request._bodyBytes >= 16384 && pending.length) return; terminal = true; if (active && !active.bodyDone) active.request._abortBody(); active = null; pending = Buffer.alloc(0); });
+                 socket.on('close', function() { stopTimers(); if (terminal) return; socketClosed = true; if (inputEnded && active && !active.bodyDone && active.request._bodyBytes >= 16384 && pending.length) return; terminal = true; if (active && !active.bodyDone) active.request._abortBody(); active = null; pending = Buffer.alloc(0); });
+                 checkTimers();
                };
                this._net = transport.createServer(Object.assign({}, options, { allowHalfOpen: true }), accept);
                this._net.on('listening', function() { server.listening = true; server.emit('listening'); });
