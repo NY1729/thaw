@@ -3045,7 +3045,21 @@ impl<'a> FnLowerer<'a> {
                         ("listen", 2) => "__thaw_listenWithCallback",
                         ("listen", 3) => "__thaw_listenWithHostCallback",
                         ("close", 1) => "__thaw_closeWithCallback",
-                        ("setTimeout", 2) => "__thaw_setTimeoutWithCallback",
+                        ("setTimeout", 2)
+                            if matches!(&object_ty, HirType::Object(fields)
+                                if fields.iter().any(|(name, _)| name == "__thaw_setTimeoutWithCallback")) =>
+                        {
+                            "__thaw_setTimeoutWithCallback"
+                        }
+                        ("on", 2)
+                            if matches!(
+                                call.args.first().map(|arg| arg.expr.as_ref()),
+                                Some(Expr::Lit(Lit::Str(event))) if event.value == *"timeout"
+                            ) && matches!(&object_ty, HirType::Object(fields)
+                                if fields.iter().any(|(name, _)| name == "__thaw_onTimeout")) =>
+                        {
+                            "__thaw_onTimeout"
+                        }
                         ("on", 2)
                             if matches!(
                                 call.args.first().map(|arg| arg.expr.as_ref()),
@@ -4153,9 +4167,9 @@ impl<'a> FnLowerer<'a> {
         }
 
         // `http.createServer(options, listener?)`: the native server takes only the listener, so the
-        // options literal is dropped, except `shouldUpgradeCallback`, which goes to the
-        // `__thaw_setShouldUpgrade` setter chained on the server.
-        // ponytail: other option keys are ignored (the server keeps fixed limits); wire them when needed.
+        // options literal is dropped; `shouldUpgradeCallback` goes to the `__thaw_setShouldUpgrade` setter and the
+        // plain-valued options to `__thaw_setNumberOption`, both chained on the server.
+        // ponytail: option keys with non-literal booleans or object values (IncomingMessage, ServerResponse, ...) are ignored.
         if callee_name == "createServer"
             && matches!(call.args.first(), Some(first) if first.spread.is_none() && matches!(first.expr.as_ref(), Expr::Object(_)))
             && call.args.len() <= 2
@@ -4192,26 +4206,58 @@ impl<'a> FnLowerer<'a> {
             });
             let mut routed = call.clone();
             routed.args = vec![listener];
-            let Some(should_upgrade) = should_upgrade else {
-                return self.lower_call(&routed);
-            };
-            // `createServer(listener).__thaw_setShouldUpgrade(cb)`: the method returns the server.
-            let server = Expr::Call(routed);
-            let setter = swc_ecma_ast::CallExpr {
-                span: call.span,
-                ctxt: Default::default(),
-                callee: Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+            // Chain the setters on the server: `createServer(listener).__thaw_setShouldUpgrade(cb).__thaw_setNumberOption(..)`.
+            let chain = |server: Expr, method: &str, args: Vec<swc_ecma_ast::ExprOrSpread>| {
+                Expr::Call(swc_ecma_ast::CallExpr {
                     span: call.span,
-                    obj: Box::new(server),
-                    prop: MemberProp::Ident(swc_ecma_ast::IdentName::new(
-                        "__thaw_setShouldUpgrade".into(),
-                        call.span,
-                    )),
-                }))),
-                args: vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade }],
-                type_args: None,
+                    ctxt: Default::default(),
+                    callee: Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                        span: call.span,
+                        obj: Box::new(server),
+                        prop: MemberProp::Ident(swc_ecma_ast::IdentName::new(method.into(), call.span)),
+                    }))),
+                    args,
+                    type_args: None,
+                })
             };
-            return self.lower_call(&setter);
+            let arg = |expr: Expr| swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(expr) };
+            let mut server = Expr::Call(routed);
+            if let Some(should_upgrade) = should_upgrade {
+                server = chain(server, "__thaw_setShouldUpgrade", vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade }]);
+            }
+            // Every Node `http.createServer` option that has a plain value is kept on the server; the
+            // timeouts take effect, the rest are retained for `__thaw_setNumberOption` readers.
+            const NUMBER_OPTIONS: [&str; 8] = [
+                "keepAliveTimeout", "headersTimeout", "requestTimeout", "timeout",
+                "connectionsCheckingInterval", "maxHeaderSize", "keepAliveInitialDelay", "highWaterMark",
+            ];
+            const BOOLEAN_OPTIONS: [&str; 7] = [
+                "noDelay", "keepAlive", "insecureHTTPParser", "joinDuplicateHeaders",
+                "rejectNonStandardBodyWrites", "requireHostHeader", "optimizeEmptyRequests",
+            ];
+            for prop in &options.props {
+                let swc_ecma_ast::PropOrSpread::Prop(prop) = prop else { continue };
+                let swc_ecma_ast::Prop::KeyValue(kv) = prop.as_ref() else { continue };
+                let swc_ecma_ast::PropName::Ident(key) = &kv.key else { continue };
+                let name = key.sym.to_string();
+                let value = if NUMBER_OPTIONS.contains(&name.as_str()) {
+                    kv.value.as_ref().clone()
+                } else if BOOLEAN_OPTIONS.contains(&name.as_str()) {
+                    match kv.value.as_ref() {
+                        Expr::Lit(Lit::Bool(flag)) => Expr::Lit(Lit::Num(swc_ecma_ast::Number {
+                            span: call.span,
+                            value: if flag.value { 1.0 } else { 0.0 },
+                            raw: None,
+                        })),
+                        _ => continue,
+                    }
+                } else {
+                    continue;
+                };
+                let name_literal = Expr::Lit(Lit::Str(swc_ecma_ast::Str { span: call.span, value: name.as_str().into(), raw: None }));
+                server = chain(server, "__thaw_setNumberOption", vec![arg(name_literal), arg(value)]);
+            }
+            return self.lower_expr(&server);
         }
 
         let signature = self.signatures.get(&callee_name).cloned();

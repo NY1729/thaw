@@ -274,12 +274,8 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                EventEmitter.call(this);
                if (typeof options === 'function') { listener = options; options = {}; }
                options = options || {};
-<<<<<<< HEAD
                this.requestTimeout = options.requestTimeout === undefined ? 300000 : options.requestTimeout; this.headersTimeout = options.headersTimeout === undefined ? Math.min(60000, this.requestTimeout || 60000) : options.headersTimeout; this.keepAliveTimeout = options.keepAliveTimeout === undefined ? 5000 : options.keepAliveTimeout;
-=======
                this._shouldUpgrade = typeof options.shouldUpgradeCallback === 'function' ? options.shouldUpgradeCallback : null;
-               this.requestTimeout = 300000; this.headersTimeout = 60000; this.keepAliveTimeout = 5000;
->>>>>>> origin/main
                this.maxHeadersCount = null; this.listening = false; this.timeout = 0;
                var transport = options._transport || net, server = this, accept = function(socket) {
                  socket._httpKeepAliveTimeout = server.keepAliveTimeout;
