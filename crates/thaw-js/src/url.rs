@@ -284,6 +284,20 @@ const URL_PRELUDE: &str = r#"
   function need(n, args) {
     if (args.length < n) { var e = new TypeError('The "' + (n === 2 ? 'name" and "value" arguments' : 'name" argument') + ' must be specified'); e.code = 'ERR_MISSING_ARGS'; throw e; }
   }
+  // Brand checks (Node: ERR_INVALID_THIS runs before any argument check). `ok` tests the receiver.
+  function isUSP(o) { return typeof o === 'object' && o !== null && Object.prototype.hasOwnProperty.call(o, '@@list'); }
+  function isUSPIter(o) { return typeof o === 'object' && o !== null && Object.prototype.hasOwnProperty.call(o, '@@l'); }
+  function brand(proto, keys, ok, type) {
+    keys.forEach(function (key) {
+      var f = Object.getOwnPropertyDescriptor(proto, key).value;
+      var w = function () {
+        if (!ok(this)) { var e = new TypeError('Value of "this" must be of type ' + type); e.code = 'ERR_INVALID_THIS'; throw e; }
+        return f.apply(this, arguments);
+      };
+      if (typeof key === 'string') Object.defineProperty(w, 'name', { value: key });
+      def(proto, key, w);
+    });
+  }
   def(P, 'append', function (k, v) { need(2, arguments); this['@@list'].push([String(k), String(v)]); update(this); });
   def(P, 'delete', function (k, v) {
     need(1, arguments);
@@ -336,7 +350,12 @@ const URL_PRELUDE: &str = r#"
   def(P, 'keys', function () { return iter(this['@@list'], 0); });
   def(P, 'values', function () { return iter(this['@@list'], 1); });
   def(P, 'entries', function () { return iter(this['@@list'], 2); });
-  Object.defineProperty(P, 'size', { get: function () { return this['@@list'].length; }, configurable: true });
+  brand(P, ['append', 'delete', 'get', 'getAll', 'has', 'set', 'sort', 'toString', 'forEach', 'keys', 'values', 'entries'], isUSP, 'URLSearchParams');
+  brand(ITP, ['next'], isUSPIter, 'URLSearchParamsIterator');
+  Object.defineProperty(P, 'size', { get: function () {
+    if (!isUSP(this)) { var e = new TypeError('Value of "this" must be of type URLSearchParams'); e.code = 'ERR_INVALID_THIS'; throw e; }
+    return this['@@list'].length;
+  }, configurable: true });
   P[Symbol.iterator] = P.entries;
 
   // util.inspect hooks (Node 22's shapes). A hook returns text; `inspect` (the third argument) is only
@@ -364,6 +383,7 @@ const URL_PRELUDE: &str = r#"
     return 'URLSearchParams { ' + out.join(', ') + ' }';
   } }[inspectSym];
   def(P, inspectSym, uspInspect);
+  brand(P, [inspectSym], isUSP, 'URLSearchParams');
 
   // ----- URL -----
   function URLImpl(input, base) {
@@ -377,6 +397,7 @@ const URL_PRELUDE: &str = r#"
     Object.defineProperty(this, '@@sp', { value: sp, enumerable: false, writable: true });
   }
   var U = URLImpl.prototype;
+  Object.defineProperty(U, Symbol.toStringTag, { value: 'URL', configurable: true });
   function R(u) { return u['@@rec']; }
   function resync(u) { var sp = u['@@sp']; sp['@@list'] = []; parseQuery(sp['@@list'], R(u).query || ''); }
   getter(U, 'href', function () { return serialize(R(this)); }, function (v) { var r = parseInto(new Rec(), String(v), null); this['@@rec'] = r; resync(this); });
