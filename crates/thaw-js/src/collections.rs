@@ -491,8 +491,10 @@ impl Interp {
         v: &Value,
         limit: Option<usize>,
     ) -> R<Option<Vec<Value>>> {
-        // a plain array is read directly only while its iteration protocol is unmodified
-        let is_array = matches!(v, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)));
+        // a plain array being destructured is read directly only while its iteration protocol is unmodified
+        // (spread stays direct: prelude code such as console.log spreads arrays and must not see user patches)
+        let is_array = limit.is_some()
+            && matches!(v, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)));
         if !is_array || self.array_iter_intact() {
             if let Some(items) = self.iter_items(v) {
                 return Ok(Some(items));
