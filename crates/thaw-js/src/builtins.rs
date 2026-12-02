@@ -2669,7 +2669,7 @@ impl Interp {
         }
         g.declare("Array", array, true);
         self.set_native(&ap, "push", |it, this, args| {
-            if !is_plain_array_receiver(this) {
+            if !is_plain_array_receiver(this) || chain_has_index(it) {
                 return generic_array_mutator(it, this, args, "push");
             }
             let Value::Object(o) = this else {
@@ -2714,7 +2714,7 @@ impl Interp {
             Ok(Value::Number(items.len() as f64))
         });
         self.set_native(&ap, "pop", |it, this, _| {
-            if !is_plain_array_receiver(this) {
+            if !is_plain_array_receiver(this) || chain_has_index(it) {
                 return generic_array_mutator(it, this, &[], "pop");
             }
             if let Value::Object(o) = this {
@@ -2754,7 +2754,7 @@ impl Interp {
             Ok(Value::Undefined)
         });
         self.set_native(&ap, "shift", |it, this, _| {
-            if !is_plain_array_receiver(this) {
+            if !is_plain_array_receiver(this) || chain_has_index(it) {
                 return generic_array_mutator(it, this, &[], "shift");
             }
             it.sparse_unsupported(this)?;
@@ -2782,7 +2782,7 @@ impl Interp {
             Ok(Value::Undefined)
         });
         self.set_native(&ap, "unshift", |it, this, args| {
-            if !is_plain_array_receiver(this) {
+            if !is_plain_array_receiver(this) || chain_has_index(it) {
                 return generic_array_mutator(it, this, args, "unshift");
             }
             it.sparse_unsupported(this)?;
@@ -4292,9 +4292,12 @@ impl Interp {
 fn hole_reads_chain(it: &mut Interp, this: &Value) -> bool {
     let Value::Object(o) = this else { return false };
     let has_hole = matches!(&*o.kind.borrow(), Kind::Array(items) if items.iter().any(|v| matches!(v, Value::Hole)));
-    if !has_hole {
-        return false;
-    }
+    has_hole && chain_has_index(it)
+}
+
+/// Whether `Array.prototype` or `Object.prototype` carries an index property (a setter or value there is
+/// reached by an append or a hole read).
+fn chain_has_index(it: &mut Interp) -> bool {
     let ap = it.array_proto.clone();
     if ap.is_exotic()
         || matches!(&*ap.kind.borrow(), Kind::Array(items) if items.iter().any(|v| !matches!(v, Value::Hole)))

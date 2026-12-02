@@ -72,37 +72,45 @@ pub(crate) const EXTRAS: &str = r#"
   });
   // The copying methods start from `slice` (which refuses a sparse tail) and turn each hole into undefined:
   // the spec reads every index through Get, so their result has no holes.
-  def(AP, 'toReversed', function () {
+  function relInt(x) { x = +x; return x !== x ? 0 : Math.trunc(x); }
+  // ArrayCreate(n) for the copying methods: the length bound, and a refused sparse tail
+  function copyLen(o, len) { if (__thaw_array_has_tail(o)) Array.prototype.slice.call(o, 0, 0); if (len > 4294967295) throw new RangeError('Invalid array length'); return len; }
+  def(AP, 'toReversed', function toReversed() {
     'use strict';
-    if (this == null) throw new TypeError('Array.prototype.toReversed called on null or undefined');
-    if (__thaw_array_has_tail(this)) Array.prototype.slice.call(this, 0, 0); var n = this.length; if (n > 4294967295) throw new RangeError('Invalid array length'); var c = []; for (var q = 0; q < n; q++) c.push(this[q]);
-    for (var h = 0; h < n; h++) if (!(h in c)) c[h] = undefined;
-    return c.reverse();
-  });
-  def(AP, 'toSorted', function (cmp) {
-    'use strict';
-    if (this == null) throw new TypeError('Array.prototype.toSorted called on null or undefined');
-    if (__thaw_array_has_tail(this)) Array.prototype.slice.call(this, 0, 0); var n = this.length; if (n > 4294967295) throw new RangeError('Invalid array length'); var c = []; for (var q = 0; q < n; q++) c.push(this[q]);
-    for (var h = 0; h < n; h++) if (!(h in c)) c[h] = undefined;
-    return c.sort(cmp);
-  });
-  def(AP, 'toSpliced', function () {
-    'use strict';
-    if (this == null) throw new TypeError('Array.prototype.toSpliced called on null or undefined');
-    if (__thaw_array_has_tail(this)) Array.prototype.slice.call(this, 0, 0); var n = this.length; if (n > 4294967295) throw new RangeError('Invalid array length'); var c = []; for (var q = 0; q < n; q++) c.push(this[q]);
-    for (var h = 0; h < n; h++) if (!(h in c)) c[h] = undefined;
-    c.splice.apply(c, arguments);
+    var o = arrThis(this, 'toReversed'), n = copyLen(o, arrLen(o)), c = [];
+    for (var k = 0; k < n; k++) c.push(o[n - k - 1]);
     return c;
   });
-  def(AP, 'with', function (i, v) {
+  def(AP, 'toSorted', function toSorted(cmp) {
     'use strict';
-    if (this == null) throw new TypeError('Array.prototype.with called on null or undefined');
-    if (i < 0) i += this.length;
-    if (i < 0 || i >= this.length) throw new RangeError('Invalid index : ' + i);
-    if (__thaw_array_has_tail(this)) Array.prototype.slice.call(this, 0, 0);
-    var n = this.length; if (n > 4294967295) throw new RangeError('Invalid array length');
-    // the replaced index is not read: its slot takes the new value
-    var c = []; for (var q = 0; q < n; q++) c.push(q === i ? v : this[q]);
+    if (cmp !== undefined && typeof cmp !== 'function') throw new TypeError('The comparison function must be either a function or undefined');
+    var o = arrThis(this, 'toSorted'), n = copyLen(o, arrLen(o)), c = [];
+    for (var k = 0; k < n; k++) c.push(o[k]);
+    return c.sort(cmp);
+  });
+  def(AP, 'toSpliced', function toSpliced(start, skipCount) {
+    'use strict';
+    var o = arrThis(this, 'toSpliced'), len = arrLen(o), rs = relInt(start);
+    var from = rs === -Infinity ? 0 : rs < 0 ? Math.max(len + rs, 0) : Math.min(rs, len);
+    var ins = Math.max(arguments.length - 2, 0), skip;
+    if (arguments.length === 0) skip = 0;
+    else if (arguments.length === 1) skip = len - from;
+    else skip = Math.min(Math.max(relInt(skipCount), 0), len - from);
+    var newLen = len + ins - skip;
+    if (newLen > 9007199254740991) throw new TypeError('Invalid array length');
+    copyLen(o, newLen);
+    var c = [], i = 0;
+    for (; i < from; i++) c.push(o[i]);
+    for (var j = 2; j < arguments.length; j++) c.push(arguments[j]);
+    for (var r = from + skip; r < len; r++) c.push(o[r]);
+    return c;
+  });
+  def(AP, 'with', function (index, value) {
+    'use strict';
+    var o = arrThis(this, 'with'), len = arrLen(o), rel = relInt(index), at = rel >= 0 ? rel : len + rel;
+    if (at >= len || at < 0) throw new RangeError('Invalid index : ' + index);
+    var n = copyLen(o, len), c = [];
+    for (var k = 0; k < n; k++) c.push(k === at ? value : o[k]);
     return c;
   });
   // ponytail: no subclass `this` constructor; always a plain Array.
