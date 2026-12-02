@@ -48,6 +48,7 @@ fn main() {
             it.configure_stack(256 << 20);
             it.set_stream(true);
             it.install_eval_script();
+            it.install_module_loader();
             let r = it.run_main(&source);
             it.flush_partial();
             match r {

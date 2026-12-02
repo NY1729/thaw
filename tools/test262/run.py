@@ -79,7 +79,8 @@ def run(p, eng, tmp):
             fn = f.name
         try:
             r = subprocess.run(eng + [fn], capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=lim,
-                               stdin=subprocess.DEVNULL, errors='replace')
+                               stdin=subprocess.DEVNULL, errors='replace',
+                               env=dict(os.environ, THAW_JS_REFERRER=os.path.abspath(p)))
         except subprocess.TimeoutExpired:
             os.unlink(fn)
             return dict(path=rel, status='timeout', message=mode)
