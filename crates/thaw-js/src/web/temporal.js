@@ -294,7 +294,7 @@
     }
     toZonedDateTimeISO(timeZone) { const s = need(this, 'Instant'); return wrapZoned(call('inst_tozdt', s.ns, toTimeZoneId(timeZone))); }
     toJSON() { return call('inst_str', need(this, 'Instant').ns, '', 'auto', '', ''); }
-    toLocaleString(locales = undefined, options = undefined) { return call('inst_str', need(this, 'Instant').ns, '', 'auto', '', ''); }
+    toLocaleString(locales = undefined, options = undefined) { const s = need(this, 'Instant'); return localeString(this, () => call('inst_str', s.ns, '', 'auto', '', ''), locales, options); }
     valueOf() { throw new TypeError('Temporal.Instant cannot be converted to a primitive; use compare()'); }
   }
   proto.Instant = Instant.prototype;
@@ -345,7 +345,7 @@
     return call('cal_canon', c);
   }
   const ERA_CALENDARS = new Set(['gregory', 'japanese', 'buddhist', 'roc', 'coptic', 'ethiopic', 'ethioaa', 'islamic', 'islamic-civil',
-    'islamic-rgsa', 'islamic-tbla', 'islamic-umalqura', 'persian', 'indian']);
+    'islamic-rgsa', 'islamic-tbla', 'islamic-umalqura', 'persian', 'indian', 'hebrew']);
   // PrepareCalendarFields over a property bag: `want` = [dateFields?, timeFields?]. Values come back as strings for the natives
   function readFields(item, cal, withDate, withTime, partial) {
     const names = [];
@@ -460,7 +460,7 @@
     equals(other) { const s = need(this, 'PlainTime'); return s.t === toTime(other); }
     toString(options = undefined) { const s = need(this, 'PlainTime'); return call('t_str', s.t, ...stringOptions(getOptions(options))); }
     toJSON() { return call('t_str', need(this, 'PlainTime').t, 'auto', '', ''); }
-    toLocaleString(locales = undefined, options = undefined) { return call('t_str', need(this, 'PlainTime').t, 'auto', '', ''); }
+    toLocaleString(locales = undefined, options = undefined) { const s = need(this, 'PlainTime'); return localeString(this, () => call('t_str', s.t, 'auto', '', ''), locales, options); }
     valueOf() { throw new TypeError('Temporal.PlainTime cannot be converted to a primitive; use compare()'); }
   }
   proto.PlainTime = PlainTime.prototype;
@@ -565,7 +565,7 @@
     toPlainDateTime(temporalTime = undefined) { const s = need(this, 'PlainDate'); return wrapDateTime(call('d_todt', s.d, toTimeOrMidnight(temporalTime) === midnight ? '' : toTimeOrMidnight(temporalTime))); }
     toString(options = undefined) { const s = need(this, 'PlainDate'); return call('d_str', s.d, showCalendarOption(getOptions(options))); }
     toJSON() { return call('d_str', need(this, 'PlainDate').d, 'auto'); }
-    toLocaleString(locales = undefined, options = undefined) { return call('d_str', need(this, 'PlainDate').d, 'auto'); }
+    toLocaleString(locales = undefined, options = undefined) { const s = need(this, 'PlainDate'); return localeString(this, () => call('d_str', s.d, 'auto'), locales, options); }
     valueOf() { throw new TypeError('Temporal.PlainDate cannot be converted to a primitive; use compare()'); }
   }
   proto.PlainDate = PlainDate.prototype;
@@ -666,7 +666,7 @@
       return call('dt_str', s.dt, cn, ...stringOptions(o));
     }
     toJSON() { return call('dt_str', need(this, 'PlainDateTime').dt, 'auto', 'auto', '', ''); }
-    toLocaleString(locales = undefined, options = undefined) { return call('dt_str', need(this, 'PlainDateTime').dt, 'auto', 'auto', '', ''); }
+    toLocaleString(locales = undefined, options = undefined) { const s = need(this, 'PlainDateTime'); return localeString(this, () => call('dt_str', s.dt, 'auto', 'auto', '', ''), locales, options); }
     valueOf() { throw new TypeError('Temporal.PlainDateTime cannot be converted to a primitive; use compare()'); }
     toZonedDateTime(timeZone, options = undefined) {
       const s = need(this, 'PlainDateTime');
@@ -850,7 +850,7 @@
     equals(other) { const s = need(this, 'PlainYearMonth'); return s.ym === toYM(other); }
     toString(options = undefined) { const s = need(this, 'PlainYearMonth'); return call('ym_str', s.ym, showCalendarOption(getOptions(options))); }
     toJSON() { return call('ym_str', need(this, 'PlainYearMonth').ym, 'auto'); }
-    toLocaleString(locales = undefined, options = undefined) { return call('ym_str', need(this, 'PlainYearMonth').ym, 'auto'); }
+    toLocaleString(locales = undefined, options = undefined) { const s = need(this, 'PlainYearMonth'); return localeString(this, () => call('ym_str', s.ym, 'auto'), locales, options); }
     valueOf() { throw new TypeError('Temporal.PlainYearMonth cannot be converted to a primitive; use compare()'); }
     toPlainDate(item) {
       const s = need(this, 'PlainYearMonth');
@@ -906,7 +906,7 @@
     equals(other) { const s = need(this, 'PlainMonthDay'); return s.md === toMD(other); }
     toString(options = undefined) { const s = need(this, 'PlainMonthDay'); return call('md_str', s.md, showCalendarOption(getOptions(options))); }
     toJSON() { return call('md_str', need(this, 'PlainMonthDay').md, 'auto'); }
-    toLocaleString(locales = undefined, options = undefined) { return call('md_str', need(this, 'PlainMonthDay').md, 'auto'); }
+    toLocaleString(locales = undefined, options = undefined) { const s = need(this, 'PlainMonthDay'); return localeString(this, () => call('md_str', s.md, 'auto'), locales, options); }
     valueOf() { throw new TypeError('Temporal.PlainMonthDay cannot be converted to a primitive'); }
     toPlainDate(item) {
       const s = need(this, 'PlainMonthDay');
@@ -1030,7 +1030,7 @@
       return call('z_str', s.z, cn, off, tzn, digits, unit, mode);
     }
     toJSON() { return call('z_str', need(this, 'ZonedDateTime').z, 'auto', 'auto', 'auto', 'auto', '', ''); }
-    toLocaleString(locales = undefined, options = undefined) { return call('z_str', need(this, 'ZonedDateTime').z, 'auto', 'auto', 'auto', 'auto', '', ''); }
+    toLocaleString(locales = undefined, options = undefined) { const s = need(this, 'ZonedDateTime'); return zonedLocaleString(this, s, locales, options); }
     valueOf() { throw new TypeError('Temporal.ZonedDateTime cannot be converted to a primitive; use compare()'); }
     startOfDay() { const s = need(this, 'ZonedDateTime'); return wrapZoned(call('z_start', s.z)); }
     getTimeZoneTransition(directionParam) {
@@ -1051,6 +1051,40 @@
     toPlainDateTime() { return wrapDateTime(call('z_todt', need(this, 'ZonedDateTime').z)); }
   }
   proto.ZonedDateTime = ZonedDateTime.prototype;
+
+
+  // ---- Intl.DateTimeFormat integration ----
+  const dtfMs = (y, mo, d, h, mi, s, ms) => { const x = new Date(0); x.setUTCFullYear(y, mo - 1, d); x.setUTCHours(h, mi, s, ms); return x.getTime(); };
+  const floorMs = ns => { const n = BigInt(ns); let m = n / 1000000n; if (n % 1000000n < 0n) m -= 1n; return Number(m); };
+  function fmtInfo(x) {
+    const s = isObject(x) ? slots.get(x) : undefined;
+    if (!s) return undefined;
+    switch (s.kind) {
+      case 'Instant': return { kind: 'Instant', ms: floorMs(s.ns), cal: 'iso8601' };
+      case 'ZonedDateTime': return { kind: 'ZonedDateTime', ms: floorMs(s.ns), cal: s.cal, tz: s.tz, allowZoned: fmtZoned };
+      case 'PlainDate': { const [y, m, d] = s.d.split(','); return { kind: 'PlainDate', ms: dtfMs(+y, +m, +d, 0, 0, 0, 0), cal: s.cal }; }
+      case 'PlainDateTime': { const a = s.dt.split(','); return { kind: 'PlainDateTime', ms: dtfMs(+a[0], +a[1], +a[2], +a[3], +a[4], +a[5], +a[6]), cal: s.cal }; }
+      case 'PlainTime': { const a = s.t.split(','); return { kind: 'PlainTime', ms: dtfMs(1970, 1, 1, +a[0], +a[1], +a[2], +a[3]), cal: 'iso8601' }; }
+      case 'PlainYearMonth': { const [y, m, d] = s.ym.split(','); return { kind: 'PlainYearMonth', ms: dtfMs(+y, +m, +d, 0, 0, 0, 0), cal: s.cal }; }
+      case 'PlainMonthDay': { const [y, m, d] = s.md.split(','); return { kind: 'PlainMonthDay', ms: dtfMs(+y, +m, +d, 0, 0, 0, 0), cal: s.cal }; }
+    }
+    return undefined;
+  }
+  let fmtZoned = false;
+  Object.defineProperty(globalThis, '__thaw_temporal_fmt', { value: fmtInfo, writable: true, enumerable: false, configurable: true });
+  function localeString(self, iso, locales, options) {
+    if (typeof Intl === 'undefined' || typeof Intl.DateTimeFormat !== 'function') return iso();
+    const dtf = new Intl.DateTimeFormat(locales, options);
+    return dtf.format(self);
+  }
+  function zonedLocaleString(self, s, locales, options) {
+    if (typeof Intl === 'undefined' || typeof Intl.DateTimeFormat !== 'function') return call('z_str', s.z, 'auto', 'auto', 'auto', 'auto', '', '');
+    if (options !== undefined && options !== null && options.timeZone !== undefined) throw new TypeError('timeZone option is not allowed');
+    const opts = Object.assign({}, options === undefined ? {} : Object(options), { timeZone: s.tz });
+    const dtf = new Intl.DateTimeFormat(locales, opts);
+    fmtZoned = true;
+    try { return dtf.format(self); } finally { fmtZoned = false; }
+  }
 
   // ---- Now ----
   const Now = {};

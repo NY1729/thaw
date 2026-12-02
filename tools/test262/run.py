@@ -63,7 +63,7 @@ def run(p, eng, tmp):
     rel = os.path.relpath(p, T)
     if 'module' in fl:
         return dict(path=rel, status='skip', message='skip:module')
-    temporal_runs = rel.startswith('test/built-ins/Temporal/') and not rel.startswith(SKIP_TEMPORAL)
+    temporal_runs = rel.startswith(('test/built-ins/Temporal/', 'test/intl402/Temporal/')) and not rel.startswith(SKIP_TEMPORAL)
     for f in ft:
         if f in SKIP and not (f == 'Temporal' and temporal_runs):
             return dict(path=rel, status='skip', message='skip:feature:' + f)
