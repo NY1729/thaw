@@ -4,5 +4,11 @@
  "buffer": {"prefix": "test-buffer-"},
  "whatwg-fetch": {"prefix": "test-whatwg-,test-fetch"},
  "events": {"prefix": "test-event-,test-events-"},
- "path-url": {"prefix": "test-path-,test-url-"}
+ "path-url": {"prefix": "test-path-,test-url-"},
+ "fs": {"prefix": "test-fs-"},
+ "net": {"prefix": "test-net-,test-pipe-,test-socket-"},
+ "zlib": {"prefix": "test-zlib-"},
+ "timers": {"prefix": "test-timers-,test-next-,test-microtask"},
+ "process": {"prefix": "test-process-,test-console-,test-stdout"},
+ "rest": {"rest": true}
 }
