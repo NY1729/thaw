@@ -262,6 +262,8 @@ pub struct EvalContext {
     pub super_prop: bool,
     /// The caller is a class field initializer: `arguments` is an early error.
     pub class_field: bool,
+    /// The caller is a derived class constructor (or an arrow function inside one): `super()` is allowed.
+    pub super_call: bool,
 }
 
 /// Parse JavaScript as a sloppy-mode *script* (`with`, legacy octals, ... allowed unless the
@@ -392,6 +394,13 @@ pub fn parse_javascript_eval_located(
                     &cm,
                     module.span,
                     "using declarations are not allowed at the top level of a script".into(),
+                ));
+            }
+            if !cx.super_call && using::has_super_call(&module) {
+                return Err(failure(
+                    &cm,
+                    module.span,
+                    "'super' keyword unexpected here".into(),
                 ));
             }
             using::lower_using(source, &mut module);

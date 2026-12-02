@@ -14,6 +14,26 @@ pub fn lower_using(source: &str, module: &mut Module) {
     module.visit_mut_with(&mut Lower { next: 0 });
 }
 
+/// Whether `module` calls `super(...)` outside every nested non-arrow function and class (an early error in eval code
+/// unless the caller is a derived constructor).
+pub fn has_super_call(module: &Module) -> bool {
+    struct Find(bool);
+    impl swc_ecma_visit::Visit for Find {
+        fn visit_call_expr(&mut self, c: &CallExpr) {
+            if matches!(c.callee, Callee::Super(_)) {
+                self.0 = true;
+            }
+            swc_ecma_visit::VisitWith::visit_children_with(c, self);
+        }
+        fn visit_function(&mut self, _: &Function) {}
+        fn visit_class(&mut self, _: &Class) {}
+    }
+    use swc_ecma_visit::VisitWith;
+    let mut f = Find(false);
+    module.visit_with(&mut f);
+    f.0
+}
+
 struct Lower {
     next: usize,
 }
@@ -105,6 +125,33 @@ impl VisitMut for Lower {
         c.cons = self.lower_list(cons);
     }
 
+    // `for (using x = e; t; u) body` is `{ using x = e; for (; t; u) body }` (a using binding is const, so one
+    // scope for the whole loop is equivalent); the parser marks it as a `declare` const (await: let) VarDecl
+    fn visit_mut_stmt(&mut self, s: &mut Stmt) {
+        if let Stmt::For(f) = s {
+            if let Some(VarDeclOrExpr::VarDecl(v)) = &f.init {
+                if v.declare {
+                    let Some(VarDeclOrExpr::VarDecl(v)) = f.init.take() else {
+                        unreachable!("matched above")
+                    };
+                    let span = f.span;
+                    let decl = Stmt::Decl(Decl::Using(Box::new(UsingDecl {
+                        span,
+                        is_await: v.kind == VarDeclKind::Let,
+                        decls: v.decls,
+                    })));
+                    let inner = std::mem::replace(s, Stmt::Empty(EmptyStmt { span }));
+                    *s = Stmt::Block(BlockStmt {
+                        span,
+                        stmts: vec![decl, inner],
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        s.visit_mut_children_with(self);
+    }
+
     // `for (using x of xs) body` is `for (const t of xs) { using x = t; body }`
     fn visit_mut_for_of_stmt(&mut self, f: &mut ForOfStmt) {
         if let ForHead::UsingDecl(u) = &mut f.left {
@@ -151,6 +198,8 @@ mod tests {
             "function f(){ using z = null; return 1 }",
             "(async function(){ await using a = null; })",
             "for (using q of [null]) {}",
+            "for (using q = null; false;) {}",
+            "(async function(){ for (await using q = null; false;) {} })",
             "{ using a = null; }",
         ] {
             let m = crate::parse_javascript_script(src).expect("parses");

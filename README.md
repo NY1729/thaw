@@ -14,6 +14,17 @@ fast builds. It is not yet a drop-in replacement for Node.js or `tsc`.
 - A C linker available as `cc`
 - npm when installing packages or building Vite frontends
 
+## Platform support
+
+| Platform | Status |
+|---|---|
+| Linux x86_64 | Primary target; everything in this document is tested here in CI. |
+| macOS (Apple Silicon) | `thaw build` produces a runnable Mach-O executable (`thaw inspect` reports the format). Compiling the whole workspace is checked on a real Mac and by the manual `macos-check` workflow. Not yet supported: programs served by thaw-js, `--shared-rt`/`thaw lib`, N-API `.node` add-ons, `Error.stack` frames, stack-overflow detection, `os.*` values that Linux reads from `/proc`, and `--static` (rejected with an error, as there is no static libSystem). |
+| Windows | Not supported yet. The planned first target is `x86_64-pc-windows-msvc`. |
+
+Building the `thaw` binary itself on macOS needs an LLVM 22 whose static libraries are readable by the linker you use; the
+official release archives contain LTO bitcode that Apple's `ld` cannot read, so link with `lld`.
+
 ## Quick start
 
 ```sh
@@ -303,6 +314,22 @@ Known thaw-js limitations on current main:
   `ERR_CRYPTO_UNKNOWN_CIPHER`. Cipher streams (the Transform API) are missing, KeyObject
   export is PEM only, `crypto.subtle` provides only `digest`, and `generatePrime` and `X509`
   are not implemented.
+
+## Conformance
+
+Thaw tracks how close it is to Node.js and to the ECMAScript specification with ratchets that fail a change if a test that
+used to pass now fails. Each tool has its own README with the exact commands.
+
+| Tool | What it measures |
+|---|---|
+| `tools/test262` | The tc39/test262 suite against `thaw-js-node` (`built-ins`, `language`, `annexB`). The committed baseline passes 38,403 of the 41,628 tests that are run (92.3%); 7,175 are skipped (mainly Temporal, Atomics agents, cross-realm and a few module/import features) and are being brought into scope. |
+| `tools/node-tests` | Node's own `test/parallel` suite, rewritten to ESM and compiled with `thaw build`. 203 of the 1,151 eligible tests pass in the committed baseline. |
+| `tests/node-compat` | One case per `tests/node-compat/<slug>.json`; each must print exactly what real Node prints. |
+| `tools/parity-aot` | A surface matrix of the Node module APIs against Node (every export, arity and shape). |
+| `tools/wire-diff` | HTTP wire-level comparison of the native server against Node. |
+
+Where the specification and V8 disagree, Thaw follows the specification and lists the difference in
+`crates/thaw-js/tests/differential/KNOWN_NODE_DIVERGENCES.md`.
 
 ## Examples
 

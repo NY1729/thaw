@@ -433,8 +433,12 @@ impl Interp {
         }
         let key = self.well_known_key("asyncIterator");
         let method = self.get(iterable, &key)?;
-        if !method.is_callable() {
+        // GetMethod: undefined and null mean "none"; anything else that is not callable is a TypeError
+        if matches!(method, Value::Undefined | Value::Null) {
             return Ok(None);
+        }
+        if !method.is_callable() {
+            return self.throw_error("TypeError", "Symbol.asyncIterator is not a function");
         }
         let iter = self.call(&method, iterable, &[])?;
         if !matches!(iter, Value::Object(_)) {

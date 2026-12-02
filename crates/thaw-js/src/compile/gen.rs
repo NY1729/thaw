@@ -168,6 +168,16 @@ pub(crate) fn compile(
     let mut param_slots = Vec::with_capacity(def.params.len());
     let mut scoped_params = Vec::new();
     let mut scoped_vars = Vec::new();
+    let scoped_tdz: Vec<Rc<str>> = plan
+        .names
+        .iter()
+        .filter(|n| {
+            n.class == NameClass::Scoped
+                && n.level == 1
+                && matches!(n.kind, DeclKind::Let | DeclKind::Const)
+        })
+        .map(|n| intern(&n.name))
+        .collect();
     let mut param_binds = Vec::new();
     for (i, p) in def.params.iter().enumerate() {
         let b = match p {
@@ -241,6 +251,7 @@ pub(crate) fn compile(
             arguments: plan.uses_arguments,
             params: scoped_params,
             vars: scoped_vars,
+            tdz: scoped_tdz,
         }),
         arrow: def.arrow,
         uses_this: def.uses_this,

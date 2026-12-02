@@ -993,11 +993,11 @@ impl RequestContext {
             ),
             res_emitter: [
                 NativeClosure::new(
-                    response_prepend_listener_this as *const c_void,
+                    response_prepend_listener as *const c_void,
                     std::ptr::null_mut(),
                 ),
                 NativeClosure::new(
-                    response_prepend_once_listener_this as *const c_void,
+                    response_prepend_once_listener as *const c_void,
                     std::ptr::null_mut(),
                 ),
                 NativeClosure::new(response_emit as *const c_void, std::ptr::null_mut()),
@@ -1006,12 +1006,12 @@ impl RequestContext {
                     std::ptr::null_mut(),
                 ),
                 NativeClosure::new(
-                    response_remove_all_listeners_this as *const c_void,
+                    response_remove_all_listeners as *const c_void,
                     std::ptr::null_mut(),
                 ),
                 NativeClosure::new(response_event_names as *const c_void, std::ptr::null_mut()),
                 NativeClosure::new(
-                    response_set_max_listeners_this as *const c_void,
+                    response_set_max_listeners as *const c_void,
                     std::ptr::null_mut(),
                 ),
                 NativeClosure::new(
@@ -1672,40 +1672,6 @@ unsafe extern "C" fn response_write_head_dynamic_this(
     response_record(environment)
 }
 
-unsafe extern "C" fn response_prepend_listener_this(
-    environment: *const c_void,
-    event: *const c_char,
-    callback: *const c_void,
-) -> *const c_void {
-    response_prepend_listener(environment, event, callback);
-    response_record(environment)
-}
-
-unsafe extern "C" fn response_prepend_once_listener_this(
-    environment: *const c_void,
-    event: *const c_char,
-    callback: *const c_void,
-) -> *const c_void {
-    response_prepend_once_listener(environment, event, callback);
-    response_record(environment)
-}
-
-unsafe extern "C" fn response_remove_all_listeners_this(
-    environment: *const c_void,
-    event: *const c_char,
-) -> *const c_void {
-    response_remove_all_listeners(environment, event);
-    response_record(environment)
-}
-
-unsafe extern "C" fn response_set_max_listeners_this(
-    environment: *const c_void,
-    count: f64,
-) -> *const c_void {
-    response_set_max_listeners(environment, count);
-    response_record(environment)
-}
-
 /// A response event name Node emits on `ServerResponse` that this runtime can deliver.
 #[derive(Clone, Copy, PartialEq)]
 enum ResponseEvent {
@@ -1830,18 +1796,16 @@ unsafe extern "C" fn response_on(
     environment: *const c_void,
     event: *const c_char,
     callback: *const c_void,
-) -> *const c_void {
-    add_response_listener(environment, event, callback, false);
-    response_record(environment)
+) -> bool {
+    add_response_listener(environment, event, callback, false)
 }
 
 unsafe extern "C" fn response_once(
     environment: *const c_void,
     event: *const c_char,
     callback: *const c_void,
-) -> *const c_void {
-    add_response_listener(environment, event, callback, true);
-    response_record(environment)
+) -> bool {
+    add_response_listener(environment, event, callback, true)
 }
 
 unsafe extern "C" fn response_prepend_listener(
@@ -1955,14 +1919,14 @@ unsafe extern "C" fn response_off(
     environment: *const c_void,
     event: *const c_char,
     callback: *const c_void,
-) -> *const c_void {
+) -> bool {
     let context = request_context(environment);
     if let Some(event) = response_event_named(&string_from_ptr(event)) {
         context.response_listeners.retain(|entry| {
             !(entry.event == event && entry.listener.callback == callback as usize)
         });
     }
-    response_record(environment)
+    true
 }
 
 /// `response.destroy()`: drops the connection without a response, `close` fires with `writableFinished` false.
@@ -7189,14 +7153,13 @@ mod tests {
             let environment = (&context.res_on as *const NativeClosure).cast::<c_void>();
             for (name, callback) in [("finish", &on_finish), ("close", &on_close)] {
                 let name = CString::new(name).unwrap();
-                let returned = unsafe {
+                assert!(unsafe {
                     response_on(
                         environment,
                         name.as_ptr(),
                         (callback as *const NativeClosure).cast(),
                     )
-                };
-                assert!(!returned.is_null());
+                });
             }
             if aborted {
                 mark_response_aborted(&mut context);
