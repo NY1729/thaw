@@ -25,6 +25,8 @@ pub(crate) enum PropKey {
 enum MLoc {
     Index(Value, usize),
     Prop(Value, Rc<str>),
+    /// An object key still awaiting ToPropertyKey (`Interp::settle_loc`).
+    Raw(Value, Value),
 }
 
 pub(crate) fn prop_key(g: &mut Gen, p: &a::MemberProp) -> CG<PropKey> {
@@ -50,6 +52,9 @@ fn locate(it: &mut Interp, f: &mut Frame, obj: Value, key: &PropKey) -> CR<MLoc>
                     return Ok(MLoc::Index(obj, *n as usize));
                 }
             }
+            if matches!(kv, Value::Object(_)) {
+                return Ok(MLoc::Raw(obj, kv));
+            }
             Ok(MLoc::Prop(obj, it.key_of(&kv)))
         }
         // the same decision as the `Value::Number` arm above
@@ -70,7 +75,7 @@ pub(crate) fn callee_key(it: &mut Interp, f: &mut Frame, key: &PropKey) -> CR<Rc
         PropKey::Name(n) => Ok(n.clone()),
         PropKey::Computed(e) => {
             let v = e(it, f)?;
-            Ok(it.key_of(&v))
+            bx(it.prop_key(&v))
         }
         PropKey::Num(e) => {
             let n = e(it, f)?;
@@ -84,6 +89,10 @@ fn load(it: &mut Interp, loc: &MLoc) -> R<Value> {
     match loc {
         MLoc::Index(o, i) => it.get_index(o, *i),
         MLoc::Prop(o, k) => it.get(o, k),
+        MLoc::Raw(o, kv) => {
+            let k = it.raw_key(o, kv)?;
+            it.get(o, &k)
+        }
     }
 }
 
@@ -92,6 +101,21 @@ fn store(it: &mut Interp, loc: &MLoc, v: Value, strict: bool) -> R<()> {
     match loc {
         MLoc::Index(o, i) => it.set_index(o, *i, v, strict),
         MLoc::Prop(o, k) => it.set_impl(o, k, v, strict),
+        MLoc::Raw(o, kv) => {
+            let k = it.raw_key(o, kv)?;
+            it.set_impl(o, &k, v, strict)
+        }
+    }
+}
+
+/// `settle_loc`: runs the pending ToPropertyKey of a `Raw` location once, before a read-modify-write reads it.
+fn settle(it: &mut Interp, loc: MLoc) -> R<MLoc> {
+    match loc {
+        MLoc::Raw(o, kv) => {
+            let k = it.raw_key(&o, &kv)?;
+            Ok(MLoc::Prop(o, k))
+        }
+        l => Ok(l),
     }
 }
 
@@ -140,6 +164,11 @@ pub(crate) fn assign(g: &mut Gen, m: &a::MemberExpr, asg: &a::AssignExpr) -> CG<
         let strict = super::write_strict(st, f);
         let o = obj(it, f)?;
         let loc = locate(it, f, o, &key)?;
+        let loc = if matches!(rmw, Rmw::Set) {
+            loc
+        } else {
+            bx(settle(it, loc))?
+        };
         let v = match rmw {
             Rmw::Set => rhs(it, f)?,
             Rmw::Logic(op) => {
@@ -177,6 +206,7 @@ pub(crate) fn update(g: &mut Gen, m: &a::MemberExpr, inc: bool, prefix: bool) ->
         let strict = super::write_strict(st, f);
         let o = obj(it, f)?;
         let loc = locate(it, f, o, &key)?;
+        let loc = bx(settle(it, loc))?;
         let old = bx(load(it, &loc))?;
         if let Value::BigInt(b) = &old {
             let one = num_bigint::BigInt::from(1);
@@ -225,8 +255,8 @@ fn prop_name(g: &mut Gen, k: &a::PropName) -> CG<PropKey> {
         a::PropName::Ident(i) => PropKey::Name(Rc::from(i.sym.as_ref())),
         a::PropName::Str(s) => PropKey::Name(Rc::from(crate::builtins::wtf8_to_str(&s.value))),
         a::PropName::Num(n) => PropKey::Name(Rc::from(crate::number_to_string(n.value).as_str())),
+        a::PropName::BigInt(b) => PropKey::Name(Rc::from(b.value.to_string().as_str())),
         a::PropName::Computed(c) => PropKey::Computed(expr::compile(g, &c.expr)?),
-        _ => return reject(),
     })
 }
 
@@ -302,22 +332,25 @@ pub(crate) fn object(g: &mut Gen, o: &a::ObjectLit) -> CG<Ex> {
                     it.cstats.closures_created += 1;
                     match kind {
                         FuncKind::Method => {
-                            let m = bx(it.method_value(Some(name), func, &f.scope))?;
+                            let home = it.method_home_scope(func, &obj, &f.scope);
+                            let m = bx(it.method_value(Some(name), func, &home))?;
                             put(&obj, &k, m);
                         }
                         FuncKind::Get => {
+                            let home = it.method_home_scope(func, &obj, &f.scope);
                             let m = bx(it.method_value(
                                 Some(format!("get {name}").into()),
                                 func,
-                                &f.scope,
+                                &home,
                             ))?;
                             crate::define_accessor(&obj, &k, Some(m), None, true);
                         }
                         FuncKind::Set => {
+                            let home = it.method_home_scope(func, &obj, &f.scope);
                             let m = bx(it.method_value(
                                 Some(format!("set {name}").into()),
                                 func,
-                                &f.scope,
+                                &home,
                             ))?;
                             crate::define_accessor(&obj, &k, None, Some(m), true);
                         }
@@ -326,14 +359,7 @@ pub(crate) fn object(g: &mut Gen, o: &a::ObjectLit) -> CG<Ex> {
                 }
                 Field::Spread(e) => {
                     let src = e(it, f)?;
-                    let keys = it
-                        .own_keys(&src)
-                        .into_iter()
-                        .chain(it.own_enumerable_symbol_keys(&src));
-                    for k in keys {
-                        let v = bx(it.get(&src, &k))?;
-                        put(&obj, &k, v);
-                    }
+                    bx(it.copy_data_properties(&obj, &src, &[]))?;
                     continue;
                 }
             };
@@ -354,7 +380,7 @@ fn prop_key_value(it: &mut Interp, f: &mut Frame, k: &PropKey) -> CR<Rc<str>> {
         PropKey::Name(n) => n.clone(),
         PropKey::Computed(e) => {
             let kv = e(it, f)?;
-            it.key_of(&kv)
+            bx(it.prop_key(&kv))?
         }
         PropKey::Num(e) => {
             let n = e(it, f)?;
@@ -370,8 +396,18 @@ pub(crate) fn super_prop(g: &mut Gen, sp: &a::SuperPropExpr) -> CG<Ex> {
         a::SuperProp::Computed(c) => PropKey::Computed(expr::compile(g, &c.expr)?),
     };
     Ok(mk_ex(move |it, f| {
+        let this = it.this_of(&f.scope);
+        // the key expression, then GetSuperBase, then ToPropertyKey
+        let kv = match &key {
+            PropKey::Computed(e) => Some(e(it, f)?),
+            _ => None,
+        };
         let base = bx(it.super_base(&f.scope))?;
-        let k = prop_key_value(it, f, &key)?;
-        bx(it.super_read(&base, &k, &f.scope))
+        let k = match (&key, kv) {
+            (PropKey::Name(n), _) => n.clone(),
+            (_, Some(kv)) => bx(it.prop_key(&kv))?,
+            _ => unreachable!("only a computed key has a value"),
+        };
+        bx(it.super_get(&base, &k, &this))
     }))
 }

@@ -95,14 +95,15 @@ enum Loc {
     Key(Rc<str>),
 }
 
-fn to_loc(it: &mut Interp, key: Num2) -> Loc {
-    match key {
+fn to_loc(it: &mut Interp, base: &Value, key: Num2) -> CR<Loc> {
+    Ok(match key {
         Num2::N(n) => match index(n) {
             Some(i) => Loc::Idx(i),
             None => Loc::Key(it.key_of(&Value::Number(n))),
         },
+        Num2::V(v @ Value::Object(_)) => Loc::Key(bx(it.raw_key(base, &v))?),
         Num2::V(v) => Loc::Key(it.key_of(&v)),
-    }
+    })
 }
 
 impl Elem {
@@ -188,7 +189,7 @@ fn fast_set(v: &Value, i: usize, x: f64) -> bool {
 #[inline(never)]
 fn read_slow(it: &mut Interp, base: &Value, key: Num2) -> CR<Value> {
     it.cstats.note_elem_slow();
-    let loc = to_loc(it, key);
+    let loc = to_loc(it, base, key)?;
     get_at(it, base, &loc)
 }
 
@@ -233,9 +234,15 @@ pub(crate) fn assign(el: Elem, rmw: Rmw, rhs: Ex) -> Ex {
         let strict = super::write_strict(st, f);
         let base = f.slots[el.base as usize].clone();
         let key = el.key.eval_n(it, f)?;
-        let loc = to_loc(it, key);
+        // a plain store converts its key (ToPropertyKey) after the right-hand side; the key is already evaluated
+        let (loc, v) = if matches!(rmw, Rmw::Set) {
+            let v = rhs(it, f)?;
+            (to_loc(it, &base, key)?, v)
+        } else {
+            (to_loc(it, &base, key)?, Value::Undefined)
+        };
         let v = match rmw {
-            Rmw::Set => rhs(it, f)?,
+            Rmw::Set => v,
             Rmw::Logic(op) => {
                 let cur = get_loc(it, &base, &loc)?;
                 let keep = match op {
@@ -266,7 +273,7 @@ pub(crate) fn update(el: Elem, inc: bool, prefix: bool) -> Ex {
         let strict = super::write_strict(st, f);
         let base = f.slots[el.base as usize].clone();
         let key = el.key.eval_n(it, f)?;
-        let loc = to_loc(it, key);
+        let loc = to_loc(it, &base, key)?;
         let old = get_loc(it, &base, &loc)?;
         if let Value::BigInt(b) = &old {
             let one = num_bigint::BigInt::from(1);
