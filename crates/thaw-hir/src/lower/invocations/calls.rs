@@ -3448,6 +3448,8 @@ impl<'a> FnLowerer<'a> {
                 | "clearInterval"
                 | "setImmediate"
                 | "clearImmediate"
+                | "__thaw_adopt_socket"
+                | "__thaw_adopt_head"
         ) && !self.scope.contains_key(&callee_name)
             && !self.signatures.contains_key(&callee_name)
         {
@@ -3480,7 +3482,12 @@ impl<'a> FnLowerer<'a> {
                     HirType::JsValue,
                     HirExpr::Call(
                         Box::new(HirExpr::Var("getDynamicValue".into())),
-                        vec![HirExpr::Lit(HirLit::Str(callee_name))],
+                        vec![HirExpr::Lit(HirLit::Str(if callee_name == "__thaw_adopt_socket" {
+                            // the socket must come from the user-visible `node:net` realm (`instanceof net.Socket`)
+                            "node:net::__thaw_adopt_socket".to_string()
+                        } else {
+                            callee_name
+                        }))],
                     ),
                 )],
             );
@@ -4184,16 +4191,26 @@ impl<'a> FnLowerer<'a> {
             });
             let mut routed = call.clone();
             routed.args = vec![listener];
-            if let Some(should_upgrade) = should_upgrade {
-                if self.signatures.contains_key("__thaw_createServerWithOptions") {
-                    routed.args.push(swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade });
-                    routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
-                        "__thaw_createServerWithOptions".into(),
+            let Some(should_upgrade) = should_upgrade else {
+                return self.lower_call(&routed);
+            };
+            // `createServer(listener).__thaw_setShouldUpgrade(cb)`: the method returns the server.
+            let server = Expr::Call(routed);
+            let setter = swc_ecma_ast::CallExpr {
+                span: call.span,
+                ctxt: Default::default(),
+                callee: Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                    span: call.span,
+                    obj: Box::new(server),
+                    prop: MemberProp::Ident(swc_ecma_ast::IdentName::new(
+                        "__thaw_setShouldUpgrade".into(),
                         call.span,
-                    ))));
-                }
-            }
-            return self.lower_call(&routed);
+                    )),
+                }))),
+                args: vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade }],
+                type_args: None,
+            };
+            return self.lower_call(&setter);
         }
 
         let signature = self.signatures.get(&callee_name).cloned();

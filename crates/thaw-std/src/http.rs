@@ -3643,6 +3643,9 @@ fn try_buffered_request(connection_ptr: *mut ConnectionState) -> Option<bool> {
             }
             let (_, _, _, body_plan, _) = parse_head(&connection.request[..connection.head_end]);
             connection.body_plan = body_plan;
+            if let Some(handled) = try_handover_upgrade(connection_ptr) {
+                return Some(handled);
+            }
             // Deliberately *not* pre-marking `body_complete` here even for
             // `BodyPlan::None` -- `deliver_request_body_listeners`'s first
             // call (right after dispatch) is the one place that transitions
@@ -4091,6 +4094,8 @@ struct Server {
     close_with_callback: *const NativeClosure,
     on: *const NativeClosure,
     on_error: *const NativeClosure,
+    on_upgrade: *const NativeClosure,
+    set_should_upgrade: *const NativeClosure,
     listen_with_host_callback: *const NativeClosure,
     address: *const NativeClosure,
     close_all_connections: *const NativeClosure,
@@ -4459,6 +4464,14 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         server_on_error as *const c_void,
         state.cast(),
     )));
+    let on_upgrade = Box::into_raw(Box::new(NativeClosure::new(
+        server_on_upgrade as *const c_void,
+        state.cast(),
+    )));
+    let set_should_upgrade = Box::into_raw(Box::new(NativeClosure::new(
+        server_set_should_upgrade as *const c_void,
+        state.cast(),
+    )));
     let listen_with_host_callback = Box::into_raw(Box::new(NativeClosure::new(
         server_listen_with_host_callback as *const c_void,
         state.cast(),
@@ -4485,6 +4498,8 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         close_with_callback,
         on,
         on_error,
+        on_upgrade,
+        set_should_upgrade,
         listen_with_host_callback,
         address,
         close_all_connections,
@@ -4511,6 +4526,8 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         close_with_callback,
         on,
         on_error,
+        on_upgrade,
+        set_should_upgrade,
         listen_with_host_callback,
         address,
         close_all_connections as *mut NativeClosure,
@@ -4542,43 +4559,131 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     server.cast()
 }
 
-/// `shouldUpgradeCallback` of each server created with an options object, keyed by the
-/// `Server` record address. Read by the `'upgrade'` dispatch.
-// ponytail: side table so `ServerState` (built in many tests) keeps its shape.
+/// `shouldUpgradeCallback` of each server created with an options object, keyed by `ServerState` address.
+// ponytail: side tables so `ServerState` (built in many tests) keeps its shape.
 static SHOULD_UPGRADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// `(ServerState address, is_connect_event, callback)` for `server.on('upgrade' | 'connect', cb)`.
+static UPGRADE_LISTENERS: Mutex<Vec<(usize, bool, usize)>> = Mutex::new(Vec::new());
 
-#[allow(dead_code)]
-fn should_upgrade_callback(server: usize) -> Option<usize> {
-    let table = SHOULD_UPGRADE.lock().ok()?;
-    table
-        .iter()
-        .find(|(key, _)| *key == server)
-        .map(|(_, callback)| *callback)
-}
-
-/// `http.createServer({ shouldUpgradeCallback }, listener)`.
-#[no_mangle]
-pub extern "C" fn __thaw_createServerWithOptions(
+/// `http.createServer({ shouldUpgradeCallback }, listener)` lowers to `createServer(listener).__thaw_setShouldUpgrade(cb)`.
+unsafe extern "C" fn server_set_should_upgrade(
+    environment: *const c_void,
     callback: *const c_void,
-    should_upgrade: *const c_void,
 ) -> *const c_void {
-    let server = createServer(callback);
-    if !server.is_null() && !should_upgrade.is_null() {
-        let state = unsafe {
-            (*server.cast::<Server>())
-                .listen
-                .cast::<NativeClosure>()
-                .as_ref()
-        }
-        .map(|closure| closure.context as usize);
-        if let Some(state) = state {
-            thaw_arena::replace_reference(state, 0, should_upgrade as usize);
-        }
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    if !callback.is_null() {
+        thaw_arena::replace_reference(closure.context as usize, 0, callback as usize);
         if let Ok(mut table) = SHOULD_UPGRADE.lock() {
-            table.push((server as usize, should_upgrade as usize));
+            table.push((closure.context as usize, callback as usize));
         }
     }
-    server
+    server_record(state)
+}
+
+unsafe extern "C" fn server_on_upgrade(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    let connect = string_from_ptr(event) == "connect";
+    thaw_arena::replace_reference(closure.context as usize, 0, callback as usize);
+    if let Ok(mut table) = UPGRADE_LISTENERS.lock() {
+        table.push((closure.context as usize, connect, callback as usize));
+    }
+    server_record(state)
+}
+
+/// An `Upgrade` request (or `CONNECT`) with a listener (and an accepting `shouldUpgradeCallback`):
+/// the connection leaves the native server, its fd and the bytes after the head go to the listeners.
+/// `None` = serve it as an ordinary request.
+fn try_handover_upgrade(connection_ptr: *mut ConnectionState) -> Option<bool> {
+    let connection = unsafe { &mut *connection_ptr };
+    let state_key = connection.server as usize;
+    let (method, target, _, _, headers) = parse_head(&connection.request[..connection.head_end]);
+    let connect = method == "CONNECT";
+    let upgrade = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("upgrade"))
+        && headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("connection")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    if !connect && !upgrade {
+        return None;
+    }
+    let listeners: Vec<usize> = UPGRADE_LISTENERS
+        .lock()
+        .ok()?
+        .iter()
+        .filter(|(state, is_connect, _)| *state == state_key && *is_connect == connect)
+        .map(|(_, _, callback)| *callback)
+        .collect();
+    let should_upgrade = if connect {
+        None
+    } else {
+        SHOULD_UPGRADE
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(state, _)| *state == state_key)
+            .map(|(_, callback)| *callback)
+    };
+    let mut request = RequestContext::new(&method, &target, &[], &headers, connection_ptr);
+    let accepted = match should_upgrade {
+        Some(callback) => unsafe {
+            type Accept = unsafe extern "C" fn(*const c_void, *const IncomingMessage) -> u8;
+            let code = *(callback as *const *const c_void);
+            let accept: Accept = std::mem::transmute(code);
+            let request_ptr: *const IncomingMessage = &request.request;
+            let accepted = accept(callback as *const c_void, request_ptr) & 1 == 1;
+            thaw_runtime_callback_exception_check();
+            accepted
+        },
+        None => !listeners.is_empty(),
+    };
+    if !accepted {
+        return None;
+    }
+    if listeners.is_empty() {
+        // Node destroys the socket when nothing listens for an accepted upgrade.
+        finish_connection(connection);
+        return Some(false);
+    }
+    let head_hex: String = connection.request[connection.head_end..]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let Some(stream) = connection.stream.take() else {
+        finish_connection(connection);
+        return Some(false);
+    };
+    let fd = std::os::fd::IntoRawFd::into_raw_fd(stream);
+    finish_connection(connection);
+    request.connection = std::ptr::null_mut();
+    // ponytail: the request record is leaked; the listener may keep it indefinitely.
+    let request = Box::leak(request);
+    type Listener = unsafe extern "C" fn(*const c_void, *const IncomingMessage, f64, *const c_char);
+    // ponytail: the fd is adopted once, so only the first listener runs; share the thaw-js socket for more.
+    if let Some(&callback) = listeners.first() {
+        let head = thaw_arena::owned_string(head_hex).cast_const();
+        unsafe {
+            let code = *(callback as *const *const c_void);
+            let listener: Listener = std::mem::transmute(code);
+            listener(
+                callback as *const c_void,
+                &request.request,
+                f64::from(fd),
+                head,
+            );
+            thaw_runtime_callback_exception_check();
+        }
+    }
+    Some(false)
 }
 
 #[cfg(test)]

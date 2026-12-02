@@ -3375,3 +3375,170 @@ pub fn widen_empty_object_fields(module: &Module) -> Module {
     module.visit_mut_with(&mut Widen);
     module
 }
+
+/// `server.on('upgrade' | 'connect', cb)` on a server made by `node:http`'s `createServer`: the native
+/// server hands the listener `(request, fd, head)`, so the user's socket parameter becomes
+/// `const socket = __thaw_adopt_socket(fd)` (a thaw-js `net.Socket`) and the call goes to `__thaw_onUpgrade`.
+pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
+    use std::collections::HashSet;
+    use swc_ecma_ast::*;
+    use swc_ecma_visit::{VisitMut, VisitMutWith};
+    #[derive(Default)]
+    struct Rewrite {
+        http: HashSet<String>,
+        create: HashSet<String>,
+        servers: HashSet<String>,
+        any_namespace: bool,
+    }
+    impl Rewrite {
+        fn is_create(&self, expr: &Expr) -> bool {
+            let Expr::Call(call) = expr else { return false };
+            let Callee::Expr(callee) = &call.callee else { return false };
+            match callee.as_ref() {
+                Expr::Ident(name) => self.create.contains(name.sym.as_ref()),
+                Expr::Member(member) => {
+                    matches!(member.obj.as_ref(), Expr::Ident(obj) if self.any_namespace || self.http.contains(obj.sym.as_ref()))
+                        && matches!(&member.prop, MemberProp::Ident(prop) if prop.sym == *"createServer")
+                }
+                _ => false,
+            }
+        }
+        fn is_server(&self, expr: &Expr) -> bool {
+            match expr {
+                Expr::Ident(name) => self.servers.contains(name.sym.as_ref()),
+                other => self.is_create(other),
+            }
+        }
+    }
+    fn ident(name: &str, span: swc_common::Span) -> Ident {
+        Ident::new_no_ctxt(name.into(), span)
+    }
+    /// `(request, fd, head) => cb(request, __thaw_adopt_socket(fd), head)` for a callback we cannot inline.
+    fn adopt_call(span: swc_common::Span, adopt: &str, argument: &str) -> Expr {
+        Expr::Call(CallExpr {
+            span,
+            ctxt: Default::default(),
+            callee: Callee::Expr(Box::new(Expr::Ident(ident(adopt, span)))),
+            args: vec![ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(ident(argument, span))) }],
+            type_args: None,
+        })
+    }
+    fn wrap(callback: Box<Expr>, span: swc_common::Span) -> Option<Box<Expr>> {
+        match *callback {
+            Expr::Arrow(mut arrow) => {
+                if arrow.is_async || arrow.params.len() < 2 {
+                    return Some(Box::new(Expr::Arrow(arrow)));
+                }
+                let mut stmts = Vec::new();
+                for (index, adopt, raw) in [(1, "__thaw_adopt_socket", "__thaw_fd"), (2, "__thaw_adopt_head", "__thaw_head")] {
+                    if index >= arrow.params.len() {
+                        continue;
+                    }
+                    let Pat::Ident(user) = &arrow.params[index] else { return None };
+                    let user_name = user.id.clone();
+                    arrow.params[index] = Pat::Ident(BindingIdent::from(ident(raw, span)));
+                    stmts.push(Stmt::Decl(Decl::Var(Box::new(VarDecl {
+                        span,
+                        ctxt: Default::default(),
+                        kind: VarDeclKind::Const,
+                        declare: false,
+                        decls: vec![VarDeclarator {
+                            span,
+                            name: Pat::Ident(BindingIdent::from(user_name)),
+                            init: Some(Box::new(adopt_call(span, adopt, raw))),
+                            definite: false,
+                        }],
+                    }))));
+                }
+                match *arrow.body {
+                    ArrowFunctionBody::FunctionBody(body) => stmts.extend(body.stmts),
+                    ArrowFunctionBody::Expr(expr) => stmts.push(Stmt::Return(ReturnStmt { span, arg: Some(expr) })),
+                }
+                arrow.body = Box::new(ArrowFunctionBody::FunctionBody(FunctionBody { span, stmts }));
+                Some(Box::new(Expr::Arrow(arrow)))
+            }
+            Expr::Ident(callee) => {
+                let param = |name: &str| Pat::Ident(BindingIdent::from(ident(name, span)));
+                let var = |name: &str| ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(ident(name, span))) };
+                let call = Expr::Call(CallExpr {
+                    span,
+                    ctxt: Default::default(),
+                    callee: Callee::Expr(Box::new(Expr::Ident(callee))),
+                    args: vec![
+                        var("__thaw_req"),
+                        ExprOrSpread { spread: None, expr: Box::new(adopt_call(span, "__thaw_adopt_socket", "__thaw_fd")) },
+                        ExprOrSpread { spread: None, expr: Box::new(adopt_call(span, "__thaw_adopt_head", "__thaw_head")) },
+                    ],
+                    type_args: None,
+                });
+                Some(Box::new(Expr::Arrow(ArrowExpr {
+                    span,
+                    ctxt: Default::default(),
+                    params: vec![param("__thaw_req"), param("__thaw_fd"), param("__thaw_head")],
+                    body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody {
+                        span,
+                        stmts: vec![Stmt::Expr(ExprStmt { span, expr: Box::new(call) })],
+                    })),
+                    is_async: false,
+                    is_generator: false,
+                    type_params: None,
+                    return_type: None,
+                })))
+            }
+            _ => None,
+        }
+    }
+    impl VisitMut for Rewrite {
+        fn visit_mut_var_declarator(&mut self, declarator: &mut VarDeclarator) {
+            declarator.visit_mut_children_with(self);
+            if let (Pat::Ident(name), Some(init)) = (&declarator.name, &declarator.init) {
+                if self.is_create(init) {
+                    self.servers.insert(name.id.sym.to_string());
+                }
+            }
+        }
+        fn visit_mut_call_expr(&mut self, call: &mut CallExpr) {
+            call.visit_mut_children_with(self);
+            let Callee::Expr(callee) = &mut call.callee else { return };
+            let Expr::Member(member) = callee.as_mut() else { return };
+            let MemberProp::Ident(prop) = &mut member.prop else { return };
+            if prop.sym != *"on"
+                || call.args.len() != 2
+                || call.args.iter().any(|argument| argument.spread.is_some())
+                || !self.is_server(&member.obj)
+                || !matches!(call.args[0].expr.as_ref(), Expr::Lit(Lit::Str(event)) if event.value == *"upgrade" || event.value == *"connect")
+            {
+                return;
+            }
+            let span = call.span;
+            let placeholder = Box::new(Expr::Lit(Lit::Null(Null { span })));
+            let callback = std::mem::replace(&mut call.args[1].expr, placeholder);
+            match wrap(callback.clone(), span) {
+                Some(wrapped) => {
+                    call.args[1].expr = wrapped;
+                    prop.sym = "__thaw_onUpgrade".into();
+                }
+                None => call.args[1].expr = callback,
+            }
+        }
+    }
+    // By now the imports are gone; the native `node:http` declarations carry `__thaw_createServerOnce`.
+    // ponytail: any `x.createServer(..)` then counts, so a program that also imports `node:https` and
+    // listens for its 'upgrade' misroutes; tag the receiver by import when that matters.
+    struct Marker(bool);
+    impl swc_ecma_visit::Visit for Marker {
+        fn visit_fn_decl(&mut self, decl: &FnDecl) {
+            self.0 |= decl.ident.sym == *"__thaw_createServerOnce";
+        }
+    }
+    let mut marker = Marker(false);
+    swc_ecma_visit::VisitWith::visit_with(module, &mut marker);
+    if !marker.0 {
+        return module.clone();
+    }
+    let mut rewrite = Rewrite { any_namespace: true, ..Rewrite::default() };
+    rewrite.create.insert("createServer".into());
+    let mut module = module.clone();
+    module.visit_mut_with(&mut rewrite);
+    module
+}
