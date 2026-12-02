@@ -92,6 +92,12 @@ function skip(msg: any) {
   process.exit(0);
 }
 
+function skipIf32Bits() {
+  if (process.arch === 'ia32' || process.arch === 'arm') skip('The tested feature is not available in 32bit builds.');
+}
+
+function allowGlobals(..._allowlist: any[]) {}
+
 function platformTimeout(ms: any): any {
   return ms;
 }
@@ -154,7 +160,7 @@ const PIPE = path.join(path.relative(process.cwd(), `${process.env.TMPDIR || '/t
 const common: any = {
   expectsError, getArrayBufferViews, getBufferSources, hasIntl, hasCrypto,
   invalidArgTypeHelper, isDebug, isLinux, isMacOS, isWindows, mustCall, mustCallAtLeast, mustNotCall,
-  mustSucceed, PIPE, platformTimeout, printSkipMessage, skip,
+  mustSucceed, PIPE, platformTimeout, printSkipMessage, skip, skipIf32Bits, allowGlobals,
   isFreeBSD: false, isOpenBSD: false, isSunOS: false, isAIX: false, isIBMi: false, isASan: false,
   hasIPv6: true,
   localhostIPv4: '127.0.0.1',
