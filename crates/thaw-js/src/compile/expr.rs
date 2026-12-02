@@ -434,7 +434,12 @@ fn unary(g: &mut Gen, op: a::UnaryOp, arg: &a::Expr) -> CG<Ex> {
         return Ok(mk_ex(move |it, f| {
             let v = match &p {
                 Place::Slot { k, .. } => f.slots[*k as usize].clone(),
-                Place::Free(id, _) => it.lookup_ident(&f.scope, id).unwrap_or(Value::Undefined),
+                Place::Free(id, _) => match it.lookup_ident(&f.scope, id) {
+                    // a `let`/`const` in its TDZ: `typeof` throws, as `eval_unary` does
+                    Some(Value::Hole) => return bx(it.eval_ident(id, &f.scope)),
+                    Some(v) => v,
+                    None => Value::Undefined,
+                },
             };
             Ok(typeof_value(&v))
         }));

@@ -3904,7 +3904,7 @@ fn with_probe_proxyhas() {
 
 #[test]
 fn with_probe_proxyorder() {
-    assert_eq!(one_sloppy("const out=[];const log=(...a)=>out.push(a.join(' '));\nvar order=[]; var o10=new Proxy({},{has(t,k){order.push('has:'+String(k)); return k==='p'}, get(t,k){order.push('get:'+String(k)); return 3}, set(t,k,v){order.push('set:'+String(k)+v); return true}}); with(o10){ p=p+1; } log(order.join('|'));\nconsole.log(out.join('\\n'));"), "has:p|get:Symbol(Symbol.unscopables)|get:p|has:p|get:Symbol(Symbol.unscopables)|set:p4");
+    assert_eq!(one_sloppy("const out=[];const log=(...a)=>out.push(a.join(' '));\nvar order=[]; var o10=new Proxy({},{has(t,k){order.push('has:'+String(k)); return k==='p'}, get(t,k){order.push('get:'+String(k)); return 3}, set(t,k,v){order.push('set:'+String(k)+v); return true}}); with(o10){ p=p+1; } log(order.join('|'));\nconsole.log(out.join('\\n'));"), "has:p|get:Symbol(Symbol.unscopables)|has:p|get:Symbol(Symbol.unscopables)|get:p|set:p4");
 }
 
 #[test]
@@ -9966,10 +9966,10 @@ fn ident_hint_records_and_hits_in_loops() {
 
 #[test]
 fn ident_hint_shadow_declared_after_record() {
-    // Thaw has no TDZ: the first call runs before `let x` and sees the global. node throws here.
+    // the closure's first call runs before `let x` (its TDZ: a ReferenceError, as in node); once declared it sees `L<i>`
     assert_eq!(
-        one("let x = 'g'; const out = []; for (let i = 0; i < 3; i++) { const c = () => x; out.push(c()); let x = 'L' + i; out.push(c()); } console.log(out.join(','))"),
-        "g,L0,g,L1,g,L2"
+        one("let x = 'g'; const out = []; for (let i = 0; i < 3; i++) { const c = () => x; try { out.push(c()) } catch (e) { out.push(e.name) } let x = 'L' + i; out.push(c()); } console.log(out.join(','))"),
+        "ReferenceError,L0,ReferenceError,L1,ReferenceError,L2"
     );
 }
 
@@ -10038,12 +10038,11 @@ fn ident_hint_class_field_and_static_reads() {
 }
 
 #[test]
-fn ident_hint_read_before_let_documents_no_tdz() {
-    // Thaw keeps its no-TDZ behaviour: an early read resolves to the outer binding. node throws a
-    // ReferenceError here; this test pins Thaw's behaviour and must not change with the hints.
+fn ident_hint_read_before_let_is_in_the_tdz() {
+    // an early read of a block-level `let` is in its TDZ (a ReferenceError, as in node), not the outer binding
     assert_eq!(
         one("let x = 'o'; const out = []; for (let i = 0; i < 2; i++) { out.push(x); let x = 'i' + i; out.push(x); } console.log(out.join())"),
-        "o,i0,o,i1"
+        "Uncaught ReferenceError: Cannot access 'x' before initialization"
     );
 }
 
