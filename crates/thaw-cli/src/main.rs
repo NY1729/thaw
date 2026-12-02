@@ -6,6 +6,7 @@ use thaw_llvm::HirCompiler;
 
 mod event_emitter_base;
 mod module_graph;
+mod msvc;
 include!("compat.rs");
 include!("node_compat.rs");
 include!("completeness.rs");
@@ -473,6 +474,8 @@ include!("object_format.rs");
 
 const ARTIFACT_MARKER: &str = "THAW_ARTIFACT_V1:";
 const ARTIFACT_SECTION: &[u8] = b".thaw.artifact";
+/// PE images keep only 8-character section names, so the Windows build emits this shorter one.
+const COFF_ARTIFACT_SECTION: &[u8] = b".thawart";
 
 #[derive(Clone, Copy)]
 enum ElfEndian {
@@ -638,7 +641,23 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
             };
             ("Mach-O 64", architecture, "dynamic-system")
         }
-        _ => {
+        ObjFormat::Coff => {
+            let machine = u16::from_le_bytes(
+                bytes
+                    .get(coff_header_offset(&bytes)? + 4..)
+                    .and_then(|rest| rest.get(..2))
+                    .ok_or("truncated PE header")?
+                    .try_into()
+                    .unwrap(),
+            );
+            let architecture = match machine {
+                0x8664 => "x86_64",
+                0xaa64 => "aarch64",
+                _ => "unknown",
+            };
+            ("PE32+", architecture, "dynamic-system")
+        }
+        ObjFormat::Elf => {
             let endian =
                 elf_endian(&bytes).map_err(|error| format!("`{}`: {error}", path.display()))?;
             let architecture = match endian.u16(&bytes[18..])? {

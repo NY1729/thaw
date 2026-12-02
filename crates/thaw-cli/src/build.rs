@@ -1341,14 +1341,20 @@ fn build_with_native_mode_routed(
     // `--link <path>` lets a program using `declare function` (see
     // docs/design/bridge.md section 6) actually resolve at link time,
     // until thaw-registry can fetch/build that library automatically.
-    let mut linker = Command::new("cc");
+    // Windows links through clang (lld-link) with the MSVC library directories in `LIB`.
+    let mut linker = Command::new(if cfg!(windows) { "clang" } else { "cc" });
+    #[cfg(windows)]
+    linker.env(
+        "LIB",
+        crate::msvc::lib_env(&|name| std::env::var(name).ok(), crate::msvc::lib_arch())?,
+    );
     if let Some(arg) = preferred_linker_arg(static_link, lld_available()) {
         linker.arg(arg);
     }
     if cfg!(target_os = "linux") {
         linker.arg("-no-pie");
     }
-    if static_link {
+    if static_link && !cfg!(windows) {
         linker.arg("-static").arg("-Wl,--no-dynamic-linker");
     }
     linker.arg(&obj_path);
@@ -1408,8 +1414,7 @@ fn build_with_native_mode_routed(
         // thaw-js's C code calls libm math functions directly; `rustc`
         // normally adds `-lm` automatically when it does the final link,
         // but this is a manual `cc` invocation instead.
-        .arg("-lm")
-        .arg("-ldl")
+        .args(libm_and_dl_args())
         .args(apple_system_libs())
         // Every support crate is a static archive. Keep only the runtime
         // sections reached by this particular program, then remove the
@@ -1809,9 +1814,14 @@ fn thaw_js_drain_export_needed(uses_thaw_js: bool) -> bool {
 }
 
 /// Linker flags that differ between ELF (GNU ld/lld) and Mach-O (Apple ld). Everything else is shared.
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", windows)))]
 fn gc_and_keep_args() -> [&'static str; 2] {
     ["-Wl,--gc-sections", "-Wl,--undefined=__thaw_artifact_metadata"]
+}
+
+#[cfg(windows)]
+fn gc_and_keep_args() -> [&'static str; 3] {
+    crate::msvc::gc_and_keep_args()
 }
 
 #[cfg(target_vendor = "apple")]
@@ -1819,9 +1829,14 @@ fn gc_and_keep_args() -> [&'static str; 2] {
     ["-Wl,-dead_strip", "-Wl,-u,___thaw_artifact_metadata"]
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", windows)))]
 fn strip_args() -> [&'static str; 1] {
     ["-Wl,--strip-all"]
+}
+
+#[cfg(windows)]
+fn strip_args() -> [&'static str; 0] {
+    crate::msvc::strip_args()
 }
 
 // Apple ld signs arm64 output itself; stripping with `-S -x` keeps that signature valid.
@@ -1842,6 +1857,9 @@ fn apple_system_libs() -> [&'static str; 1] {
 
 /// `-Wl,--export-dynamic-symbol=<name>` on ELF; `-Wl,-exported_symbol,_<name>` on Mach-O.
 fn export_args(elf_args: &[&'static str]) -> Vec<String> {
+    if cfg!(windows) {
+        return crate::msvc::export_args(elf_args);
+    }
     elf_args
         .iter()
         .map(|arg| match arg.strip_prefix("-Wl,--export-dynamic-symbol=") {
@@ -1849,6 +1867,17 @@ fn export_args(elf_args: &[&'static str]) -> Vec<String> {
             _ => (*arg).to_string(),
         })
         .collect()
+}
+
+/// `-lm -ldl` on unix; the Windows system import libraries on Windows (no libm/libdl there).
+#[cfg(not(windows))]
+fn libm_and_dl_args() -> [&'static str; 2] {
+    ["-lm", "-ldl"]
+}
+
+#[cfg(windows)]
+fn libm_and_dl_args() -> [&'static str; 11] {
+    crate::msvc::system_libs()
 }
 
 fn lld_available() -> bool {
@@ -1865,7 +1894,9 @@ fn lld_available() -> bool {
 
 fn preferred_linker_arg(static_link: bool, lld_available: bool) -> Option<&'static str> {
     // Apple's own linker is the Mach-O path; lld is only the ELF preference.
-    (!static_link && lld_available && !cfg!(target_vendor = "apple")).then_some("-fuse-ld=lld")
+    // lld-link is the only linker used for Windows output.
+    ((!static_link && lld_available && !cfg!(target_vendor = "apple")) || cfg!(windows))
+        .then_some("-fuse-ld=lld")
 }
 
 #[test]
