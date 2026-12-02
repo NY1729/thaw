@@ -535,6 +535,45 @@ impl Interp {
         Ok(Value::Undefined)
     }
 
+    /// The scope an object-literal method closes over: when its body can reach `super` (a `super.x`, or a direct
+    /// `eval` that may contain one) a child scope binds `%home` to the literal, as a class scope does.
+    pub(crate) fn method_home_scope(
+        &mut self,
+        func: &a::Function,
+        obj: &Obj,
+        scope: &Rc<Scope>,
+    ) -> Rc<Scope> {
+        #[derive(Default)]
+        struct Finder(bool);
+        impl Visit for Finder {
+            fn visit_super_prop_expr(&mut self, _: &a::SuperPropExpr) {
+                self.0 = true;
+            }
+            fn visit_call_expr(&mut self, n: &a::CallExpr) {
+                if let a::Callee::Expr(callee) = &n.callee {
+                    self.0 |= is_direct_eval(callee);
+                }
+                n.visit_children_with(self);
+            }
+        }
+        let key = (self.run_id, func.span.lo.0);
+        let uses = match self.uses_super.get(&key) {
+            Some(u) => *u,
+            None => {
+                let mut f = Finder::default();
+                func.visit_with(&mut f);
+                self.uses_super.insert(key, f.0);
+                f.0
+            }
+        };
+        if !uses {
+            return scope.clone();
+        }
+        let home = Scope::new(Some(scope.clone()));
+        home.declare("%home", Value::Object(obj.clone()), false);
+        home
+    }
+
     /// The object `super.x` looks up on: the home object's prototype.
     pub(crate) fn super_base(&mut self, scope: &Rc<Scope>) -> R<Value> {
         match self.lookup(scope, "%home") {
@@ -542,19 +581,6 @@ impl Interp {
                 Ok(h.proto.borrow().clone().map_or(Value::Null, Value::Object))
             }
             _ => self.throw_error("SyntaxError", "'super' keyword unexpected here"),
-        }
-    }
-
-    /// `super[key]` once the base and the key are known: accessors on the base run with the current `this`.
-    pub(crate) fn super_read(&mut self, base: &Value, key: &str, scope: &Rc<Scope>) -> R<Value> {
-        let this = self.this_of(scope);
-        match base {
-            Value::Object(o) => match find_in_chain(o, key) {
-                Some(Slot::Data(v)) => Ok(v),
-                Some(Slot::Accessor { get: Some(g), .. }) => self.call(&g, &this, &[]),
-                _ => Ok(Value::Undefined),
-            },
-            _ => Ok(Value::Undefined),
         }
     }
 

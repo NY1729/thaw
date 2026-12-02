@@ -3902,9 +3902,11 @@ fn with_probe_proxyhas() {
     assert_eq!(one_sloppy("const out=[];const log=(...a)=>out.push(a.join(' '));\nvar seen=[]; var p=new Proxy({x:1},{has(t,k){seen.push(String(k));return k in t}, get(t,k){ if(k===Symbol.unscopables) return undefined; return t[k]}}); with(p){ log(x); log(typeof nope); } log(seen.join());\nconsole.log(out.join('\\n'));"), "1|undefined|log,x,log,nope");
 }
 
+// Known divergence from Node 22 (see crates/thaw-js/tests/differential/KNOWN_NODE_DIVERGENCES.md): V8 resolves the
+// name again at the store for `p = p + 1`; the spec and test262 resolve the reference before the right-hand side.
 #[test]
 fn with_probe_proxyorder() {
-    assert_eq!(one_sloppy("const out=[];const log=(...a)=>out.push(a.join(' '));\nvar order=[]; var o10=new Proxy({},{has(t,k){order.push('has:'+String(k)); return k==='p'}, get(t,k){order.push('get:'+String(k)); return 3}, set(t,k,v){order.push('set:'+String(k)+v); return true}}); with(o10){ p=p+1; } log(order.join('|'));\nconsole.log(out.join('\\n'));"), "has:p|get:Symbol(Symbol.unscopables)|get:p|has:p|get:Symbol(Symbol.unscopables)|set:p4");
+    assert_eq!(one_sloppy("const out=[];const log=(...a)=>out.push(a.join(' '));\nvar order=[]; var o10=new Proxy({},{has(t,k){order.push('has:'+String(k)); return k==='p'}, get(t,k){order.push('get:'+String(k)); return 3}, set(t,k,v){order.push('set:'+String(k)+v); return true}}); with(o10){ p=p+1; } log(order.join('|'));\nconsole.log(out.join('\\n'));"), "has:p|get:Symbol(Symbol.unscopables)|has:p|get:Symbol(Symbol.unscopables)|get:p|set:p4");
 }
 
 #[test]
@@ -9966,10 +9968,10 @@ fn ident_hint_records_and_hits_in_loops() {
 
 #[test]
 fn ident_hint_shadow_declared_after_record() {
-    // Thaw has no TDZ: the first call runs before `let x` and sees the global. node throws here.
+    // the closure's first call runs before `let x` (its TDZ: a ReferenceError, as in node); once declared it sees `L<i>`
     assert_eq!(
-        one("let x = 'g'; const out = []; for (let i = 0; i < 3; i++) { const c = () => x; out.push(c()); let x = 'L' + i; out.push(c()); } console.log(out.join(','))"),
-        "g,L0,g,L1,g,L2"
+        one("let x = 'g'; const out = []; for (let i = 0; i < 3; i++) { const c = () => x; try { out.push(c()) } catch (e) { out.push(e.name) } let x = 'L' + i; out.push(c()); } console.log(out.join(','))"),
+        "ReferenceError,L0,ReferenceError,L1,ReferenceError,L2"
     );
 }
 
@@ -10038,12 +10040,11 @@ fn ident_hint_class_field_and_static_reads() {
 }
 
 #[test]
-fn ident_hint_read_before_let_documents_no_tdz() {
-    // Thaw keeps its no-TDZ behaviour: an early read resolves to the outer binding. node throws a
-    // ReferenceError here; this test pins Thaw's behaviour and must not change with the hints.
+fn ident_hint_read_before_let_is_in_the_tdz() {
+    // an early read of a block-level `let` is in its TDZ (a ReferenceError, as in node), not the outer binding
     assert_eq!(
         one("let x = 'o'; const out = []; for (let i = 0; i < 2; i++) { out.push(x); let x = 'i' + i; out.push(x); } console.log(out.join())"),
-        "o,i0,o,i1"
+        "Uncaught ReferenceError: Cannot access 'x' before initialization"
     );
 }
 
@@ -13575,5 +13576,74 @@ fn global_declaration_instantiation_early_errors() {
     assert_eq!(
         &*it.to_str(&r),
         "ok,SyntaxError,ok,SyntaxError,ok,SyntaxError,ok,SyntaxError,SyntaxError,SyntaxError,TypeError,ok,TypeError,undefinedundefinedundefinedundefined"
+    );
+}
+
+#[test]
+fn assignment_references_follow_the_spec_order() {
+    // compound: ToPropertyKey runs before the right-hand side; plain `=`: after it
+    assert_eq!(
+        one(
+            "var log=[]; var k={toString(){log.push('key');return 'a'}}; var o={a:1}; \
+             o[k] += (log.push('rhs'),1); o[k] = (log.push('rhs2'),2); console.log(log.join())"
+        ),
+        "key,rhs,rhs2,key"
+    );
+    // a `with` reference survives the binding vanishing while the right-hand side runs
+    assert_eq!(
+        run_main_lines(
+            "var x=0; var s={get x(){delete this.x;return 2}}; with(s){x*=3}; console.log(s.x,x)"
+        ),
+        "6 0"
+    );
+    // a parenthesised target is not a named evaluation
+    assert_eq!(
+        one("var f; (f) = function(){}; console.log(f.name === '')"),
+        "true"
+    );
+}
+
+#[test]
+fn object_literal_methods_reach_super() {
+    assert_eq!(
+        one("var o={__proto__:{y:1},m(){return super.y},get g(){return super.y},set s(v){super.z=v}}; \
+             o.s=7; console.log(o.m(),o.g,o.z)"),
+        "1 1 7"
+    );
+}
+
+#[test]
+fn array_destructuring_closes_a_user_iterator() {
+    assert_eq!(
+        one("var n=0; var it={[Symbol.iterator](){return {next(){return {done:false,value:1}},return(){n++;return null}}}}; \
+             try{ var a; [a]=it }catch(e){console.log(e.constructor===TypeError)}; console.log(n)"),
+        "true|1"
+    );
+    assert_eq!(
+        one("var n=0; var it={[Symbol.iterator](){return {next(){return {done:true}},return(){n++;return {}}}}}; \
+             try{ [{}[(()=>{throw 1})()]]=it }catch(e){}; console.log(n)"),
+        "1"
+    );
+}
+
+#[test]
+fn for_of_over_a_typed_array_sees_stores() {
+    assert_eq!(
+        one("var a=new Int8Array([1,2,3]); var s=[]; for (var x of a){ s.push(x); a[1]=9 } console.log(s.join())"),
+        "1,9,3"
+    );
+}
+
+#[test]
+fn lexical_bindings_are_in_their_tdz_until_declared() {
+    assert_eq!(
+        one("var r=[]; try{ x=1 }catch(e){r.push(e.name)}; try{ [x]=[1] }catch(e){r.push(e.name)}; \
+             try{ typeof x }catch(e){r.push(e.name)}; { try{ y }catch(e){r.push(e.name)} let y=2 } \
+             try{ for (let z of [z]) ; }catch(e){r.push(e.name)}; let x; console.log(r.join())"),
+        "ReferenceError,ReferenceError,ReferenceError,ReferenceError,ReferenceError"
+    );
+    assert_eq!(
+        one("function f(){ return g() } let v=1; function g(){ return v } console.log(f())"),
+        "1"
     );
 }

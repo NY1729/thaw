@@ -355,6 +355,8 @@ pub(crate) enum ItemsIter {
     Live(Obj, Rc<Cell<usize>>, bool),
     /// a dense array read by index at each step, so pushes/pops/shifts during the loop are seen
     Arr(Obj, usize),
+    /// a typed array read by index at each step: stores made during the loop are seen
+    Typed(Obj, usize),
 }
 
 impl ItemsIter {
@@ -364,6 +366,14 @@ impl ItemsIter {
             ItemsIter::Arr(a, i) => {
                 let v = match &*a.kind.borrow() {
                     Kind::Array(items) => items.get(*i).map(|v| unhole(Some(v)))?,
+                    _ => return None,
+                };
+                *i += 1;
+                Some(v)
+            }
+            ItemsIter::Typed(a, i) => {
+                let v = match &*a.kind.borrow() {
+                    Kind::Typed(t) if !t.gone() => t.get_value(*i)?,
                     _ => return None,
                 };
                 *i += 1;
@@ -470,6 +480,9 @@ impl Interp {
                 Kind::Set(_) => false,
                 Kind::Array(_) if !crate::array_snapshot_unsafe(o) => {
                     return Some(ItemsIter::Arr(o.clone(), 0))
+                }
+                Kind::Typed(t) if !t.gone() && !t.rz => {
+                    return Some(ItemsIter::Typed(o.clone(), 0))
                 }
                 _ => return self.iter_items(v).map(|x| ItemsIter::Snap(x.into_iter())),
             };
