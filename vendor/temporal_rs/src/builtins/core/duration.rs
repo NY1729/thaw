@@ -26,9 +26,6 @@ use self::normalized::TimeDuration;
 mod date;
 pub(crate) mod normalized;
 
-#[cfg(test)]
-mod tests;
-
 #[doc(inline)]
 pub use date::DateDuration;
 
