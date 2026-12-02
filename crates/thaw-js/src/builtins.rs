@@ -1622,6 +1622,15 @@ impl Interp {
         let Value::Object(o) = target else {
             return self.throw_error("TypeError", "Cannot add property to a non-object");
         };
+        // appending to an extensible plain array (a species/custom-constructor result): no descriptor object per element
+        if o.ext.get() == 0 && !o.frozen.get() && !o.len_ro.get() && !o.is_exotic() {
+            if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
+                if items.len() == i {
+                    items.push(v);
+                    return Ok(());
+                }
+            }
+        }
         let d = self.plain();
         put(&d, "value", v);
         put(&d, "writable", Value::Bool(true));
