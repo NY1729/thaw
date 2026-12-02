@@ -4978,7 +4978,7 @@ impl<'a> FnLowerer<'a> {
                             ctxt: Default::default(),
                             callee: Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
                                 span,
-                                obj: Box::new(source),
+                                obj: Box::new(source.clone()),
                                 prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("slice".into(), span)),
                             }))),
                             args: vec![swc_ecma_ast::ExprOrSpread {
@@ -4991,7 +4991,71 @@ impl<'a> FnLowerer<'a> {
                             }],
                             type_args: None,
                         });
-                        let tail = self.lower_expr_with_expected_type(&slice, Some(&HirType::Array(Box::new(element))))?;
+                        let json_wrap = element == HirType::Json && !matches!(&source_type, HirType::Array(e) if **e == HirType::Json);
+                        let mut slice = slice;
+                        // `f(a, ...xs)` into `...Json[]`: spread `[a, ...xs]` as one typed array before the Json map.
+                        if json_wrap && lowered_arguments.len() > fixed {
+                            let leading_count = lowered_arguments.len() - fixed;
+                            if let Some(position) = call.args.iter().position(|candidate| std::ptr::eq(candidate, arg)).filter(|position| *position >= leading_count) {
+                                let leading = &call.args[position - leading_count..position];
+                                if leading.iter().all(|candidate| candidate.spread.is_none()) {
+                                    let mut elems = leading.iter().cloned().map(Some).collect::<Vec<_>>();
+                                    elems.push(Some(swc_ecma_ast::ExprOrSpread { spread: Some(span), expr: Box::new(source.clone()) }));
+                                    lowered_arguments.truncate(fixed);
+                                    slice = Expr::Array(swc_ecma_ast::ArrayLit { span, elems });
+                                }
+                            }
+                        }
+                        // A typed array into a `...Json[]` rest is mapped through an `any` identity so each element becomes `Json`.
+                        let slice = if json_wrap {
+                            let any = || Box::new(swc_ecma_ast::TsTypeAnn {
+                                span,
+                                type_ann: Box::new(swc_ecma_ast::TsType::TsKeywordType(swc_ecma_ast::TsKeywordType {
+                                    span,
+                                    kind: swc_ecma_ast::TsKeywordTypeKind::TsAnyKeyword,
+                                })),
+                            });
+                            let item = || Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("__thaw_rest_item".into(), span));
+                            let identity = Expr::Arrow(swc_ecma_ast::ArrowExpr {
+                                span,
+                                ctxt: Default::default(),
+                                params: vec![swc_ecma_ast::Pat::Ident(swc_ecma_ast::BindingIdent {
+                                    id: swc_ecma_ast::Ident::new_no_ctxt("__thaw_rest_item".into(), span),
+                                    type_ann: Some(any()),
+                                })],
+                                body: Box::new(swc_ecma_ast::ArrowFunctionBody::Expr(Box::new(item()))),
+                                is_async: false,
+                                is_generator: false,
+                                type_params: None,
+                                return_type: Some(any()),
+                            });
+                            Expr::Call(swc_ecma_ast::CallExpr {
+                                span,
+                                ctxt: Default::default(),
+                                callee: Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                                    span,
+                                    obj: Box::new(slice),
+                                    prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("map".into(), span)),
+                                }))),
+                                args: vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(identity) }],
+                                type_args: None,
+                            })
+                        } else {
+                            slice
+                        };
+                        let tail = self.lower_expr_with_expected_type(&slice, Some(&HirType::Array(Box::new(element.clone()))))?;
+                        // Arguments before the spread that already sit in rest positions
+                        // (`f(a, ...xs)` into `f(...rest)`) join the forwarded tail.
+                        let tail = if lowered_arguments.len() > fixed {
+                            let leading = lowered_arguments
+                                .split_off(fixed)
+                                .into_iter()
+                                .map(|value| self.coerce_to_declared(&element, value))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            HirExpr::ArrayConcat(vec![HirExpr::ArrayLit(leading), tail], element)
+                        } else {
+                            tail
+                        };
                         lowered_arguments.push(tail);
                         forwarded_rest_array = true;
                     }

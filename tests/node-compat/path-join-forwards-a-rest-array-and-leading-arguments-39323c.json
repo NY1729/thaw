@@ -1,0 +1,5 @@
+{
+  "name": "path.join forwards a rest array and leading arguments",
+  "expect": "matched",
+  "source": "import path from 'path';\nfunction pick(...parts: string[]): string {\n  return path.join('/base', ...parts);\n}\nfunction main(): void {\n  console.log(pick('a'));\n  console.log(pick('a', 'b', 'c'));\n  console.log(path.join(...['x', 'y', 'z']));\n}\n"
+}

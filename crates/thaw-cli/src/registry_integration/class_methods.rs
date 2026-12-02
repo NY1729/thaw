@@ -2494,6 +2494,46 @@ fn rewrite_external_class_methods_with_static_qualified_named(
         }
 
         fn visit_call_expr(&mut self, call: &CallExpr) {
+            // `fs.readFile(p, opts, cb)` on a node:* default/namespace import: pick among the
+            // member's overloads by arity and argument types, like a bare imported function.
+            if let Callee::Expr(callee) = &call.callee {
+                if let Expr::Member(member) = callee.as_ref() {
+                    if let (Expr::Ident(object), Some(property)) =
+                        (member.obj.as_ref(), member_property_name(&member.prop))
+                    {
+                        let package = self.imported_from.get(object.sym.as_str()).filter(|package| package.starts_with("node:"));
+                        if let (Some(package), false) = (package, self.local_bindings.contains(object.sym.as_str())) {
+                            let match_name = qualified_export_alias(package, &property);
+                            let candidates = self.functions.iter().filter(|candidate| candidate.0 == match_name).count();
+                            let best = self
+                                .functions
+                                .iter()
+                                .filter(|(name, _, min_arity, max_arity, _, _, _)| {
+                                    *name == match_name && call.args.len() >= *min_arity && call.args.len() <= *max_arity
+                                })
+                                .filter_map(|candidate| {
+                                    let mut score = 0u16;
+                                    for (argument, declared) in call.args.iter().zip(candidate.4.iter()) {
+                                        if let Some(actual) = source_expr_type(argument.expr.as_ref(), &self.value_types, self.function_types, self.named_types) {
+                                            score += u16::from(overload_type_score(declared, &actual)?);
+                                        }
+                                    }
+                                    Some((score, candidate))
+                                })
+                                .fold(None, |best: Option<(u16, _)>, candidate| match best {
+                                    Some(best) if best.0 >= candidate.0 => Some(best),
+                                    _ => Some(candidate),
+                                });
+                            if let (true, Some((_, (_, symbol, ..)))) = (candidates > 1, best) {
+                                let span = callee.span();
+                                self.edits.push((span.lo.0, span.hi.0, symbol.clone()));
+                                call.visit_children_with(self);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             if let Callee::Expr(callee) = &call.callee {
                 if let Expr::Member(member) = callee.as_ref() {
                     let static_target = static_class_receiver(&member.obj);
@@ -3186,6 +3226,9 @@ fn rewrite_external_class_methods_with_static_qualified_named(
         let Some(package) = import.src.value.as_str() else {
             continue;
         };
+        // `from "fs"` is the same module as `from "node:fs"`.
+        let prefixed = thaw_registry::bare_node_builtin_specifier(package);
+        let package = prefixed.as_deref().unwrap_or(package);
         for specifier in &import.specifiers {
             match specifier {
                 ImportSpecifier::Named(named) => {
@@ -3205,6 +3248,7 @@ fn rewrite_external_class_methods_with_static_qualified_named(
                     }
                 }
                 ImportSpecifier::Namespace(namespace) => {
+                    imported_from.insert(namespace.local.sym.to_string(), package.to_string());
                     let identity = package_qualifiers.get(package)
                         .map_or(String::new(), |qualifier| format!("{qualifier}::"));
                     import_aliases.insert(namespace.local.sym.to_string(), identity);
