@@ -1,0 +1,5 @@
+{
+  "name": "any-typed class field holding a callback is callable",
+  "expect": "matched",
+  "source": "const kDone = Symbol('done');\nclass Holder {\n  cb: any;\n  [kDone]: any;\n  constructor(cb: any) { this.cb = cb; this[kDone] = cb; }\n  run(): void { this.cb(1); this[kDone](2); }\n}\nfunction main(): void {\n  const h = new Holder((n: number) => console.log('cb', n));\n  h.run();\n  h.cb(3);\n}\n"
+}
