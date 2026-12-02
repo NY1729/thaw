@@ -1,0 +1,5 @@
+{
+  "name": "http server closes a connection that never completes its request head after headersTimeout",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nimport * as net from 'node:net';\nfunction main(): void {\n  const server = http.createServer({ connectionsCheckingInterval: 50 }, (req, res) => { res.end('ok'); });\n  server.headersTimeout = 200;\n  server.listen(0, () => {\n    const a = server.address();\n    const port = a ? a.port : 0;\n    const t0 = Date.now();\n    const c = net.connect(port, '127.0.0.1', () => { c.resume(); c.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n'); });\n    c.on('close', () => {\n      const dt = Date.now() - t0;\n      console.log('closed by server', dt >= 150 && dt < 2500);\n      server.close();\n    });\n  });\n}\n"
+}
