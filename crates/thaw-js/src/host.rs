@@ -3363,6 +3363,12 @@ fn native_server_overload(
         "setTimeout" if args.len() == 2 && is_function(1) => "__thaw_setTimeoutWithCallback",
         "on" if args.len() == 2
             && matches!(&args[0], Value::Str(_))
+            && it.to_str(&args[0]).to_string() == "timeout" =>
+        {
+            "__thaw_onTimeout"
+        }
+        "on" if args.len() == 2
+            && matches!(&args[0], Value::Str(_))
             && it.to_str(&args[0]).to_string() == "error" =>
         {
             "__thaw_onError"

@@ -1,0 +1,5 @@
+{
+  "name": "http late response end after the client disconnected during the handler is ignored",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nimport * as net from 'node:net';\nfunction main(): void {\n  const server = http.createServer((req: any, res: any) => {\n    setTimeout(() => { res.end('late'); }, 400);\n  });\n  server.listen(0, () => {\n    const a = server.address();\n    const port = a ? a.port : 0;\n    const c = net.connect(port, '127.0.0.1', () => { c.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'); });\n    c.on('data', () => {});\n    c.on('close', () => { console.log('client closed'); server.close(); }); setTimeout(() => { c.destroy(); }, 200);\n  });\n}\n"
+}
