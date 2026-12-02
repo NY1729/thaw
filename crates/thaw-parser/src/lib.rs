@@ -382,6 +382,18 @@ pub fn parse_javascript_eval_located(
                 body: script.body.into_iter().map(ModuleItem::Stmt).collect(),
                 shebang: script.shebang,
             };
+            if module.body.iter().any(|i| {
+                matches!(
+                    i,
+                    ModuleItem::Stmt(swc_ecma_ast::Stmt::Decl(swc_ecma_ast::Decl::Using(_)))
+                )
+            }) {
+                return Err(failure(
+                    &cm,
+                    module.span,
+                    "using declarations are not allowed at the top level of a script".into(),
+                ));
+            }
             using::lower_using(source, &mut module);
             Ok(module)
         }
