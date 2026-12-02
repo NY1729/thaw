@@ -231,6 +231,19 @@ impl<'a> FnLowerer<'a> {
         let false_lit = || HirExpr::Lit(HirLit::Bool(false));
         match ty {
             HirType::Bool => Ok(value),
+            // `if (x--)`, `if (next())`: the number is tested for zero and for NaN, so a value with side effects
+            // must be evaluated once (it used to be cloned three times into the test).
+            HirType::F64 if !matches!(value, HirExpr::Var(_) | HirExpr::Lit(_)) => {
+                let param = "__thaw_truthy_number".to_string();
+                let inner = self.truthiness_expr(HirExpr::Var(param.clone()), ty)?;
+                let adapter = HirExpr::Lambda(
+                    Vec::new(),
+                    vec![HirParam { name: param, ty: HirType::F64 }],
+                    HirType::Bool,
+                    Box::new(HirExpr::Block(vec![HirStmt::Return(Some(inner))])),
+                );
+                Ok(HirExpr::Call(Box::new(adapter), vec![value]))
+            }
             HirType::F64 => {
                 let is_zero = HirExpr::BinOp(
                     BinOp::EqEqEq,

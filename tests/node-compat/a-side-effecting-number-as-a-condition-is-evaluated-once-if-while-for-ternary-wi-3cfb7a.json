@@ -1,0 +1,5 @@
+{
+  "name": "A side-effecting number as a condition is evaluated once (if/while/for/ternary with x-- and calls)",
+  "expect": "matched",
+  "source": "function next(c: { n: number }): number { c.n--; return c.n; }\nfunction main() {\n  let a = 3; let out = '';\n  while (a--) out += a;\n  console.log('W', out, a);\n  let b = 2; let r1 = b-- && 'x'; console.log('AND', r1, b);\n  let c = 0; let r2 = c++ || 'y'; console.log('OR', r2, c);\n  let d = 1; console.log('NOT', !(d--), d);\n  let e = 4; console.log('TERN', e-- ? 'p' : 'q', e);\n  const o = { n: 3 }; let calls = 0;\n  while (next(o)) calls++;\n  console.log('CALL', calls, o.n);\n  let f = 3; let k = 0; for (; f--;) k++;\n  console.log('FOR', k, f);\n  let h = 1; if (--h) console.log('pre-yes'); else console.log('pre-no', h);\n  let i = 2; if (i++) console.log('inc-yes', i);\n  let n1 = 0; const t = [1, 2, 3]; let idx = 0;\n  while (t[idx++]) n1++;\n  console.log('IDX', n1, idx);\n  main2();\n}\nfunction main2() {\n  let b = 5;\n  const g = () => { if (b--) return 'a'; return 'b'; };\n  console.log('CAPTURED', g(), g(), b);\n}\n"
+}
