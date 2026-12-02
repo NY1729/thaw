@@ -397,6 +397,21 @@ pub fn register_recursive_layout(key: &str, layout: HirType) {
         .insert(key.to_string(), layout);
 }
 
+/// Applies `f` to the registered layout of `key`; returns false when none is registered.
+pub fn update_recursive_layout(key: &str, f: impl FnOnce(&mut HirType)) -> bool {
+    let mut layouts = RECURSIVE_LAYOUTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap();
+    match layouts.get_mut(key) {
+        Some(layout) => {
+            f(layout);
+            true
+        }
+        None => false,
+    }
+}
+
 /// The key of the registered recursive layout equal to `ty` (the whole object type).
 pub fn recursive_key_for_layout(ty: &HirType) -> Option<Symbol> {
     RECURSIVE_LAYOUTS

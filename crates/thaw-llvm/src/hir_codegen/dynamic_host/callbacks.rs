@@ -3760,6 +3760,12 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.compile_destroy_typed_input_if_detached(json, ty, None)?;
                 Ok(value)
             },
+            // A method that returns its own object (`res.on(..)` on a dynamic receiver).
+            HirType::Recursive(key) => {
+                let value = self.compile_recursive_from_json(json, key)?;
+                self.compile_destroy_typed_input_if_detached(json, ty, None)?;
+                Ok(value)
+            }
             HirType::Promise(resolved) => {
                 let promise = self
                     .builder

@@ -15,6 +15,10 @@ fn callback_param_compatible(expected: &HirType, actual: &HirType) -> bool {
     if expected == actual {
         return true;
     }
+    // One native layout seen at two unrolling depths of its own back-edge.
+    if expected.same_modulo_recursive(actual) {
+        return true;
+    }
     // A Promise rejection callback annotated `any` receives the active
     // caught value through the same owned Json adapter as lexical catches.
     // Normalization performs that conversion before invoking its declared
@@ -325,8 +329,7 @@ impl<'a> FnLowerer<'a> {
         if actual == HirType::Dynamic
             || *expected == HirType::Dynamic
             || actual == *expected
-            || ((actual.contains_recursive() || expected.contains_recursive())
-                && actual.expand() == expected.expand())
+            || actual.same_modulo_recursive(expected)
             || bytes_layout_eq(expected, &actual)
             || callable_compatible
             || class_identity_subtype(expected, &actual)
