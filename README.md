@@ -328,6 +328,9 @@ used to pass now fails. Each tool has its own README with the exact commands.
 | `tools/parity-aot` | A surface matrix of the Node module APIs against Node (every export, arity and shape). |
 | `tools/wire-diff` | HTTP wire-level comparison of the native server against Node. |
 
+Where the specification and V8 disagree, Thaw follows the specification and lists the difference in
+`crates/thaw-js/tests/differential/KNOWN_NODE_DIVERGENCES.md`.
+
 ## Examples
 
 - [Full-stack server](examples/fullstack-server)
