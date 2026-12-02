@@ -4037,13 +4037,6 @@ fn head_timeout(server: &ServerState) -> Option<Duration> {
     }
 }
 
-/// Window for a request head: the smaller non-zero of `headersTimeout` and `requestTimeout`.
-fn head_timeout(server: &ServerState) -> Duration {
-    let headers = knob_timeout(server, |s| s.headers_timeout);
-    let request = knob_timeout(server, |s| s.request_timeout);
-    headers.min(request)
-}
-
 /// Idle keep-alive window (`server.keepAliveTimeout`); `None` when 0 (never closes).
 fn keep_alive_deadline(connection: &ConnectionState) -> Option<Instant> {
     let record = unsafe { connection.server.as_ref() }
