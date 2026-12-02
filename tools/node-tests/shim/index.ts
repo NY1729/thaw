@@ -43,7 +43,8 @@ function mustCall(fn?: any, exact?: any): any {
 function mustSucceed(fn?: any, exact?: any): any {
   return mustCall(function(this: any, err: any, ...args: any[]) {
     assert.ifError(err);
-    if (typeof fn === 'function') return Reflect.apply(fn, this, args);
+    // ternary, not `if (..) return`: a conditional return here flips unrelated test arrays to a foreign prototype (thaw bug)
+    return typeof fn === 'function' ? Reflect.apply(fn, this, args) : undefined;
   }, exact);
 }
 
