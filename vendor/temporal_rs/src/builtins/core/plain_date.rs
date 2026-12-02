@@ -319,21 +319,21 @@ impl PlainDate {
     /// Returns this `PlainDate`'s ISO year value.
     #[inline]
     #[must_use]
-    pub(crate) const fn iso_year(&self) -> i32 {
+    pub const fn iso_year(&self) -> i32 {
         self.iso.year
     }
 
     /// Returns this `PlainDate`'s ISO month value.
     #[inline]
     #[must_use]
-    pub(crate) const fn iso_month(&self) -> u8 {
+    pub const fn iso_month(&self) -> u8 {
         self.iso.month
     }
 
     /// Returns this `PlainDate`'s ISO day value.
     #[inline]
     #[must_use]
-    pub(crate) const fn iso_day(&self) -> u8 {
+    pub const fn iso_day(&self) -> u8 {
         self.iso.day
     }
 }
