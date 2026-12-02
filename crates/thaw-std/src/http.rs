@@ -1539,7 +1539,10 @@ fn sync_request_body_buffer(connection: &mut ConnectionState, context: &mut Requ
                     context.abandoned = true;
                     if connection.response.is_empty() && !context.headers_sent {
                         if let Some(stream) = connection.stream.as_mut() {
-                            let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest { code: "HPE_INVALID_CONSTANT", at: 0 }));
+                            let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest {
+                                code: "HPE_INVALID_CONSTANT",
+                                at: 0,
+                            }));
                         }
                     }
                     mark_client_gone(connection);
@@ -1935,7 +1938,10 @@ unsafe extern "C" fn response_set_header(
 
 fn set_response_header(context: &mut RequestContext, name: String, values: Vec<String>) {
     if name.eq_ignore_ascii_case("connection") {
-        context.state.headers.retain(|(existing, _)| existing != OMIT_CONNECTION);
+        context
+            .state
+            .headers
+            .retain(|(existing, _)| existing != OMIT_CONNECTION);
     }
     context
         .state
@@ -2017,7 +2023,10 @@ unsafe extern "C" fn response_remove_header(
         .headers
         .retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
     if name.eq_ignore_ascii_case("connection") {
-        context.state.headers.push((OMIT_CONNECTION.to_string(), String::new()));
+        context
+            .state
+            .headers
+            .push((OMIT_CONNECTION.to_string(), String::new()));
     }
     true
 }
@@ -3495,7 +3504,11 @@ enum Reject {
 /// How many leading bytes of `token` some known method still starts with (where llhttp's method parser fails).
 fn method_prefix_len(token: &[u8]) -> usize {
     (1..=token.len())
-        .take_while(|&length| KNOWN_METHODS.iter().any(|known| known.as_bytes().starts_with(&token[..length])))
+        .take_while(|&length| {
+            KNOWN_METHODS
+                .iter()
+                .any(|known| known.as_bytes().starts_with(&token[..length]))
+        })
         .count()
 }
 
@@ -3566,7 +3579,11 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
         }
         if newline == 0 || buffer[start + newline - 1] != b'\r' {
             return Err(Reject::BadRequest {
-                code: if first { "HPE_INVALID_VERSION" } else { "HPE_CR_EXPECTED" },
+                code: if first {
+                    "HPE_INVALID_VERSION"
+                } else {
+                    "HPE_CR_EXPECTED"
+                },
                 at: start + newline,
             });
         }
@@ -3583,7 +3600,9 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
                 let token = line.split(|&byte| byte == b' ').next().unwrap_or(&[]);
                 let at = method_prefix_len(token);
                 return Err(Reject::BadRequest {
-                    code: if at < token.len() || !KNOWN_METHODS.iter().any(|known| known.as_bytes() == token) {
+                    code: if at < token.len()
+                        || !KNOWN_METHODS.iter().any(|known| known.as_bytes() == token)
+                    {
                         "HPE_INVALID_METHOD"
                     } else {
                         "HPE_INVALID_VERSION"
@@ -3593,13 +3612,22 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
             };
             let method = std::str::from_utf8(method).unwrap_or("");
             if !KNOWN_METHODS.contains(&method) {
-                return Err(Reject::BadRequest { code: "HPE_INVALID_METHOD", at: method_prefix_len(method.as_bytes()) });
+                return Err(Reject::BadRequest {
+                    code: "HPE_INVALID_METHOD",
+                    at: method_prefix_len(method.as_bytes()),
+                });
             }
             if target.is_empty() || target.iter().any(|&byte| byte <= b' ' || byte == 0x7f) {
-                return Err(Reject::BadRequest { code: "HPE_INVALID_URL", at: method.len() + 1 });
+                return Err(Reject::BadRequest {
+                    code: "HPE_INVALID_URL",
+                    at: method.len() + 1,
+                });
             }
             if !(version == b"HTTP/1.1" || version == b"HTTP/1.0") {
-                return Err(Reject::BadRequest { code: "HPE_INVALID_VERSION", at: method.len() + target.len() + 2 });
+                return Err(Reject::BadRequest {
+                    code: "HPE_INVALID_VERSION",
+                    at: method.len() + target.len() + 2,
+                });
             }
             http11 = version == b"HTTP/1.1";
             connect = method == "CONNECT";
@@ -3607,10 +3635,16 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
         }
         if line.is_empty() {
             if content_lengths > 1 || (has_te && content_lengths > 0) {
-                return Err(Reject::BadRequest { code: "HPE_UNEXPECTED_CONTENT_LENGTH", at: start });
+                return Err(Reject::BadRequest {
+                    code: "HPE_UNEXPECTED_CONTENT_LENGTH",
+                    at: start,
+                });
             }
             if has_te && !te_chunked_last {
-                return Err(Reject::BadRequest { code: "HPE_INVALID_TRANSFER_ENCODING", at: start });
+                return Err(Reject::BadRequest {
+                    code: "HPE_INVALID_TRANSFER_ENCODING",
+                    at: start,
+                });
             }
             if http11 && !has_host {
                 return Err(Reject::MissingHost);
@@ -3621,7 +3655,10 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
             return Ok(Some(start));
         }
         let line_start = end - newline - 1;
-        let token_error = |at: usize| Reject::BadRequest { code: "HPE_INVALID_HEADER_TOKEN", at };
+        let token_error = |at: usize| Reject::BadRequest {
+            code: "HPE_INVALID_HEADER_TOKEN",
+            at,
+        };
         if line[0] == b' ' || line[0] == b'\t' {
             return Err(token_error(line_start));
         }
@@ -3630,7 +3667,13 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
         };
         let (name, value) = (&line[..colon], &line[colon + 1..]);
         if name.is_empty() || !name.iter().all(|&byte| is_token_byte(byte)) {
-            return Err(token_error(line_start + name.iter().position(|&byte| !is_token_byte(byte)).unwrap_or(0)));
+            return Err(token_error(
+                line_start
+                    + name
+                        .iter()
+                        .position(|&byte| !is_token_byte(byte))
+                        .unwrap_or(0),
+            ));
         }
         if value
             .iter()
@@ -3646,7 +3689,10 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
             "content-length" => {
                 content_lengths += 1;
                 if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(Reject::BadRequest { code: "HPE_INVALID_CONTENT_LENGTH", at: line_start + colon + 1 });
+                    return Err(Reject::BadRequest {
+                        code: "HPE_INVALID_CONTENT_LENGTH",
+                        at: line_start + colon + 1,
+                    });
                 }
             }
             "transfer-encoding" => {
@@ -3919,7 +3965,10 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
                 // Node answers only after parsing the bytes that follow a `Connection: close` request, so a
                 // response finished from an `end` listener loses to the parser error.
                 if let Some(stream) = connection.stream.as_mut() {
-                    let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest { code: "HPE_INVALID_CONSTANT", at: 0 }));
+                    let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest {
+                        code: "HPE_INVALID_CONSTANT",
+                        at: 0,
+                    }));
                 }
                 finish_connection(connection);
                 return false;
@@ -3933,7 +3982,10 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
             if !connection.keep_alive && request_has_leftover(connection) {
                 // The handler is still running, so Node's parser error wins: 400 and the handler's response is dropped.
                 if let Some(stream) = connection.stream.as_mut() {
-                    let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest { code: "HPE_INVALID_CONSTANT", at: 0 }));
+                    let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest {
+                        code: "HPE_INVALID_CONSTANT",
+                        at: 0,
+                    }));
                 }
                 connection.response_ctx = context;
                 finish_connection(connection);
@@ -4724,7 +4776,11 @@ fn hand_over_client_error(connection: &mut ConnectionState, code: &str, at: usiz
     if listeners.is_empty() {
         return false;
     }
-    let raw: String = connection.request.iter().map(|byte| format!("{byte:02x}")).collect();
+    let raw: String = connection
+        .request
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let info = format!(
         "{{\"code\":\"{code}\",\"reason\":\"{reason}\",\"bytesParsed\":{at},\"raw\":\"{raw}\"}}",
         reason = parse_error_reason(code)
