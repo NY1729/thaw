@@ -998,46 +998,71 @@ fn observed_constructor_arities_named(
     source_name: &thaw_parser::common::FileName,
 ) -> Result<std::collections::HashMap<String, std::collections::BTreeSet<usize>>, String> {
     use swc_ecma_visit::{Visit, VisitWith};
-    use thaw_parser::ast::{Expr, MemberProp, NewExpr};
+    use thaw_parser::ast::{CallExpr, Callee, Expr, MemberProp, NewExpr};
     #[derive(Default)]
     struct Finder {
         arities: std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
     }
+    fn dotted_name(callee: &Expr) -> Option<String> {
+        match callee {
+            Expr::Ident(name) => Some(name.sym.to_string()),
+            Expr::Member(member) => {
+                let mut parts = Vec::new();
+                let mut current = member;
+                let root = loop {
+                    let MemberProp::Ident(property) = &current.prop else { break None; };
+                    parts.push(property.sym.to_string());
+                    match current.obj.as_ref() {
+                        Expr::Ident(root) => break Some(root.sym.to_string()),
+                        Expr::Member(parent) => current = parent,
+                        _ => break None,
+                    }
+                };
+                root.map(|root| {
+                    parts.push(root);
+                    parts.reverse();
+                    parts.join(".")
+                })
+            }
+            _ => None,
+        }
+    }
     impl Visit for Finder {
         fn visit_new_expr(&mut self, expression: &NewExpr) {
-            let name = match expression.callee.as_ref() {
-                Expr::Ident(name) => Some(name.sym.to_string()),
-                Expr::Member(member) => {
-                    let mut parts = Vec::new();
-                    let mut current = member;
-                    let root = loop {
-                        let MemberProp::Ident(property) = &current.prop else { break None; };
-                        parts.push(property.sym.to_string());
-                        match current.obj.as_ref() {
-                            Expr::Ident(root) => break Some(root.sym.to_string()),
-                            Expr::Member(parent) => current = parent,
-                            _ => break None,
-                        }
-                    };
-                    root.map(|root| {
-                        parts.push(root);
-                        parts.reverse();
-                        parts.join(".")
-                    })
-                }
-                _ => None,
-            };
-            if let Some(name) = name {
-                self.arities.entry(name.to_string()).or_default()
+            if let Some(name) = dotted_name(expression.callee.as_ref()) {
+                self.arities.entry(name).or_default()
                     .insert(expression.args.as_ref().map_or(0, Vec::len));
             }
             expression.visit_children_with(self);
+        }
+        // A legacy node class called without `new` (`http.Agent(options)`, `net.Stream(options)`)
+        // constructs too, so its call arities count as constructor arities.
+        fn visit_call_expr(&mut self, call: &CallExpr) {
+            if let Callee::Expr(callee) = &call.callee {
+                if let Some(name) = dotted_name(callee) {
+                    self.arities.entry(name).or_default().insert(call.args.len());
+                }
+            }
+            call.visit_children_with(self);
         }
     }
     let (module, _) = thaw_parser::parse_typescript_with_source_map_named(source, source_name.clone())?;
     let mut finder = Finder::default();
     module.visit_with(&mut finder);
     Ok(finder.arities)
+}
+
+/// The argument counts a call can reach: a spread argument (`f(a, ...rest)`) stands for any number
+/// of values, so every count from the non-spread arguments up to that plus `MAX_SPREAD_ARITY`.
+/// ponytail: wrappers cover at most `MAX_SPREAD_ARITY` spread values; raise it if a real call needs more.
+fn call_arities(call: &thaw_parser::ast::CallExpr) -> std::ops::RangeInclusive<usize> {
+    const MAX_SPREAD_ARITY: usize = 8;
+    let fixed = call.args.iter().filter(|argument| argument.spread.is_none()).count();
+    if fixed == call.args.len() {
+        fixed..=fixed
+    } else {
+        fixed..=fixed + MAX_SPREAD_ARITY
+    }
 }
 
 fn observed_member_call_arities_named(
@@ -1060,7 +1085,7 @@ fn observed_member_call_arities_named(
                         self.arities
                             .entry(method.sym.to_string())
                             .or_default()
-                            .insert(call.args.len());
+                            .extend(call_arities(call));
                     }
                 }
             }
@@ -1112,7 +1137,7 @@ fn observed_identifier_call_arities_named(
                     self.arities
                         .entry(name.sym.to_string())
                         .or_default()
-                        .insert(call.args.len());
+                        .extend(call_arities(call));
                 }
             }
             call.visit_children_with(self);
