@@ -18,19 +18,6 @@ use crate::{Interp, Origin, Value};
 thread_local! {
     /// The published global bindings in first-write order.
     static SHARED: RefCell<Vec<(Rc<str>, Value)>> = const { RefCell::new(Vec::new()) };
-    /// `Object.prototype`, `Array.prototype` and the `Object`/`Array` constructors of the first package realm.
-    /// Node runs one realm: an array or object built in any package realm (plain data handed to a `node:*`
-    /// builtin, a literal inside a library) must have the program's own `Array.prototype`/`Object.prototype`,
-    /// or `instanceof Array`, `constructor === Array` and `Object.getPrototypeOf(a) === Array.prototype` fail across
-    /// realms (and every `deepStrictEqual` that compares prototypes).
-    static CORE: RefCell<Option<CoreIntrinsics>> = const { RefCell::new(None) };
-}
-
-struct CoreIntrinsics {
-    object_proto: crate::Obj,
-    array_proto: crate::Obj,
-    object_ctor: Value,
-    array_ctor: Value,
 }
 
 /// Internal helpers (`__thaw_*`) are per realm: never published.
@@ -75,48 +62,9 @@ impl Interp {
     /// already published by other realms are applied to it (call after its own prelude init).
     pub(crate) fn enable_shared_globals(&mut self) {
         self.share_globals = true;
-        self.share_core_intrinsics();
         let entries = SHARED.with(|s| s.borrow().clone());
         for (name, value) in &entries {
             apply_shared(self, name, value);
-        }
-    }
-
-    /// The first package realm publishes its `Object`/`Array`; every later one adopts them (call before the
-    /// realm creates user values).
-    fn share_core_intrinsics(&mut self) {
-        let adopted = CORE.with(|core| {
-            let core = core.borrow();
-            let core = core.as_ref()?;
-            Some((
-                core.object_proto.clone(),
-                core.array_proto.clone(),
-                core.object_ctor.clone(),
-                core.array_ctor.clone(),
-            ))
-        });
-        match adopted {
-            Some((object_proto, array_proto, object_ctor, array_ctor)) => {
-                self.object_proto = object_proto;
-                self.array_proto = array_proto;
-                apply_shared(self, "Object", &object_ctor);
-                apply_shared(self, "Array", &array_ctor);
-            }
-            None => {
-                let global = self.global.clone();
-                let object_ctor = self.lookup(&global, "Object");
-                let array_ctor = self.lookup(&global, "Array");
-                if let (Some(object_ctor), Some(array_ctor)) = (object_ctor, array_ctor) {
-                    CORE.with(|core| {
-                        *core.borrow_mut() = Some(CoreIntrinsics {
-                            object_proto: self.object_proto.clone(),
-                            array_proto: self.array_proto.clone(),
-                            object_ctor,
-                            array_ctor,
-                        });
-                    });
-                }
-            }
         }
     }
 

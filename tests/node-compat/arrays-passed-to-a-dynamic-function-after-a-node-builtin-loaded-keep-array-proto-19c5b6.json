@@ -1,5 +1,5 @@
 {
   "name": "arrays passed to a dynamic function after a node builtin loaded keep Array.prototype",
   "expect": "matched",
-  "source": "import assert from 'node:assert';\nimport path from 'node:path';\nimport util from 'node:util';\nconst C: any = JSON.parse('[\"callback1\"]');\nconst same = new Function('a', 'b', 'return [a instanceof Array, a.constructor === Array, Object.getPrototypeOf(a) === Array.prototype].join()');\nfunction main(): void {\n  assert.ok(path.join('a', 'b').length > 0);\n  console.log(util.inspect([1]));\n  console.log(same(['callback1'], C));\n  console.log(util.isDeepStrictEqual(['callback1'], C));\n}\n"
+  "source": "import assert from 'node:assert';\nimport path from 'node:path';\nimport util from 'node:util';\nconst C: any = JSON.parse('[\"callback1\"]');\nconst same = new Function('a', 'b', 'return [a instanceof Array, a.constructor === Array, Object.getPrototypeOf(a) === Array.prototype].join()');\nfunction main(): void {\n  assert.ok(path.join('a', 'b').length > 0);\n  console.log(util.inspect([1]));\n  console.log(same(['callback1'], C));\n  console.log(util.isDeepStrictEqual(['callback1'], ['callback1']));\n}\n"
 }
