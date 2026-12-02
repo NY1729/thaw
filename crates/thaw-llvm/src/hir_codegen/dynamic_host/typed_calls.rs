@@ -1530,8 +1530,8 @@ impl<'ctx> HirCompiler<'ctx> {
                 }
             };
             if index == 0
-                && *ty == HirType::Bytes
-                && signature.ret == HirType::Bytes
+                && ty.is_bytes()
+                && signature.ret.is_bytes()
                 && signature.symbol.ends_with("randomFillSync")
             {
                 returned_bytes_argument = Some(value.into_pointer_value());
@@ -1912,7 +1912,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 // a callback returning `Promise<plain>` is registered through the receiver-callback route
                 let async_callback = self.closure_returns_promise(arg) && thaw_js_async_callback_type(ty);
                 !(thaw_js_param_type(ty) || async_callback)
-                    || (**ty != HirType::Bytes && thaw_js_contains_bytes(ty))
+                    || (!ty.is_bytes() && thaw_js_contains_bytes(ty))
             })
             .map(|(ty, _)| ty)
             .or_else(|| {
@@ -1987,8 +1987,8 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map_err(|error| format!("thaw-js callback argument {}: {error}", index + 1))?;
                 continue;
             }
-            if *ty == HirType::Bytes {
-                if index == 0 && signature.ret == HirType::Bytes && signature.symbol.ends_with("randomFillSync") {
+            if ty.is_bytes() {
+                if index == 0 && signature.ret.is_bytes() && signature.symbol.ends_with("randomFillSync") {
                     returned_bytes_argument = Some(value.into_pointer_value());
                 }
                 self.compile_thaw_js_bytes_argument(array, value)
@@ -2361,7 +2361,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     || thaw_js_graph_callback_type(ty)
                     || (is_new && !is_value && thaw_js_object_with_callbacks_type(ty))
             })
-            && !signature.params.iter().any(|ty| *ty != HirType::Bytes && thaw_js_contains_bytes(ty))
+            && !signature.params.iter().any(|ty| !ty.is_bytes() && thaw_js_contains_bytes(ty))
             && (!is_method || signature.params.first().is_some_and(handle_param))
             && args.len() == signature.params.len();
         if !supported {
@@ -2447,7 +2447,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     index + 1
                 ));
             }
-            if *ty == HirType::Bytes {
+            if ty.is_bytes() {
                 self.compile_thaw_js_bytes_argument(array, value)
                     .map_err(|error| format!("thaw-js class argument {} (Bytes): {error}", index + 1))?;
                 continue;

@@ -5356,7 +5356,7 @@ impl<'a> FnLowerer<'a> {
                 // value (evaluation order); rebuild the body as `Json` with that field branded.
                 HirExpr::Call(callee, call_args) if matches!(callee.as_ref(),
                     HirExpr::Lambda(_, params, _, body) if matches!(body.as_ref(), HirExpr::ObjectLit(_))
-                        && params.iter().any(|param| param.ty == HirType::Bytes)) => {
+                        && params.iter().any(|param| param.ty.is_bytes())) => {
                     let HirExpr::Lambda(captures, params, _, body) = *callee else { unreachable!() };
                     let HirExpr::ObjectLit(fields) = *body else { unreachable!() };
                     let entries = fields.into_iter()
@@ -5532,7 +5532,7 @@ impl<'a> FnLowerer<'a> {
                     && matches!(call.args[2].expr.as_ref(), Expr::Ident(_) | Expr::Lit(_))
                 {
                     let buffer = self.lower_expr(&call.args[1].expr)?;
-                    if self.infer_expr_type_inner(&buffer)? == HirType::Bytes {
+                    if self.infer_expr_type_inner(&buffer)?.is_bytes() {
                         Some((buffer, self.lower_expr(&call.args[2].expr)?))
                     } else {
                         None

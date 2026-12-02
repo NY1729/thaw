@@ -1263,7 +1263,7 @@ impl<'a> FnLowerer<'a> {
 
     fn coerce_primitive_to_string(&mut self, value: HirExpr) -> Result<HirExpr, String> {
         // A `Buffer` stringifies as its UTF-8 decoding (`Buffer.prototype.toString`).
-        if self.infer_expr_type_inner(&value)? == HirType::Bytes {
+        if self.infer_expr_type_inner(&value)?.is_bytes() {
             return Ok(HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_bytes_to_string".to_string())),
                 vec![value, HirExpr::Lit(HirLit::Str("utf8".to_string()))],

@@ -2,7 +2,7 @@ impl<'a> FnLowerer<'a> {
     /// `value` as a byte-buffer record: a `Buffer` passes through, a `number[]`
     /// is narrowed (copied) first.
     fn as_bytes_value(&self, value: HirExpr) -> Result<HirExpr, String> {
-        Ok(if self.infer_expr_type_inner(&value)? == HirType::Bytes {
+        Ok(if self.infer_expr_type_inner(&value)?.is_bytes() {
             value
         } else {
             HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_from_array".into())), vec![value])
@@ -322,7 +322,7 @@ impl<'a> FnLowerer<'a> {
             return Ok(false);
         }
         let source = self.lower_expr(&args[0].expr)?;
-        Ok(self.infer_expr_type_inner(&source)? == HirType::Bytes)
+        Ok(self.infer_expr_type_inner(&source)?.is_bytes())
     }
 
     #[inline(never)]
@@ -354,7 +354,7 @@ impl<'a> FnLowerer<'a> {
     /// A `Buffer` operand of `+` as its UTF-8 text; any other operand unchanged.
     #[inline(never)]
     fn bytes_operand_as_text(&self, value: HirExpr) -> Result<HirExpr, String> {
-        Ok(if self.infer_expr_type_inner(&value)? == HirType::Bytes {
+        Ok(if self.infer_expr_type_inner(&value)?.is_bytes() {
             HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_bytes_to_string".into())),
                 vec![value, HirExpr::Lit(HirLit::Str("utf8".into()))],
@@ -367,7 +367,7 @@ impl<'a> FnLowerer<'a> {
     /// `value` as an `f64`-slot array: a `Buffer` is widened (copied), any other
     /// array passes through.
     fn bytes_to_f64_array(&self, value: HirExpr) -> Result<HirExpr, String> {
-        Ok(if self.infer_expr_type_inner(&value)? == HirType::Bytes {
+        Ok(if self.infer_expr_type_inner(&value)?.is_bytes() {
             HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_to_array".into())), vec![value])
         } else {
             value
@@ -392,7 +392,7 @@ impl<'a> FnLowerer<'a> {
                     || matches!(
                         self.peek_type_without_lowering(&assertion.expr),
                         Some(HirType::Nullable(payload) | HirType::Optional(payload) | HirType::Nullish(payload))
-                            if *payload == HirType::Bytes
+                            if payload.is_bytes()
                     )
             }
             Expr::Call(call) => {
@@ -441,7 +441,7 @@ impl<'a> FnLowerer<'a> {
             return Ok(None);
         }
         let receiver = self.lower_required_member_receiver(&member.obj, name)?;
-        if self.infer_expr_type_inner(&receiver)? != HirType::Bytes {
+        if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
             return Ok(None);
         }
         if name == "fill" {
@@ -714,7 +714,7 @@ impl<'a> FnLowerer<'a> {
             Self::bytes_numeric_accessor(property.sym.as_ref())
                 .expect("dispatch checked bytes_numeric_accessor");
         let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
-        if self.infer_expr_type_inner(&receiver)? != HirType::Bytes {
+        if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
             return Err(format!(
                 "`.{}()` is only supported on a Buffer / Uint8Array",
                 property.sym
@@ -810,7 +810,7 @@ impl<'a> FnLowerer<'a> {
             Self::bytes_variable_width_accessor(property.sym.as_ref())
                 .expect("dispatch checked bytes_variable_width_accessor");
         let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
-        if self.infer_expr_type_inner(&receiver)? != HirType::Bytes {
+        if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
             return Err(format!(
                 "`.{}()` is only supported on a Buffer / Uint8Array",
                 property.sym
@@ -910,7 +910,7 @@ impl<'a> FnLowerer<'a> {
             }
             ("DataView", 1..=3) => {
                 let source = self.lower_expr(&args[0].expr)?;
-                if self.infer_expr_type_inner(&source)? != HirType::Bytes {
+                if !self.infer_expr_type_inner(&source)?.is_bytes() {
                     return Ok(None);
                 }
                 let mut operand = |lowerer: &mut Self, index: usize, default: f64| -> Result<HirExpr, String> {
@@ -1003,7 +1003,7 @@ impl<'a> FnLowerer<'a> {
             return Ok(None);
         }
         let value = self.lower_expr(&argument.expr)?;
-        if self.infer_expr_type_inner(&value)? != HirType::Bytes {
+        if !self.infer_expr_type_inner(&value)?.is_bytes() {
             return Ok(None);
         }
         let name = format!("__thaw_is_view_source_{}", self.next_binding);
@@ -1161,7 +1161,7 @@ impl<'a> FnLowerer<'a> {
         let (signed, big_endian, write) = Self::bytes_bigint_accessor(property.sym.as_ref())
             .expect("dispatch checked bytes_bigint_accessor");
         let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
-        if self.infer_expr_type_inner(&receiver)? != HirType::Bytes {
+        if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
             return Err(format!(
                 "`.{}()` is only supported on a Buffer / Uint8Array",
                 property.sym
@@ -1225,7 +1225,7 @@ impl<'a> FnLowerer<'a> {
     // ponytail: a multi-byte character cut by the end of the buffer is written partially (Node drops it).
     fn lower_native_bytes_write_string(&mut self, member: &MemberExpr, call: &CallExpr) -> Result<HirExpr, String> {
         let receiver = self.lower_required_member_receiver(&member.obj, "write")?;
-        if self.infer_expr_type_inner(&receiver)? != HirType::Bytes {
+        if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
             return Err("`.write()` is only supported on a Buffer / Uint8Array".into());
         }
         let (arguments, mut bindings) = self.lower_native_spread_values(&call.args, "Buffer.write")?;
@@ -1319,7 +1319,7 @@ impl<'a> FnLowerer<'a> {
         call: &CallExpr,
     ) -> Result<HirExpr, String> {
         let receiver = self.lower_required_member_receiver(&member.obj, "copy")?;
-        if self.infer_expr_type_inner(&receiver)? != HirType::Bytes {
+        if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
             return Err("`.copy()` is only supported on a Buffer / Uint8Array".into());
         }
         let (arguments, mut bindings) =
@@ -1539,7 +1539,7 @@ impl<'a> FnLowerer<'a> {
         call: &CallExpr,
     ) -> Result<HirExpr, String> {
         let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
-        if self.infer_expr_type_inner(&receiver)? != HirType::Bytes {
+        if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
             return Err(format!(
                 "`.{}()` is only supported on a Buffer / Uint8Array",
                 property.sym
