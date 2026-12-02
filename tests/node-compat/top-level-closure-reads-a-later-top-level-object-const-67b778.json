@@ -1,0 +1,5 @@
+{
+  "name": "top-level closure reads a later top-level object const",
+  "expect": "matched",
+  "source": "const read = () => later.x + 1;\nconst later = { x: 2 };\nfunction main(): void {\n  console.log(read());\n}\n"
+}
