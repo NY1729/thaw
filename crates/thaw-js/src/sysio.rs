@@ -1153,7 +1153,7 @@ fn open_numeric_flags(
         return Err(einval());
     }
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| einval())?;
-    let raw = unsafe { libc::open(c.as_ptr(), native | libc::O_CLOEXEC, mode as libc::mode_t) };
+    let raw = unsafe { libc::open(c.as_ptr(), native | libc::O_CLOEXEC, mode as libc::c_uint) };
     if raw < 0 {
         return Err(std::io::Error::last_os_error());
     }
