@@ -743,6 +743,9 @@ fn build_with_native_mode_routed(
     if shared_rt && static_link {
         return Err("--shared-rt cannot be combined with --static".into());
     }
+    if cfg!(target_vendor = "apple") && static_link {
+        return Err("--static is not supported on macOS (there is no static libSystem)".into());
+    }
     if static_link && !embed_native_addons {
         return Err("--static and --external-native cannot be used together".into());
     }
@@ -1407,13 +1410,13 @@ fn build_with_native_mode_routed(
         // but this is a manual `cc` invocation instead.
         .arg("-lm")
         .arg("-ldl")
+        .args(apple_system_libs())
         // Every support crate is a static archive. Keep only the runtime
         // sections reached by this particular program, then remove the
         // remaining symbol/debug tables from the final executable. This is
         // especially important for the optional thaw-js/N-API hosts, whose
         // unrelated feature implementations otherwise survive the link.
-        .arg("-Wl,--gc-sections")
-        .arg("-Wl,--undefined=__thaw_artifact_metadata")
+        .args(gc_and_keep_args())
         .args(&registry_native_libs)
         .args(extra_links);
     if !static_link {
@@ -1421,22 +1424,22 @@ fn build_with_native_mode_routed(
             // Native addons resolve only the public Node-API surface from the
             // executable. Exporting every Rust symbol keeps otherwise unreachable
             // TLS/WASM/runtime sections alive and bloats dynamic symbol tables.
-            linker.args(napi_export_args());
+            linker.args(export_args(&napi_export_args()));
         }
         if compiler.uses_thaw_js() && !shared_rt_js {
             // Promise-valued native callbacks poll these through RTLD_DEFAULT
             // while they reenter the active thaw-js or thaw-js context.
-            linker.args(js_callback_export_args());
+            linker.args(export_args(&js_callback_export_args()));
         }
         if thaw_js_drain_export_needed(compiler.uses_thaw_js()) && !shared_rt_js {
             // The thaw-js loop drains compiled native continuations through RTLD_DEFAULT (host.rs).
-            linker.args(thaw_js_extra_export_args());
-            linker.args(thaw_js_ready_export_args());
+            linker.args(export_args(&thaw_js_extra_export_args()));
+            linker.args(export_args(&thaw_js_ready_export_args()));
         }
     }
     // `THAW_KEEP_SYMBOLS=1`: leave the symbol table in (profiling a generated program with gdb).
     if std::env::var_os("THAW_KEEP_SYMBOLS").is_none() {
-        linker.arg("-Wl,--strip-all");
+        linker.args(strip_args());
     }
     phase_mark("runtime-archives");
     let link_output = linker
@@ -1468,7 +1471,7 @@ fn build_with_native_mode_routed(
         return Err("linked artifact metadata differs from the build manifest".into());
     }
 
-    if static_link && elf_has_program_interpreter(&linked)? {
+    if static_link && !cfg!(target_vendor = "apple") && elf_has_program_interpreter(&linked)? {
         return Err(format!(
             "static link produced `{}` with a dynamic ELF interpreter",
             output.display()
@@ -1805,6 +1808,49 @@ fn thaw_js_drain_export_needed(uses_thaw_js: bool) -> bool {
     uses_thaw_js
 }
 
+/// Linker flags that differ between ELF (GNU ld/lld) and Mach-O (Apple ld). Everything else is shared.
+#[cfg(not(target_vendor = "apple"))]
+fn gc_and_keep_args() -> [&'static str; 2] {
+    ["-Wl,--gc-sections", "-Wl,--undefined=__thaw_artifact_metadata"]
+}
+
+#[cfg(target_vendor = "apple")]
+fn gc_and_keep_args() -> [&'static str; 2] {
+    ["-Wl,-dead_strip", "-Wl,-u,___thaw_artifact_metadata"]
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn strip_args() -> [&'static str; 1] {
+    ["-Wl,--strip-all"]
+}
+
+// Apple ld signs arm64 output itself; stripping with `-S -x` keeps that signature valid.
+#[cfg(target_vendor = "apple")]
+fn strip_args() -> [&'static str; 2] {
+    ["-Wl,-S", "-Wl,-x"]
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn apple_system_libs() -> [&'static str; 0] {
+    []
+}
+
+#[cfg(target_vendor = "apple")]
+fn apple_system_libs() -> [&'static str; 1] {
+    ["-lresolv"]
+}
+
+/// `-Wl,--export-dynamic-symbol=<name>` on ELF; `-Wl,-exported_symbol,_<name>` on Mach-O.
+fn export_args(elf_args: &[&'static str]) -> Vec<String> {
+    elf_args
+        .iter()
+        .map(|arg| match arg.strip_prefix("-Wl,--export-dynamic-symbol=") {
+            Some(name) if cfg!(target_vendor = "apple") => format!("-Wl,-exported_symbol,_{name}"),
+            _ => (*arg).to_string(),
+        })
+        .collect()
+}
+
 fn lld_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -1818,7 +1864,8 @@ fn lld_available() -> bool {
 }
 
 fn preferred_linker_arg(static_link: bool, lld_available: bool) -> Option<&'static str> {
-    (!static_link && lld_available).then_some("-fuse-ld=lld")
+    // Apple's own linker is the Mach-O path; lld is only the ELF preference.
+    (!static_link && lld_available && !cfg!(target_vendor = "apple")).then_some("-fuse-ld=lld")
 }
 
 #[test]
