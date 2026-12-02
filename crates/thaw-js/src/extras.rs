@@ -113,23 +113,55 @@ pub(crate) const EXTRAS: &str = r#"
     for (var k = 0; k < n; k++) c.push(k === at ? value : o[k]);
     return c;
   });
-  // ponytail: no subclass `this` constructor; always a plain Array.
-  def(Array, 'fromAsync', async function fromAsync(items, mapfn, thisArg) {
-    if (mapfn !== undefined && typeof mapfn !== 'function') throw new TypeError(String(mapfn) + ' is not a function');
-    if (items == null) throw new TypeError('Array.fromAsync requires an iterable or array-like object');
-    var out = [], i = 0, v;
-    if (items[Symbol.asyncIterator] != null || items[Symbol.iterator] != null) {
-      for await (v of items) {
-        out.push(mapfn ? await mapfn.call(thisArg, v, i) : v);
-        i++;
+  // Array.fromAsync (ES2026): a plain function (so its [[Prototype]] is Function.prototype) returning the promise of the
+  // async body, which follows the spec's operation order; the intrinsic iterator symbols are captured here.
+  var SYM_ITER = Symbol.iterator, SYM_AITER = Symbol.asyncIterator;
+  function isCtor(f) { if (typeof f !== 'function') return false; try { Reflect.construct(Object, [], f); return true; } catch (e) { return false; } }
+  // Set(A, 'length', n, true): prelude code assigns silently, so the failure is raised here
+  function setLength(A, n) { if (!Reflect.set(A, 'length', n)) throw new TypeError("Cannot assign to read only property 'length' of object"); }
+  function getMethod(o, key) { var f = o[key]; if (f === undefined || f === null) return undefined; if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function'); return f; }
+  def(Array, 'fromAsync', function fromAsync(asyncItems) {
+    'use strict';
+    var C = this, mapfn = arguments[1], thisArg = arguments[2];
+    return (async function () {
+      'use strict';
+      var mapping = mapfn !== undefined;
+      if (mapping && typeof mapfn !== 'function') throw new TypeError(String(mapfn) + ' is not a function');
+      var am = getMethod(asyncItems, SYM_AITER), sm = am === undefined ? getMethod(asyncItems, SYM_ITER) : undefined;
+      var A, k = 0, define = function (i, v) { Object.defineProperty(A, i, { value: v, writable: true, enumerable: true, configurable: true }); };
+      if (am !== undefined || sm !== undefined) {
+        var sync = am === undefined;
+        A = isCtor(C) ? Reflect.construct(C, []) : [];
+        var iter = (sync ? sm : am).call(asyncItems);
+        if (Object(iter) !== iter) throw new TypeError('Result of the iterator method is not an object');
+        var next = iter.next;
+        var close = async function () {
+          try { var rf = iter.return; if (rf !== undefined && rf !== null) { var rr = rf.call(iter); if (!sync) await rr; } } catch (e) { }
+        };
+        for (;;) {
+          var r = sync ? next.call(iter) : await next.call(iter);
+          if (Object(r) !== r) throw new TypeError('Iterator result is not an object');
+          var done = !!r.done, v = r.value;
+          if (done) { setLength(A, k); return A; }
+          if (sync) { try { v = await v; } catch (e) { await close(); throw e; } }
+          try {
+            if (mapping) v = await mapfn.call(thisArg, v, k);
+            define(k, v);
+          } catch (e) { await close(); throw e; }
+          k++;
+        }
       }
-    } else {
-      for (var len = Math.trunc(Number(items.length)) || 0; i < len; i++) {
-        v = await items[i];
-        out.push(mapfn ? await mapfn.call(thisArg, v, i) : v);
+      var o = Object(asyncItems), n = +o.length;
+      var len = n !== n ? 0 : Math.min(Math.max(Math.trunc(n), 0), 9007199254740991);
+      A = isCtor(C) ? Reflect.construct(C, [len]) : new Array(len);
+      for (; k < len; k++) {
+        var kv = await o[k];
+        if (mapping) kv = await mapfn.call(thisArg, kv, k);
+        define(k, kv);
       }
-    }
-    return out;
+      setLength(A, len);
+      return A;
+    })();
   });
   var SP = String.prototype;
   def(SP, 'at', function (i) { i = Math.trunc(i) || 0; if (i < 0) i += this.length; return i >= 0 && i < this.length ? this[i] : undefined; });
