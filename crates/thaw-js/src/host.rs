@@ -9169,17 +9169,29 @@ mod live_result_lease_tests {
     }
 
     #[test]
-    fn plain_wire_emits_bytes_as_b_node_and_keeps_buffer_shaped_literal_as_object() {
+    fn plain_wire_emits_bytes_as_xj_node_and_keeps_buffer_shaped_literal_as_object() {
         let mut it = Interp::new();
         let buf = object(&mut it, "Buffer.from([1, 2])");
         let (token, out) = token_of(&mut it, &buf);
         assert_eq!(token, "{\"r\":0}");
-        assert_eq!(out.nodes, vec!["{\"b\":[1,2]}".to_string()]);
+        assert!(
+            out.nodes[0].starts_with("{\"xj\":{\"p\":") && out.nodes[0].contains("\"l\":2,\"k\":0"),
+            "{:?}",
+            out.nodes
+        );
 
         let u8 = object(&mut it, "new Uint8Array([1, 2])");
         let (token, out) = token_of(&mut it, &u8);
         assert_eq!(token, "{\"r\":0}");
-        assert_eq!(out.nodes, vec!["{\"b\":[1,2]}".to_string()]);
+        assert!(out.nodes[0].starts_with("{\"xj\":"), "{:?}", out.nodes);
+
+        // a growable store cannot be viewed in place: it crosses as a copy
+        let growable = object(
+            &mut it,
+            "new Uint8Array(new ArrayBuffer(2, { maxByteLength: 4 }))",
+        );
+        let (_, out) = token_of(&mut it, &growable);
+        assert_eq!(out.nodes, vec!["{\"b\":[0,0]}".to_string()]);
 
         // a plain user object with the Buffer shape is still an object node, not bytes
         let literal = object(&mut it, "({type: 'Buffer', data: [1, 2]})");
