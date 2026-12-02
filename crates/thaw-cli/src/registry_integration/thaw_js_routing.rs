@@ -267,7 +267,7 @@ fn thaw_js_value_export_needs_handle(pkg: &ResolvedPackage, user_source: &str, n
     // (a builtin's other value exports -- `path.posix`, `path.win32` -- are objects of their own
     // whose members differ from the module's functions, so `posix.join(..)` needs the value)
     let namespace_like = !pkg.name.starts_with("node:") || pkg.name.ends_with(name);
-    if thaw_js_binding_needs_handle(pkg, user_source, name, namespace_like) {
+    if thaw_js_binding_needs_handle(&pkg.functions, user_source, name, namespace_like) {
         return true;
     }
     // The `export =` value of a CommonJS package is its default export too: a default import binds it
@@ -276,7 +276,7 @@ fn thaw_js_value_export_needs_handle(pkg: &ResolvedPackage, user_source: &str, n
     (default_export
         && thaw_js_default_import_locals(&pkg.name, user_source)
             .iter()
-            .any(|local| thaw_js_binding_needs_handle(pkg, user_source, local, true)))
+            .any(|local| thaw_js_binding_needs_handle(&pkg.functions, user_source, local, true)))
         // A builtin's namespace used as a value is served as its own namespace object (`NAMESPACE_VALUE`).
         || (name == thaw_js::host::NAMESPACE_VALUE && !thaw_js_bare_namespace_locals(pkg, user_source).is_empty())
 }
@@ -309,7 +309,7 @@ fn thaw_js_bare_namespace_locals(pkg: &ResolvedPackage, user_source: &str) -> Ve
         for specifier in &import.specifiers {
             if let ImportSpecifier::Namespace(namespace) = specifier {
                 let local = namespace.local.sym.to_string();
-                if thaw_js_binding_needs_handle(pkg, user_source, &local, true) {
+                if thaw_js_binding_needs_handle(&pkg.functions, user_source, &local, true) {
                     locals.push(local);
                 }
             }
@@ -321,7 +321,7 @@ fn thaw_js_bare_namespace_locals(pkg: &ResolvedPackage, user_source: &str) -> Ve
 /// Whether some use of the identifier `name` in the program is a value use rather than an import or a call
 /// of one of the package's functions through it (see `thaw_js_value_export_needs_handle`).
 fn thaw_js_binding_needs_handle(
-    pkg: &ResolvedPackage,
+    functions: &[thaw_bridge::DtsFunction],
     user_source: &str,
     name: &str,
     namespace_like: bool,
@@ -338,9 +338,9 @@ fn thaw_js_binding_needs_handle(
         let called_function = member.is_some_and(|(member, tail)| {
             namespace_like
                 && tail.starts_with('(')
-                && pkg.functions.iter().any(|function| function.name == member)
+                && functions.iter().any(|function| function.name == member)
         }) || (after.trim_start().starts_with('(')
-            && pkg.functions.iter().any(|function| {
+            && functions.iter().any(|function| {
                 function.name == name || function.name == name.rsplit('.').next().unwrap_or(name)
             }));
         !called_function
