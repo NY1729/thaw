@@ -3066,7 +3066,7 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
         response_ctx: std::ptr::null_mut(),
         streaming: false,
         response_ended: false,
-        head_deadline: Some(Instant::now() + header_timeout()),
+        head_deadline: Some(Instant::now() + knob_timeout(server, |s| s.headers_timeout)),
         head_end: 0,
         body_plan: BodyPlan::None,
         consumed: 0,
@@ -3734,8 +3734,42 @@ fn refresh_body_deadline(connection: &mut ConnectionState) {
     connection.head_deadline = if connection.body_complete {
         None
     } else {
-        Some(Instant::now() + header_timeout())
+        Some(
+            Instant::now()
+                + unsafe { connection.server.as_ref() }.map_or_else(header_timeout, |server| {
+                    knob_timeout(server, |s| s.request_timeout)
+                }),
+        )
     };
+}
+
+/// A server's `headersTimeout`/`requestTimeout` capped by the global
+/// `header_timeout()`; a 0 knob (disabled in Node) falls back to the global value.
+// ponytail: 0 never fully disables; the global 60 s guard stays.
+fn knob_timeout(server: &ServerState, knob: fn(&Server) -> f64) -> Duration {
+    let record = server.record.load(Ordering::Acquire);
+    let ms = if record == 0 {
+        0.0
+    } else {
+        knob(unsafe { &*(record as *const Server) })
+    };
+    if ms > 0.0 {
+        Duration::from_millis(ms as u64).min(header_timeout())
+    } else {
+        header_timeout()
+    }
+}
+
+/// Idle keep-alive window (`server.keepAliveTimeout`); `None` when 0 (never closes).
+fn keep_alive_deadline(connection: &ConnectionState) -> Option<Instant> {
+    let record = unsafe { connection.server.as_ref() }
+        .map_or(0, |server| server.record.load(Ordering::Acquire));
+    let ms = if record == 0 {
+        5000.0
+    } else {
+        unsafe { (*(record as *const Server)).keep_alive_timeout }
+    };
+    (ms > 0.0).then(|| Instant::now() + Duration::from_millis(ms as u64))
 }
 
 thread_local! {
@@ -3967,7 +4001,7 @@ fn write_response(connection: &mut ConnectionState) -> FlushResult {
         }
         // Waiting for the next request now: the read-side timeout applies
         // again (doubling as a keep-alive idle timeout).
-        connection.head_deadline = Some(Instant::now() + header_timeout());
+        connection.head_deadline = keep_alive_deadline(connection);
         return if rewatch_connection(connection, THAW_FD_READABLE) {
             FlushResult::KeptAlive
         } else {
@@ -4105,8 +4139,6 @@ struct Server {
     unref: *const NativeClosure,
     /// Boolean slot is a whole machine word, like `IncomingMessage::complete`.
     listening: u64,
-    // ponytail: these knobs are readable/writable members only; the server keeps its own fixed
-    // limits. Wire them into the connection sweep when a program needs the behaviour.
     timeout: f64,
     headers_timeout: f64,
     request_timeout: f64,
