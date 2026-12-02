@@ -1,0 +1,5 @@
+{
+  "name": "Readable pipe with a once readable listener still pipes after it fires",
+  "expect": "matched",
+  "source": "import { Readable, Writable } from 'stream';\nfunction main() {\n  const w = new Writable({ write: (chunk: any, enc: any, cb: any) => { console.log('w', String(chunk)); cb(); } });\n  const r = new Readable({ read: () => {} });\n  r.once('readable', () => console.log('readable'));\n  r.pipe(w);\n  r.push('foo'); r.push('bar'); r.push(null);\n  w.on('finish', () => console.log('finish'));\n}\n"
+}
