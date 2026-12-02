@@ -67,7 +67,33 @@ fn is_bytes_expr(expr: &HirExpr) -> bool {
     }
 }
 
+thread_local! {
+    /// The recursive layouts the program being erased reaches (their registered layouts are erased too).
+    static SEEN_RECURSIVE: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// A registered recursive layout is shared by every `Recursive` back-edge naming it, so it holds the
+/// same `Bytes` the program's own types held: erase it like them (idempotent).
+fn erase_reached_recursive_layouts() {
+    let mut done = std::collections::BTreeSet::new();
+    loop {
+        let pending: Vec<String> = SEEN_RECURSIVE.with(|keys| {
+            keys.borrow().iter().filter(|key| !done.contains(*key)).cloned().collect()
+        });
+        if pending.is_empty() {
+            break;
+        }
+        for key in pending {
+            crate::update_recursive_layout(&key, erase_ty);
+            done.insert(key);
+        }
+    }
+    SEEN_RECURSIVE.with(|keys| keys.borrow_mut().clear());
+}
+
 fn erase_bytes(program: &mut HirProgram) {
+    SEEN_RECURSIVE.with(|keys| keys.borrow_mut().clear());
     BYTES_NAMES.with(|names| names.borrow_mut().clear());
     BYTES_FUNCTIONS.with(|names| {
         *names.borrow_mut() = program
@@ -96,6 +122,7 @@ fn erase_bytes(program: &mut HirProgram) {
     for extern_fn in &mut program.extern_functions {
         erase_ffi(extern_fn);
     }
+    erase_reached_recursive_layouts();
 }
 
 fn erase_global(global: &mut crate::HirGlobal) {
@@ -250,8 +277,10 @@ fn erase_ty(ty: &mut HirType) {
             }
             erase_ty(physical);
         }
-        HirType::Recursive(_)
-        | HirType::F64
+        HirType::Recursive(key) => SEEN_RECURSIVE.with(|keys| {
+            keys.borrow_mut().insert(key.clone());
+        }),
+        HirType::F64
         | HirType::I64 | HirType::BigInt
         | HirType::Bool
         | HirType::Undefined
