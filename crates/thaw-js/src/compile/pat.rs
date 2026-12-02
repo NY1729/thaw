@@ -9,7 +9,7 @@ use thaw_parser::ast as a;
 use super::expr;
 use super::gen::{reject, Gen, CG};
 use super::{bx, Ex, Frame, CR};
-use crate::{put, Interp, Value};
+use crate::{Interp, Value};
 
 /// A compiled binder: stores the value into the pattern's targets.
 pub(crate) type Bind = Box<dyn Fn(&mut Interp, &mut Frame, Value) -> CR<()>>;
@@ -119,8 +119,6 @@ pub(crate) fn compile(g: &mut Gen, p: &a::Pat, mode: Mode) -> CG<Bind> {
 }
 
 fn array(g: &mut Gen, ap: &a::ArrayPat, mode: Mode) -> CG<Bind> {
-    let has_rest = ap.elems.iter().any(|e| matches!(e, Some(a::Pat::Rest(_))));
-    let wanted = if has_rest { None } else { Some(ap.elems.len()) };
     // (is rest, binder) per element; a hole binds nothing
     let mut elems: Vec<Option<(bool, Bind)>> = Vec::with_capacity(ap.elems.len());
     for el in &ap.elems {
@@ -134,8 +132,35 @@ fn array(g: &mut Gen, ap: &a::ArrayPat, mode: Mode) -> CG<Bind> {
         if !matches!(value, Value::Object(_) | Value::Str(_)) {
             return bx(it.throw_error("TypeError", "value is not iterable"));
         }
-        let Some(items) = bx(it.iter_protocol_limit(&value, wanted))? else {
-            return bx(it.throw_error("TypeError", "value is not iterable"));
+        let is_array = matches!(&value, Value::Object(o) if matches!(&*o.kind.borrow(), crate::Kind::Array(_)));
+        let direct = if is_array && !it.array_iter_intact() {
+            None
+        } else {
+            it.iter_items(&value)
+        };
+        let Some(items) = direct else {
+            // a user iterator (or a patched array iterator): stepped one element at a time, closed when the
+            // pattern ends early or an element's store is abrupt (`Interp::bind_array_lazy`)
+            let Some((iter, next)) = bx(it.get_iterator(&value))? else {
+                return bx(it.throw_error("TypeError", "value is not iterable"));
+            };
+            let mut done = false;
+            let r = lazy_elems(it, f, &elems, &iter, &next, &mut done);
+            return match r {
+                Ok(()) => {
+                    if !done {
+                        bx(it.iterator_close(&iter, false))?;
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    if !done {
+                        let is_throw = matches!(*e, crate::Ctl::Throw(_));
+                        bx(it.iterator_close(&iter, is_throw))?;
+                    }
+                    Err(e)
+                }
+            };
         };
         for (i, el) in elems.iter().enumerate() {
             match el {
@@ -151,6 +176,46 @@ fn array(g: &mut Gen, ap: &a::ArrayPat, mode: Mode) -> CG<Bind> {
         }
         Ok(())
     }))
+}
+
+/// The elements of an array pattern fed from a stepped iterator (see `Interp::bind_array_elems`).
+fn lazy_elems(
+    it: &mut Interp,
+    f: &mut Frame,
+    elems: &[Option<(bool, Bind)>],
+    iter: &Value,
+    next: &Value,
+    done: &mut bool,
+) -> CR<()> {
+    for el in elems {
+        match el {
+            None => {
+                if !*done {
+                    bx(it.dstr_step(iter, next, done))?;
+                }
+            }
+            Some((true, b)) => {
+                let mut rest = Vec::new();
+                while !*done {
+                    match bx(it.dstr_step(iter, next, done))? {
+                        Some(v) => rest.push(v),
+                        None => break,
+                    }
+                }
+                let rest = it.array(rest);
+                b(it, f, rest)?;
+            }
+            Some((false, b)) => {
+                let v = if *done {
+                    Value::Undefined
+                } else {
+                    bx(it.dstr_step(iter, next, done))?.unwrap_or(Value::Undefined)
+                };
+                b(it, f, v)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 enum Prop {
@@ -209,7 +274,7 @@ fn object(g: &mut Gen, op: &a::ObjectPat, mode: Mode) -> CG<Bind> {
                         Key::Name(n) => n.clone(),
                         Key::Computed(e) => {
                             let kv = e(it, f)?;
-                            it.key_of(&kv)
+                            bx(it.prop_key(&kv))?
                         }
                     };
                     let mut v = bx(it.get(&value, &k))?;
@@ -223,16 +288,7 @@ fn object(g: &mut Gen, op: &a::ObjectPat, mode: Mode) -> CG<Bind> {
                 }
                 Prop::Rest(bind) => {
                     let rest = it.plain();
-                    let keys = it
-                        .own_keys(&value)
-                        .into_iter()
-                        .chain(it.own_enumerable_symbol_keys(&value));
-                    for k in keys {
-                        if !used.contains(&k) {
-                            let v = bx(it.get(&value, &k))?;
-                            put(&rest, &k, v);
-                        }
-                    }
+                    bx(it.copy_data_properties(&rest, &value, &used))?;
                     bind(it, f, Value::Object(rest))?;
                 }
             }

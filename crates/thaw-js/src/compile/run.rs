@@ -107,6 +107,9 @@ impl CompiledFn {
                 for name in &init.vars {
                     s.declare_if_absent(name);
                 }
+                for name in &init.tdz {
+                    s.declare_rc(name.clone(), Value::Hole, true);
+                }
                 s
             }
         };

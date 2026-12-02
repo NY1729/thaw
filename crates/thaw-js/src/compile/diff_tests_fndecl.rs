@@ -87,7 +87,7 @@ fn captured_top_level_lexicals() {
         function e1() { const early = () => later; let later = 'L'; return early() }
         function f(flag) { if (flag) { let inner = 1; return () => inner } let t = 2; return () => t }
         function g() { let x = 'outer'; { let x = 'blk'; var f1 = () => x } return f1() + x }
-        function h() { return typeof early(); function early() { return typeof late } let late = 1 }
+        function h() { try { return typeof early() } catch (e) { return e.name } function early() { return typeof late } let late = 1 }
         function early2() { try { return pre() } catch (e) { return e.name } function pre() { return z } let z = 1 }
         console.log(a(1), b(), c1(), d(), e1(), f(true)(), f(false)(), g(), h(), early2());
         "#,
