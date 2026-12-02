@@ -715,6 +715,25 @@ fn net_accept_impl(handle: u32, nonblocking: bool) -> String {
     })
 }
 
+/// Takes over a connected socket fd (an upgraded connection handed over by the native http server).
+fn net_adopt_fd(fd: i32) -> String {
+    use std::os::fd::FromRawFd;
+    // SAFETY: the caller hands over ownership of a connected TCP socket fd.
+    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+    let Ok(peer) = stream.peer_addr() else {
+        return "err:not connected".to_string();
+    };
+    NET_STREAMS.with(|streams| {
+        let mut streams = streams.borrow_mut();
+        let stream_handle = streams.0;
+        streams.0 = streams.0.wrapping_add(1).max(1);
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        streams.1.insert(stream_handle, stream);
+        format!("ok:{stream_handle}:{}:{}", peer.ip(), peer.port())
+    })
+}
+
 fn net_accept(handle: u32) -> String {
     net_accept_impl(handle, false)
 }
@@ -821,6 +840,9 @@ pub(crate) fn install(it: &mut Interp) {
             Err(e) => e,
         }))
     });
+    def!("__thaw_net_adopt_fd", |it, _, a| Ok(Value::str(
+        &net_adopt_fd(n(it, a, 0) as i32)
+    )));
     def!("__thaw_net_accept", |it, _, a| Ok(Value::str(&net_accept(
         n(it, a, 0)
     ))));

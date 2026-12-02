@@ -183,6 +183,33 @@ fn rejects_direct_forward_references_between_top_level_bindings() {
 }
 
 #[test]
+fn top_level_closures_can_capture_later_bindings() {
+    lower(
+        r#"
+            const read = (): number => later.x + 1;
+            const later = { x: 2 };
+            function main(): void { console.log(read()); }
+        "#,
+    );
+    // A cycle between two call initializers whose closures name each other.
+    lower(
+        r#"
+            declare function wrap(callback: () => number): () => number;
+            const first = wrap(() => second.length);
+            const second = wrap(() => first() + 1);
+            function main(): void { console.log(first()); }
+        "#,
+    );
+    // Only closures see the later binding; a direct read stays a TDZ error.
+    let module = thaw_parser::parse_typescript(
+        "declare function id(value: number): number; const a = id(b.x); const b = { x: 1 }; function main(): void {}",
+    )
+    .unwrap();
+    let error = lower_module(&module).unwrap_err();
+    assert!(error.contains("unknown variable `b`"), "{error}");
+}
+
+#[test]
 fn callback_initializers_can_capture_the_binding_being_initialized() {
     lower(
         r#"
@@ -2036,6 +2063,31 @@ fn any_typed_field_holding_a_callback_is_callable() {
                 go(): void { this.cb(); }
             }
             function main(): void { const h = new Holder(() => {}); h.cb(); h.go(); }
+        "#,
+    );
+}
+
+#[test]
+fn local_closures_can_capture_later_bindings() {
+    lower(
+        r#"
+            declare function wrap(callback: () => number): () => number;
+            function main(): void {
+                const first = wrap(() => later.x + 1);
+                const later = { x: 2 };
+                console.log(first());
+            }
+        "#,
+    );
+    // A parameter of the same name shadows the later binding: no rewrite, still typed.
+    lower(
+        r#"
+            declare function wrap(callback: (n: number) => number): (n: number) => number;
+            function main(): void {
+                const first = wrap((later: number) => later + 1);
+                const later = { x: 2 };
+                console.log(first(1) + later.x);
+            }
         "#,
     );
 }
