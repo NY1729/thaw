@@ -2025,3 +2025,17 @@ fn rest_slot_callback_with_fixed_prefix_and_rest_slices_remaining_arguments() {
     let hir = format!("{:?}", main.body);
     assert!(hir.contains("__thaw_rest_callback_") && hir.contains("__thaw_array_slice"), "{hir}");
 }
+
+#[test]
+fn any_typed_field_holding_a_callback_is_callable() {
+    lower(
+        r#"
+            class Holder {
+                cb: any;
+                constructor(cb: any) { this.cb = cb; }
+                go(): void { this.cb(); }
+            }
+            function main(): void { const h = new Holder(() => {}); h.cb(); h.go(); }
+        "#,
+    );
+}
