@@ -1,0 +1,5 @@
+{
+  "name": "an annotated handler keeps boolean-typed setHeader and on methods",
+  "expect": "matched",
+  "source": "import http from 'http';\nfunction main(): void {\n  const srv = http.createServer((req: any, res: { statusCode: number; setHeader: (n: string, v: any) => boolean; end: (c: string) => boolean; on: (e: string, cb: () => void) => boolean }) => {\n    res.setHeader('x-a', '1');\n    res.statusCode = 202;\n    res.on('finish', () => {});\n    res.end('ok');\n  });\n  srv.listen(0, '127.0.0.1', () => {\n    const port = (srv.address() as any).port;\n    http.get({ port, host: '127.0.0.1' }, (r: any) => {\n      console.log(r.statusCode, r.headers['x-a']);\n      r.on('data', () => {});\n      r.on('end', () => { srv.close(); });\n    });\n  });\n}\n"
+}

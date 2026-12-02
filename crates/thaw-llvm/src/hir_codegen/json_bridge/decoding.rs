@@ -332,7 +332,7 @@ impl<'ctx> HirCompiler<'ctx> {
 
     /// Decodes a `Json` value into the object a `Recursive` back-edge names, through one internal
     /// helper per layout (see `compile_recursive_to_json`).
-    fn compile_recursive_from_json(
+    pub(in crate::hir_codegen) fn compile_recursive_from_json(
         &mut self,
         json: BasicValueEnum<'ctx>,
         key: &str,

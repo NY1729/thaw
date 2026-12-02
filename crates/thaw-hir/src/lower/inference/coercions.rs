@@ -277,6 +277,46 @@ impl<'a> FnLowerer<'a> {
         self.wrap_call_argument_bindings(unwrapped, &[(name, value_type.clone(), value)])
     }
 
+    /// An annotated method that the native object declares as returning the object itself
+    /// (`setHeader: (..) => ServerResponse`) may be seen as returning `boolean`/`void`: the
+    /// annotation wins, the result is dropped. `Some(true)` when the declared result is `boolean`.
+    fn self_return_adapter(actual: &HirType, expected: &HirType, owner: &HirType) -> Option<bool> {
+        let (HirType::Function(actual_params, actual_ret), HirType::Function(expected_params, expected_ret)) =
+            (actual, expected) else { return None };
+        if actual_params != expected_params
+            || !matches!(actual_ret.as_ref(), HirType::Object(_) | HirType::Recursive(_))
+            || !actual_ret.same_modulo_recursive(owner)
+        {
+            return None;
+        }
+        match expected_ret.as_ref() {
+            HirType::Bool => Some(true),
+            HirType::Void | HirType::Undefined => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Declared fields that all exist in `actual_fields`, each identical or an adaptable
+    /// self-returning method (at least one adapted): the view that gets `live_widened_structural_view`.
+    fn only_self_return_mismatches(
+        actual_fields: &[(Symbol, HirType)],
+        declared_fields: &[(Symbol, HirType)],
+    ) -> bool {
+        let owner = HirType::Object(actual_fields.to_vec());
+        let mut adapted = false;
+        for (name, expected) in declared_fields {
+            let Some((_, actual)) = actual_fields.iter().find(|(n, _)| n == name) else { return false };
+            if actual == expected {
+                continue;
+            }
+            if Self::self_return_adapter(actual, expected, &owner).is_none() {
+                return false;
+            }
+            adapted = true;
+        }
+        adapted
+    }
+
     /// A structural view of a class instance whose fields are accessors over
     /// the instance (`get`: current value, `set`: store through to the field).
     fn live_widened_structural_view(
@@ -318,7 +358,26 @@ impl<'a> FnLowerer<'a> {
                 continue;
             }
             let read = HirExpr::PropAccess(Box::new(HirExpr::Var(source.clone())), object_type.clone(), name.clone());
-            let read = self.lenient_uninit_read_as(read, f64::from_bits(crate::UNSET_NUMBER_BITS))?;
+            let actual_field = actual_fields.iter().find(|(n, _)| n == name).map(|(_, ty)| ty);
+            let adapter = actual_field.and_then(|actual| Self::self_return_adapter(actual, expected, &object_type));
+            let read = if let (Some(returns_bool), HirType::Function(params, ret)) = (adapter, expected) {
+                // Call the native method, drop its (self) result, and answer what the annotation declares.
+                let lambda_params: Vec<HirParam> = params.iter().enumerate().map(|(i, ty)| HirParam {
+                    name: format!("__thaw_self_return_arg_{}_{i}", self.next_binding), ty: ty.clone(),
+                }).collect();
+                self.next_binding += 1;
+                let call = HirExpr::Call(
+                    Box::new(read),
+                    lambda_params.iter().map(|p| HirExpr::Var(p.name.clone())).collect(),
+                );
+                let mut body = vec![HirStmt::Expr(call)];
+                if returns_bool {
+                    body.push(HirStmt::Return(Some(HirExpr::Lit(HirLit::Bool(true)))));
+                }
+                HirExpr::Lambda(vec![capture.clone()], lambda_params, ret.as_ref().clone(), Box::new(HirExpr::Block(body)))
+            } else {
+                self.lenient_uninit_read_as(read, f64::from_bits(crate::UNSET_NUMBER_BITS))?
+            };
             let this_param = HirParam { name: format!("__thaw_live_this_{}", self.next_binding), ty: receiver.clone() };
             self.next_binding += 1;
             let getter = HirExpr::Lambda(vec![capture.clone()], vec![this_param.clone()], expected.clone(), Box::new(read));
@@ -848,6 +907,72 @@ impl<'a> FnLowerer<'a> {
         Ok(value)
     }
 
+    /// A callback whose parameters are annotated as structural views of the native objects the slot
+    /// passes (`(req, res: { setHeader: (..) => boolean }) => ..` for a `ServerResponse`): wrap it so
+    /// each such argument is viewed through its annotation. Only when the types differ by a
+    /// self-returning method; every other callback keeps its path.
+    fn adapt_callback_param_views(
+        &mut self,
+        declared: &HirType,
+        value: &HirExpr,
+    ) -> Result<Option<HirExpr>, String> {
+        let HirType::Function(declared_params, _) = declared else {
+            return Ok(None);
+        };
+        let Ok(HirType::Function(actual_params, actual_ret)) = self.infer_expr_type(value) else {
+            return Ok(None);
+        };
+        if actual_params.len() != declared_params.len() {
+            return Ok(None);
+        }
+        let mut viewed = false;
+        for (declared_param, actual_param) in declared_params.iter().zip(&actual_params) {
+            if declared_param == actual_param {
+                continue;
+            }
+            let (HirType::Object(native_fields), HirType::Object(annotated_fields)) = (declared_param, actual_param) else {
+                return Ok(None);
+            };
+            if Self::only_self_return_mismatches(native_fields, annotated_fields) {
+                viewed = true;
+            } else if !native_fields.starts_with(annotated_fields) {
+                return Ok(None);
+            }
+        }
+        if !viewed {
+            return Ok(None);
+        }
+        let id = self.next_binding;
+        self.next_binding += 1;
+        let callback_name = format!("__thaw_view_callback_{id}");
+        let callback_type = HirType::Function(actual_params.clone(), actual_ret.clone());
+        self.scope.insert(callback_name.clone(), callback_type.clone());
+        let params: Vec<HirParam> = declared_params.iter().enumerate()
+            .map(|(index, ty)| HirParam { name: format!("__thaw_view_arg_{id}_{index}"), ty: ty.clone() })
+            .collect();
+        for param in &params {
+            self.scope.insert(param.name.clone(), param.ty.clone());
+        }
+        let mut args = Vec::with_capacity(params.len());
+        for (param, annotated) in params.iter().zip(&actual_params) {
+            let argument = HirExpr::Var(param.name.clone());
+            args.push(if param.ty == *annotated { argument } else { self.coerce_to_declared(annotated, argument)? });
+        }
+        let call = HirExpr::Call(Box::new(HirExpr::Var(callback_name.clone())), args);
+        let adapter = HirExpr::Lambda(
+            vec![HirParam { name: callback_name.clone(), ty: callback_type.clone() }],
+            params,
+            actual_ret.as_ref().clone(),
+            Box::new(call),
+        );
+        // The adapter keeps the callback's own result type; the slot's result adaptation (an
+        // `async` handler into a `void` slot, ...) is then the ordinary one.
+        let adapted = HirType::Function(declared_params.clone(), actual_ret);
+        let closure = HirExpr::TypedClosure(adapted, Box::new(adapter));
+        let closure = self.wrap_call_argument_bindings(closure, &[(callback_name, callback_type, value.clone())])?;
+        self.coerce_to_declared(declared, closure).map(Some)
+    }
+
     /// A function with fewer parameters than the slot declares (`{ apply: (t) => t }` for
     /// `apply(t, extra)`): wrap it so the extra arguments are accepted and dropped.
     fn adapt_callback_to_more_parameters(
@@ -1047,6 +1172,9 @@ impl<'a> FnLowerer<'a> {
             return Ok(adapted);
         }
         if let Some(adapted) = self.adapt_callback_to_more_parameters(declared, &value)? {
+            return Ok(adapted);
+        }
+        if let Some(adapted) = self.adapt_callback_param_views(declared, &value)? {
             return Ok(adapted);
         }
         if let Some(adapted) = self.adapt_callback_result_to_json(declared, &value)? {
@@ -1549,6 +1677,13 @@ impl<'a> FnLowerer<'a> {
                 && (plain_class_data || Self::fixed_object_supports_live_projection(
                     &HirType::Object(actual_fields.clone()))) {
                 return self.retain_full_native_object_projection(value, &actual_fields, true);
+            }
+            // An annotation that sees a native `this`-returning method as `boolean`/`void`.
+            if !matches!(value, HirExpr::ObjectLit(_))
+                && class_name_from_type(&HirType::Object(actual_fields.clone())).is_none()
+                && Self::only_self_return_mismatches(&actual_fields, declared_fields)
+            {
+                return self.live_widened_structural_view(value, &actual_fields, declared_fields);
             }
             if let Some(class) = class_name_from_type(&HirType::Object(actual_fields.clone())) {
                 let compatible = declared_fields.iter().all(|(name, expected)| {
