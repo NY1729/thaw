@@ -76,6 +76,8 @@ tzdb = [
 [lib]
 name = "temporal_rs"
 path = "src/lib.rs"
+test = false
+doctest = false
 
 [dependencies.calendrical_calculations]
 version = "0.2.4"

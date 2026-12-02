@@ -71,6 +71,8 @@ zoneinfo64 = ["dep:zoneinfo64"]
 [lib]
 name = "timezone_provider"
 path = "src/lib.rs"
+test = false
+doctest = false
 
 [dependencies.combine]
 version = "4.6.7"
