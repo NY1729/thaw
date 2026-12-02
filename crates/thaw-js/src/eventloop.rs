@@ -2749,7 +2749,20 @@ impl Interp {
                         format!("[{}] ", it.to_str(&c))
                     };
                     let pid = std::process::id();
-                    it.emit_err(&format!("(node:{pid}) {prefix}{name}: {msg}"));
+                    // Node appends the `--trace-*` hint to the first warning of the process only.
+                    static HINT_SHOWN: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    let hint = if HINT_SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        String::new()
+                    } else {
+                        let flag = if &*name == "DeprecationWarning" {
+                            "--trace-deprecation"
+                        } else {
+                            "--trace-warnings"
+                        };
+                        format!("\n(Use `node {flag} ...` to show where the warning was created)")
+                    };
+                    it.emit_err(&format!("(node:{pid}) {prefix}{name}: {msg}{hint}"));
                 }
                 Ok(Value::Undefined)
             });
