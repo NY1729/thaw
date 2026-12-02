@@ -1,0 +1,5 @@
+{
+  "name": "Readable that already ended still emits readable before end (r1)",
+  "expect": "matched",
+  "source": "import { Readable } from 'stream';\nfunction main() {\n  const r = new Readable({ read: () => {} });\n  r.push(null);\n  r.on('readable', () => console.log('readable'));\n  r.on('end', () => console.log('end'));\n}\n"
+}
