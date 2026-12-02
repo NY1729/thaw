@@ -933,6 +933,10 @@ impl<'a> FnLowerer<'a> {
             let (HirType::Object(native_fields), HirType::Object(annotated_fields)) = (declared_param, actual_param) else {
                 return Ok(None);
             };
+            // The same layout at another unrolling depth of its own back-edge: no view needed.
+            if declared_param.same_modulo_recursive(actual_param) {
+                continue;
+            }
             if Self::only_self_return_mismatches(native_fields, annotated_fields) {
                 viewed = true;
             } else if !native_fields.starts_with(annotated_fields) {
@@ -956,7 +960,8 @@ impl<'a> FnLowerer<'a> {
         let mut args = Vec::with_capacity(params.len());
         for (param, annotated) in params.iter().zip(&actual_params) {
             let argument = HirExpr::Var(param.name.clone());
-            args.push(if param.ty == *annotated { argument } else { self.coerce_to_declared(annotated, argument)? });
+            let same_layout = param.ty == *annotated || param.ty.same_modulo_recursive(annotated);
+            args.push(if same_layout { argument } else { self.coerce_to_declared(annotated, argument)? });
         }
         let call = HirExpr::Call(Box::new(HirExpr::Var(callback_name.clone())), args);
         let adapter = HirExpr::Lambda(
