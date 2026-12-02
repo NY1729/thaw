@@ -1,0 +1,5 @@
+{
+  "name": "arrays passed to a dynamic function after a node builtin loaded keep Array.prototype",
+  "expect": "matched",
+  "source": "import util from 'node:util';\nconst same = new Function('a', 'b', 'return [a instanceof Array, a.constructor === Array, Object.getPrototypeOf(a) === Array.prototype, Object.getPrototypeOf(a) === Object.getPrototypeOf(b)].join()');\nfunction main(): void {\n  console.log(util.isDeepStrictEqual([1], [1]));\n  console.log(same(['callback1'], [2]));\n  console.log(util.isDeepStrictEqual(['callback1'], ['callback1']));\n}\n"
+}
