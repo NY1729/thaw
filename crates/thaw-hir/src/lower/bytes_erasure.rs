@@ -22,7 +22,7 @@ thread_local! {
 
 fn note_bytes_name(name: &str, ty: &HirType) {
     BYTES_NAMES.with(|names| {
-        if *ty == HirType::Bytes {
+        if ty.is_bytes() {
             names.borrow_mut().insert(name.to_string());
         } else {
             names.borrow_mut().remove(name);
@@ -35,17 +35,17 @@ fn is_bytes_expr(expr: &HirExpr) -> bool {
     match expr {
         HirExpr::Var(name) => BYTES_NAMES.with(|names| names.borrow().contains(name)),
         HirExpr::PropAccess(_, HirType::Object(fields), field) => {
-            fields.iter().any(|(name, ty)| name == field && *ty == HirType::Bytes)
+            fields.iter().any(|(name, ty)| name == field && ty.is_bytes())
         }
         HirExpr::TypedIndex(_, _, ty)
         | HirExpr::Conditional(_, _, _, ty)
         | HirExpr::OptionalValue(_, ty)
         | HirExpr::NullableValue(_, ty)
         | HirExpr::NullishValue(_, ty)
-        | HirExpr::JsonAsNative(_, ty) => *ty == HirType::Bytes,
+        | HirExpr::JsonAsNative(_, ty) => ty.is_bytes(),
         HirExpr::UnionValue(_, index, types) => types.get(*index) == Some(&HirType::Bytes),
-        HirExpr::DynamicCall(sig, _) => sig.ret == HirType::Bytes,
-        HirExpr::FunctionCallWithThis(_, _, _, _, ret) => *ret == HirType::Bytes,
+        HirExpr::DynamicCall(sig, _) => sig.ret.is_bytes(),
+        HirExpr::FunctionCallWithThis(_, _, _, _, ret) => ret.is_bytes(),
         HirExpr::EvalThen(_, second) => is_bytes_expr(second),
         HirExpr::Block(stmts) => matches!(stmts.last(), Some(HirStmt::Return(Some(value))) if is_bytes_expr(value)),
         HirExpr::Call(callee, _) => match callee.as_ref() {
@@ -60,7 +60,7 @@ fn is_bytes_expr(expr: &HirExpr) -> bool {
                         | "__thaw_bytes_from_buffer_like"
                 ) || BYTES_FUNCTIONS.with(|names| names.borrow().contains(name))
             }
-            HirExpr::Lambda(_, _, ret, _) => *ret == HirType::Bytes,
+            HirExpr::Lambda(_, _, ret, _) => ret.is_bytes(),
             _ => false,
         },
         _ => false,
@@ -99,7 +99,7 @@ fn erase_bytes(program: &mut HirProgram) {
         *names.borrow_mut() = program
             .functions
             .iter()
-            .filter(|function| function.ret == HirType::Bytes)
+            .filter(|function| function.ret.is_bytes())
             .map(|function| function.name.to_string())
             .collect();
     });
@@ -221,7 +221,7 @@ fn erase_dynamic_ty(ty: &mut HirType) {
 fn erase_callable_ret(ty: &mut HirType) {
     match ty {
         HirType::Bytes => {}
-        HirType::Promise(inner) if **inner == HirType::Bytes => {}
+        HirType::Promise(inner) if inner.is_bytes() => {}
         _ => erase_ty(ty),
     }
 }
@@ -382,7 +382,7 @@ fn erase_json_as_native(expr: &mut HirExpr) {
         return;
     };
     erase_expr(value);
-    let narrow = *ty == HirType::Bytes;
+    let narrow = ty.is_bytes();
     erase_ty(ty);
     if narrow {
         // A `Bytes` source aliases its view (`__thaw_json_as_bytes`); anything else is decoded and narrowed.
@@ -400,12 +400,12 @@ fn erase_ffi_call(expr: &mut HirExpr) {
         return;
     };
     for (argument, ty) in args.iter_mut().zip(&sig.params) {
-        if *ty == HirType::Bytes {
+        if ty.is_bytes() {
             let value = std::mem::replace(argument, HirExpr::Lit(HirLit::Undefined));
             *argument = HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_to_array".into())), vec![value]);
         }
     }
-    let narrow = sig.ret == HirType::Bytes;
+    let narrow = sig.ret.is_bytes();
     erase_ffi(sig);
     erase_exprs(args);
     if narrow {

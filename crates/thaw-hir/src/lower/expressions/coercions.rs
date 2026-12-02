@@ -1263,7 +1263,7 @@ impl<'a> FnLowerer<'a> {
 
     fn coerce_primitive_to_string(&mut self, value: HirExpr) -> Result<HirExpr, String> {
         // A `Buffer` stringifies as its UTF-8 decoding (`Buffer.prototype.toString`).
-        if self.infer_expr_type_inner(&value)? == HirType::Bytes {
+        if self.infer_expr_type_inner(&value)?.is_bytes() {
             return Ok(HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_bytes_to_string".to_string())),
                 vec![value, HirExpr::Lit(HirLit::Str("utf8".to_string()))],
@@ -5644,6 +5644,25 @@ impl<'a> FnLowerer<'a> {
         let fallback = match self.decorator_class_token(class) {
             Some(token) => {
                 self.dynamic_value_instanceof(HirExpr::Var(name.clone()), HirExpr::Var(token))?
+            }
+            // A class exported by a thaw-js package (`net.Socket`): the generated wrapper's name encodes
+            // `module::Export`; compare against that live export, not a global of that name.
+            None if class.starts_with("__thaw_typed_wrapper_tjs_") || class.starts_with("__thaw_typed_tjs_") => {
+                let hex: String = class
+                    .trim_start_matches("__thaw_typed_wrapper_tjs_")
+                    .trim_start_matches("__thaw_typed_tjs_")
+                    .chars()
+                    .take_while(char::is_ascii_hexdigit)
+                    .collect();
+                let bytes: Vec<u8> = (0..hex.len() / 2)
+                    .filter_map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok())
+                    .collect();
+                let export = String::from_utf8_lossy(&bytes).into_owned();
+                let target = HirExpr::Call(
+                    Box::new(HirExpr::Var("getDynamicValue".into())),
+                    vec![HirExpr::Lit(HirLit::Str(export))],
+                );
+                self.dynamic_value_instanceof(HirExpr::Var(name.clone()), target)?
             }
             None => self.dynamic_value_check_by_name(class, HirExpr::Var(name.clone()))?,
         };
