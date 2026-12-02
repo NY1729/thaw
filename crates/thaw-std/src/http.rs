@@ -1607,6 +1607,11 @@ fn deliver_request_body_listeners(body_complete: bool, context_ptr: *mut Request
     }
 }
 
+/// Node's `ServerResponse` methods return the response itself: the record this closure belongs to.
+unsafe fn response_record(environment: *const c_void) -> *const c_void {
+    std::ptr::from_ref(&request_context(environment).response).cast()
+}
+
 unsafe fn request_context(environment: *const c_void) -> &'static mut RequestContext {
     let closure = &*(environment as *const NativeClosure);
     &mut *(closure.context as *mut RequestContext)
@@ -1870,14 +1875,14 @@ unsafe extern "C" fn response_off(
 }
 
 /// `response.destroy()`: drops the connection without a response, `close` fires with `writableFinished` false.
-unsafe extern "C" fn response_destroy(environment: *const c_void) -> bool {
+unsafe extern "C" fn response_destroy(environment: *const c_void) -> *const c_void {
     let context = request_context(environment);
     mark_response_aborted(context);
     context.state.ended = true;
     if !context.connection.is_null() && !context.abandoned {
         mark_client_gone(&mut *context.connection);
     }
-    true
+    response_record(environment)
 }
 
 unsafe extern "C" fn request_add_close_listener(
@@ -1893,16 +1898,16 @@ unsafe extern "C" fn response_set_header(
     environment: *const c_void,
     name: *const c_char,
     value: *const Value,
-) -> bool {
+) -> *const c_void {
     let context = request_context(environment);
     if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
-        return false;
+        return response_record(environment);
     }
     let name = string_from_ptr(name);
     let values = crate::http_glue::header_values_of(value);
     if values.is_empty() {
         // `setHeader(name, undefined)` is an error in Node (ERR_HTTP_INVALID_HEADER_VALUE); never write a bogus header.
-        return false;
+        return response_record(environment);
     }
     let lower = name.to_ascii_lowercase();
     context
@@ -1912,7 +1917,7 @@ unsafe extern "C" fn response_set_header(
         context.numeric_headers.push(lower);
     }
     set_response_header(context, name, values);
-    true
+    response_record(environment)
 }
 
 fn set_response_header(context: &mut RequestContext, name: String, values: Vec<String>) {
@@ -5900,9 +5905,9 @@ mod tests {
             let value = crate::http_glue::header_values_json(&[value.to_string()], false);
             unsafe { response_set_header(closure.cast(), name.as_ptr(), value) }
         };
-        assert!(set("X-Trace", "old"));
-        assert!(set("X-Keep", "kept"));
-        assert!(set("x-tRaCe", "new"));
+        assert!(!set("X-Trace", "old").is_null());
+        assert!(!set("X-Keep", "kept").is_null());
+        assert!(!set("x-tRaCe", "new").is_null());
         assert_eq!(
             context.state.headers,
             vec![
@@ -5926,12 +5931,12 @@ mod tests {
         let streamed = render_streaming_head(200, None, &context.state.headers, false, false);
         assert_eq!(without_date(&streamed), b"HTTP/1.1 200 OK\r\nX-Keep: kept\r\nx-tRaCe: new\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n");
         context.headers_sent = true;
-        assert!(!set("X-TRACE", "too late"));
+        set("X-TRACE", "too late");
         assert_eq!(context.state.headers.len(), 2);
         assert_eq!(context.state.headers[1].1, "new");
         context.headers_sent = false;
         context.state.ended = true;
-        assert!(!set("X-TRACE", "after end"));
+        set("X-TRACE", "after end");
         assert_eq!(context.state.headers[1].1, "new");
     }
 
@@ -6608,9 +6613,7 @@ mod tests {
         );
         let set = (&context.set_header as *const NativeClosure).cast::<c_void>();
         let name = CString::new("x").unwrap();
-        assert!(!unsafe {
-            response_set_header(set, name.as_ptr(), crate::http_glue::undefined_json())
-        });
+        unsafe { response_set_header(set, name.as_ptr(), crate::http_glue::undefined_json()) };
         assert!(context.state.headers.is_empty());
     }
 }
