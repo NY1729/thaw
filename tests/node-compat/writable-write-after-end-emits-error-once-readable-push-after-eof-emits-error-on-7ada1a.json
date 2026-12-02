@@ -1,0 +1,5 @@
+{
+  "name": "Writable write after end emits error once, Readable push after EOF emits error once",
+  "expect": "matched",
+  "source": "import { Writable, Readable } from 'stream';\nfunction main() {\n  const writable = new Writable();\n  writable.on('error', (e: any) => console.log('w error', e.code));\n  writable.end();\n  writable.write('h');\n  writable.write('h');\n  const readable = new Readable();\n  readable.on('error', (e: any) => console.log('r error', e.code));\n  readable.push(null);\n  readable.push('h');\n  readable.push('h');\n}\n"
+}
