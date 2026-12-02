@@ -350,6 +350,12 @@ pub(crate) fn node_error(it: &mut Interp, kind: &str, code: &str, msg: &str) -> 
 }
 
 /// Resident set size in bytes: the second `/proc/self/statm` field (pages); 0 when unreadable.
+#[cfg(windows)]
+pub(crate) fn process_rss_bytes() -> u64 {
+    crate::sys::rss_bytes()
+}
+
+#[cfg(not(windows))]
 pub(crate) fn process_rss_bytes() -> u64 {
     let pages = std::fs::read_to_string("/proc/self/statm")
         .ok()

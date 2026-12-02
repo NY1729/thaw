@@ -1680,8 +1680,10 @@ fn rollback_publish_failure(
 }
 
 fn nm_symbols(path: &Path, args: &[&str]) -> Result<Vec<String>, String> {
-    let output = Command::new("nm")
-        .args(args)
+    // `llvm-nm` ships with the LLVM distribution on Windows; it has no dynamic-symbol (`-D`) mode for PE files.
+    let program = if cfg!(windows) { "llvm-nm" } else { "nm" };
+    let output = Command::new(program)
+        .args(args.iter().filter(|arg| !(cfg!(windows) && **arg == "-D")))
         .arg(path)
         .output()
         .map_err(|error| format!("failed to inspect `{}` with nm: {error}", path.display()))?;
@@ -2098,6 +2100,9 @@ fn napi_features_select_thaw_js_engine_only_when_needed() {
 }
 
 fn ensure_static_system_libraries() -> Result<(), String> {
+    if cfg!(windows) {
+        return Err("unsupported on Windows: --static (the CRT is already linked statically)".into());
+    }
     let mut missing = Vec::new();
     for library in ["libc.a", "libm.a", "libdl.a"] {
         let output = Command::new("cc")
@@ -2315,6 +2320,11 @@ fn cargo_build_staticlib(
 /// `--shared-rt`: the core runtime as `libthaw_rt.so.1` (crate `thaw-rt-dylib`), copied into
 /// `thaw-libs/cache/<fingerprint>/shared/<rt_abi_hash>/` so the program can `rpath` it.
 fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf, String> {
+    // ponytail: a DLL needs an export list (no wildcard version script), import libraries and a `.dll` naming
+    // scheme; until that is designed the Windows build links the runtime statically.
+    if cfg!(windows) {
+        return Err("unsupported on Windows: --shared-rt".into());
+    }
     // The crate is a staticlib: rustc's own cdylib version script would export every
     // `#[no_mangle]` symbol of the dependencies, so the shared object is linked here, with
     // `thaw_rt.map` as the only version script.
