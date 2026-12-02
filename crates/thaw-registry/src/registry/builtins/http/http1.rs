@@ -163,7 +163,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                  failed = true;
                  var thrown, hasThrown = false;
                  if (response && !ended) try { response._abortBody(); } catch (reason) { thrown = reason; hasThrown = true; } if (response) { response._bodyResume = null; response._bodyReadGate = null; }
-                 var synthetic = Boolean(response) && response._destroyedFlag === true && !request._destroyError && Boolean(error) && error.code === 'ECONNRESET' && error.message === 'aborted'; function notify(target, event, value) { try { if (event === 'error') target.emit(event, value); else target.emit(event); } catch (caught) { if (!hasThrown) { thrown = caught; hasThrown = true; } } }
+                 var synthetic = Boolean(response) && (response._destroyedFlag === true || request.aborted === true) && !request._destroyError && Boolean(error) && error.code === 'ECONNRESET' && error.message === 'aborted'; function notify(target, event, value) { try { if (event === 'error') target.emit(event, value); else target.emit(event); } catch (caught) { if (!hasThrown) { thrown = caught; hasThrown = true; } } }
                  if (response && !ended) { notify(response, 'aborted'); if (!synthetic || response.listenerCount('error') > 0) notify(response, 'error', error); notify(response, 'close'); }
                  request._terminalErrorSent = true; if (!synthetic || request._destroyError) notify(request, 'error', request._destroyError || error);
                  closeRequest();
