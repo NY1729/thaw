@@ -634,6 +634,30 @@ mod native_timers_retry_tests {
     }
 }
 
+thread_local! {
+    static LIB_BUILD_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the current thread as building a `thaw lib` library, where thaw-jit specialisation is the only way
+/// to run a package function (there is no JS engine) and is lowered ahead of time on non-x86-64 targets.
+struct LibBuildScope(bool);
+
+impl LibBuildScope {
+    fn enter(active: bool) -> Self {
+        Self(LIB_BUILD_ACTIVE.with(|flag| flag.replace(active)))
+    }
+}
+
+impl Drop for LibBuildScope {
+    fn drop(&mut self) {
+        LIB_BUILD_ACTIVE.with(|flag| flag.set(self.0));
+    }
+}
+
+fn building_library() -> bool {
+    LIB_BUILD_ACTIVE.with(std::cell::Cell::get)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_with_thaw_js_routing_shared(
     input: &Path,
@@ -651,6 +675,7 @@ fn build_with_thaw_js_routing_shared(
     shared_rt: bool,
     lib_mode: Option<&LibBuildMode>,
 ) -> Result<(), String> {
+    let _lib_build = LibBuildScope::enter(lib_mode.is_some());
     clear_thaw_js_blockers();
     // Timers lower to thaw-runtime's queue first (no JS context for timer-only programs); any
     // failure, or a program that also needs a JS engine, is rebuilt with engine-served timers (the
@@ -1205,6 +1230,11 @@ fn build_with_native_mode_routed(
         compiler.set_commonjs_entry(commonjs_entry);
         compiler.set_uses_async_hooks(user_source.contains("async_hooks"));
         compiler.set_live_add_branch(live_add_branch);
+        compiler.set_jit_aot(match std::env::var("THAW_JIT_AOT").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
         if let Some(lib) = lib_mode {
             compiler.set_library_mode(lib.exports.clone());
         }

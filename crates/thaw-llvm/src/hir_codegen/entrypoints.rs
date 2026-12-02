@@ -1538,6 +1538,26 @@ impl<'ctx> HirCompiler<'ctx> {
                 .try_as_basic_value()
                 .basic()
                 .ok_or("library export returned no value")?;
+            // A failed call (for example thaw-jit refusing this target) leaves a pending exception and a
+            // meaningless 0.0; a C caller can only be told through NaN. The slot is cleared for the next call.
+            let pointer = self.context.ptr_type(AddressSpace::default());
+            let pending_slot = self.pending_exception().as_pointer_value();
+            let pending = self
+                .builder
+                .build_load(pointer, pending_slot, "lib_pending_exception")
+                .map_err(|e| e.to_string())?
+                .into_pointer_value();
+            let failed = self
+                .builder
+                .build_is_not_null(pending, "lib_call_failed")
+                .map_err(|e| e.to_string())?;
+            self.builder
+                .build_store(pending_slot, pointer.const_null())
+                .map_err(|e| e.to_string())?;
+            let result = self
+                .builder
+                .build_select(failed, f64_type.const_float(f64::NAN), result.into_float_value(), "lib_result")
+                .map_err(|e| e.to_string())?;
             self.builder.build_return(Some(&result)).map_err(|e| e.to_string())?;
         }
 

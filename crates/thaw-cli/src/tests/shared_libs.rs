@@ -272,6 +272,40 @@ fn lib_called_from_c() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// The library compiled with the ahead-of-time scalar lowering (the only path on arm64) gives the C caller the
+// same answers as the thaw-jit one. Both modes are correct, so another test building a library at the same
+// moment cannot be disturbed by the variable.
+#[test]
+fn lib_called_from_c_with_ahead_of_time_scalar_programs() {
+    let dir = lib_test_dir("c-aot");
+    std::env::set_var("THAW_JIT_AOT", "1");
+    let (_store, _key, so) = lib_built_clamp(&dir, "store");
+    std::env::remove_var("THAW_JIT_AOT");
+    std::fs::write(
+        dir.join("main.c"),
+        "#include <stdio.h>\n#include <math.h>\ndouble thaw_pkg_clamp_fixture_clamp(double, double, double);\n\
+         int main(void) {\n  double c[5][3] = {{5,1,3},{0,1,3},{2,1,3},{NAN,1,3},{9,8.5,1.5}};\n\
+         for (int i = 0; i < 5; i++) printf(\"%g\\n\", thaw_pkg_clamp_fixture_clamp(c[i][0], c[i][1], c[i][2]));\n  return 0;\n}\n",
+    )
+    .unwrap();
+    let exe = dir.join("c_client");
+    lib_command_stdout(
+        Command::new("cc")
+            .arg(dir.join("main.c"))
+            .arg(&so)
+            .arg(format!("-Wl,-rpath,{}", so.parent().unwrap().display()))
+            .arg("-lm")
+            .arg("-o")
+            .arg(&exe),
+    );
+    // No call into the JIT remains: every program was lowered by the code generator.
+    let undefined = lib_command_stdout(Command::new("nm").arg("-D").arg("--undefined-only").arg(&so));
+    assert!(!undefined.contains("thaw_jit_call_f64"), "{undefined}");
+    let out = lib_command_stdout(Command::new(&exe).env_remove("LD_LIBRARY_PATH"));
+    assert_eq!(out, "3\n1\n2\nnan\n1.5\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn lib_called_from_thaw_program() {
     let dir = lib_test_dir("thaw");

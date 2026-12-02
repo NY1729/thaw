@@ -553,6 +553,8 @@ pub struct HirCompiler<'ctx> {
     /// Backend optimisation level for `write_object_file` (`Default` unless `set_codegen_opt`).
     codegen_opt: OptimizationLevel,
     uses_thaw_js: bool,
+    /// `Some(true/false)` forces scalar thaw-jit programs to be lowered here (or not); `None` follows the target.
+    jit_aot: Option<bool>,
     uses_intl: bool,
     /// The module imports `async_hooks`: a plain `await <literal>` reports its outer promise as the trigger.
     uses_async_hooks: bool,
@@ -916,6 +918,7 @@ impl<'ctx> HirCompiler<'ctx> {
             uses_native_timers: false,
             has_lambda_handler: false,
             uses_thaw_js: false,
+            jit_aot: None,
             uses_intl: false,
             uses_async_hooks: false,
             live_add_branch: true,
@@ -1138,6 +1141,10 @@ impl<'ctx> HirCompiler<'ctx> {
     /// linker must then be given.
     pub fn uses_intl(&self) -> bool {
         self.uses_intl
+    }
+
+    pub fn set_jit_aot(&mut self, enabled: Option<bool>) {
+        self.jit_aot = enabled;
     }
 
     pub fn uses_thaw_js(&self) -> bool {

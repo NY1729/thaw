@@ -3254,6 +3254,7 @@ dependencies = [
  "inkwell",
  "serde_json",
  "thaw-hir",
+ "thaw-jit",
  "thaw-parser",
 ]
 
