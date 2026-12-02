@@ -482,6 +482,38 @@ impl<I: Tokens> Parser<I> {
             }
         }
 
+        // `for (using x = e; ...)` / `for (await using x = e; ...)`: a plain loop whose init is a using declaration,
+        // carried as a `declare` const (using) or let (await using) VarDecl that the engine lowering recognises
+        if !is_using_decl
+            && self.input().syntax().explicit_resource_management()
+            && !self.input().had_line_break_before_cur()
+            && self.is_ident_ref()
+            && !self.input().is(Token::Of)
+            && !self.input().is(Token::In)
+            && (init.is_ident_ref_to("using")
+                || init
+                    .as_await_expr()
+                    .is_some_and(|e| e.arg.is_ident_ref_to("using")))
+        {
+            let is_await = !init.is_ident_ref_to("using");
+            let mut decls = Vec::new();
+            loop {
+                decls.push(self.disallow_in_expr(|p| p.parse_var_declarator(true, VarDeclKind::Const))?);
+                if !self.input_mut().eat(Token::Comma) {
+                    break;
+                }
+            }
+            expect!(self, Token::Semi);
+            let decl = Box::new(VarDecl {
+                span: self.span(start),
+                kind: if is_await { VarDeclKind::Let } else { VarDeclKind::Const },
+                declare: true,
+                decls,
+                ..Default::default()
+            });
+            return self.parse_normal_for_head(Some(VarDeclOrExpr::VarDecl(decl)));
+        }
+
         if is_using_decl {
             let name = self.parse_binding_ident(false)?;
             let decl = VarDeclarator {
