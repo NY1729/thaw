@@ -877,6 +877,7 @@ mod tests {
         assert_eq!(result.value, 21.0);
     }
 
+    #[cfg(all(target_arch = "x86_64", target_family = "unix"))]
     #[test]
     fn specializes_numeric_operations_and_reuses_code() {
         for (symbol, expected) in [

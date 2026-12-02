@@ -1520,7 +1520,7 @@ pub unsafe extern "C" fn thaw_napi_load_embedded_hex_qualified(
 
 #[no_mangle]
 pub unsafe extern "C" fn thaw_napi_embed_executable_hex(hex: *const c_char) -> *const c_char {
-    let result = text(hex).and_then(|hex| {
+    let result = text(hex).and_then(|hex| -> Result<String, String> {
         let bytes = decode_hex(&hex)?;
         #[cfg(target_os = "linux")]
         {
