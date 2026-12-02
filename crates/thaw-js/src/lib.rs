@@ -3281,8 +3281,7 @@ impl Interp {
                             array_index(key).map_or(Fast::Chain, |i| {
                                 match array_elem(o, items, i) {
                                     Some(v) => Fast::Hit(v),
-                                    None if o.is_exotic() => Fast::Chain,
-                                    None => Fast::Hit(Value::Undefined),
+                                    None => Fast::Chain,
                                 }
                             })
                         }
@@ -6562,9 +6561,6 @@ impl Interp {
                 Kind::Array(items) => {
                     if let Some(v) = array_elem(o, items, i) {
                         return Ok(v);
-                    }
-                    if !o.is_exotic() {
-                        return Ok(Value::Undefined);
                     }
                 }
                 Kind::Typed(t) => return Ok(t.get_value(i).unwrap_or(Value::Undefined)),

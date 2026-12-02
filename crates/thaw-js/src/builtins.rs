@@ -2921,7 +2921,7 @@ impl Interp {
         for (name, last) in [("indexOf", false), ("lastIndexOf", true)] {
             self.set_native(&ap, name, move |it, this, args| {
                 it.array_this(this, name)?;
-                if !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
+                if hole_reads_chain(it, this) || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
                     return generic_array_search(it, this, args, u8::from(last));
                 }
                 if let Value::Object(o) = this {
@@ -2958,7 +2958,7 @@ impl Interp {
         }
         self.set_native(&ap, "includes", |it, this, args| {
             it.array_this(this, "includes")?;
-            if !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
+            if hole_reads_chain(it, this) || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
                 return generic_array_search(it, this, args, 2);
             }
             it.sparse_unsupported(this)?;
@@ -4287,6 +4287,26 @@ impl Interp {
 
 /// `indexOf` / `lastIndexOf` / `includes` over any array-like (spec steps with HasProperty and Get, in order).
 /// `mode`: 0 indexOf, 1 lastIndexOf, 2 includes.
+/// Whether an array read of a hole may find a value on the prototype chain: `this` is a plain array with a hole
+/// and `Array.prototype` or `Object.prototype` carries an index property.
+fn hole_reads_chain(it: &mut Interp, this: &Value) -> bool {
+    let Value::Object(o) = this else { return false };
+    let has_hole = matches!(&*o.kind.borrow(), Kind::Array(items) if items.iter().any(|v| matches!(v, Value::Hole)));
+    if !has_hole {
+        return false;
+    }
+    let ap = it.array_proto.clone();
+    if ap.is_exotic()
+        || matches!(&*ap.kind.borrow(), Kind::Array(items) if items.iter().any(|v| !matches!(v, Value::Hole)))
+    {
+        return true;
+    }
+    let op = Value::Object(it.object_proto.clone());
+    it.own_keys(&op)
+        .iter()
+        .any(|k| crate::array_index(k).is_some())
+}
+
 fn generic_array_search(it: &mut Interp, this: &Value, args: &[Value], mode: u8) -> R<Value> {
     let o = match this {
         Value::Object(_) => this.clone(),
