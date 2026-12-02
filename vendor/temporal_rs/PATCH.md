@@ -4,3 +4,4 @@
   (tests, tools and docs dropped) except: temporal_rs/Cargo.toml points `timezone_provider` at `../timezone_provider`.
 - Used by thaw-js with default features off and `tzdb` on (jiff-tzdb data, the same tzdata thaw-js already bundles).
   The default `sys-local` feature (web-time, iana-time-zone) stays off; thaw-js supplies its own clock and host time zone.
+- lib.rs of both crates: `#![allow(clippy::all, clippy::pedantic, clippy::restriction, warnings)]` (workspace clippy -D warnings).

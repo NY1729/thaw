@@ -57,6 +57,8 @@
 //! `TimeZoneResolver` together if you want. We just wouldn't recommemnd it.
 //!
 
+// thaw: vendored code is not linted (clippy -D warnings applies to path dependencies)
+#![allow(clippy::all, clippy::pedantic, clippy::restriction, warnings)]
 #![no_std]
 #![cfg_attr(
     not(test),
