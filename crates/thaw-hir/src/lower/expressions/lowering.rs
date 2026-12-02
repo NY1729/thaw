@@ -5267,6 +5267,9 @@ impl<'a> FnLowerer<'a> {
 
             Expr::New(new_expr) => {
                 if let Expr::Ident(class) = new_expr.callee.as_ref() {
+                    if class.sym == *"Buffer" && !self.scope.contains_key("Buffer") {
+                        return self.lower_legacy_buffer_call(new_expr.args.as_deref().unwrap_or_default());
+                    }
                     if class.sym == *"Array" {
                         return self.lower_array_constructor(
                             new_expr.args.as_deref().unwrap_or_default(),

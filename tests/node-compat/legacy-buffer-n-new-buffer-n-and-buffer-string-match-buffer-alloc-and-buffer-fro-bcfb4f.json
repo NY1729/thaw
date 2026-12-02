@@ -1,0 +1,5 @@
+{
+  "name": "legacy Buffer(n), new Buffer(n) and Buffer(string) match Buffer.alloc and Buffer.from",
+  "expect": "matched",
+  "source": "function main(): void {\n  const a = Buffer(4);\n  const b = new Buffer(4);\n  const c = Buffer('hi');\n  const d = new Buffer('6869', 'hex');\n  console.log(a, b, c, d);\n  console.log(a.length, c.toString());\n}\n"
+}

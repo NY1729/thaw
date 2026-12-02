@@ -100,10 +100,9 @@ fn compiled_models_keep_their_lowering_under_the_table() {
         "function main(): void { const parts: string = Uint8Array.from([1, 2, 3]).join(\",\"); }",
     );
     assert!(!typed.contains("\"Uint8Array\""), "Uint8Array.from read through the realm global");
-    // `new Buffer(...)` has no compiled constructor: pre-table lowering rejects it, so it still does.
-    let buffer_error = lowering_error("function main(): void { const made: any = new Buffer(4); }")
-        .expect("new Buffer should not lower");
-    assert!(buffer_error.contains("`new Buffer`"), "unexpected error: {buffer_error}");
+    // `new Buffer(n)` is the legacy form: it lowers to `Buffer.alloc` (no realm construction), not a rejection.
+    let buffer = lowered_debug("function main(): void { const made: any = new Buffer(4); }");
+    assert!(!buffer.contains("constructDynamicValue"), "new Buffer lowered as a realm construction");
 }
 
 #[test]
