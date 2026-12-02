@@ -64,7 +64,8 @@ impl Interp {
             Some(Value::Null) => None,
             Some(p) if p.is_constructor() => match self.get(p, "prototype")? {
                 Value::Object(pp) if !is_symbol_object(&Value::Object(pp.clone())) => Some(pp),
-                Value::Null => None,
+                // ponytail: an undefined `prototype` stays accepted (a native-addon function proxy has none)
+                Value::Null | Value::Undefined => None,
                 _ => {
                     return self.throw_error(
                         "TypeError",
