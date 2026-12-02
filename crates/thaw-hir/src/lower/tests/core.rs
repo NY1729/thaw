@@ -2077,3 +2077,16 @@ fn local_closures_can_capture_later_bindings() {
         "#,
     );
 }
+
+#[test]
+fn hoisted_function_declaration_may_name_a_binding_it_is_used_with() {
+    lower(
+        r#"
+            declare function request(callback: (n: number) => void): { stop: () => void };
+            function main(): void {
+                const req = request(onresponse);
+                function onresponse(n: number): void { req.stop(); }
+            }
+        "#,
+    );
+}

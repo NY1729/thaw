@@ -1,0 +1,5 @@
+{
+  "name": "hoisted function declaration used with the binding it reads",
+  "expect": "matched",
+  "source": "function request(cb: (n: number) => void): { stop: () => void } {\n  setTimeout(() => cb(7), 1);\n  return { stop: () => console.log('stopped') };\n}\nfunction main(): void {\n  const req = request(onresponse);\n  function onresponse(n: number): void {\n    console.log('got', n);\n    req.stop();\n  }\n}\n"
+}
