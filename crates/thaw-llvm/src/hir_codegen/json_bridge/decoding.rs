@@ -227,6 +227,14 @@ impl<'ctx> HirCompiler<'ctx> {
         let HirType::Object(fields) = ty else {
             return Err("dynamic result requires an object type".to_string());
         };
+        // A layout that reaches itself (methods returning the object) is decoded through its one
+        // shared helper; decoding it inline unrolls every method's callback adapter at every depth.
+        let bypass = std::mem::take(&mut self.bypass_recursive_decode);
+        if !bypass && fields.iter().any(|(_, field)| field.reaches_recursive()) {
+            if let Some(key) = thaw_hir::recursive_key_for_layout(ty) {
+                return self.compile_recursive_from_json(json, &key);
+            }
+        }
         // Date is represented across the JSON bridge by its authenticated
         // runtime identity and timestamp, not by enumerable JS properties.
         // Decode it through the Date helper before allocating the native
@@ -366,7 +374,10 @@ impl<'ctx> HirCompiler<'ctx> {
                     self.builder.position_at_end(entry);
                     self.emit_stack_overflow_guard()?;
                     let node = helper.get_first_param().ok_or("recursive decoder has no parameter")?;
-                    let object = self.compile_json_to_native_object(node, &layout)?;
+                    self.bypass_recursive_decode = true;
+                    let object = self.compile_json_to_native_object(node, &layout);
+                    self.bypass_recursive_decode = false;
+                    let object = object?;
                     self.builder.build_return(Some(&object)).map_err(|error| error.to_string())?;
                     Ok(())
                 })();

@@ -450,6 +450,9 @@ pub struct HirCompiler<'ctx> {
     recursive_register: Option<PointerValue<'ctx>>,
     /// Set by the recursive-layout helper for its own object so the entry router lets it through.
     bypass_recursive_route: bool,
+    /// Set while a layout's own decode helper is built, so its body decodes the layout instead of
+    /// calling the helper again.
+    bypass_recursive_decode: bool,
     /// Interface layouts whose class-view expansion is being emitted; a nested
     /// occurrence is encoded plainly so a class field of that interface type
     /// cannot re-expand the same view forever.
@@ -852,6 +855,7 @@ impl<'ctx> HirCompiler<'ctx> {
             console_omit_absent_fields: false,
             recursive_register: None,
             bypass_recursive_route: false,
+            bypass_recursive_decode: false,
             interface_views_in_progress: Vec::new(),
             encoding_stringify_errors: false,
             encoding_class_instance_fields: false,

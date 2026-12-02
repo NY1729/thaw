@@ -414,12 +414,24 @@ pub fn update_recursive_layout(key: &str, f: impl FnOnce(&mut HirType)) -> bool 
 
 /// The key of the registered recursive layout equal to `ty` (the whole object type).
 pub fn recursive_key_for_layout(ty: &HirType) -> Option<Symbol> {
-    RECURSIVE_LAYOUTS
+    // Snapshot: `same_modulo_recursive` expands back-edges, which takes this same lock.
+    let layouts: Vec<(Symbol, HirType)> = RECURSIVE_LAYOUTS
         .get_or_init(Default::default)
         .lock()
         .unwrap()
         .iter()
-        .find(|(_, layout)| *layout == ty)
+        .map(|(key, layout)| (key.clone(), layout.clone()))
+        .collect();
+    layouts
+        .iter()
+        .find(|(_, layout)| layout == ty)
+        // The same layout unrolled a level or two (a method result typed with the object inline)
+        // shares its helper instead of being unrolled again at every use.
+        .or_else(|| {
+            layouts
+                .iter()
+                .find(|(_, layout)| layout.same_modulo_recursive(ty))
+        })
         .map(|(key, _)| key.clone())
 }
 
@@ -489,6 +501,41 @@ impl HirType {
             HirType::Union(items) => HirType::Union(items.iter().map(HirType::expand).collect()),
             other => other.clone(),
         }
+    }
+
+    /// Whether a `Recursive` back-edge is reachable through the type, also through function
+    /// parameters/results and object fields (`contains_recursive` only looks through value wrappers).
+    /// Bounded: past the depth limit the answer is "yes" only if one was already seen.
+    pub fn reaches_recursive(&self) -> bool {
+        fn reaches(ty: &HirType, depth: u32) -> bool {
+            if depth > 8 {
+                return false;
+            }
+            match ty {
+                HirType::Recursive(_) => true,
+                HirType::Optional(inner)
+                | HirType::Nullable(inner)
+                | HirType::Nullish(inner)
+                | HirType::Array(inner)
+                | HirType::Promise(inner) => reaches(inner, depth + 1),
+                HirType::Tuple(items) | HirType::Union(items) => {
+                    items.iter().any(|item| reaches(item, depth + 1))
+                }
+                HirType::Object(fields) => {
+                    fields.iter().any(|(_, field)| reaches(field, depth + 1))
+                }
+                HirType::Function(params, ret) => {
+                    params.iter().any(|param| reaches(param, depth + 1)) || reaches(ret, depth + 1)
+                }
+                HirType::CallableFunction(params, _, rest, ret) => {
+                    params.iter().any(|param| reaches(param, depth + 1))
+                        || rest.as_deref().is_some_and(|rest| reaches(rest, depth + 1))
+                        || reaches(ret, depth + 1)
+                }
+                _ => false,
+            }
+        }
+        reaches(self, 0)
     }
 
     pub fn contains_recursive(&self) -> bool {

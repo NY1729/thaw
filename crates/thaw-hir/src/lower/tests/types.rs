@@ -6296,6 +6296,26 @@ fn a_recursive_back_edge_equals_its_one_level_unrolled_layout() {
 }
 
 #[test]
+fn a_back_edge_behind_a_method_is_reached_and_an_unrolled_layout_finds_its_key() {
+    let key = crate::new_recursive_key("Chain");
+    let node = HirType::Object(vec![
+        ("chain_next".to_string(), HirType::Function(Vec::new(), Box::new(HirType::Recursive(key.clone())))),
+        ("chain_value".to_string(), HirType::F64),
+    ]);
+    crate::register_recursive_layout(&key, node.clone());
+    // `contains_recursive` only looks through value wrappers; the method result is reached deeper.
+    assert!(!node.contains_recursive());
+    assert!(node.reaches_recursive());
+    assert!(!HirType::Object(vec![("chain_value".to_string(), HirType::F64)]).reaches_recursive());
+    let unrolled = HirType::Object(vec![
+        ("chain_next".to_string(), HirType::Function(Vec::new(), Box::new(node.clone()))),
+        ("chain_value".to_string(), HirType::F64),
+    ]);
+    assert_eq!(crate::recursive_key_for_layout(&node), Some(key.clone()));
+    assert_eq!(crate::recursive_key_for_layout(&unrolled), Some(key));
+}
+
+#[test]
 fn a_const_captured_by_a_wrapped_callback_in_its_own_initializer_lowers() {
     let program = lower(
         r#"

@@ -850,7 +850,7 @@ impl<'ctx> HirCompiler<'ctx> {
         // A layout that can reach itself is encoded through its recursive helper (also at the
         // top), so a reference cycle in the data is found instead of unrolled forever.
         let bypass = std::mem::take(&mut self.bypass_recursive_route);
-        if !bypass && fields.iter().any(|(_, field)| field.contains_recursive()) {
+        if !bypass && fields.iter().any(|(_, field)| field.reaches_recursive()) {
             if let Some(key) = recursive_key_for_layout(ty) {
                 return self.compile_recursive_to_json(object, &key, preserve_undefined);
             }
