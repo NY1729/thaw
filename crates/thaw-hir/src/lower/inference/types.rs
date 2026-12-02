@@ -505,6 +505,15 @@ impl<'a> FnLowerer<'a> {
                 )?;
                 Ok(payload.clone())
             }
+            // one past the last member: an `any` callback passed to a union of callback overloads as a live
+            // callable handle; only the thaw-js call codegen consumes it (`typed_calls.rs`)
+            HirExpr::UnionInject(value, index, elements)
+                if *index == elements.len()
+                    && elements.iter().all(|element| matches!(element, HirType::Function(..))) =>
+            {
+                self.expect_type(&HirType::JsValue, value, "live callback handle")?;
+                Ok(HirType::Union(elements.clone()))
+            }
             HirExpr::UnionInject(value, index, elements) => {
                 let member = elements
                     .get(*index)

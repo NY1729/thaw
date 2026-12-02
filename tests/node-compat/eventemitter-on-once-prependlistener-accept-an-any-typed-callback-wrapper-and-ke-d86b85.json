@@ -1,0 +1,5 @@
+{
+  "name": "EventEmitter on/once/prependListener accept an any-typed callback wrapper and keep its argument count",
+  "expect": "matched",
+  "source": "import { EventEmitter } from 'events';\nfunction wrap(fn?: any): any {\n  if (fn === undefined) fn = () => {};\n  return function(this: any, ...a: any[]) { console.log('called', a.length); return Reflect.apply(fn, this, a); };\n}\nfunction main() {\n  const e = new EventEmitter();\n  e.on('x', wrap());\n  e.once('x', wrap((a: number) => console.log('a', a)));\n  e.prependListener('x', wrap());\n  e.emit('x', 4);\n  e.emit('x', 5, 6);\n  console.log(e.listenerCount('x'));\n}\n"
+}

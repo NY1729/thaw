@@ -2566,6 +2566,16 @@ impl<'a> FnLowerer<'a> {
                 );
                 return Ok(HirExpr::Call(Box::new(adapter), vec![value]));
             }
+            // An `any` callback (`common.mustCall(fn)`) into a union of callback overloads
+            // (`EventEmitter.on(event, a | b)`): it crosses to thaw-js as the live callable handle, keeping its own
+            // arity (a rest wrapper must see exactly the emitted arguments). The index one past the last member
+            // marks "live handle" for the thaw-js call codegen (`typed_calls.rs`).
+            if matches!(actual, HirType::Json | HirType::JsValue)
+                && elements.iter().all(|element| matches!(element, HirType::Function(..)))
+            {
+                let handle = self.coerce_to_declared(&HirType::JsValue, value)?;
+                return Ok(HirExpr::UnionInject(Box::new(handle), elements.len(), elements.clone()));
+            }
             // A live `JsValue` handle reaching a union that has a `Json` member
             // (`resolve(value)` of a `Promise<Json>`): wrap it as `Json` first.
             if actual == HirType::JsValue || implicit_any() {
