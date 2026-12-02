@@ -646,8 +646,8 @@ struct IncomingMessage {
     /// Boolean slots are a whole machine word so generated code reads them like any other field.
     complete: u64,
     aborted: u64,
-    /// `request.socket`: a Json object with the peer address fields.
-    socket: *const Value,
+    /// `request.socket`: the connection's socket object.
+    socket: *const NativeSocket,
 }
 
 #[repr(C)]
@@ -694,6 +694,7 @@ struct ServerResponse {
     event_names: *const NativeClosure,
     set_max_listeners: *const NativeClosure,
     get_max_listeners: *const NativeClosure,
+    socket: *const NativeSocket,
 }
 
 #[derive(Clone)]
@@ -751,6 +752,7 @@ struct RequestContext {
     state: ResponseState,
     response: ServerResponse,
     request: IncomingMessage,
+    socket_object: Option<Box<SocketObject>>,
     set_header: NativeClosure,
     write: NativeClosure,
     end: NativeClosure,
@@ -892,6 +894,7 @@ impl RequestContext {
                 event_names: std::ptr::null(),
                 set_max_listeners: std::ptr::null(),
                 get_max_listeners: std::ptr::null(),
+                socket: std::ptr::null(),
             },
             request: IncomingMessage {
                 method: std::ptr::null(),
@@ -1020,6 +1023,7 @@ impl RequestContext {
             response_listeners: Vec::new(),
             request_close_listeners: Vec::new(),
             _request_json: Vec::new(),
+            socket_object: None,
             _http_version: CString::new("1.1").unwrap_or_default(),
             _status_message: CString::default(),
             set_header: NativeClosure::new(
@@ -1124,13 +1128,16 @@ impl RequestContext {
             crate::http_glue::string_array_json(&raw_flat),
             crate::http_glue::distinct_headers_json(&distinct),
             crate::http_glue::empty_object_json(),
-            crate::http_glue::socket_json(socket_peer),
+            crate::http_glue::empty_object_json(),
         ];
+        let socket_object = SocketObject::new(connection, socket_peer);
+        context.request.socket = &socket_object.record;
+        context.response.socket = &socket_object.record;
+        context.socket_object = Some(socket_object);
         context.request.headers = json[0];
         context.request.raw_headers = json[1];
         context.request.headers_distinct = json[2];
         context.request.trailers = json[3];
-        context.request.socket = json[4];
         if !connection.is_null() && unsafe { (*connection).http10 } {
             context._http_version = CString::new("1.0").unwrap_or_default();
             context.request.http_version_minor = 0.0;
@@ -2591,6 +2598,8 @@ struct ServerState {
     connections: AtomicUsize,
     listening_listeners: Mutex<Vec<EventListener>>,
     close_listeners: Mutex<Vec<EventListener>>,
+    /// `server.on('timeout')` / `server.setTimeout(ms, cb)` listeners.
+    timeout_listeners: Mutex<Vec<EventListener>>,
     error_listeners: Mutex<Vec<EventListener>>,
     pending_listening: AtomicBool,
     pending_errors: Mutex<Vec<ServerError>>,
@@ -2697,6 +2706,15 @@ struct ConnectionState {
     // the outermost ready callback returns.
     ready_depth: usize,
     retired: bool,
+    /// Last socket read/write; `server.timeout` counts inactivity from here.
+    last_activity: Instant,
+    /// `head_deadline` is the keep-alive idle window (silent close), not a request-head deadline (408).
+    idle_keepalive: bool,
+    /// The server 'timeout' event already fired for this inactivity span.
+    timeout_fired: bool,
+    /// `socket.setTimeout(ms)` (None: follow `server.timeout`) and its `'timeout'` callbacks.
+    socket_timeout: Option<f64>,
+    socket_timeout_cbs: Vec<RequestListener>,
     deferred_box_free: bool,
 }
 
@@ -2737,15 +2755,239 @@ fn sweep_idle_connections() -> Option<Instant> {
     let now = Instant::now();
     let tracked: Vec<usize> = tracked_connections().lock().unwrap().clone();
     let mut next = None::<Instant>;
+    let mut soonest = |deadline: Instant| next = Some(next.map_or(deadline, |c| c.min(deadline)));
     for address in tracked {
+        if !tracked_connections().lock().unwrap().contains(&address) {
+            continue;
+        }
         let connection = unsafe { &mut *(address as *mut ConnectionState) };
+        if let Some(server) = unsafe { connection.server.as_ref() } {
+            let record = server.record.load(Ordering::Acquire);
+            let server_ms = if record == 0 {
+                0.0
+            } else {
+                unsafe { (*(record as *const Server)).timeout }
+            };
+            // An explicit `socket.setTimeout` also covers an idle keep-alive wait; `server.timeout` does not.
+            let ms = match connection.socket_timeout {
+                Some(ms) => ms,
+                None if connection.idle_keepalive => 0.0,
+                None => server_ms,
+            };
+            if ms > 0.0 && !connection.timeout_fired {
+                let due = connection.last_activity + Duration::from_millis(ms as u64);
+                if due <= now {
+                    connection.timeout_fired = true;
+                    fire_socket_timeout(connection, server);
+                    if !tracked_connections().lock().unwrap().contains(&address) {
+                        continue;
+                    }
+                } else {
+                    soonest(due);
+                }
+            }
+        }
         match connection.head_deadline {
-            Some(deadline) if deadline <= now => finish_connection(connection),
-            Some(deadline) => next = Some(next.map_or(deadline, |current| current.min(deadline))),
+            Some(deadline) if deadline <= now => {
+                // Node emits the server 'timeout' for an idle keep-alive socket and keeps it only when handled.
+                if let Some(server) = unsafe { connection.server.as_ref() }.filter(|server| {
+                    connection.idle_keepalive
+                        && !server.timeout_listeners.lock().unwrap().is_empty()
+                }) {
+                    connection.head_deadline = None;
+                    fire_socket_timeout(connection, server);
+                    continue;
+                }
+                send_request_timeout(connection);
+                finish_connection(connection);
+            }
+            Some(deadline) => soonest(deadline),
             None => {}
         }
     }
     next
+}
+
+/// A socket inactivity timeout: the socket's own `setTimeout` callbacks, then the server 'timeout'
+/// listeners (each gets the socket); like Node, the socket is destroyed when no server listener handled it.
+fn fire_socket_timeout(connection: &mut ConnectionState, server: &ServerState) {
+    let address = connection as *mut ConnectionState as usize;
+    let socket = Box::leak(SocketObject::new(
+        connection,
+        connection.stream.as_ref().and_then(|s| s.peer_addr().ok()),
+    ));
+    // ponytail: one small leaked object per fired timeout; the event is rare.
+    let record: *const NativeSocket = &socket.record;
+    let own: Vec<RequestListener> = connection.socket_timeout_cbs.clone();
+    let listeners: Vec<EventListener> = server.timeout_listeners.lock().unwrap().clone();
+    if listeners.is_empty() {
+        if tracked_connections().lock().unwrap().contains(&address) {
+            finish_connection(unsafe { &mut *(address as *mut ConnectionState) });
+        }
+    } else {
+        EVENT_EMITTED.store(true, Ordering::Release);
+        let _roots: Vec<_> = listeners
+            .iter()
+            .map(|listener| thaw_arena::ArenaRoot::new(listener.callback))
+            .collect();
+        for listener in listeners {
+            unsafe { call_with_socket(listener.callback, record) };
+            unsafe { thaw_runtime_callback_exception_check() };
+        }
+    }
+    // The socket's own 'timeout' listeners run after the server's, as in Node.
+    for callback in own {
+        unsafe { call_with_socket(callback.callback, record) };
+    }
+}
+
+unsafe fn call_with_socket(callback: usize, socket: *const NativeSocket) {
+    type Callback = unsafe extern "C" fn(*const c_void, *const NativeSocket);
+    let callback = callback as *const c_void;
+    let code = *(callback as *const *const c_void);
+    let callback_fn: Callback = std::mem::transmute(code);
+    callback_fn(callback, socket);
+}
+
+/// The `socket` of a request/response and of the server 'timeout' event: native members over one connection.
+/// `conn` is the connection's address, 0 once there is none; it is checked against the live list before use.
+#[repr(C)]
+struct NativeSocket {
+    set_timeout: *const NativeClosure,
+    set_timeout_with_callback: *const NativeClosure,
+    destroy: *const NativeClosure,
+    remote_address: *const c_char,
+    remote_family: *const c_char,
+    remote_port: f64,
+    encrypted: u64,
+}
+
+struct SocketObject {
+    record: NativeSocket,
+    set_timeout: NativeClosure,
+    set_timeout_with_callback: NativeClosure,
+    destroy: NativeClosure,
+    conn: usize,
+    _address: CString,
+    _family: CString,
+}
+
+impl SocketObject {
+    fn new(connection: *mut ConnectionState, peer: Option<std::net::SocketAddr>) -> Box<Self> {
+        let address =
+            CString::new(peer.map(|p| p.ip().to_string()).unwrap_or_default()).unwrap_or_default();
+        let family = CString::new(match peer {
+            Some(p) if p.is_ipv4() => "IPv4",
+            Some(_) => "IPv6",
+            None => "",
+        })
+        .unwrap_or_default();
+        let mut object = Box::new(Self {
+            record: NativeSocket {
+                set_timeout: std::ptr::null(),
+                set_timeout_with_callback: std::ptr::null(),
+                destroy: std::ptr::null(),
+                remote_address: std::ptr::null(),
+                remote_family: std::ptr::null(),
+                remote_port: peer.map_or(0.0, |p| f64::from(p.port())),
+                encrypted: 0,
+            },
+            set_timeout: NativeClosure::new(
+                socket_set_timeout as *const c_void,
+                std::ptr::null_mut(),
+            ),
+            set_timeout_with_callback: NativeClosure::new(
+                socket_set_timeout_with_callback as *const c_void,
+                std::ptr::null_mut(),
+            ),
+            destroy: NativeClosure::new(socket_destroy as *const c_void, std::ptr::null_mut()),
+            conn: connection as usize,
+            _address: address,
+            _family: family,
+        });
+        let context: *mut SocketObject = &mut *object;
+        object.set_timeout.context = context.cast();
+        object.set_timeout_with_callback.context = context.cast();
+        object.destroy.context = context.cast();
+        object.record.set_timeout = &object.set_timeout;
+        object.record.set_timeout_with_callback = &object.set_timeout_with_callback;
+        object.record.destroy = &object.destroy;
+        object.record.remote_address = object._address.as_ptr();
+        object.record.remote_family = object._family.as_ptr();
+        object
+    }
+}
+
+/// The live connection behind a socket object, `None` once it is gone.
+unsafe fn socket_connection(
+    environment: *const c_void,
+) -> (*const SocketObject, Option<&'static mut ConnectionState>) {
+    let object = (*(environment as *const NativeClosure)).context as *const SocketObject;
+    let address = (*object).conn;
+    let live = address != 0 && tracked_connections().lock().unwrap().contains(&address);
+    (
+        object,
+        live.then(|| &mut *(address as *mut ConnectionState)),
+    )
+}
+
+unsafe fn arm_socket_timeout(
+    environment: *const c_void,
+    ms: f64,
+) -> (*const SocketObject, Option<&'static mut ConnectionState>) {
+    let (object, connection) = socket_connection(environment);
+    let mut connection = connection;
+    if let Some(connection) = connection.as_deref_mut() {
+        connection.socket_timeout = Some(if ms.is_finite() { ms.max(0.0) } else { 0.0 });
+        connection.last_activity = Instant::now();
+        connection.timeout_fired = false;
+    }
+    (object, connection)
+}
+
+unsafe extern "C" fn socket_set_timeout(environment: *const c_void, ms: f64) -> bool {
+    let (_, _) = arm_socket_timeout(environment, ms);
+    true
+}
+
+unsafe extern "C" fn socket_set_timeout_with_callback(
+    environment: *const c_void,
+    ms: f64,
+    callback: *const c_void,
+) -> bool {
+    let (_, connection) = arm_socket_timeout(environment, ms);
+    if let Some(connection) = connection {
+        if !callback.is_null() {
+            connection
+                .socket_timeout_cbs
+                .push(RequestListener::new(callback as usize));
+        }
+    }
+    true
+}
+
+unsafe extern "C" fn socket_destroy(environment: *const c_void) -> bool {
+    let (_, connection) = socket_connection(environment);
+    if let Some(connection) = connection {
+        mark_client_gone(connection);
+    }
+    true
+}
+
+/// Node answers a stalled request head/body (headersTimeout/requestTimeout) with a 408 before closing;
+/// a silent connection or an idle keep-alive one is closed without a response.
+fn send_request_timeout(connection: &mut ConnectionState) {
+    if connection.idle_keepalive
+        || !connection.response.is_empty()
+        || connection.streaming
+        || connection.awaiting_handler
+        || !connection.response_ctx.is_null()
+    {
+        return;
+    }
+    if let Some(stream) = connection.stream.as_mut() {
+        let _ = stream.write(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n");
+    }
 }
 
 thread_local! {
@@ -3066,7 +3308,7 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
         response_ctx: std::ptr::null_mut(),
         streaming: false,
         response_ended: false,
-        head_deadline: Some(Instant::now() + header_timeout()),
+        head_deadline: head_timeout(server).map(|window| Instant::now() + window),
         head_end: 0,
         body_plan: BodyPlan::None,
         consumed: 0,
@@ -3076,6 +3318,11 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
         client_gone: false,
         ready_depth: 0,
         retired: false,
+        last_activity: Instant::now(),
+        idle_keepalive: false,
+        timeout_fired: false,
+        socket_timeout: None,
+        socket_timeout_cbs: Vec::new(),
         deferred_box_free: false,
     }));
     let watcher = unsafe {
@@ -3207,6 +3454,10 @@ extern "C" fn connection_ready(context: *mut u8, _events: i16) {
     let _ready_lease = unsafe { ConnectionReadyLease::new(connection_ptr) };
     if unsafe { (*connection_ptr).retired } {
         return;
+    }
+    unsafe {
+        (*connection_ptr).last_activity = Instant::now();
+        (*connection_ptr).timeout_fired = false;
     }
     loop {
         let parked = unsafe {
@@ -3648,6 +3899,9 @@ fn try_buffered_request(connection_ptr: *mut ConnectionState) -> Option<bool> {
             }
             let (_, _, _, body_plan, _) = parse_head(&connection.request[..connection.head_end]);
             connection.body_plan = body_plan;
+            if let Some(handled) = try_handover_upgrade(connection_ptr) {
+                return Some(handled);
+            }
             // Deliberately *not* pre-marking `body_complete` here even for
             // `BodyPlan::None` -- `deliver_request_body_listeners`'s first
             // call (right after dispatch) is the one place that transitions
@@ -3706,7 +3960,17 @@ fn read_request(connection_ptr: *mut ConnectionState) -> bool {
                 finish_connection(connection);
                 return false;
             }
-            Ok(length) => connection.request.extend_from_slice(&chunk[..length]),
+            Ok(length) => {
+                if connection.idle_keepalive {
+                    // The next request started: its head now has headersTimeout, not the idle window.
+                    connection.idle_keepalive = false;
+                    connection.head_deadline =
+                        unsafe { connection.server.as_ref() }.and_then(|server| {
+                            head_timeout(server).map(|window| Instant::now() + window)
+                        });
+                }
+                connection.request.extend_from_slice(&chunk[..length])
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return false,
             Err(_) => {
                 finish_connection(connection);
@@ -3734,8 +3998,56 @@ fn refresh_body_deadline(connection: &mut ConnectionState) {
     connection.head_deadline = if connection.body_complete {
         None
     } else {
-        Some(Instant::now() + header_timeout())
+        match unsafe { connection.server.as_ref() } {
+            None => Some(Instant::now() + header_timeout()),
+            Some(server) => {
+                knob_timeout(server, |s| s.request_timeout).map(|window| Instant::now() + window)
+            }
+        }
     };
+}
+
+/// A server's `headersTimeout`/`requestTimeout`; 0 disables it (`None`), like Node. Only an explicit
+/// `THAW_HTTP_HEADER_TIMEOUT_MS` (a test override) still caps it.
+fn knob_timeout(server: &ServerState, knob: fn(&Server) -> f64) -> Option<Duration> {
+    let record = server.record.load(Ordering::Acquire);
+    let ms = if record == 0 {
+        // no record yet: the Node defaults
+        60000.0
+    } else {
+        knob(unsafe { &*(record as *const Server) })
+    };
+    if ms.is_nan() || ms <= 0.0 {
+        return None;
+    }
+    let window = Duration::from_millis(ms as u64);
+    Some(match std::env::var_os("THAW_HTTP_HEADER_TIMEOUT_MS") {
+        Some(_) => window.min(header_timeout()),
+        None => window,
+    })
+}
+
+/// Window for a request head: the smaller non-zero of `headersTimeout` and `requestTimeout`; `None` when both are 0.
+fn head_timeout(server: &ServerState) -> Option<Duration> {
+    let headers = knob_timeout(server, |s| s.headers_timeout);
+    let request = knob_timeout(server, |s| s.request_timeout);
+    match (headers, request) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Idle keep-alive window (`server.keepAliveTimeout`); `None` when 0 (never closes).
+fn keep_alive_deadline(connection: &ConnectionState) -> Option<Instant> {
+    let record = unsafe { connection.server.as_ref() }
+        .map_or(0, |server| server.record.load(Ordering::Acquire));
+    let ms = if record == 0 {
+        5000.0
+    } else {
+        unsafe { (*(record as *const Server)).keep_alive_timeout }
+    };
+    // Node 22 adds a 1 s buffer to the keep-alive window.
+    (ms > 0.0).then(|| Instant::now() + Duration::from_millis(ms as u64 + 1000))
 }
 
 thread_local! {
@@ -3967,7 +4279,10 @@ fn write_response(connection: &mut ConnectionState) -> FlushResult {
         }
         // Waiting for the next request now: the read-side timeout applies
         // again (doubling as a keep-alive idle timeout).
-        connection.head_deadline = Some(Instant::now() + header_timeout());
+        connection.head_deadline = keep_alive_deadline(connection);
+        connection.idle_keepalive = true;
+        connection.last_activity = Instant::now();
+        connection.timeout_fired = false;
         return if rewatch_connection(connection, THAW_FD_READABLE) {
             FlushResult::KeptAlive
         } else {
@@ -4008,12 +4323,33 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+impl RequestContext {
+    /// Drops everything heavy and keeps the small fixed shell (records, closures, C strings).
+    /// A handler may still call `res.*` from a later timer; the closures live in this box, so it is never
+    /// freed (a use-after-free otherwise) and `abandoned` makes those calls no-ops.
+    // ponytail: leaks ~1-1.5 KB per request aborted while its handler was pending; the real fix is
+    // generation handles with arena-owned closures.
+    fn hollow(&mut self) {
+        self.state = ResponseState {
+            headers: Vec::new(),
+            body: Vec::new(),
+            ended: self.state.ended,
+            wrote: self.state.wrote,
+            chunk_ends: Vec::new(),
+        };
+        self.request_data_listeners = Vec::new();
+        self.request_end_listeners = Vec::new();
+        self.response_listeners = Vec::new();
+        self.request_close_listeners = Vec::new();
+    }
+}
+
 fn drain_pending_context_frees() {
     deliver_pending_response_events();
     let stale = PENDING_CONTEXT_FREE.with(|list| std::mem::take(&mut *list.borrow_mut()));
     for context in stale {
         if unsafe { (*context).delivery_depth } == 0 {
-            unsafe { drop(Box::from_raw(context)) };
+            unsafe { (*context).hollow() };
         } else {
             PENDING_CONTEXT_FREE.with(|list| list.borrow_mut().push(context));
         }
@@ -4096,6 +4432,8 @@ struct Server {
     close_with_callback: *const NativeClosure,
     on: *const NativeClosure,
     on_error: *const NativeClosure,
+    on_upgrade: *const NativeClosure,
+    set_should_upgrade: *const NativeClosure,
     listen_with_host_callback: *const NativeClosure,
     address: *const NativeClosure,
     close_all_connections: *const NativeClosure,
@@ -4103,10 +4441,12 @@ struct Server {
     get_connections: *const NativeClosure,
     ref_: *const NativeClosure,
     unref: *const NativeClosure,
+    set_timeout: *const NativeClosure,
+    set_timeout_with_callback: *const NativeClosure,
+    on_timeout: *const NativeClosure,
+    set_number_option: *const NativeClosure,
     /// Boolean slot is a whole machine word, like `IncomingMessage::complete`.
     listening: u64,
-    // ponytail: these knobs are readable/writable members only; the server keeps its own fixed
-    // limits. Wire them into the connection sweep when a program needs the behaviour.
     timeout: f64,
     headers_timeout: f64,
     request_timeout: f64,
@@ -4354,6 +4694,65 @@ unsafe extern "C" fn server_ref(environment: *const c_void) -> *const c_void {
     server_record(&*(closure.context as *const ServerState))
 }
 
+/// `http.createServer({ keepAliveTimeout, headersTimeout, ... })`: a numeric (or 0/1 boolean) option.
+/// The timeouts take effect now; every option is kept in `SERVER_OPTIONS` (keyed by `ServerState` address).
+// ponytail: options without behaviour yet (maxHeaderSize, noDelay, ...) are only retained here.
+static SERVER_OPTIONS: Mutex<Vec<(usize, String, f64)>> = Mutex::new(Vec::new());
+
+unsafe extern "C" fn server_set_number_option(
+    environment: *const c_void,
+    name: *const c_char,
+    value: f64,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    let name = string_from_ptr(name);
+    let record = server_record(state) as *mut Server;
+    match name.as_str() {
+        "keepAliveTimeout" => (*record).keep_alive_timeout = value,
+        "headersTimeout" => (*record).headers_timeout = value,
+        "requestTimeout" => (*record).request_timeout = value,
+        "timeout" => (*record).timeout = value,
+        _ => {}
+    }
+    if let Ok(mut table) = SERVER_OPTIONS.lock() {
+        table.push((closure.context as usize, name, value));
+    }
+    record as *const c_void
+}
+
+/// `server.on('timeout', (socket) => ...)`.
+unsafe extern "C" fn server_on_timeout(
+    environment: *const c_void,
+    _event: *const c_char,
+    callback: *const c_void,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    add_event_listener(&state.timeout_listeners, callback, false);
+    server_record(state)
+}
+
+/// `server.setTimeout(ms)`: the per-socket inactivity limit; returns the server.
+unsafe extern "C" fn server_set_timeout(environment: *const c_void, ms: f64) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    let record = server_record(state);
+    (*(record as *mut Server)).timeout = ms.max(0.0);
+    record
+}
+
+unsafe extern "C" fn server_set_timeout_with_callback(
+    environment: *const c_void,
+    ms: f64,
+    callback: *const c_void,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    add_event_listener(&state.timeout_listeners, callback, false);
+    server_set_timeout(environment, ms)
+}
+
 unsafe extern "C" fn server_close(environment: *const c_void) -> *const c_void {
     let closure = &*(environment as *const NativeClosure);
     let state = &*(closure.context as *const ServerState);
@@ -4383,6 +4782,7 @@ unsafe extern "C" fn server_on(
     match string_from_ptr(event).as_str() {
         "listening" => add_event_listener(&state.listening_listeners, callback, false),
         "close" => add_event_listener(&state.close_listeners, callback, false),
+        "timeout" => add_event_listener(&state.timeout_listeners, callback, false),
         _ => {}
     }
     server_record(state)
@@ -4430,6 +4830,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         connections: AtomicUsize::new(0),
         listening_listeners: Mutex::new(Vec::new()),
         close_listeners: Mutex::new(Vec::new()),
+        timeout_listeners: Mutex::new(Vec::new()),
         error_listeners: Mutex::new(Vec::new()),
         pending_listening: AtomicBool::new(false),
         pending_errors: Mutex::new(Vec::new()),
@@ -4464,6 +4865,14 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         server_on_error as *const c_void,
         state.cast(),
     )));
+    let on_upgrade = Box::into_raw(Box::new(NativeClosure::new(
+        server_on_upgrade as *const c_void,
+        state.cast(),
+    )));
+    let set_should_upgrade = Box::into_raw(Box::new(NativeClosure::new(
+        server_set_should_upgrade as *const c_void,
+        state.cast(),
+    )));
     let listen_with_host_callback = Box::into_raw(Box::new(NativeClosure::new(
         server_listen_with_host_callback as *const c_void,
         state.cast(),
@@ -4482,6 +4891,10 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     let get_connections = extra(server_get_connections as *const c_void);
     let ref_ = extra(server_ref as *const c_void);
     let unref = extra(server_ref as *const c_void);
+    let set_timeout = extra(server_set_timeout as *const c_void);
+    let set_timeout_with_callback = extra(server_set_timeout_with_callback as *const c_void);
+    let on_timeout = extra(server_on_timeout as *const c_void);
+    let set_number_option = extra(server_set_number_option as *const c_void);
     let server = Box::into_raw(Box::new(Server {
         listen,
         listen_with_callback,
@@ -4490,6 +4903,8 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         close_with_callback,
         on,
         on_error,
+        on_upgrade,
+        set_should_upgrade,
         listen_with_host_callback,
         address,
         close_all_connections,
@@ -4497,6 +4912,10 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         get_connections,
         ref_,
         unref,
+        set_timeout,
+        set_timeout_with_callback,
+        on_timeout,
+        set_number_option,
         listening: 0,
         timeout: 0.0,
         headers_timeout: 60000.0,
@@ -4516,6 +4935,8 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         close_with_callback,
         on,
         on_error,
+        on_upgrade,
+        set_should_upgrade,
         listen_with_host_callback,
         address,
         close_all_connections as *mut NativeClosure,
@@ -4523,6 +4944,10 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         get_connections as *mut NativeClosure,
         ref_ as *mut NativeClosure,
         unref as *mut NativeClosure,
+        set_timeout as *mut NativeClosure,
+        set_timeout_with_callback as *mut NativeClosure,
+        on_timeout as *mut NativeClosure,
+        set_number_option as *mut NativeClosure,
     ] {
         thaw_arena::replace_reference(closure as usize, 0, state_address);
     }
@@ -4543,47 +4968,140 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
             0,
             &(*state).error_listeners as *const Mutex<Vec<EventListener>> as usize,
         );
+        thaw_arena::replace_reference(
+            state_address,
+            0,
+            &(*state).timeout_listeners as *const Mutex<Vec<EventListener>> as usize,
+        );
     }
     server.cast()
 }
 
-/// `shouldUpgradeCallback` of each server created with an options object, keyed by the
-/// `Server` record address. Read by the `'upgrade'` dispatch.
-// ponytail: side table so `ServerState` (built in many tests) keeps its shape.
+/// `shouldUpgradeCallback` of each server created with an options object, keyed by `ServerState` address.
+// ponytail: side tables so `ServerState` (built in many tests) keeps its shape.
 static SHOULD_UPGRADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// `(ServerState address, is_connect_event, callback)` for `server.on('upgrade' | 'connect', cb)`.
+static UPGRADE_LISTENERS: Mutex<Vec<(usize, bool, usize)>> = Mutex::new(Vec::new());
 
-#[allow(dead_code)]
-fn should_upgrade_callback(server: usize) -> Option<usize> {
-    let table = SHOULD_UPGRADE.lock().ok()?;
-    table
-        .iter()
-        .find(|(key, _)| *key == server)
-        .map(|(_, callback)| *callback)
-}
-
-/// `http.createServer({ shouldUpgradeCallback }, listener)`.
-#[no_mangle]
-pub extern "C" fn __thaw_createServerWithOptions(
+/// `http.createServer({ shouldUpgradeCallback }, listener)` lowers to `createServer(listener).__thaw_setShouldUpgrade(cb)`.
+unsafe extern "C" fn server_set_should_upgrade(
+    environment: *const c_void,
     callback: *const c_void,
-    should_upgrade: *const c_void,
 ) -> *const c_void {
-    let server = createServer(callback);
-    if !server.is_null() && !should_upgrade.is_null() {
-        let state = unsafe {
-            (*server.cast::<Server>())
-                .listen
-                .cast::<NativeClosure>()
-                .as_ref()
-        }
-        .map(|closure| closure.context as usize);
-        if let Some(state) = state {
-            thaw_arena::replace_reference(state, 0, should_upgrade as usize);
-        }
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    if !callback.is_null() {
+        thaw_arena::replace_reference(closure.context as usize, 0, callback as usize);
         if let Ok(mut table) = SHOULD_UPGRADE.lock() {
-            table.push((server as usize, should_upgrade as usize));
+            table.push((closure.context as usize, callback as usize));
         }
     }
-    server
+    server_record(state)
+}
+
+unsafe extern "C" fn server_on_upgrade(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    let connect = string_from_ptr(event) == "connect";
+    thaw_arena::replace_reference(closure.context as usize, 0, callback as usize);
+    if let Ok(mut table) = UPGRADE_LISTENERS.lock() {
+        table.push((closure.context as usize, connect, callback as usize));
+    }
+    server_record(state)
+}
+
+/// An `Upgrade` request (or `CONNECT`) with a listener (and an accepting `shouldUpgradeCallback`):
+/// the connection leaves the native server, its fd and the bytes after the head go to the listeners.
+/// `None` = serve it as an ordinary request.
+fn try_handover_upgrade(connection_ptr: *mut ConnectionState) -> Option<bool> {
+    let connection = unsafe { &mut *connection_ptr };
+    let state_key = connection.server as usize;
+    let (method, target, _, _, headers) = parse_head(&connection.request[..connection.head_end]);
+    let connect = method == "CONNECT";
+    let upgrade = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("upgrade"))
+        && headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("connection")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    if !connect && !upgrade {
+        return None;
+    }
+    let listeners: Vec<usize> = UPGRADE_LISTENERS
+        .lock()
+        .ok()?
+        .iter()
+        .filter(|(state, is_connect, _)| *state == state_key && *is_connect == connect)
+        .map(|(_, _, callback)| *callback)
+        .collect();
+    let should_upgrade = if connect {
+        None
+    } else {
+        SHOULD_UPGRADE
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(state, _)| *state == state_key)
+            .map(|(_, callback)| *callback)
+    };
+    let mut request = RequestContext::new(&method, &target, &[], &headers, connection_ptr);
+    let accepted = match should_upgrade {
+        Some(callback) => unsafe {
+            type Accept = unsafe extern "C" fn(*const c_void, *const IncomingMessage) -> u8;
+            let code = *(callback as *const *const c_void);
+            let accept: Accept = std::mem::transmute(code);
+            let request_ptr: *const IncomingMessage = &request.request;
+            let accepted = accept(callback as *const c_void, request_ptr) & 1 == 1;
+            thaw_runtime_callback_exception_check();
+            accepted
+        },
+        None => !listeners.is_empty(),
+    };
+    if !accepted {
+        return None;
+    }
+    if listeners.is_empty() {
+        // Node destroys the socket when nothing listens for an accepted upgrade.
+        finish_connection(connection);
+        return Some(false);
+    }
+    let head_hex: String = connection.request[connection.head_end..]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let Some(stream) = connection.stream.take() else {
+        finish_connection(connection);
+        return Some(false);
+    };
+    let fd = std::os::fd::IntoRawFd::into_raw_fd(stream);
+    finish_connection(connection);
+    request.connection = std::ptr::null_mut();
+    // ponytail: the request record is leaked; the listener may keep it indefinitely.
+    let request = Box::leak(request);
+    type Listener = unsafe extern "C" fn(*const c_void, *const IncomingMessage, f64, *const c_char);
+    // ponytail: the fd is adopted once, so only the first listener runs; share the thaw-js socket for more.
+    if let Some(&callback) = listeners.first() {
+        let head = thaw_arena::owned_string(head_hex).cast_const();
+        unsafe {
+            let code = *(callback as *const *const c_void);
+            let listener: Listener = std::mem::transmute(code);
+            listener(
+                callback as *const c_void,
+                &request.request,
+                f64::from(fd),
+                head,
+            );
+            thaw_runtime_callback_exception_check();
+        }
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -4628,6 +5146,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(true),
             pending_errors: Mutex::new(Vec::new()),
@@ -5109,6 +5628,7 @@ mod tests {
             connections: AtomicUsize::new(1),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),
@@ -5142,6 +5662,11 @@ mod tests {
             client_gone: false,
             ready_depth: 0,
             retired: false,
+            last_activity: Instant::now(),
+            idle_keepalive: false,
+            timeout_fired: false,
+            socket_timeout: None,
+            socket_timeout_cbs: Vec::new(),
             deferred_box_free: false,
         }));
         track_connection(connection);
@@ -5497,6 +6022,7 @@ mod tests {
             connections: AtomicUsize::new(1),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),
@@ -5527,6 +6053,11 @@ mod tests {
             client_gone: false,
             ready_depth: 0,
             retired: false,
+            last_activity: Instant::now(),
+            idle_keepalive: false,
+            timeout_fired: false,
+            socket_timeout: None,
+            socket_timeout_cbs: Vec::new(),
             deferred_box_free: false,
         }));
         track_connection(connection);
@@ -5613,6 +6144,11 @@ mod tests {
             client_gone: false,
             ready_depth: 0,
             retired: false,
+            last_activity: Instant::now(),
+            idle_keepalive: false,
+            timeout_fired: false,
+            socket_timeout: None,
+            socket_timeout_cbs: Vec::new(),
             deferred_box_free: false,
         };
         assert!(!client_hung_up(&mut connection));
@@ -6156,6 +6692,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),
@@ -6214,6 +6751,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),
@@ -6308,6 +6846,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),
@@ -6444,6 +6983,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             listening_listeners: Mutex::new(Vec::new()),
             close_listeners: Mutex::new(Vec::new()),
+            timeout_listeners: Mutex::new(Vec::new()),
             error_listeners: Mutex::new(Vec::new()),
             pending_listening: AtomicBool::new(false),
             pending_errors: Mutex::new(Vec::new()),

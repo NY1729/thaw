@@ -188,18 +188,3 @@ pub(crate) unsafe fn header_entries_of(value: *const Value) -> Vec<(String, Vec<
         _ => Vec::new(),
     }
 }
-
-/// `request.socket`: the peer address fields real handlers read (`remoteAddress`, `remotePort`, `remoteFamily`).
-pub(crate) fn socket_json(peer: Option<std::net::SocketAddr>) -> *mut Value {
-    let mut fields = vec![("encrypted".to_string(), Value::Bool(false))];
-    if let Some(peer) = peer {
-        let ip = peer.ip().to_string();
-        fields.push(("remoteAddress".into(), text_value(&ip)));
-        fields.push(("remotePort".into(), Value::Number(peer.port().into())));
-        fields.push((
-            "remoteFamily".into(),
-            text_value(if peer.is_ipv4() { "IPv4" } else { "IPv6" }),
-        ));
-    }
-    leak(object_of(fields))
-}
