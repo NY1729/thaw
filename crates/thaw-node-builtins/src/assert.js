@@ -85,7 +85,7 @@ function notDeepStrictEqual(actual, expected, message) { if (deep(actual, expect
 function fail(message) { failure(undefined, undefined, message, 'fail', fail, 'Failed'); }
 function matches(error, expected) {
 if (expected === undefined) return true;
-if (expected instanceof RegExp) return expected.test(String(error && error.message || error));
+if (expected instanceof RegExp) return expected.test(String(error));
 if (typeof expected === 'function') { if (expected.prototype !== undefined && error instanceof expected) return true; if (Error.isPrototypeOf(expected)) return false; return expected.call({}, error) === true; }
 if (expected !== null && typeof expected === 'object') { if (error === null || typeof error !== 'object') return false; var keys = Object.keys(expected); if (expected instanceof Error) keys.push('name', 'message'); return keys.every(function(key) { if (!(key in error)) return false; var want = expected[key]; if (want instanceof RegExp && typeof error[key] === 'string') return want.test(error[key]); return deep(error[key], want); }); }
 return true;

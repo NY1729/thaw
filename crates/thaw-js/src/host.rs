@@ -3360,6 +3360,13 @@ fn native_server_overload(
         "listen" if args.len() >= 3 && is_function(2) => "__thaw_listenWithHostCallback",
         "listen" if args.len() == 2 && is_function(1) => "__thaw_listenWithCallback",
         "close" if args.len() == 1 && is_function(0) => "__thaw_closeWithCallback",
+        "setTimeout" if args.len() == 2 && is_function(1) => "__thaw_setTimeoutWithCallback",
+        "on" if args.len() == 2
+            && matches!(&args[0], Value::Str(_))
+            && it.to_str(&args[0]).to_string() == "timeout" =>
+        {
+            "__thaw_onTimeout"
+        }
         "on" if args.len() == 2
             && matches!(&args[0], Value::Str(_))
             && it.to_str(&args[0]).to_string() == "error" =>
@@ -6254,6 +6261,8 @@ fn call_compiled_graph(
     let mut items = vec![this.clone()];
     if has_rest && params > 0 {
         items.extend(args.iter().take(params - 1).cloned());
+        // fewer arguments than fixed parameters: the missing ones read as `undefined`, the rest array stays last
+        items.resize(params, Value::Undefined);
         let rest = args.get(params - 1..).unwrap_or(&[]).to_vec();
         items.push(it.array(rest));
     } else {

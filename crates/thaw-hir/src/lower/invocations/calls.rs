@@ -1,4 +1,62 @@
 impl<'a> FnLowerer<'a> {
+    /// Legacy `Buffer(x)` / `new Buffer(x)` (Node DEP0005, still callable): a number argument is
+    /// `Buffer.alloc(n)` (zero-filled), any other is `Buffer.from(...)`, the same split as Node's
+    /// `Buffer()` body. The call is rewritten to the static `Buffer.alloc` / `Buffer.from` form.
+    // ponytail: no DEP0005 warning on stderr; a first argument of unknown static type is a compile error.
+    pub(in crate::lower) fn lower_legacy_buffer_call(
+        &mut self,
+        args: &[swc_ecma_ast::ExprOrSpread],
+    ) -> Result<HirExpr, String> {
+        let Some(first) = args.first() else {
+            return Err("`Buffer()` requires an argument".into());
+        };
+        if args.iter().any(|argument| argument.spread.is_some()) {
+            return Err("`Buffer(...)` does not support spread arguments".into());
+        }
+        let first_type = match self.peek_type_without_lowering(&first.expr) {
+            Some(ty) => Some(ty),
+            None => {
+                let saved_next = self.next_binding;
+                let lowered = self.lower_expr(&first.expr).ok().and_then(|value| self.infer_expr_type(&value).ok());
+                self.next_binding = saved_next;
+                lowered
+            }
+        };
+        let property = match first_type {
+            Some(HirType::F64) if args.len() == 1 => "alloc",
+            Some(HirType::F64) => return Err("`Buffer(number, ...)` takes only a size".into()),
+            Some(_) => "from",
+            None => return Err("`Buffer(...)` needs a first argument of known static type".into()),
+        };
+        let callee = swc_ecma_ast::Expr::Member(swc_ecma_ast::MemberExpr {
+            span: swc_common::DUMMY_SP,
+            obj: Box::new(swc_ecma_ast::Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                "Buffer".into(),
+                swc_common::DUMMY_SP,
+            ))),
+            prop: swc_ecma_ast::MemberProp::Ident(swc_ecma_ast::IdentName::new(
+                property.into(),
+                swc_common::DUMMY_SP,
+            )),
+        });
+        let routed = swc_ecma_ast::CallExpr {
+            span: swc_common::DUMMY_SP,
+            ctxt: swc_common::SyntaxContext::empty(),
+            callee: swc_ecma_ast::Callee::Expr(Box::new(callee)),
+            args: args.to_vec(),
+            type_args: None,
+        };
+        // Node emits DEP0005 once per process (`showFlaggedDeprecation`); the flag lives on the
+        // `process` object so the realm's `emitWarning` formats the line as Node does.
+        let warn = self.lower_expr(&legacy_buffer_warning_expr())?;
+        let warn_type = self.infer_expr_type(&warn)?;
+        let name = format!("__thaw_dep0005_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), warn_type.clone());
+        let call = self.lower_expr(&swc_ecma_ast::Expr::Call(routed))?;
+        self.wrap_call_argument_bindings(call, &[(name, warn_type, warn)])
+    }
+
     fn class_to_json_method(&self, ty: &HirType) -> bool {
         class_name_from_type(ty).is_some_and(|class| {
             self.signatures
@@ -526,6 +584,11 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_call(&mut self, call: &CallExpr) -> Result<HirExpr, String> {
+        if let Callee::Expr(callee) = &call.callee {
+            if matches!(callee.as_ref(), Expr::Ident(name) if name.sym == *"Buffer") && !self.scope.contains_key("Buffer") {
+                return self.lower_legacy_buffer_call(&call.args);
+            }
+        }
         let lowered = self.lower_call_unread(call)?;
         // `readDynamicValue` reads a `JsValue` handle into data; an operand that is already
         // `Json` (a thaw-js typed result) is that data, so reading it is the identity.
@@ -3045,6 +3108,21 @@ impl<'a> FnLowerer<'a> {
                         ("listen", 2) => "__thaw_listenWithCallback",
                         ("listen", 3) => "__thaw_listenWithHostCallback",
                         ("close", 1) => "__thaw_closeWithCallback",
+                        ("setTimeout", 2)
+                            if matches!(&object_ty, HirType::Object(fields)
+                                if fields.iter().any(|(name, _)| name == "__thaw_setTimeoutWithCallback")) =>
+                        {
+                            "__thaw_setTimeoutWithCallback"
+                        }
+                        ("on", 2)
+                            if matches!(
+                                call.args.first().map(|arg| arg.expr.as_ref()),
+                                Some(Expr::Lit(Lit::Str(event))) if event.value == *"timeout"
+                            ) && matches!(&object_ty, HirType::Object(fields)
+                                if fields.iter().any(|(name, _)| name == "__thaw_onTimeout")) =>
+                        {
+                            "__thaw_onTimeout"
+                        }
                         ("on", 2)
                             if matches!(
                                 call.args.first().map(|arg| arg.expr.as_ref()),
@@ -3448,6 +3526,8 @@ impl<'a> FnLowerer<'a> {
                 | "clearInterval"
                 | "setImmediate"
                 | "clearImmediate"
+                | "__thaw_adopt_socket"
+                | "__thaw_adopt_head"
         ) && !self.scope.contains_key(&callee_name)
             && !self.signatures.contains_key(&callee_name)
         {
@@ -3480,7 +3560,12 @@ impl<'a> FnLowerer<'a> {
                     HirType::JsValue,
                     HirExpr::Call(
                         Box::new(HirExpr::Var("getDynamicValue".into())),
-                        vec![HirExpr::Lit(HirLit::Str(callee_name))],
+                        vec![HirExpr::Lit(HirLit::Str(if callee_name == "__thaw_adopt_socket" {
+                            // the socket must come from the user-visible `node:net` realm (`instanceof net.Socket`)
+                            "node:net::__thaw_adopt_socket".to_string()
+                        } else {
+                            callee_name
+                        }))],
                     ),
                 )],
             );
@@ -4145,9 +4230,9 @@ impl<'a> FnLowerer<'a> {
         }
 
         // `http.createServer(options, listener?)`: the native server takes only the listener, so the
-        // options literal is dropped, except `shouldUpgradeCallback`, which goes to the
-        // `__thaw_createServerWithOptions` variant.
-        // ponytail: other option keys are ignored (the server keeps fixed limits); wire them when needed.
+        // options literal is dropped; `shouldUpgradeCallback` goes to the `__thaw_setShouldUpgrade` setter and the
+        // plain-valued options to `__thaw_setNumberOption`, both chained on the server.
+        // ponytail: option keys with non-literal booleans or object values (IncomingMessage, ServerResponse, ...) are ignored.
         if callee_name == "createServer"
             && matches!(call.args.first(), Some(first) if first.spread.is_none() && matches!(first.expr.as_ref(), Expr::Object(_)))
             && call.args.len() <= 2
@@ -4184,16 +4269,58 @@ impl<'a> FnLowerer<'a> {
             });
             let mut routed = call.clone();
             routed.args = vec![listener];
+            // Chain the setters on the server: `createServer(listener).__thaw_setShouldUpgrade(cb).__thaw_setNumberOption(..)`.
+            let chain = |server: Expr, method: &str, args: Vec<swc_ecma_ast::ExprOrSpread>| {
+                Expr::Call(swc_ecma_ast::CallExpr {
+                    span: call.span,
+                    ctxt: Default::default(),
+                    callee: Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                        span: call.span,
+                        obj: Box::new(server),
+                        prop: MemberProp::Ident(swc_ecma_ast::IdentName::new(method.into(), call.span)),
+                    }))),
+                    args,
+                    type_args: None,
+                })
+            };
+            let arg = |expr: Expr| swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(expr) };
+            let mut server = Expr::Call(routed);
             if let Some(should_upgrade) = should_upgrade {
-                if self.signatures.contains_key("__thaw_createServerWithOptions") {
-                    routed.args.push(swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade });
-                    routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
-                        "__thaw_createServerWithOptions".into(),
-                        call.span,
-                    ))));
-                }
+                server = chain(server, "__thaw_setShouldUpgrade", vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade }]);
             }
-            return self.lower_call(&routed);
+            // Every Node `http.createServer` option that has a plain value is kept on the server; the
+            // timeouts take effect, the rest are retained for `__thaw_setNumberOption` readers.
+            const NUMBER_OPTIONS: [&str; 8] = [
+                "keepAliveTimeout", "headersTimeout", "requestTimeout", "timeout",
+                "connectionsCheckingInterval", "maxHeaderSize", "keepAliveInitialDelay", "highWaterMark",
+            ];
+            const BOOLEAN_OPTIONS: [&str; 7] = [
+                "noDelay", "keepAlive", "insecureHTTPParser", "joinDuplicateHeaders",
+                "rejectNonStandardBodyWrites", "requireHostHeader", "optimizeEmptyRequests",
+            ];
+            for prop in &options.props {
+                let swc_ecma_ast::PropOrSpread::Prop(prop) = prop else { continue };
+                let swc_ecma_ast::Prop::KeyValue(kv) = prop.as_ref() else { continue };
+                let swc_ecma_ast::PropName::Ident(key) = &kv.key else { continue };
+                let name = key.sym.to_string();
+                let value = if NUMBER_OPTIONS.contains(&name.as_str()) {
+                    kv.value.as_ref().clone()
+                } else if BOOLEAN_OPTIONS.contains(&name.as_str()) {
+                    match kv.value.as_ref() {
+                        Expr::Lit(Lit::Bool(flag)) => Expr::Lit(Lit::Num(swc_ecma_ast::Number {
+                            span: call.span,
+                            value: if flag.value { 1.0 } else { 0.0 },
+                            raw: None,
+                        })),
+                        _ => continue,
+                    }
+                } else {
+                    continue;
+                };
+                let name_literal = Expr::Lit(Lit::Str(swc_ecma_ast::Str { span: call.span, value: name.as_str().into(), raw: None }));
+                server = chain(server, "__thaw_setNumberOption", vec![arg(name_literal), arg(value)]);
+            }
+            return self.lower_expr(&server);
         }
 
         let signature = self.signatures.get(&callee_name).cloned();
@@ -6752,4 +6879,51 @@ fn bind_listener_receiver(call: &CallExpr, temp: &str) -> Option<(CallExpr, Opti
         }
     }
     Some((routed, Some(receiver)))
+}
+
+/// `process.__thaw_dep0005 || (process.__thaw_dep0005 = true, process.emitWarning(...))`, the once-per-process
+/// DEP0005 warning emitted before each legacy `Buffer(...)` call.
+fn legacy_buffer_warning_expr() -> swc_ecma_ast::Expr {
+    use swc_common::{SyntaxContext, DUMMY_SP};
+    use swc_ecma_ast::*;
+    fn ident(name: &str) -> Ident {
+        Ident::new_no_ctxt(name.into(), DUMMY_SP)
+    }
+    fn member(object: Expr, property: &str) -> MemberExpr {
+        MemberExpr {
+            span: DUMMY_SP,
+            obj: Box::new(object),
+            prop: MemberProp::Ident(IdentName::new(property.into(), DUMMY_SP)),
+        }
+    }
+    fn string(value: &str) -> Expr {
+        Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: value.into(), raw: None }))
+    }
+    fn arg(expr: Expr) -> ExprOrSpread {
+        ExprOrSpread { spread: None, expr: Box::new(expr) }
+    }
+    let flag = || Expr::Member(member(Expr::Ident(ident("process")), "__thaw_dep0005"));
+    let emit = Expr::Call(CallExpr {
+        span: DUMMY_SP,
+        ctxt: SyntaxContext::empty(),
+        callee: Callee::Expr(Box::new(Expr::Member(member(Expr::Ident(ident("process")), "emitWarning")))),
+        args: vec![
+            arg(string("Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.")),
+            arg(string("DeprecationWarning")),
+            arg(string("DEP0005")),
+        ],
+        type_args: None,
+    });
+    let mark = Expr::Assign(AssignExpr {
+        span: DUMMY_SP,
+        op: AssignOp::Assign,
+        left: AssignTarget::Simple(SimpleAssignTarget::Member(member(Expr::Ident(ident("process")), "__thaw_dep0005"))),
+        right: Box::new(Expr::Lit(Lit::Bool(Bool { span: DUMMY_SP, value: true }))),
+    });
+    Expr::Bin(BinExpr {
+        span: DUMMY_SP,
+        op: BinaryOp::LogicalOr,
+        left: Box::new(flag()),
+        right: Box::new(Expr::Seq(SeqExpr { span: DUMMY_SP, exprs: vec![Box::new(mark), Box::new(emit)] })),
+    })
 }

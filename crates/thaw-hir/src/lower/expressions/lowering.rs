@@ -5267,6 +5267,9 @@ impl<'a> FnLowerer<'a> {
 
             Expr::New(new_expr) => {
                 if let Expr::Ident(class) = new_expr.callee.as_ref() {
+                    if class.sym == *"Buffer" && !self.scope.contains_key("Buffer") {
+                        return self.lower_legacy_buffer_call(new_expr.args.as_deref().unwrap_or_default());
+                    }
                     if class.sym == *"Array" {
                         return self.lower_array_constructor(
                             new_expr.args.as_deref().unwrap_or_default(),
@@ -7253,6 +7256,11 @@ pub(in crate::lower) fn console_forwarder(method: &str, arity: usize, any: bool)
 
 /// `(a0, .., an) => <member>(a0, .., an)` for a method value used as a callback.
 pub(in crate::lower) fn member_forwarder(member: &swc_ecma_ast::MemberExpr, arity: usize) -> swc_ecma_ast::ArrowExpr {
+    call_forwarder(swc_ecma_ast::Expr::Member(member.clone()), arity)
+}
+
+/// `(a0, .., an) => <callee>(a0, .., an)`.
+pub(in crate::lower) fn call_forwarder(callee: swc_ecma_ast::Expr, arity: usize) -> swc_ecma_ast::ArrowExpr {
     use swc_common::{SyntaxContext, DUMMY_SP};
     use swc_ecma_ast::*;
     let name = |index: usize| format!("__thaw_member_arg{index}");
@@ -7262,7 +7270,7 @@ pub(in crate::lower) fn member_forwarder(member: &swc_ecma_ast::MemberExpr, arit
     let call = Expr::Call(CallExpr {
         span: DUMMY_SP,
         ctxt: SyntaxContext::empty(),
-        callee: Callee::Expr(Box::new(Expr::Member(member.clone()))),
+        callee: Callee::Expr(Box::new(callee)),
         args: (0..arity)
             .map(|index| ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(Ident::new_no_ctxt(name(index).into(), DUMMY_SP))) })
             .collect(),

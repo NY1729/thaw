@@ -1,0 +1,5 @@
+{
+  "name": "http createServer options keep timeouts and keep-alive limits",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nimport * as net from 'node:net';\nfunction main(): void {\n  const server = http.createServer({ requestTimeout: 2000, headersTimeout: 1000, keepAliveTimeout: 250, connectionsCheckingInterval: 100, noDelay: true }, (req: any, res: any) => { res.end('ok'); });\n  console.log(server.requestTimeout, server.headersTimeout, server.keepAliveTimeout);\n}\n"
+}
