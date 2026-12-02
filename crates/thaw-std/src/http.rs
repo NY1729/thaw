@@ -1741,18 +1741,16 @@ unsafe extern "C" fn response_on(
     environment: *const c_void,
     event: *const c_char,
     callback: *const c_void,
-) -> *const c_void {
-    add_response_listener(environment, event, callback, false);
-    response_record(environment)
+) -> bool {
+    add_response_listener(environment, event, callback, false)
 }
 
 unsafe extern "C" fn response_once(
     environment: *const c_void,
     event: *const c_char,
     callback: *const c_void,
-) -> *const c_void {
-    add_response_listener(environment, event, callback, true);
-    response_record(environment)
+) -> bool {
+    add_response_listener(environment, event, callback, true)
 }
 
 unsafe extern "C" fn response_prepend_listener(
@@ -1866,14 +1864,14 @@ unsafe extern "C" fn response_off(
     environment: *const c_void,
     event: *const c_char,
     callback: *const c_void,
-) -> *const c_void {
+) -> bool {
     let context = request_context(environment);
     if let Some(event) = response_event_named(&string_from_ptr(event)) {
         context.response_listeners.retain(|entry| {
             !(entry.event == event && entry.listener.callback == callback as usize)
         });
     }
-    response_record(environment)
+    true
 }
 
 /// `response.destroy()`: drops the connection without a response, `close` fires with `writableFinished` false.
@@ -6562,14 +6560,13 @@ mod tests {
             let environment = (&context.res_on as *const NativeClosure).cast::<c_void>();
             for (name, callback) in [("finish", &on_finish), ("close", &on_close)] {
                 let name = CString::new(name).unwrap();
-                let returned = unsafe {
+                assert!(unsafe {
                     response_on(
                         environment,
                         name.as_ptr(),
                         (callback as *const NativeClosure).cast(),
                     )
-                };
-                assert!(!returned.is_null());
+                });
             }
             if aborted {
                 mark_response_aborted(&mut context);
