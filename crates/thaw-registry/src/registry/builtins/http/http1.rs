@@ -163,8 +163,8 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                  var thrown, hasThrown = false;
                  if (response && !ended) try { response._abortBody(); } catch (reason) { thrown = reason; hasThrown = true; } if (response) { response._bodyResume = null; response._bodyReadGate = null; }
                  function notify(target, event, value) { try { if (event === 'error') target.emit(event, value); else target.emit(event); } catch (caught) { if (!hasThrown) { thrown = caught; hasThrown = true; } } }
-                 if (response && !ended) { notify(response, 'aborted'); notify(response, 'error', error); notify(response, 'close'); }
-                 request._terminalErrorSent = true; notify(request, 'error', request._destroyError || error);
+                 if (response && !ended) { notify(response, 'aborted'); if (response.listenerCount('error')) notify(response, 'error', error); notify(response, 'close'); }
+                 request._terminalErrorSent = true; if (!(response && request.aborted)) notify(request, 'error', request._destroyError || error);
                  closeRequest();
                  if (hasThrown) throw thrown;
                }
