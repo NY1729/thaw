@@ -2054,6 +2054,20 @@ fn rest_slot_callback_with_fixed_prefix_and_rest_slices_remaining_arguments() {
 }
 
 #[test]
+fn any_typed_field_holding_a_callback_is_callable() {
+    lower(
+        r#"
+            class Holder {
+                cb: any;
+                constructor(cb: any) { this.cb = cb; }
+                go(): void { this.cb(); }
+            }
+            function main(): void { const h = new Holder(() => {}); h.cb(); h.go(); }
+        "#,
+    );
+}
+
+#[test]
 fn local_closures_can_capture_later_bindings() {
     lower(
         r#"

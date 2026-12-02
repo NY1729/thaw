@@ -3193,6 +3193,39 @@ impl<'a> FnLowerer<'a> {
                             expected_return_hint.as_ref(),
                         );
                     }
+                    // An `any`-typed field holding a callback (`this.cb()` with `cb: any`) is a
+                    // `registerNativeCallback` handle: call it like an `any` binding.
+                    if callable.is_none()
+                        && matches!(&object_ty, HirType::Object(fields) if fields.iter()
+                            .any(|(name, ty)| name == resolved_property && *ty == HirType::Json))
+                    {
+                        let field = HirExpr::PropAccess(
+                            Box::new(object_expr),
+                            object_ty.clone(),
+                            resolved_property.to_string(),
+                        );
+                        let callee_name = format!("__thaw_json_field_callee_{}", self.next_binding);
+                        self.next_binding += 1;
+                        self.scope.insert(callee_name.clone(), HirType::Json);
+                        let callee = self.coerce_to_declared(&HirType::JsValue, HirExpr::Var(callee_name.clone()))?;
+                        let fallback = callee.clone();
+                        let invoked = self.lower_dynamic_value_call_on(callee, &call.args)?;
+                        let checked = HirExpr::Conditional(
+                            Box::new(HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_json_is_nullish".into())),
+                                vec![HirExpr::Var(callee_name.clone())],
+                            )),
+                            Box::new(HirExpr::ThrowValue(
+                                Box::new(HirExpr::Lit(HirLit::Str(format!(
+                                    "\u{1}TypeError\u{1}{object_label}.{property} is not a function"
+                                )))),
+                                Box::new(fallback),
+                            )),
+                            Box::new(invoked),
+                            HirType::JsValue,
+                        );
+                        return self.wrap_call_argument_bindings(checked, &[(callee_name, HirType::Json, field)]);
+                    }
                     if let Some((params, method_ret, rest, optional, public_overloads)) = callable {
                         // Compile-time marker: keep ordinary function-valued
                         // properties distinct from receiver-aware methods.
