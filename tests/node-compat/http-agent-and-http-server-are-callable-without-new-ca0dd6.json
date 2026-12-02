@@ -1,0 +1,5 @@
+{
+  "name": "http.Agent and http.Server are callable without new",
+  "expect": "matched",
+  "source": "import http from 'http';\nfunction main(): void {\n  const agent: any = http.Agent({ keepAlive: true });\n  console.log(typeof agent);\n  const server: any = http.Server((req: any, res: any) => { res.end('x'); });\n  console.log(typeof server.listen, typeof server.close);\n  agent.destroy();\n}\n"
+}
