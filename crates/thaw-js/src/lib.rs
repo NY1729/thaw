@@ -59,6 +59,7 @@ mod dns;
 mod esm;
 mod esm_link;
 pub mod esm_live;
+mod esm_loader;
 mod eventloop;
 mod extras;
 mod gc;
