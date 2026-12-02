@@ -1,3 +1,72 @@
+/// Names of the closure-free mentions: a later `const` read outside any function body runs before its
+/// declaration (TDZ), so only closure bodies may see the forward bindings.
+fn mentions_outside_closures(init: &Expr, names: &[Symbol]) -> Option<Symbol> {
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Direct<'a> {
+        names: &'a [Symbol],
+        found: Option<Symbol>,
+    }
+    impl Visit for Direct<'_> {
+        fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+            if self.found.is_none() && self.names.iter().any(|name| name.as_str() == ident.sym.as_ref()) {
+                self.found = Some(ident.sym.to_string());
+            }
+        }
+        fn visit_arrow_expr(&mut self, _: &swc_ecma_ast::ArrowExpr) {}
+        fn visit_function(&mut self, _: &swc_ecma_ast::Function) {}
+        fn visit_prop_name(&mut self, _: &swc_ecma_ast::PropName) {}
+        fn visit_member_prop(&mut self, prop: &swc_ecma_ast::MemberProp) {
+            if let swc_ecma_ast::MemberProp::Computed(computed) = prop {
+                computed.visit_with(self);
+            }
+        }
+    }
+    let mut direct = Direct { names, found: None };
+    init.visit_with(&mut direct);
+    direct.found
+}
+
+/// A closure in a top-level initializer may name a global declared LATER (`const c = new Countdown(1, () =>
+/// server.close()); const server = ...`): the closure runs after both stores, so give those names their
+/// (converged, else dynamic) type while the initializer is lowered. Returns the names it bound.
+fn seed_forward_globals(
+    lowerer: &mut FnLowerer<'_>,
+    later: &[Symbol],
+    global_types: &HashMap<Symbol, HirType>,
+) -> Vec<Symbol> {
+    let mut seeded = Vec::new();
+    for name in later {
+        if lowerer.scope.contains_key(name) {
+            continue;
+        }
+        let Some(ty) = global_types.get(name) else { continue };
+        let ty = if *ty == HirType::Dynamic { HirType::Json } else { ty.clone() };
+        lowerer.scope.insert(name.clone(), ty);
+        lowerer.bindings.entry(name.clone()).or_default().push(name.clone());
+        seeded.push(name.clone());
+    }
+    seeded
+}
+
+fn unseed_forward_globals(lowerer: &mut FnLowerer<'_>, seeded: &[Symbol]) {
+    for name in seeded {
+        lowerer.scope.remove(name);
+        if let Some(stack) = lowerer.bindings.get_mut(name) {
+            stack.pop();
+        }
+    }
+}
+
+fn declared_names<'a>(declarations: impl Iterator<Item = &'a VarDecl>) -> Vec<Symbol> {
+    declarations
+        .flat_map(|declaration| declaration.decls.iter())
+        .filter_map(|declarator| match &declarator.name {
+            Pat::Ident(binding) => Some(binding.id.sym.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_top_level_initializers(
     module: &Module,
@@ -49,6 +118,10 @@ fn lower_top_level_initializers(
         })
         .collect();
     let mut steps = Vec::new();
+    let declared = declared_names(module.body.iter().filter_map(|item| match item {
+        ModuleItem::Stmt(Stmt::Decl(Decl::Var(declaration))) => Some(declaration.as_ref()),
+        _ => None,
+    }));
     for item in &module.body {
         if let ModuleItem::Stmt(Stmt::Expr(statement)) = item {
             if statement.span == swc_common::DUMMY_SP {
@@ -99,8 +172,14 @@ fn lower_top_level_initializers(
                         .expect("top-level initializers were validated above");
                     // An `any` global's literal initializer gets the same dynamic-element
                     // treatment as a local `any` declaration.
-                    let (init, function_init) =
-                        lowerer.lower_global_initializer(&name, init_expr, &expected)?;
+                    let later = declared.iter().position(|d| *d == name).map_or(&[][..], |at| &declared[at + 1..]);
+                    let seeded = seed_forward_globals(&mut lowerer, later, global_types);
+                    let lowered = lowerer.lower_global_initializer(&name, init_expr, &expected);
+                    unseed_forward_globals(&mut lowerer, &seeded);
+                    if let Some(early) = mentions_outside_closures(init_expr, &seeded) {
+                        return Err(format!("unknown variable `{early}`"));
+                    }
+                    let (init, function_init) = lowered?;
                     let ty = if expected == HirType::Dynamic {
                         lowerer.infer_expr_type_inner(&init)?
                     } else {
@@ -354,6 +433,7 @@ fn lower_global_decls(
         }
     }
     let mut globals = Vec::new();
+    let declared = declared_names(declarations.iter().copied());
     for declaration in declarations {
         for declarator in &declaration.decls {
             let Pat::Ident(binding) = &declarator.name else {
@@ -373,7 +453,14 @@ fn lower_global_decls(
                 .init
                 .as_deref()
                 .expect("top-level initializers were validated above");
-            let (init, function_init) = lowerer.lower_global_initializer(&name, init_expr, &expected)?;
+            let later = declared.iter().position(|d| *d == name).map_or(&[][..], |at| &declared[at + 1..]);
+            let seeded = seed_forward_globals(&mut lowerer, later, global_types);
+            let lowered = lowerer.lower_global_initializer(&name, init_expr, &expected);
+            unseed_forward_globals(&mut lowerer, &seeded);
+            if let Some(early) = mentions_outside_closures(init_expr, &seeded) {
+                return Err(format!("unknown variable `{early}`"));
+            }
+            let (init, function_init) = lowered?;
             let inferred = lowerer.infer_expr_type_inner(&init)?;
             // A function global whose return type was still the `Dynamic` placeholder when it was
             // first inferred (an unannotated method read) takes the now-resolved type.
