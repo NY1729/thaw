@@ -54,7 +54,6 @@ use Gap::{Divergence, Message};
 const SCOPE_GAPS: &[Gap] = &[
     Message("yield-in-eval THROW SyntaxError: Unexpected number", "parser message text"),
     Message("field-arguments THROW SyntaxError: 'arguments' is not allowed in class field initializer or static initialization block", "parser message text"),
-    Divergence("tdz THROW ReferenceError: Cannot access 'tz' before initialization", "let TDZ is not modelled: an unhoisted let reads as not defined (pre-existing, not eval-specific)"),
     Message("labels THROW SyntaxError: Undefined label 'a'", "parser message text"),
     Message("return-in-eval THROW SyntaxError: Illegal return statement", "parser message text"),
     Message("strict-arguments-assign THROW SyntaxError: Unexpected eval or arguments in strict mode", "parser message text"),

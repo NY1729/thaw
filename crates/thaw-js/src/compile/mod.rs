@@ -838,6 +838,8 @@ pub(crate) struct FrameInit {
     pub(crate) params: Vec<(usize, Rc<str>)>,
     /// Captured `var`s: declared with `declare_if_absent` after the parameters, as `call_closure_ast` does.
     pub(crate) vars: Vec<Rc<str>>,
+    /// Captured top-level `let`/`const`: in their TDZ (`Value::Hole`) until the declaration runs.
+    pub(crate) tdz: Vec<Rc<str>>,
 }
 
 /// A compiled function body. `run` is in `run.rs`.
