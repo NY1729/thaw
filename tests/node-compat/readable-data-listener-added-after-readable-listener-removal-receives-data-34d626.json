@@ -1,0 +1,5 @@
+{
+  "name": "Readable data listener added after readable listener removal receives data",
+  "expect": "matched",
+  "source": "import { Readable } from 'stream';\nfunction main() {\n  const readable = new Readable({ read() {} });\n  function read() {}\n  readable.setEncoding('utf8');\n  readable.on('readable', read);\n  readable.removeListener('readable', read);\n  process.nextTick(function() {\n    readable.on('data', (c: any) => console.log('data', c));\n    readable.push('hello');\n  });\n}\n"
+}
