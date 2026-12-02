@@ -3016,14 +3016,18 @@ pub extern "C" fn thaw_tjs_get_property_json_key_result(
     key_json: *const c_char,
 ) -> HandleResult {
     handle_result((|| {
-        let key_json = cstr(key_json).ok_or("invalid property key")?;
-        let Native::Str(key) = Native::from_json(&key_json).map_err(|e| e.to_string())? else {
-            return Err("Invalid host property key".to_string());
-        };
+        let (key, symbolic) = json_key_or_symbol(key_json)?;
         if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
             eprintln!("thaw-js get({handle}, {key})");
         }
-        on_handle(handle, |p, owner, v| property(p, owner, &v, &key))
+        on_handle(handle, |p, owner, v| {
+            let key = if symbolic {
+                dynamic_property_key(&mut p.interp, &key)?
+            } else {
+                key
+            };
+            property(p, owner, &v, &key)
+        })
     })())
 }
 
@@ -3889,6 +3893,21 @@ pub(crate) fn json_key(key_json: *const c_char) -> Result<String, String> {
     }
 }
 
+/// As [`json_key`], also accepting the well-known symbol form `{"symbol":"iterator"}` (the second field says the key
+/// still needs `dynamic_property_key` decoding to its Symbol once the interpreter is at hand).
+fn json_key_or_symbol(key_json: *const c_char) -> Result<(String, bool), String> {
+    if let Ok(Native::Object(fields)) =
+        Native::from_json(&cstr(key_json).ok_or("invalid property key")?)
+    {
+        if let [(field, Native::Str(name))] = fields.as_slice() {
+            if field == "symbol" {
+                return Ok((format!("\u{1f}@@{name}"), true));
+            }
+        }
+    }
+    json_key(key_json).map(|key| (key, false))
+}
+
 /// Host-side `target[key] = value` under strict mode (compiled code is strict): a refused write (a frozen or
 /// non-writable property, a getter-only accessor, a new key on a non-extensible object, a Proxy trap answering
 /// false) throws, where `Interp::set` silently ignores it.
@@ -3904,10 +3923,15 @@ pub extern "C" fn thaw_tjs_set_property_graph_result(
     graph_json: *const c_char,
 ) -> HandleResult {
     handle_result((|| {
-        let key = json_key(key_json)?;
+        let (key, symbolic) = json_key_or_symbol(key_json)?;
         let (_, value) = decode_wire(&cstr(graph_json).ok_or("invalid graph")?)?;
         on_handle(handle, |p, _, target| {
             let it = &mut p.interp;
+            let key = if symbolic {
+                dynamic_property_key(it, &key)?
+            } else {
+                key
+            };
             strict_host_set(it, &target, &key, value).map_err(|c| classify(it, c))?;
             Ok(1)
         })
@@ -3923,8 +3947,13 @@ pub extern "C" fn thaw_tjs_property_predicate_json_key_result(
     operation: u8,
 ) -> HandleResult {
     handle_result((|| {
-        let key = json_key(key_json)?;
+        let (key, symbolic) = json_key_or_symbol(key_json)?;
         on_handle(handle, |p, _, target| {
+            let key = if symbolic {
+                dynamic_property_key(&mut p.interp, &key)?
+            } else {
+                key
+            };
             property_predicate_value(&mut p.interp, &target, &key, operation)
         })
     })())

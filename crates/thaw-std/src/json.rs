@@ -897,6 +897,32 @@ pub unsafe extern "C" fn thaw_non_arrow_receiver_new(kind: u8, word: u64) -> *mu
 }
 
 fn host_key_json(key: &[u8]) -> CString {
+    // The compiler spells `Symbol.<wellKnown>` as the `\x1f@@name` sentinel string; a live handle needs the Symbol.
+    const WELL_KNOWN: [&str; 15] = [
+        "asyncDispose",
+        "asyncIterator",
+        "dispose",
+        "hasInstance",
+        "isConcatSpreadable",
+        "iterator",
+        "match",
+        "matchAll",
+        "replace",
+        "search",
+        "species",
+        "split",
+        "toPrimitive",
+        "toStringTag",
+        "unscopables",
+    ];
+    if let Some(name) = key
+        .strip_prefix(b"\x1f@@")
+        .and_then(|name| std::str::from_utf8(name).ok())
+    {
+        if WELL_KNOWN.contains(&name) {
+            return CString::new(format!("{{\"symbol\":\"{name}\"}}")).expect("no NUL");
+        }
+    }
     let mut encoded = Vec::new();
     write_json_string(key, &mut encoded);
     CString::new(encoded).expect("escaped property key contains no NUL")
