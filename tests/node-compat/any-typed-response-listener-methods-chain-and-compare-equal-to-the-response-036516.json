@@ -1,0 +1,5 @@
+{
+  "name": "any typed response listener methods chain and compare equal to the response",
+  "expect": "matched",
+  "source": "import http from 'http';\nfunction main(): void {\n  const srv = http.createServer((req: any, res: any) => {\n    const a = res.on('finish', () => {}).on('close', () => {});\n    console.log(a === res, res.once('close', () => {}) === res);\n    res.end('ok');\n  });\n  srv.listen(0, '127.0.0.1', () => {\n    const port = (srv.address() as any).port;\n    http.get({ port, host: '127.0.0.1' }, (r: any) => {\n      r.on('data', () => {});\n      r.on('end', () => { srv.close(); });\n    });\n  });\n}\n"
+}
