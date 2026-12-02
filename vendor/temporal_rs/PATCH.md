@@ -6,3 +6,4 @@
   The default `sys-local` feature (web-time, iana-time-zone) stays off; thaw-js supplies its own clock and host time zone.
 - lib.rs of both crates: `#![allow(clippy::all, clippy::pedantic, clippy::restriction, warnings)]` (workspace clippy -D warnings).
 - Cargo.toml of both crates: `[lib] test = false, doctest = false` (their tests need features thaw-js leaves off).
+- test modules (`#[cfg(test)] mod ...`) and their files removed (workspace clippy/test build every path dependency's tests; they need features thaw-js leaves off).

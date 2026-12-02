@@ -34,9 +34,6 @@ use crate::{
     MonthCode, Sign, TemporalError, TemporalResult, TemporalUnwrap,
 };
 
-#[cfg(test)]
-mod tests;
-
 /// A struct representing a partial `ZonedDateTime`.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PartialZonedDateTime {

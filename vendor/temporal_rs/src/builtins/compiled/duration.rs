@@ -7,9 +7,6 @@ use crate::{
 
 use core::cmp::Ordering;
 
-#[cfg(test)]
-mod tests;
-
 impl Duration {
     /// Rounds the current [`Duration`] according to the provided [`RoundingOptions`] and an optional
     /// [`RelativeTo`]
