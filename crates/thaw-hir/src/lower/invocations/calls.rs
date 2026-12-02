@@ -4153,7 +4153,7 @@ impl<'a> FnLowerer<'a> {
 
         // `http.createServer(options, listener?)`: the native server takes only the listener, so the
         // options literal is dropped, except `shouldUpgradeCallback`, which goes to the
-        // `__thaw_createServerWithOptions` variant.
+        // `__thaw_setShouldUpgrade` setter chained on the server.
         // ponytail: other option keys are ignored (the server keeps fixed limits); wire them when needed.
         if callee_name == "createServer"
             && matches!(call.args.first(), Some(first) if first.spread.is_none() && matches!(first.expr.as_ref(), Expr::Object(_)))
