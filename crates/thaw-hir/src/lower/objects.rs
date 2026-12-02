@@ -3807,6 +3807,8 @@ impl<'a> FnLowerer<'a> {
                 // An unwrapped optional buffer (`arr[i]` of a `Buffer[]`) reads its properties as an array.
                 let obj_ty = match obj_ty {
                     HirType::Bytes => HirType::Array(Box::new(HirType::F64)),
+                    // A back-edge type (a chained native method returning its own receiver) reads as the layout it names.
+                    HirType::Recursive(_) => obj_ty.expand(),
                     other => other,
                 };
                 // Raw catch-bound strings can carry the legacy
