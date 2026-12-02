@@ -414,21 +414,30 @@ pub fn update_recursive_layout(key: &str, f: impl FnOnce(&mut HirType)) -> bool 
 
 /// The key of the registered recursive layout equal to `ty` (the whole object type).
 pub fn recursive_key_for_layout(ty: &HirType) -> Option<Symbol> {
-    // Snapshot: `same_modulo_recursive` expands back-edges, which takes this same lock.
-    let layouts: Vec<(Symbol, HirType)> = RECURSIVE_LAYOUTS
+    let HirType::Object(fields) = ty else {
+        return None;
+    };
+    // Snapshot of the candidates only (same field names): `same_modulo_recursive` expands back-edges,
+    // which takes this same lock, and cloning every registered layout at every use is costly.
+    let candidates: Vec<(Symbol, HirType)> = RECURSIVE_LAYOUTS
         .get_or_init(Default::default)
         .lock()
         .unwrap()
         .iter()
+        .filter(|(_, layout)| {
+            matches!(layout, HirType::Object(layout_fields)
+                if layout_fields.len() == fields.len()
+                    && layout_fields.iter().zip(fields).all(|((a, _), (b, _))| a == b))
+        })
         .map(|(key, layout)| (key.clone(), layout.clone()))
         .collect();
-    layouts
+    candidates
         .iter()
         .find(|(_, layout)| layout == ty)
         // The same layout unrolled a level or two (a method result typed with the object inline)
         // shares its helper instead of being unrolled again at every use.
         .or_else(|| {
-            layouts
+            candidates
                 .iter()
                 .find(|(_, layout)| layout.same_modulo_recursive(ty))
         })
