@@ -3045,6 +3045,7 @@ impl<'a> FnLowerer<'a> {
                         ("listen", 2) => "__thaw_listenWithCallback",
                         ("listen", 3) => "__thaw_listenWithHostCallback",
                         ("close", 1) => "__thaw_closeWithCallback",
+                        ("setTimeout", 2) => "__thaw_setTimeoutWithCallback",
                         ("on", 2)
                             if matches!(
                                 call.args.first().map(|arg| arg.expr.as_ref()),
