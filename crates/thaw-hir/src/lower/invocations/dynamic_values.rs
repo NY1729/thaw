@@ -514,7 +514,15 @@ impl<'a> FnLowerer<'a> {
             self.infer_member_receiver_type(receiver_expr),
             Some(HirType::NonArrowReceiver(_))
         );
-        let mut receiver = self.lower_expr_with_expected_type(receiver_expr, Some(&HirType::JsValue))?;
+        // A typed byte buffer called by a run-time name is held dynamically: the `any` view aliases its store.
+        let bytes_receiver = property == "<computed>"
+            && self.peek_type_without_lowering(receiver_expr).is_some_and(|ty| ty.is_bytes());
+        let mut receiver = if bytes_receiver {
+            let bytes = self.lower_expr(receiver_expr)?;
+            self.coerce_to_declared(&HirType::Json, bytes)?
+        } else {
+            self.lower_expr_with_expected_type(receiver_expr, Some(&HirType::JsValue))?
+        };
         if let HirType::NonArrowReceiver(inner) = self.infer_expr_type(&receiver)? {
             receiver = HirExpr::NonArrowThis {
                 payload: Box::new(receiver),
@@ -534,6 +542,33 @@ impl<'a> FnLowerer<'a> {
                     Box::new(HirExpr::Var("retainDynamicJson".into())),
                     vec![HirExpr::Var(name)],
                 )
+            } else if property == "<computed>" {
+                // A run-time method name: a plain decoded value (a Buffer's bytes view, a string) is lifted
+                // into a live value so the named method runs on it; a live wrapper yields its own handle.
+                let name = format!("__thaw_computed_json_receiver_{}", self.next_binding);
+                let handle_name = format!("__thaw_computed_json_handle_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(name.clone(), HirType::Json);
+                self.scope.insert(handle_name.clone(), HirType::I64);
+                let json = HirExpr::Var(name.clone());
+                let live = HirExpr::Conditional(
+                    Box::new(HirExpr::BinOp(
+                        BinOp::EqEqEq,
+                        Box::new(HirExpr::Var(handle_name.clone())),
+                        Box::new(HirExpr::Lit(HirLit::I64(0))),
+                    )),
+                    Box::new(HirExpr::Call(Box::new(HirExpr::Var("retainDynamicJson".into())), vec![json.clone()])),
+                    Box::new(HirExpr::JsonAsNative(Box::new(json.clone()), HirType::JsValue)),
+                    HirType::JsValue,
+                );
+                let borrowed = HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_json_borrowed_handle_id".into())),
+                    vec![json],
+                );
+                self.wrap_call_argument_bindings(
+                    live,
+                    &[(name, HirType::Json, receiver), (handle_name, HirType::I64, borrowed)],
+                )?
             } else {
                 self.coerce_to_declared(&HirType::JsValue, receiver)?
             }
