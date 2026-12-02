@@ -1,0 +1,5 @@
+{
+  "name": "URL and URLSearchParams expose Symbol.toStringTag",
+  "expect": "matched",
+  "source": "function main(): void {\n  const sp = new URLSearchParams('a=1');\n  const url = new URL('http://example.org/');\n  console.log(sp[Symbol.toStringTag]);\n  console.log(url[Symbol.toStringTag]);\n  console.log(Object.prototype.toString.call(sp.keys()));\n}\n"
+}
