@@ -2,8 +2,7 @@
 //! date "isoY,isoM,isoD,calendar", date-time "isoY,isoM,isoD,h,mi,s,ms,us,ns,calendar". `""` is an absent field.
 
 use super::{
-    difference, dur_from, dur_str, int, range, rounding, terr, to_string_opts,
-    with_provider, Res,
+    difference, dur_from, dur_str, int, range, rounding, terr, to_string_opts, with_provider, Res,
 };
 use std::str::FromStr;
 use temporal_rs::fields::CalendarFields;
