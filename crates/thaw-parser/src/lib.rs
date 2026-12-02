@@ -6,6 +6,7 @@ use swc_common::errors::Handler;
 use swc_common::sync::Lrc;
 use swc_common::{FileName, SourceMap, Span, Spanned};
 use swc_ecma_ast::{Module, ModuleItem};
+pub mod using;
 use swc_ecma_parser::{lexer::Lexer, Context, EsSyntax, Parser, StringInput, Syntax, TsSyntax};
 
 pub use swc_common as common;
@@ -214,6 +215,13 @@ pub fn parse_javascript_with_source_map(source: &str) -> Result<(Module, Lrc<Sou
     parse_javascript_with_source_map_named(source, FileName::Custom("input.js".into()))
 }
 
+fn es_syntax() -> EsSyntax {
+    EsSyntax {
+        explicit_resource_management: true,
+        ..Default::default()
+    }
+}
+
 /// Parse JavaScript while retaining its real or synthetic source name.
 pub fn parse_javascript_with_source_map_named(
     source: &str,
@@ -223,7 +231,7 @@ pub fn parse_javascript_with_source_map_named(
     let handler = Handler::with_emitter_writer(Box::new(std::io::stderr()), Some(cm.clone()));
     let fm = cm.new_source_file(Lrc::new(filename), source.to_string());
 
-    let syntax = Syntax::Es(EsSyntax::default());
+    let syntax = Syntax::Es(es_syntax());
     let lexer = Lexer::new(syntax, Default::default(), StringInput::from(&*fm), None);
     let mut parser = Parser::new_from(lexer);
 
@@ -238,6 +246,8 @@ pub fn parse_javascript_with_source_map_named(
         }
         return Err("failed to parse JavaScript source".into());
     }
+    let mut module = module;
+    using::lower_using(source, &mut module);
     Ok((module, cm))
 }
 
@@ -290,7 +300,7 @@ pub fn parse_javascript_module_located(
         source.to_string(),
     );
     let lexer = Lexer::new(
-        Syntax::Es(EsSyntax::default()),
+        Syntax::Es(es_syntax()),
         Default::default(),
         StringInput::from(&*fm),
         None,
@@ -309,7 +319,11 @@ pub fn parse_javascript_module_located(
         at
     })?;
     match parser.take_errors().first() {
-        None => Ok((module, cm)),
+        None => {
+            let mut module = module;
+            using::lower_using(source, &mut module);
+            Ok((module, cm))
+        }
         Some(err) => Err(failure(&cm, err.span(), err.kind().msg().into_owned())),
     }
 }
@@ -334,7 +348,7 @@ pub fn parse_javascript_eval_located(
         source.to_string(),
     );
     let lexer = Lexer::new(
-        Syntax::Es(EsSyntax::default()),
+        Syntax::Es(es_syntax()),
         Default::default(),
         StringInput::from(&*fm),
         None,
@@ -362,11 +376,27 @@ pub fn parse_javascript_eval_located(
         at
     })?;
     match parser.take_errors().first() {
-        None => Ok(Module {
-            span: script.span,
-            body: script.body.into_iter().map(ModuleItem::Stmt).collect(),
-            shebang: script.shebang,
-        }),
+        None => {
+            let mut module = Module {
+                span: script.span,
+                body: script.body.into_iter().map(ModuleItem::Stmt).collect(),
+                shebang: script.shebang,
+            };
+            if module.body.iter().any(|i| {
+                matches!(
+                    i,
+                    ModuleItem::Stmt(swc_ecma_ast::Stmt::Decl(swc_ecma_ast::Decl::Using(_)))
+                )
+            }) {
+                return Err(failure(
+                    &cm,
+                    module.span,
+                    "using declarations are not allowed at the top level of a script".into(),
+                ));
+            }
+            using::lower_using(source, &mut module);
+            Ok(module)
+        }
         Some(err) => Err(failure(&cm, err.span(), err.kind().msg().into_owned())),
     }
 }

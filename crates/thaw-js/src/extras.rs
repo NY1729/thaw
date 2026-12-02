@@ -1777,6 +1777,42 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     function combine(failure, error) {
       return failure.has ? { has: true, error: new SuppressedErrorCtor(error, failure.error) } : { has: true, error: error };
     }
+    // The helpers the parser's lowering of `using` / `await using` calls (see thaw-parser `using.rs`): a stack is a
+    // plain array of records, `has`/`err` hold the completion's pending error.
+    function hidden(name, f) { Object.defineProperty(globalThis, name, { value: f, writable: true, enumerable: false, configurable: true }); }
+    function usingFail(failure, error) { failure.has = true; failure.error = error; }
+    hidden('__thaw_using_fail', function (stack, e) { stack.has = true; stack.error = e; });
+    hidden('__thaw_using_add', function (stack, v, isAwait) {
+      if (v === null || v === undefined) { if (isAwait) stack.push({ v: undefined, m: undefined, a: true }); return v; }
+      if (!isObject(v)) throw new TypeError('A using declaration needs an object, null or undefined');
+      var m = isAwait ? v[Symbol.asyncDispose] : v[Symbol.dispose], awaitIt = isAwait;
+      if (isAwait && (m === undefined || m === null)) { m = v[Symbol.dispose]; awaitIt = false; }
+      if (typeof m !== 'function') throw new TypeError('The value of a using declaration has no ' + (isAwait ? '@@asyncDispose or ' : '') + '@@dispose method');
+      stack.push({ v: v, m: m, a: awaitIt });
+      return v;
+    });
+    function usingErr(stack, d) {
+      var f = combine({ has: !!stack.has, error: stack.error }, d);
+      stack.has = true; stack.error = f.error;
+    }
+    hidden('__thaw_using_end', function (stack) {
+      for (var i = stack.length - 1; i >= 0; i--) {
+        var r = stack[i];
+        if (r.m === undefined) continue;
+        try { Reflect.apply(r.m, r.v, []); } catch (d) { usingErr(stack, d); }
+      }
+      if (stack.has) throw stack.error;
+    });
+    hidden('__thaw_using_end_async', async function (stack) {
+      var awaited = false;
+      for (var i = stack.length - 1; i >= 0; i--) {
+        var r = stack[i];
+        if (r.m === undefined) { if (!awaited) { awaited = true; await undefined; } continue; }
+        try { var x = Reflect.apply(r.m, r.v, []); if (r.a) { awaited = true; await x; } } catch (d) { usingErr(stack, d); }
+      }
+      if (stack.has) throw stack.error;
+    });
+
     function stackClass(name, isAsync) {
       var states = new WeakMap();
       function state(self) {
