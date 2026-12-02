@@ -929,7 +929,7 @@ impl<'a> FnLowerer<'a> {
                     // comma-joining. `infer_expr_type` normalizes `Bytes`
                     // away, so ask for the raw receiver type.
                     let receiver_is_bytes =
-                        self.infer_expr_type_inner(&receiver)? == HirType::Bytes;
+                        self.infer_expr_type_inner(&receiver)?.is_bytes();
                     let mut receiver_type = self.infer_expr_type(&receiver)?;
                     if receiver_type == HirType::Json && property.sym == *"slice" {
                         // String branch on the run-time string value; a Buffer-shaped value
@@ -1741,7 +1741,7 @@ impl<'a> FnLowerer<'a> {
                     // array does. (A numeric needle stays on the array
                     // path -- it's already an element match.)
                     if matches!(property.sym.as_ref(), "indexOf" | "includes" | "lastIndexOf")
-                        && self.infer_expr_type_inner(&receiver)? == HirType::Bytes
+                        && self.infer_expr_type_inner(&receiver)?.is_bytes()
                     {
                         return self.lower_native_bytes_search(
                             receiver,

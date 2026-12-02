@@ -170,9 +170,9 @@ impl<'a> FnLowerer<'a> {
     /// `receiver().set(..)` is lowered (purely, then discarded) and its un-erased type read.
     fn receiver_is_bytes(&mut self, expr: &Expr) -> bool {
         match self.peek_type_without_lowering(expr) {
-            Some(ty) => ty == HirType::Bytes,
+            Some(ty) => ty.is_bytes(),
             None => self.lower_expr(expr).is_ok_and(|value| {
-                self.infer_expr_type_inner(&value).is_ok_and(|ty| ty == HirType::Bytes)
+                self.infer_expr_type_inner(&value).is_ok_and(|ty| ty.is_bytes())
             }),
         }
     }

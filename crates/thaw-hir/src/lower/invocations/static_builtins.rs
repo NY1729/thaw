@@ -3076,7 +3076,7 @@ impl<'a> FnLowerer<'a> {
                             self.scope.insert(name.clone(), ty.clone());
                             bindings.push((name, ty.clone(), value));
                             return self.wrap_call_argument_bindings(
-                                HirExpr::Lit(HirLit::Bool(ty == HirType::Bytes)),
+                                HirExpr::Lit(HirLit::Bool(ty.is_bytes())),
                                 &bindings,
                             );
                         }
@@ -3340,7 +3340,7 @@ impl<'a> FnLowerer<'a> {
                             return self.wrap_call_argument_bindings(body, &bindings);
                         }
                         if matches!(&source_type, HirType::Array(elem) if **elem == HirType::F64) {
-                            if self.infer_expr_type_inner(&source)? == HirType::Bytes {
+                            if self.infer_expr_type_inner(&source)?.is_bytes() {
                                 // `Buffer.from(arrayBuffer, byteOffset?, length?)` shares the
                                 // `ArrayBuffer`'s memory; `Buffer.from(buffer)` copies.
                                 let mut operands = vec![source];
@@ -3424,7 +3424,7 @@ impl<'a> FnLowerer<'a> {
                                 "`Uint8Array.from` expects an array source, got {source_type:?}"
                             ));
                         }
-                        let intrinsic = if self.infer_expr_type_inner(source)? == HirType::Bytes {
+                        let intrinsic = if self.infer_expr_type_inner(source)?.is_bytes() {
                             "__thaw_bytes_clone"
                         } else {
                             "__thaw_bytes_from_array"
@@ -4870,7 +4870,7 @@ impl<'a> FnLowerer<'a> {
                         };
                         let value = self.lower_primitive_array_operand(value.clone())?;
                         // A `Buffer` / `Uint8Array` is not an Array.
-                        if self.infer_expr_type_inner(&value)? == HirType::Bytes {
+                        if self.infer_expr_type_inner(&value)?.is_bytes() {
                             return self.wrap_call_argument_bindings(
                                 HirExpr::EvalThen(
                                     Box::new(value),

@@ -709,7 +709,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .builder
             .build_call(
                 self.module
-                    .get_function(if *ty == HirType::Bytes {
+                    .get_function(if ty.is_bytes() {
                         "thaw_json_buffer_inspect"
                     } else {
                         "thaw_json_console_string"

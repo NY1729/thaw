@@ -125,7 +125,7 @@ impl<'a> FnLowerer<'a> {
                     // with `Map`, so dispatch on the receiver type first.
                     // `infer_expr_type` normalizes `Bytes` away, so use
                     // the un-normalized inference for this check.
-                    if self.infer_expr_type_inner(&receiver)? == HirType::Bytes {
+                    if self.infer_expr_type_inner(&receiver)?.is_bytes() {
                         return self.lower_native_bytes_set(receiver, call);
                     }
                     // Dynamic Map values share their underlying object, so the
