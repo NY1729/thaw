@@ -1,6 +1,6 @@
 use crate::json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -4323,11 +4323,32 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+const HUSK_GRACE: Duration = Duration::from_secs(30);
+
+thread_local! {
+    static HUSK_BORN: RefCell<HashMap<usize, Instant>> = RefCell::new(HashMap::new());
+}
+
 fn drain_pending_context_frees() {
     deliver_pending_response_events();
     let stale = PENDING_CONTEXT_FREE.with(|list| std::mem::take(&mut *list.borrow_mut()));
     for context in stale {
-        if unsafe { (*context).delivery_depth } == 0 {
+        // A handler may still call `res.*` from a later timer: an abandoned context stays a husk for a grace period.
+        // ponytail: 30 s grace, then freed; a callback older than that would read freed memory.
+        let young = HUSK_BORN.with(|born| {
+            let mut born = born.borrow_mut();
+            match born.get(&(context as usize)) {
+                Some(at) if at.elapsed() < HUSK_GRACE => true,
+                Some(_) => {
+                    born.remove(&(context as usize));
+                    false
+                }
+                None => false,
+            }
+        });
+        if young {
+            PENDING_CONTEXT_FREE.with(|list| list.borrow_mut().push(context));
+        } else if unsafe { (*context).delivery_depth } == 0 {
             unsafe { drop(Box::from_raw(context)) };
         } else {
             PENDING_CONTEXT_FREE.with(|list| list.borrow_mut().push(context));
@@ -4384,6 +4405,10 @@ fn finish_connection(connection: &mut ConnectionState) {
             (*connection.response_ctx).connection = std::ptr::null_mut();
             (*connection.response_ctx).abandoned = true;
         }
+        HUSK_BORN.with(|born| {
+            born.borrow_mut()
+                .insert(connection.response_ctx as usize, Instant::now())
+        });
         PENDING_CONTEXT_FREE.with(|list| list.borrow_mut().push(connection.response_ctx));
         connection.response_ctx = std::ptr::null_mut();
     }
@@ -6079,6 +6104,8 @@ mod tests {
             }
             assert_eq!(server.connections.load(Ordering::Acquire), 0);
         }
+        // this test checks reclamation, not the husk grace period
+        HUSK_BORN.with(|born| born.borrow_mut().clear());
         drain_pending_context_frees();
         assert!(probe.response_ended.load(Ordering::Acquire));
         assert!(probe.listener_retained.load(Ordering::Acquire));
