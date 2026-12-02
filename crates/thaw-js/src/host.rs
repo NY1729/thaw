@@ -6254,6 +6254,8 @@ fn call_compiled_graph(
     let mut items = vec![this.clone()];
     if has_rest && params > 0 {
         items.extend(args.iter().take(params - 1).cloned());
+        // fewer arguments than fixed parameters: the missing ones read as `undefined`, the rest array stays last
+        items.resize(params, Value::Undefined);
         let rest = args.get(params - 1..).unwrap_or(&[]).to_vec();
         items.push(it.array(rest));
     } else {
