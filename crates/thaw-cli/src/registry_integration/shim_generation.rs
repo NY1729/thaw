@@ -480,6 +480,21 @@ fn generate_registry_shims_pass(
                 ty: thaw_bridge::DtsType::Native(thaw_hir::HirType::JsValue),
             });
         }
+        // `import fs from 'node:fs'` used as a value is the module's own `module.exports` (mutable, as in Node),
+        // served under `default` (an unknown member of a CJS root resolves to the root).
+        if path_builtin.is_none()
+            && name.starts_with("node:")
+            && thaw_js_routed.contains(name)
+            && !values.iter().any(|value| value.name == "default")
+            && thaw_js_default_import_locals(name, mention_source)
+                .iter()
+                .any(|local| thaw_js_binding_needs_handle(&functions, mention_source, local, true))
+        {
+            values.push(thaw_bridge::DtsValue {
+                name: "default".into(),
+                ty: thaw_bridge::DtsType::Native(thaw_hir::HirType::JsValue),
+            });
+        }
         if let Some(builtin) = path_builtin {
             let root_bundle = if builtin == "node:path" {
                 package.bundle_js.clone()
