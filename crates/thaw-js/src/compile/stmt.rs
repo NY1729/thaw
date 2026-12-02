@@ -494,7 +494,7 @@ fn for_of_loop(right: Ex, bind: pat::Bind, body: St) -> St {
         loop {
             bx(it.check_deadline())?;
             let result = bx(it.call(&next, &iterator, &[]))?;
-            if !matches!(result, Value::Object(_)) {
+            if !matches!(result, Value::Object(_)) || crate::is_symbol_object(&result) {
                 return bx(it.throw_error("TypeError", "Iterator result is not an object"));
             }
             if bx(it.get(&result, "done"))?.truthy() {

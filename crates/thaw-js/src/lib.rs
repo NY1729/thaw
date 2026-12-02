@@ -4670,7 +4670,7 @@ impl Interp {
                 return Err(e);
             }
         };
-        if !matches!(r, Value::Object(_)) {
+        if !matches!(r, Value::Object(_)) || is_symbol_object(&r) {
             *done = true;
             return self.throw_error("TypeError", "Iterator result is not an object");
         }
@@ -4708,7 +4708,7 @@ impl Interp {
             Ok(r) => r,
             Err(e) => return if completion_is_throw { Ok(()) } else { Err(e) },
         };
-        if !completion_is_throw && !matches!(r, Value::Object(_)) {
+        if !completion_is_throw && (!matches!(r, Value::Object(_)) || is_symbol_object(&r)) {
             return self.throw_error("TypeError", "Iterator result is not an object");
         }
         Ok(())
@@ -5814,10 +5814,13 @@ impl Interp {
     pub(crate) fn for_in_keys(&mut self, target: &Value) -> Vec<Rc<str>> {
         let mut keys = self.own_keys(target);
         if let Value::Object(o) = target {
+            // a name an object on the chain owns (enumerable or not) shadows the same name further up
+            let mut seen: std::collections::HashSet<Rc<str>> = keys.iter().cloned().collect();
+            seen.extend(o.raw_props.borrow().iter().map(|p| p.key.clone()));
             let mut cur = o.proto.borrow().clone();
             while let Some(c) = cur {
-                for p in c.raw_props.borrow().iter().filter(|p| p.enumerable) {
-                    if !keys.contains(&p.key) {
+                for p in c.raw_props.borrow().iter() {
+                    if seen.insert(p.key.clone()) && p.enumerable {
                         keys.push(p.key.clone());
                     }
                 }
@@ -6020,7 +6023,7 @@ impl Interp {
                 loop {
                     self.check_deadline()?;
                     let result = self.call(&next, &iterator, &[])?;
-                    if !matches!(result, Value::Object(_)) {
+                    if !matches!(result, Value::Object(_)) || is_symbol_object(&result) {
                         return self.throw_error("TypeError", "Iterator result is not an object");
                     }
                     if self.get(&result, "done")?.truthy() {
@@ -7536,7 +7539,7 @@ fn closure_name_or_length(def: &FuncDef, key: &str) -> Value {
         Value::Number(
             def.params
                 .iter()
-                .take_while(|p| matches!(p, a::Pat::Ident(_)))
+                .take_while(|p| !matches!(p, a::Pat::Assign(_) | a::Pat::Rest(_)))
                 .count() as f64,
         )
     }
