@@ -4348,6 +4348,28 @@ fn live_handle_tags_are_read_at_runtime() {
     assert!(source.contains("getDynamicProperty") && source.contains("@@toStringTag"), "{source}");
 }
 
+/// `buf[name](..)` with a run-time name on a byte buffer (typed or `any`) is a live call on a handle lifted from
+/// the buffer's view (`retainDynamicJson`), not a call on a borrowed handle that a plain value does not have.
+#[test]
+fn computed_name_call_on_a_buffer_lifts_it_to_a_live_receiver() {
+    for receiver in ["const b = Buffer.from('ab');", "const b: any = Buffer.from('ab');"] {
+        let program = lower(&format!(
+            r#"
+            function main(): void {{
+                {receiver}
+                const names = ['toString'];
+                console.log(b[names[0]]('hex'));
+            }}
+        "#
+        ));
+        let source = format!("{:?}", program.functions);
+        assert!(
+            source.contains("retainDynamicJson") && source.contains("__thaw_json_borrowed_handle_id"),
+            "{receiver}\n{source}"
+        );
+    }
+}
+
 /// A void call handed to a dynamic (`any`/`unknown`/JsValue) slot evaluates the call and
 /// yields the dynamic `undefined`, in every slot `coerce_to_declared` serves: return,
 /// `const` annotation, argument and expression-bodied arrow.
