@@ -9,16 +9,18 @@ A test is the upstream file, mechanically rewritten from CommonJS to ESM (`const
 `import x from 'm'`, `require('../common')` -> the shim in shim/), run as WORK/test/parallel/<name>.js.
 Output: one JSON line per test {path,status,message,node}; status is pass|build-fail|runtime-fail|crash|timeout.
 """
-import sys, os, re, json, subprocess, shutil, hashlib, time, argparse, resource
+import glob, sys, os, re, json, subprocess, shutil, hashlib, time, argparse, resource
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHIM = os.path.join(HERE, 'shim')
+GATE = os.path.join(HERE, 'gate')  # Node-faithful overlay used only by `select` (see README)
 SHIM_NAMES = {'expectsError', 'getArrayBufferViews', 'getBufferSources', 'hasIntl', 'hasCrypto', 'invalidArgTypeHelper',
               'isDebug', 'isLinux', 'isMacOS', 'isWindows', 'mustCall', 'mustCallAtLeast', 'mustNotCall', 'mustSucceed',
               'PIPE', 'platformTimeout', 'printSkipMessage', 'skip', 'isFreeBSD', 'isOpenBSD', 'isSunOS', 'isAIX',
-              'isIBMi', 'isASan', 'hasIPv6', 'localhostIPv4'}
-SHIM_MODS = {'../common': 'index.ts', '../common/countdown': 'countdown.ts', '../common/fixtures': 'fixtures.ts'}
+              'isIBMi', 'isASan', 'hasIPv6', 'localhostIPv4', 'expectWarning', 'skipIf32Bits', 'allowGlobals'}
+SHIM_MODS = {'../common': 'index.ts', '../common/countdown': 'countdown.ts', '../common/fixtures': 'fixtures.ts',
+             '../common/tmpdir': 'tmpdir.ts'}
 NODE_TIMEOUT, BUILD_TIMEOUT, RUN_TIMEOUT = 30, 600, 30
 RLIMIT_AS = 8 << 30
 
@@ -33,15 +35,22 @@ STATIC = [
     ('node:test-runner', r"require\(\s*['\"]node:test['\"]|from\s+['\"]node:test['\"]"),
     ('cjs-only-api', r"module\.exports|\bexports\.|require\.main|require\.resolve|require\.cache|require\.extensions|\bmodule\.(?:filename|paths|parent|children|require)"),
     ('process-global-mutation', r"process\.(chdir|setuid|setgid|umask|kill|abort|reallyExit|emitWarning|setUncaughtExceptionCaptureCallback)|--abort|process\.stdin|process\.stdout\.(fd|isTTY)"),
-    ('external-network', r"https?://(?!localhost|127\.0\.0\.1|\[::1\]|example\.(com|org)|test)[A-Za-z0-9.-]+\.[a-z]{2,}|common\.hasMultiLocalhost|internet"),
-    ('wpt-or-snapshot-harness', r"common/wpt|assertSnapshot|common/(?!countdown|fixtures|index)"),
+    ('external-network', r"https?://(?!localhost|127\.0\.0\.1|\[::1\]|example\.(com|org)|test)[A-Za-z0-9.-]+\.[a-z]{2,}|common\.hasMultiLocalhost|\binternet\b"),
+    ('wpt-or-snapshot-harness', r"common/wpt|assertSnapshot|common/(?!countdown|fixtures|index|tmpdir)"),
 ]
 
 
+# `// ...` line comments and block comments that start a line: a `// https://github.com/...` link or prose naming
+# child_process is not a use. `://` and `//` inside strings survive (the lookbehind) so real URLs are still seen.
+COMMENT = re.compile(r"(?m)^[ \t]*/\*.*?\*/|(?<![:\w'\"`])//[^\n]*", re.S)
+
+
 def static_reason(src):
+    code = COMMENT.sub('', src)
     for why, rx in STATIC:
-        if re.search(rx, src, re.M):
+        if re.search(rx, src if why == 'flags-comment' else code, re.M):
             return why
+    src = code
     props = set(re.findall(r'\bcommon\.([A-Za-z_]\w*)', src))
     for m in re.finditer(r'(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\(\s*[\'"]\.\./common[\'"]\s*\)', src):
         for part in m.group(1).split(','):
@@ -56,6 +65,7 @@ def static_reason(src):
 
 IMP_DEF = re.compile(r"^(const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*(['\"])([^'\"]+)\3\s*\)\s*;?[ \t]*$", re.M)
 IMP_DES = re.compile(r"^(?:const|let|var)\s*\{([^{}=]*)\}\s*=\s*require\(\s*(['\"])([^'\"]+)\2\s*\)\s*;?[ \t]*$", re.M)
+IMP_INLINE = re.compile(r"\brequire\(\s*(['\"])([^'\"]+)\1\s*\)(?=\s*[.\[(])")
 IMP_BARE = re.compile(r"^require\(\s*(['\"])([^'\"]+)\1\s*\)\s*;?[ \t]*$", re.M)
 
 
@@ -81,6 +91,23 @@ def transform(src):
         return f"import {{ {', '.join(names)} }} from '{mod(m.group(3))}';"
     src = IMP_DES.sub(des, src)
     src = IMP_BARE.sub(lambda m: f"import '{mod(m.group(2))}';", src)
+    # `require('m').X` / `const X = require('m').Y;` / `require('m').f(...)` on an unindented line: hoist the module
+    # as a default import (a builtin or shim module is a singleton, so the hoist is faithful); the Node gate re-checks.
+    hoisted = {}
+
+    def inline(line):
+        if not line or line[0] in ' \t':
+            return line
+
+        def one(m):
+            mod_ = mod(m.group(2))
+            v = hoisted.setdefault(mod_, f'__req{len(hoisted)}')
+            return v
+        return IMP_INLINE.sub(one, line)
+    lines = [inline(l) for l in src.split('\n')]
+    if hoisted:
+        src = '\n'.join(lines)
+        src = ''.join(f"import {v} from '{m_}';" for m_, v in hoisted.items()) + src
     head = ''
     if re.search(r'\b__filename\b|\b__dirname\b', src):
         head = ("import { fileURLToPath as __fu } from 'url';\nimport { dirname as __dn } from 'path';\n"
@@ -127,9 +154,26 @@ def list_tests(tree):
     return sorted(f for f in os.listdir(f'{tree}/test/parallel') if f.startswith('test-') and f.endswith('.js'))
 
 
+def setup_gate(work, tree):
+    # Node-only work dir: the same shim with the faithful upstream mustCall family overlaid (gate/), so that a test is
+    # judged on Node by its own contract and not by the AOT-shim limits (mustCall(), mustCall(n), `this`).
+    g = work + '-gate'
+    setup_work(g, tree)
+    shutil.copyfile(f'{SHIM}/index.ts', f'{g}/test/common/base.ts')
+    for f in os.listdir(GATE):
+        shutil.copyfile(f'{GATE}/{f}', f'{g}/test/common/{f}')
+    return g
+
+
+def clean_tmp(work):  # shim/tmpdir.ts dirs (test/.tmp.<pid>) of finished tests
+    for d in glob.glob(f'{work}/test/.tmp.*'):
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def cmd_select(a):
     tree, work = a.tree, a.work
     setup_work(work, tree)
+    gate = setup_gate(work, tree)
     names = [n for n in list_tests(tree) if not a.prefix or n.startswith(tuple(a.prefix.split(',')))]
 
     def one(n):
@@ -149,13 +193,15 @@ def cmd_select(a):
             if 'Skipped' in o and '1..0' in o:
                 return n, 'self-skip'
         open(f'{work}/test/parallel/{n}', 'w', encoding='utf-8').write(out)
+        open(f'{gate}/test/parallel/{n}', 'w', encoding='utf-8').write(out)
         for _ in range(2):
-            rc, o = node_run(f'test/parallel/{n}', work)
+            rc, o = node_run(f'test/parallel/{n}', gate)
             if rc != 0:
                 return n, 'node-transformed:fails'
         return n, None
     with ThreadPoolExecutor(a.jobs) as ex:
         res = list(ex.map(one, names))
+    clean_tmp(gate)
     elig = [n for n, w in res if w is None]
     skip = [(n, w) for n, w in res if w]
     counts = {}
@@ -242,6 +288,8 @@ def cmd_run(a):
         elig = [n for n in elig if n in want]
     if a.prefix:
         elig = [n for n in elig if n.startswith(tuple(a.prefix.split(',')))]
+    if a.not_prefix:
+        elig = [n for n in elig if not n.startswith(tuple(a.not_prefix.split(',')))]
     done = set()
     if os.path.exists(a.out):
         for l in open(a.out):
@@ -265,6 +313,7 @@ def cmd_run(a):
             out.flush()
             if i % 50 == 0:
                 print(f'{i}/{len(todo)} {(time.time() - t0) / 60:.1f}min', file=sys.stderr, flush=True)
+    clean_tmp(work)
     print(f'finished {len(todo)} tests in {(time.time() - t0) / 60:.1f}min', file=sys.stderr, flush=True)
 
 
@@ -277,6 +326,7 @@ def main():
     ap.add_argument('--cache', default=os.environ.get('NODE_TESTS_CACHE', os.path.expanduser('~/.cache/thaw-node-tests')))
     ap.add_argument('--out')
     ap.add_argument('--prefix', default='')
+    ap.add_argument('--not-prefix', default='')  # shard `rest`: everything no other shard claims
     ap.add_argument('--files')
     ap.add_argument('--jobs', type=int, default=2)
     a = ap.parse_args()
