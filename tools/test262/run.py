@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOTS = ['test/built-ins', 'test/language', 'test/annexB']  # staging and intl402 are out of scope
 TIMEOUT = 20            # seconds per engine run
 RLIMIT_AS = 2 << 30     # address-space cap per engine run
-SKIP = {'Atomics.waitAsync', 'resizable-arraybuffer', 'ShadowRealm', 'Intl', 'cross-realm', 'IsHTMLDDA',
+SKIP = {'Atomics.waitAsync', 'resizable-arraybuffer', 'Temporal', 'ShadowRealm', 'Intl', 'cross-realm', 'IsHTMLDDA',
         'agent', 'SharedArrayBuffer', 'Atomics', 'tail-call-optimization', 'FinalizationRegistry', 'WeakRef',
         'async-iteration-x', 'host-gc-required', 'import-attributes', 'source-phase-imports', 'json-modules',
         'Intl.DurationFormat'}
@@ -64,11 +64,10 @@ def run(p, eng, tmp):
     rel = os.path.relpath(p, T)
     if 'module' in fl:
         return dict(path=rel, status='skip', message='skip:module')
+    temporal_runs = rel.startswith('test/built-ins/Temporal/') and not rel.startswith(SKIP_TEMPORAL)
     for f in ft:
-        if f in SKIP:
+        if f in SKIP and not (f == 'Temporal' and temporal_runs):
             return dict(path=rel, status='skip', message='skip:feature:' + f)
-    if 'Temporal' in ft and (rel.startswith(SKIP_TEMPORAL) or not rel.startswith('test/built-ins/Temporal/')):
-        return dict(path=rel, status='skip', message='skip:feature:Temporal')
     for s in SKIP_SRC:
         if s in src:
             return dict(path=rel, status='skip', message='skip:src:' + s)
