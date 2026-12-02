@@ -3873,6 +3873,27 @@ impl Interp {
                 frame.declare("arguments", self.array(args.to_vec()), true);
             }
         }
+        // a parameter list with an initializer: every parameter name is in its TDZ until its own turn, so a
+        // default value that reads a later (or its own) parameter throws instead of finding an outer binding
+        if def.params.iter().any(|p| matches!(p, a::Pat::Assign(_))) {
+            let mut names = Names(Vec::new());
+            for p in &def.params {
+                p.visit_with(&mut names);
+            }
+            let mut vars = frame.vars.borrow_mut();
+            for n in names.0 {
+                frame.mask.set(frame.mask.get() | name_bit(&n));
+                vars.insert(
+                    n.as_str().into(),
+                    Binding {
+                        value: Value::Hole,
+                        mutable: true,
+                        origin: Origin::Decl,
+                        redefined: false,
+                    },
+                );
+            }
+        }
         let mut in_params = false;
         for (i, p) in def.params.iter().enumerate() {
             if let Some(Some(name)) = def.param_names.get(i) {
@@ -6467,6 +6488,10 @@ impl Interp {
             };
         }
         match self.lookup_ident(scope, i) {
+            Some(Value::Hole) => self.throw_error(
+                "ReferenceError",
+                &format!("Cannot access '{}' before initialization", &*i.sym),
+            ),
             Some(v) => Ok(v),
             // the global object inherits from Object.prototype (`toString`, `hasOwnProperty`, ...)
             None => match find_in_chain(&self.object_proto, &i.sym) {
