@@ -604,13 +604,25 @@ pub fn normalize_top_level_destructuring(module: &Module) -> Result<Module, Stri
 fn constructor_function_uses_this(function: &swc_ecma_ast::Function) -> bool {
     struct Finder(bool);
     impl swc_ecma_visit::Visit for Finder {
-        // `this.x` (read or assignment target) is the constructor shape; a bare `this`
-        // (`typeof this`, `() => this`) does not make a function a constructor.
-        fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
-            if matches!(member.obj.as_ref(), Expr::This(_)) {
+        // `this.x = ...` (an assignment target) is the constructor shape; a bare `this`
+        // (`typeof this`, `() => this`) or only reading `this.x` / calling `this.m()` (a plain callback
+        // that is handed its receiver, like a `listen` callback using `this.address()`) does not make
+        // a function a constructor.
+        fn visit_assign_expr(&mut self, assign: &swc_ecma_ast::AssignExpr) {
+            if let swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Member(member)) =
+                &assign.left
+            {
+                if matches!(member.obj.as_ref(), Expr::This(_)) {
+                    self.0 = true;
+                }
+            }
+            assign.visit_children_with(self);
+        }
+        fn visit_update_expr(&mut self, update: &swc_ecma_ast::UpdateExpr) {
+            if matches!(update.arg.as_ref(), Expr::Member(member) if matches!(member.obj.as_ref(), Expr::This(_))) {
                 self.0 = true;
             }
-            member.visit_children_with(self);
+            update.visit_children_with(self);
         }
         // A nested (non-arrow) function has its own `this`; a `this` inside
         // it doesn't make the *enclosing* function a constructor. An arrow
