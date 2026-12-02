@@ -99,19 +99,68 @@ fn tls_client_config() -> Arc<ClientConfig> {
         .clone()
 }
 
+/// `socket(domain, SOCK_STREAM)` already non-blocking and close-on-exec. Apple has no `SOCK_NONBLOCK`/`SOCK_CLOEXEC`.
+#[cfg(not(target_vendor = "apple"))]
+unsafe fn socket_nonblock_cloexec(domain: libc::c_int) -> libc::c_int {
+    libc::socket(
+        domain,
+        libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        0,
+    )
+}
+
+#[cfg(target_vendor = "apple")]
+unsafe fn socket_nonblock_cloexec(domain: libc::c_int) -> libc::c_int {
+    let fd = libc::socket(domain, libc::SOCK_STREAM, 0);
+    if fd >= 0 {
+        set_nonblock_cloexec(fd);
+    }
+    fd
+}
+
+#[cfg(target_vendor = "apple")]
+unsafe fn set_nonblock_cloexec(fd: libc::c_int) {
+    libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    let on: libc::c_int = 1;
+    libc::setsockopt(
+        fd,
+        libc::SOL_SOCKET,
+        libc::SO_NOSIGPIPE,
+        (&on as *const libc::c_int).cast(),
+        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+    );
+}
+
+/// `socketpair(AF_UNIX, SOCK_STREAM)` already non-blocking and close-on-exec.
+unsafe fn socketpair_nonblock_cloexec(ends: *mut libc::c_int) -> libc::c_int {
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+            ends,
+        )
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let rc = libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, ends);
+        if rc == 0 {
+            set_nonblock_cloexec(*ends);
+            set_nonblock_cloexec(*ends.add(1));
+        }
+        rc
+    }
+}
+
 fn open_nonblocking_socket(address: SocketAddr) -> Result<RawFd, String> {
     let domain = if address.is_ipv4() {
         libc::AF_INET
     } else {
         libc::AF_INET6
     };
-    let fd = unsafe {
-        libc::socket(
-            domain,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
+    let fd = unsafe { socket_nonblock_cloexec(domain) };
     if fd < 0 {
         return Err(format!(
             "creating socket: {}",
@@ -127,6 +176,8 @@ fn open_nonblocking_socket(address: SocketAddr) -> Result<RawFd, String> {
                     s_addr: u32::from_ne_bytes(address.ip().octets()),
                 },
                 sin_zero: [0; 8],
+                #[cfg(target_vendor = "apple")]
+                sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
             };
             unsafe {
                 libc::connect(
@@ -145,6 +196,8 @@ fn open_nonblocking_socket(address: SocketAddr) -> Result<RawFd, String> {
                     s6_addr: address.ip().octets(),
                 },
                 sin6_scope_id: address.scope_id(),
+                #[cfg(target_vendor = "apple")]
+                sin6_len: std::mem::size_of::<libc::sockaddr_in6>() as u8,
             };
             unsafe {
                 libc::connect(
@@ -187,14 +240,7 @@ fn notify_dns_completion(write_fd: RawFd) -> std::io::Result<()> {
 
 fn start_dns_resolution(host: String, port: u16) -> Result<(RawFd, DnsResult), String> {
     let mut ends = [-1; 2];
-    if unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-            ends.as_mut_ptr(),
-        )
-    } != 0 {
+    if unsafe { socketpair_nonblock_cloexec(ends.as_mut_ptr()) } != 0 {
         return Err(format!(
             "creating DNS completion socket pair: {}",
             std::io::Error::last_os_error()

@@ -299,11 +299,14 @@ fn report_object(it: &mut Interp) -> Obj {
         put(&header, "trigger", Value::str("GetReport"));
         put(&header, "nodejsVersion", Value::str("v22.23.1"));
         // SAFETY: gnu_get_libc_version returns a static NUL-terminated string.
-        let glibc = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }
-            .to_string_lossy()
-            .into_owned();
-        put(&header, "glibcVersionRuntime", Value::str(&glibc));
-        put(&header, "glibcVersionCompiler", Value::str(&glibc));
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let glibc = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }
+                .to_string_lossy()
+                .into_owned();
+            put(&header, "glibcVersionRuntime", Value::str(&glibc));
+            put(&header, "glibcVersionCompiler", Value::str(&glibc));
+        }
         put(
             &header,
             "arch",
@@ -391,7 +394,8 @@ fn empty_array(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
 fn cpu_usage_of(it: &mut Interp, who: libc::c_int, previous: &Value) -> R<Value> {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(who, &mut ru) };
-    let micros = |t: libc::timeval| (t.tv_sec * 1_000_000 + t.tv_usec) as f64;
+    #[allow(clippy::unnecessary_cast)] // tv_usec is i32 on Apple
+    let micros = |t: libc::timeval| (t.tv_sec as i64 * 1_000_000 + t.tv_usec as i64) as f64;
     let (mut user, mut system) = (micros(ru.ru_utime), micros(ru.ru_stime));
     if let Value::Object(_) = previous {
         let before_user = it.get(previous, "user")?;
@@ -410,13 +414,19 @@ fn cpu_usage(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
 }
 
 fn thread_cpu_usage(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
-    cpu_usage_of(it, libc::RUSAGE_THREAD, &arg(a, 0))
+    // Apple has no RUSAGE_THREAD; fall back to process-wide usage.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let who = libc::RUSAGE_THREAD;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let who = libc::RUSAGE_SELF;
+    cpu_usage_of(it, who, &arg(a, 0))
 }
 
 fn resource_usage(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    let micros = |t: libc::timeval| (t.tv_sec * 1_000_000 + t.tv_usec) as f64;
+    #[allow(clippy::unnecessary_cast)] // tv_usec is i32 on Apple
+    let micros = |t: libc::timeval| (t.tv_sec as i64 * 1_000_000 + t.tv_usec as i64) as f64;
     let values = [
         micros(ru.ru_utime),
         micros(ru.ru_stime),
