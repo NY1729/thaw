@@ -4739,9 +4739,7 @@ impl Interp {
                 if !done {
                     let is_throw = matches!(e, Ctl::Throw(_));
                     // a `return()` completion's own failure replaces the original completion
-                    if let Err(e2) = self.iterator_close(&iter, is_throw) {
-                        return Err(e2);
-                    }
+                    self.iterator_close(&iter, is_throw)?;
                 }
                 Err(e)
             }
@@ -7023,7 +7021,7 @@ impl Interp {
                 self.get(&ov, &id.sym)
             }
             IdRef::Decl(s) => {
-                let v = s.vars.borrow().get(&*id.sym).map(|b| b.value.clone());
+                let v = s.vars.borrow().get(&id.sym).map(|b| b.value.clone());
                 match v {
                     Some(Value::Hole) => self.throw_error(
                         "ReferenceError",
@@ -7050,7 +7048,7 @@ impl Interp {
                 self.set_impl(&ov, &id.sym, value, strict)
             }
             IdRef::Decl(s) if !std::ptr::eq(&**s, &*self.global) => {
-                let outcome = s.vars.borrow_mut().get_mut(&*id.sym).map(|b| {
+                let outcome = s.vars.borrow_mut().get_mut(&id.sym).map(|b| {
                     if b.mutable && !matches!(b.value, Value::Hole) {
                         b.value = value.clone();
                         Some(true)

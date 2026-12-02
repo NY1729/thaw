@@ -189,7 +189,7 @@ fn fast_set(v: &Value, i: usize, x: f64) -> bool {
 #[inline(never)]
 fn read_slow(it: &mut Interp, base: &Value, key: Num2) -> CR<Value> {
     it.cstats.note_elem_slow();
-    let loc = to_loc(it, &base, key)?;
+    let loc = to_loc(it, base, key)?;
     get_at(it, base, &loc)
 }
 
