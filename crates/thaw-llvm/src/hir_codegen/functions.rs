@@ -493,8 +493,8 @@ impl<'ctx> HirCompiler<'ctx> {
                 &[
                     table.as_pointer_value().into(),
                     self.context.i64_type().const_int(entries.len() as u64, false).into(),
-                    bound(concat!("__start_", "thaw_user_fns")).into(),
-                    bound(concat!("__stop_", "thaw_user_fns")).into(),
+                    bound(STACK_FRAME_START).into(),
+                    bound(STACK_FRAME_END).into(),
                     file.as_pointer_value().into(),
                 ],
                 "register_stack_table",

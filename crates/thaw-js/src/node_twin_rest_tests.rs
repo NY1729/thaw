@@ -726,6 +726,7 @@ mod fs {
         }
     }
 
+    #[cfg(not(target_vendor = "apple"))] // statvfs counters are u32 on Apple
     #[test]
     fn twin_fs_statfs_record_preserves_large_counters_as_decimal_strings() {
         let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -1033,7 +1034,7 @@ mod net {
         assert_eq!(read(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
         assert_eq!(net_set_option("tcp", handle, "keepalive", true, 4500), "ok");
         assert_eq!(read(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
-        assert_eq!(read(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), 4);
+        assert_eq!(read(libc::IPPROTO_TCP, KEEPIDLE), 4);
         assert_eq!(net_set_option("tcp", handle, "keepalive", false, 0), "ok");
         assert_eq!(read(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
         assert_eq!(net_set_option("tcp", handle, "nodelay", true, 0), "ok");
@@ -1113,3 +1114,8 @@ mod cipher {
         );
     }
 }
+
+#[cfg(not(target_vendor = "apple"))]
+const KEEPIDLE: libc::c_int = libc::TCP_KEEPIDLE;
+#[cfg(target_vendor = "apple")]
+const KEEPIDLE: libc::c_int = libc::TCP_KEEPALIVE;

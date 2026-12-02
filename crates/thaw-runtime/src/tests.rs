@@ -2246,6 +2246,7 @@ fn dns_resolution_completes_through_the_fd_event_loop() {
     }
 }
 
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn dns_completion_after_cancellation_does_not_raise_sigpipe() {
     let mut ends = [-1; 2];

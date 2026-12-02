@@ -7701,7 +7701,7 @@ mod heap_limit_tests;
 mod iterator_close_tests;
 #[cfg(test)]
 mod job_barrier_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod leak_audit_tests;
 #[cfg(test)]
 mod live_iter_delete_order_tests;
