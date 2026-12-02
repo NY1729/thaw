@@ -64,8 +64,11 @@ impl Interp {
             Some(Value::Null) => None,
             Some(p) if p.is_constructor() => match self.get(p, "prototype")? {
                 Value::Object(pp) if !is_symbol_object(&Value::Object(pp.clone())) => Some(pp),
-                // ponytail: an undefined `prototype` stays accepted (a native-addon function proxy has none)
-                Value::Null | Value::Undefined => None,
+                Value::Null => None,
+                // ponytail: a Proxy parent may lack `prototype` (a native-addon function proxy hides it)
+                Value::Undefined if matches!(p, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Proxy(_))) => {
+                    None
+                }
                 _ => {
                     return self.throw_error(
                         "TypeError",
