@@ -3360,6 +3360,7 @@ fn native_server_overload(
         "listen" if args.len() >= 3 && is_function(2) => "__thaw_listenWithHostCallback",
         "listen" if args.len() == 2 && is_function(1) => "__thaw_listenWithCallback",
         "close" if args.len() == 1 && is_function(0) => "__thaw_closeWithCallback",
+        "setTimeout" if args.len() == 2 && is_function(1) => "__thaw_setTimeoutWithCallback",
         "on" if args.len() == 2
             && matches!(&args[0], Value::Str(_))
             && it.to_str(&args[0]).to_string() == "error" =>
