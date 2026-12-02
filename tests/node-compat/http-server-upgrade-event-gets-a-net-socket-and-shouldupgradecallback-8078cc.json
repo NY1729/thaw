@@ -1,0 +1,5 @@
+{
+  "name": "http server upgrade event gets a net.Socket and shouldUpgradeCallback",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nimport * as net from 'node:net';\nfunction main(): void {\n  const server = http.createServer({ shouldUpgradeCallback: (req: any): boolean => { console.log('sUC', req.url); return true; } });\n  server.on('upgrade', (req: any, socket: any, head: any): void => {\n    console.log('upgrade', req.url, socket instanceof net.Socket, head instanceof Buffer, head.length);\n    socket.write('HTTP/1.1 101 Web Socket Protocol Handshake\\r\\nUpgrade: WebSocket\\r\\nConnection: Upgrade\\r\\n\\r\\n\\r\\n');\n    socket.end();\n  });\n  server.on('request', (): void => { console.log('request?!'); });\n  server.listen(0, (): void => {\n    const req = http.request({ port: (server.address() as any).port, path: '/websocket', headers: { 'Upgrade': 'websocket', 'Connection': 'Upgrade' } });\n    req.on('upgrade', (res: any, socket: any, head: any): void => {\n      console.log('client upgrade', res.statusCode);\n      socket.end();\n      server.close();\n    });\n    req.end();\n  });\n}\n"
+}

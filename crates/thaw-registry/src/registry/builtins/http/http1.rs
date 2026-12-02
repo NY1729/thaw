@@ -275,6 +275,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                if (typeof options === 'function') { listener = options; options = {}; }
                options = options || {};
                this.requestTimeout = options.requestTimeout === undefined ? 300000 : options.requestTimeout; this.headersTimeout = options.headersTimeout === undefined ? Math.min(60000, this.requestTimeout || 60000) : options.headersTimeout; this.keepAliveTimeout = options.keepAliveTimeout === undefined ? 5000 : options.keepAliveTimeout;
+               this._shouldUpgrade = typeof options.shouldUpgradeCallback === 'function' ? options.shouldUpgradeCallback : null;
                this.maxHeadersCount = null; this.listening = false; this.timeout = 0;
                var transport = options._transport || net, server = this, accept = function(socket) {
                  socket._httpKeepAliveTimeout = server.keepAliveTimeout;
@@ -343,7 +344,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                            if (length) mode = 'length';
                          }
                          pending = pending.subarray(marker + 4);
-                         if (request.headers.upgrade && connection.indexOf('upgrade') >= 0) {
+                         if (request.headers.upgrade && connection.indexOf('upgrade') >= 0 && (server._shouldUpgrade ? server._shouldUpgrade(request) : server.listenerCount('upgrade') > 0)) {
                            terminal = true; request.complete = true;
                            var head = pending; pending = Buffer.alloc(0);
                            try { server.emit('upgrade', request, socket, head); }

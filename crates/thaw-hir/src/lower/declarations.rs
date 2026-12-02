@@ -1821,7 +1821,8 @@ fn lower_param(
         ))
         }
     };
-    if optional {
+    // `any` already holds `undefined`; an `Optional(Json)` made `fn?: any` uncallable (`fn(...)`, `Reflect.apply(fn, ..)`).
+    if optional && !matches!(ty, HirType::Json | HirType::Dynamic | HirType::JsValue | HirType::Undefined) {
         ty = optional_parameter_type(ty);
     }
     let ty = if allow_inference { storage_parameter_type(pat, ty) } else { ty };

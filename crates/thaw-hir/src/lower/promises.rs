@@ -509,6 +509,28 @@ impl<'a> FnLowerer<'a> {
             }
             _ => self.lower_expr(expr)?,
         };
+        // An `any` value (`common.mustCall(fn)`, a wrapper returned as `any`) is a dynamic callable: bind it once
+        // and forward the promise arguments to it through a dynamic call.
+        if self.infer_expr_type(&callback)? == HirType::Json {
+            let name = format!("__thaw_promise_dynamic_{}", self.next_binding);
+            self.next_binding += 1;
+            self.scope.insert(name.clone(), HirType::Json);
+            let forwarder = call_forwarder(
+                swc_ecma_ast::Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(name.clone().into(), swc_common::DUMMY_SP)),
+                parameter_types.len(),
+            );
+            let lowered = self.lower_contextual_arrow(&forwarder, parameter_types, expected_return);
+            self.scope.remove(&name);
+            let lowered = lowered?;
+            let ty = self.infer_expr_type(&lowered)?;
+            let binder = HirExpr::Lambda(
+                Vec::new(),
+                vec![HirParam { name, ty: HirType::Json }],
+                ty,
+                Box::new(HirExpr::Block(vec![HirStmt::Return(Some(lowered))])),
+            );
+            return Ok(HirExpr::Call(Box::new(binder), vec![callback]));
+        }
         let callback = if parameter_types
             .iter()
             .any(|ty| matches!(ty, HirType::Optional(_) | HirType::Nullish(_)))
