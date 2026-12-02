@@ -14,9 +14,9 @@ thread_local! {
     static ZONE: jiff::tz::TimeZone = system_zone();
 }
 
-/// The process time zone: `$TZ`, else the `/etc/localtime` link target, else UTC (like Node on a bare host).
-fn system_zone() -> jiff::tz::TimeZone {
-    let name = match std::env::var("TZ") {
+/// IANA name of the process time zone: `$TZ`, else the `/etc/localtime` link target, else empty.
+pub(crate) fn system_zone_name() -> String {
+    match std::env::var("TZ") {
         Ok(tz) => tz.trim_start_matches(':').to_string(),
         Err(_) => std::fs::read_link("/etc/localtime")
             .ok()
@@ -25,7 +25,12 @@ fn system_zone() -> jiff::tz::TimeZone {
                 s.split_once("zoneinfo/").map(|(_, n)| n.to_string())
             })
             .unwrap_or_default(),
-    };
+    }
+}
+
+/// The process time zone (see `system_zone_name`), UTC when unknown (like Node on a bare host).
+fn system_zone() -> jiff::tz::TimeZone {
+    let name = system_zone_name();
     if name.is_empty() {
         return jiff::tz::TimeZone::UTC;
     }
