@@ -1,0 +1,5 @@
+{
+  "name": "assert.throws with a RegExp matches String(error), not only the message",
+  "expect": "matched",
+  "source": "import assert from 'node:assert';\nfunction main(): void {\n  assert.throws(() => { throw new Error('toString'); }, /^Error: toString$/);\n  console.log('matched');\n}\n"
+}
