@@ -121,6 +121,17 @@ pub(crate) fn thaw_js_callback_takes_class_instance(ty: &HirType) -> bool {
 /// A callback whose parameters may also be live values: `JsValue` leaves, class instances and nested callbacks
 /// cross as handle leases, so it can only be registered on the graph route (`thaw_tjs_register_native_callback_graph`),
 /// never as a JSON-text `__thaw_tjs_cb__` marker. Superset of `thaw_js_callback_type`.
+/// A parameter that is a union of callback overloads (`on(event, (a) => .. | (a, b) => ..)`): the widest (last)
+/// overload, which is what an `any` callback was decoded as (`UnionInject` of that member).
+fn thaw_js_callback_union_member(ty: &HirType) -> Option<&HirType> {
+    match ty {
+        HirType::Union(elements) if !elements.is_empty() && elements.iter().all(|e| matches!(e, HirType::Function(..))) => {
+            elements.last()
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn thaw_js_graph_callback_type(ty: &HirType) -> bool {
     match ty {
         HirType::Optional(inner) => {
@@ -2356,6 +2367,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     && thaw_js_plain_type(awaited)
                     && !(is_promise && thaw_js_date_type(awaited))))
             && signature.params.iter().skip(usize::from(is_method)).all(|ty| {
+                let ty = thaw_js_callback_union_member(ty).unwrap_or(ty);
                 thaw_js_plain_type(ty)
                     || handle_param(ty)
                     || thaw_js_graph_callback_type(ty)
@@ -2388,6 +2400,15 @@ impl<'ctx> HirCompiler<'ctx> {
         // a fresh event key (`Symbol(..)` as a `JsValue` argument) is released once the array has encoded it
         self.begin_fresh_event_key_argument_scope();
         for (index, (arg, ty)) in rest.iter().zip(signature.params.iter().skip(usize::from(is_method))).enumerate() {
+            // a callback-overload union: the argument is the injected widest overload
+            let (arg, ty) = match (thaw_js_callback_union_member(ty), arg) {
+                // one past the last member: a live callable handle (an `any` callback)
+                (Some(_), HirExpr::UnionInject(inner, index, members)) if *index == members.len() => {
+                    (inner.as_ref(), &HirType::JsValue)
+                }
+                (Some(member), HirExpr::UnionInject(inner, _, _)) => (inner.as_ref(), member),
+                _ => (arg, ty),
+            };
             let reads_receiver = self.callback_expr_reads_receiver(arg) || self.closure_returns_promise(arg);
             let live_listener = self.live_json_listener(arg, ty);
             // a callback with a live (handle) parameter has no text route: it is always a graph callback

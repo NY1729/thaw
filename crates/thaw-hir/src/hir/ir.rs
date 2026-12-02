@@ -33,6 +33,11 @@ pub enum HirExpr {
     NullishValue(Box<HirExpr>, HirType),
     /// Injects one native value into a heterogeneous tagged union. The
     /// zero-based member index is the runtime tag.
+    ///
+    /// Invariant (thaw-js boundary only): an index equal to `elements.len()` with every member a
+    /// `Function` and a `JsValue` payload is a live callable handle for a union of callback overloads
+    /// (an `any` callback passed to `EventEmitter.on`). Only the thaw-js typed-call codegen
+    /// (`typed_calls.rs`) consumes it; every other codegen path rejects it as out of bounds.
     UnionInject(Box<HirExpr>, usize, Vec<HirType>),
     /// Reads the runtime member tag of a heterogeneous union.
     UnionTag(Box<HirExpr>, Vec<HirType>),
