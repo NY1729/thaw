@@ -178,6 +178,8 @@ pub(crate) struct Rt {
     /// read (a native that must read it before allocating takes both, see `Interp::native_proto`).
     pub(crate) native_nt: Option<Value>,
     pub(crate) native_proto: Option<Value>,
+    /// `Array.prototype.values`, `%ArrayIteratorPrototype%.next` and `%ArrayIteratorPrototype%`, captured on first use.
+    pub(crate) array_iter_orig: Option<(Value, Value, Obj, Rc<str>)>,
     pub(crate) bigint_proto: Option<Obj>,
     pub(crate) generator_proto: Option<Obj>,
     pub(crate) async_generator_proto: Option<Obj>,

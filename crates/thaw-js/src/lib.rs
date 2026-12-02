@@ -3281,8 +3281,7 @@ impl Interp {
                             array_index(key).map_or(Fast::Chain, |i| {
                                 match array_elem(o, items, i) {
                                     Some(v) => Fast::Hit(v),
-                                    None if o.is_exotic() => Fast::Chain,
-                                    None => Fast::Hit(Value::Undefined),
+                                    None => Fast::Chain,
                                 }
                             })
                         }
@@ -3868,6 +3867,9 @@ impl Interp {
             }
             if let Some(name) = def.name.as_ref().filter(|_| def.bind_self) {
                 frame.declare(name, f.clone(), true);
+            }
+            if def.class.as_ref().is_some_and(|c| c.parent.is_some()) {
+                frame.declare("%superctor", Value::Bool(true), false);
             }
             if def.uses_arguments {
                 frame.declare("arguments", self.array(args.to_vec()), true);
@@ -5013,6 +5015,7 @@ impl Interp {
             new_target,
             super_prop: self.lookup(scope, "%home").is_some(),
             class_field,
+            super_call: eval_super_call(scope),
         };
         let mut module = match thaw_parser::parse_javascript_eval(src, cx) {
             Ok(m) => m,
@@ -6559,9 +6562,6 @@ impl Interp {
                     if let Some(v) = array_elem(o, items, i) {
                         return Ok(v);
                     }
-                    if !o.is_exotic() {
-                        return Ok(Value::Undefined);
-                    }
                 }
                 Kind::Typed(t) => return Ok(t.get_value(i).unwrap_or(Value::Undefined)),
                 _ => {}
@@ -7382,6 +7382,19 @@ pub(crate) fn is_direct_eval(callee: &a::Expr) -> bool {
 
 /// `(new.target allowed, inside a class field initializer)` for a direct eval in `scope`: the nearest
 /// non-arrow frame decides.
+/// Whether the nearest non-arrow function frame is a derived class constructor (`super()` is legal in eval there).
+fn eval_super_call(scope: &Scope) -> bool {
+    let mut cur = Some(scope);
+    while let Some(s) = cur {
+        let kind = s.kind.get();
+        if kind & (SK_FIELD | SK_FUNC) != 0 {
+            return kind & SK_FUNC != 0 && s.vars.borrow().get("%superctor").is_some();
+        }
+        cur = s.parent.as_deref();
+    }
+    false
+}
+
 fn eval_frame_flags(scope: &Scope) -> (bool, bool) {
     let mut cur = Some(scope);
     while let Some(s) = cur {
