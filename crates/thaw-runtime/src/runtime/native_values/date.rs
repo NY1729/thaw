@@ -205,10 +205,10 @@ fn timestamp_from_local_fields(
         tm_wday: 0,
         tm_yday: 0,
         tm_isdst: isdst,
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         tm_gmtoff: 0,
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        tm_zone: std::ptr::null(),
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        tm_zone: std::ptr::null_mut(),
     };
     let candidate = |isdst| {
         let mut value = make_tm(isdst);
@@ -775,7 +775,7 @@ fn time_string_part(timestamp: f64, fields: &CivilDateTime) -> String {
             ""
         } else {
             let local = unsafe { local.assume_init() };
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
             {
                 if local.tm_zone.is_null() {
                     ""
@@ -783,7 +783,7 @@ fn time_string_part(timestamp: f64, fields: &CivilDateTime) -> String {
                     unsafe { CStr::from_ptr(local.tm_zone) }.to_str().unwrap_or("")
                 }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
             {
                 ""
             }
