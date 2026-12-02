@@ -3029,17 +3029,22 @@ unsafe fn arm_socket_timeout(
     (object, connection)
 }
 
-unsafe extern "C" fn socket_set_timeout(environment: *const c_void, ms: f64) -> bool {
-    let (_, _) = arm_socket_timeout(environment, ms);
-    true
+/// Node's `socket.setTimeout` / `destroy` return the socket: the record this closure belongs to.
+unsafe fn socket_record(object: *const SocketObject) -> *const c_void {
+    std::ptr::addr_of!((*object).record).cast()
+}
+
+unsafe extern "C" fn socket_set_timeout(environment: *const c_void, ms: f64) -> *const c_void {
+    let (object, _) = arm_socket_timeout(environment, ms);
+    socket_record(object)
 }
 
 unsafe extern "C" fn socket_set_timeout_with_callback(
     environment: *const c_void,
     ms: f64,
     callback: *const c_void,
-) -> bool {
-    let (_, connection) = arm_socket_timeout(environment, ms);
+) -> *const c_void {
+    let (object, connection) = arm_socket_timeout(environment, ms);
     if let Some(connection) = connection {
         if !callback.is_null() {
             connection
@@ -3047,15 +3052,15 @@ unsafe extern "C" fn socket_set_timeout_with_callback(
                 .push(RequestListener::new(callback as usize));
         }
     }
-    true
+    socket_record(object)
 }
 
-unsafe extern "C" fn socket_destroy(environment: *const c_void) -> bool {
-    let (_, connection) = socket_connection(environment);
+unsafe extern "C" fn socket_destroy(environment: *const c_void) -> *const c_void {
+    let (object, connection) = socket_connection(environment);
     if let Some(connection) = connection {
         mark_client_gone(connection);
     }
-    true
+    socket_record(object)
 }
 
 /// Node answers a stalled request head/body (headersTimeout/requestTimeout) with a 408 before closing;
