@@ -8895,7 +8895,7 @@ fn is_thaw_internal_wrapper(value: &Value) -> bool {
 /// fixed set.
 /// `Error.captureStackTrace(target)` on a plain object: an own `stack` of `name: message` (V8's
 /// `Error.prototype.toString` defaults) plus the generated frame line.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn thaw_json_capture_stack_trace(
@@ -8912,7 +8912,7 @@ pub unsafe extern "C" fn thaw_json_capture_stack_trace(
 }
 
 /// See the x86-64 variant.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn thaw_json_capture_stack_trace(
@@ -8929,7 +8929,7 @@ pub unsafe extern "C" fn thaw_json_capture_stack_trace(
 
 /// See the x86-64 variant; without a known frame layout no frames are captured.
 #[cfg(not(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 #[no_mangle]

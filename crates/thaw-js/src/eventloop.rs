@@ -326,6 +326,29 @@ pub(crate) fn node_error(it: &mut Interp, kind: &str, code: &str, msg: &str) -> 
 }
 
 /// Resident set size in bytes: the second `/proc/self/statm` field (pages); 0 when unreadable.
+#[cfg(target_os = "macos")]
+pub(crate) fn process_rss_bytes() -> u64 {
+    // SAFETY: task_info fills a mach_task_basic_info of the stated size.
+    unsafe {
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        #[allow(deprecated)]
+        let task = libc::mach_task_self();
+        let status = libc::task_info(
+            task,
+            libc::MACH_TASK_BASIC_INFO,
+            (&mut info as *mut libc::mach_task_basic_info).cast(),
+            &mut count,
+        );
+        if status == 0 {
+            info.resident_size
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn process_rss_bytes() -> u64 {
     let pages = std::fs::read_to_string("/proc/self/statm")
         .ok()

@@ -454,6 +454,13 @@ fn resource_usage(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
 
 /// `MemAvailable` from /proc/meminfo, in bytes (0 when unreadable).
 fn available_memory(_: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
+    #[cfg(target_os = "macos")]
+    {
+        // Same figure as os.freemem(): free pages from the Mach VM statistics.
+        let free = crate::sysio::free_memory_bytes();
+        return Ok(Value::Number(free as f64));
+    }
+    #[cfg(not(target_os = "macos"))]
     let kb = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|text| {
@@ -462,6 +469,7 @@ fn available_memory(_: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
                 .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
         })
         .unwrap_or(0);
+    #[cfg(not(target_os = "macos"))]
     Ok(Value::Number((kb * 1024) as f64))
 }
 
