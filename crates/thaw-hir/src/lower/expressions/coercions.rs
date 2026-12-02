@@ -5645,6 +5645,25 @@ impl<'a> FnLowerer<'a> {
             Some(token) => {
                 self.dynamic_value_instanceof(HirExpr::Var(name.clone()), HirExpr::Var(token))?
             }
+            // A class exported by a thaw-js package (`net.Socket`): the generated wrapper's name encodes
+            // `module::Export`; compare against that live export, not a global of that name.
+            None if class.starts_with("__thaw_typed_wrapper_tjs_") || class.starts_with("__thaw_typed_tjs_") => {
+                let hex: String = class
+                    .trim_start_matches("__thaw_typed_wrapper_tjs_")
+                    .trim_start_matches("__thaw_typed_tjs_")
+                    .chars()
+                    .take_while(char::is_ascii_hexdigit)
+                    .collect();
+                let bytes: Vec<u8> = (0..hex.len() / 2)
+                    .filter_map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok())
+                    .collect();
+                let export = String::from_utf8_lossy(&bytes).into_owned();
+                let target = HirExpr::Call(
+                    Box::new(HirExpr::Var("getDynamicValue".into())),
+                    vec![HirExpr::Lit(HirLit::Str(export))],
+                );
+                self.dynamic_value_instanceof(HirExpr::Var(name.clone()), target)?
+            }
             None => self.dynamic_value_check_by_name(class, HirExpr::Var(name.clone()))?,
         };
         // A thaw-js handle never aliases a native owner (no interned native views), so the realm

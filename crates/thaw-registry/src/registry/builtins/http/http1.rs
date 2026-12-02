@@ -274,6 +274,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                EventEmitter.call(this);
                if (typeof options === 'function') { listener = options; options = {}; }
                options = options || {};
+               this._shouldUpgrade = typeof options.shouldUpgradeCallback === 'function' ? options.shouldUpgradeCallback : null;
                this.requestTimeout = 300000; this.headersTimeout = 60000; this.keepAliveTimeout = 5000;
                this.maxHeadersCount = null; this.listening = false; this.timeout = 0;
                var transport = options._transport || net, server = this, accept = function(socket) {
@@ -323,7 +324,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                            if (length) mode = 'length';
                          }
                          pending = pending.subarray(marker + 4);
-                         if (request.headers.upgrade && connection.indexOf('upgrade') >= 0) {
+                         if (request.headers.upgrade && connection.indexOf('upgrade') >= 0 && (server._shouldUpgrade ? server._shouldUpgrade(request) : server.listenerCount('upgrade') > 0)) {
                            terminal = true; request.complete = true;
                            var head = pending; pending = Buffer.alloc(0);
                            try { server.emit('upgrade', request, socket, head); }
