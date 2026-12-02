@@ -1336,7 +1336,8 @@
       const text = typeof value === 'bigint' ? value.toString()
         : typeof value === 'string' ? value.trim()
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
-            !Number.isFinite(value * 100) ? String(value) : null;
+            !Number.isFinite(value * 100) ? String(value)
+        : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
       if (!match) return null;
@@ -1423,7 +1424,10 @@
       const text = typeof value === 'bigint' ? value.toString()
         : typeof value === 'string' ? value.trim()
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
-            !Number.isFinite(value * 100) ? String(value) : null;
+            !Number.isFinite(value * 100) ? String(value)
+        // a non-default rounding mode must round the shortest decimal form, not the binary float (1 / 1e-9 is not exact)
+        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && this._roundingMode !== 'halfExpand'
+          ? intlExpandExponential(String(value)) : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
       if (!match) return null;
@@ -2136,6 +2140,24 @@
       if (items.length === 2) return `${items[0]} ${conjunction} ${items[1]}`;
       return `${items.slice(0, -1).join(', ')}, ${conjunction} ${items[items.length - 1]}`;
     }
+
+    // ECMA-402 `formatToParts`: format unique placeholders, then split the result around them.
+    formatToParts(list) {
+      const items = Array.from(list);
+      if (items.some(item => typeof item !== 'string')) throw new TypeError('ListFormat items must be strings');
+      const marks = items.map((_, i) => `\uFDD0${i}\uFDD1`);
+      const text = this.format(marks);
+      const parts = [];
+      let at = 0;
+      for (let i = 0; i < items.length; i++) {
+        const pos = text.indexOf(marks[i], at);
+        if (pos > at) parts.push({ type: 'literal', value: text.slice(at, pos) });
+        parts.push({ type: 'element', value: items[i] });
+        at = pos + marks[i].length;
+      }
+      if (at < text.length) parts.push({ type: 'literal', value: text.slice(at) });
+      return parts;
+    }
   }
 
   // `Intl.Locale` -- real BCP-47 identity backed by `icu4x`
@@ -2600,120 +2622,260 @@
     }
   }
 
+  // `Intl.DurationFormat` (ECMA-402): options resolution per GetDurationUnitOptions; formatting follows the spec's
+  // PartitionDurationFormatPattern over NumberFormat (unit and numeric forms) and ListFormat (unit list).
+  // Hidden unless THAW_JS_EXPOSE contains `durationformat` (Node 22 has no Intl.DurationFormat; see intl.rs).
   const DURATION_UNITS = [
     'years', 'months', 'weeks', 'days', 'hours',
     'minutes', 'seconds', 'milliseconds', 'microseconds', 'nanoseconds',
   ];
-  const DURATION_TABLES = {
-    en: {
-      long: {
-        years: 'year', months: 'month', weeks: 'week', days: 'day',
-        hours: 'hour', minutes: 'minute', seconds: 'second',
-        milliseconds: 'millisecond', microseconds: 'microsecond',
-        nanoseconds: 'nanosecond',
-      },
-      short: {
-        years: 'yr', months: 'mth', weeks: 'wk', days: 'day',
-        hours: 'hr', minutes: 'min', seconds: 'sec',
-        milliseconds: 'ms', microseconds: 'μs', nanoseconds: 'ns',
-      },
-      narrow: {
-        years: 'y', months: 'm', weeks: 'w', days: 'd',
-        hours: 'h', minutes: 'm', seconds: 's',
-        milliseconds: 'ms', microseconds: 'μs', nanoseconds: 'ns',
-      },
-      separator: ', ',
-      unit: ' ',
-    },
-    ja: {
-      long: {
-        years: '年', months: 'か月', weeks: '週間', days: '日',
-        hours: '時間', minutes: '分', seconds: '秒',
-        milliseconds: 'ミリ秒', microseconds: 'マイクロ秒', nanoseconds: 'ナノ秒',
-      },
-      short: {
-        years: '年', months: 'か月', weeks: '週', days: '日',
-        hours: '時間', minutes: '分', seconds: '秒',
-        milliseconds: 'ミリ秒', microseconds: 'マイクロ秒', nanoseconds: 'ナノ秒',
-      },
-      narrow: {
-        years: '年', months: 'か月', weeks: '週', days: '日',
-        hours: '時間', minutes: '分', seconds: '秒',
-        milliseconds: 'ミリ秒', microseconds: 'マイクロ秒', nanoseconds: 'ナノ秒',
-      },
-      separator: ' ',
-      unit: ' ',
-    },
-  };
-
-  class DurationFormat {
-    constructor(locales, options) {
-      const opts = options || {};
-      this.locale = intlRequestedLocale(locales, 'en');
-      this._language = primarylanguage(this.locale);
-      this._style = opts.style === undefined ? 'short' : String(opts.style);
-      if (!['long', 'short', 'narrow', 'digital'].includes(this._style)) {
-        throw new RangeError(`Invalid style: ${this._style}`);
+  const DURATION_SLOTS = new WeakMap();
+  const DURATION_DATE_STYLES = ['long', 'short', 'narrow'];
+  const DURATION_TIME_STYLES = ['long', 'short', 'narrow', 'numeric', '2-digit'];
+  const DURATION_SUB_STYLES = ['long', 'short', 'narrow', 'numeric'];
+  const durationIsTimeUnit = unit => unit === 'hours' || unit === 'minutes' || unit === 'seconds';
+  const durationIsSubSecond = unit => unit === 'milliseconds' || unit === 'microseconds' || unit === 'nanoseconds';
+  function durationGetOption(options, key, allowed, fallback) {
+    const value = options[key];
+    if (value === undefined) return fallback;
+    const text = typeof value === 'symbol' ? (() => { throw new TypeError('Cannot convert a Symbol value to a string'); })() : String(value);
+    if (allowed && !allowed.includes(text)) throw new RangeError(`Invalid ${key}: ${text}`);
+    return text;
+  }
+  function durationUnitOptions(unit, options, baseStyle, styles, digitalBase, prevStyle) {
+    let style = durationGetOption(options, unit, styles, undefined);
+    let displayDefault = 'always';
+    if (style === undefined) {
+      if (baseStyle === 'digital') {
+        if (!durationIsTimeUnit(unit)) displayDefault = 'auto';
+        style = digitalBase;
+      } else if (prevStyle === 'numeric' || prevStyle === '2-digit') {
+        if (!durationIsTimeUnit(unit)) displayDefault = 'auto';
+        style = 'numeric';
+      } else {
+        displayDefault = 'auto';
+        style = baseStyle;
       }
     }
-
-    format(duration) {
-      const table = DURATION_TABLES[this._language];
-      const style = this._style === 'digital' ? 'short' : this._style;
-      if (duration === null || (typeof duration !== 'object' && typeof duration !== 'function')) {
-        if (typeof duration === 'string') throw new RangeError('Invalid duration');
-        throw new TypeError('Duration must be an object');
+    if (style === 'numeric' && durationIsSubSecond(unit)) displayDefault = 'auto';
+    const display = durationGetOption(options, unit + 'Display', ['auto', 'always'], displayDefault);
+    if (display === 'always' && durationIsSubSecond(unit) && style === 'numeric') {
+      throw new RangeError(`${unit}Display "always" is not allowed with the numeric style`);
+    }
+    if (prevStyle === 'numeric' || prevStyle === '2-digit') {
+      if (style !== 'numeric' && style !== '2-digit') throw new RangeError(`${unit} style must be numeric after a numeric unit`);
+      if (unit === 'minutes' || unit === 'seconds') style = '2-digit';
+    }
+    return { style, display };
+  }
+  function durationSlot(self, name) {
+    const slot = (typeof self === 'object' || typeof self === 'function') && self !== null ? DURATION_SLOTS.get(self) : undefined;
+    if (!slot) throw new TypeError(`Intl.DurationFormat.prototype.${name} called on incompatible receiver`);
+    return slot;
+  }
+  // ISO 8601 duration string (the Temporal.Duration string form), without touching Temporal's prototype
+  function durationFromString(text) {
+    const m = /^([+\-−])?P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)(?:[.,](\d{1,9}))?H)?(?:(\d+)(?:[.,](\d{1,9}))?M)?(?:(\d+)(?:[.,](\d{1,9}))?S)?)?$/i.exec(text);
+    if (!m || (m[2] === undefined && m[3] === undefined && m[4] === undefined && m[5] === undefined && m[6] === undefined &&
+        m[8] === undefined && m[10] === undefined) || /T$/i.test(text)) throw new RangeError('Invalid duration string');
+    const sign = m[1] === '-' || m[1] === '−' ? -1n : 1n;
+    // fractions are only allowed on the last unit present
+    if ((m[7] !== undefined && (m[8] !== undefined || m[10] !== undefined)) || (m[9] !== undefined && m[10] !== undefined)) throw new RangeError('Invalid duration string');
+    const frac = f => (f === undefined ? 0n : BigInt(f.padEnd(9, '0')));
+    let ns = BigInt(m[10] || 0) * 1000000000n + frac(m[11]);
+    ns += BigInt(m[8] || 0) * 60000000000n + frac(m[9]) * 60n;
+    ns += BigInt(m[6] || 0) * 3600000000000n + frac(m[7]) * 3600n;
+    const hours = ns / 3600000000000n; ns %= 3600000000000n;
+    const minutes = ns / 60000000000n; ns %= 60000000000n;
+    const seconds = ns / 1000000000n; ns %= 1000000000n;
+    const ms = ns / 1000000n; ns %= 1000000n;
+    const us = ns / 1000n; ns %= 1000n;
+    const n = v => Number(sign * BigInt(v));
+    const out = [n(m[2] || 0), n(m[3] || 0), n(m[4] || 0), n(m[5] || 0), n(hours), n(minutes), n(seconds), n(ms), n(us), n(ns)].map(v => (v === 0 ? 0 : v));
+    return durationCheck(out);
+  }
+  function durationCheck(values) {
+    let sign = 0;
+    for (const n of values) {
+      if (n !== 0) {
+        const s = n < 0 ? -1 : 1;
+        if (sign !== 0 && s !== sign) throw new RangeError('Duration fields have mixed signs');
+        sign = s;
       }
-      const value = duration;
-      const numbers = {};
-      let supplied = false;
-      let sign = 0;
+    }
+    if (Math.abs(values[0]) >= 2 ** 32 || Math.abs(values[1]) >= 2 ** 32 || Math.abs(values[2]) >= 2 ** 32) throw new RangeError('Duration out of range');
+    const ns = BigInt(values[3]) * 86400000000000n + BigInt(values[4]) * 3600000000000n + BigInt(values[5]) * 60000000000n +
+      BigInt(values[6]) * 1000000000n + BigInt(values[7]) * 1000000n + BigInt(values[8]) * 1000n + BigInt(values[9]);
+    const limit = (2n ** 53n) * 1000000000n;
+    if (ns >= limit || ns <= -limit) throw new RangeError('Duration out of range');
+    return values;
+  }
+  function durationRecord(input) {
+    if (typeof input === 'string') return durationFromString(input);
+    if (input === null || (typeof input !== 'object' && typeof input !== 'function')) throw new TypeError('Duration must be an object');
+    // a Temporal.Duration is read from its internal slots (no observable getter calls)
+    const internal = typeof __thaw_temporal_duration === 'function' ? __thaw_temporal_duration(input) : undefined;
+    if (internal !== undefined) return durationCheck(internal);
+    const values = [];
+    let any = false;
+    for (const unit of DURATION_UNITS) {
+      const raw = input[unit];
+      if (raw === undefined) { values.push(0); continue; }
+      any = true;
+      const n = +raw;
+      if (!Number.isFinite(n) || Math.trunc(n) !== n) throw new RangeError(`Invalid duration ${unit}`);
+      values.push(n === 0 ? 0 : n);
+    }
+    if (!any) throw new TypeError('Duration has no fields');
+    return durationCheck(values);
+  }
+  // seconds..nanoseconds folded into one decimal string (exponent = digits below the unit)
+  function durationFraction(record, exponent) {
+    const [, , , , , , seconds, ms, us, nsv] = record;
+    if (exponent === 9 && ms === 0 && us === 0 && nsv === 0) return String(seconds);
+    if (exponent === 6 && us === 0 && nsv === 0) return String(ms);
+    if (exponent === 3 && nsv === 0) return String(us);
+    let ns = BigInt(nsv);
+    if (exponent >= 3) ns += BigInt(us) * 1000n;
+    if (exponent >= 6) ns += BigInt(ms) * 1000000n;
+    if (exponent >= 9) ns += BigInt(seconds) * 1000000000n;
+    const e = 10n ** BigInt(exponent);
+    const q = ns / e;
+    let r = ns % e;
+    if (r < 0n) r = -r;
+    const frac = String(r).padStart(exponent, '0').replace(/0+$/, '');
+    const sign = ns < 0n && q === 0n ? '-' : '';
+    return frac === '' ? `${sign}${q}` : `${sign}${q}.${frac}`;
+  }
+  class DurationFormat {
+    constructor(locales = undefined, options = undefined) {
+      if (new.target === undefined) throw new TypeError("Constructor Intl.DurationFormat requires 'new'");
+      const requested = intlRequestedLocale(locales, 'en');
+      if (options === undefined) options = Object.create(null);
+      else if (options === null || (typeof options !== 'object' && typeof options !== 'function')) throw new TypeError('options must be an object');
+      durationGetOption(options, 'localeMatcher', ['lookup', 'best fit'], 'best fit');
+      let numberingSystem = options.numberingSystem;
+      if (numberingSystem !== undefined) {
+        numberingSystem = String(numberingSystem);
+        if (!/^[a-zA-Z0-9]{3,8}(-[a-zA-Z0-9]{3,8})*$/.test(numberingSystem)) throw new RangeError(`Invalid numberingSystem: ${numberingSystem}`);
+        numberingSystem = numberingSystem.toLowerCase();
+      }
+      const supported = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('numberingSystem') : ['latn'];
+      const ext = /-u(?:-[a-z0-9]{2,8})*?-nu-([a-z0-9]{3,8})/i.exec(requested);
+      let resolvedNu = 'latn';
+      if (numberingSystem !== undefined && supported.includes(numberingSystem)) resolvedNu = numberingSystem;
+      else if (ext && supported.includes(ext[1].toLowerCase())) resolvedNu = ext[1].toLowerCase();
+      const extOk = ext && supported.includes(ext[1].toLowerCase());
+      const optionOverrides = numberingSystem !== undefined && supported.includes(numberingSystem) && ext && numberingSystem !== ext[1].toLowerCase();
+      const locale = ext && (!extOk || optionOverrides) ? requested.replace(/-nu-[a-z0-9]{3,8}/i, '').replace(/-u$/, '') : requested;
+      const style = durationGetOption(options, 'style', ['long', 'short', 'narrow', 'digital'], 'short');
+      const slot = { locale, numberingSystem: resolvedNu, style, units: {} };
+      let prev = '';
       for (const unit of DURATION_UNITS) {
-        const raw = value[unit];
-        if (raw === undefined) continue;
-        supplied = true;
-        const number = Number(raw);
-        if (!Number.isFinite(number) || !Number.isInteger(number)) throw new RangeError(`Invalid duration ${unit}`);
-        if (number !== 0) {
-          if (sign && Math.sign(number) !== sign) throw new RangeError('Duration fields have mixed signs');
-          sign = Math.sign(number);
-        }
-        numbers[unit] = number;
+        const styles = durationIsSubSecond(unit) ? DURATION_SUB_STYLES : durationIsTimeUnit(unit) ? DURATION_TIME_STYLES : DURATION_DATE_STYLES;
+        const digitalBase = durationIsTimeUnit(unit) || durationIsSubSecond(unit) ? 'numeric' : 'short';
+        const r = durationUnitOptions(unit, options, style, styles, digitalBase, prev);
+        slot.units[unit] = r;
+        prev = r.style;
       }
-      if (!supplied) throw new TypeError('Duration has no fields');
-      const parts = [];
-      for (const unit of DURATION_UNITS) {
-        const number = numbers[unit];
-        if (number === undefined) continue;
-        if (number === 0) continue;
-        if (this._style === 'digital' && ['hours', 'minutes', 'seconds'].includes(unit)) continue;
-        let name = table[style][unit];
-        // English long form pluralizes a non-unit count ("30 minutes").
-        if (this._language === 'en' && style === 'long' && number !== 1) {
-          name += 's';
-        }
-        parts.push(`${number}${table.unit}${name}`);
+      let fd = options.fractionalDigits;
+      if (fd !== undefined) {
+        fd = +fd;
+        if (Number.isNaN(fd) || fd < 0 || fd > 9) throw new RangeError('fractionalDigits must be between 0 and 9');
+        fd = Math.floor(fd);
       }
-      if (this._style === 'digital') {
-        const hours = Math.abs(numbers.hours || 0);
-        const minutes = Math.abs(numbers.minutes || 0);
-        const seconds = Math.abs(numbers.seconds || 0);
-        if (numbers.hours !== undefined || numbers.minutes !== undefined || numbers.seconds !== undefined) {
-          const fields = numbers.hours !== undefined
-            ? [String(hours), String(minutes).padStart(2, '0'), String(seconds).padStart(2, '0')]
-            : numbers.minutes !== undefined
-              ? [String(minutes), String(seconds).padStart(2, '0')]
-              : [String(seconds)];
-          parts.push(`${sign < 0 ? '-' : ''}${fields.join(':')}`);
-        }
-      }
-      return parts.join(table.separator);
+      slot.fractionalDigits = fd;
+      DURATION_SLOTS.set(this, slot);
     }
 
     resolvedOptions() {
-      return { locale: this.locale, style: this._style, numberingSystem: 'latn' };
+      const slot = durationSlot(this, 'resolvedOptions');
+      const result = { locale: slot.locale, numberingSystem: slot.numberingSystem, style: slot.style };
+      for (const unit of DURATION_UNITS) {
+        result[unit] = slot.units[unit].style;
+        result[unit + 'Display'] = slot.units[unit].display;
+      }
+      if (slot.fractionalDigits !== undefined) result.fractionalDigits = slot.fractionalDigits;
+      return result;
+    }
+
+    formatToParts(duration) {
+      const slot = durationSlot(this, 'formatToParts');
+      const record = durationRecord(duration);
+      const groups = [];
+      let needSeparator = false;
+      let displayNegativeSign = true;
+      for (let i = 0; i < DURATION_UNITS.length; i++) {
+        const unit = DURATION_UNITS[i];
+        let value = record[i];
+        let valueText = String(value);
+        const { style, display } = slot.units[unit];
+        const nfOpts = Object.create(null);
+        let done = false;
+        if (unit === 'seconds' || unit === 'milliseconds' || unit === 'microseconds') {
+          if (slot.units[DURATION_UNITS[i + 1]].style === 'numeric') {
+            valueText = durationFraction(record, unit === 'seconds' ? 9 : unit === 'milliseconds' ? 6 : 3);
+            nfOpts.maximumFractionDigits = slot.fractionalDigits === undefined ? 9 : slot.fractionalDigits;
+            nfOpts.minimumFractionDigits = slot.fractionalDigits === undefined ? 0 : slot.fractionalDigits;
+            nfOpts.roundingMode = 'trunc';
+            done = true;
+          }
+        }
+        let displayRequired = false;
+        if (unit === 'minutes' && needSeparator) {
+          displayRequired = slot.units.seconds.display === 'always' || record[6] !== 0 || record[7] !== 0 || record[8] !== 0 || record[9] !== 0;
+        }
+        const isZero = done ? /^-?0(\.0*)?$/.test(valueText) : value === 0;
+        if (!isZero || display !== 'auto' || displayRequired) {
+          let negZero = false;
+          if (displayNegativeSign) {
+            displayNegativeSign = false;
+            if (isZero && record.some(n => n < 0)) { negZero = true; }
+          } else {
+            nfOpts.signDisplay = 'never';
+          }
+          nfOpts.numberingSystem = slot.numberingSystem;
+          if (style === '2-digit') nfOpts.minimumIntegerDigits = 2;
+          if (style !== 'numeric' && style !== '2-digit') {
+            nfOpts.style = 'unit';
+            nfOpts.unit = unit.slice(0, -1);
+            nfOpts.unitDisplay = style;
+          } else {
+            nfOpts.useGrouping = false;
+          }
+          const nf = new Intl.NumberFormat(slot.locale, nfOpts);
+          let group;
+          if (!needSeparator) group = [];
+          else {
+            group = groups[groups.length - 1];
+            group.push({ type: 'literal', value: ':' });
+          }
+          const input = negZero ? -0 : (done || Math.abs(value) > Number.MAX_SAFE_INTEGER ? valueText : value);
+          for (const part of nf.formatToParts(input)) group.push({ type: part.type, value: part.value, unit: unit.slice(0, -1) });
+          if (!needSeparator) {
+            if (style === '2-digit' || style === 'numeric') needSeparator = true;
+            groups.push(group);
+          }
+        }
+        if (done) break;
+      }
+      const listStyle = slot.style === 'digital' ? 'short' : slot.style;
+      const lf = new Intl.ListFormat(slot.locale, { type: 'unit', style: listStyle });
+      const strings = groups.map(group => group.map(part => part.value).join(''));
+      const out = [];
+      let next = 0;
+      for (const part of lf.formatToParts(strings)) {
+        if (part.type === 'element') for (const p of groups[next++]) out.push(p);
+        else out.push({ type: part.type, value: part.value });
+      }
+      return out;
+    }
+
+    format(duration) {
+      return this.formatToParts(duration).map(part => part.value).join('');
     }
   }
+  Object.defineProperty(DurationFormat.prototype, Symbol.toStringTag, { value: 'Intl.DurationFormat', configurable: true });
 
   globalThis.Intl = Object.assign(
     { DateTimeFormat, NumberFormat, ListFormat, DisplayNames, DurationFormat },

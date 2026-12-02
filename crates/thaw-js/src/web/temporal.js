@@ -1089,6 +1089,10 @@
     return undefined;
   }
   let fmtZoned = false;
+  Object.defineProperty(globalThis, '__thaw_temporal_duration', {
+    value: x => { const s = isObject(x) ? slots.get(x) : undefined; return s && s.kind === 'Duration' ? s.f.split(',').map(Number) : undefined; },
+    writable: true, enumerable: false, configurable: true,
+  });
   Object.defineProperty(globalThis, '__thaw_temporal_fmt', { value: fmtInfo, writable: true, enumerable: false, configurable: true });
   function localeString(self, iso, locales, options) {
     if (typeof Intl === 'undefined' || typeof Intl.DateTimeFormat !== 'function') return iso();
