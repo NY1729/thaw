@@ -2015,10 +2015,13 @@ const TYPED_PRELUDE: &str = r#"
     var using = src === undefined || src === null ? src[ITER] : Object(src)[ITER];
     if (using !== undefined && using !== null && typeof using !== 'function') throw new TypeError('source[Symbol.iterator] is not a function');
     var items;
-    if (using !== undefined && using !== null) items = Array.from({ [ITER]: function () { return rApply(using, src, []); } });
+    // an array or typed array with the intrinsic `values` iterator: read it natively (the protocol walk costs ~3us per element)
+    if (using !== undefined && using !== null && ((isTA(src) && using === TP.values) || (Array.isArray(src) && using === Array.prototype.values))) items = Array.from(src);
+    else if (using !== undefined && using !== null) items = Array.from({ [ITER]: function () { return rApply(using, src, []); } });
     else { var o = Object(src), n = Math.min(Math.max(toInt(o.length), 0), 9007199254740991); items = []; for (var i = 0; i < n; i++) items.push(o[i]); }
     var len = items.length, r = createFrom(C, [len]);
     if (__thaw_ta_imm(r)) throw new TypeError('constructor returned a view of an immutable ArrayBuffer');
+    if (mapFn === undefined && isTA(r) && r.length === len) { TP.set.call(r, items); return r; }
     for (var k = 0; k < len; k++) {
       var v = items[k];
       if (mapFn !== undefined) v = rApply(mapFn, thisArg, [v, k]);

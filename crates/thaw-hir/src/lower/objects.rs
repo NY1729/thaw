@@ -3137,6 +3137,14 @@ impl<'a> FnLowerer<'a> {
                 // `Symbol.toStringTag` getter report one; an Array/plain
                 // object has none, so this reads `undefined` (its "Array"
                 // tag comes from `Object.prototype.toString`, not here).
+                // A live realm handle (`URL`, `URLSearchParams`, ...) defines its own tag in the JS realm: read it there.
+                if matches!(receiver_type, HirType::JsValue | HirType::Json) {
+                    let handle = self.coerce_to_declared(&HirType::JsValue, receiver)?;
+                    return Ok(HirExpr::Call(
+                        Box::new(HirExpr::Var("getDynamicProperty".into())),
+                        vec![handle, HirExpr::Lit(HirLit::Str(tag_property))],
+                    ));
+                }
                 if receiver_type == date_object_type() {
                     let checked = HirExpr::Call(
                         Box::new(HirExpr::Var("__thaw_date_has_native_identity".into())),
@@ -3799,6 +3807,8 @@ impl<'a> FnLowerer<'a> {
                 // An unwrapped optional buffer (`arr[i]` of a `Buffer[]`) reads its properties as an array.
                 let obj_ty = match obj_ty {
                     HirType::Bytes => HirType::Array(Box::new(HirType::F64)),
+                    // A back-edge type (a chained native method returning its own receiver) reads as the layout it names.
+                    HirType::Recursive(_) => obj_ty.expand(),
                     other => other,
                 };
                 // Raw catch-bound strings can carry the legacy
@@ -3859,7 +3869,7 @@ impl<'a> FnLowerer<'a> {
                         if matches!(
                             prop.sym.as_ref(),
                             "byteLength" | "byteOffset" | "buffer" | "maxByteLength" | "resizable" | "detached"
-                        ) && self.infer_expr_type_inner(&obj)? == HirType::Bytes =>
+                        ) && self.infer_expr_type_inner(&obj)?.is_bytes() =>
                     {
                         Ok(if prop.sym == *"byteLength" || prop.sym == *"maxByteLength" {
                             HirExpr::ArrayLen(Box::new(obj))

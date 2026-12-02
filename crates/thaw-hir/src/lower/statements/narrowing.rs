@@ -244,10 +244,11 @@ impl<'a> FnLowerer<'a> {
         std::borrow::Cow::Owned(result)
     }
 
-    /// `const fn = () => clear(h); const h = setImmediate(fn);`: an earlier statement mentions a
-    /// non-closure `const`/`let` declared after it. Declare the binding up front (`let h;`,
-    /// keeping its annotation) and turn the declaration into the assignment `h = init`.
-    pub(in crate::lower) fn predeclare_captured_bindings(stmts: &[Stmt]) -> std::borrow::Cow<'_, [Stmt]> {
+    /// `const req = http.request(opts, onresponse); ... function onresponse() { req.x }`: a function
+    /// declaration that mentions a block binding (so it cannot simply move up) is used before it
+    /// appears. Predeclare the binding (`let req;`), put the function right after it and turn the
+    /// declaration into the assignment `req = init`.
+    pub(in crate::lower) fn hoist_functions_over_bindings(stmts: &[Stmt]) -> std::borrow::Cow<'_, [Stmt]> {
         use swc_ecma_visit::{Visit, VisitWith};
         #[derive(Default)]
         struct Names(HashSet<String>);
@@ -255,17 +256,162 @@ impl<'a> FnLowerer<'a> {
             fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
                 self.0.insert(ident.sym.to_string());
             }
-            // names inside a type annotation (`(value: T) => U`) are not value mentions
             fn visit_ts_type_ann(&mut self, _: &swc_ecma_ast::TsTypeAnn) {}
         }
-        let mentions = |node: &dyn Fn(&mut Names)| {
+        let mentions = |stmt: &Stmt| {
             let mut names = Names::default();
-            node(&mut names);
+            stmt.visit_with(&mut names);
             names.0
         };
-        // Only the true cycle `const f = <closure mentioning h>; const h = g(.. f ..)`: a closure
-        // declaration that mentions an unannotated later binding whose initializer mentions
-        // that closure, so neither can move. (declaration index, insertion index)
+        if !stmts.iter().any(|stmt| matches!(stmt, Stmt::Decl(Decl::Fn(_)))) {
+            return std::borrow::Cow::Borrowed(stmts);
+        }
+        let mut cells: HashMap<String, usize> = HashMap::new();
+        for (index, stmt) in stmts.iter().enumerate() {
+            let mut bound = Vec::new();
+            match stmt {
+                Stmt::Decl(Decl::Var(var)) => {
+                    for declarator in &var.decls {
+                        Self::collect_pattern_bindings(&declarator.name, &mut bound);
+                    }
+                }
+                Stmt::Decl(Decl::Class(class)) => bound.push(class.ident.sym.to_string()),
+                _ => {}
+            }
+            for name in bound {
+                cells.insert(name, index);
+            }
+        }
+        let all: Vec<HashSet<String>> = stmts.iter().map(mentions).collect();
+        for (j, stmt) in stmts.iter().enumerate() {
+            let Stmt::Decl(Decl::Var(var)) = stmt else { continue };
+            if !matches!(var.kind, VarDeclKind::Const | VarDeclKind::Let) || var.declare {
+                continue;
+            }
+            let [declarator] = var.decls.as_slice() else { continue };
+            let (Pat::Ident(binding), Some(init)) = (&declarator.name, declarator.init.as_deref()) else { continue };
+            if binding.type_ann.is_some() || matches!(init, Expr::Arrow(_) | Expr::Fn(_)) {
+                continue;
+            }
+            let name = binding.id.sym.to_string();
+            let moved: Vec<usize> = (j + 1..stmts.len())
+                .filter(|&k| {
+                    let Stmt::Decl(Decl::Fn(function)) = &stmts[k] else { return false };
+                    let own = function.ident.sym.to_string();
+                    all[k].contains(&name)
+                        && all[..k].iter().enumerate().any(|(i, names)| i != k && names.contains(&own))
+                        && all[k].iter().all(|mention| {
+                            *mention == name || cells.get(mention).is_none_or(|&declared| declared < j)
+                        })
+                })
+                .collect();
+            if moved.is_empty() {
+                continue;
+            }
+            let sp = swc_common::DUMMY_SP;
+            let mut result: Vec<Stmt> = Vec::with_capacity(stmts.len() + 1);
+            for (index, stmt) in stmts.iter().enumerate() {
+                if moved.contains(&index) {
+                    continue;
+                }
+                if index != j {
+                    result.push(stmt.clone());
+                    continue;
+                }
+                result.push(Stmt::Decl(Decl::Var(Box::new(VarDecl {
+                    span: sp,
+                    ctxt: var.ctxt,
+                    kind: VarDeclKind::Let,
+                    declare: false,
+                    decls: vec![swc_ecma_ast::VarDeclarator {
+                        span: sp,
+                        name: Pat::Ident(binding.clone()),
+                        init: None,
+                        definite: false,
+                    }],
+                }))));
+                result.extend(moved.iter().map(|&k| stmts[k].clone()));
+                result.push(Stmt::Expr(swc_ecma_ast::ExprStmt {
+                    span: var.span,
+                    expr: Box::new(Expr::Assign(swc_ecma_ast::AssignExpr {
+                        span: var.span,
+                        op: swc_ecma_ast::AssignOp::Assign,
+                        left: swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Ident(
+                            swc_ecma_ast::BindingIdent { id: binding.id.clone(), type_ann: None },
+                        )),
+                        right: Box::new(init.clone()),
+                    })),
+                }));
+            }
+            // One binding per pass; a later binding may need the same treatment.
+            let again = Self::hoist_functions_over_bindings(&result).into_owned();
+            return std::borrow::Cow::Owned(again);
+        }
+        std::borrow::Cow::Borrowed(stmts)
+    }
+
+    /// `const fn = () => clear(h); const h = setImmediate(fn);`: an earlier statement mentions a
+    /// non-closure `const`/`let` declared after it. Declare the binding up front (`let h;`,
+    /// keeping its annotation) and turn the declaration into the assignment `h = init`.
+    pub(in crate::lower) fn predeclare_captured_bindings(stmts: &[Stmt]) -> std::borrow::Cow<'_, [Stmt]> {
+        use swc_ecma_visit::{Visit, VisitWith};
+        // `const c = wrap(() => h.x); ... const h = make();` (also the cycle `const f = <closure mentioning h>;
+        // const h = g(.. f ..)`): an earlier statement reads a later unannotated binding only inside a
+        // closure, so neither declaration can move. Declare `h` before that statement; it is assigned at
+        // its own declaration. (declaration index, insertion index)
+        #[derive(Default)]
+        struct Kinds<'n> {
+            name: &'n str,
+            depth: usize,
+            direct: bool,
+            deferred: bool,
+        }
+        impl Kinds<'_> {
+            fn closure<T: VisitWith<Self> + VisitWith<Declares>>(&mut self, node: &T) {
+                // A parameter or local of the same name shadows the later binding.
+                let mut declares = Declares { name: self.name.to_string(), found: false };
+                node.visit_with(&mut declares);
+                if declares.found {
+                    return;
+                }
+                self.depth += 1;
+                node.visit_children_with(self);
+                self.depth -= 1;
+            }
+        }
+        struct Declares {
+            name: String,
+            found: bool,
+        }
+        impl Visit for Declares {
+            fn visit_binding_ident(&mut self, binding: &swc_ecma_ast::BindingIdent) {
+                self.found |= binding.id.sym == self.name.as_str();
+            }
+        }
+        impl Visit for Kinds<'_> {
+            fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+                if ident.sym == self.name {
+                    if self.depth == 0 {
+                        self.direct = true;
+                    } else {
+                        self.deferred = true;
+                    }
+                }
+            }
+            fn visit_arrow_expr(&mut self, arrow: &swc_ecma_ast::ArrowExpr) {
+                self.closure(arrow);
+            }
+            fn visit_function(&mut self, function: &swc_ecma_ast::Function) {
+                self.closure(function);
+            }
+            fn visit_ts_type_ann(&mut self, _: &swc_ecma_ast::TsTypeAnn) {}
+            fn visit_prop_name(&mut self, _: &swc_ecma_ast::PropName) {}
+            fn visit_member_prop(&mut self, prop: &swc_ecma_ast::MemberProp) {
+                if let swc_ecma_ast::MemberProp::Computed(computed) = prop {
+                    computed.visit_with(self);
+                }
+            }
+        }
         let mut firsts: Vec<(usize, usize)> = Vec::new();
         for (j, stmt) in stmts.iter().enumerate() {
             let Stmt::Decl(Decl::Var(var)) = stmt else { continue };
@@ -274,20 +420,20 @@ impl<'a> FnLowerer<'a> {
             }
             let [declarator] = var.decls.as_slice() else { continue };
             let (Pat::Ident(binding), Some(init)) = (&declarator.name, declarator.init.as_deref()) else { continue };
-            if binding.type_ann.is_some() || !matches!(init, Expr::Call(_)) {
+            if binding.type_ann.is_some() || matches!(init, Expr::Arrow(_) | Expr::Fn(_)) {
                 continue;
             }
             let name = binding.id.sym.to_string();
-            let init_names = mentions(&|names| init.visit_with(names));
-            let earlier = stmts[..j].iter().position(|before| {
-                let Stmt::Decl(Decl::Var(v)) = before else { return false };
-                let [d] = v.decls.as_slice() else { return false };
-                let (Pat::Ident(closure), Some(body)) = (&d.name, d.init.as_deref()) else { return false };
-                matches!(body, Expr::Arrow(_) | Expr::Fn(_))
-                    && init_names.contains(closure.id.sym.as_ref())
-                    && mentions(&|names| body.visit_with(names)).contains(&name)
-            });
-            let Some(insert_at) = earlier else { continue };
+            let kinds = |stmt: &Stmt| {
+                let mut kinds = Kinds { name: &name, ..Default::default() };
+                stmt.visit_with(&mut kinds);
+                (kinds.direct, kinds.deferred)
+            };
+            // Any direct read before the declaration is a real TDZ error: leave it to report that.
+            if stmts[..j].iter().any(|before| kinds(before).0) {
+                continue;
+            }
+            let Some(insert_at) = stmts[..j].iter().position(|before| kinds(before).1) else { continue };
             firsts.push((j, insert_at));
         }
         if firsts.is_empty() {
@@ -697,6 +843,8 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_stmts_in_order(&mut self, stmts: &[Stmt]) -> Result<Vec<HirStmt>, String> {
+        let over_bindings = Self::hoist_functions_over_bindings(stmts);
+        let stmts: &[Stmt] = &over_bindings;
         let hoisted_closures = Self::hoist_forward_closure_consts(stmts);
         let hoisted_closures = Self::delay_forward_closure_consts(&hoisted_closures);
         let hoisted_closures = Self::predeclare_captured_bindings(&hoisted_closures);
@@ -1137,7 +1285,7 @@ impl<'a> FnLowerer<'a> {
             return Err("function mixes value-returning and bare `return` statements".into());
         }
         // A body that only returns byte buffers returns a `Bytes` (not its erased `number[]`).
-        if values.iter().all(|value| self.infer_expr_type_inner(value).is_ok_and(|ty| ty == HirType::Bytes)) {
+        if values.iter().all(|value| self.infer_expr_type_inner(value).is_ok_and(|ty| ty.is_bytes())) {
             return Ok(HirType::Bytes);
         }
         let mut members = Vec::new();

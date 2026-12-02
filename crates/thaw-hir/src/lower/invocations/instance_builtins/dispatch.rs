@@ -480,7 +480,7 @@ impl<'a> FnLowerer<'a> {
         let result = if matches!(typed_type, HirType::Void | HirType::Undefined) {
             let undefined = HirExpr::Call(Box::new(HirExpr::Var(crate::compiler_helpers::JSON_UNDEFINED.into())), Vec::new());
             HirExpr::EvalThen(Box::new(typed), Box::new(undefined))
-        } else if mutates && typed_type == HirType::Bytes {
+        } else if mutates && typed_type.is_bytes() {
             // `fill` / `reverse` / `copyWithin` return the receiver itself.
             HirExpr::EvalThen(Box::new(typed), Box::new(json.clone()))
         } else {

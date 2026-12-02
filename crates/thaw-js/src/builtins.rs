@@ -1622,6 +1622,15 @@ impl Interp {
         let Value::Object(o) = target else {
             return self.throw_error("TypeError", "Cannot add property to a non-object");
         };
+        // appending to an extensible plain array (a species/custom-constructor result): no descriptor object per element
+        if o.ext.get() == 0 && !o.frozen.get() && !o.len_ro.get() && !o.is_exotic() {
+            if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
+                if items.len() == i {
+                    items.push(v);
+                    return Ok(());
+                }
+            }
+        }
         let d = self.plain();
         put(&d, "value", v);
         put(&d, "writable", Value::Bool(true));
@@ -2621,47 +2630,113 @@ impl Interp {
                     return it.throw_error("TypeError", &format!("{shown} is not a function"));
                 }
                 let mapped = !matches!(map_fn, Value::Undefined);
-                let mut out: Vec<Value> = Vec::new();
-                let mut push = |it: &mut Interp, v: Value| -> R<()> {
-                    let v = if mapped {
-                        let i = Value::Number(out.len() as f64);
-                        it.call(&map_fn, &this_arg, &[v, i])?
-                    } else {
-                        v
-                    };
-                    out.push(v);
-                    Ok(())
-                };
+                if matches!(src, Value::Undefined | Value::Null) {
+                    let shown = it.inspect(&src, false);
+                    return it.throw_error("TypeError", &format!("{shown} is not iterable"));
+                }
+                // GetMethod(items, @@iterator)
+                let key = it.well_known_key("iterator");
+                let method = it.get(&src, &key)?;
+                if !matches!(method, Value::Undefined | Value::Null) && !method.is_callable() {
+                    return it.throw_error("TypeError", "Symbol.iterator is not a function");
+                }
                 let is_array =
                     matches!(&src, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)));
-                if is_array && it.array_iter_intact() {
-                    it.sparse_unsupported(&src)?;
-                    for v in it.array_items(&src) {
-                        push(it, v)?;
-                    }
-                } else if matches!(src, Value::Str(_) | Value::Object(_))
-                    && !it.for_each_iterated(&src, &mut push)?
-                {
+                let mut out: Vec<Value> = Vec::new();
+                let mut k = 0usize;
+                let target = if method.is_callable() {
+                    if custom.is_none()
+                        && !mapped
+                        && ((is_array && it.array_iter_intact()) || matches!(src, Value::Str(_)))
                     {
-                        let n = it.get(&src, "length")?;
-                        let n = it.num(&n);
-                        // ArrayCreate(len): a length past 2^32 - 1 is a RangeError before any element is read
-                        if n > 4294967295.0 {
-                            return it.throw_error("RangeError", "Invalid array length");
+                        // no user code runs: read in place
+                        if is_array {
+                            it.sparse_unsupported(&src)?;
                         }
-                        for i in 0..(if n.is_nan() { 0 } else { n as usize }) {
-                            let v = it.get(&src, &i.to_string())?;
-                            push(it, v)?;
+                        let found = it.for_each_iterated(&src, &mut |_, v| {
+                            out.push(v);
+                            Ok(())
+                        })?;
+                        debug_assert!(found);
+                        return Ok(it.array(out));
+                    }
+                    let a = match &custom {
+                        Some(c) => Some(it.construct_with(c, &[], c)?),
+                        None => None,
+                    };
+                    let iter = it.call(&method, &src, &[])?;
+                    if !matches!(iter, Value::Object(_)) {
+                        return it.throw_error(
+                            "TypeError",
+                            "Result of the Symbol.iterator method is not an object",
+                        );
+                    }
+                    let next = it.get(&iter, "next")?;
+                    loop {
+                        let r = it.call(&next, &iter, &[])?;
+                        if !matches!(r, Value::Object(_)) {
+                            return it.throw_error("TypeError", "Iterator result is not an object");
                         }
+                        if it.get(&r, "done")?.truthy() {
+                            break;
+                        }
+                        let v = it.get(&r, "value")?;
+                        let step = (|| -> R<()> {
+                            let v = if mapped {
+                                it.call(&map_fn, &this_arg, &[v, Value::Number(k as f64)])?
+                            } else {
+                                v
+                            };
+                            match &a {
+                                Some(a) => it.create_data_index(a, k, v)?,
+                                None => out.push(v),
+                            }
+                            Ok(())
+                        })();
+                        if let Err(e) = step {
+                            it.close_iterator(&iter);
+                            return Err(e);
+                        }
+                        k += 1;
                     }
-                }
-                if let Some(c) = custom {
-                    let n = out.len();
-                    let a = it.construct_with(&c, &[], &c)?;
-                    for (i, v) in out.into_iter().enumerate() {
-                        it.create_data_index(&a, i, v)?;
+                    a
+                } else {
+                    let obj = match &src {
+                        Value::Object(_) => src.clone(),
+                        p => Value::Object(it.box_primitive(p.clone())),
+                    };
+                    let n = it.get(&obj, "length")?;
+                    let n = it.tonum(&n)?;
+                    let len = if n.is_nan() {
+                        0.0
+                    } else {
+                        n.trunc().clamp(0.0, 9007199254740991.0)
+                    };
+                    // ArrayCreate(len): a length past 2^32 - 1 is a RangeError before any element is read
+                    if custom.is_none() && len > 4294967295.0 {
+                        return it.throw_error("RangeError", "Invalid array length");
                     }
-                    it.set_impl(&a, "length", Value::Number(n as f64), true)?;
+                    let a = match &custom {
+                        Some(c) => Some(it.construct_with(c, &[Value::Number(len)], c)?),
+                        None => None,
+                    };
+                    while (k as f64) < len {
+                        let v = it.get(&obj, &k.to_string())?;
+                        let v = if mapped {
+                            it.call(&map_fn, &this_arg, &[v, Value::Number(k as f64)])?
+                        } else {
+                            v
+                        };
+                        match &a {
+                            Some(a) => it.create_data_index(a, k, v)?,
+                            None => out.push(v),
+                        }
+                        k += 1;
+                    }
+                    a
+                };
+                if let Some(a) = target {
+                    it.set_impl(&a, "length", Value::Number(k as f64), true)?;
                     return Ok(a);
                 }
                 Ok(it.array(out))
@@ -2669,7 +2744,7 @@ impl Interp {
         }
         g.declare("Array", array, true);
         self.set_native(&ap, "push", |it, this, args| {
-            if !is_plain_array_receiver(this) {
+            if !is_plain_array_receiver(this) || chain_has_index(it) {
                 return generic_array_mutator(it, this, args, "push");
             }
             let Value::Object(o) = this else {
@@ -2714,7 +2789,7 @@ impl Interp {
             Ok(Value::Number(items.len() as f64))
         });
         self.set_native(&ap, "pop", |it, this, _| {
-            if !is_plain_array_receiver(this) {
+            if !is_plain_array_receiver(this) || chain_has_index(it) {
                 return generic_array_mutator(it, this, &[], "pop");
             }
             if let Value::Object(o) = this {
@@ -2754,7 +2829,7 @@ impl Interp {
             Ok(Value::Undefined)
         });
         self.set_native(&ap, "shift", |it, this, _| {
-            if !is_plain_array_receiver(this) {
+            if !is_plain_array_receiver(this) || chain_has_index(it) {
                 return generic_array_mutator(it, this, &[], "shift");
             }
             it.sparse_unsupported(this)?;
@@ -2782,7 +2857,7 @@ impl Interp {
             Ok(Value::Undefined)
         });
         self.set_native(&ap, "unshift", |it, this, args| {
-            if !is_plain_array_receiver(this) {
+            if !is_plain_array_receiver(this) || chain_has_index(it) {
                 return generic_array_mutator(it, this, args, "unshift");
             }
             it.sparse_unsupported(this)?;
@@ -2921,7 +2996,7 @@ impl Interp {
         for (name, last) in [("indexOf", false), ("lastIndexOf", true)] {
             self.set_native(&ap, name, move |it, this, args| {
                 it.array_this(this, name)?;
-                if !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
+                if hole_reads_chain(it, this) || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
                     return generic_array_search(it, this, args, u8::from(last));
                 }
                 if let Value::Object(o) = this {
@@ -2958,7 +3033,7 @@ impl Interp {
         }
         self.set_native(&ap, "includes", |it, this, args| {
             it.array_this(this, "includes")?;
-            if !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
+            if hole_reads_chain(it, this) || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
                 return generic_array_search(it, this, args, 2);
             }
             it.sparse_unsupported(this)?;
@@ -4287,6 +4362,29 @@ impl Interp {
 
 /// `indexOf` / `lastIndexOf` / `includes` over any array-like (spec steps with HasProperty and Get, in order).
 /// `mode`: 0 indexOf, 1 lastIndexOf, 2 includes.
+/// Whether an array read of a hole may find a value on the prototype chain: `this` is a plain array with a hole
+/// and `Array.prototype` or `Object.prototype` carries an index property.
+fn hole_reads_chain(it: &mut Interp, this: &Value) -> bool {
+    let Value::Object(o) = this else { return false };
+    let has_hole = matches!(&*o.kind.borrow(), Kind::Array(items) if items.iter().any(|v| matches!(v, Value::Hole)));
+    has_hole && chain_has_index(it)
+}
+
+/// Whether `Array.prototype` or `Object.prototype` carries an index property (a setter or value there is
+/// reached by an append or a hole read).
+fn chain_has_index(it: &mut Interp) -> bool {
+    let ap = it.array_proto.clone();
+    if ap.is_exotic()
+        || matches!(&*ap.kind.borrow(), Kind::Array(items) if items.iter().any(|v| !matches!(v, Value::Hole)))
+    {
+        return true;
+    }
+    let op = Value::Object(it.object_proto.clone());
+    it.own_keys(&op)
+        .iter()
+        .any(|k| crate::array_index(k).is_some())
+}
+
 fn generic_array_search(it: &mut Interp, this: &Value, args: &[Value], mode: u8) -> R<Value> {
     let o = match this {
         Value::Object(_) => this.clone(),

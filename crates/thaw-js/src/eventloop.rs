@@ -178,6 +178,8 @@ pub(crate) struct Rt {
     /// read (a native that must read it before allocating takes both, see `Interp::native_proto`).
     pub(crate) native_nt: Option<Value>,
     pub(crate) native_proto: Option<Value>,
+    /// `Array.prototype.values`, `%ArrayIteratorPrototype%.next` and `%ArrayIteratorPrototype%`, captured on first use.
+    pub(crate) array_iter_orig: Option<(Value, Value, Obj, Rc<str>)>,
     pub(crate) bigint_proto: Option<Obj>,
     pub(crate) generator_proto: Option<Obj>,
     pub(crate) async_generator_proto: Option<Obj>,
@@ -2749,7 +2751,20 @@ impl Interp {
                         format!("[{}] ", it.to_str(&c))
                     };
                     let pid = std::process::id();
-                    it.emit_err(&format!("(node:{pid}) {prefix}{name}: {msg}"));
+                    // Node appends the `--trace-*` hint to the first warning of the process only.
+                    static HINT_SHOWN: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    let hint = if HINT_SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        String::new()
+                    } else {
+                        let flag = if &*name == "DeprecationWarning" {
+                            "--trace-deprecation"
+                        } else {
+                            "--trace-warnings"
+                        };
+                        format!("\n(Use `node {flag} ...` to show where the warning was created)")
+                    };
+                    it.emit_err(&format!("(node:{pid}) {prefix}{name}: {msg}{hint}"));
                 }
                 Ok(Value::Undefined)
             });

@@ -1,4 +1,62 @@
 impl<'a> FnLowerer<'a> {
+    /// Legacy `Buffer(x)` / `new Buffer(x)` (Node DEP0005, still callable): a number argument is
+    /// `Buffer.alloc(n)` (zero-filled), any other is `Buffer.from(...)`, the same split as Node's
+    /// `Buffer()` body. The call is rewritten to the static `Buffer.alloc` / `Buffer.from` form.
+    // ponytail: no DEP0005 warning on stderr; a first argument of unknown static type is a compile error.
+    pub(in crate::lower) fn lower_legacy_buffer_call(
+        &mut self,
+        args: &[swc_ecma_ast::ExprOrSpread],
+    ) -> Result<HirExpr, String> {
+        let Some(first) = args.first() else {
+            return Err("`Buffer()` requires an argument".into());
+        };
+        if args.iter().any(|argument| argument.spread.is_some()) {
+            return Err("`Buffer(...)` does not support spread arguments".into());
+        }
+        let first_type = match self.peek_type_without_lowering(&first.expr) {
+            Some(ty) => Some(ty),
+            None => {
+                let saved_next = self.next_binding;
+                let lowered = self.lower_expr(&first.expr).ok().and_then(|value| self.infer_expr_type(&value).ok());
+                self.next_binding = saved_next;
+                lowered
+            }
+        };
+        let property = match first_type {
+            Some(HirType::F64) if args.len() == 1 => "alloc",
+            Some(HirType::F64) => return Err("`Buffer(number, ...)` takes only a size".into()),
+            Some(_) => "from",
+            None => return Err("`Buffer(...)` needs a first argument of known static type".into()),
+        };
+        let callee = swc_ecma_ast::Expr::Member(swc_ecma_ast::MemberExpr {
+            span: swc_common::DUMMY_SP,
+            obj: Box::new(swc_ecma_ast::Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                "Buffer".into(),
+                swc_common::DUMMY_SP,
+            ))),
+            prop: swc_ecma_ast::MemberProp::Ident(swc_ecma_ast::IdentName::new(
+                property.into(),
+                swc_common::DUMMY_SP,
+            )),
+        });
+        let routed = swc_ecma_ast::CallExpr {
+            span: swc_common::DUMMY_SP,
+            ctxt: swc_common::SyntaxContext::empty(),
+            callee: swc_ecma_ast::Callee::Expr(Box::new(callee)),
+            args: args.to_vec(),
+            type_args: None,
+        };
+        // Node emits DEP0005 once per process (`showFlaggedDeprecation`); the flag lives on the
+        // `process` object so the realm's `emitWarning` formats the line as Node does.
+        let warn = self.lower_expr(&legacy_buffer_warning_expr())?;
+        let warn_type = self.infer_expr_type(&warn)?;
+        let name = format!("__thaw_dep0005_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), warn_type.clone());
+        let call = self.lower_expr(&swc_ecma_ast::Expr::Call(routed))?;
+        self.wrap_call_argument_bindings(call, &[(name, warn_type, warn)])
+    }
+
     fn class_to_json_method(&self, ty: &HirType) -> bool {
         class_name_from_type(ty).is_some_and(|class| {
             self.signatures
@@ -526,6 +584,11 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_call(&mut self, call: &CallExpr) -> Result<HirExpr, String> {
+        if let Callee::Expr(callee) = &call.callee {
+            if matches!(callee.as_ref(), Expr::Ident(name) if name.sym == *"Buffer") && !self.scope.contains_key("Buffer") {
+                return self.lower_legacy_buffer_call(&call.args);
+            }
+        }
         let lowered = self.lower_call_unread(call)?;
         // `readDynamicValue` reads a `JsValue` handle into data; an operand that is already
         // `Json` (a thaw-js typed result) is that data, so reading it is the identity.
@@ -3045,6 +3108,21 @@ impl<'a> FnLowerer<'a> {
                         ("listen", 2) => "__thaw_listenWithCallback",
                         ("listen", 3) => "__thaw_listenWithHostCallback",
                         ("close", 1) => "__thaw_closeWithCallback",
+                        ("setTimeout", 2)
+                            if matches!(&object_ty, HirType::Object(fields)
+                                if fields.iter().any(|(name, _)| name == "__thaw_setTimeoutWithCallback")) =>
+                        {
+                            "__thaw_setTimeoutWithCallback"
+                        }
+                        ("on", 2)
+                            if matches!(
+                                call.args.first().map(|arg| arg.expr.as_ref()),
+                                Some(Expr::Lit(Lit::Str(event))) if event.value == *"timeout"
+                            ) && matches!(&object_ty, HirType::Object(fields)
+                                if fields.iter().any(|(name, _)| name == "__thaw_onTimeout")) =>
+                        {
+                            "__thaw_onTimeout"
+                        }
                         ("on", 2)
                             if matches!(
                                 call.args.first().map(|arg| arg.expr.as_ref()),
@@ -3114,6 +3192,39 @@ impl<'a> FnLowerer<'a> {
                             &call.args,
                             expected_return_hint.as_ref(),
                         );
+                    }
+                    // An `any`-typed field holding a callback (`this.cb()` with `cb: any`) is a
+                    // `registerNativeCallback` handle: call it like an `any` binding.
+                    if callable.is_none()
+                        && matches!(&object_ty, HirType::Object(fields) if fields.iter()
+                            .any(|(name, ty)| name == resolved_property && *ty == HirType::Json))
+                    {
+                        let field = HirExpr::PropAccess(
+                            Box::new(object_expr),
+                            object_ty.clone(),
+                            resolved_property.to_string(),
+                        );
+                        let callee_name = format!("__thaw_json_field_callee_{}", self.next_binding);
+                        self.next_binding += 1;
+                        self.scope.insert(callee_name.clone(), HirType::Json);
+                        let callee = self.coerce_to_declared(&HirType::JsValue, HirExpr::Var(callee_name.clone()))?;
+                        let fallback = callee.clone();
+                        let invoked = self.lower_dynamic_value_call_on(callee, &call.args)?;
+                        let checked = HirExpr::Conditional(
+                            Box::new(HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_json_is_nullish".into())),
+                                vec![HirExpr::Var(callee_name.clone())],
+                            )),
+                            Box::new(HirExpr::ThrowValue(
+                                Box::new(HirExpr::Lit(HirLit::Str(format!(
+                                    "\u{1}TypeError\u{1}{object_label}.{property} is not a function"
+                                )))),
+                                Box::new(fallback),
+                            )),
+                            Box::new(invoked),
+                            HirType::JsValue,
+                        );
+                        return self.wrap_call_argument_bindings(checked, &[(callee_name, HirType::Json, field)]);
                     }
                     if let Some((params, method_ret, rest, optional, public_overloads)) = callable {
                         // Compile-time marker: keep ordinary function-valued
@@ -3448,6 +3559,8 @@ impl<'a> FnLowerer<'a> {
                 | "clearInterval"
                 | "setImmediate"
                 | "clearImmediate"
+                | "__thaw_adopt_socket"
+                | "__thaw_adopt_head"
         ) && !self.scope.contains_key(&callee_name)
             && !self.signatures.contains_key(&callee_name)
         {
@@ -3480,7 +3593,12 @@ impl<'a> FnLowerer<'a> {
                     HirType::JsValue,
                     HirExpr::Call(
                         Box::new(HirExpr::Var("getDynamicValue".into())),
-                        vec![HirExpr::Lit(HirLit::Str(callee_name))],
+                        vec![HirExpr::Lit(HirLit::Str(if callee_name == "__thaw_adopt_socket" {
+                            // the socket must come from the user-visible `node:net` realm (`instanceof net.Socket`)
+                            "node:net::__thaw_adopt_socket".to_string()
+                        } else {
+                            callee_name
+                        }))],
                     ),
                 )],
             );
@@ -4145,9 +4263,9 @@ impl<'a> FnLowerer<'a> {
         }
 
         // `http.createServer(options, listener?)`: the native server takes only the listener, so the
-        // options literal is dropped, except `shouldUpgradeCallback`, which goes to the
-        // `__thaw_createServerWithOptions` variant.
-        // ponytail: other option keys are ignored (the server keeps fixed limits); wire them when needed.
+        // options literal is dropped; `shouldUpgradeCallback` goes to the `__thaw_setShouldUpgrade` setter and the
+        // plain-valued options to `__thaw_setNumberOption`, both chained on the server.
+        // ponytail: option keys with non-literal booleans or object values (IncomingMessage, ServerResponse, ...) are ignored.
         if callee_name == "createServer"
             && matches!(call.args.first(), Some(first) if first.spread.is_none() && matches!(first.expr.as_ref(), Expr::Object(_)))
             && call.args.len() <= 2
@@ -4184,16 +4302,58 @@ impl<'a> FnLowerer<'a> {
             });
             let mut routed = call.clone();
             routed.args = vec![listener];
+            // Chain the setters on the server: `createServer(listener).__thaw_setShouldUpgrade(cb).__thaw_setNumberOption(..)`.
+            let chain = |server: Expr, method: &str, args: Vec<swc_ecma_ast::ExprOrSpread>| {
+                Expr::Call(swc_ecma_ast::CallExpr {
+                    span: call.span,
+                    ctxt: Default::default(),
+                    callee: Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                        span: call.span,
+                        obj: Box::new(server),
+                        prop: MemberProp::Ident(swc_ecma_ast::IdentName::new(method.into(), call.span)),
+                    }))),
+                    args,
+                    type_args: None,
+                })
+            };
+            let arg = |expr: Expr| swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(expr) };
+            let mut server = Expr::Call(routed);
             if let Some(should_upgrade) = should_upgrade {
-                if self.signatures.contains_key("__thaw_createServerWithOptions") {
-                    routed.args.push(swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade });
-                    routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
-                        "__thaw_createServerWithOptions".into(),
-                        call.span,
-                    ))));
-                }
+                server = chain(server, "__thaw_setShouldUpgrade", vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade }]);
             }
-            return self.lower_call(&routed);
+            // Every Node `http.createServer` option that has a plain value is kept on the server; the
+            // timeouts take effect, the rest are retained for `__thaw_setNumberOption` readers.
+            const NUMBER_OPTIONS: [&str; 8] = [
+                "keepAliveTimeout", "headersTimeout", "requestTimeout", "timeout",
+                "connectionsCheckingInterval", "maxHeaderSize", "keepAliveInitialDelay", "highWaterMark",
+            ];
+            const BOOLEAN_OPTIONS: [&str; 7] = [
+                "noDelay", "keepAlive", "insecureHTTPParser", "joinDuplicateHeaders",
+                "rejectNonStandardBodyWrites", "requireHostHeader", "optimizeEmptyRequests",
+            ];
+            for prop in &options.props {
+                let swc_ecma_ast::PropOrSpread::Prop(prop) = prop else { continue };
+                let swc_ecma_ast::Prop::KeyValue(kv) = prop.as_ref() else { continue };
+                let swc_ecma_ast::PropName::Ident(key) = &kv.key else { continue };
+                let name = key.sym.to_string();
+                let value = if NUMBER_OPTIONS.contains(&name.as_str()) {
+                    kv.value.as_ref().clone()
+                } else if BOOLEAN_OPTIONS.contains(&name.as_str()) {
+                    match kv.value.as_ref() {
+                        Expr::Lit(Lit::Bool(flag)) => Expr::Lit(Lit::Num(swc_ecma_ast::Number {
+                            span: call.span,
+                            value: if flag.value { 1.0 } else { 0.0 },
+                            raw: None,
+                        })),
+                        _ => continue,
+                    }
+                } else {
+                    continue;
+                };
+                let name_literal = Expr::Lit(Lit::Str(swc_ecma_ast::Str { span: call.span, value: name.as_str().into(), raw: None }));
+                server = chain(server, "__thaw_setNumberOption", vec![arg(name_literal), arg(value)]);
+            }
+            return self.lower_expr(&server);
         }
 
         let signature = self.signatures.get(&callee_name).cloned();
@@ -4818,7 +4978,7 @@ impl<'a> FnLowerer<'a> {
                             ctxt: Default::default(),
                             callee: Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
                                 span,
-                                obj: Box::new(source),
+                                obj: Box::new(source.clone()),
                                 prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("slice".into(), span)),
                             }))),
                             args: vec![swc_ecma_ast::ExprOrSpread {
@@ -4831,7 +4991,71 @@ impl<'a> FnLowerer<'a> {
                             }],
                             type_args: None,
                         });
-                        let tail = self.lower_expr_with_expected_type(&slice, Some(&HirType::Array(Box::new(element))))?;
+                        let json_wrap = element == HirType::Json && !matches!(&source_type, HirType::Array(e) if **e == HirType::Json);
+                        let mut slice = slice;
+                        // `f(a, ...xs)` into `...Json[]`: spread `[a, ...xs]` as one typed array before the Json map.
+                        if json_wrap && lowered_arguments.len() > fixed {
+                            let leading_count = lowered_arguments.len() - fixed;
+                            if let Some(position) = call.args.iter().position(|candidate| std::ptr::eq(candidate, arg)).filter(|position| *position >= leading_count) {
+                                let leading = &call.args[position - leading_count..position];
+                                if leading.iter().all(|candidate| candidate.spread.is_none()) {
+                                    let mut elems = leading.iter().cloned().map(Some).collect::<Vec<_>>();
+                                    elems.push(Some(swc_ecma_ast::ExprOrSpread { spread: Some(span), expr: Box::new(source.clone()) }));
+                                    lowered_arguments.truncate(fixed);
+                                    slice = Expr::Array(swc_ecma_ast::ArrayLit { span, elems });
+                                }
+                            }
+                        }
+                        // A typed array into a `...Json[]` rest is mapped through an `any` identity so each element becomes `Json`.
+                        let slice = if json_wrap {
+                            let any = || Box::new(swc_ecma_ast::TsTypeAnn {
+                                span,
+                                type_ann: Box::new(swc_ecma_ast::TsType::TsKeywordType(swc_ecma_ast::TsKeywordType {
+                                    span,
+                                    kind: swc_ecma_ast::TsKeywordTypeKind::TsAnyKeyword,
+                                })),
+                            });
+                            let item = || Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("__thaw_rest_item".into(), span));
+                            let identity = Expr::Arrow(swc_ecma_ast::ArrowExpr {
+                                span,
+                                ctxt: Default::default(),
+                                params: vec![swc_ecma_ast::Pat::Ident(swc_ecma_ast::BindingIdent {
+                                    id: swc_ecma_ast::Ident::new_no_ctxt("__thaw_rest_item".into(), span),
+                                    type_ann: Some(any()),
+                                })],
+                                body: Box::new(swc_ecma_ast::ArrowFunctionBody::Expr(Box::new(item()))),
+                                is_async: false,
+                                is_generator: false,
+                                type_params: None,
+                                return_type: Some(any()),
+                            });
+                            Expr::Call(swc_ecma_ast::CallExpr {
+                                span,
+                                ctxt: Default::default(),
+                                callee: Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                                    span,
+                                    obj: Box::new(slice),
+                                    prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("map".into(), span)),
+                                }))),
+                                args: vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(identity) }],
+                                type_args: None,
+                            })
+                        } else {
+                            slice
+                        };
+                        let tail = self.lower_expr_with_expected_type(&slice, Some(&HirType::Array(Box::new(element.clone()))))?;
+                        // Arguments before the spread that already sit in rest positions
+                        // (`f(a, ...xs)` into `f(...rest)`) join the forwarded tail.
+                        let tail = if lowered_arguments.len() > fixed {
+                            let leading = lowered_arguments
+                                .split_off(fixed)
+                                .into_iter()
+                                .map(|value| self.coerce_to_declared(&element, value))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            HirExpr::ArrayConcat(vec![HirExpr::ArrayLit(leading), tail], element)
+                        } else {
+                            tail
+                        };
                         lowered_arguments.push(tail);
                         forwarded_rest_array = true;
                     }
@@ -5356,7 +5580,7 @@ impl<'a> FnLowerer<'a> {
                 // value (evaluation order); rebuild the body as `Json` with that field branded.
                 HirExpr::Call(callee, call_args) if matches!(callee.as_ref(),
                     HirExpr::Lambda(_, params, _, body) if matches!(body.as_ref(), HirExpr::ObjectLit(_))
-                        && params.iter().any(|param| param.ty == HirType::Bytes)) => {
+                        && params.iter().any(|param| param.ty.is_bytes())) => {
                     let HirExpr::Lambda(captures, params, _, body) = *callee else { unreachable!() };
                     let HirExpr::ObjectLit(fields) = *body else { unreachable!() };
                     let entries = fields.into_iter()
@@ -5532,7 +5756,7 @@ impl<'a> FnLowerer<'a> {
                     && matches!(call.args[2].expr.as_ref(), Expr::Ident(_) | Expr::Lit(_))
                 {
                     let buffer = self.lower_expr(&call.args[1].expr)?;
-                    if self.infer_expr_type_inner(&buffer)? == HirType::Bytes {
+                    if self.infer_expr_type_inner(&buffer)?.is_bytes() {
                         Some((buffer, self.lower_expr(&call.args[2].expr)?))
                     } else {
                         None
@@ -6752,4 +6976,51 @@ fn bind_listener_receiver(call: &CallExpr, temp: &str) -> Option<(CallExpr, Opti
         }
     }
     Some((routed, Some(receiver)))
+}
+
+/// `process.__thaw_dep0005 || (process.__thaw_dep0005 = true, process.emitWarning(...))`, the once-per-process
+/// DEP0005 warning emitted before each legacy `Buffer(...)` call.
+fn legacy_buffer_warning_expr() -> swc_ecma_ast::Expr {
+    use swc_common::{SyntaxContext, DUMMY_SP};
+    use swc_ecma_ast::*;
+    fn ident(name: &str) -> Ident {
+        Ident::new_no_ctxt(name.into(), DUMMY_SP)
+    }
+    fn member(object: Expr, property: &str) -> MemberExpr {
+        MemberExpr {
+            span: DUMMY_SP,
+            obj: Box::new(object),
+            prop: MemberProp::Ident(IdentName::new(property.into(), DUMMY_SP)),
+        }
+    }
+    fn string(value: &str) -> Expr {
+        Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: value.into(), raw: None }))
+    }
+    fn arg(expr: Expr) -> ExprOrSpread {
+        ExprOrSpread { spread: None, expr: Box::new(expr) }
+    }
+    let flag = || Expr::Member(member(Expr::Ident(ident("process")), "__thaw_dep0005"));
+    let emit = Expr::Call(CallExpr {
+        span: DUMMY_SP,
+        ctxt: SyntaxContext::empty(),
+        callee: Callee::Expr(Box::new(Expr::Member(member(Expr::Ident(ident("process")), "emitWarning")))),
+        args: vec![
+            arg(string("Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.")),
+            arg(string("DeprecationWarning")),
+            arg(string("DEP0005")),
+        ],
+        type_args: None,
+    });
+    let mark = Expr::Assign(AssignExpr {
+        span: DUMMY_SP,
+        op: AssignOp::Assign,
+        left: AssignTarget::Simple(SimpleAssignTarget::Member(member(Expr::Ident(ident("process")), "__thaw_dep0005"))),
+        right: Box::new(Expr::Lit(Lit::Bool(Bool { span: DUMMY_SP, value: true }))),
+    });
+    Expr::Bin(BinExpr {
+        span: DUMMY_SP,
+        op: BinaryOp::LogicalOr,
+        left: Box::new(flag()),
+        right: Box::new(Expr::Seq(SeqExpr { span: DUMMY_SP, exprs: vec![Box::new(mark), Box::new(emit)] })),
+    })
 }
