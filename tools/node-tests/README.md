@@ -38,7 +38,7 @@ Statuses: pass / build-fail (normalised `thaw build` error) / runtime-fail (firs
 ## Shim limits (AOT)
 
 The shim keeps upstream function bodies; deviations forced by the AOT compiler are marked `ponytail:` in `shim/index.ts`:
-`mustCall(fn, n)` needs a function first argument (`mustCall()`/`mustCall(n)` are eligible, because Node accepts them, and
-build-fail on thaw), the wrapper does not forward `this` and does not copy `name`/`length`, and `expectWarning` is omitted
+`mustCall()`, `mustCall(n)` and `this` forwarding follow upstream (the wrapper does not copy `name`/`length`),
+and `expectWarning` is omitted
 (its users are eligible and build-fail on thaw). `tmpdir.ts` uses a per-process `test/.tmp.<pid>` directory (removed when a run
 ends) and plain string concatenation, because `path.join` in a non-entry module's top-level initializer returns `.` on thaw.

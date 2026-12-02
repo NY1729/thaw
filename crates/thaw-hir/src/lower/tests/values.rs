@@ -2616,6 +2616,25 @@ fn dynamic_callback_preserves_explicit_native_signature() {
 }
 
 #[test]
+fn optional_any_callback_and_promise_callback_of_any_type_lower() {
+    let module = thaw_parser::parse_typescript(
+        r#"
+        function wrap(fn?: any): any {
+            return function (this: any, ...args: any[]) { return Reflect.apply(fn, this, args); };
+        }
+        function main(): void {
+            const cb: any = wrap(() => 1);
+            Promise.resolve(1).then(cb);
+            Promise.resolve(2).then(wrap((value: number) => value));
+            wrap()();
+        }
+        "#,
+    )
+    .unwrap();
+    lower_module(&module).unwrap();
+}
+
+#[test]
 fn lowers_numeric_typed_array_constructors_through_the_dynamic_host() {
     let program = lower(
         r#"

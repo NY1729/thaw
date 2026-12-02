@@ -1,0 +1,5 @@
+{
+  "name": "any-held closure with a rest parameter called with fewer arguments than fixed parameters",
+  "expect": "matched",
+  "source": "function main() {\n  const g: any = (err: any, ...args: any[]) => { console.log('g', typeof err, args.length); };\n  g();\n  g(1);\n  g(1, 2, 3);\n  const k: any = (a: any, b: any, ...args: any[]) => { console.log('k', typeof a, typeof b, args.length); };\n  k();\n  k(1);\n  k(1, 2);\n}\n"
+}
