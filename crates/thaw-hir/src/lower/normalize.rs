@@ -3423,8 +3423,8 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
             type_args: None,
         })
     }
-    fn wrap(callback: Box<Expr>, span: swc_common::Span) -> Option<Box<Expr>> {
-        match *callback {
+    fn wrap(callback: Expr, span: swc_common::Span) -> Option<Box<Expr>> {
+        match callback {
             Expr::Arrow(mut arrow) => {
                 if arrow.is_async || arrow.params.len() < 2 {
                     return Some(Box::new(Expr::Arrow(arrow)));
@@ -3513,7 +3513,7 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
             let span = call.span;
             let placeholder = Box::new(Expr::Lit(Lit::Null(Null { span })));
             let callback = std::mem::replace(&mut call.args[1].expr, placeholder);
-            match wrap(callback.clone(), span) {
+            match wrap(*callback.clone(), span) {
                 Some(wrapped) => {
                     call.args[1].expr = wrapped;
                     prop.sym = "__thaw_onUpgrade".into();
