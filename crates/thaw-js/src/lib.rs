@@ -1031,9 +1031,27 @@ pub(crate) fn hidden_global_name(name: &str) -> bool {
 /// A resolved assignment / update / read-modify-write target.
 enum Loc<'a> {
     Ident(&'a a::Ident),
+    /// An identifier resolved up front (a `with` record or an eval-visible scope): the write goes to it
+    /// even when a nearer binding appears or the property vanishes meanwhile.
+    Ref(&'a a::Ident, IdRef),
     Prop(Value, Key<'a>),
     /// `obj[i]` with a non-negative integer `i`.
     Index(Value, usize),
+    /// `obj[k]` whose key is an object still awaiting ToPropertyKey (it runs at GetValue/PutValue).
+    Raw(Value, Value),
+    /// `super[key]`: the super base, the `this` receiver and the converted key.
+    Super(Value, Value, Rc<str>),
+    /// `super[k]` with `k` awaiting ToPropertyKey.
+    RawSuper(Value, Value, Value),
+}
+
+/// The binding an identifier reference resolved to (ResolveBinding), kept for the later Get/Put.
+enum IdRef {
+    /// A `with` object whose `HasBinding` held.
+    Obj(Obj),
+    /// A declarative scope that binds the name.
+    Decl(Rc<Scope>),
+    Unresolved,
 }
 
 /// A property key: borrowed from the syntax tree for `obj.name`, owned when computed.
@@ -1751,6 +1769,10 @@ pub struct Interp {
     pub(crate) sources: FxMap<u32, Rc<str>>,
     /// For statements (by position) whose body creates closures, so each iteration needs its own bindings.
     loop_captures: FxMap<(u32, u32), bool>,
+    /// By assignment position: the right-hand side holds a direct `eval`.
+    eval_rhs: FxMap<(u32, u32), bool>,
+    /// By function position: an object-literal method whose body reaches `super`.
+    pub(crate) uses_super: FxMap<(u32, u32), bool>,
     /// Shared `Rc<str>` for every name declared by `let`/`const`/class/hoisted function/catch/destructuring,
     /// so re-executing a declaration reuses one allocation. Per Interp: never shared across threads.
     // ponytail: grows with distinct declared names; eval-generated names are unbounded, cap it if that shows.
@@ -1955,6 +1977,8 @@ impl Interp {
             tpl_cache: FxMap::default(),
             sources: FxMap::default(),
             loop_captures: FxMap::default(),
+            eval_rhs: FxMap::default(),
+            uses_super: FxMap::default(),
             names: Default::default(),
             run_id: 0,
             native_bundles: 0,
@@ -4443,6 +4467,11 @@ impl Interp {
                 None => cur = s.parent.as_deref(),
             }
         }
+        // a property of the global object itself: its [[Set]] decides (an accessor's setter, a data write)
+        if self.global_own_slot(name).is_some() {
+            let g = Value::Object(self.global_object.clone());
+            return self.set_impl(&g, name, value, strict);
+        }
         // sloppy-mode implicit global (strict code: a ReferenceError, unless the switch is off)
         self.strict_fail(strict, "ReferenceError", |_| {
             format!("{name} is not defined")
@@ -4503,18 +4532,16 @@ impl Interp {
                 if !matches!(value, Value::Object(_) | Value::Str(_)) {
                     return self.throw_error("TypeError", "value is not iterable");
                 }
-                // only as many values as the pattern names are pulled (all of them with a rest element)
-                let wanted = if ap
-                    .elems
-                    .iter()
-                    .any(|el| matches!(el, Some(a::Pat::Rest(_))))
+                // a plain array whose iteration protocol is intact, a string, a Map/Set: read directly
+                let direct = if matches!(&value, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)))
+                    && !self.array_iter_intact()
                 {
                     None
                 } else {
-                    Some(ap.elems.len())
+                    self.iter_items(&value)
                 };
-                let Some(items) = self.iter_protocol_limit(&value, wanted)? else {
-                    return self.throw_error("TypeError", "value is not iterable");
+                let Some(items) = direct else {
+                    return self.bind_array_lazy(ap, &value, scope, declare);
                 };
                 for (i, el) in ap.elems.iter().enumerate() {
                     match el {
@@ -4542,9 +4569,10 @@ impl Interp {
                     match p {
                         a::ObjectPatProp::KeyValue(kv) => {
                             let k = self.prop_name(&kv.key, scope)?;
+                            let loc = self.pat_target_loc(&kv.value, scope, declare)?;
                             let v = self.get(&value, &k)?;
                             used.push(k);
-                            self.bind_pattern(&kv.value, v, scope, declare)?;
+                            self.pat_finish(&kv.value, loc, v, scope, declare)?;
                         }
                         a::ObjectPatProp::Assign(ap) => {
                             let k: Rc<str> = ap.key.id.sym.as_ref().into();
@@ -4560,16 +4588,7 @@ impl Interp {
                         }
                         a::ObjectPatProp::Rest(r) => {
                             let rest = self.plain();
-                            let keys = self
-                                .own_keys(&value)
-                                .into_iter()
-                                .chain(self.own_enumerable_symbol_keys(&value));
-                            for k in keys {
-                                if !used.contains(&k) {
-                                    let v = self.get(&value, &k)?;
-                                    put(&rest, &k, v);
-                                }
-                            }
+                            self.copy_data_properties(&rest, &value, &used)?;
                             self.bind_pattern(&r.arg, Value::Object(rest), scope, declare)?;
                         }
                     }
@@ -4578,6 +4597,185 @@ impl Interp {
             }
             _ => unsupported("pattern kind"),
         }
+    }
+
+    /// The reference of a destructuring target that is not itself a pattern (`[a.b] = ..`, `{k: a[i]} = ..`),
+    /// evaluated before the value is fetched. A plain binding (`declare`, identifiers) has none.
+    fn pat_target_loc<'a>(
+        &mut self,
+        pat: &'a a::Pat,
+        scope: &Rc<Scope>,
+        declare: bool,
+    ) -> R<Option<Loc<'a>>> {
+        if declare {
+            return Ok(None);
+        }
+        match pat {
+            a::Pat::Expr(e) => Ok(Some(self.loc_of_deferred(e, None, scope)?)),
+            a::Pat::Assign(d) => self.pat_target_loc(&d.left, scope, declare),
+            _ => Ok(None),
+        }
+    }
+
+    /// Stores `value` into a destructuring element: the default initializer when `value` is `undefined`, then
+    /// either the pre-evaluated reference `loc` or the nested pattern.
+    fn pat_finish(
+        &mut self,
+        pat: &a::Pat,
+        loc: Option<Loc<'_>>,
+        value: Value,
+        scope: &Rc<Scope>,
+        declare: bool,
+    ) -> R<()> {
+        let Some(loc) = loc else {
+            return self.bind_pattern(pat, value, scope, declare);
+        };
+        let mut value = value;
+        if let a::Pat::Assign(d) = pat {
+            if matches!(value, Value::Undefined) {
+                value = self.eval(&d.right, scope)?;
+                if let a::Pat::Ident(id) = &*d.left {
+                    name_if_anonymous_def(&d.right, &value, &id.id.sym);
+                }
+            }
+        }
+        self.write_loc(&loc, value, scope)
+    }
+
+    /// `IteratorStepValue` on a destructuring iterator: `None` once it is done. Any error marks it done (it is
+    /// then not closed).
+    pub(crate) fn dstr_step(
+        &mut self,
+        iter: &Value,
+        next: &Value,
+        done: &mut bool,
+    ) -> R<Option<Value>> {
+        let r = match self.call(next, iter, &[]) {
+            Ok(r) => r,
+            Err(e) => {
+                *done = true;
+                return Err(e);
+            }
+        };
+        if !matches!(r, Value::Object(_)) {
+            *done = true;
+            return self.throw_error("TypeError", "Iterator result is not an object");
+        }
+        let finished = match self.get(&r, "done") {
+            Ok(d) => d.truthy(),
+            Err(e) => {
+                *done = true;
+                return Err(e);
+            }
+        };
+        if finished {
+            *done = true;
+            return Ok(None);
+        }
+        match self.get(&r, "value") {
+            Ok(v) => Ok(Some(v)),
+            Err(e) => {
+                *done = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// `IteratorClose`: `return()` is looked up and called; with a throw completion its own errors are
+    /// dropped, otherwise they propagate and a non-object result is a TypeError.
+    pub(crate) fn iterator_close(&mut self, iter: &Value, completion_is_throw: bool) -> R<()> {
+        let ret = match self.get(iter, "return") {
+            Ok(r) => r,
+            Err(e) => return if completion_is_throw { Ok(()) } else { Err(e) },
+        };
+        if matches!(ret, Value::Undefined | Value::Null) {
+            return Ok(());
+        }
+        let r = match self.call(&ret, iter, &[]) {
+            Ok(r) => r,
+            Err(e) => return if completion_is_throw { Ok(()) } else { Err(e) },
+        };
+        if !completion_is_throw && !matches!(r, Value::Object(_)) {
+            return self.throw_error("TypeError", "Iterator result is not an object");
+        }
+        Ok(())
+    }
+
+    /// Array destructuring that steps the iterator one element at a time, closing it when the pattern ends
+    /// early or an element's evaluation is abrupt.
+    fn bind_array_lazy(
+        &mut self,
+        ap: &a::ArrayPat,
+        value: &Value,
+        scope: &Rc<Scope>,
+        declare: bool,
+    ) -> R<()> {
+        let Some((iter, next)) = self.get_iterator(value)? else {
+            return self.throw_error("TypeError", "value is not iterable");
+        };
+        let mut done = false;
+        let res = self.bind_array_elems(ap, &iter, &next, &mut done, scope, declare);
+        match res {
+            Ok(()) => {
+                if !done {
+                    self.iterator_close(&iter, false)?;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if !done {
+                    let is_throw = matches!(e, Ctl::Throw(_));
+                    // a `return()` completion's own failure replaces the original completion
+                    if let Err(e2) = self.iterator_close(&iter, is_throw) {
+                        return Err(e2);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn bind_array_elems(
+        &mut self,
+        ap: &a::ArrayPat,
+        iter: &Value,
+        next: &Value,
+        done: &mut bool,
+        scope: &Rc<Scope>,
+        declare: bool,
+    ) -> R<()> {
+        for el in &ap.elems {
+            match el {
+                None => {
+                    if !*done {
+                        self.dstr_step(iter, next, done)?;
+                    }
+                }
+                Some(a::Pat::Rest(r)) => {
+                    let loc = self.pat_target_loc(&r.arg, scope, declare)?;
+                    let mut rest = Vec::new();
+                    while !*done {
+                        match self.dstr_step(iter, next, done)? {
+                            Some(v) => rest.push(v),
+                            None => break,
+                        }
+                    }
+                    let rest = self.array(rest);
+                    self.pat_finish(&r.arg, loc, rest, scope, declare)?;
+                }
+                Some(p) => {
+                    let loc = self.pat_target_loc(p, scope, declare)?;
+                    let v = if *done {
+                        Value::Undefined
+                    } else {
+                        self.dstr_step(iter, next, done)?
+                            .unwrap_or(Value::Undefined)
+                    };
+                    self.pat_finish(p, loc, v, scope, declare)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     // ----- entry points -----
@@ -5768,12 +5966,15 @@ impl Interp {
                     };
                     match outcome {
                         Ok(false) => {}
+                        // `break`: a normal completion, so `return()` errors and a non-object result surface
                         Ok(true) => {
-                            self.close_iterator(&iterator);
+                            self.iterator_close(&iterator, false)?;
                             break;
                         }
                         Err(e) => {
-                            self.close_iterator(&iterator);
+                            // a throw completion keeps its error; return/continue-outer propagate `return()`'s
+                            let is_throw = matches!(e, Ctl::Throw(_));
+                            self.iterator_close(&iterator, is_throw)?;
                             return Err(e);
                         }
                     }
@@ -5845,7 +6046,7 @@ impl Interp {
             a::MemberProp::Ident(i) => Ok(Key::Borrowed(&i.sym)),
             a::MemberProp::Computed(c) => {
                 let v = self.eval(&c.expr, scope)?;
-                Ok(Key::Owned(self.key_of(&v)))
+                Ok(Key::Owned(self.prop_key(&v)?))
             }
             a::MemberProp::PrivateName(p) => Ok(Key::Owned(self.private_key(&p.name, scope))),
         }
@@ -5921,14 +6122,7 @@ impl Interp {
                     match p {
                         a::PropOrSpread::Spread(sp) => {
                             let src = self.eval(&sp.expr, scope)?;
-                            let keys = self
-                                .own_keys(&src)
-                                .into_iter()
-                                .chain(self.own_enumerable_symbol_keys(&src));
-                            for k in keys {
-                                let v = self.get(&src, &k)?;
-                                put(&obj, &k, v);
-                            }
+                            self.copy_data_properties(&obj, &src, &[])?;
                         }
                         a::PropOrSpread::Prop(p) => match &**p {
                             a::Prop::KeyValue(kv) => {
@@ -5951,26 +6145,29 @@ impl Interp {
                             a::Prop::Method(m) => {
                                 let k = self.prop_name(&m.key, scope)?;
                                 let name = self.fn_name_of_key(&k);
-                                let f = self.method_value(Some(name), &m.function, scope)?;
+                                let home = self.method_home_scope(&m.function, &obj, scope);
+                                let f = self.method_value(Some(name), &m.function, &home)?;
                                 put(&obj, &k, f);
                             }
                             a::Prop::Getter(g) => {
                                 let k = self.prop_name(&g.key, scope)?;
                                 let name = self.fn_name_of_key(&k);
+                                let home = self.method_home_scope(&g.function, &obj, scope);
                                 let f = self.method_value(
                                     Some(format!("get {name}").into()),
                                     &g.function,
-                                    scope,
+                                    &home,
                                 )?;
                                 define_accessor(&obj, &k, Some(f), None, true);
                             }
                             a::Prop::Setter(s) => {
                                 let k = self.prop_name(&s.key, scope)?;
                                 let name = self.fn_name_of_key(&k);
+                                let home = self.method_home_scope(&s.function, &obj, scope);
                                 let f = self.method_value(
                                     Some(format!("set {name}").into()),
                                     &s.function,
-                                    scope,
+                                    &home,
                                 )?;
                                 define_accessor(&obj, &k, None, Some(f), true);
                             }
@@ -5987,7 +6184,7 @@ impl Interp {
                 match self.member_loc(obj, &m.prop, scope)? {
                     Loc::Index(obj, i) => self.get_index(&obj, i),
                     Loc::Prop(obj, key) => self.get(&obj, &key),
-                    Loc::Ident(_) => unreachable!(),
+                    _ => unreachable!(),
                 }
             }
             a::Expr::Call(c) => {
@@ -6162,15 +6359,8 @@ impl Interp {
             a::Expr::Class(c) => self.eval_class(c.ident.as_ref(), &c.class, scope),
             a::Expr::OptChain(oc) => Ok(self.eval_opt(oc, scope)?.unwrap_or(Value::Undefined)),
             a::Expr::SuperProp(sp) => {
-                let base = self.super_base(scope)?;
-                let key: Rc<str> = match &sp.prop {
-                    a::SuperProp::Ident(i) => i.sym.as_ref().into(),
-                    a::SuperProp::Computed(c) => {
-                        let v = self.eval(&c.expr, scope)?;
-                        self.key_of(&v)
-                    }
-                };
-                self.super_read(&base, &key, scope)
+                let loc = self.super_loc(sp, scope)?;
+                self.read_loc(&loc, scope)
             }
             a::Expr::TaggedTpl(t) => {
                 let (f, this) = match &*t.tag {
@@ -6260,7 +6450,7 @@ impl Interp {
             a::PropName::Num(n) => number_to_string(n.value).into(),
             a::PropName::Computed(c) => {
                 let v = self.eval(&c.expr, scope)?;
-                self.key_of(&v)
+                self.prop_key(&v)?
             }
             _ => return unsupported("property name"),
         })
@@ -6405,24 +6595,46 @@ impl Interp {
                 return Ok(value);
             }
         };
-        if let a::SimpleAssignTarget::Ident(i) = target {
-            if let Some(v) = self.ident_rmw_fast(scope, &i.id.sym, asg) {
-                return Ok(v);
+        // `(x) = f` is not an IsIdentifierRef target: the function stays anonymous
+        let mut named = true;
+        let mut target_expr: Option<&a::Expr> = None;
+        let t = target;
+        if let a::SimpleAssignTarget::Paren(p) = t {
+            named = false;
+            let mut e = &*p.expr;
+            while let a::Expr::Paren(q) = e {
+                e = &q.expr;
+            }
+            target_expr = Some(e);
+        }
+        if named {
+            if let a::SimpleAssignTarget::Ident(i) = target {
+                if let Some(v) = self.ident_rmw_fast(scope, &i.id.sym, asg) {
+                    return Ok(v);
+                }
             }
         }
-        // the target's object and key are evaluated once, before the right-hand side
-        let loc = match target {
-            a::SimpleAssignTarget::Ident(i) => Loc::Ident(&i.id),
-            a::SimpleAssignTarget::Member(m) => {
+        // the target's object and key are evaluated once, before the right-hand side; a computed key's
+        // ToPropertyKey runs at GetValue (compound) or PutValue (plain), once
+        let plain = matches!(asg.op, A::Assign);
+        let mut loc = match (target_expr, target) {
+            (Some(e), _) => self.loc_of_deferred(e, Some(asg), scope)?,
+            (None, a::SimpleAssignTarget::Ident(i)) => self.ident_loc(&i.id, Some(asg), scope)?,
+            (None, a::SimpleAssignTarget::Member(m)) => {
                 let obj = self.eval(&m.obj, scope)?;
-                self.member_loc(obj, &m.prop, scope)?
+                self.member_loc_raw(obj, &m.prop, scope)?
             }
+            (None, a::SimpleAssignTarget::SuperProp(sp)) => self.super_loc(sp, scope)?,
             _ => return unsupported("assignment target"),
         };
+        if !plain {
+            loc = self.settle_loc(loc)?;
+        }
+        let named = named && matches!(&loc, Loc::Ident(_) | Loc::Ref(..));
         let value = match asg.op {
             A::Assign => {
                 let v = self.eval(&asg.right, scope)?;
-                if let Loc::Ident(id) = &loc {
+                if let (true, Loc::Ident(id) | Loc::Ref(id, _)) = (named, &loc) {
                     name_if_anonymous_def(&asg.right, &v, &id.sym);
                 }
                 v
@@ -6438,7 +6650,7 @@ impl Interp {
                     return Ok(cur);
                 }
                 let v = self.eval(&asg.right, scope)?;
-                if let Loc::Ident(id) = &loc {
+                if let (true, Loc::Ident(id) | Loc::Ref(id, _)) = (named, &loc) {
                     name_if_anonymous_def(&asg.right, &v, &id.sym);
                 }
                 v
@@ -6496,17 +6708,51 @@ impl Interp {
                 &format!("Cannot access '{}' before initialization", &*i.sym),
             ),
             Some(v) => Ok(v),
-            // the global object inherits from Object.prototype (`toString`, `hasOwnProperty`, ...)
-            None => match find_in_chain(&self.object_proto, &i.sym) {
-                Some(Slot::Data(v)) => Ok(v),
-                _ => self.throw_error("ReferenceError", &format!("{} is not defined", &*i.sym)),
-            },
+            // a property of the global object itself (an accessor from `Object.defineProperty(globalThis, ..)`)
+            None => {
+                if let Some(slot) = self.global_own_slot(&i.sym) {
+                    return match slot {
+                        Slot::Data(v) => Ok(v),
+                        Slot::Accessor { get: Some(g), .. } => {
+                            let this = Value::Object(self.global_object.clone());
+                            self.call(&g, &this, &[])
+                        }
+                        _ => Ok(Value::Undefined),
+                    };
+                }
+                // the global object inherits from Object.prototype (`toString`, `hasOwnProperty`, ...)
+                match find_in_chain(&self.object_proto, &i.sym) {
+                    Some(Slot::Data(v)) => Ok(v),
+                    _ => self.throw_error("ReferenceError", &format!("{} is not defined", &*i.sym)),
+                }
+            }
         }
+    }
+
+    /// The slot of a property that lives on the global object itself rather than in a scope binding.
+    fn global_own_slot(&self, name: &str) -> Option<Slot> {
+        self.global_object
+            .raw_props
+            .borrow()
+            .iter()
+            .find(|p| &*p.key == name)
+            .map(|p| p.slot.clone())
     }
 
     /// The (object, key) of a member access, with a non-negative integer key kept numeric so that
     /// `arr[i]` never builds the key string.
     fn member_loc<'a>(
+        &mut self,
+        obj: Value,
+        prop: &'a a::MemberProp,
+        scope: &Rc<Scope>,
+    ) -> R<Loc<'a>> {
+        let loc = self.member_loc_raw(obj, prop, scope)?;
+        self.settle_loc(loc)
+    }
+
+    /// `member_loc` that leaves an object key unconverted (`Loc::Raw`): ToPropertyKey is the caller's to run.
+    fn member_loc_raw<'a>(
         &mut self,
         obj: Value,
         prop: &'a a::MemberProp,
@@ -6520,9 +6766,246 @@ impl Interp {
                     return Ok(Loc::Index(obj, *n as usize));
                 }
             }
+            if matches!(kv, Value::Object(_)) {
+                return Ok(Loc::Raw(obj, kv));
+            }
             return Ok(Loc::Prop(obj, Key::Owned(self.key_of(&kv))));
         }
         Ok(Loc::Prop(obj, self.member_key(prop, scope)?))
+    }
+
+    /// Runs the pending ToPropertyKey of a `Raw` location (once: the result replaces it).
+    fn settle_loc<'a>(&mut self, loc: Loc<'a>) -> R<Loc<'a>> {
+        match loc {
+            Loc::Raw(obj, k) => {
+                let key = self.raw_key(&obj, &k)?;
+                Ok(Loc::Prop(obj, Key::Owned(key)))
+            }
+            Loc::RawSuper(base, this, k) => {
+                let key = self.prop_key(&k)?;
+                Ok(Loc::Super(base, this, key))
+            }
+            l => Ok(l),
+        }
+    }
+
+    /// CopyDataProperties: the own enumerable properties of `src` (a proxy through its `ownKeys` and
+    /// `getOwnPropertyDescriptor` traps, in trap order), except `excluded`, defined on `dst`.
+    pub(crate) fn copy_data_properties(
+        &mut self,
+        dst: &Obj,
+        src: &Value,
+        excluded: &[Rc<str>],
+    ) -> R<()> {
+        if let Value::Object(o) = src {
+            if matches!(&*o.kind.borrow(), Kind::Proxy(_)) {
+                let keys = self.proxy_own_keys(o, false)?.unwrap_or_default();
+                for kv in keys {
+                    let k = self.key_of(&kv);
+                    if excluded.contains(&k) {
+                        continue;
+                    }
+                    let d = self.proxy_gopd(o, &k)?;
+                    if matches!(d, Value::Object(_)) && self.get(&d, "enumerable")?.truthy() {
+                        let v = self.get(src, &k)?;
+                        put(dst, &k, v);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let keys: Vec<Rc<str>> = self
+            .own_keys(src)
+            .into_iter()
+            .chain(self.own_enumerable_symbol_keys(src))
+            .collect();
+        for k in keys {
+            if !excluded.contains(&k) {
+                let v = self.get(src, &k)?;
+                put(dst, &k, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// ToPropertyKey of a deferred key, after the base passed RequireObjectCoercible.
+    pub(crate) fn raw_key(&mut self, obj: &Value, k: &Value) -> R<Rc<str>> {
+        if matches!(obj, Value::Undefined | Value::Null) {
+            let what = if matches!(obj, Value::Null) {
+                "null"
+            } else {
+                "undefined"
+            };
+            return self.throw_error("TypeError", &format!("Cannot read properties of {what}"));
+        }
+        self.prop_key(k)
+    }
+
+    /// `super.x` / `super[e]`: the `this` binding, then the key expression, then the home object's
+    /// prototype (GetSuperBase), all before the key is converted.
+    fn super_loc<'a>(&mut self, sp: &'a a::SuperPropExpr, scope: &Rc<Scope>) -> R<Loc<'a>> {
+        let this = self.this_of(scope);
+        match &sp.prop {
+            a::SuperProp::Ident(i) => {
+                let base = self.super_base(scope)?;
+                Ok(Loc::Super(base, this, i.sym.as_ref().into()))
+            }
+            a::SuperProp::Computed(c) => {
+                let kv = self.eval(&c.expr, scope)?;
+                let base = self.super_base(scope)?;
+                if matches!(kv, Value::Object(_)) {
+                    return Ok(Loc::RawSuper(base, this, kv));
+                }
+                Ok(Loc::Super(base, this, self.key_of(&kv)))
+            }
+        }
+    }
+
+    /// An identifier target. Its reference is resolved before the right-hand side only where that can be
+    /// observed: inside a `with`, or when the right-hand side holds a direct `eval` (which may declare a
+    /// nearer binding).
+    fn ident_loc<'a>(
+        &mut self,
+        id: &'a a::Ident,
+        asg: Option<&a::AssignExpr>,
+        scope: &Rc<Scope>,
+    ) -> R<Loc<'a>> {
+        if scope.in_with || asg.is_some_and(|a| self.rhs_has_direct_eval(a)) {
+            let r = self.resolve_ref(scope, &id.sym)?;
+            return Ok(Loc::Ref(id, r));
+        }
+        Ok(Loc::Ident(id))
+    }
+
+    fn rhs_has_direct_eval(&mut self, asg: &a::AssignExpr) -> bool {
+        #[derive(Default)]
+        struct Finder(bool);
+        impl Visit for Finder {
+            fn visit_call_expr(&mut self, n: &a::CallExpr) {
+                if let a::Callee::Expr(callee) = &n.callee {
+                    self.0 |= is_direct_eval(callee);
+                }
+                n.visit_children_with(self);
+            }
+        }
+        let key = (self.run_id, asg.span.lo.0);
+        if let Some(c) = self.eval_rhs.get(&key) {
+            return *c;
+        }
+        let mut f = Finder::default();
+        asg.right.visit_with(&mut f);
+        self.eval_rhs.insert(key, f.0);
+        f.0
+    }
+
+    /// ResolveBinding: where `name` is bound on the chain, a `with` object tested with `HasBinding`.
+    fn resolve_ref(&mut self, scope: &Rc<Scope>, name: &str) -> R<IdRef> {
+        let bit = name_bit(name);
+        let mut cur = scope.clone();
+        loop {
+            if cur.mask.get() & bit != 0 {
+                if let Some(o) = &cur.with {
+                    if self.with_has(o, name)? {
+                        return Ok(IdRef::Obj(o.clone()));
+                    }
+                } else if cur.vars.borrow().contains_key(name) {
+                    return Ok(IdRef::Decl(cur));
+                }
+            }
+            match cur.parent.clone() {
+                Some(p) => cur = p,
+                None => return Ok(IdRef::Unresolved),
+            }
+        }
+    }
+
+    /// GetValue of a resolved identifier reference.
+    fn get_ref(&mut self, r: &IdRef, id: &a::Ident, scope: &Rc<Scope>) -> R<Value> {
+        match r {
+            IdRef::Obj(o) => {
+                let ov = Value::Object(o.clone());
+                if !self.has_property(&ov, &id.sym)? {
+                    if scope.strict.get() {
+                        return self.throw_error(
+                            "ReferenceError",
+                            &format!("{} is not defined", &*id.sym),
+                        );
+                    }
+                    return Ok(Value::Undefined);
+                }
+                self.get(&ov, &id.sym)
+            }
+            IdRef::Decl(s) => {
+                let v = s.vars.borrow().get(&*id.sym).map(|b| b.value.clone());
+                match v {
+                    Some(Value::Hole) => self.throw_error(
+                        "ReferenceError",
+                        &format!("Cannot access '{}' before initialization", &*id.sym),
+                    ),
+                    Some(v) => Ok(v),
+                    None => self.eval_ident(id, scope),
+                }
+            }
+            IdRef::Unresolved => self.eval_ident(id, scope),
+        }
+    }
+
+    /// PutValue of a resolved identifier reference.
+    fn put_ref(&mut self, r: &IdRef, id: &a::Ident, value: Value, scope: &Rc<Scope>) -> R<()> {
+        let strict = scope.strict.get();
+        match r {
+            IdRef::Obj(o) => {
+                let ov = Value::Object(o.clone());
+                if strict && !self.has_property(&ov, &id.sym)? {
+                    return self
+                        .throw_error("ReferenceError", &format!("{} is not defined", &*id.sym));
+                }
+                self.set_impl(&ov, &id.sym, value, strict)
+            }
+            IdRef::Decl(s) if !std::ptr::eq(&**s, &*self.global) => {
+                let outcome = s.vars.borrow_mut().get_mut(&*id.sym).map(|b| {
+                    if b.mutable && !matches!(b.value, Value::Hole) {
+                        b.value = value.clone();
+                        Some(true)
+                    } else if b.mutable {
+                        None
+                    } else {
+                        Some(false)
+                    }
+                });
+                match outcome {
+                    Some(Some(true)) => Ok(()),
+                    Some(Some(false)) => {
+                        self.throw_error("TypeError", "Assignment to constant variable.")
+                    }
+                    Some(None) => self.throw_error(
+                        "ReferenceError",
+                        &format!("Cannot access '{}' before initialization", &*id.sym),
+                    ),
+                    None => self.assign_var(scope, &id.sym, value, strict),
+                }
+            }
+            _ => self.assign_var(scope, &id.sym, value, strict),
+        }
+    }
+
+    /// The location of a parenthesised assignment target (`(a.b) = 1`, `(x) = 1`, `(super.x) = 1`), the key
+    /// left unconverted.
+    fn loc_of_deferred<'a>(
+        &mut self,
+        target: &'a a::Expr,
+        asg: Option<&a::AssignExpr>,
+        scope: &Rc<Scope>,
+    ) -> R<Loc<'a>> {
+        match target {
+            a::Expr::Ident(i) => self.ident_loc(i, asg, scope),
+            a::Expr::Member(m) => {
+                let obj = self.eval(&m.obj, scope)?;
+                self.member_loc_raw(obj, &m.prop, scope)
+            }
+            a::Expr::SuperProp(sp) => self.super_loc(sp, scope),
+            _ => unsupported("assignment target"),
+        }
     }
 
     fn loc_of<'a>(&mut self, target: &'a a::Expr, scope: &Rc<Scope>) -> R<Loc<'a>> {
@@ -6532,6 +7015,10 @@ impl Interp {
                 let obj = self.eval(&m.obj, scope)?;
                 self.member_loc(obj, &m.prop, scope)
             }
+            a::Expr::SuperProp(sp) => {
+                let loc = self.super_loc(sp, scope)?;
+                self.settle_loc(loc)
+            }
             a::Expr::Paren(p) => self.loc_of(&p.expr, scope),
             _ => unsupported("assignment target"),
         }
@@ -6540,8 +7027,18 @@ impl Interp {
     fn read_loc(&mut self, loc: &Loc<'_>, scope: &Rc<Scope>) -> R<Value> {
         match loc {
             Loc::Ident(i) => self.eval_ident(i, scope),
+            Loc::Ref(i, r) => self.get_ref(r, i, scope),
             Loc::Prop(obj, key) => self.get(obj, key),
             Loc::Index(obj, i) => self.get_index(obj, *i),
+            Loc::Raw(obj, k) => {
+                let key = self.raw_key(obj, k)?;
+                self.get(obj, &key)
+            }
+            Loc::Super(base, this, key) => self.super_get(base, key, this),
+            Loc::RawSuper(base, this, k) => {
+                let key = self.prop_key(k)?;
+                self.super_get(base, &key, this)
+            }
         }
     }
 
@@ -6549,9 +7046,56 @@ impl Interp {
         let strict = scope.strict.get();
         match loc {
             Loc::Ident(i) => self.assign_var(scope, &i.sym, value, strict),
+            Loc::Ref(i, r) => self.put_ref(r, i, value, scope),
             Loc::Prop(obj, key) => self.set_impl(obj, key, value, strict),
             Loc::Index(obj, i) => self.set_index(obj, *i, value, strict),
+            Loc::Raw(obj, k) => {
+                let key = self.raw_key(obj, k)?;
+                self.set_impl(obj, &key, value, strict)
+            }
+            Loc::Super(base, this, key) => self.super_put(base, key, value, this, strict),
+            Loc::RawSuper(base, this, k) => {
+                let key = self.prop_key(k)?;
+                self.super_put(base, &key, value, this, strict)
+            }
         }
+    }
+
+    /// `super[key]` read: the base's `[[Get]]` with `this` as the receiver.
+    fn super_get(&mut self, base: &Value, key: &str, this: &Value) -> R<Value> {
+        match base {
+            Value::Object(o) => crate::reflect::get(self, o, key, this),
+            _ => self.throw_error(
+                "TypeError",
+                &format!("Cannot read properties of null (reading '{key}')"),
+            ),
+        }
+    }
+
+    /// `super[key] = v`: the base's `[[Set]]` with `this` as the receiver; a refusal throws when strict.
+    fn super_put(
+        &mut self,
+        base: &Value,
+        key: &str,
+        v: Value,
+        this: &Value,
+        strict: bool,
+    ) -> R<()> {
+        let Value::Object(o) = base else {
+            return self.throw_error(
+                "TypeError",
+                &format!("Cannot set properties of null (setting '{key}')"),
+            );
+        };
+        let intr = crate::reflect::intrinsics(self);
+        let ok = crate::reflect::set(self, o, key, v, this, &intr)?;
+        if !ok && strict {
+            return self.throw_error(
+                "TypeError",
+                &format!("Cannot assign to read only property '{key}' of object"),
+            );
+        }
+        Ok(())
     }
 
     /// `obj[i]` for an integer `i`: arrays and typed arrays are indexed directly.

@@ -508,11 +508,12 @@ fn for_of_loop(right: Ex, bind: pat::Bind, body: St) -> St {
             match outcome {
                 Ok(None) => {}
                 Ok(Some(out)) => {
-                    it.close_iterator(&iterator);
+                    bx(it.iterator_close(&iterator, false))?;
                     return Ok(out);
                 }
                 Err(e) => {
-                    it.close_iterator(&iterator);
+                    let is_throw = matches!(*e, crate::Ctl::Throw(_));
+                    bx(it.iterator_close(&iterator, is_throw))?;
                     return Err(e);
                 }
             }

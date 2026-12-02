@@ -13577,3 +13577,58 @@ fn global_declaration_instantiation_early_errors() {
         "ok,SyntaxError,ok,SyntaxError,ok,SyntaxError,ok,SyntaxError,SyntaxError,SyntaxError,TypeError,ok,TypeError,undefinedundefinedundefinedundefined"
     );
 }
+
+#[test]
+fn assignment_references_follow_the_spec_order() {
+    // compound: ToPropertyKey runs before the right-hand side; plain `=`: after it
+    assert_eq!(
+        one(
+            "var log=[]; var k={toString(){log.push('key');return 'a'}}; var o={a:1}; \
+             o[k] += (log.push('rhs'),1); o[k] = (log.push('rhs2'),2); console.log(log.join())"
+        ),
+        "key,rhs,rhs2,key"
+    );
+    // a `with` reference survives the binding vanishing while the right-hand side runs
+    assert_eq!(
+        run_main_lines(
+            "var x=0; var s={get x(){delete this.x;return 2}}; with(s){x*=3}; console.log(s.x,x)"
+        ),
+        "6 0"
+    );
+    // a parenthesised target is not a named evaluation
+    assert_eq!(
+        one("var f; (f) = function(){}; console.log(f.name === '')"),
+        "true"
+    );
+}
+
+#[test]
+fn object_literal_methods_reach_super() {
+    assert_eq!(
+        one("var o={__proto__:{y:1},m(){return super.y},get g(){return super.y},set s(v){super.z=v}}; \
+             o.s=7; console.log(o.m(),o.g,o.z)"),
+        "1 1 7"
+    );
+}
+
+#[test]
+fn array_destructuring_closes_a_user_iterator() {
+    assert_eq!(
+        one("var n=0; var it={[Symbol.iterator](){return {next(){return {done:false,value:1}},return(){n++;return null}}}}; \
+             try{ var a; [a]=it }catch(e){console.log(e.constructor===TypeError)}; console.log(n)"),
+        "true|1"
+    );
+    assert_eq!(
+        one("var n=0; var it={[Symbol.iterator](){return {next(){return {done:true}},return(){n++;return {}}}}}; \
+             try{ [{}[(()=>{throw 1})()]]=it }catch(e){}; console.log(n)"),
+        "1"
+    );
+}
+
+#[test]
+fn for_of_over_a_typed_array_sees_stores() {
+    assert_eq!(
+        one("var a=new Int8Array([1,2,3]); var s=[]; for (var x of a){ s.push(x); a[1]=9 } console.log(s.join())"),
+        "1,9,3"
+    );
+}
