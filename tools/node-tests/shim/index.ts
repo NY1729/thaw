@@ -32,30 +32,35 @@ function runCallChecks(exitCode: number) {
   if (failed.length) process.exit(1);
 }
 
-// ponytail: AOT (thaw) types the callback statically. Calls with a non-function first argument
-// (mustCall(), mustCall(n)) are not representable; a test using them is reported as a build-fail.
-// `this` is not forwarded (a `this`-forwarding wrapper segfaults in AOT, fn.apply/call spreads are rejected).
-type Fn = (...a: any[]) => any;
+// The faithful upstream contract: mustCall(), mustCall(n), mustCall(fn, n) and `this` forwarding (`any` callbacks are
+// dynamic callables in AOT). Not replicated: the wrapper's name/length (AOT functions have no writable:false props).
+const noop = () => {};
 
-function mustCall(fn: Fn, exact?: any): any {
+function mustCall(fn?: any, exact?: any): any {
   return _mustCallInner(fn, exact, 'exact');
 }
 
-function mustSucceed(fn: Fn, exact?: any): any {
-  return mustCall(function(err: any, ...args: any[]) {
+function mustSucceed(fn?: any, exact?: any): any {
+  return mustCall(function(this: any, err: any, ...args: any[]) {
     assert.ifError(err);
-    return fn(...args);
+    if (typeof fn === 'function') return Reflect.apply(fn, this, args);
   }, exact);
 }
 
-function mustCallAtLeast(fn: Fn, minimum?: any): any {
+function mustCallAtLeast(fn?: any, minimum?: any): any {
   return _mustCallInner(fn, minimum, 'minimum');
 }
 
-function _mustCallInner(fn: Fn, crit: any, field: string): any {
+function _mustCallInner(fn?: any, crit?: any, field?: any): any {
   if (process._exiting)
     throw new Error('Cannot use common.mustCall*() in process exit handler');
-  const criteria: any = crit === undefined ? 1 : crit;
+  let criteria: any = crit === undefined ? 1 : crit;
+  if (typeof fn === 'number') {
+    criteria = fn;
+    fn = noop;
+  } else if (fn === undefined) {
+    fn = noop;
+  }
   if (typeof criteria !== 'number')
     throw new TypeError(`Invalid ${field} value: ${criteria}`);
   const context: any = {
@@ -66,11 +71,10 @@ function _mustCallInner(fn: Fn, crit: any, field: string): any {
   };
   if (mustCallChecks.length === 0) process.on('exit', runCallChecks);
   mustCallChecks.push(context);
-  const _return: any = function(...a: any[]) {
+  const _return: any = function(this: any, ...a: any[]) {
     context.actual++;
-    return fn(...a);
+    return Reflect.apply(fn, this, a);
   };
-  // not replicated: name/length (AOT dynamic objects cannot store writable:false/configurable attributes)
   return _return;
 }
 
