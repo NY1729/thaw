@@ -9,7 +9,8 @@ use crate::*;
 const LOADER_JS: &str = r#"
 (function () {
   var meta = new Map();
-  var Prom = Promise, thenOf = Promise.prototype.then, toTag = Symbol.toStringTag, asyncCounter = 0;
+  // %Promise% and its methods as they were at startup, so user code replacing them cannot reach the loader
+  var boot = __thaw_promise_boot, Prom = boot.P, thenOf = boot.then, toTag = Symbol.toStringTag, asyncCounter = 0;
   function norm(p) {
     var out = [];
     p.split('/').forEach(function (s) { if (s === '' || s === '.') return; if (s === '..') out.pop(); else out.push(s); });
@@ -82,7 +83,7 @@ const LOADER_JS: &str = r#"
       var ind = c.indirect[j];
       if (ind[0] !== name) continue;
       var dep = m.deps[ind[1]];
-      return ind[2] === '*' ? { m: dep, ns: true } : resolveExport(dep, ind[2], seen);
+      return ind[2] === '*' ? { m: dep, ns: true, defer: m.phases[ind[1]] === 'defer' } : resolveExport(dep, ind[2], seen);
     }
     if (name === 'default') return null;
     var star = null;
@@ -91,7 +92,7 @@ const LOADER_JS: &str = r#"
       if (r === 'ambiguous') return r;
       if (r !== null) {
         if (star === null) star = r;
-        else if (r.m !== star.m || r.name !== star.name || r.ns !== star.ns) return 'ambiguous';
+        else if (r.m !== star.m || r.name !== star.name || r.ns !== star.ns || r.defer !== star.defer) return 'ambiguous';
       }
     }
     return star;
@@ -107,7 +108,7 @@ const LOADER_JS: &str = r#"
     return names;
   }
   function readBinding(r) {
-    return r.ns ? function () { return namespace(r.m); } : function () {
+    return r.ns ? function () { return r.defer ? deferredNamespace(r.m) : namespace(r.m); } : function () {
       // an async module registers its exports only once it starts running
       if (r.m.locals === null) throw new ReferenceError("Cannot access '" + r.name + "' before initialization");
       return r.m.locals[r.name]();
@@ -229,7 +230,7 @@ const LOADER_JS: &str = r#"
   function execute(m) { if (m.gen) m.gen.next(); }
   function executeAsync(m) {
     var p;
-    try { p = m.hasTLA ? instantiate(m) : Prom.resolve(m.gen.next()); } catch (e) { p = Prom.reject(e); }
+    try { p = m.hasTLA ? instantiate(m) : boot.resolve(m.gen.next()); } catch (e) { p = boot.reject(e); }
     thenOf.call(p, function () { asyncFulfilled(m); }, function (e) { asyncRejected(m, e); });
   }
   function gatherAvailable(m, list) {
@@ -258,14 +259,20 @@ const LOADER_JS: &str = r#"
   function asyncRejected(m, err) {
     if (m.status === 'evaluated') return;
     m.hasError = true; m.evalError = err; m.status = 'evaluated'; m.aorder = -1;
-    m.parents.forEach(function (p) { asyncRejected(p, err); });
+    // the module's own capability settles before its parents' (test262 rejection-order)
     if (m.cap) m.cap.reject(err);
+    m.parents.forEach(function (p) { asyncRejected(p, err); });
   }
   // the async modules a deferred import has to evaluate eagerly (an async module cannot be evaluated synchronously later)
   function gatherAsync(m, seen, out) {
     if (seen.indexOf(m) !== -1) return out;
     seen.push(m);
-    if (m.status === 'evaluated') return out;
+    if (m.status === 'evaluated' || m.status === 'evaluating-async') {
+      // already started: what is still pending is its cycle root's async evaluation
+      var root = m.cycleRoot;
+      if (root && root.aorder > 0 && out.indexOf(root) === -1) out.push(root);
+      return out;
+    }
     if (m.hasTLA) { out.push(m); return out; }
     m.deps.forEach(function (d) { gatherAsync(d, seen, out); });
     return out;
@@ -321,7 +328,8 @@ const LOADER_JS: &str = r#"
   function importFrom(spec, options, referrer, phase) {
     var s, type;
     try {
-      s = `${spec}`;
+      if (typeof spec === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+      s = String(spec);
       if (options !== undefined) {
         if (options === null || (typeof options !== 'object' && typeof options !== 'function')) throw new TypeError('The second argument of import() must be an object');
         var w = options.with;
@@ -336,16 +344,19 @@ const LOADER_JS: &str = r#"
         }
         type = attrType(attrs, TypeError);
       }
-    } catch (e) { return Prom.reject(e); }
+    } catch (e) { return boot.reject(e); }
     return new Prom(function (res, rej) {
-      thenOf.call(Prom.resolve(), function () {
+      thenOf.call(boot.resolve(undefined), function () {
         try {
           if (phase === 'source') throw new SyntaxError("The requested module '" + s + "' does not provide a source phase import");
           var m = prepare(resolve(s, referrer || __thaw_module_referrer()), type);
           link(m);
           if (phase === 'defer') {
-            var waits = gatherAsync(m, [], []).map(function (a) { return evaluate(a).promise; });
-            thenOf.call(Prom.all(waits), function () { try { res(deferredNamespace(m)); } catch (e) { rej(e); } }, rej);
+            var waits = gatherAsync(m, [], []), left = waits.length, done = function () {
+              try { res(deferredNamespace(m)); } catch (e) { rej(e); }
+            };
+            if (left === 0) { done(); return; }
+            waits.forEach(function (a) { thenOf.call(evaluate(a).promise, function () { if (--left === 0) done(); }, rej); });
             return;
           }
           thenOf.call(evaluate(m).promise, function () { try { res(namespace(m)); } catch (e) { rej(e); } }, rej);
@@ -369,6 +380,13 @@ impl Interp {
             })
         });
         self.global.declare("__thaw_module_read", read, true);
+        // the intrinsic Promise and the methods the loader uses, taken before user code can replace them
+        if let Ok(boot) = self.run_sloppy(
+            "(function () { var P = (async function () {})().constructor, then = P.prototype.then, res = P.resolve, rej = P.reject; \
+             return { P: P, then: then, resolve: function (v) { return res.call(P, v); }, reject: function (e) { return rej.call(P, e); } }; })()",
+        ) {
+            self.global.declare("__thaw_promise_boot", boot, true);
+        }
         let read_bytes = self.native(|it, _, args| {
             let path = it.to_str(&arg(args, 0)).to_string();
             Ok(match std::fs::read(&path) {

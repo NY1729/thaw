@@ -2228,7 +2228,8 @@ pub(crate) fn convert_record_json(source: &str) -> Result<String, String> {
         }
         match imports.iter().find(|i| i.0 == local) {
             Some((_, r, imported)) if imported != "*" => indirect.push((name, *r, imported.clone())),
-            Some(_) => locals.push((name, format!("__thaw_I[{}]", q(&local)))),
+            // `import * as ns from "m"; export { ns }` is `export * as ns from "m"`
+            Some((_, r, _)) => indirect.push((name, *r, "*".into())),
             None => locals.push((name, local)),
         }
     }
