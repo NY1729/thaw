@@ -2135,10 +2135,27 @@ fn lowers_self_referential_interface_through_a_back_edge() {
         function value(n: Node): number { return n.value; }
         function main(): void {}"#,
     );
-    let HirType::Object(fields) = &program.functions[0].params[0].ty else {
+    // A recursive declaration is its back-edge wherever it is named; one level expands to the layout.
+    let layout = program.functions[0].params[0].ty.expand();
+    let HirType::Object(fields) = &layout else {
         panic!("expected an object layout");
     };
     assert!(matches!(&fields[1], (name, HirType::Recursive(_)) if name == "next"));
+}
+
+#[test]
+fn mutually_recursive_interfaces_share_back_edges_instead_of_inlining_each_other() {
+    let program = lower(
+        r#"interface Server { listen: (cb: (res: Response) => void) => Server; socket: Socket; }
+        interface Socket { server: Server; res: Response; }
+        interface Response { end: () => Response; socket: Socket; on: (e: string, cb: (r: Response) => void) => Response; }
+        function f(res: Response): void { res.end().end().end(); }
+        function main(): void {}"#,
+    );
+    let ty = &program.functions[0].params[0].ty;
+    assert!(matches!(ty, HirType::Recursive(_)), "{ty:?}");
+    // Every nested mention is a back-edge, so the layout stays small.
+    assert!(format!("{:?}", ty.expand()).len() < 4000);
 }
 
 #[test]
