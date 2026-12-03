@@ -4784,7 +4784,13 @@ unsafe extern "C" fn server_set_number_option(
     match name.as_str() {
         "keepAliveTimeout" => (*record).keep_alive_timeout = value,
         "headersTimeout" => (*record).headers_timeout = value,
-        "requestTimeout" => (*record).request_timeout = value,
+        "requestTimeout" => {
+            (*record).request_timeout = value;
+            // Node: headersTimeout defaults to min(60000, requestTimeout) when requestTimeout is set (0 disables).
+            if value > 0.0 && (*record).headers_timeout > value {
+                (*record).headers_timeout = value;
+            }
+        }
         "timeout" => (*record).timeout = value,
         _ => {}
     }
