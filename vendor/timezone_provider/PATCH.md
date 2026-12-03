@@ -8,3 +8,4 @@
 - lib.rs of both crates: `#![allow(clippy::all, clippy::pedantic, clippy::restriction, warnings)]` (workspace clippy -D warnings).
 - Cargo.toml of both crates: `[lib] test = false, doctest = false` (their tests need features thaw-js leaves off).
 - test modules (`#[cfg(test)] mod ...`) and their files removed (workspace clippy/test build every path dependency's tests; they need features thaw-js leaves off).
+- plain_year_month.rs / plain_month_day.rs: `iso_year`/`iso_month` are `pub`, new `pub fn iso_day` (thaw-js reads the ISO fields).

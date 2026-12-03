@@ -16,9 +16,8 @@ SKIP = {'Atomics.waitAsync', 'Temporal', 'ShadowRealm', 'Intl', 'cross-realm', '
         'agent', 'Atomics', 'tail-call-optimization',
         'async-iteration-x', 'host-gc-required', 'json-modules',
         'Intl.DurationFormat'}
-# Temporal: the types not implemented yet (PlainYearMonth, PlainMonthDay, ZonedDateTime) and the namespace-shape tests that list every type
-SKIP_TEMPORAL = ('test/built-ins/Temporal/PlainYearMonth/', 'test/built-ins/Temporal/PlainMonthDay/', 'test/built-ins/Temporal/ZonedDateTime/',
-                 'test/built-ins/Temporal/getOwnPropertyNames.js', 'test/built-ins/Temporal/keys.js', 'test/built-ins/Temporal/prop-desc.js')
+# Temporal runs for test/built-ins/Temporal (every type is implemented); paths listed in SKIP_TEMPORAL are skipped
+SKIP_TEMPORAL = ()
 SKIP_SRC = ['$262.agent', 'createRealm', 'IsHTMLDDA']
 PRE = ("var print=console.log;var $262={global:globalThis,gc:function(){},evalScript:function(s){return __thaw_eval_script(String(s))},"
        "detachArrayBuffer:function(b){if(!b.detached)b.transfer()},agent:{},createRealm:function(){throw new Error('no realm')},"

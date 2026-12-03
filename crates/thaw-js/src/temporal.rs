@@ -6,6 +6,8 @@ use crate::{arg, Interp, Value};
 use std::str::FromStr;
 #[path = "temporal_plain.rs"]
 mod plain;
+#[path = "temporal_zoned.rs"]
+mod zoned;
 use temporal_rs::host::{HostClock, HostHooks, HostTimeZone};
 use temporal_rs::provider::TimeZoneProvider;
 use temporal_rs::unix_time::EpochNanoseconds;
