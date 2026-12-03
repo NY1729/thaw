@@ -3477,20 +3477,27 @@ impl<'a> FnLowerer<'a> {
                 if self.json_receiver_candidate(&member.obj)
                     && !Self::is_native_instance_builtin(prop.sym.as_ref())
                 {
+                    let checked = self.any_bytes_checked_receiver(member, prop.sym.as_ref())?;
+                    let (member, bindings) = match checked {
+                        Some((synthetic, bindings)) => (synthetic, bindings),
+                        None => (member.clone(), Vec::new()),
+                    };
+                    let member = &member;
                     // A `DataView` held in `any` runs its accessors natively on the view.
                     if Self::dataview_accessor(prop.sym.as_ref()).is_some()
                         || matches!(prop.sym.as_ref(), "transfer" | "transferToFixedLength" | "resize")
                     {
                         if let Ok(lowered) = self.lower_json_dynamic_method_call(member, prop.sym.as_ref(), call) {
-                            return Ok(lowered);
+                            return self.wrap_call_argument_bindings(lowered, &bindings);
                         }
                     }
-                    return self.lower_dynamic_value_method_call(
+                    let lowered = self.lower_dynamic_value_method_call(
                         &member.obj,
                         prop.sym.as_ref(),
                         &call.args,
                         expected_return_hint.as_ref(),
-                    );
+                    )?;
+                    return self.wrap_call_argument_bindings(lowered, &bindings);
                 }
             }
         }

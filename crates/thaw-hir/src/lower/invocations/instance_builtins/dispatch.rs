@@ -230,6 +230,12 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
+        if let Some((synthetic_member, bindings)) = self.any_bytes_checked_receiver(member, property.sym.as_ref())? {
+            let mut synthetic_call = call.clone();
+            synthetic_call.callee = Callee::Expr(Box::new(Expr::Member(synthetic_member.clone())));
+            let result = self.lower_native_instance_builtin(&synthetic_member, property, &synthetic_call)?;
+            return self.wrap_call_argument_bindings(result, &bindings);
+        }
         // A view over a resizable `ArrayBuffer` can fall out of bounds; its typed-array and DataView methods then throw
         // a TypeError (only programs naming `maxByteLength` pay for the check).
         if PROGRAM_USES_RESIZABLE.with(Cell::get)
@@ -579,6 +585,34 @@ impl<'a> FnLowerer<'a> {
     /// `await`), a dynamic method call on an `any` receiver, `JSON.parse(..)`, and the
     /// `?.`/`?:`/`||`/`??`/`&&` forms of those. A wrong guess is harmless: the caller lowers
     /// the receiver once and re-checks its real type.
+    /// An `any` variable's method that a detached or out-of-bounds byte view must reject: binds the receiver and a
+    /// check ahead of the call, and returns the synthetic receiver identifier plus the bindings.
+    fn any_bytes_checked_receiver(
+        &mut self,
+        member: &MemberExpr,
+        property: &str,
+    ) -> Result<Option<(MemberExpr, Vec<LoweredBinding>)>, String> {
+        if !PROGRAM_USES_RESIZABLE.with(Cell::get)
+            || !Self::bytes_method_validates_view(property)
+            || matches!(member.obj.as_ref(), Expr::Ident(name) if name.sym.starts_with("__thaw_any_bytes_checked_"))
+            || !matches!(member.obj.as_ref(), Expr::Ident(_) | Expr::Member(_))
+            || self.peek_type_without_lowering(&member.obj) != Some(HirType::Json)
+        {
+            return Ok(None);
+        }
+        let receiver = self.lower_required_member_receiver(&member.obj, property)?;
+        let name = format!("__thaw_any_bytes_checked_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), HirType::Json);
+        let check_name = format!("__thaw_any_bytes_check_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(check_name.clone(), HirType::F64);
+        let check = Self::any_bytes_view_check(&HirExpr::Var(name.clone()));
+        let mut synthetic = member.clone();
+        *synthetic.obj = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(name.clone().into(), member.span));
+        Ok(Some((synthetic, vec![(name, HirType::Json, receiver), (check_name, HirType::F64, check)])))
+    }
+
     fn json_receiver_candidate(&self, expr: &Expr) -> bool {
         // `(x as any)` is a dynamic receiver whatever `x` is.
         if let Expr::TsAs(assertion) = expr {

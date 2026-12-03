@@ -9259,6 +9259,15 @@ pub extern "C" fn thaw_json_is_bytes(value: *const Value) -> u8 {
     u8::from(matches!(unsafe { value.as_ref() }, Some(Value::Bytes(_))))
 }
 
+/// Whether `value` is a byte view that is detached or out of bounds (its typed-array / DataView methods then throw).
+#[no_mangle]
+pub extern "C" fn thaw_json_bytes_unusable(value: *const Value) -> u8 {
+    u8::from(match unsafe { value.as_ref() } {
+        Some(Value::Bytes(bytes)) => (unsafe { thaw_bytes_console_info(bytes.record, 6.0) }) != 0.0,
+        _ => false,
+    })
+}
+
 /// Whether `value` holds a BigInt (a cheap check for the `any` arithmetic dispatch).
 #[no_mangle]
 pub extern "C" fn thaw_json_is_bigint(value: *const Value) -> u8 {
