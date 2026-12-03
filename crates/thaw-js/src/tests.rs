@@ -6023,8 +6023,7 @@ fn async_step(iter: u64, mode: u8) -> crate::host::ExactResult {
 #[test]
 fn hosted_new_function_async_iterator_return_runs_finally() {
     use crate::host::{
-        thaw_tjs_get_global, thaw_tjs_iterator_step_exact_result, thaw_tjs_load_script,
-        thaw_tjs_to_async_iterator_exact_result,
+        thaw_tjs_get_global, thaw_tjs_load_script, thaw_tjs_to_async_iterator_exact_result,
     };
     use std::ffi::CString;
     let src = CString::new(
@@ -6038,7 +6037,6 @@ fn hosted_new_function_async_iterator_return_runs_finally() {
     let acquired = thaw_tjs_to_async_iterator_exact_result(src_handle as u64);
     assert!(acquired.error.is_null() && acquired.exception_handle == 0);
     let iter = acquired.value;
-    let none = CString::new("").unwrap();
     let n1 = async_step(iter, 6);
     assert!(n1.error.is_null() && n1.exception_handle == 0);
     let n2 = async_step(iter, 6);
@@ -6052,8 +6050,8 @@ fn hosted_new_function_async_iterator_return_runs_finally() {
 #[test]
 fn host_realm_streams_console_output_from_a_closed_new_function_generator() {
     use crate::host::{
-        default_realm, thaw_tjs_get_global, thaw_tjs_iterator_step_exact_result,
-        thaw_tjs_load_script, thaw_tjs_to_async_iterator_exact_result, with_package,
+        default_realm, thaw_tjs_get_global, thaw_tjs_load_script,
+        thaw_tjs_to_async_iterator_exact_result, with_package,
     };
     use std::ffi::CString;
     // the node-compat case: `finally` logs with console.log, the close is the for-await break
@@ -6066,7 +6064,6 @@ fn host_realm_streams_console_output_from_a_closed_new_function_generator() {
     let acquired =
         thaw_tjs_to_async_iterator_exact_result(thaw_tjs_get_global(name.as_ptr()) as u64);
     let iter = acquired.value;
-    let none = CString::new("").unwrap();
     async_step(iter, 6);
     async_step(iter, 6);
     let ret = async_step(iter, 7);
@@ -6082,9 +6079,7 @@ fn host_realm_streams_console_output_from_a_closed_new_function_generator() {
 
 #[test]
 fn hosted_async_step_return_runs_generator_finally() {
-    use crate::host::{
-        thaw_tjs_get_global, thaw_tjs_iterator_step_exact_result, thaw_tjs_load_script,
-    };
+    use crate::host::{thaw_tjs_get_global, thaw_tjs_load_script};
     use std::ffi::CString;
     let src = CString::new(
         "globalThis.cleaned = false; globalThis.gen = (async function* () { try { yield 1; yield 2; yield 3; } finally { globalThis.cleaned = true; } })();",
@@ -6094,7 +6089,6 @@ fn hosted_async_step_return_runs_generator_finally() {
     let name = CString::new("gen").unwrap();
     let iter = thaw_tjs_get_global(name.as_ptr());
     assert!(iter > 0);
-    let none = CString::new("").unwrap();
     // mode 6 = async next, mode 7 = async return (the compiled for-await break close)
     let next = async_step(iter as u64, 6);
     assert!(next.error.is_null() && next.exception_handle == 0);
