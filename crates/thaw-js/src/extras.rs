@@ -241,13 +241,90 @@ pub(crate) const EXTRAS: &str = r#"
   for (var cn in consts) Object.defineProperty(Math, cn, { value: consts[cn], writable: false, enumerable: false, configurable: false });
   if (Number.MIN_VALUE === undefined) Object.defineProperty(Number, 'MIN_VALUE', { value: 5e-324, writable: false, enumerable: false, configurable: false });
   var SetP = Set.prototype;
-  def(SetP, 'union', function (o) { var r = new Set(this); for (var x of o.keys()) r.add(x); return r; });
-  def(SetP, 'intersection', function (o) { var r = new Set(); for (var x of this) if (o.has(x)) r.add(x); return r; });
-  def(SetP, 'difference', function (o) { var r = new Set(); for (var x of this) if (!o.has(x)) r.add(x); return r; });
-  def(SetP, 'symmetricDifference', function (o) { var r = new Set(this); for (var x of o.keys()) { if (this.has(x)) r.delete(x); else r.add(x); } return r; });
-  def(SetP, 'isSubsetOf', function (o) { for (var x of this) if (!o.has(x)) return false; return true; });
-  def(SetP, 'isSupersetOf', function (o) { for (var x of o.keys()) if (!this.has(x)) return false; return true; });
-  def(SetP, 'isDisjointFrom', function (o) { for (var x of this) if (o.has(x)) return false; return true; });
+  // ES2025 set methods: GetSetRecord, then the spec's loops over the receiver (live) or the other set's keys iterator.
+  var sSize = Object.getOwnPropertyDescriptor(SetP, 'size').get, sHas = SetP.has, sAdd = SetP.add, sDel = SetP['delete'], sValues = SetP.values;
+  var sNext = Object.getPrototypeOf(new Set().values()).next, SetC = Set;
+  function setRecord(o) {
+    if (o === null || (typeof o !== 'object' && typeof o !== 'function')) throw new TypeError('The "other" argument must be an object');
+    var n = +o.size;
+    if (n !== n) throw new TypeError("The 'size' property must be a number");
+    n = Math.trunc(n);
+    if (n < 0) throw new RangeError("The 'size' property must not be negative");
+    var has = o.has;
+    if (typeof has !== 'function') throw new TypeError("The 'has' property must be a function");
+    var keys = o.keys;
+    if (typeof keys !== 'function') throw new TypeError("The 'keys' property must be a function");
+    return { set: o, size: n, has: has, keys: keys };
+  }
+  // iterate `fn(value)` over the other set's keys; fn returns true to stop (the iterator is then closed)
+  function eachKey(rec, fn) {
+    var it = rec.keys.call(rec.set);
+    if (it === null || (typeof it !== 'object' && typeof it !== 'function')) throw new TypeError('keys() must return an object');
+    var next = it.next;
+    for (;;) {
+      var r = next.call(it);
+      if (r === null || (typeof r !== 'object' && typeof r !== 'function')) throw new TypeError('iterator result is not an object');
+      if (r.done) return false;
+      var v = r.value;
+      if (fn(v === 0 ? 0 : v)) {
+        var ret = it['return'];
+        if (ret !== undefined && ret !== null) ret.call(it);
+        return true;
+      }
+    }
+  }
+  // the receiver's elements in order, live: elements added during the walk are visited, deleted ones are not
+  function eachThis(self, fn) {
+    var it = sValues.call(self);
+    for (;;) {
+      var r = sNext.call(it);
+      if (r.done) return false;
+      if (fn(r.value)) return true;
+    }
+  }
+  function copyOf(self) { var r = new SetC(); eachThis(self, function (v) { sAdd.call(r, v); }); return r; }
+  var SM = {
+    union(other) {
+      sSize.call(this);
+      var rec = setRecord(other), r = copyOf(this);
+      eachKey(rec, function (v) { sAdd.call(r, v); });
+      return r;
+    },
+    intersection(other) {
+      var thisSize = sSize.call(this), rec = setRecord(other), self = this, r = new SetC();
+      if (thisSize <= rec.size) eachThis(self, function (e) { if (rec.has.call(rec.set, e)) sAdd.call(r, e); });
+      else eachKey(rec, function (v) { if (sHas.call(self, v)) sAdd.call(r, v); });
+      return r;
+    },
+    difference(other) {
+      var thisSize = sSize.call(this), rec = setRecord(other), self = this, r = copyOf(this);
+      if (thisSize <= rec.size) eachThis(self, function (e) { if (rec.has.call(rec.set, e)) sDel.call(r, e); });
+      else eachKey(rec, function (v) { sDel.call(r, v); });
+      return r;
+    },
+    symmetricDifference(other) {
+      sSize.call(this);
+      var rec = setRecord(other), self = this, r = copyOf(this);
+      eachKey(rec, function (v) { if (sHas.call(self, v)) sDel.call(r, v); else sAdd.call(r, v); });
+      return r;
+    },
+    isSubsetOf(other) {
+      var thisSize = sSize.call(this), rec = setRecord(other);
+      if (thisSize > rec.size) return false;
+      return !eachThis(this, function (e) { return !rec.has.call(rec.set, e); });
+    },
+    isSupersetOf(other) {
+      var thisSize = sSize.call(this), rec = setRecord(other), self = this;
+      if (thisSize < rec.size) return false;
+      return !eachKey(rec, function (v) { return !sHas.call(self, v); });
+    },
+    isDisjointFrom(other) {
+      var thisSize = sSize.call(this), rec = setRecord(other), self = this;
+      if (thisSize <= rec.size) return !eachThis(self, function (e) { return !!rec.has.call(rec.set, e); });
+      return !eachKey(rec, function (v) { return sHas.call(self, v); });
+    },
+  };
+  for (var smName in SM) def(SetP, smName, SM[smName]);
   def(Object, 'is', function (a, b) {
     if (a !== a) return b !== b;
     if (a === 0 && b === 0) return 1 / a === 1 / b;
