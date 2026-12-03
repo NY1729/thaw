@@ -1,0 +1,5 @@
+{
+  "name": "an aborted AbortSignal rejects aliased node:timers/promises sleeps with AbortError",
+  "expect": "matched",
+  "source": "import { setTimeout as sleep, setImmediate as immediate } from 'node:timers/promises';\nasync function main(): Promise<void> {\n  const controller = new AbortController();\n  controller.abort();\n  try { await sleep(10, 'x', { signal: controller.signal }); console.log('no throw'); } catch (e: any) { console.log(e.name, e.code); }\n  try { await immediate('x', { signal: controller.signal }); console.log('no throw'); } catch (e: any) { console.log(e.name, e.code); }\n}\n"
+}
