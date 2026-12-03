@@ -117,7 +117,7 @@ const LOADER_JS: &str = r#"
     try {
       var conv = m.conv;
       var req = function (s) { return load(resolve(s, path)).exports; };
-      var dyn = function (s, o) { return importFrom(s, o, path); };
+      var dyn = function (s, o, r, p) { return importFrom(s, o, path, p); };
       var F = conv.tla ? AsyncFunction : Function;
       var fn = new F('__thaw_esm_require', '__thaw_esm_exports', '__thaw_esm_import', conv.code);
       var r = fn(req, rec.exports, dyn);
@@ -127,9 +127,10 @@ const LOADER_JS: &str = r#"
     }
     return rec;
   }
-  function importFrom(spec, options, referrer) {
+  function importFrom(spec, options, referrer, phase) {
     return Promise.resolve().then(function () {
       var s = `${spec}`;
+      if (phase === 'source') throw new SyntaxError("The requested module '" + s + "' does not provide a source phase import");
       if (options !== undefined && (options === null || (typeof options !== 'object' && typeof options !== 'function'))) throw new TypeError('The second argument of import() must be an object');
       var path = resolve(s, referrer || __thaw_module_referrer());
       link(prepare(path));
