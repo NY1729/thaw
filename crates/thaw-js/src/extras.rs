@@ -1720,6 +1720,13 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     if (ms !== ms) ms = Infinity;
     return __thaw_atomics_wait(ta, k, toInt(v), ms);
   });
+  // Atomics.pause (ES2026): a spin-loop hint; the argument is undefined or an integral Number. Not in Node 22 (ledgered
+  // in tests/differential/KNOWN_NODE_DIVERGENCES.md).
+  def(Atomics, 'pause', function pause() {
+    'use strict';
+    var n = arguments[0];
+    if (n !== undefined && !(typeof n === 'number' && isFinite(n) && Math.trunc(n) === n)) throw new TypeError('Atomics.pause requires an integral Number or undefined');
+  });
   // waitAsync: a queued waiter's promise settles from the loop (`__thaw_waitasync_dispatch`, fed by atomics.rs
   // poll_async), and a finite timeout is an unref'd timer, so a pending waitAsync alone keeps nothing alive (Node 22).
   // ponytail: Int32Array only; BigInt64Array waiters (Node accepts them) need 64-bit atomics in atomics.rs. Upgrade: AtomicU64.
