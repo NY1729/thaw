@@ -472,6 +472,52 @@
     return cache.get(self);
   }
 
+
+  // Temporal values in DateTimeFormat (ECMA-402 / Temporal proposal): `tf` = {kind, ms, cal, tz} from temporal.js.
+  // The format runs on a derived formatter whose fields are the subset that makes sense for the type.
+  const INTL_TEMPORAL_DATE = ['_weekday', '_era', '_year', '_month', '_day'];
+  const INTL_TEMPORAL_TIME = ['_hour', '_minute', '_second', '_dayPeriod', '_fractionalSecondDigits'];
+  function intlTemporalParts(dtf, tf) {
+    const kind = tf.kind;
+    if (kind === 'ZonedDateTime' && !tf.allowZoned) throw new TypeError('Temporal.ZonedDateTime is not supported by DateTimeFormat; use toLocaleString');
+    const styled = dtf._dateStyle !== undefined || dtf._timeStyle !== undefined;
+    if (styled) {
+      const bad = ((kind === 'PlainDate' || kind === 'PlainYearMonth' || kind === 'PlainMonthDay') && dtf._timeStyle !== undefined) ||
+        (kind === 'PlainTime' && dtf._dateStyle !== undefined);
+      if (bad) throw new TypeError('style option conflicts with Temporal.' + kind);
+    }
+    const d = Object.create(dtf);
+    const plain = kind !== 'Instant' && kind !== 'ZonedDateTime';
+    const allowDate = kind !== 'PlainTime';
+    const allowTime = kind !== 'PlainDate' && kind !== 'PlainYearMonth' && kind !== 'PlainMonthDay';
+    for (const k of INTL_TEMPORAL_DATE) {
+      let ok = allowDate;
+      if (kind === 'PlainYearMonth') ok = k === '_era' || k === '_year' || k === '_month';
+      if (kind === 'PlainMonthDay') ok = k === '_month' || k === '_day';
+      if (!ok) d[k] = undefined;
+    }
+    if (!allowTime) for (const k of INTL_TEMPORAL_TIME) d[k] = undefined;
+    if (plain) d._timeZoneName = undefined;
+    const has = keys => keys.some(k => d[k] !== undefined);
+    const need = kind === 'PlainTime' ? INTL_TEMPORAL_TIME : kind === 'PlainDate' ? INTL_TEMPORAL_DATE
+      : kind === 'PlainYearMonth' ? ['_year', '_month'] : kind === 'PlainMonthDay' ? ['_month', '_day'] : null;
+    const noneRelevant = need ? !has(need) : !has([...INTL_TEMPORAL_DATE, ...INTL_TEMPORAL_TIME]);
+    if (!styled && (dtf._noFields || noneRelevant)) {
+      const num = 'numeric';
+      if (kind === 'PlainTime') { d._hour = num; d._minute = num; d._second = num; }
+      else if (kind === 'PlainYearMonth') { d._year = num; d._month = num; }
+      else if (kind === 'PlainMonthDay') { d._month = num; d._day = num; }
+      else if (kind === 'PlainDate') { d._year = num; d._month = num; d._day = num; }
+      else { d._year = num; d._month = num; d._day = num; d._hour = num; d._minute = num; d._second = num; }
+      if (kind === 'ZonedDateTime' && dtf._timeZoneName === undefined) d._timeZoneName = 'short';
+    }
+    if (plain) d._timeZone = 'UTC';
+    else if (kind === 'ZonedDateTime') d._timeZone = tf.tz;
+    if (plain && tf.cal !== 'iso8601' && dtf.resolvedOptions().calendar !== tf.cal) {
+      throw new RangeError('calendar ' + tf.cal + ' does not match the formatter calendar');
+    }
+    return DateTimeFormatImpl.prototype.formatToParts.call(d, tf.ms);
+  }
   class DateTimeFormatImpl {
     constructor(locale, options) {
       const opts = options || {};
@@ -576,6 +622,8 @@
         this._hour !== undefined || this._minute !== undefined ||
         this._second !== undefined || this._dayPeriod !== undefined ||
         this._fractionalSecondDigits !== undefined;
+      // Temporal values pick their own defaults at format time when the caller named no field or style
+      this._noFields = !hasAnyField && this._dateStyle === undefined && this._timeStyle === undefined;
       if (!hasAnyField) {
         this._year = 'numeric';
         this._month = 'numeric';
@@ -651,6 +699,8 @@
     }
 
     formatToParts(date) {
+      const tf = typeof __thaw_temporal_fmt === 'function' ? __thaw_temporal_fmt(date) : undefined;
+      if (tf !== undefined) return intlTemporalParts(this, tf);
       if (typeof date === 'bigint') throw new TypeError('Cannot convert BigInt to number');
       const epochMs = date === undefined ? Date.now() : Number(date);
       const zoned = intlZonedParts(this._timeZone, epochMs);

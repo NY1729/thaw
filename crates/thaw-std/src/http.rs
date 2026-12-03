@@ -4606,6 +4606,7 @@ struct Server {
     keep_alive_timeout: f64,
     max_headers_count: f64,
     max_requests_per_socket: f64,
+    keep_alive_timeout_buffer: f64,
 }
 
 #[repr(C)]
@@ -4863,6 +4864,7 @@ unsafe extern "C" fn server_set_number_option(
     let record = server_record(state) as *mut Server;
     match name.as_str() {
         "keepAliveTimeout" => (*record).keep_alive_timeout = value,
+        "keepAliveTimeoutBuffer" => (*record).keep_alive_timeout_buffer = value,
         "headersTimeout" => (*record).headers_timeout = value,
         "requestTimeout" => {
             (*record).request_timeout = value;
@@ -5082,6 +5084,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         keep_alive_timeout: 5000.0,
         max_headers_count: 0.0,
         max_requests_per_socket: 0.0,
+        keep_alive_timeout_buffer: 1000.0,
     }));
     unsafe { (*state).record.store(server as usize, Ordering::Release) };
     let state_address = state as usize;
