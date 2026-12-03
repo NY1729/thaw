@@ -895,7 +895,10 @@ impl RequestContext {
         connection: *mut ConnectionState,
     ) -> Box<RequestContext> {
         let join_duplicates = !connection.is_null()
-            && server_flag_option(unsafe { (*connection).server } as usize, "joinDuplicateHeaders");
+            && server_flag_option(
+                unsafe { (*connection).server } as usize,
+                "joinDuplicateHeaders",
+            );
         let headers = &merge_request_headers_with(raw_headers, join_duplicates);
         let mut context = Box::new(RequestContext {
             connection,
@@ -2694,7 +2697,15 @@ fn run_server_callback(
 /// loop and so can only ever see a `Ready` outcome. They don't parse a
 /// request body, so it's always empty here.
 fn invoke_server_callback(callback: *const c_void, method: &str, target: &str) -> ResponseSpec {
-    match run_server_callback(callback, method, target, &[], &[], std::ptr::null_mut(), &[]) {
+    match run_server_callback(
+        callback,
+        method,
+        target,
+        &[],
+        &[],
+        std::ptr::null_mut(),
+        &[],
+    ) {
         CallbackOutcome::Ready(spec) => spec,
         CallbackOutcome::Pending(context) => {
             deliver_pending_response_events();
@@ -3778,7 +3789,10 @@ fn merge_request_headers(raw: &[(String, String)]) -> Vec<(String, String)> {
 }
 
 /// `join_duplicates` is the server's `joinDuplicateHeaders` option: the discard-duplicates headers are joined too.
-fn merge_request_headers_with(raw: &[(String, String)], join_duplicates: bool) -> Vec<(String, String)> {
+fn merge_request_headers_with(
+    raw: &[(String, String)],
+    join_duplicates: bool,
+) -> Vec<(String, String)> {
     const DISCARD_DUPLICATES: &[&str] = &[
         "age",
         "authorization",
@@ -4295,7 +4309,15 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
     }) {
         return respond_expectation_failed(connection_ptr);
     }
-    let outcome = run_server_callback(callback, &method, &target, &[], &headers, connection_ptr, &extras);
+    let outcome = run_server_callback(
+        callback,
+        &method,
+        &target,
+        &[],
+        &headers,
+        connection_ptr,
+        &extras,
+    );
     if unsafe { (*connection_ptr).retired } {
         if let CallbackOutcome::Pending(context) = outcome {
             unsafe {
@@ -4874,7 +4896,13 @@ static SERVER_OPTIONS: Mutex<Vec<(usize, String, f64)>> = Mutex::new(Vec::new())
 fn server_flag_option(state: usize, name: &str) -> bool {
     SERVER_OPTIONS
         .lock()
-        .map(|table| table.iter().rev().find(|(owner, key, _)| *owner == state && key == name).is_some_and(|(_, _, value)| *value != 0.0))
+        .map(|table| {
+            table
+                .iter()
+                .rev()
+                .find(|(owner, key, _)| *owner == state && key == name)
+                .is_some_and(|(_, _, value)| *value != 0.0)
+        })
         .unwrap_or(false)
 }
 
@@ -5170,7 +5198,13 @@ static REQUEST_LISTENERS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 fn extra_request_listeners(state: usize) -> Vec<usize> {
     REQUEST_LISTENERS
         .lock()
-        .map(|table| table.iter().filter(|(owner, _)| *owner == state).map(|(_, callback)| *callback).collect())
+        .map(|table| {
+            table
+                .iter()
+                .filter(|(owner, _)| *owner == state)
+                .map(|(_, callback)| *callback)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -5178,7 +5212,10 @@ fn extra_request_listeners(state: usize) -> Vec<usize> {
 /// `__thaw_serverOnRequest(server.__thaw_setNumberOption, cb)`: the record's closures all carry the server's
 /// state, and an FFI argument of record type would be flattened field by field, so one closure stands for it.
 #[no_mangle]
-pub unsafe extern "C" fn __thaw_serverOnRequest(handle: *const c_void, callback: *const c_void) -> *const c_void {
+pub unsafe extern "C" fn __thaw_serverOnRequest(
+    handle: *const c_void,
+    callback: *const c_void,
+) -> *const c_void {
     if handle.is_null() || callback.is_null() {
         return std::ptr::null();
     }
