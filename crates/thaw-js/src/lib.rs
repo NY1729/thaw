@@ -4899,7 +4899,11 @@ impl Interp {
         parsed: Result<a::Module, String>,
         script: bool,
     ) -> R<Value> {
-        let mut module = parsed.map_err(|e| Ctl::Throw(Value::str(&e)))?;
+        // a source that does not parse is a SyntaxError object (the host prints it as `Uncaught SyntaxError: ...`)
+        let mut module = match parsed {
+            Ok(m) => m,
+            Err(e) => return self.throw_error("SyntaxError", &e),
+        };
         hints::annotate(&mut module, &mut self.ident_hints);
         self.run_id = next_run_id();
         self.mark_builtin_run();
