@@ -1477,13 +1477,6 @@ impl Package {
         self.call_or_get(path, Some(args), false)
     }
 
-    /// Call an export addressed the way registry shims name it (the `.d.ts` function name). A package
-    /// whose `module.exports` is itself the function (`ms`, `minimist`) has no property of that name,
-    /// so an absent property falls back to `exports.default`, then to `exports` when callable.
-    pub fn call_export(&mut self, name: &str, args: &[Native]) -> Result<Native, HostError> {
-        self.call_or_get(name, Some(args), true)
-    }
-
     /// Read the value at `path` (`"VERSION"`, `"a.b"`) without calling it.
     pub fn get(&mut self, path: &str) -> Result<Native, HostError> {
         self.call_or_get(path, None, false)
@@ -1553,7 +1546,7 @@ impl Package {
     }
 
     /// A member of the entry exports by (possibly dotted) path, with the same fallbacks as
-    /// [`Package::call_export`] for a package whose `module.exports` is the value itself.
+    /// `Package::call_or_get` with the export fallback, for a package whose `module.exports` is the value itself.
     fn exports_member(&mut self, path: &str) -> Result<Value, HostError> {
         let (root, path) = self.select_root(path);
         let it = &mut self.interp;
@@ -11400,7 +11393,7 @@ var __thaw_bundle_commonjs_contexts = JSON.parse("{\"p/index.js\":true,\"p/c.js\
 }
 
 /// thaw-js twins of the retired-engine-form module-wrapper behaviour tests that were removed from the bridge: how a
-/// registry bundle's exports are reached through [`Package::call_export`] (the production path), with the
+/// registry bundle's exports are reached through `Package::call_or_get` with the export fallback (the typed-call path), with the
 /// results Node 22 gives for the same source.
 #[cfg(test)]
 mod bridge_wrapper_behaviour_twin_tests {
@@ -11422,7 +11415,7 @@ var __thaw_bundle_entry_key = "p/index.js";
     fn call(body: &str, name: &str, args: &[Native]) -> Native {
         Package::load(&cjs(body))
             .expect("loads")
-            .call_export(name, args)
+            .call_or_get(name, Some(args), true)
             .expect("call")
     }
 
@@ -11487,7 +11480,8 @@ var __thaw_bundle_entry_key = "p/index.js";
         let body = "module.exports = function lodash() {}; module.exports.isNaN = function () { return false; };";
         let mut pkg = Package::load(&cjs(body)).expect("loads");
         assert_eq!(
-            pkg.call_export("isNaN", &[Native::Number(1.0)]).unwrap(),
+            pkg.call_or_get("isNaN", Some(&[Native::Number(1.0)]), true)
+                .unwrap(),
             Native::Bool(false)
         );
         let it = pkg.interp();
@@ -11539,12 +11533,19 @@ var __thaw_bundle_entry_key = "p/index.js";
             "module.exports = { stringify: function (x) { return 'hoek:' + x; } };",
         ))
         .unwrap();
-        assert_eq!(qs.call_export("stringify", &[s("a")]).unwrap(), s("qs:a"));
         assert_eq!(
-            hoek.call_export("stringify", &[s("a")]).unwrap(),
+            qs.call_or_get("stringify", Some(&[s("a")]), true).unwrap(),
+            s("qs:a")
+        );
+        assert_eq!(
+            hoek.call_or_get("stringify", Some(&[s("a")]), true)
+                .unwrap(),
             s("hoek:a")
         );
-        assert_eq!(qs.call_export("stringify", &[s("b")]).unwrap(), s("qs:b"));
+        assert_eq!(
+            qs.call_or_get("stringify", Some(&[s("b")]), true).unwrap(),
+            s("qs:b")
+        );
     }
 
     /// A hand-authored bundle with no factory (a bare global function, the retired-engine lane's old `loadScript` shape)
