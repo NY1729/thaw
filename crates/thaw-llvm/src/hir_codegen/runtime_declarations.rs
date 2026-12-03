@@ -1,4 +1,41 @@
 impl<'ctx> HirCompiler<'ctx> {
+    /// `{ value, exception_handle, exception_object_like, error }`, the Rust `ExactResult`.
+    pub(super) fn exact_mixed_result_type(&self) -> inkwell::types::StructType<'ctx> {
+        self.context.struct_type(
+            &[
+                self.context.i64_type().into(),
+                self.context.i64_type().into(),
+                self.context.i8_type().into(),
+                self.context.ptr_type(AddressSpace::default()).into(),
+            ],
+            false,
+        )
+    }
+
+    fn sret_attribute(&self) -> inkwell::attributes::Attribute {
+        use inkwell::types::AnyType;
+        self.context.create_type_attribute(
+            inkwell::attributes::Attribute::get_named_enum_kind_id("sret"),
+            self.exact_mixed_result_type().as_any_type_enum(),
+        )
+    }
+
+    /// Calls one of the `sret` exact-result runtime functions and loads the result.
+    pub(super) fn call_exact_mixed_result(
+        &self, name: &str, args: &[inkwell::values::BasicMetadataValueEnum<'ctx>], label: &str,
+    ) -> Result<inkwell::values::StructValue<'ctx>, String> {
+        let ty = self.exact_mixed_result_type();
+        let slot = self.builder.build_alloca(ty, &format!("{label}_sret"))
+            .map_err(|error| error.to_string())?;
+        let mut all: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = vec![slot.into()];
+        all.extend_from_slice(args);
+        let call = self.builder.build_call(self.module.get_function(name).unwrap(), &all, "")
+            .map_err(|error| error.to_string())?;
+        call.add_attribute(inkwell::attributes::AttributeLoc::Param(0), self.sret_attribute());
+        Ok(self.builder.build_load(ty, slot, label)
+            .map_err(|error| error.to_string())?.into_struct_value())
+    }
+
     /// Declares libc's `puts`/`printf` (the Phase 0 `console.log` bootstrap)
     /// and thaw-arena's `thaw_arena_alloc` (backing Phase 1 arrays).
     fn declare_runtime_builtins(&self) {
@@ -3626,51 +3663,27 @@ impl<'ctx> HirCompiler<'ctx> {
             ),
             Some(Linkage::External),
         );
-        let exact_mixed_result_type = self.context.struct_type(
-            &[
-                self.context.i64_type().into(),
-                self.context.i64_type().into(),
-                self.context.i8_type().into(),
-                i8_ptr.into(),
-            ],
-            false,
-        );
-        self.module.add_function(
-            "thaw_tjs_get_property_exact_result",
-            exact_mixed_result_type
-                .fn_type(&[self.context.i64_type().into(), i8_ptr.into()], false),
-            Some(Linkage::External),
-        );
-        self.module.add_function(
-            "thaw_tjs_iterator_step_exact_result",
-            exact_mixed_result_type.fn_type(
-                &[
-                    self.context.i64_type().into(),
-                    self.context.i8_type().into(),
-                    i8_ptr.into(),
-                ],
-                false,
-            ),
-            Some(Linkage::External),
-        );
-        self.module.add_function(
-            "thaw_tjs_to_iterator_exact_result",
-            exact_mixed_result_type.fn_type(&[self.context.i64_type().into()], false),
-            Some(Linkage::External),
-        );
-        self.module.add_function(
-            "thaw_tjs_to_async_iterator_exact_result",
-            exact_mixed_result_type.fn_type(&[self.context.i64_type().into()], false),
-            Some(Linkage::External),
-        );
-        self.module.add_function(
-            "thaw_tjs_call_handle_mixed_exact_consuming_result",
-            exact_mixed_result_type.fn_type(
-                &[self.context.i64_type().into(), i8_ptr.into(), i8_ptr.into()],
-                false,
-            ),
-            Some(Linkage::External),
-        );
+        // The 32-byte result is returned through a hidden pointer by the C ABI everywhere (x8 on
+        // AArch64), so declare it as `sret` rather than as an aggregate return value.
+        let i64_ty = self.context.i64_type();
+        let i8_ty = self.context.i8_type();
+        let sret_functions: [(&str, Vec<inkwell::types::BasicMetadataTypeEnum>); 5] = [
+            ("thaw_tjs_get_property_exact_result", vec![i64_ty.into(), i8_ptr.into()]),
+            ("thaw_tjs_iterator_step_exact_result", vec![i64_ty.into(), i8_ty.into(), i8_ptr.into()]),
+            ("thaw_tjs_to_iterator_exact_result", vec![i64_ty.into()]),
+            ("thaw_tjs_to_async_iterator_exact_result", vec![i64_ty.into()]),
+            ("thaw_tjs_call_handle_mixed_exact_consuming_result", vec![i64_ty.into(), i8_ptr.into(), i8_ptr.into()]),
+        ];
+        for (name, params) in sret_functions {
+            let mut all: Vec<inkwell::types::BasicMetadataTypeEnum> = vec![i8_ptr.into()];
+            all.extend(params);
+            let function = self.module.add_function(
+                name,
+                self.context.void_type().fn_type(&all, false),
+                Some(Linkage::External),
+            );
+            function.add_attribute(inkwell::attributes::AttributeLoc::Param(0), self.sret_attribute());
+        }
         self.module.add_function(
             "thaw_js_call_handle_mixed_native_json_result",
             result_type.fn_type(

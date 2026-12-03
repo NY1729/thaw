@@ -1344,12 +1344,10 @@ impl<'ctx> HirCompiler<'ctx> {
         let text = self.compile_check_json_stringify_error_with_inputs_and_handles(
             text, &[json_args.into()], &[], &[handles], &[callable],
         )?;
-        let result = self.builder.build_call(
-            self.module.get_function("thaw_tjs_call_handle_mixed_exact_consuming_result").unwrap(),
+        let result = self.call_exact_mixed_result(
+            "thaw_tjs_call_handle_mixed_exact_consuming_result",
             &[callable.into(), text.into(), handles.into()], "exact_mixed_result",
-        ).map_err(|error| error.to_string())?
-            .try_as_basic_value().basic()
-            .ok_or("exact mixed call returned no result")?.into_struct_value();
+        )?;
         self.builder.build_call(
             self.module.get_function("thaw_cstring_destroy").unwrap(),
             &[text.into()], "destroy_exact_mixed_args_string",
