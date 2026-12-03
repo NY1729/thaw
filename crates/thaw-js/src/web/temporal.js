@@ -2,6 +2,8 @@
 // rounding and formatting live in temporal_rs (temporal.rs, `__thaw_temporal(op, ...strings)`); this file is the
 // JS surface: brand checks, argument coercion and option reading in the order the spec makes observable.
 (function () {
+  // intrinsics captured once: user code replacing Number.isFinite / Math.* must not be observable
+  const numIsFinite = Number.isFinite, mathTrunc = Math.trunc, mathSign = Math.sign, mathAbs = Math.abs, mathFloor = Math.floor;
   const native = globalThis.__thaw_temporal;
   const call = (op, ...a) => native(op, ...a);
   const slots = new WeakMap();
@@ -40,7 +42,7 @@
   // ToIntegerIfIntegral: unary plus throws for BigInt and Symbol like ToNumber
   function integral(v) {
     const n = +v;
-    if (!Number.isFinite(n) || Math.trunc(n) !== n) throw new RangeError('value must be an integer');
+    if (!numIsFinite(n) || mathTrunc(n) !== n) throw new RangeError('value must be an integer');
     return n === 0 ? 0 : n;
   }
   const dec = n => BigInt(n).toString();
@@ -78,8 +80,8 @@
     let v = options.roundingIncrement;
     if (v === undefined) return '';
     v = +v;
-    if (!Number.isFinite(v)) throw new RangeError('invalid roundingIncrement');
-    v = Math.trunc(v);
+    if (!numIsFinite(v)) throw new RangeError('invalid roundingIncrement');
+    v = mathTrunc(v);
     if (v < 1 || v > 1e9) throw new RangeError('invalid roundingIncrement');
     return String(v);
   }
@@ -98,8 +100,8 @@
       if (toStr(v) !== 'auto') throw new RangeError('invalid fractionalSecondDigits');
       return 'auto';
     }
-    if (!Number.isFinite(v)) throw new RangeError('invalid fractionalSecondDigits');
-    const d = Math.floor(v);
+    if (!numIsFinite(v)) throw new RangeError('invalid fractionalSecondDigits');
+    const d = mathFloor(v);
     if (d < 0 || d > 9) throw new RangeError('invalid fractionalSecondDigits');
     return String(d);
   }
@@ -145,7 +147,14 @@
     if (typeof item !== 'string') throw new TypeError('invalid duration');
     return call('dur_parse', item);
   }
-  const wrapDur = f => create(proto.Duration, { kind: 'Duration', f });
+  // a Duration field is the mathematical value of a Number (spec: ℝ(𝔽(x))): a result beyond 2**53 rounds to a double
+  const f64Fields = f => {
+    if (f.length < 16) return f;
+    const p = f.split(',');
+    for (let i = 0; i < p.length; i++) { if (p[i].length > 15) { const n = Number(p[i]); if (!Number.isSafeInteger(n)) p[i] = BigInt(n).toString(); } }
+    return p.join(',');
+  };
+  const wrapDur = f => create(proto.Duration, { kind: 'Duration', f: f64Fields(f) });
 
   class Duration {
     constructor(years = undefined, months = undefined, weeks = undefined, days = undefined, hours = undefined,
@@ -244,7 +253,7 @@
     static from(item) { return wrapInst(toInstantNs(item)); }
     static fromEpochMilliseconds(epochMilliseconds) {
       const n = +epochMilliseconds;
-      if (!Number.isFinite(n) || Math.trunc(n) !== n) throw new RangeError('epoch milliseconds must be an integer');
+      if (!numIsFinite(n) || mathTrunc(n) !== n) throw new RangeError('epoch milliseconds must be an integer');
       return wrapInst(call('inst_new', (BigInt(n) * 1000000n).toString()));
     }
     static fromEpochNanoseconds(epochNanoseconds) {
@@ -310,8 +319,8 @@
   // ---- shared by the plain types ----
   const truncInt = v => {
     const n = +v;
-    if (!Number.isFinite(n)) throw new RangeError('value must be finite');
-    const t = Math.trunc(n);
+    if (!numIsFinite(n)) throw new RangeError('value must be finite');
+    const t = mathTrunc(n);
     return t === 0 ? 0 : t;
   };
   const posInt = v => { const n = truncInt(v); if (n <= 0) throw new RangeError('value must be positive'); return n; };
@@ -748,7 +757,7 @@
     return call('rel_parse', v);
   }
   const wrapZoned = z => {
-    const [ns, tz, cal] = z.split('|');
+    const p = z.split('|'), ns = p[0], tz = p[1], cal = p[2]; // indexed: user patches of the array iterator must not be observable
     return create(proto.ZonedDateTime, { kind: 'ZonedDateTime', z, ns, tz, cal, dt: () => call('z_todt', z) });
   };
   function toZoned(item, options) {
@@ -929,7 +938,7 @@
       if (typeof calendar !== 'string') throw new TypeError('calendar must be a string');
       const c = call('cal_canon', calendar);
       const z = call('z_new', ns.toString(), tz, c);
-      const [n, t, k] = z.split('|');
+      const p = z.split('|'), n = p[0], t = p[1], k = p[2];
       slots.set(this, { kind: 'ZonedDateTime', z, ns: n, tz: t, cal: k, dt: () => call('z_todt', z) });
     }
     static from(item, options = undefined) { return wrapZoned(toZoned(item, options)); }
