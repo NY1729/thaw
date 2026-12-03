@@ -496,8 +496,8 @@ unsafe extern "C" fn double_json_callback(
 unsafe extern "C" fn test_uv_timer_callback(timer: *mut c_void) {
     type UvTimerStop = unsafe extern "C" fn(*mut c_void) -> i32;
     type UvClose = unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void)>);
-    let stop = libc::dlsym(libc::RTLD_DEFAULT, c"uv_timer_stop".as_ptr());
-    let close = libc::dlsym(libc::RTLD_DEFAULT, c"uv_close".as_ptr());
+    let stop = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_timer_stop".as_ptr());
+    let close = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_close".as_ptr());
     if !stop.is_null() {
         std::mem::transmute::<*mut c_void, UvTimerStop>(stop)(timer);
     }
@@ -1931,7 +1931,7 @@ fn thawjs_private_wire_tracks_only_native_date_and_nonfinite_origins() {
 }
 
 // Proposed thaw-napi/src/tests.rs integration test. UNRUN; source-only.
-// A native destructor executes inside libc::dlclose. Nested shutdown must
+// A native destructor executes inside crate::dl::dlclose. Nested shutdown must
 // fail while the outer release retains finalized Env Boxes and mapped libs.
 #[cfg(target_os = "linux")]
 #[test]

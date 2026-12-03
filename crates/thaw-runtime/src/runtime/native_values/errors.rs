@@ -2295,6 +2295,15 @@ mod error_native_tests {
 /// Returns 0 (guard off) when the limit is too small to leave a margin.
 #[no_mangle]
 pub extern "C" fn thaw_stack_guard_limit() -> u64 {
+    // ponytail: Windows has no RLIMIT_STACK; guard stays off (0) until the PE stack reserve is read.
+    if cfg!(windows) {
+        return 0;
+    }
+    thaw_stack_guard_limit_unix()
+}
+
+#[cfg(not(windows))]
+fn thaw_stack_guard_limit_unix() -> u64 {
     const MARGIN: u64 = 1 << 20;
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -2313,6 +2322,11 @@ pub extern "C" fn thaw_stack_guard_limit() -> u64 {
         return 0;
     }
     here.saturating_sub(size - MARGIN)
+}
+
+#[cfg(windows)]
+fn thaw_stack_guard_limit_unix() -> u64 {
+    0
 }
 
 #[cfg(test)]

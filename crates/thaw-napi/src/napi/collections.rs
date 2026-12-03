@@ -340,8 +340,8 @@ pub unsafe extern "C" fn napi_get_uv_event_loop(env: NapiEnv, out: *mut *mut c_v
     {
         type UvLoopSize = unsafe extern "C" fn() -> usize;
         type UvLoopInit = unsafe extern "C" fn(*mut c_void) -> i32;
-        let size = libc::dlsym(libc::RTLD_DEFAULT, c"uv_loop_size".as_ptr());
-        let init = libc::dlsym(libc::RTLD_DEFAULT, c"uv_loop_init".as_ptr());
+        let size = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_loop_size".as_ptr());
+        let init = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_loop_init".as_ptr());
         if size.is_null() || init.is_null() {
             return record_status(env, NAPI_GENERIC_FAILURE);
         }

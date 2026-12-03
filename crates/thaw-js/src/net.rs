@@ -454,10 +454,22 @@ pub(crate) fn tcp_socket_option(
     enable: bool,
     delay_ms: u32,
 ) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     match option {
         "nodelay" => stream.set_nodelay(enable),
+        #[cfg(windows)]
         "keepalive" => {
+            // ponytail: SO_KEEPALIVE through ws2_32; the idle time needs WSAIoctl(SIO_KEEPALIVE_VALS), not done yet.
+            if enable && delay_ms > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unsupported on Windows: TCP keepalive idle time",
+                ));
+            }
+            win_setsockopt(stream, 0xffff, 0x8, &i32::from(enable).to_ne_bytes())
+        }
+        #[cfg(unix)]
+        "keepalive" => {
+            use std::os::fd::AsRawFd;
             let fd = stream.as_raw_fd();
             let set =
                 |level: libc::c_int, name: libc::c_int, value: libc::c_int| -> io::Result<()> {
@@ -606,6 +618,13 @@ pub(crate) fn net_destroy(handle: u32) {
 }
 
 /// True when a write would not wait for buffer space right now (`poll` with no timeout).
+#[cfg(windows)]
+fn socket_writable(_stream: &TcpStream) -> bool {
+    // ponytail: no WSAPoll yet; "not writable" makes the caller shut the socket down, which is the safe side.
+    false
+}
+
+#[cfg(unix)]
 fn socket_writable(stream: &TcpStream) -> bool {
     use std::os::fd::AsRawFd;
     let mut pollfd = libc::pollfd {
@@ -614,6 +633,54 @@ fn socket_writable(stream: &TcpStream) -> bool {
         revents: 0,
     };
     unsafe { libc::poll(&mut pollfd, 1, 0) > 0 && pollfd.revents & libc::POLLOUT != 0 }
+}
+
+#[cfg(unix)]
+fn set_linger_reset(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&linger as *const libc::linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn set_linger_reset(stream: &TcpStream) {
+    // struct linger { u_short l_onoff; u_short l_linger; }
+    let _ = win_setsockopt(stream, 0xffff, 0x80, &[1, 0, 0, 0]);
+}
+
+/// `setsockopt` through ws2_32 (std exposes no raw option setter).
+#[cfg(windows)]
+fn win_setsockopt(stream: &TcpStream, level: i32, name: i32, value: &[u8]) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(socket: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
+    }
+    let result = unsafe {
+        setsockopt(
+            stream.as_raw_socket() as usize,
+            level,
+            name,
+            value.as_ptr(),
+            value.len() as i32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// `reset` closes with `SO_LINGER{on, 0}` and no FIN, so the peer sees an RST (`socket.resetAndDestroy()`).
@@ -628,20 +695,7 @@ fn net_destroy_with(handle: u32, reset: bool) {
     NET_STREAMS.with(|streams| {
         if let Some(stream) = streams.borrow_mut().1.remove(&handle) {
             if reset {
-                use std::os::fd::AsRawFd;
-                let linger = libc::linger {
-                    l_onoff: 1,
-                    l_linger: 0,
-                };
-                unsafe {
-                    libc::setsockopt(
-                        stream.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_LINGER,
-                        (&linger as *const libc::linger).cast(),
-                        std::mem::size_of::<libc::linger>() as libc::socklen_t,
-                    );
-                }
+                set_linger_reset(&stream);
             } else if !draining {
                 match writer.as_ref() {
                     // Node (libuv) closes now: bytes the kernel takes without blocking are delivered, the rest is discarded.
@@ -716,6 +770,12 @@ fn net_accept_impl(handle: u32, nonblocking: bool) -> String {
 }
 
 /// Takes over a connected socket fd (an upgraded connection handed over by the native http server).
+#[cfg(windows)]
+fn net_adopt_fd(_fd: i32) -> String {
+    "err:unsupported on Windows: adopting a socket descriptor".to_string()
+}
+
+#[cfg(unix)]
 fn net_adopt_fd(fd: i32) -> String {
     use std::os::fd::FromRawFd;
     // SAFETY: the caller hands over ownership of a connected TCP socket fd.

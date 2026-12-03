@@ -1,0 +1,129 @@
+name: windows-check
+
+# Compile-only Windows check. Not part of the PR gate: manual, nightly, or a PR labelled `windows`.
+# Label a PR, then push again (adding the label alone does not start the run).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 18 * * *"
+  pull_request:
+    types: [labeled, synchronize]
+
+concurrency:
+  group: windows-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'windows')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x64, os: windows-2022, asset: x86_64, arch: x64, sha: d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234, required: true }
+          - { name: arm64, os: windows-11-arm, asset: aarch64, arch: arm64, sha: de718c58ebbc5f61d58c17b90457fcf42983bc2c4a4aba3e010d108713bfd7f1, required: false }
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ !matrix.required }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-check-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-check-${{ matrix.name }}-
+      # The tarball (not the 3.9 GB extraction) is cached.
+      - name: Install nasm (ring)
+        continue-on-error: true
+        run: choco install nasm -y --no-progress && echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+      - name: Restore LLVM tarball cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm.tar.xz
+          key: llvm-22.1.8-win-${{ matrix.name }}-${{ matrix.sha }}
+      - name: Install LLVM 22
+        run: |
+          set -eo pipefail
+          tarball="$RUNNER_TEMP/llvm.tar.xz"
+          if [ ! -s "$tarball" ]; then
+            curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 1500 \
+              -o "$tarball" "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/clang+llvm-22.1.8-${{ matrix.asset }}-pc-windows-msvc.tar.xz"
+          fi
+          echo "${{ matrix.sha }}  $tarball" | sha256sum -c -
+          mkdir -p /d/llvm
+          # GNU tar treats `D:\` as a remote host; --force-local keeps it a path
+          tar --force-local --strip-components=1 -xJf "$(cygpath -u "$tarball")" -C /d/llvm
+          echo "LLVM_SYS_221_PREFIX=D:\\llvm" >> "$GITHUB_ENV"
+          echo 'D:\llvm\bin' >> "$GITHUB_PATH"
+          {
+            echo "## LLVM"; echo '```'
+            /d/llvm/bin/llvm-config.exe --version --targets-built --shared-mode
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # `llvm-config --system-libs` asks for xml2s.lib, which the tarball does not ship. libxml2 symbols
+      # are never referenced (LLVM's Windows manifest support only), so an empty library is enough.
+      - name: xml2s stub and rustflags
+        run: |
+          set -eo pipefail
+          mkdir -p /d/stub
+          echo 'void thaw_xml2_stub(void){}' > /d/stub/x.c
+          /d/llvm/bin/clang.exe -c /d/stub/x.c -o /d/stub/x.obj
+          /d/llvm/bin/llvm-lib.exe /out:'D:\stub\xml2s.lib' 'D:\stub\x.obj'
+          # `+crt-static` makes llvm-sys emit `static=` system libs (psapi, ...) that rustc searches for in -L,
+          # so the SDK `um` directory must be on the search path. CARGO_ENCODED_RUSTFLAGS replaces the
+          # config.toml rustflags entirely, so it repeats them; its separator (0x1f) copes with spaces in paths.
+          um=$(ls -d "/c/Program Files (x86)/Windows Kits/10/Lib/"*/um/${{ matrix.arch }} | sort -V | tail -1)
+          flags=$(printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s' -C force-frame-pointers=yes -C target-feature=+crt-static -L "native=$(cygpath -w "$um")" -L 'native=D:\stub')
+          echo "CARGO_ENCODED_RUSTFLAGS=$flags" >> "$GITHUB_ENV"
+          echo 'LIB=D:\stub;'"$LIB" >> "$GITHUB_ENV"
+          {
+            echo "## toolchain"; echo '```'
+            where.exe link cl clang lld-link 2>&1 || true
+            "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -property installationPath || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: cargo check
+        run: |
+          set -o pipefail
+          cargo check --workspace --all-targets --keep-going --message-format short 2>&1 | tee check.log
+      - name: Summarize errors
+        if: always()
+        run: |
+          {
+            echo "## cargo check errors (${{ matrix.name }})"
+            grep -E 'error(\[E[0-9]+\])?:' check.log | grep -v 'could not compile' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c | sort -rn | head -80
+          } >> "$GITHUB_STEP_SUMMARY" || true
+      # C dependencies (ring, zstd, sqlite) must build with MSVC.
+      - name: Build runtime crates
+        if: always()
+        run: cargo build -p thaw-arena -p thaw-runtime --release 2>&1 | tail -40
+      # First real link: build the CLI and its static runtime archives, then compile and run a hello program.
+      - name: Build thaw and link hello
+        if: always()
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo build -p thaw-cli -p thaw-std -p thaw-runtime -p thaw-js -p thaw-arena -p thaw-jit -p thaw-intl 2>&1 | tee link.log | tail -40
+          printf 'function main() { console.log("hello from thaw"); }\n' > hello.ts
+          { ./target/debug/thaw.exe build hello.ts -o hello.exe && ./hello.exe; } 2>&1 | tee -a link.log
+          {
+            echo "## link smoke test (${{ matrix.name }})"; echo '```'
+            tail -60 link.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-check-log-${{ matrix.name }}
+          path: |
+            check.log
+            link.log

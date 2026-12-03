@@ -95,7 +95,7 @@ static CONSOLE_AT_LINE_START: std::sync::atomic::AtomicBool = std::sync::atomic:
 fn console_write_all(descriptor: i32, bytes: &[u8]) {
     let mut remaining = bytes;
     while !remaining.is_empty() {
-        let count = unsafe { libc::write(descriptor, remaining.as_ptr().cast(), remaining.len()) };
+        let count = unsafe { libc::write(descriptor, remaining.as_ptr().cast(), remaining.len() as _) };
         if count > 0 {
             remaining = &remaining[count as usize..];
         } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
@@ -1440,6 +1440,7 @@ pub unsafe extern "C" fn thaw_unescape(value: *const c_char) -> *const c_char {
 mod console_line_atomicity_tests {
     use super::*;
 
+    #[cfg(unix)]
     /// Two threads writing whole lines to one pipe must never split a line (Node writes a console.log line in one go).
     #[test]
     fn concurrent_console_lines_are_never_split() {

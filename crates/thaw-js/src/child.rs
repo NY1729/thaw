@@ -515,7 +515,7 @@ pub(crate) fn kill(handle: u32, sig: i32) -> bool {
         if k.exited {
             return false;
         }
-        let sent = unsafe { libc::kill(k.child.id() as libc::pid_t, sig) } == 0;
+        let sent = crate::sys::kill(k.child.id() as i32, sig) == 0;
         if sent && sig != 0 {
             k.stdin = None;
         }
@@ -653,7 +653,7 @@ pub(crate) fn sync(cmd: &str, args: &str, options: &str) -> String {
                 timed_out = true;
             }
             if timed_out || over.load(Ordering::SeqCst) {
-                unsafe { libc::kill(pid as libc::pid_t, sig) };
+                crate::sys::kill(pid as i32, sig);
                 killed_at = Some(Instant::now());
             }
         }

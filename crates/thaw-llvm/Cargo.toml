@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-inkwell = { version = "0.10", features = ["llvm22-1"] }
+inkwell = { version = "0.10", default-features = false, features = ["llvm22-1", "target-x86", "target-aarch64"] }
 thaw-hir = { version = "0.1.0", path = "../thaw-hir" }
 
 [dev-dependencies]

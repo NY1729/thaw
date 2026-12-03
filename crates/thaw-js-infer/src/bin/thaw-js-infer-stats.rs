@@ -1,4 +1,9 @@
 //! `thaw-js-infer-stats [--hint] [--optimistic] [--detail] <file.js>...` : per-file inference census.
+
+#[cfg(windows)]
+#[path = "../../../thaw-js/src/win_link_stubs.rs"]
+mod win_link_stubs;
+
 use thaw_js_infer::{analyze_source, Class, Config, Reason};
 
 fn main() {
