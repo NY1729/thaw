@@ -6,7 +6,15 @@ impl<'ctx> HirCompiler<'ctx> {
         closure: &HirExpr,
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let llvm_ty = self.basic_type(ty)?;
-        let cell = self.allocate_arena_cell(llvm_ty, name)?;
+        // Inside a loop body the binding is per iteration (`for (const c of xs) { const server = f(() => server.close()); }`):
+        // a cell allocated at function entry would be shared by every iteration's closure.
+        let per_iteration = !self.loop_promotion_scopes.is_empty()
+            && !self.loop_promotion_scopes.iter().any(|scope| scope.variables.contains(name));
+        let cell = if per_iteration {
+            self.build_arena_cell(&self.builder, llvm_ty, name)?
+        } else {
+            self.allocate_arena_cell(llvm_ty, name)?
+        };
         self.arena_variables.insert(name.to_string());
         self.variables.insert(name.to_string(), (cell, llvm_ty));
         self.variable_hir_types.insert(name.to_string(), ty.clone());
