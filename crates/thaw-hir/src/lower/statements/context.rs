@@ -106,6 +106,8 @@ impl<'a> FnLowerer<'a> {
             conservative_sparse_arrays: HashSet::new(),
             sparse_array_functions: HashSet::new(),
             next_binding: 0,
+            executor_rejects: Vec::new(),
+            executor_reject_typed: false,
             signatures,
             interfaces,
             generic_interfaces,

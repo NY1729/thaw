@@ -89,7 +89,7 @@ pub enum HirExpr {
     /// `new Promise<T>((resolve, reject) => ...)`.
     PromiseNew(Box<HirExpr>, HirType, bool, bool),
     /// A constructor resolve callback that accepts either `T` or `Promise<T>`.
-    PromiseNewMixed(Box<HirExpr>, HirType, HirType),
+    PromiseNewMixed(Box<HirExpr>, HirType, HirType, bool),
     /// A typed `.then`/`.catch` continuation. `on_rejected` distinguishes
     /// catch from then while retaining the input and output native layouts.
     PromiseThen(Box<HirExpr>, Box<HirExpr>, HirType, HirType, bool, bool),

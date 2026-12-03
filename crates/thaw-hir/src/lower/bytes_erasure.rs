@@ -566,7 +566,7 @@ fn erase_expr(expr: &mut HirExpr) {
             erase_expr(value);
             erase_ty(ty);
         }
-        HirExpr::PromiseNewMixed(value, ty, resolver) => {
+        HirExpr::PromiseNewMixed(value, ty, resolver, _) => {
             erase_expr(value);
             erase_ty(ty);
             erase_ty(resolver);

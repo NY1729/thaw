@@ -589,6 +589,9 @@ impl<'a> FnLowerer<'a> {
                 return self.lower_legacy_buffer_call(&call.args);
             }
         }
+        if let Some(rejected) = self.try_lower_executor_reject(call)? {
+            return Ok(rejected);
+        }
         let lowered = self.lower_call_unread(call)?;
         // `readDynamicValue` reads a `JsValue` handle into data; an operand that is already
         // `Json` (a thaw-js typed result) is that data, so reading it is the identity.

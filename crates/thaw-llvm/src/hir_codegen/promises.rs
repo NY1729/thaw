@@ -2618,7 +2618,7 @@ impl<'ctx> HirCompiler<'ctx> {
         // suspension point to hoist into: drive the event loop until it settles, like the typed
         // `AwaitPromise` does for a value-carrying promise.
         let void_promise = match inner {
-            HirExpr::PromiseNew(_, resolved, _, _) | HirExpr::PromiseNewMixed(_, resolved, _) => *resolved == HirType::Void,
+            HirExpr::PromiseNew(_, resolved, _, _) | HirExpr::PromiseNewMixed(_, resolved, _, _) => *resolved == HirType::Void,
             _ => matches!(self.expr_hir_type(inner), Some(HirType::Promise(resolved)) if *resolved == HirType::Void),
         };
         if void_promise {
