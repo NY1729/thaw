@@ -38,6 +38,17 @@ struct Lower {
     next: usize,
 }
 
+/// An anonymous function, arrow or class expression (parentheses allowed): its name comes from the binding.
+fn is_anonymous_definition(e: &Expr) -> bool {
+    match e {
+        Expr::Paren(p) => is_anonymous_definition(&p.expr),
+        Expr::Fn(f) => f.ident.is_none(),
+        Expr::Arrow(_) => true,
+        Expr::Class(c) => c.ident.is_none(),
+        _ => false,
+    }
+}
+
 fn parse_stmts(text: &str) -> Vec<Stmt> {
     let module = crate::parse_javascript(text).expect("using lowering template parses");
     module
@@ -88,10 +99,42 @@ impl Lower {
             ));
             if let Some(Stmt::Decl(Decl::Var(v))) = decl.first_mut() {
                 let d0 = &mut v.decls[0];
+                // an anonymous function or class initialiser is named after the binding: `({ x: init }).x`
+                let named = match (&d.name, d.init.as_deref()) {
+                    (Pat::Ident(b), Some(init)) if is_anonymous_definition(init) => {
+                        Some(b.id.sym.to_string())
+                    }
+                    _ => None,
+                };
                 d0.name = d.name;
                 if let Some(Expr::Call(call)) = d0.init.as_deref_mut() {
                     if let Some(init) = d.init {
-                        call.args[1].expr = init;
+                        call.args[1].expr = match named {
+                            Some(n) => {
+                                let mut t = parse_stmts(&format!("({{ {n}: 0 }}).{n};"));
+                                match t.pop() {
+                                    Some(Stmt::Expr(ExprStmt { expr, .. })) => {
+                                        let mut e = *expr;
+                                        if let Expr::Member(m) = &mut e {
+                                            if let Expr::Paren(p) = &mut *m.obj {
+                                                if let Expr::Object(o) = &mut *p.expr {
+                                                    if let Some(PropOrSpread::Prop(pr)) =
+                                                        o.props.first_mut()
+                                                    {
+                                                        if let Prop::KeyValue(kv) = &mut **pr {
+                                                            kv.value = init;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Box::new(e)
+                                    }
+                                    _ => init,
+                                }
+                            }
+                            None => init,
+                        };
                     }
                 }
             }
