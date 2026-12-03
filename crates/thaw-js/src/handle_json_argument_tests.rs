@@ -56,10 +56,6 @@ const TABLE: &[(&str, Wire)] = &[
         Wire::Graph,
     ),
     (
-        "thaw_tjs_call_handle_mixed_exact_resolved_consuming_result",
-        Wire::Graph,
-    ),
-    (
         "thaw_tjs_call_handle_mixed_handle_graph_args_result",
         Wire::Graph,
     ),

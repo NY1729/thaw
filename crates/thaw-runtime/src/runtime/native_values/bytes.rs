@@ -128,14 +128,30 @@ struct ByteStore {
     flags: u64,
     /// The `ArrayBuffer` view of this store, created once so `buf.buffer === buf.buffer`.
     ab_view: *mut ByteView,
-    /// Every view of a tracked store, newest first (`ByteView::next`): `transfer()` detaches all of them.
+    /// Every view of a tracked store, newest first (`ByteView::next`): `transfer()` and `resize()` update all of them.
     views: *mut ByteView,
+    /// `maxByteLength` of a resizable `ArrayBuffer` (its bytes are reserved inline up to here).
+    max: usize,
 }
 
 /// `ab.transfer()` moved the bytes out: every view of the store reads length 0.
 const STORE_DETACHED: u64 = 1;
 /// The store is an `ArrayBuffer` (or has exposed one): its views are linked in `ByteStore::views`.
 const STORE_TRACKED: u64 = 2;
+/// A resizable `ArrayBuffer` (`ByteStore::max` is its `maxByteLength`, possibly 0).
+const STORE_RESIZABLE: u64 = 4;
+/// A view without an explicit length over a resizable store follows the store's length (`new Uint8Array(rab)`).
+const BYTE_VIEW_TRACKING: u64 = 16;
+/// A fixed-length view that a shrunk resizable store no longer covers: it reads length 0 until the store grows back.
+const BYTE_VIEW_OUT_OF_BOUNDS: u64 = 32;
+/// The store's bytes live outside the arena (`ByteStore::data` is a separate allocation released when the store's
+/// records are reclaimed): stores above `EXTERNAL_THRESHOLD`, so a big buffer neither bloats an arena block nor gets
+/// scanned as pointers.
+const STORE_EXTERNAL: u64 = 8;
+/// Stores larger than this are allocated outside the arena.
+const EXTERNAL_THRESHOLD: usize = 256 << 10;
+/// The largest `maxByteLength` of a native resizable `ArrayBuffer` (the bytes are reserved up front; untouched pages cost nothing).
+const MAX_RESIZABLE_BYTES: usize = 1 << 32;
 
 /// A view record. `len` is first so `[len]...` readers see the length; `tag` is
 /// `BYTE_VIEW_MAGIC | flags`, which tells a record from an `f64`-slot array (whose
@@ -148,6 +164,9 @@ struct ByteView {
     store: *mut ByteStore,
     /// The next view of the same tracked store.
     next: *mut ByteView,
+    /// The length the view was created with: a fixed-length view over a resizable store comes back in bounds
+    /// when the store grows again (`resize()` restores `len` from here).
+    fixed_len: usize,
 }
 
 /// Links `view` into its store's view list when the store is tracked.
@@ -189,8 +208,65 @@ fn view_flags(view: &ByteView) -> u64 {
 }
 
 unsafe fn alloc_byte_owner(len: usize, flags: u64) -> *mut u8 {
+    unsafe { alloc_byte_owner_cap(len, len, flags, 0, false) }
+}
+
+thread_local! {
+    /// Out-of-arena store bytes: the owning view record (the arena allocation that tells when the store is
+    /// reclaimed), the bytes and their size.
+    static EXTERNAL_STORES: std::cell::RefCell<Vec<(usize, *mut u8, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `THAW_ARENA_STATS` counters: stores allocated / freed, bytes live now and at the peak.
+    static EXTERNAL_COUNTS: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+    static EXTERNAL_STATS_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn count_external(allocated: bool, bytes: usize) {
+    EXTERNAL_COUNTS.with(|counts| {
+        let mut c = counts.get();
+        if allocated {
+            c[0] += 1;
+            c[2] += bytes as u64;
+            c[4] = c[4].max(c[2] - c[3]);
+        } else {
+            c[1] += 1;
+            c[3] += bytes as u64;
+        }
+        counts.set(c);
+    });
+}
+
+fn external_stats(sink: &mut thaw_arena::StatsSink) {
+    let c = EXTERNAL_COUNTS.try_with(|c| c.get()).unwrap_or([0; 5]);
+    sink.add("bytes", "external_allocs", c[0]);
+    sink.add("bytes", "external_frees", c[1]);
+    sink.add("bytes", "external_live", c[2] - c[3]);
+    sink.add("bytes", "external_peak", c[4]);
+}
+
+/// Arena reset hook: frees the out-of-arena bytes of every store whose records were reclaimed (all of them on a
+/// non-tracing reset, the terminal cleanup).
+fn release_external_stores(tracing: bool) {
+    let dead: Vec<(usize, *mut u8, usize)> = EXTERNAL_STORES.with(|stores| {
+        let mut stores = stores.borrow_mut();
+        let (dead, live): (Vec<_>, Vec<_>) = std::mem::take(&mut *stores)
+            .into_iter()
+            .partition(|&(record, _, _)| !tracing || thaw_arena::was_reclaimed(record));
+        *stores = live;
+        dead
+    });
+    for (_, data, cap) in dead {
+        // SAFETY: allocated in `alloc_byte_owner_cap` with exactly this layout.
+        unsafe { std::alloc::dealloc(data, std::alloc::Layout::from_size_align_unchecked(cap, 16)) };
+        count_external(false, cap);
+    }
+}
+
+/// Like `alloc_byte_owner`, reserving `cap` bytes (`max` > 0: a resizable `ArrayBuffer` of that `maxByteLength`).
+/// A store above `EXTERNAL_THRESHOLD` keeps its bytes outside the arena.
+unsafe fn alloc_byte_owner_cap(len: usize, cap: usize, flags: u64, max: usize, resizable: bool) -> *mut u8 {
     let header = (std::mem::size_of::<ByteView>() + std::mem::size_of::<ByteStore>()).next_multiple_of(16);
-    let Some(total) = header.checked_add(len) else {
+    let external = cap > EXTERNAL_THRESHOLD;
+    let Some(total) = header.checked_add(if external { 0 } else { cap }) else {
         return std::ptr::null_mut();
     };
     let block = thaw_arena::thaw_arena_alloc(total.max(header + 1), 16);
@@ -199,19 +275,49 @@ unsafe fn alloc_byte_owner(len: usize, flags: u64) -> *mut u8 {
     }
     let view = block.cast::<ByteView>();
     let store = unsafe { block.add(std::mem::size_of::<ByteView>()) }.cast::<ByteStore>();
-    let data = unsafe { block.add(header) };
+    let data = if external {
+        let Ok(layout) = std::alloc::Layout::from_size_align(cap, 16) else {
+            return std::ptr::null_mut();
+        };
+        let data = unsafe { std::alloc::alloc_zeroed(layout) };
+        if data.is_null() {
+            return data;
+        }
+        thaw_arena::register_reset_hook(release_external_stores);
+        if thaw_arena::stats_enabled() && !EXTERNAL_STATS_REGISTERED.with(|r| r.replace(true)) {
+            thaw_arena::register_stats_provider(external_stats);
+        }
+        count_external(true, cap);
+        // The bytes are invisible to the arena's own volume count; without this a churn of big stores never resets.
+        thaw_arena::note_external_bytes(cap);
+        EXTERNAL_STORES.with(|stores| stores.borrow_mut().push((block as usize, data, cap)));
+        data
+    } else {
+        let data = unsafe { block.add(header) };
+        unsafe { data.write_bytes(0, cap) };
+        data
+    };
     let tracked = flags & BYTE_VIEW_ARRAY_BUFFER != 0;
     unsafe {
-        data.write_bytes(0, len);
         store.write(ByteStore {
             data,
             len,
             js: 0,
-            flags: if tracked { STORE_TRACKED } else { 0 },
+            flags: (if tracked { STORE_TRACKED } else { 0 })
+                | (if resizable { STORE_RESIZABLE } else { 0 })
+                | (if external { STORE_EXTERNAL } else { 0 }),
             ab_view: if tracked { view } else { std::ptr::null_mut() },
             views: if tracked { view } else { std::ptr::null_mut() },
+            max,
         });
-        view.write(ByteView { len, tag: BYTE_VIEW_MAGIC | flags, base: data, store, next: std::ptr::null_mut() });
+        view.write(ByteView {
+            len,
+            tag: BYTE_VIEW_MAGIC | flags,
+            base: data,
+            store,
+            next: std::ptr::null_mut(),
+            fixed_len: len,
+        });
     }
     block
 }
@@ -230,6 +336,7 @@ unsafe fn new_byte_view(parent: *const u8, start: usize, len: usize) -> *mut u8 
             base: parent.base.add(start),
             store: parent.store,
             next: std::ptr::null_mut(),
+            fixed_len: len,
         });
         register_view(block.cast());
     }
@@ -696,6 +803,7 @@ pub unsafe extern "C" fn thaw_bytes_buffer(buffer: *const u8) -> *mut u8 {
             base: store.data,
             store: view.store,
             next: std::ptr::null_mut(),
+            fixed_len: store.len,
         });
         if first {
             register_view(buffer.cast_mut());
@@ -730,7 +838,13 @@ pub unsafe extern "C" fn thaw_bytes_from_buffer_like(
         let available = view.len;
         let start = if byte_offset.is_nan() { 0 } else { (byte_offset.max(0.0) as usize).min(available) };
         let count = if length.is_nan() { available - start } else { (length.max(0.0) as usize).min(available - start) };
-        unsafe { new_byte_view(source.cast(), start, count) }
+        let created = unsafe { new_byte_view(source.cast(), start, count) };
+        if length.is_nan() && unsafe { (*view.store).flags } & STORE_RESIZABLE != 0 {
+            if let Some(made) = unsafe { created.cast::<ByteView>().as_mut() } {
+                made.tag |= BYTE_VIEW_TRACKING;
+            }
+        }
+        created
     } else {
         let bytes = unsafe { view_bytes(source.cast()) }.unwrap_or_default();
         let start = if byte_offset.is_nan() { 0 } else { (byte_offset.max(0.0) as usize).min(bytes.len()) };
@@ -742,7 +856,7 @@ pub unsafe extern "C" fn thaw_bytes_from_buffer_like(
         output
     };
     if let Some(view) = unsafe { result.cast::<ByteView>().as_mut() } {
-        view.tag = BYTE_VIEW_MAGIC | flags;
+        view.tag = BYTE_VIEW_MAGIC | flags | (view.tag & BYTE_VIEW_TRACKING);
     }
     result
 }
@@ -1237,6 +1351,7 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
             flags: if tracked { STORE_TRACKED } else { 0 },
             ab_view: if tracked { view } else { std::ptr::null_mut() },
             views: if tracked { view } else { std::ptr::null_mut() },
+            max: 0,
         });
         view.write(ByteView {
             len: view_len,
@@ -1244,6 +1359,7 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
             base: store_data.add(view_offset),
             store,
             next: std::ptr::null_mut(),
+            fixed_len: view_len,
         });
     }
     block
@@ -1295,6 +1411,9 @@ pub unsafe extern "C" fn thaw_bytes_byte_offset(buffer: *const u8) -> f64 {
     let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else {
         return 0.0;
     };
+    if view.tag & BYTE_VIEW_OUT_OF_BOUNDS != 0 {
+        return 0.0;
+    }
     let store = unsafe { &*view.store };
     (view.base as usize - store.data as usize) as f64
 }
@@ -1330,8 +1449,9 @@ pub unsafe extern "C" fn thaw_dataview_new(buffer: *const u8, offset: f64, len: 
     let start = if offset.is_nan() { 0 } else { (offset.max(0.0) as usize).min(source.len) };
     let count = if len.is_nan() { source.len - start } else { (len.max(0.0) as usize).min(source.len - start) };
     let view = unsafe { new_byte_view(buffer, start, count) };
-    if let Some(view) = unsafe { view.cast::<ByteView>().as_mut() } {
-        view.tag = BYTE_VIEW_MAGIC | BYTE_VIEW_DATAVIEW;
+    if let Some(made) = unsafe { view.cast::<ByteView>().as_mut() } {
+        let tracking = if len.is_nan() && unsafe { (*source.store).flags } & STORE_RESIZABLE != 0 { BYTE_VIEW_TRACKING } else { 0 };
+        made.tag = BYTE_VIEW_MAGIC | BYTE_VIEW_DATAVIEW | tracking;
     }
     view
 }
@@ -1423,6 +1543,15 @@ pub unsafe extern "C" fn thaw_bytes_console_info(buffer: *const u8, field: f64) 
     if field == 3.0 {
         return (view as *const ByteView as usize) as f64;
     }
+    // Field 6: 1 when the view is detached or out of bounds (its methods then throw).
+    if field == 6.0 {
+        return f64::from(u8::from(view.tag & (BYTE_VIEW_DETACHED | BYTE_VIEW_OUT_OF_BOUNDS) != 0));
+    }
+    // Fields 4 / 5: `ArrayBuffer.prototype.resizable` / `maxByteLength`.
+    if field == 4.0 || field == 5.0 {
+        let store = unsafe { &*view.store };
+        return if field == 4.0 { f64::from(u8::from(store.flags & STORE_RESIZABLE != 0)) } else if store.flags & STORE_RESIZABLE != 0 { store.max as f64 } else { store.len as f64 };
+    }
     if field != 0.0 {
         return view.len as f64;
     }
@@ -1499,6 +1628,70 @@ fn f16_bits_to_f64(bits: u16) -> f64 {
 }
 
 #[no_mangle]
+/// `new ArrayBuffer(len, { maxByteLength })`: a zero-filled resizable `ArrayBuffer` whose `max` bytes are reserved
+/// inline. Null (the caller throws a RangeError) when `len > max` or `max` is beyond the inline limit.
+pub extern "C" fn thaw_arraybuffer_alloc_resizable(len: f64, max: f64) -> *mut u8 {
+    let (len, max) = (if len.is_finite() && len > 0.0 { len as usize } else { 0 }, if max.is_finite() && max > 0.0 { max as usize } else { 0 });
+    if len > max || max > MAX_RESIZABLE_BYTES {
+        return std::ptr::null_mut();
+    }
+    unsafe { alloc_byte_owner_cap(len, max, BYTE_VIEW_ARRAY_BUFFER, max, true) }
+}
+
+#[no_mangle]
+/// `ab.resize(newLength)`: `0` done, `1` not resizable (or detached; the caller throws a TypeError), `2` a length
+/// beyond `maxByteLength` (RangeError). Every view of the store is updated: the `ArrayBuffer` view and
+/// length-tracking views follow the new length, fixed-length views go out of bounds (length 0) when the store no
+/// longer covers them and come back when it grows.
+///
+/// # Safety
+///
+/// `buffer` must be an `ArrayBuffer` view record.
+pub unsafe extern "C" fn thaw_arraybuffer_resize(buffer: *const u8, length: f64) -> f64 {
+    let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else {
+        return 1.0;
+    };
+    let store = unsafe { &mut *view.store };
+    if store.flags & STORE_RESIZABLE == 0 || store.flags & STORE_DETACHED != 0 {
+        return 1.0;
+    }
+    if !(length >= 0.0 && length.is_finite()) || length > store.max as f64 {
+        return 2.0;
+    }
+    let new_len = length as usize;
+    if new_len < store.len {
+        unsafe { std::slice::from_raw_parts_mut(store.data.add(new_len), store.len - new_len) }.fill(0);
+    }
+    store.len = new_len;
+    let mut current = store.views;
+    while !current.is_null() {
+        unsafe {
+            let v = &mut *current;
+            let offset = (v.base as usize).saturating_sub(store.data as usize);
+            if v.tag & BYTE_VIEW_ARRAY_BUFFER != 0 {
+                v.len = new_len;
+            } else if v.tag & BYTE_VIEW_TRACKING != 0 {
+                if offset <= new_len {
+                    v.len = new_len - offset;
+                    v.tag &= !BYTE_VIEW_OUT_OF_BOUNDS;
+                } else {
+                    v.len = 0;
+                    v.tag |= BYTE_VIEW_OUT_OF_BOUNDS;
+                }
+            } else if offset + v.fixed_len <= new_len {
+                v.len = v.fixed_len;
+                v.tag &= !BYTE_VIEW_OUT_OF_BOUNDS;
+            } else {
+                v.len = 0;
+                v.tag |= BYTE_VIEW_OUT_OF_BOUNDS;
+            }
+            current = v.next;
+        }
+    }
+    0.0
+}
+
+#[no_mangle]
 /// `ab.transfer(newLength?)` / `ab.transferToFixedLength(newLength?)`: the contents move into a
 /// fresh `ArrayBuffer` (a `NaN` length keeps the size) and `buffer` becomes detached.
 ///
@@ -1529,6 +1722,25 @@ pub unsafe extern "C" fn thaw_arraybuffer_transfer(buffer: *mut u8, length: f64)
         }
     }
     output
+}
+
+#[cfg(test)]
+mod external_store_tests {
+    use super::*;
+
+    #[test]
+    fn a_non_tracing_reset_frees_every_out_of_arena_store() {
+        let cap = EXTERNAL_THRESHOLD + 16;
+        let layout = std::alloc::Layout::from_size_align(cap, 16).unwrap();
+        let before = EXTERNAL_STORES.with(|stores| stores.borrow().len());
+        for record in [0x10usize, 0x20, 0x30] {
+            let data = unsafe { std::alloc::alloc_zeroed(layout) };
+            EXTERNAL_STORES.with(|stores| stores.borrow_mut().push((record, data, cap)));
+        }
+        assert_eq!(EXTERNAL_STORES.with(|stores| stores.borrow().len()), before + 3);
+        release_external_stores(false);
+        assert_eq!(EXTERNAL_STORES.with(|stores| stores.borrow().len()), 0);
+    }
 }
 
 #[cfg(test)]

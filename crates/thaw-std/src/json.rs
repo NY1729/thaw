@@ -5713,6 +5713,10 @@ pub unsafe extern "C" fn thaw_json_callback_error_tuple(
     };
     let text = if !pending_is_text {
         "\u{2}[native exception value]".to_owned()
+    } else if native_error_identity != 0 {
+        // The thrown Error's own properties (`err.code = ..`) live in a side table keyed by its identity;
+        // bake them into the text as a `\u{5}` bag so the JavaScript side rebuilds them.
+        format!("\u{2}{}", to_str(unsafe { thaw_error_with_props(message) }))
     } else {
         format!("\u{2}{}", to_str(message))
     };
@@ -7940,10 +7944,12 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
             }
             // ArrayBuffer members of a native store (fixed length, never growable here).
             b"resizable" if bytes.kind() == 1 => {
-                return track_typed_decode_child(leak(Value::Bool(false)))
+                let resizable = unsafe { thaw_bytes_console_info(bytes.record, 4.0) } != 0.0;
+                return track_typed_decode_child(leak(Value::Bool(resizable)));
             }
             b"maxByteLength" if bytes.kind() == 1 => {
-                return track_typed_decode_child(leak(number_value(bytes.len() as f64)))
+                let max = unsafe { thaw_bytes_console_info(bytes.record, 5.0) };
+                return track_typed_decode_child(leak(number_value(max)));
             }
             b"detached" if bytes.kind() == 1 => {
                 let detached = unsafe { thaw_bytes_console_info(bytes.record, 2.0) } != 0.0;

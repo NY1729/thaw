@@ -230,6 +230,32 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
+        // A view over a resizable `ArrayBuffer` can fall out of bounds; its typed-array and DataView methods then throw
+        // a TypeError (only programs naming `maxByteLength` pay for the check).
+        if PROGRAM_USES_RESIZABLE.with(Cell::get)
+            && Self::bytes_method_validates_view(property.sym.as_ref())
+            && !matches!(member.obj.as_ref(), Expr::Ident(name) if name.sym.starts_with("__thaw_bytes_checked_"))
+            && matches!(self.peek_type_without_lowering(&member.obj), Some(HirType::Bytes))
+        {
+            let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
+            let name = format!("__thaw_bytes_checked_{}", self.next_binding);
+            self.next_binding += 1;
+            self.scope.insert(name.clone(), HirType::Bytes);
+            let check_name = format!("__thaw_bytes_check_{}", self.next_binding);
+            self.next_binding += 1;
+            self.scope.insert(check_name.clone(), HirType::F64);
+            let check = Self::bytes_view_check(&HirExpr::Var(name.clone()));
+            let mut synthetic_member = member.clone();
+            *synthetic_member.obj =
+                Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(name.clone().into(), member.span));
+            let mut synthetic_call = call.clone();
+            synthetic_call.callee = Callee::Expr(Box::new(Expr::Member(synthetic_member.clone())));
+            let result = self.lower_native_instance_builtin(&synthetic_member, property, &synthetic_call)?;
+            return self.wrap_call_argument_bindings(
+                result,
+                &[(name, HirType::Bytes, receiver), (check_name, HirType::F64, check)],
+            );
+        }
         if let Some(result) = self.lower_bytes_generic_array_method(member, property, call)? {
             return Ok(result);
         }
@@ -1073,6 +1099,7 @@ impl<'a> FnLowerer<'a> {
                 self.lower_native_bytes_bigint_accessor(member, property, call)
             }
             "transfer" | "transferToFixedLength" => self.lower_native_arraybuffer_transfer(member, property, call),
+            "resize" => self.lower_native_arraybuffer_resize(member, property, call),
             other if Self::dataview_accessor(other).is_some() => {
                 self.lower_native_dataview_access(member, property, call)
             }
@@ -1119,6 +1146,7 @@ fn buffer_method_mutates(name: &str) -> Option<bool> {
         "fill" | "set" | "copy" | "reverse" | "sort" | "copyWithin" | "swap16" | "swap32" | "swap64" => Some(true),
         // `ArrayBuffer.prototype` methods on an `ArrayBuffer` held in `any`.
         "slice" | "transfer" | "transferToFixedLength" => Some(false),
+        "resize" => Some(true),
         _ if name.starts_with("write") => Some(true),
         // `DataView.prototype.get*` / `set*` on a `DataView` held in `any`.
         _ => FnLowerer::dataview_accessor(name).map(|(_, _, write)| write),
