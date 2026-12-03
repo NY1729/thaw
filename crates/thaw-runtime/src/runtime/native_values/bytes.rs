@@ -215,6 +215,32 @@ thread_local! {
     /// Out-of-arena store bytes: the owning view record (the arena allocation that tells when the store is
     /// reclaimed), the bytes and their size.
     static EXTERNAL_STORES: std::cell::RefCell<Vec<(usize, *mut u8, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `THAW_ARENA_STATS` counters: stores allocated / freed, bytes live now and at the peak.
+    static EXTERNAL_COUNTS: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+    static EXTERNAL_STATS_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn count_external(allocated: bool, bytes: usize) {
+    EXTERNAL_COUNTS.with(|counts| {
+        let mut c = counts.get();
+        if allocated {
+            c[0] += 1;
+            c[2] += bytes as u64;
+            c[4] = c[4].max(c[2] - c[3]);
+        } else {
+            c[1] += 1;
+            c[3] += bytes as u64;
+        }
+        counts.set(c);
+    });
+}
+
+fn external_stats(sink: &mut thaw_arena::StatsSink) {
+    let c = EXTERNAL_COUNTS.try_with(|c| c.get()).unwrap_or([0; 5]);
+    sink.add("bytes", "external_allocs", c[0]);
+    sink.add("bytes", "external_frees", c[1]);
+    sink.add("bytes", "external_live", c[2] - c[3]);
+    sink.add("bytes", "external_peak", c[4]);
 }
 
 /// Arena reset hook: frees the out-of-arena bytes of every store whose records were reclaimed (all of them on a
@@ -231,6 +257,7 @@ fn release_external_stores(tracing: bool) {
     for (_, data, cap) in dead {
         // SAFETY: allocated in `alloc_byte_owner_cap` with exactly this layout.
         unsafe { std::alloc::dealloc(data, std::alloc::Layout::from_size_align_unchecked(cap, 16)) };
+        count_external(false, cap);
     }
 }
 
@@ -257,6 +284,12 @@ unsafe fn alloc_byte_owner_cap(len: usize, cap: usize, flags: u64, max: usize, r
             return data;
         }
         thaw_arena::register_reset_hook(release_external_stores);
+        if thaw_arena::stats_enabled() && !EXTERNAL_STATS_REGISTERED.with(|r| r.replace(true)) {
+            thaw_arena::register_stats_provider(external_stats);
+        }
+        count_external(true, cap);
+        // The bytes are invisible to the arena's own volume count; without this a churn of big stores never resets.
+        thaw_arena::note_external_bytes(cap);
         EXTERNAL_STORES.with(|stores| stores.borrow_mut().push((block as usize, data, cap)));
         data
     } else {
