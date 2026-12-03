@@ -235,6 +235,15 @@ fn hir_type_as_ts_type(ty: &HirType) -> Result<TsType, String> {
         HirType::CallableFunction(params, optional, rest, ret) => {
             function_ts_type(params, Some(optional), rest.as_deref(), ret)?
         }
+        // A back-edge names the interface alias it was lowered from (the text before the id).
+        HirType::Recursive(key) => TsType::TsTypeRef(swc_ecma_ast::TsTypeRef {
+            span: swc_common::DUMMY_SP,
+            type_name: swc_ecma_ast::TsEntityName::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                key.split('\u{1e}').next().unwrap_or(key).into(),
+                swc_common::DUMMY_SP,
+            )),
+            type_params: None,
+        }),
         other => {
             return Err(format!(
                 "cannot express inferred generic class type {other:?}"

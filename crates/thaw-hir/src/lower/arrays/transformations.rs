@@ -1509,7 +1509,7 @@ impl<'a> FnLowerer<'a> {
         let index = HirExpr::Var(index_name.clone());
         // A byte buffer reads `u8` storage through `__thaw_bytes_get`; it has no holes.
         let is_bytes = element_type == HirType::F64
-            && self.infer_expr_type_inner(&source).is_ok_and(|ty| ty == HirType::Bytes);
+            && self.infer_expr_type_inner(&source).is_ok_and(|ty| ty.is_bytes());
         let read = if is_bytes {
             HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_bytes_get".into())),

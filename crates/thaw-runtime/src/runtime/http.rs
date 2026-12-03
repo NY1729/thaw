@@ -99,19 +99,75 @@ fn tls_client_config() -> Arc<ClientConfig> {
         .clone()
 }
 
+/// `socket(domain, SOCK_STREAM)` already non-blocking and close-on-exec. Apple has no `SOCK_NONBLOCK`/`SOCK_CLOEXEC`.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+unsafe fn socket_nonblock_cloexec(domain: libc::c_int) -> libc::c_int {
+    libc::socket(
+        domain,
+        libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        0,
+    )
+}
+
+#[cfg(target_vendor = "apple")]
+unsafe fn socket_nonblock_cloexec(domain: libc::c_int) -> libc::c_int {
+    let fd = libc::socket(domain, libc::SOCK_STREAM, 0);
+    if fd >= 0 {
+        set_nonblock_cloexec(fd);
+    }
+    fd
+}
+
+#[cfg(target_vendor = "apple")]
+unsafe fn set_nonblock_cloexec(fd: libc::c_int) {
+    libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    let on: libc::c_int = 1;
+    libc::setsockopt(
+        fd,
+        libc::SOL_SOCKET,
+        libc::SO_NOSIGPIPE,
+        (&on as *const libc::c_int).cast(),
+        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+    );
+}
+
+/// `socketpair(AF_UNIX, SOCK_STREAM)` already non-blocking and close-on-exec.
+#[cfg(unix)]
+unsafe fn socketpair_nonblock_cloexec(ends: *mut libc::c_int) -> libc::c_int {
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+            ends,
+        )
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let rc = libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, ends);
+        if rc == 0 {
+            set_nonblock_cloexec(*ends);
+            set_nonblock_cloexec(*ends.add(1));
+        }
+        rc
+    }
+}
+
+#[cfg(windows)]
+fn open_nonblocking_socket(_address: SocketAddr) -> Result<RawFd, String> {
+    Err("unsupported on Windows: asynchronous HTTP sockets".to_string())
+}
+
+#[cfg(unix)]
 fn open_nonblocking_socket(address: SocketAddr) -> Result<RawFd, String> {
     let domain = if address.is_ipv4() {
         libc::AF_INET
     } else {
         libc::AF_INET6
     };
-    let fd = unsafe {
-        libc::socket(
-            domain,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
+    let fd = unsafe { socket_nonblock_cloexec(domain) };
     if fd < 0 {
         return Err(format!(
             "creating socket: {}",
@@ -127,6 +183,8 @@ fn open_nonblocking_socket(address: SocketAddr) -> Result<RawFd, String> {
                     s_addr: u32::from_ne_bytes(address.ip().octets()),
                 },
                 sin_zero: [0; 8],
+                #[cfg(target_vendor = "apple")]
+                sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
             };
             unsafe {
                 libc::connect(
@@ -145,6 +203,8 @@ fn open_nonblocking_socket(address: SocketAddr) -> Result<RawFd, String> {
                     s6_addr: address.ip().octets(),
                 },
                 sin6_scope_id: address.scope_id(),
+                #[cfg(target_vendor = "apple")]
+                sin6_len: std::mem::size_of::<libc::sockaddr_in6>() as u8,
             };
             unsafe {
                 libc::connect(
@@ -166,16 +226,10 @@ fn open_nonblocking_socket(address: SocketAddr) -> Result<RawFd, String> {
 
 type DnsResult = Arc<Mutex<Option<Result<Vec<SocketAddr>, String>>>>;
 
+#[cfg(unix)]
 fn notify_dns_completion(write_fd: RawFd) -> std::io::Result<()> {
     let byte = [1u8];
-    let sent = unsafe {
-        libc::send(
-            write_fd,
-            byte.as_ptr().cast(),
-            byte.len(),
-            libc::MSG_NOSIGNAL,
-        )
-    };
+    let sent = unsafe { sys::send_nosignal(write_fd, byte.as_ptr(), byte.len()) };
     let result = if sent == byte.len() as isize {
         Ok(())
     } else {
@@ -185,16 +239,15 @@ fn notify_dns_completion(write_fd: RawFd) -> std::io::Result<()> {
     result
 }
 
+#[cfg(windows)]
+fn start_dns_resolution(_host: String, _port: u16) -> Result<(RawFd, DnsResult), String> {
+    Err("unsupported on Windows: asynchronous HTTP DNS resolution".to_string())
+}
+
+#[cfg(unix)]
 fn start_dns_resolution(host: String, port: u16) -> Result<(RawFd, DnsResult), String> {
     let mut ends = [-1; 2];
-    if unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-            ends.as_mut_ptr(),
-        )
-    } != 0 {
+    if unsafe { socketpair_nonblock_cloexec(ends.as_mut_ptr()) } != 0 {
         return Err(format!(
             "creating DNS completion socket pair: {}",
             std::io::Error::last_os_error()
@@ -262,7 +315,7 @@ struct NonblockingSocket(RawFd);
 
 impl Read for NonblockingSocket {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = unsafe { libc::recv(self.0, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+        let read = unsafe { sys::recv(self.0, buffer.as_mut_ptr(), buffer.len()) };
         if read >= 0 {
             Ok(read as usize)
         } else {
@@ -273,14 +326,7 @@ impl Read for NonblockingSocket {
 
 impl Write for NonblockingSocket {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let written = unsafe {
-            libc::send(
-                self.0,
-                buffer.as_ptr().cast(),
-                buffer.len(),
-                libc::MSG_NOSIGNAL,
-            )
-        };
+        let written = unsafe { sys::send_nosignal(self.0, buffer.as_ptr(), buffer.len()) };
         if written >= 0 {
             Ok(written as usize)
         } else {
@@ -789,7 +835,7 @@ extern "C" fn resume_async_http(frame: *mut u8, _result: *const u8) {
             AsyncHttpState::Resolving => {
                 let mut byte = [0u8; 1];
                 unsafe {
-                    libc::read((*task).fd, byte.as_mut_ptr().cast(), byte.len());
+                    libc::read((*task).fd, byte.as_mut_ptr().cast(), byte.len() as _);
                     libc::close((*task).fd);
                     (*task).fd = -1;
                 }
@@ -822,16 +868,9 @@ extern "C" fn resume_async_http(frame: *mut u8, _result: *const u8) {
                 return;
             }
             AsyncHttpState::Connecting => {
-                let mut error = 0;
-                let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-                let result = unsafe {
-                    libc::getsockopt(
-                        (*task).fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_ERROR,
-                        (&mut error as *mut libc::c_int).cast(),
-                        &mut length,
-                    )
+                let (result, error) = match unsafe { sys::so_error((*task).fd) } {
+                    Ok(error) => (0, error),
+                    Err(()) => (-1, 0),
                 };
                 if result != 0 || error != 0 {
                     let error = if error != 0 {
@@ -924,14 +963,7 @@ extern "C" fn resume_async_http(frame: *mut u8, _result: *const u8) {
                     let written = {
                         let task_ref = unsafe { &*task };
                         let remaining = &task_ref.request[task_ref.written..];
-                        unsafe {
-                            libc::send(
-                                task_ref.fd,
-                                remaining.as_ptr().cast(),
-                                remaining.len(),
-                                libc::MSG_NOSIGNAL,
-                            )
-                        }
+                        unsafe { sys::send_nosignal(task_ref.fd, remaining.as_ptr(), remaining.len()) }
                     };
                     if written > 0 {
                         unsafe { (*task).written += written as usize };
@@ -983,7 +1015,7 @@ extern "C" fn resume_async_http(frame: *mut u8, _result: *const u8) {
                         return;
                     }
                     let read = unsafe {
-                        libc::recv((*task).fd, buffer.as_mut_ptr().cast(), buffer.len(), 0)
+                        sys::recv((*task).fd, buffer.as_mut_ptr(), buffer.len())
                     };
                     if read > 0 {
                         unsafe { &mut (*task).response }

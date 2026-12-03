@@ -355,6 +355,8 @@ pub(crate) enum ItemsIter {
     Live(Obj, Rc<Cell<usize>>, bool),
     /// a dense array read by index at each step, so pushes/pops/shifts during the loop are seen
     Arr(Obj, usize),
+    /// a typed array read by index at each step: stores made during the loop are seen
+    Typed(Obj, usize),
 }
 
 impl ItemsIter {
@@ -364,6 +366,14 @@ impl ItemsIter {
             ItemsIter::Arr(a, i) => {
                 let v = match &*a.kind.borrow() {
                     Kind::Array(items) => items.get(*i).map(|v| unhole(Some(v)))?,
+                    _ => return None,
+                };
+                *i += 1;
+                Some(v)
+            }
+            ItemsIter::Typed(a, i) => {
+                let v = match &*a.kind.borrow() {
+                    Kind::Typed(t) if !t.gone() => t.get_value(*i)?,
                     _ => return None,
                 };
                 *i += 1;
@@ -471,6 +481,9 @@ impl Interp {
                 Kind::Array(_) if !crate::array_snapshot_unsafe(o) => {
                     return Some(ItemsIter::Arr(o.clone(), 0))
                 }
+                Kind::Typed(t) if !t.gone() && !t.rz => {
+                    return Some(ItemsIter::Typed(o.clone(), 0))
+                }
                 _ => return self.iter_items(v).map(|x| ItemsIter::Snap(x.into_iter())),
             };
             return Some(ItemsIter::Live(o.clone(), live_cursor(o), is_map));
@@ -491,8 +504,14 @@ impl Interp {
         v: &Value,
         limit: Option<usize>,
     ) -> R<Option<Vec<Value>>> {
-        if let Some(items) = self.iter_items(v) {
-            return Ok(Some(items));
+        // a plain array being destructured is read directly only while its iteration protocol is unmodified
+        // (spread stays direct: prelude code such as console.log spreads arrays and must not see user patches)
+        let is_array = limit.is_some()
+            && matches!(v, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)));
+        if !is_array || self.array_iter_intact() {
+            if let Some(items) = self.iter_items(v) {
+                return Ok(Some(items));
+            }
         }
         let Some((iter, next)) = self.get_iterator(v)? else {
             return Ok(None);
@@ -517,14 +536,27 @@ impl Interp {
     /// Whether `Array.prototype[Symbol.iterator]` and `%ArrayIteratorPrototype%.next` are the originals, so an
     /// array may be read directly instead of through its iterator (`__thaw_array_iter_intact`, extras.rs).
     pub(crate) fn array_iter_intact(&mut self) -> bool {
-        let global = self.global.clone();
-        match self.lookup(&global, "__thaw_array_iter_intact") {
-            Some(f) if f.is_callable() => self
-                .call(&f, &Value::Undefined, &[])
-                .map(|v| v.truthy())
-                .unwrap_or(false),
-            _ => false,
+        if self.rt.array_iter_orig.is_none() {
+            let global = self.global.clone();
+            let Some(orig) = self.lookup(&global, "__thaw_array_iter_orig") else {
+                return false;
+            };
+            let key = self.well_known_key("iterator");
+            let items = self.array_items(&orig);
+            if let [values, next, Value::Object(proto)] = items.as_slice() {
+                self.rt.array_iter_orig = Some((values.clone(), next.clone(), proto.clone(), key));
+            } else {
+                return false;
+            }
         }
+        let Some((values, next, iter_proto, key)) = &self.rt.array_iter_orig else {
+            return false;
+        };
+        let same = |slot: Option<(Slot, bool)>, want: &Value| match (slot, want) {
+            (Some((Slot::Data(Value::Object(a)), _)), Value::Object(b)) => Rc::ptr_eq(&a, b),
+            _ => false,
+        };
+        same(find_own(&self.array_proto, key), values) && same(find_own(iter_proto, "next"), next)
     }
 
     /// Steps `v`'s iterator, calling `f` on each value; when `f` throws, the iterator is closed (`return()` once,

@@ -1,0 +1,5 @@
+{
+  "name": "fs.readFile on a bare fs import accepts an options argument",
+  "expect": "matched",
+  "source": "import fs from 'fs';\nfunction main(): void {\n  fs.readFile('/nonexistent-thaw-file', 'utf8', (e: any, d: any) => {\n    console.log('encoding', !!e, d);\n    fs.readFile('/nonexistent-thaw-file', { encoding: 'utf8' }, (e2: any, d2: any) => { console.log('options', !!e2, d2); });\n  });\n}\n"
+}

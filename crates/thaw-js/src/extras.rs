@@ -72,56 +72,96 @@ pub(crate) const EXTRAS: &str = r#"
   });
   // The copying methods start from `slice` (which refuses a sparse tail) and turn each hole into undefined:
   // the spec reads every index through Get, so their result has no holes.
-  def(AP, 'toReversed', function () {
+  function relInt(x) { x = +x; return x !== x ? 0 : Math.trunc(x); }
+  // ArrayCreate(n) for the copying methods: the length bound, and a refused sparse tail
+  function copyLen(o, len) { if (__thaw_array_has_tail(o)) Array.prototype.slice.call(o, 0, 0); if (len > 4294967295) throw new RangeError('Invalid array length'); return len; }
+  def(AP, 'toReversed', function toReversed() {
     'use strict';
-    if (this == null) throw new TypeError('Array.prototype.toReversed called on null or undefined');
-    if (__thaw_array_has_tail(this)) Array.prototype.slice.call(this, 0, 0); var n = this.length; if (n > 4294967295) throw new RangeError('Invalid array length'); var c = []; for (var q = 0; q < n; q++) c.push(this[q]);
-    for (var h = 0; h < n; h++) if (!(h in c)) c[h] = undefined;
-    return c.reverse();
+    var o = arrThis(this, 'toReversed'), n = copyLen(o, arrLen(o)), c = [];
+    for (var k = 0; k < n; k++) c.push(o[n - k - 1]);
+    return c;
   });
-  def(AP, 'toSorted', function (cmp) {
+  def(AP, 'toSorted', function toSorted(cmp) {
     'use strict';
-    if (this == null) throw new TypeError('Array.prototype.toSorted called on null or undefined');
-    if (__thaw_array_has_tail(this)) Array.prototype.slice.call(this, 0, 0); var n = this.length; if (n > 4294967295) throw new RangeError('Invalid array length'); var c = []; for (var q = 0; q < n; q++) c.push(this[q]);
-    for (var h = 0; h < n; h++) if (!(h in c)) c[h] = undefined;
+    if (cmp !== undefined && typeof cmp !== 'function') throw new TypeError('The comparison function must be either a function or undefined');
+    var o = arrThis(this, 'toSorted'), n = copyLen(o, arrLen(o)), c = [];
+    for (var k = 0; k < n; k++) c.push(o[k]);
     return c.sort(cmp);
   });
-  def(AP, 'toSpliced', function () {
+  def(AP, 'toSpliced', function toSpliced(start, skipCount) {
     'use strict';
-    if (this == null) throw new TypeError('Array.prototype.toSpliced called on null or undefined');
-    if (__thaw_array_has_tail(this)) Array.prototype.slice.call(this, 0, 0); var n = this.length; if (n > 4294967295) throw new RangeError('Invalid array length'); var c = []; for (var q = 0; q < n; q++) c.push(this[q]);
-    for (var h = 0; h < n; h++) if (!(h in c)) c[h] = undefined;
-    c.splice.apply(c, arguments);
+    var o = arrThis(this, 'toSpliced'), len = arrLen(o), rs = relInt(start);
+    var from = rs === -Infinity ? 0 : rs < 0 ? Math.max(len + rs, 0) : Math.min(rs, len);
+    var ins = Math.max(arguments.length - 2, 0), skip;
+    if (arguments.length === 0) skip = 0;
+    else if (arguments.length === 1) skip = len - from;
+    else skip = Math.min(Math.max(relInt(skipCount), 0), len - from);
+    var newLen = len + ins - skip;
+    if (newLen > 9007199254740991) throw new TypeError('Invalid array length');
+    copyLen(o, newLen);
+    var c = [], i = 0;
+    for (; i < from; i++) c.push(o[i]);
+    for (var j = 2; j < arguments.length; j++) c.push(arguments[j]);
+    for (var r = from + skip; r < len; r++) c.push(o[r]);
     return c;
   });
-  def(AP, 'with', function (i, v) {
+  def(AP, 'with', function (index, value) {
     'use strict';
-    if (this == null) throw new TypeError('Array.prototype.with called on null or undefined');
-    if (i < 0) i += this.length;
-    if (i < 0 || i >= this.length) throw new RangeError('Invalid index : ' + i);
-    if (__thaw_array_has_tail(this)) Array.prototype.slice.call(this, 0, 0);
-    var n = this.length; if (n > 4294967295) throw new RangeError('Invalid array length');
-    // the replaced index is not read: its slot takes the new value
-    var c = []; for (var q = 0; q < n; q++) c.push(q === i ? v : this[q]);
+    var o = arrThis(this, 'with'), len = arrLen(o), rel = relInt(index), at = rel >= 0 ? rel : len + rel;
+    if (at >= len || at < 0) throw new RangeError('Invalid index : ' + index);
+    var n = copyLen(o, len), c = [];
+    for (var k = 0; k < n; k++) c.push(k === at ? value : o[k]);
     return c;
   });
-  // ponytail: no subclass `this` constructor; always a plain Array.
-  def(Array, 'fromAsync', async function fromAsync(items, mapfn, thisArg) {
-    if (mapfn !== undefined && typeof mapfn !== 'function') throw new TypeError(String(mapfn) + ' is not a function');
-    if (items == null) throw new TypeError('Array.fromAsync requires an iterable or array-like object');
-    var out = [], i = 0, v;
-    if (items[Symbol.asyncIterator] != null || items[Symbol.iterator] != null) {
-      for await (v of items) {
-        out.push(mapfn ? await mapfn.call(thisArg, v, i) : v);
-        i++;
+  // Array.fromAsync (ES2026): a plain function (so its [[Prototype]] is Function.prototype) returning the promise of the
+  // async body, which follows the spec's operation order; the intrinsic iterator symbols are captured here.
+  var SYM_ITER = Symbol.iterator, SYM_AITER = Symbol.asyncIterator;
+  function isCtor(f) { if (typeof f !== 'function') return false; try { Reflect.construct(Object, [], f); return true; } catch (e) { return false; } }
+  // Set(A, 'length', n, true): prelude code assigns silently, so the failure is raised here
+  function setLength(A, n) { if (!Reflect.set(A, 'length', n)) throw new TypeError("Cannot assign to read only property 'length' of object"); }
+  function getMethod(o, key) { var f = o[key]; if (f === undefined || f === null) return undefined; if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function'); return f; }
+  def(Array, 'fromAsync', function fromAsync(asyncItems) {
+    'use strict';
+    var C = this, mapfn = arguments[1], thisArg = arguments[2];
+    return (async function () {
+      'use strict';
+      var mapping = mapfn !== undefined;
+      if (mapping && typeof mapfn !== 'function') throw new TypeError(String(mapfn) + ' is not a function');
+      var am = getMethod(asyncItems, SYM_AITER), sm = am === undefined ? getMethod(asyncItems, SYM_ITER) : undefined;
+      var A, k = 0, define = function (i, v) { Object.defineProperty(A, i, { value: v, writable: true, enumerable: true, configurable: true }); };
+      if (am !== undefined || sm !== undefined) {
+        var sync = am === undefined;
+        A = isCtor(C) ? Reflect.construct(C, []) : [];
+        var iter = (sync ? sm : am).call(asyncItems);
+        if (Object(iter) !== iter) throw new TypeError('Result of the iterator method is not an object');
+        var next = iter.next;
+        var close = async function () {
+          try { var rf = iter.return; if (rf !== undefined && rf !== null) { var rr = rf.call(iter); if (!sync) await rr; } } catch (e) { }
+        };
+        for (;;) {
+          var r = sync ? next.call(iter) : await next.call(iter);
+          if (Object(r) !== r) throw new TypeError('Iterator result is not an object');
+          var done = !!r.done, v = r.value;
+          if (done) { setLength(A, k); return A; }
+          if (sync) { try { v = await v; } catch (e) { await close(); throw e; } }
+          try {
+            if (mapping) v = await mapfn.call(thisArg, v, k);
+            define(k, v);
+          } catch (e) { await close(); throw e; }
+          k++;
+        }
       }
-    } else {
-      for (var len = Math.trunc(Number(items.length)) || 0; i < len; i++) {
-        v = await items[i];
-        out.push(mapfn ? await mapfn.call(thisArg, v, i) : v);
+      var o = Object(asyncItems), n = +o.length;
+      var len = n !== n ? 0 : Math.min(Math.max(Math.trunc(n), 0), 9007199254740991);
+      A = isCtor(C) ? Reflect.construct(C, [len]) : new Array(len);
+      for (; k < len; k++) {
+        var kv = await o[k];
+        if (mapping) kv = await mapfn.call(thisArg, kv, k);
+        define(k, kv);
       }
-    }
-    return out;
+      setLength(A, len);
+      return A;
+    })();
   });
   var SP = String.prototype;
   def(SP, 'at', function (i) { i = Math.trunc(i) || 0; if (i < 0) i += this.length; return i >= 0 && i < this.length ? this[i] : undefined; });
@@ -336,6 +376,8 @@ pub(crate) const EXTRAS: &str = r#"
   def(AP, Symbol.iterator, AP.values);
   var origValues = AP.values, origNext = iterProto('Array Iterator').next;
   // whether an array may be read directly: its iteration protocol is unmodified (collections.rs array_iter_intact)
+  // the originals, for the native fast check (collections.rs array_iter_intact)
+  def(globalThis, '__thaw_array_iter_orig', [origValues, origNext, iterProto('Array Iterator')]);
   def(globalThis, '__thaw_array_iter_intact', function () {
     return AP[Symbol.iterator] === origValues && iterProto('Array Iterator').next === origNext;
   });
@@ -1068,6 +1110,7 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     var pair = {
       get [key]() { return value; },
       set [key](v) {
+        'use strict';
         if (!isObj(this)) throw new TypeError('Iterator.prototype setter called on non-object');
         if (this === home) throw new TypeError("Cannot assign to read only property '" + String(key) + "' of object '[object Iterator]'");
         if (Object.getOwnPropertyDescriptor(this, key) === undefined) Object.defineProperty(this, key, { value: v, writable: true, enumerable: true, configurable: true });
@@ -1777,6 +1820,42 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     function combine(failure, error) {
       return failure.has ? { has: true, error: new SuppressedErrorCtor(error, failure.error) } : { has: true, error: error };
     }
+    // The helpers the parser's lowering of `using` / `await using` calls (see thaw-parser `using.rs`): a stack is a
+    // plain array of records, `has`/`err` hold the completion's pending error.
+    function hidden(name, f) { Object.defineProperty(globalThis, name, { value: f, writable: true, enumerable: false, configurable: true }); }
+    function usingFail(failure, error) { failure.has = true; failure.error = error; }
+    hidden('__thaw_using_fail', function (stack, e) { stack.has = true; stack.error = e; });
+    hidden('__thaw_using_add', function (stack, v, isAwait) {
+      if (v === null || v === undefined) { if (isAwait) stack.push({ v: undefined, m: undefined, a: true }); return v; }
+      if (!isObject(v)) throw new TypeError('A using declaration needs an object, null or undefined');
+      var m = isAwait ? v[Symbol.asyncDispose] : v[Symbol.dispose], awaitIt = isAwait;
+      if (isAwait && (m === undefined || m === null)) { m = v[Symbol.dispose]; awaitIt = false; }
+      if (typeof m !== 'function') throw new TypeError('The value of a using declaration has no ' + (isAwait ? '@@asyncDispose or ' : '') + '@@dispose method');
+      stack.push({ v: v, m: m, a: awaitIt });
+      return v;
+    });
+    function usingErr(stack, d) {
+      var f = combine({ has: !!stack.has, error: stack.error }, d);
+      stack.has = true; stack.error = f.error;
+    }
+    hidden('__thaw_using_end', function (stack) {
+      for (var i = stack.length - 1; i >= 0; i--) {
+        var r = stack[i];
+        if (r.m === undefined) continue;
+        try { Reflect.apply(r.m, r.v, []); } catch (d) { usingErr(stack, d); }
+      }
+      if (stack.has) throw stack.error;
+    });
+    hidden('__thaw_using_end_async', async function (stack) {
+      var awaited = false;
+      for (var i = stack.length - 1; i >= 0; i--) {
+        var r = stack[i];
+        if (r.m === undefined) { if (!awaited) { awaited = true; await undefined; } continue; }
+        try { var x = Reflect.apply(r.m, r.v, []); if (r.a) { awaited = true; await x; } } catch (d) { usingErr(stack, d); }
+      }
+      if (stack.has) throw stack.error;
+    });
+
     function stackClass(name, isAsync) {
       var states = new WeakMap();
       function state(self) {

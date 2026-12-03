@@ -12,22 +12,22 @@ fn poll_uv_loop_drives_only_the_host_owned_libuv_loop() {
             u64,
         ) -> i32;
 
-        let library = libc::dlopen(c"libuv.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        let library = crate::dl::dlopen(c"libuv.so.1".as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_GLOBAL);
         assert!(!library.is_null());
         let mut env = Env::new();
         let mut event_loop = ptr::null_mut();
         assert_eq!(napi_get_uv_event_loop(&mut env, &mut event_loop), NAPI_OK);
         assert!(!event_loop.is_null());
-        let handle_size = std::mem::transmute::<*mut c_void, UvHandleSize>(libc::dlsym(
-            libc::RTLD_DEFAULT,
+        let handle_size = std::mem::transmute::<*mut c_void, UvHandleSize>(crate::dl::dlsym(
+            crate::dl::RTLD_DEFAULT,
             c"uv_handle_size".as_ptr(),
         ));
-        let timer_init = std::mem::transmute::<*mut c_void, UvTimerInit>(libc::dlsym(
-            libc::RTLD_DEFAULT,
+        let timer_init = std::mem::transmute::<*mut c_void, UvTimerInit>(crate::dl::dlsym(
+            crate::dl::RTLD_DEFAULT,
             c"uv_timer_init".as_ptr(),
         ));
-        let timer_start = std::mem::transmute::<*mut c_void, UvTimerStart>(libc::dlsym(
-            libc::RTLD_DEFAULT,
+        let timer_start = std::mem::transmute::<*mut c_void, UvTimerStart>(crate::dl::dlsym(
+            crate::dl::RTLD_DEFAULT,
             c"uv_timer_start".as_ptr(),
         ));
         const UV_TIMER: i32 = 13;
@@ -51,7 +51,7 @@ fn poll_uv_loop_drives_only_the_host_owned_libuv_loop() {
         assert!(!uv_handles_open());
         libc::free(timer);
         assert!(close_owned_uv_loop());
-        libc::dlclose(library);
+        crate::dl::dlclose(library);
     }
 }
 
@@ -65,10 +65,10 @@ fn recorded_main_default_loop_progresses_without_worker_polling_it() {
         type UvTimerInit = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
         type UvTimerStart = unsafe extern "C" fn(*mut c_void,
             Option<unsafe extern "C" fn(*mut c_void)>, u64, u64) -> i32;
-        let library = libc::dlopen(c"libuv.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        let library = crate::dl::dlopen(c"libuv.so.1".as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_GLOBAL);
         assert!(!library.is_null());
         let default_loop = std::mem::transmute::<*mut c_void, UvDefaultLoop>(
-            libc::dlsym(libc::RTLD_DEFAULT, c"uv_default_loop".as_ptr()))();
+            crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_default_loop".as_ptr()))();
         assert!(!default_loop.is_null());
         // load_impl records this exact pointer in the process-main Host.
         HOST.with(|host| host.borrow_mut().main_default_uv_loop = Some(default_loop as usize));
@@ -77,11 +77,11 @@ fn recorded_main_default_loop_progresses_without_worker_polling_it() {
         assert!(!std::thread::spawn(move || known_uv_loops().contains(&owner_loop))
             .join().unwrap());
         let size = std::mem::transmute::<*mut c_void, UvHandleSize>(
-            libc::dlsym(libc::RTLD_DEFAULT, c"uv_handle_size".as_ptr()));
+            crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_handle_size".as_ptr()));
         let init = std::mem::transmute::<*mut c_void, UvTimerInit>(
-            libc::dlsym(libc::RTLD_DEFAULT, c"uv_timer_init".as_ptr()));
+            crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_timer_init".as_ptr()));
         let start = std::mem::transmute::<*mut c_void, UvTimerStart>(
-            libc::dlsym(libc::RTLD_DEFAULT, c"uv_timer_start".as_ptr()));
+            crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_timer_start".as_ptr()));
         let timer = libc::calloc(1, size(13));
         assert!(!timer.is_null());
         assert_eq!(init(default_loop, timer), 0);
@@ -97,7 +97,7 @@ fn recorded_main_default_loop_progresses_without_worker_polling_it() {
         assert!(!uv_handles_open());
         HOST.with(|host| host.borrow_mut().main_default_uv_loop = None);
         libc::free(timer);
-        libc::dlclose(library);
+        crate::dl::dlclose(library);
     }
 }
 
@@ -174,30 +174,30 @@ fn async_drain_drives_registered_private_libuv_loops() {
             u64,
         ) -> i32;
 
-        let library = libc::dlopen(c"libuv.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        let library = crate::dl::dlopen(c"libuv.so.1".as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_GLOBAL);
         assert!(!library.is_null());
-        let loop_size = std::mem::transmute::<*mut c_void, UvLoopSize>(libc::dlsym(
-            libc::RTLD_DEFAULT,
+        let loop_size = std::mem::transmute::<*mut c_void, UvLoopSize>(crate::dl::dlsym(
+            crate::dl::RTLD_DEFAULT,
             c"uv_loop_size".as_ptr(),
         ));
-        let loop_init = std::mem::transmute::<*mut c_void, UvLoopInit>(libc::dlsym(
-            libc::RTLD_DEFAULT,
+        let loop_init = std::mem::transmute::<*mut c_void, UvLoopInit>(crate::dl::dlsym(
+            crate::dl::RTLD_DEFAULT,
             c"uv_loop_init".as_ptr(),
         ));
-        let loop_close = std::mem::transmute::<*mut c_void, UvLoopClose>(libc::dlsym(
-            libc::RTLD_DEFAULT,
+        let loop_close = std::mem::transmute::<*mut c_void, UvLoopClose>(crate::dl::dlsym(
+            crate::dl::RTLD_DEFAULT,
             c"uv_loop_close".as_ptr(),
         ));
-        let handle_size = std::mem::transmute::<*mut c_void, UvHandleSize>(libc::dlsym(
-            libc::RTLD_DEFAULT,
+        let handle_size = std::mem::transmute::<*mut c_void, UvHandleSize>(crate::dl::dlsym(
+            crate::dl::RTLD_DEFAULT,
             c"uv_handle_size".as_ptr(),
         ));
-        let timer_init = std::mem::transmute::<*mut c_void, UvTimerInit>(libc::dlsym(
-            libc::RTLD_DEFAULT,
+        let timer_init = std::mem::transmute::<*mut c_void, UvTimerInit>(crate::dl::dlsym(
+            crate::dl::RTLD_DEFAULT,
             c"uv_timer_init".as_ptr(),
         ));
-        let timer_start = std::mem::transmute::<*mut c_void, UvTimerStart>(libc::dlsym(
-            libc::RTLD_DEFAULT,
+        let timer_start = std::mem::transmute::<*mut c_void, UvTimerStart>(crate::dl::dlsym(
+            crate::dl::RTLD_DEFAULT,
             c"uv_timer_start".as_ptr(),
         ));
 
@@ -219,7 +219,7 @@ fn async_drain_drives_registered_private_libuv_loops() {
         assert_eq!(loop_close(event_loop), 0);
         libc::free(timer);
         libc::free(event_loop);
-        libc::dlclose(library);
+        crate::dl::dlclose(library);
     }
 }
 
@@ -1995,11 +1995,11 @@ fn polling_keeps_call_envs_while_a_registered_libuv_loop_is_referenced() {
         type UvClose = unsafe extern "C" fn(
             *mut c_void, Option<unsafe extern "C" fn(*mut c_void)>,
         );
-        let library = libc::dlopen(c"libuv.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        let library = crate::dl::dlopen(c"libuv.so.1".as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_GLOBAL);
         assert!(!library.is_null());
         macro_rules! uv_symbol {
             ($name:literal, $ty:ty) => {{
-                let symbol = libc::dlsym(libc::RTLD_DEFAULT, $name.as_ptr());
+                let symbol = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, $name.as_ptr());
                 assert!(!symbol.is_null());
                 std::mem::transmute::<*mut c_void, $ty>(symbol)
             }};
@@ -2040,7 +2040,7 @@ fn polling_keeps_call_envs_while_a_registered_libuv_loop_is_referenced() {
         HOST.with(|host| host.borrow_mut().pending_call_envs.clear());
         assert_eq!(loop_close(event_loop), 0);
         libc::free(event_loop);
-        libc::dlclose(library);
+        crate::dl::dlclose(library);
     }
 }
 
@@ -2061,11 +2061,11 @@ fn shutdown_waits_for_unreferenced_and_closing_registered_handles() {
         type UvClose = unsafe extern "C" fn(
             *mut c_void, Option<unsafe extern "C" fn(*mut c_void)>,
         );
-        let library = libc::dlopen(c"libuv.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        let library = crate::dl::dlopen(c"libuv.so.1".as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_GLOBAL);
         assert!(!library.is_null());
         macro_rules! uv_symbol {
             ($name:literal, $ty:ty) => {{
-                let symbol = libc::dlsym(libc::RTLD_DEFAULT, $name.as_ptr());
+                let symbol = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, $name.as_ptr());
                 assert!(!symbol.is_null());
                 std::mem::transmute::<*mut c_void, $ty>(symbol)
             }};
@@ -2106,7 +2106,7 @@ fn shutdown_waits_for_unreferenced_and_closing_registered_handles() {
         assert_eq!(thaw_napi_finish_shutdown(), 1);
         assert_eq!(loop_close(event_loop), 0);
         libc::free(event_loop);
-        libc::dlclose(library);
+        crate::dl::dlclose(library);
     }
 }
 
@@ -2115,7 +2115,7 @@ fn shutdown_waits_for_unreferenced_and_closing_registered_handles() {
 fn successful_default_loop_acquisition_records_the_env_receipt() {
     let _guard = lock_async_test();
     unsafe {
-        let library = libc::dlopen(c"libuv.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        let library = crate::dl::dlopen(c"libuv.so.1".as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_GLOBAL);
         assert!(!library.is_null());
         let mut env = Env::new();
         let mut event_loop = ptr::null_mut();
@@ -2128,7 +2128,7 @@ fn successful_default_loop_acquisition_records_the_env_receipt() {
         assert_eq!(napi_get_uv_event_loop(&mut second, &mut same_loop), NAPI_OK);
         assert_eq!(same_loop, event_loop);
         assert!(close_owned_uv_loop());
-        libc::dlclose(library);
+        crate::dl::dlclose(library);
     }
 }
 

@@ -231,6 +231,19 @@ impl<'a> FnLowerer<'a> {
         let false_lit = || HirExpr::Lit(HirLit::Bool(false));
         match ty {
             HirType::Bool => Ok(value),
+            // `if (x--)`, `if (next())`: the number is tested for zero and for NaN, so a value with side effects
+            // must be evaluated once (it used to be cloned three times into the test).
+            HirType::F64 if !matches!(value, HirExpr::Var(_) | HirExpr::Lit(_)) => {
+                let param = "__thaw_truthy_number".to_string();
+                let inner = self.truthiness_expr(HirExpr::Var(param.clone()), ty)?;
+                let adapter = HirExpr::Lambda(
+                    Vec::new(),
+                    vec![HirParam { name: param, ty: HirType::F64 }],
+                    HirType::Bool,
+                    Box::new(HirExpr::Block(vec![HirStmt::Return(Some(inner))])),
+                );
+                Ok(HirExpr::Call(Box::new(adapter), vec![value]))
+            }
             HirType::F64 => {
                 let is_zero = HirExpr::BinOp(
                     BinOp::EqEqEq,
@@ -1263,7 +1276,7 @@ impl<'a> FnLowerer<'a> {
 
     fn coerce_primitive_to_string(&mut self, value: HirExpr) -> Result<HirExpr, String> {
         // A `Buffer` stringifies as its UTF-8 decoding (`Buffer.prototype.toString`).
-        if self.infer_expr_type_inner(&value)? == HirType::Bytes {
+        if self.infer_expr_type_inner(&value)?.is_bytes() {
             return Ok(HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_bytes_to_string".to_string())),
                 vec![value, HirExpr::Lit(HirLit::Str("utf8".to_string()))],
@@ -5644,6 +5657,25 @@ impl<'a> FnLowerer<'a> {
         let fallback = match self.decorator_class_token(class) {
             Some(token) => {
                 self.dynamic_value_instanceof(HirExpr::Var(name.clone()), HirExpr::Var(token))?
+            }
+            // A class exported by a thaw-js package (`net.Socket`): the generated wrapper's name encodes
+            // `module::Export`; compare against that live export, not a global of that name.
+            None if class.starts_with("__thaw_typed_wrapper_tjs_") || class.starts_with("__thaw_typed_tjs_") => {
+                let hex: String = class
+                    .trim_start_matches("__thaw_typed_wrapper_tjs_")
+                    .trim_start_matches("__thaw_typed_tjs_")
+                    .chars()
+                    .take_while(char::is_ascii_hexdigit)
+                    .collect();
+                let bytes: Vec<u8> = (0..hex.len() / 2)
+                    .filter_map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok())
+                    .collect();
+                let export = String::from_utf8_lossy(&bytes).into_owned();
+                let target = HirExpr::Call(
+                    Box::new(HirExpr::Var("getDynamicValue".into())),
+                    vec![HirExpr::Lit(HirLit::Str(export))],
+                );
+                self.dynamic_value_instanceof(HirExpr::Var(name.clone()), target)?
             }
             None => self.dynamic_value_check_by_name(class, HirExpr::Var(name.clone()))?,
         };

@@ -58,7 +58,33 @@ struct ExplicitFfiField {
 /// rather than exposing a `void`-returning function as the process entry.
 const USER_MAIN_SYMBOL: &str = "thaw_user_main";
 /// Section holding every compiled function (the linker brackets it with `__start_`/`__stop_`).
+#[cfg(not(target_vendor = "apple"))]
 const STACK_FRAME_SECTION: &str = "thaw_user_fns";
+/// Mach-O: `segment,section,type,attributes`; the linker brackets it with `section$start$`/`section$end$` symbols.
+#[cfg(target_vendor = "apple")]
+const STACK_FRAME_SECTION: &str = "__TEXT,__thaw_fns,regular,pure_instructions";
+#[cfg(not(target_vendor = "apple"))]
+const STACK_FRAME_START: &str = "__start_thaw_user_fns";
+#[cfg(not(target_vendor = "apple"))]
+const STACK_FRAME_END: &str = "__stop_thaw_user_fns";
+#[cfg(target_vendor = "apple")]
+const STACK_FRAME_START: &str = "\x01section$start$__TEXT$__thaw_fns";
+#[cfg(target_vendor = "apple")]
+const STACK_FRAME_END: &str = "\x01section$end$__TEXT$__thaw_fns";
+/// Section for the artifact / package metadata blobs (Mach-O needs `segment,section`, 16 chars max).
+#[cfg(not(any(target_vendor = "apple", windows)))]
+const ARTIFACT_SECTION: &str = ".thaw.artifact";
+// PE images keep only 8-character section names (the COFF string table is dropped at link time).
+#[cfg(windows)]
+const ARTIFACT_SECTION: &str = ".thawart";
+#[cfg(target_vendor = "apple")]
+const ARTIFACT_SECTION: &str = "__DATA,__thaw_artifact";
+#[cfg(not(any(target_vendor = "apple", windows)))]
+const PACKAGE_SECTION: &str = ".thaw.pkg";
+#[cfg(windows)]
+const PACKAGE_SECTION: &str = ".thawpkg";
+#[cfg(target_vendor = "apple")]
+const PACKAGE_SECTION: &str = "__DATA,__thaw_pkg";
 /// Magic function name a registry-generated shim can define (see
 /// thaw-bridge's `generate_module_init` and thaw-cli's `--use`) to run
 /// code once before user code -- currently just `loadScript` calls for
@@ -450,6 +476,9 @@ pub struct HirCompiler<'ctx> {
     recursive_register: Option<PointerValue<'ctx>>,
     /// Set by the recursive-layout helper for its own object so the entry router lets it through.
     bypass_recursive_route: bool,
+    /// Set while a layout's own decode helper is built, so its body decodes the layout instead of
+    /// calling the helper again.
+    bypass_recursive_decode: bool,
     /// Interface layouts whose class-view expansion is being emitted; a nested
     /// occurrence is encoded plainly so a class field of that interface type
     /// cannot re-expand the same view forever.
@@ -852,6 +881,7 @@ impl<'ctx> HirCompiler<'ctx> {
             console_omit_absent_fields: false,
             recursive_register: None,
             bypass_recursive_route: false,
+            bypass_recursive_decode: false,
             interface_views_in_progress: Vec::new(),
             encoding_stringify_errors: false,
             encoding_class_instance_fields: false,
@@ -2698,7 +2728,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let global = self.module.add_global(value.get_type(), None, SYMBOL);
         global.set_initializer(&value);
         global.set_constant(true);
-        global.set_section(Some(".thaw.artifact"));
+        global.set_section(Some(ARTIFACT_SECTION));
         Ok(())
     }
 
@@ -2718,7 +2748,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .add_global(value.get_type(), None, LIBRARY_METADATA_SYMBOL);
         global.set_initializer(&value);
         global.set_constant(true);
-        global.set_section(Some(".thaw.pkg"));
+        global.set_section(Some(PACKAGE_SECTION));
         Ok(())
     }
 

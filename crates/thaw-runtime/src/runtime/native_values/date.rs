@@ -138,7 +138,7 @@ fn local_civil_from_timestamp(timestamp: f64) -> Option<CivilDateTime> {
         return None;
     }
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
-    if unsafe { libc::localtime_r(&time, local.as_mut_ptr()) }.is_null() {
+    if unsafe { crate::sys::localtime_r(&time, local.as_mut_ptr()) }.is_null() {
         return None;
     }
     let local = unsafe { local.assume_init() };
@@ -205,14 +205,14 @@ fn timestamp_from_local_fields(
         tm_wday: 0,
         tm_yday: 0,
         tm_isdst: isdst,
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         tm_gmtoff: 0,
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        tm_zone: std::ptr::null(),
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        tm_zone: std::ptr::null_mut(),
     };
     let candidate = |isdst| {
         let mut value = make_tm(isdst);
-        unsafe { libc::mktime(&mut value) }
+        unsafe { crate::sys::mktime(&mut value) }
     };
     let matches = |value: libc::time_t| {
         local_civil_from_timestamp(value as f64 * 1000.0).is_some_and(|local| {
@@ -770,12 +770,13 @@ fn time_string_part(timestamp: f64, fields: &CivilDateTime) -> String {
     } else {
         let seconds = utc_seconds as libc::time_t;
         let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
-        let result = unsafe { libc::localtime_r(&seconds, local.as_mut_ptr()) };
+        let result = unsafe { crate::sys::localtime_r(&seconds, local.as_mut_ptr()) };
         if result.is_null() {
             ""
         } else {
+            #[allow(unused_variables)]
             let local = unsafe { local.assume_init() };
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
             {
                 if local.tm_zone.is_null() {
                     ""
@@ -783,7 +784,7 @@ fn time_string_part(timestamp: f64, fields: &CivilDateTime) -> String {
                     unsafe { CStr::from_ptr(local.tm_zone) }.to_str().unwrap_or("")
                 }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
             {
                 ""
             }

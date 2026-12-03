@@ -277,7 +277,7 @@ impl<'a> FnLowerer<'a> {
                             let reject = self.receiver_requires_narrowing(&member.obj);
                             (object, object_type) = self.unwrap_required_optional_member(object, object_type, "computed property", reject)?;
                             // Index writes are typed as `Array` (see `infer_expr_type`); a buffer element is the same layout.
-                            if object_type == HirType::Bytes {
+                            if object_type.is_bytes() {
                                 object_type = HirType::Array(Box::new(HirType::F64));
                             }
                         }

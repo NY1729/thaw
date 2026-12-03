@@ -6,6 +6,11 @@ use thaw_llvm::HirCompiler;
 
 mod event_emitter_base;
 mod module_graph;
+mod msvc;
+// thaw-js calls thaw-std symbols that MSVC's linker wants defined even in this (non-program) binary.
+#[cfg(windows)]
+#[path = "../../thaw-js/src/win_link_stubs.rs"]
+mod win_link_stubs;
 include!("compat.rs");
 include!("node_compat.rs");
 include!("completeness.rs");
@@ -469,9 +474,12 @@ fn npm_run_command(script: &str, directory: &Path, arguments: &[String]) -> Comm
 }
 
 include!("dev.rs");
+include!("object_format.rs");
 
 const ARTIFACT_MARKER: &str = "THAW_ARTIFACT_V1:";
 const ARTIFACT_SECTION: &[u8] = b".thaw.artifact";
+/// PE images keep only 8-character section names, so the Windows build emits this shorter one.
+const COFF_ARTIFACT_SECTION: &[u8] = b".thawart";
 
 #[derive(Clone, Copy)]
 enum ElfEndian {
@@ -626,20 +634,52 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let path = Path::new(&args[0]);
     let bytes = std::fs::read(path)
         .map_err(|error| format!("failed to read `{}`: {error}", path.display()))?;
-    let endian = elf_endian(&bytes).map_err(|error| format!("`{}`: {error}", path.display()))?;
-    let architecture = match endian.u16(&bytes[18..])? {
-        0x3e => "x86_64",
-        0xb7 => "aarch64",
-        _ => "unknown",
-    };
-    let linkage = if elf_has_program_interpreter(path)? {
-        "dynamic-system"
-    } else {
-        "fully-static"
+    let format = obj_format(&bytes).map_err(|error| format!("`{}`: {error}", path.display()))?;
+    let (format_name, architecture, linkage) = match format {
+        ObjFormat::MachO => {
+            let cpu = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let architecture = match cpu {
+                0x0100_000c => "aarch64",
+                0x0100_0007 => "x86_64",
+                _ => "unknown",
+            };
+            ("Mach-O 64", architecture, "dynamic-system")
+        }
+        ObjFormat::Coff => {
+            let machine = u16::from_le_bytes(
+                bytes
+                    .get(coff_header_offset(&bytes)? + 4..)
+                    .and_then(|rest| rest.get(..2))
+                    .ok_or("truncated PE header")?
+                    .try_into()
+                    .unwrap(),
+            );
+            let architecture = match machine {
+                0x8664 => "x86_64",
+                0xaa64 => "aarch64",
+                _ => "unknown",
+            };
+            ("PE32+", architecture, "dynamic-system")
+        }
+        ObjFormat::Elf => {
+            let endian =
+                elf_endian(&bytes).map_err(|error| format!("`{}`: {error}", path.display()))?;
+            let architecture = match endian.u16(&bytes[18..])? {
+                0x3e => "x86_64",
+                0xb7 => "aarch64",
+                _ => "unknown",
+            };
+            let linkage = if elf_has_program_interpreter(path)? {
+                "dynamic-system"
+            } else {
+                "fully-static"
+            };
+            ("ELF64", architecture, linkage)
+        }
     };
     let manifest = artifact_manifest_from_bytes(&bytes)?;
     println!("file: {}", path.display());
-    println!("format: ELF64");
+    println!("format: {format_name}");
     println!("architecture: {architecture}");
     println!("linkage: {linkage}");
     println!(
@@ -705,7 +745,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
 }
 
 fn artifact_manifest_from_bytes(bytes: &[u8]) -> Result<serde_json::Value, String> {
-    let section = elf_section(bytes, ARTIFACT_SECTION)?;
+    let section = artifact_section(bytes)?;
     let payload = section
         .strip_prefix(ARTIFACT_MARKER.as_bytes())
         .ok_or("Thaw artifact metadata has an unsupported version")?;

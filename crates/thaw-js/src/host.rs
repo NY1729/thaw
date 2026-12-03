@@ -1820,6 +1820,36 @@ pub(crate) fn live_handle_of(v: &Value) -> Option<u64> {
     LIVE_BY_OBJECT.with(|m| m.borrow().get(&key).and_then(|ids| ids.first().copied()))
 }
 
+thread_local! {
+    /// Stores whose bytes the compiled program views without a copy (`{"xj":...}` result nodes), by pin id; the
+    /// program releases a pin when its view record is reclaimed (`thaw_tjs_release_store`).
+    static STORE_PINS: RefCell<HashMap<u64, crate::typed::Bytes>> = RefCell::new(HashMap::new());
+    static NEXT_STORE_PIN: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Pins `store` for the compiled program and returns the id it passes back to `thaw_tjs_release_store`.
+pub(crate) fn pin_store(store: &crate::typed::Bytes) -> u64 {
+    let id = NEXT_STORE_PIN.with(|next| next.replace(next.get() + 1));
+    STORE_PINS.with(|pins| pins.borrow_mut().insert(id, store.clone()));
+    id
+}
+
+/// Whether the compiled program holds a view of `store`.
+pub(crate) fn store_is_pinned(store: &crate::typed::Bytes) -> bool {
+    STORE_PINS.with(|pins| {
+        pins.borrow()
+            .values()
+            .any(|pinned| Rc::ptr_eq(pinned, store))
+    })
+}
+
+/// The compiled program no longer views the store pinned as `id` (its record was reclaimed).
+#[no_mangle]
+pub extern "C" fn thaw_tjs_release_store(id: u64) {
+    let released = STORE_PINS.with(|pins| pins.borrow_mut().remove(&id));
+    drop(released);
+}
+
 /// Take another reference on a handle; returns 1 when it is live.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_retain_handle(handle: i64) -> u8 {
@@ -2717,6 +2747,17 @@ pub extern "C" fn thaw_tjs_call_graph_result(
 /// that owns a handle the wire references, else the package last entered (a value only needs an
 /// interpreter to be built in and a package for later method calls on it).
 pub(crate) fn decode_wire(wire: &str) -> Result<(usize, Value), String> {
+    decode_wire_in(wire, None)
+}
+
+/// [`decode_wire`] for the arguments of a call on `handle`: a wire that references no handle is decoded in the
+/// callee's package, so its arrays/objects share the callee's `Array.prototype`/`Object.prototype` (the package
+/// last entered can be another realm, e.g. after a builtin module such as `util` loaded).
+pub(crate) fn decode_wire_for(wire: &str, handle: u64) -> Result<(usize, Value), String> {
+    decode_wire_in(wire, slot(handle).map(|(package, _)| package))
+}
+
+fn decode_wire_in(wire: &str, callee: Option<usize>) -> Result<(usize, Value), String> {
     if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
         eprintln!("thaw-js decode: {wire}");
     }
@@ -2728,7 +2769,7 @@ pub(crate) fn decode_wire(wire: &str) -> Result<(usize, Value), String> {
         Some(Native::Array(nodes)) => nodes.as_slice(),
         _ => &[],
     };
-    let owner = wire_owner(nodes);
+    let owner = wire_owner_or(nodes, callee);
     with_package(owner, |p| {
         let mut cx = GraphCx::new(nodes.len(), false, true, owner);
         let value = graph_token(&mut p.interp, root, nodes, &mut cx).map_err(HostError::Bundle)?;
@@ -2793,6 +2834,10 @@ pub extern "C" fn thaw_tjs_origin_serial(handle: u64) -> u64 {
 
 /// The package that owns a handle a graph wire's nodes reference, else the package last entered.
 pub(crate) fn wire_owner(nodes: &[Native]) -> usize {
+    wire_owner_or(nodes, None)
+}
+
+fn wire_owner_or(nodes: &[Native], fallback: Option<usize>) -> usize {
     nodes
         .iter()
         .find_map(|n| match n {
@@ -2802,6 +2847,7 @@ pub(crate) fn wire_owner(nodes: &[Native]) -> usize {
             },
             _ => None,
         })
+        .or(fallback)
         .unwrap_or_else(default_realm)
 }
 
@@ -3184,6 +3230,29 @@ impl WireOut {
                 },
                 _ => None,
             };
+            // A fixed plain store crosses by reference (`xj`): the program views the engine's bytes; the
+            // store stays pinned until the program's view record is reclaimed.
+            let external = match &v {
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8) && !t.track && !t.rz => {
+                        let len = t.view_len().unwrap_or(0);
+                        (len > 0 && crate::typed::bytes_is_plain_owned(&t.data))
+                            .then(|| (t.data.clone(), t.off, len))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((store, off, len)) = external {
+                let (ptr, store_len) = crate::typed::bytes_raw(&store);
+                let pin = pin_store(&store);
+                self.nodes.push(format!(
+                    "{{\"xj\":{{\"p\":{},\"sl\":{store_len},\"o\":{off},\"l\":{len},\"k\":0,\"pin\":{pin},\"u\":{}}}}}",
+                    ptr as usize,
+                    thaw_tjs_release_store as extern "C" fn(u64) as usize
+                ));
+                return Ok(format!("{{\"r\":{}}}", self.nodes.len() - 1));
+            }
             if let Some(items) = bytes {
                 self.nodes.push(format!("{{\"b\":[{}]}}", items.join(",")));
                 return Ok(format!("{{\"r\":{}}}", self.nodes.len() - 1));
@@ -3360,6 +3429,13 @@ fn native_server_overload(
         "listen" if args.len() >= 3 && is_function(2) => "__thaw_listenWithHostCallback",
         "listen" if args.len() == 2 && is_function(1) => "__thaw_listenWithCallback",
         "close" if args.len() == 1 && is_function(0) => "__thaw_closeWithCallback",
+        "setTimeout" if args.len() == 2 && is_function(1) => "__thaw_setTimeoutWithCallback",
+        "on" if args.len() == 2
+            && matches!(&args[0], Value::Str(_))
+            && it.to_str(&args[0]).to_string() == "timeout" =>
+        {
+            "__thaw_onTimeout"
+        }
         "on" if args.len() == 2
             && matches!(&args[0], Value::Str(_))
             && it.to_str(&args[0]).to_string() == "error" =>
@@ -3384,7 +3460,7 @@ pub extern "C" fn thaw_tjs_call_selected_method_graph_result(
     graph_result((|| {
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
         let name = cstr(name).unwrap_or_default();
-        let (_, args) = decode_wire(&args_json)?;
+        let (_, args) = decode_wire_for(&args_json, receiver)?;
         let method = slot(selected)
             .map(|(_, v)| v)
             .ok_or("invalid JavaScript method")?;
@@ -3894,7 +3970,7 @@ pub extern "C" fn thaw_tjs_call_method_graph_result(
 ) -> ThawResult {
     graph_result((|| {
         let name = cstr(name).ok_or("invalid method name")?;
-        let (_, args) = decode_wire(&cstr(args_json).ok_or("invalid arguments")?)?;
+        let (_, args) = decode_wire_for(&cstr(args_json).ok_or("invalid arguments")?, handle)?;
         on_handle(handle, |p, owner, this| {
             let it = &mut p.interp;
             let name = dynamic_property_key(it, &name)?;
@@ -4415,7 +4491,7 @@ pub extern "C" fn thaw_tjs_call_selected_method_handle_graph_args_result(
     handle_result((|| {
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
         let name = cstr(name).unwrap_or_default();
-        let (_, args) = decode_wire(&args_json)?;
+        let (_, args) = decode_wire_for(&args_json, receiver)?;
         let method = slot(selected)
             .map(|(_, v)| v)
             .ok_or("invalid JavaScript method")?;
@@ -4499,7 +4575,7 @@ pub extern "C" fn thaw_tjs_construct_handle_graph_args_result(
 ) -> HandleResult {
     handle_result((|| {
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
-        let (_, args) = decode_wire(&args_json)?;
+        let (_, args) = decode_wire_for(&args_json, handle)?;
         on_handle(handle, |p, owner, ctor| {
             let it = &mut p.interp;
             let args = it.array_items(&args);
@@ -4518,7 +4594,7 @@ pub extern "C" fn thaw_tjs_call_handle_handle_graph_args_result(
 ) -> HandleResult {
     handle_result((|| {
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
-        let (_, args) = decode_wire(&args_json)?;
+        let (_, args) = decode_wire_for(&args_json, handle)?;
         on_handle(handle, |p, owner, f| {
             let it = &mut p.interp;
             check_handle_callable(it, &f)?;
@@ -4558,7 +4634,7 @@ pub extern "C" fn thaw_tjs_call_handle_with_this_graph_wire_result(
 fn call_handle_graph(handle: u64, args_json: *const c_char, with_this: bool) -> ThawResult {
     graph_result((|| {
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
-        let (_, args) = decode_wire(&args_json)?;
+        let (_, args) = decode_wire_for(&args_json, handle)?;
         on_handle(handle, |p, owner, f| {
             let it = &mut p.interp;
             check_handle_callable(it, &f)?;
@@ -4641,7 +4717,7 @@ pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_graph_result(
     graph_result((|| {
         let direct = direct.as_ref().ok_or("null JsValue array")?;
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
-        let (_, args) = decode_wire(&args_json)?;
+        let (_, args) = decode_wire_for(&args_json, handle)?;
         let mut values = Vec::new();
         for h in direct {
             values.push(on_handle(*h, |_, _, v| Ok(v))?);
@@ -4769,7 +4845,7 @@ unsafe fn exact_call(
     let outcome: Result<Result<i64, (i64, bool)>, String> = (|| {
         let direct = direct.as_ref().ok_or("null JsValue array")?;
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
-        let (_, args) = decode_wire(&args_json)?;
+        let (_, args) = decode_wire_for(&args_json, handle)?;
         let mut values = Vec::new();
         for h in direct {
             values.push(on_handle(*h, |_, _, v| Ok(v))?);
@@ -4842,7 +4918,7 @@ unsafe fn call_mixed_handle(
     let direct = unsafe { direct_handle_ids(handles) };
     let result = handle_result((|| {
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
-        let (_, args) = decode_wire(&args_json)?;
+        let (_, args) = decode_wire_for(&args_json, handle)?;
         let mut values = Vec::new();
         for h in &direct {
             values.push(on_handle(*h, |_, _, v| Ok(v))?);
@@ -4900,7 +4976,7 @@ pub extern "C" fn thaw_tjs_call_method_handle_graph_args_result(
 ) -> HandleResult {
     handle_result((|| {
         let name = cstr(name).ok_or("invalid method name")?;
-        let (_, args) = decode_wire(&cstr(args_json).ok_or("invalid arguments")?)?;
+        let (_, args) = decode_wire_for(&cstr(args_json).ok_or("invalid arguments")?, handle)?;
         on_handle(handle, |p, owner, this| {
             let it = &mut p.interp;
             let name = dynamic_property_key(it, &name)?;
@@ -4929,7 +5005,7 @@ pub extern "C" fn thaw_tjs_set_property_json_graph_result(
 ) -> ThawResult {
     graph_result((|| {
         let name = cstr(name).ok_or("invalid property name")?;
-        let (_, args) = decode_wire(&cstr(args_json).ok_or("invalid arguments")?)?;
+        let (_, args) = decode_wire_for(&cstr(args_json).ok_or("invalid arguments")?, handle)?;
         on_handle(handle, |p, owner, target| {
             let it = &mut p.interp;
             let value = it
@@ -6245,6 +6321,8 @@ fn call_compiled_graph(
     let mut items = vec![this.clone()];
     if has_rest && params > 0 {
         items.extend(args.iter().take(params - 1).cloned());
+        // fewer arguments than fixed parameters: the missing ones read as `undefined`, the rest array stays last
+        items.resize(params, Value::Undefined);
         let rest = args.get(params - 1..).unwrap_or(&[]).to_vec();
         items.push(it.array(rest));
     } else {
@@ -7621,12 +7699,19 @@ pub(crate) fn with_package<T>(
         }
         None => return Err(HostError::Bundle("bad handle".into())),
     };
+    let previous_last = LAST_PACKAGE.with(Cell::get);
     LAST_PACKAGE.with(|l| l.set(handle));
     refresh_handle_refs(&mut package.interp);
     RUNNING.with(|r| r.borrow_mut().insert(handle, &mut package as *mut Package));
     let result = f(&mut package);
     RUNNING.with(|r| r.borrow_mut().remove(&handle));
     PACKAGES.with(|ps| ps.borrow_mut()[handle] = Some(package));
+    // A `node:*` builtin realm (util, assert, ...) does not become the default realm: plain data the program
+    // passes next would be built with that realm's Array.prototype/Object.prototype, so
+    // `Object.getPrototypeOf(a) !== Array.prototype` in the program's own functions (deepStrictEqual failures).
+    if package_name(handle).is_some_and(|name| name.starts_with("node:")) {
+        LAST_PACKAGE.with(|l| l.set(previous_last));
+    }
     result
 }
 
@@ -8585,6 +8670,13 @@ fn refresh_handle_refs(it: &mut Interp) {
 }
 
 /// The main thread's stack limit (`RLIMIT_STACK`), capped at 1 GiB (256 MiB when unlimited); 0 when unknown.
+#[cfg(windows)]
+fn process_stack_bytes() -> usize {
+    // ponytail: the PE stack reserve is not read yet; 0 means "unknown", as when `getrlimit` fails.
+    0
+}
+
+#[cfg(not(windows))]
 fn process_stack_bytes() -> usize {
     #[repr(C)]
     struct RLimit {
@@ -9107,17 +9199,29 @@ mod live_result_lease_tests {
     }
 
     #[test]
-    fn plain_wire_emits_bytes_as_b_node_and_keeps_buffer_shaped_literal_as_object() {
+    fn plain_wire_emits_bytes_as_xj_node_and_keeps_buffer_shaped_literal_as_object() {
         let mut it = Interp::new();
         let buf = object(&mut it, "Buffer.from([1, 2])");
         let (token, out) = token_of(&mut it, &buf);
         assert_eq!(token, "{\"r\":0}");
-        assert_eq!(out.nodes, vec!["{\"b\":[1,2]}".to_string()]);
+        assert!(
+            out.nodes[0].starts_with("{\"xj\":{\"p\":") && out.nodes[0].contains("\"l\":2,\"k\":0"),
+            "{:?}",
+            out.nodes
+        );
 
         let u8 = object(&mut it, "new Uint8Array([1, 2])");
         let (token, out) = token_of(&mut it, &u8);
         assert_eq!(token, "{\"r\":0}");
-        assert_eq!(out.nodes, vec!["{\"b\":[1,2]}".to_string()]);
+        assert!(out.nodes[0].starts_with("{\"xj\":"), "{:?}", out.nodes);
+
+        // a growable store cannot be viewed in place: it crosses as a copy
+        let growable = object(
+            &mut it,
+            "new Uint8Array(new ArrayBuffer(2, { maxByteLength: 4 }))",
+        );
+        let (_, out) = token_of(&mut it, &growable);
+        assert_eq!(out.nodes, vec!["{\"b\":[0,0]}".to_string()]);
 
         // a plain user object with the Buffer shape is still an object node, not bytes
         let literal = object(&mut it, "({type: 'Buffer', data: [1, 2]})");

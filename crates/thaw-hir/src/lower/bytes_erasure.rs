@@ -22,7 +22,7 @@ thread_local! {
 
 fn note_bytes_name(name: &str, ty: &HirType) {
     BYTES_NAMES.with(|names| {
-        if *ty == HirType::Bytes {
+        if ty.is_bytes() {
             names.borrow_mut().insert(name.to_string());
         } else {
             names.borrow_mut().remove(name);
@@ -35,17 +35,17 @@ fn is_bytes_expr(expr: &HirExpr) -> bool {
     match expr {
         HirExpr::Var(name) => BYTES_NAMES.with(|names| names.borrow().contains(name)),
         HirExpr::PropAccess(_, HirType::Object(fields), field) => {
-            fields.iter().any(|(name, ty)| name == field && *ty == HirType::Bytes)
+            fields.iter().any(|(name, ty)| name == field && ty.is_bytes())
         }
         HirExpr::TypedIndex(_, _, ty)
         | HirExpr::Conditional(_, _, _, ty)
         | HirExpr::OptionalValue(_, ty)
         | HirExpr::NullableValue(_, ty)
         | HirExpr::NullishValue(_, ty)
-        | HirExpr::JsonAsNative(_, ty) => *ty == HirType::Bytes,
+        | HirExpr::JsonAsNative(_, ty) => ty.is_bytes(),
         HirExpr::UnionValue(_, index, types) => types.get(*index) == Some(&HirType::Bytes),
-        HirExpr::DynamicCall(sig, _) => sig.ret == HirType::Bytes,
-        HirExpr::FunctionCallWithThis(_, _, _, _, ret) => *ret == HirType::Bytes,
+        HirExpr::DynamicCall(sig, _) => sig.ret.is_bytes(),
+        HirExpr::FunctionCallWithThis(_, _, _, _, ret) => ret.is_bytes(),
         HirExpr::EvalThen(_, second) => is_bytes_expr(second),
         HirExpr::Block(stmts) => matches!(stmts.last(), Some(HirStmt::Return(Some(value))) if is_bytes_expr(value)),
         HirExpr::Call(callee, _) => match callee.as_ref() {
@@ -60,20 +60,51 @@ fn is_bytes_expr(expr: &HirExpr) -> bool {
                         | "__thaw_bytes_from_buffer_like"
                 ) || BYTES_FUNCTIONS.with(|names| names.borrow().contains(name))
             }
-            HirExpr::Lambda(_, _, ret, _) => *ret == HirType::Bytes,
+            HirExpr::Lambda(_, _, ret, _) => ret.is_bytes(),
             _ => false,
         },
         _ => false,
     }
 }
 
+thread_local! {
+    /// The recursive layouts the program being erased reaches (their registered layouts are erased too).
+    static SEEN_RECURSIVE: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// A registered recursive layout is shared by every `Recursive` back-edge naming it, so it holds the
+/// same `Bytes` the program's own types held: erase it like them (idempotent).
+fn erase_reached_recursive_layouts() {
+    let mut done = std::collections::BTreeSet::new();
+    loop {
+        let pending: Vec<String> = SEEN_RECURSIVE.with(|keys| {
+            keys.borrow().iter().filter(|key| !done.contains(*key)).cloned().collect()
+        });
+        if pending.is_empty() {
+            break;
+        }
+        for key in pending {
+            // Not under the registry lock: erasing may look layouts up.
+            let mut layout = HirType::Recursive(key.clone()).expand();
+            if matches!(layout, HirType::Object(_)) {
+                erase_ty(&mut layout);
+                crate::register_recursive_layout(&key, layout);
+            }
+            done.insert(key);
+        }
+    }
+    SEEN_RECURSIVE.with(|keys| keys.borrow_mut().clear());
+}
+
 fn erase_bytes(program: &mut HirProgram) {
+    SEEN_RECURSIVE.with(|keys| keys.borrow_mut().clear());
     BYTES_NAMES.with(|names| names.borrow_mut().clear());
     BYTES_FUNCTIONS.with(|names| {
         *names.borrow_mut() = program
             .functions
             .iter()
-            .filter(|function| function.ret == HirType::Bytes)
+            .filter(|function| function.ret.is_bytes())
             .map(|function| function.name.to_string())
             .collect();
     });
@@ -96,6 +127,7 @@ fn erase_bytes(program: &mut HirProgram) {
     for extern_fn in &mut program.extern_functions {
         erase_ffi(extern_fn);
     }
+    erase_reached_recursive_layouts();
 }
 
 fn erase_global(global: &mut crate::HirGlobal) {
@@ -194,8 +226,28 @@ fn erase_dynamic_ty(ty: &mut HirType) {
 fn erase_callable_ret(ty: &mut HirType) {
     match ty {
         HirType::Bytes => {}
-        HirType::Promise(inner) if **inner == HirType::Bytes => {}
+        HirType::Promise(inner) if inner.is_bytes() => {}
         _ => erase_ty(ty),
+    }
+}
+
+/// A type nested in another (an object field, a function parameter or result) that is the registered
+/// layout of a recursive type, possibly unrolled a level or two, becomes its `Recursive` back-edge again:
+/// otherwise every use of such a native object (a method that returns itself) embeds a copy of the whole
+/// layout per unrolling level, which is megabytes per lambda capture and per binding.
+fn fold_to_back_edge(ty: &mut HirType) -> bool {
+    if !matches!(ty, HirType::Object(_)) {
+        return false;
+    }
+    match crate::recursive_key_for_unrolled(ty) {
+        Some(key) => {
+            SEEN_RECURSIVE.with(|keys| {
+                keys.borrow_mut().insert(key.clone());
+            });
+            *ty = HirType::Recursive(key);
+            true
+        }
+        None => false,
     }
 }
 
@@ -221,14 +273,20 @@ fn erase_ty(ty: &mut HirType) {
         }
         HirType::Object(fields) => {
             for (_, field) in fields {
-                erase_ty(field);
+                if !fold_to_back_edge(field) {
+                    erase_ty(field);
+                }
             }
         }
         HirType::Function(params, ret) => {
             for param in params {
-                erase_ty(param);
+                if !fold_to_back_edge(param) {
+                    erase_ty(param);
+                }
             }
-            erase_callable_ret(ret);
+            if !fold_to_back_edge(ret) {
+                erase_callable_ret(ret);
+            }
         }
         HirType::FunctionWithThis(receiver, signature) => {
             erase_ty(receiver);
@@ -250,8 +308,10 @@ fn erase_ty(ty: &mut HirType) {
             }
             erase_ty(physical);
         }
-        HirType::Recursive(_)
-        | HirType::F64
+        HirType::Recursive(key) => SEEN_RECURSIVE.with(|keys| {
+            keys.borrow_mut().insert(key.clone());
+        }),
+        HirType::F64
         | HirType::I64 | HirType::BigInt
         | HirType::Bool
         | HirType::Undefined
@@ -353,7 +413,7 @@ fn erase_json_as_native(expr: &mut HirExpr) {
         return;
     };
     erase_expr(value);
-    let narrow = *ty == HirType::Bytes;
+    let narrow = ty.is_bytes();
     erase_ty(ty);
     if narrow {
         // A `Bytes` source aliases its view (`__thaw_json_as_bytes`); anything else is decoded and narrowed.
@@ -371,12 +431,12 @@ fn erase_ffi_call(expr: &mut HirExpr) {
         return;
     };
     for (argument, ty) in args.iter_mut().zip(&sig.params) {
-        if *ty == HirType::Bytes {
+        if ty.is_bytes() {
             let value = std::mem::replace(argument, HirExpr::Lit(HirLit::Undefined));
             *argument = HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_to_array".into())), vec![value]);
         }
     }
-    let narrow = sig.ret == HirType::Bytes;
+    let narrow = sig.ret.is_bytes();
     erase_ffi(sig);
     erase_exprs(args);
     if narrow {

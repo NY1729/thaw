@@ -8,7 +8,7 @@ pub unsafe extern "C" fn napi_module_register(module: *mut NapiModule) {
 type RegisterV1 = unsafe extern "C" fn(NapiEnv, NapiValue) -> NapiValue;
 
 unsafe fn dl_error() -> String {
-    let error = libc::dlerror();
+    let error = crate::dl::dlerror();
     if error.is_null() {
         "dlopen failed".into()
     } else {
@@ -111,7 +111,7 @@ unsafe fn load_impl(path: &str, root_name: Option<&str>, package_name: Option<&s
     // addons (notably serialport) call that API directly, so expose the system
     // libuv with global symbol visibility before resolving the addon.
     #[cfg(target_os = "linux")]
-    let uv_handle = libc::dlopen(c"libuv.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+    let uv_handle = crate::dl::dlopen(c"libuv.so.1".as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_GLOBAL);
     // A failed addon load or init can still have exposed libuv callbacks.
     // Keep this reference with Host from the moment symbols become visible.
     #[cfg(target_os = "linux")]
@@ -119,17 +119,17 @@ unsafe fn load_impl(path: &str, root_name: Option<&str>, package_name: Option<&s
         HOST.with(|host| host.borrow_mut().libraries.push(uv_handle));
         record_process_default_uv_loop();
     }
-    libc::dlerror();
-    let handle = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+    crate::dl::dlerror();
+    let handle = crate::dl::dlopen(path.as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_LOCAL);
     if handle.is_null() {
-        let error = libc::dlerror();
+        let error = crate::dl::dlerror();
         return Err(if error.is_null() {
             "dlopen failed".into()
         } else {
             CStr::from_ptr(error).to_string_lossy().into_owned()
         });
     }
-    let direct = libc::dlsym(handle, c"napi_register_module_v1".as_ptr());
+    let direct = crate::dl::dlsym(handle, c"napi_register_module_v1".as_ptr());
     let registered = PENDING_MODULE.with(|slot| slot.borrow_mut().take());
     let init: RegisterV1 = if !direct.is_null() {
         std::mem::transmute::<*mut c_void, RegisterV1>(direct)
@@ -137,12 +137,12 @@ unsafe fn load_impl(path: &str, root_name: Option<&str>, package_name: Option<&s
         match module.nm_register_func {
             Some(init) => init,
             None => {
-                libc::dlclose(handle);
+                crate::dl::dlclose(handle);
                 return Err("registered N-API module has no init function".into());
             }
         }
     } else {
-        libc::dlclose(handle);
+        crate::dl::dlclose(handle);
         return Err(
             "addon exports neither napi_register_module_v1 nor a registered N-API module".into(),
         );
@@ -1241,7 +1241,7 @@ pub extern "C" fn thaw_napi_poll_shutdown() -> u8 {
 unsafe fn close_owned_uv_loop() -> bool {
     type UvLoopClose = unsafe extern "C" fn(*mut c_void) -> i32;
     let Some(address) = HOST.with(|host| host.borrow().owned_uv_loop) else { return true };
-    let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"uv_loop_close".as_ptr());
+    let symbol = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_loop_close".as_ptr());
     if symbol.is_null() { return false; }
     let close = std::mem::transmute::<*mut c_void, UvLoopClose>(symbol);
     if close(address as *mut c_void) != 0 { return false; }
@@ -1309,7 +1309,7 @@ pub extern "C" fn thaw_napi_finish_shutdown() -> u8 {
     // Library destructors can still hold raw napi_env pointers. Keep the
     // finalized Boxes allocated through dlclose so those calls fail with a
     // stable, closed Env instead of dereferencing freed memory.
-    for handle in libraries.into_iter().rev() { unsafe { libc::dlclose(handle) }; }
+    for handle in libraries.into_iter().rev() { unsafe { crate::dl::dlclose(handle) }; }
     drop(envs);
     drop(embedded_files);
     HOST.with(|host| host.borrow_mut().unloading = false);
@@ -1380,7 +1380,7 @@ fn load_embedded_shared_library(bytes: &[u8]) -> Result<(), String> {
     file.write_all(bytes)
         .map_err(|error| format!("failed to write embedded native dependency: {error}"))?;
     let path = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+    let handle = unsafe { crate::dl::dlopen(path.as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_GLOBAL) };
     if handle.is_null() {
         return Err(unsafe { dl_error() });
     }
@@ -1401,7 +1401,7 @@ fn load_embedded_shared_library(bytes: &[u8]) -> Result<(), String> {
     file.write_all(bytes).map_err(|error| error.to_string())?;
     file.flush().map_err(|error| error.to_string())?;
     let path = CString::new(file.path().to_string_lossy().as_bytes()).unwrap();
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+    let handle = unsafe { crate::dl::dlopen(path.as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_GLOBAL) };
     if handle.is_null() {
         return Err(unsafe { dl_error() });
     }
@@ -1428,7 +1428,7 @@ pub unsafe extern "C" fn thaw_napi_load_shared(path: *const c_char) -> u8 {
         let path = executable_relative_path(&path)?;
         let path = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| "shared library path contains NUL".to_string())?;
-        let handle = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        let handle = crate::dl::dlopen(path.as_ptr(), crate::dl::RTLD_NOW | crate::dl::RTLD_GLOBAL);
         if handle.is_null() {
             return Err(dl_error());
         }
@@ -1520,7 +1520,7 @@ pub unsafe extern "C" fn thaw_napi_load_embedded_hex_qualified(
 
 #[no_mangle]
 pub unsafe extern "C" fn thaw_napi_embed_executable_hex(hex: *const c_char) -> *const c_char {
-    let result = text(hex).and_then(|hex| {
+    let result = text(hex).and_then(|hex| -> Result<String, String> {
         let bytes = decode_hex(&hex)?;
         #[cfg(target_os = "linux")]
         {

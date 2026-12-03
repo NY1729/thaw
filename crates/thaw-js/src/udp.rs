@@ -253,11 +253,7 @@ pub(crate) fn option(handle: u32, name: &str, a: &str, b: &str, c: &str) -> Stri
                     set(
                         fd,
                         libc::IPPROTO_IPV6,
-                        if add {
-                            libc::IPV6_ADD_MEMBERSHIP
-                        } else {
-                            libc::IPV6_DROP_MEMBERSHIP
-                        },
+                        if add { IPV6_JOIN } else { IPV6_LEAVE },
                         &request,
                     )
                 } else {
@@ -383,3 +379,17 @@ pub(crate) fn close(handle: u32) {
         sockets.borrow_mut().1.remove(&handle);
     });
 }
+
+#[cfg(not(any(target_vendor = "apple", windows)))]
+const IPV6_JOIN: libc::c_int = libc::IPV6_ADD_MEMBERSHIP;
+#[cfg(not(any(target_vendor = "apple", windows)))]
+const IPV6_LEAVE: libc::c_int = libc::IPV6_DROP_MEMBERSHIP;
+// ws2_32 IPV6_ADD_MEMBERSHIP / IPV6_DROP_MEMBERSHIP (= IPV6_JOIN_GROUP / IPV6_LEAVE_GROUP).
+#[cfg(windows)]
+const IPV6_JOIN: libc::c_int = 12;
+#[cfg(windows)]
+const IPV6_LEAVE: libc::c_int = 13;
+#[cfg(target_vendor = "apple")]
+const IPV6_JOIN: libc::c_int = libc::IPV6_JOIN_GROUP;
+#[cfg(target_vendor = "apple")]
+const IPV6_LEAVE: libc::c_int = libc::IPV6_LEAVE_GROUP;

@@ -62,9 +62,19 @@ impl Interp {
         let proto_parent = match &parent {
             None => Some(self.object_proto.clone()),
             Some(Value::Null) => None,
-            Some(p) if p.is_callable() => match self.get(p, "prototype")? {
-                Value::Object(pp) => Some(pp),
-                _ => None,
+            Some(p) if p.is_constructor() => match self.get(p, "prototype")? {
+                Value::Object(pp) if !is_symbol_object(&Value::Object(pp.clone())) => Some(pp),
+                Value::Null => None,
+                // ponytail: a Proxy parent may lack `prototype` (a native-addon function proxy hides it)
+                Value::Undefined if matches!(p, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Proxy(_))) => {
+                    None
+                }
+                _ => {
+                    return self.throw_error(
+                        "TypeError",
+                        "Class extends value does not have valid prototype property",
+                    )
+                }
             },
             Some(_) => {
                 return self.throw_error(
@@ -86,8 +96,15 @@ impl Interp {
         let proto_scope = Scope::new(Some(cscope.clone()));
         proto_scope.declare("%home", Value::Object(proto.clone()), false);
         let mut fields: Vec<(Rc<str>, Option<a::Expr>)> = Vec::new();
-        for m in &class.body {
+        // computed keys of static fields are evaluated in source order with the instance fields' (their
+        // initialisers run after every method is defined)
+        let mut static_keys: std::collections::HashMap<usize, Rc<str>> = Default::default();
+        for (idx, m) in class.body.iter().enumerate() {
             match m {
+                a::ClassMember::ClassProp(p) if p.is_static => {
+                    let k = self.prop_name(&p.key, &proto_scope)?;
+                    static_keys.insert(idx, k);
+                }
                 a::ClassMember::ClassProp(p) if !p.is_static => {
                     let k = self.prop_name(&p.key, &proto_scope)?;
                     fields.push((k, p.value.as_ref().map(|v| (**v).clone())));
@@ -186,7 +203,14 @@ impl Interp {
         static_scope.set_this(ctor.clone());
         static_scope.declare("%class", ctor.clone(), false);
 
-        for m in &class.body {
+        // static field initialisers, private static fields and static blocks run in order once all methods exist
+        enum Deferred<'a> {
+            Field(Rc<str>, &'a Option<Box<a::Expr>>),
+            Private(Rc<str>, &'a Option<Box<a::Expr>>, &'a a::PrivateProp),
+            Block(&'a a::StaticBlock),
+        }
+        let mut deferred: Vec<Deferred> = Vec::new();
+        for (idx, m) in class.body.iter().enumerate() {
             match m {
                 a::ClassMember::Method(cm) => {
                     let target = if cm.is_static { &ctor_obj } else { &proto };
@@ -196,6 +220,13 @@ impl Interp {
                         proto_scope.clone()
                     };
                     let key = self.prop_name(&cm.key, &mscope)?;
+                    // the constructor's `prototype` is non-configurable: DefinePropertyOrThrow refuses a static one
+                    if cm.is_static && &*key == "prototype" {
+                        return self.throw_error(
+                            "TypeError",
+                            "Classes may not have a static property named 'prototype'",
+                        );
+                    }
                     let fname = self.fn_name_of_key(&key);
                     let shown: Rc<str> = match cm.kind {
                         a::MethodKind::Getter => format!("get {fname}").into(),
@@ -214,18 +245,10 @@ impl Interp {
                     }
                 }
                 a::ClassMember::ClassProp(p) if p.is_static => {
-                    let key = self.prop_name(&p.key, &static_scope)?;
-                    let v = match &p.value {
-                        Some(e) => {
-                            let v = self.eval(e, &static_scope)?;
-                            if crate::is_anonymous_fn_def(e) {
-                                crate::name_anonymous_fn(&v, &self.fn_name_of_key(&key));
-                            }
-                            v
-                        }
-                        None => Value::Undefined,
-                    };
-                    put(&ctor_obj, &key, v);
+                    let key = static_keys
+                        .remove(&idx)
+                        .expect("static field key evaluated up front");
+                    deferred.push(Deferred::Field(key, &p.value));
                 }
                 a::ClassMember::PrivateMethod(pm) => {
                     let mscope = if pm.is_static {
@@ -273,7 +296,34 @@ impl Interp {
                 }
                 a::ClassMember::PrivateProp(p) if p.is_static => {
                     let key: Rc<str> = private_keys[&*p.key.name].clone();
-                    let v = match &p.value {
+                    deferred.push(Deferred::Private(key, &p.value, p));
+                }
+                a::ClassMember::StaticBlock(block) => deferred.push(Deferred::Block(block)),
+                a::ClassMember::AutoAccessor(_) => return unsupported("auto-accessor"),
+                _ => {}
+            }
+        }
+        for d in deferred {
+            match d {
+                Deferred::Field(key, value) => {
+                    let v = match value {
+                        Some(e) => {
+                            let v = self.eval(e, &static_scope)?;
+                            if crate::is_anonymous_fn_def(e) {
+                                crate::name_anonymous_fn(&v, &self.fn_name_of_key(&key));
+                            }
+                            v
+                        }
+                        None => Value::Undefined,
+                    };
+                    if &*key == "prototype" {
+                        return self
+                            .throw_error("TypeError", "Cannot redefine property: prototype");
+                    }
+                    put(&ctor_obj, &key, v);
+                }
+                Deferred::Private(key, value, p) => {
+                    let v = match value {
                         Some(e) => {
                             let v = self.eval(e, &static_scope)?;
                             if crate::is_anonymous_fn_def(e) {
@@ -287,13 +337,11 @@ impl Interp {
                     };
                     self.private_add(&ctor_obj, &key, v)?;
                 }
-                a::ClassMember::StaticBlock(block) => {
+                Deferred::Block(block) => {
                     let inner = Scope::new(Some(static_scope.clone()));
                     hoist_vars(&block.body.stmts, &inner);
                     self.exec_stmts(&block.body.stmts, &inner)?;
                 }
-                a::ClassMember::AutoAccessor(_) => return unsupported("auto-accessor"),
-                _ => {}
             }
         }
         Ok(ctor)
@@ -488,6 +536,7 @@ impl Interp {
 
     /// `super(...args)` inside a derived constructor.
     pub(crate) fn super_call(&mut self, args: &[Value], scope: &Rc<Scope>) -> R<Value> {
+        self.rt.super_calls += 1;
         let class = self.lookup(scope, "%class").unwrap_or(Value::Undefined);
         let this = self.this_of(scope);
         let parent = match &class {
@@ -514,8 +563,62 @@ impl Interp {
             }
             _ => this,
         };
+        // a second super() in one constructor call runs the parent again, then fails on the already bound `this`
+        let mut cur = Some(scope.clone());
+        while let Some(s) = cur {
+            if s.vars.borrow().get("%superctor").is_some() {
+                if s.vars.borrow().get("%superdone").is_some() {
+                    return self.throw_error(
+                        "ReferenceError",
+                        "Super constructor may only be called once",
+                    );
+                }
+                s.declare("%superdone", Value::Bool(true), false);
+                break;
+            }
+            cur = s.parent.clone();
+        }
         self.run_fields(&class, &this)?;
         Ok(Value::Undefined)
+    }
+
+    /// The scope an object-literal method closes over: when its body can reach `super` (a `super.x`, or a direct
+    /// `eval` that may contain one) a child scope binds `%home` to the literal, as a class scope does.
+    pub(crate) fn method_home_scope(
+        &mut self,
+        func: &a::Function,
+        obj: &Obj,
+        scope: &Rc<Scope>,
+    ) -> Rc<Scope> {
+        #[derive(Default)]
+        struct Finder(bool);
+        impl Visit for Finder {
+            fn visit_super_prop_expr(&mut self, _: &a::SuperPropExpr) {
+                self.0 = true;
+            }
+            fn visit_call_expr(&mut self, n: &a::CallExpr) {
+                if let a::Callee::Expr(callee) = &n.callee {
+                    self.0 |= is_direct_eval(callee);
+                }
+                n.visit_children_with(self);
+            }
+        }
+        let key = (self.run_id, func.span.lo.0);
+        let uses = match self.uses_super.get(&key) {
+            Some(u) => *u,
+            None => {
+                let mut f = Finder::default();
+                func.visit_with(&mut f);
+                self.uses_super.insert(key, f.0);
+                f.0
+            }
+        };
+        if !uses {
+            return scope.clone();
+        }
+        let home = Scope::new(Some(scope.clone()));
+        home.declare("%home", Value::Object(obj.clone()), false);
+        home
     }
 
     /// The object `super.x` looks up on: the home object's prototype.
@@ -525,19 +628,6 @@ impl Interp {
                 Ok(h.proto.borrow().clone().map_or(Value::Null, Value::Object))
             }
             _ => self.throw_error("SyntaxError", "'super' keyword unexpected here"),
-        }
-    }
-
-    /// `super[key]` once the base and the key are known: accessors on the base run with the current `this`.
-    pub(crate) fn super_read(&mut self, base: &Value, key: &str, scope: &Rc<Scope>) -> R<Value> {
-        let this = self.this_of(scope);
-        match base {
-            Value::Object(o) => match find_in_chain(o, key) {
-                Some(Slot::Data(v)) => Ok(v),
-                Some(Slot::Accessor { get: Some(g), .. }) => self.call(&g, &this, &[]),
-                _ => Ok(Value::Undefined),
-            },
-            _ => Ok(Value::Undefined),
         }
     }
 

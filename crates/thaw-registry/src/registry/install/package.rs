@@ -114,6 +114,7 @@ fn add_uncached(registry_dir: &Path, package: &str) -> Result<AddedPackage, Stri
     // name in the shared temp dir could be pre-created by another local user
     // and filled with files that then get installed into the registry.
     use std::hash::{BuildHasher, Hasher};
+    #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
     let nonce = std::collections::hash_map::RandomState::new()
         .build_hasher()
@@ -123,8 +124,10 @@ fn add_uncached(registry_dir: &Path, package: &str) -> Result<AddedPackage, Stri
         package.replace(['/', '@'], "_"),
         std::process::id()
     ));
-    fs::DirBuilder::new()
-        .mode(0o700)
+    let mut scratch_builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    scratch_builder.mode(0o700);
+    scratch_builder
         .create(&scratch)
         .map_err(|e| {
             format!(
