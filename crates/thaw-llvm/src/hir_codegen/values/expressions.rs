@@ -688,8 +688,8 @@ impl<'ctx> HirCompiler<'ctx> {
             HirExpr::PromiseNew(executor, resolved, assimilates, typed_rejection) => {
                 self.compile_promise_new(executor, resolved, *assimilates, *typed_rejection, None)
             }
-            HirExpr::PromiseNewMixed(executor, resolved, resolver) => {
-                self.compile_promise_new(executor, resolved, false, false, Some(resolver))
+            HirExpr::PromiseNewMixed(executor, resolved, resolver, typed_rejection) => {
+                self.compile_promise_new(executor, resolved, false, *typed_rejection, Some(resolver))
             }
             HirExpr::PromiseThen(source, callback, input, output, on_rejected, flatten) => {
                 self.compile_promise_then(source, callback, input, output, *on_rejected, *flatten)

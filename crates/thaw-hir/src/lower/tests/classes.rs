@@ -368,7 +368,7 @@ fn lowers_promise_void_constructor_with_zero_argument_resolve() {
     let HirStmt::Expr(HirExpr::Await(inner)) = &program.functions[0].body[0] else {
         panic!("expected awaited Promise<void>");
     };
-    let HirExpr::PromiseNewMixed(executor, HirType::Void, resolver) = inner.as_ref() else {
+    let HirExpr::PromiseNewMixed(executor, HirType::Void, resolver, _) = inner.as_ref() else {
         panic!("expected Promise<void> constructor");
     };
     assert!(matches!(resolver,
