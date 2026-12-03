@@ -3478,7 +3478,9 @@ impl<'a> FnLowerer<'a> {
                     && !Self::is_native_instance_builtin(prop.sym.as_ref())
                 {
                     // A `DataView` held in `any` runs its accessors natively on the view.
-                    if Self::dataview_accessor(prop.sym.as_ref()).is_some() {
+                    if Self::dataview_accessor(prop.sym.as_ref()).is_some()
+                        || matches!(prop.sym.as_ref(), "transfer" | "transferToFixedLength")
+                    {
                         if let Ok(lowered) = self.lower_json_dynamic_method_call(member, prop.sym.as_ref(), call) {
                             return Ok(lowered);
                         }
