@@ -1682,7 +1682,15 @@ fn rollback_publish_failure(
     }
 }
 
-fn nm_symbols(path: &Path, args: &[&str]) -> Result<Vec<String>, String> {
+/// Symbol names from `nm`. `defined` selects the global definitions of an archive/library, otherwise the
+/// undefined imports of an addon. GNU nm and Apple nm take different flags, and Mach-O names carry a `_`.
+fn nm_symbols(path: &Path, defined: bool) -> Result<Vec<String>, String> {
+    let args: &[&str] = match (cfg!(target_vendor = "apple"), defined) {
+        (false, true) => &["-g", "--defined-only"],
+        (false, false) => &["-D", "--undefined-only"],
+        (true, true) => &["-g", "-U"],
+        (true, false) => &["-u"],
+    };
     // `llvm-nm` ships with the LLVM distribution on Windows; it has no dynamic-symbol (`-D`) mode for PE files.
     let program = if cfg!(windows) { "llvm-nm" } else { "nm" };
     let output = Command::new(program)
@@ -1690,7 +1698,9 @@ fn nm_symbols(path: &Path, args: &[&str]) -> Result<Vec<String>, String> {
         .arg(path)
         .output()
         .map_err(|error| format!("failed to inspect `{}` with nm: {error}", path.display()))?;
-    if !output.status.success() {
+    // Apple's nm exits nonzero when a Rust archive holds an object from a newer LLVM, yet still lists the rest.
+    let usable = output.status.success() || (cfg!(target_vendor = "apple") && !output.stdout.is_empty());
+    if !usable {
         return Err(format!(
             "failed to inspect `{}` with nm: {}",
             path.display(),
@@ -1700,16 +1710,20 @@ fn nm_symbols(path: &Path, args: &[&str]) -> Result<Vec<String>, String> {
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.split_whitespace().last().map(str::to_string))
+        .map(|name| match name.strip_prefix('_') {
+            Some(stripped) if cfg!(target_vendor = "apple") => stripped.to_string(),
+            _ => name,
+        })
         .collect())
 }
 
 fn validate_native_addon_imports(addons: &[PathBuf], napi_lib: &Path) -> Result<(), String> {
-    let supported = nm_symbols(napi_lib, &["-g", "--defined-only"])?
+    let supported = nm_symbols(napi_lib, true)?
         .into_iter()
         .filter(|name| name.starts_with("napi_") || name.starts_with("node_api_"))
         .collect::<std::collections::HashSet<_>>();
     for addon in addons {
-        let imports = nm_symbols(addon, &["-D", "--undefined-only"])?;
+        let imports = nm_symbols(addon, false)?;
         if let Some(error) = native_addon_compatibility_error(addon, &imports, &supported) {
             return Err(error);
         }
@@ -2611,14 +2625,30 @@ fn prepared_staticlib(
 
 /// A cached archive is reused only when the current user owns it and nobody
 /// else can write it. The effective uid is read from `/proc/self`, which is
-/// owned by the process's euid; without it, the copy is rebuilt.
+/// owned by the process's euid (on Apple from `geteuid`); without it, the copy is rebuilt.
 #[cfg(unix)]
 fn cache_file_is_private(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let (Ok(file), Ok(process)) = (std::fs::metadata(path), std::fs::metadata("/proc/self")) else {
+    let (Ok(file), Some(uid)) = (std::fs::metadata(path), process_euid()) else {
         return false;
     };
-    file.uid() == process.uid() && file.mode() & 0o022 == 0
+    file.uid() == uid && file.mode() & 0o022 == 0
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn process_euid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|process| process.uid())
+}
+
+/// Apple has no `/proc`; ask libSystem directly.
+#[cfg(target_vendor = "apple")]
+fn process_euid() -> Option<u32> {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    Some(unsafe { geteuid() })
 }
 
 #[cfg(not(unix))]
