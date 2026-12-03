@@ -3886,10 +3886,19 @@ impl Interp {
             frame.declare("%newtarget", new_target.unwrap_or(Value::Undefined), false);
         }
         if !def.arrow {
-            let this = if !frame.strict.get() && matches!(this, Value::Undefined | Value::Null) {
-                Value::Object(self.global_object.clone())
-            } else {
+            let this = if frame.strict.get() {
                 this.clone()
+            } else {
+                match this {
+                    Value::Undefined | Value::Null => Value::Object(self.global_object.clone()),
+                    // a sloppy function sees a primitive `this` as its wrapper object
+                    Value::Str(_) | Value::Number(_) | Value::Bool(_) | Value::BigInt(_)
+                        if def.uses_this =>
+                    {
+                        Value::Object(self.box_primitive(this.clone()))
+                    }
+                    _ => this.clone(),
+                }
             };
             if def.uses_this {
                 frame.set_this(this);
@@ -4074,7 +4083,21 @@ impl Interp {
         // new.target reaches only closures (a host callback has no new.target of its own)
         self.rt.pending_nt = (!is_hostcb).then(|| new_target.clone());
         let result = if is_class {
-            self.init_instance(f, &this, args)
+            let super_calls = self.rt.super_calls;
+            let explicit_derived = matches!(&ctor_def, Some(d) if d.class.as_ref().is_some_and(|c| c.derived && c.explicit_ctor));
+            let r = self.init_instance(f, &this, args);
+            // a derived constructor that returns no object without ever calling super() leaves `this` uninitialised
+            if explicit_derived
+                && matches!(&r, Ok(v) if !matches!(v, Value::Object(_)))
+                && self.rt.super_calls == super_calls
+            {
+                self.rt.pending_nt = None;
+                return self.throw_error(
+                    "ReferenceError",
+                    "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+                );
+            }
+            r
         } else {
             self.call(f, &this, args)
         };
