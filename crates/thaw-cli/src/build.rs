@@ -1205,6 +1205,7 @@ fn build_with_native_mode_routed(
         compiler.set_commonjs_entry(commonjs_entry);
         compiler.set_uses_async_hooks(user_source.contains("async_hooks"));
         compiler.set_live_add_branch(live_add_branch);
+        compiler.set_host_symbol_table(!shared_rt && lib_mode.is_none());
         if let Some(lib) = lib_mode {
             compiler.set_library_mode(lib.exports.clone());
         }
