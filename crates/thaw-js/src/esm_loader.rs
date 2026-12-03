@@ -469,6 +469,68 @@ mod tests {
 }
 
 #[cfg(test)]
+mod record_tests {
+    use crate::*;
+
+    fn run_modules(files: &[(&str, &str)], main: &str, script: &str) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "thaw-esm-records-{}-{}",
+            std::process::id(),
+            main.replace('.', "_")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let main = dir.join(main).to_string_lossy().replace('\\', "/");
+        let mut it = Interp::new();
+        it.install_module_loader();
+        it.run(&script.replace("MAIN", &main))
+            .unwrap_or_else(|e| match e {
+                Ctl::Throw(v) => panic!("threw {}", it.to_str(&v)),
+                _ => panic!("stray"),
+            });
+        if let Err(Ctl::Throw(v)) = it.run_event_loop() {
+            panic!("loop threw {} / out {:?}", it.to_str(&v), it.out);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        it.out.join("|")
+    }
+
+    // A function export is callable by a cyclic peer before the exporter runs (hoisting at link time); a `let` export is
+    // a ReferenceError there (TDZ through the live binding), and an assignment to an import is a TypeError.
+    #[test]
+    fn cycle_peer_sees_hoisted_function_and_tdz_let() {
+        let out = run_modules(
+            &[
+                ("a.mjs", "import { f, x } from './b.mjs'; export function g() { return 'g'; } export let y = 1; console.log(f()); try { x = 2; } catch (e) { console.log(e.name); }"),
+                ("b.mjs", "import { g, y } from './a.mjs'; export function f() { return 'f' + g(); } export let x = 0; let r; try { y; } catch (e) { r = e.name; } console.log(r);"),
+            ],
+            "a.mjs",
+            "import('MAIN').then(() => console.log('done'));",
+        );
+        assert_eq!(out, "ReferenceError|fg|TypeError|done");
+    }
+
+    // `import defer` does not evaluate until a string key of the namespace is read; an async dependency is evaluated
+    // eagerly; sibling modules do not wait for a top-level await.
+    #[test]
+    fn deferred_namespace_triggers_evaluation_and_tla_does_not_block_siblings() {
+        let out = run_modules(
+            &[
+                ("d.mjs", "console.log('d'); export const z = 3;"),
+                ("t.mjs", "console.log('t1'); await 0; console.log('t2');"),
+                ("s.mjs", "console.log('s');"),
+                ("m.mjs", "import './t.mjs'; import './s.mjs'; import defer * as ns from './d.mjs'; console.log('m', Object.getOwnPropertyDescriptor(ns, Symbol.toStringTag).value); console.log(ns.z);"),
+            ],
+            "m.mjs",
+            "import('MAIN');",
+        );
+        assert_eq!(out, "t1|s|t2|m Deferred Module|d|3");
+    }
+}
+
+#[cfg(test)]
 mod run_id_tests {
     use crate::*;
 
