@@ -493,6 +493,30 @@ pub fn recursive_key_for_unrolled(ty: &HirType) -> Option<Symbol> {
         .max_by_key(|key| key.split('\u{1e}').nth(1).and_then(|id| id.parse::<u64>().ok()).unwrap_or(0))
 }
 
+/// Replaces every nested copy of a registered recursive layout inside `ty` (an object field or a function
+/// parameter or result) by its `Recursive` back-edge. The folded type has the same layout token, but its
+/// size no longer grows with every unrolling level, so it is cheap to clone into a lambda parameter.
+pub fn fold_unrolled_layouts(ty: &mut HirType) {
+    fn fold(ty: &mut HirType) {
+        if let Some(key) = recursive_key_for_unrolled(ty) {
+            *ty = HirType::Recursive(key);
+            return;
+        }
+        match ty {
+            HirType::Object(fields) => fields.iter_mut().for_each(|(_, field)| fold(field)),
+            HirType::Function(params, ret) => {
+                params.iter_mut().for_each(fold);
+                fold(ret);
+            }
+            _ => {}
+        }
+    }
+    match ty {
+        HirType::Object(fields) => fields.iter_mut().for_each(|(_, field)| fold(field)),
+        _ => fold(ty),
+    }
+}
+
 fn recursive_name(key: &str) -> String {
     key.split('\u{1e}').next().unwrap_or(key).to_string()
 }

@@ -7942,6 +7942,21 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
             b"byteLength" => {
                 return track_typed_decode_child(leak(number_value(bytes.len() as f64)))
             }
+            // ArrayBuffer members of a native store (fixed length, never growable here).
+            b"resizable" if bytes.kind() == 1 => {
+                return track_typed_decode_child(leak(Value::Bool(false)))
+            }
+            b"maxByteLength" if bytes.kind() == 1 => {
+                return track_typed_decode_child(leak(number_value(bytes.len() as f64)))
+            }
+            b"detached" if bytes.kind() == 1 => {
+                let detached = unsafe { thaw_bytes_console_info(bytes.record, 2.0) } != 0.0;
+                return track_typed_decode_child(leak(Value::Bool(detached)));
+            }
+            b"byteOffset" if matches!(bytes.kind(), 0 | 2 | 3) => {
+                let offset = unsafe { thaw_bytes_byte_offset(bytes.record) };
+                return track_typed_decode_child(leak(number_value(offset)));
+            }
             // The legacy wrapper fields.
             // `.data` is the same view, so a decode into a byte buffer aliases it.
             b"data" => return track_typed_decode_child(leak(value.clone())),
@@ -9234,6 +9249,12 @@ fn is_native_iterator(value: &Value) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether `value` is any native byte view (Buffer, Uint8Array, ArrayBuffer or DataView).
+#[no_mangle]
+pub extern "C" fn thaw_json_is_bytes(value: *const Value) -> u8 {
+    u8::from(matches!(unsafe { value.as_ref() }, Some(Value::Bytes(_))))
 }
 
 /// Whether `value` holds a BigInt (a cheap check for the `any` arithmetic dispatch).

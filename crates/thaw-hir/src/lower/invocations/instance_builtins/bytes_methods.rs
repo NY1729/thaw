@@ -56,7 +56,7 @@ impl<'a> FnLowerer<'a> {
 
     /// A lambda-wrapped statement block (captures inferred from the scope), so a statement
     /// sequence with a `throw` can sit in expression position.
-    fn block_as_expr(&mut self, body: HirExpr, ret: HirType) -> HirExpr {
+    pub(in crate::lower) fn block_as_expr(&mut self, body: HirExpr, ret: HirType) -> HirExpr {
         let mut referenced = BTreeSet::new();
         collect_referenced_bindings(&body, &mut referenced);
         let captures = referenced
@@ -70,7 +70,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// `throw new <kind>(<prefix><detail>)` with a Node `code`, as a statement.
-    fn node_error_throw(kind: &str, code: &str, prefix: &str, detail: Option<HirExpr>) -> HirStmt {
+    pub(in crate::lower) fn node_error_throw(kind: &str, code: &str, prefix: &str, detail: Option<HirExpr>) -> HirStmt {
         // A real Error value (`__thaw_error_frame` + its `code` property), not a bare tagged string: it keeps
         // its identity and own properties when it crosses into thaw-js (`assert.throws(fn, { code })`).
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

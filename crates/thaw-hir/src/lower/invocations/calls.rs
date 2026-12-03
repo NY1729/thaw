@@ -3478,7 +3478,9 @@ impl<'a> FnLowerer<'a> {
                     && !Self::is_native_instance_builtin(prop.sym.as_ref())
                 {
                     // A `DataView` held in `any` runs its accessors natively on the view.
-                    if Self::dataview_accessor(prop.sym.as_ref()).is_some() {
+                    if Self::dataview_accessor(prop.sym.as_ref()).is_some()
+                        || matches!(prop.sym.as_ref(), "transfer" | "transferToFixedLength")
+                    {
                         if let Ok(lowered) = self.lower_json_dynamic_method_call(member, prop.sym.as_ref(), call) {
                             return Ok(lowered);
                         }
@@ -4321,13 +4323,14 @@ impl<'a> FnLowerer<'a> {
             };
             let arg = |expr: Expr| swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(expr) };
             let mut server = Expr::Call(routed);
+            let mut server_timeouts: Vec<(String, String, HirExpr)> = Vec::new();
             if let Some(should_upgrade) = should_upgrade {
                 server = chain(server, "__thaw_setShouldUpgrade", vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade }]);
             }
             // Every Node `http.createServer` option that has a plain value is kept on the server; the
             // timeouts take effect, the rest are retained for `__thaw_setNumberOption` readers.
-            const NUMBER_OPTIONS: [&str; 8] = [
-                "keepAliveTimeout", "headersTimeout", "requestTimeout", "timeout",
+            const NUMBER_OPTIONS: [&str; 9] = [
+                "keepAliveTimeout", "keepAliveTimeoutBuffer", "headersTimeout", "requestTimeout", "timeout",
                 "connectionsCheckingInterval", "maxHeaderSize", "keepAliveInitialDelay", "highWaterMark",
             ];
             const BOOLEAN_OPTIONS: [&str; 7] = [
@@ -4360,10 +4363,63 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     continue;
                 };
+                // `headersTimeout` / `requestTimeout` are read once into locals so the range check below
+                // sees the same values as the setters.
+                let value = if matches!(name.as_str(), "headersTimeout" | "requestTimeout") {
+                    let lowered = self.lower_expr(&value)?;
+                    if matches!(self.infer_expr_type(&lowered)?, HirType::F64 | HirType::I64) {
+                        let local = format!("__thaw_server_{}_{}", name, self.next_binding);
+                        self.next_binding += 1;
+                        let lowered = self.coerce_to_declared(&HirType::F64, lowered)?;
+                        self.scope.insert(local.clone(), HirType::F64);
+                        server_timeouts.push((name.clone(), local.clone(), lowered));
+                        Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(local.as_str().into(), call.span))
+                    } else {
+                        value
+                    }
+                } else {
+                    value
+                };
                 let name_literal = Expr::Lit(Lit::Str(swc_ecma_ast::Str { span: call.span, value: name.as_str().into(), raw: None }));
                 server = chain(server, "__thaw_setNumberOption", vec![arg(name_literal), arg(value)]);
             }
-            return self.lower_expr(&server);
+            let lowered_server = self.lower_expr(&server)?;
+            if server_timeouts.is_empty() { return Ok(lowered_server); }
+            let server_type = self.infer_expr_type(&lowered_server)?;
+            let mut body = Vec::new();
+            for (_, local, lowered) in &server_timeouts {
+                body.push(HirStmt::Let(local.clone(), HirType::F64, lowered.clone()));
+            }
+            // Node: `headersTimeout > requestTimeout` (both non-zero; requestTimeout defaults to 300000) is `ERR_OUT_OF_RANGE`.
+            let local_of = |wanted: &str| server_timeouts.iter().find(|(name, ..)| name == wanted).map(|(_, local, _)| local.clone());
+            if let Some(headers_local) = local_of("headersTimeout") {
+                let lit = |n: f64| Box::new(HirExpr::Lit(HirLit::F64(n)));
+                let h = HirExpr::Var(headers_local);
+                let r = local_of("requestTimeout").map_or_else(|| HirExpr::Lit(HirLit::F64(300000.0)), HirExpr::Var);
+                let and = |a: HirExpr, b: HirExpr| HirExpr::Conditional(Box::new(a), Box::new(b), Box::new(HirExpr::Lit(HirLit::Bool(false))), HirType::Bool);
+                let invalid = and(
+                    and(
+                        HirExpr::BinOp(BinOp::Gt, Box::new(r.clone()), lit(0.0)),
+                        HirExpr::BinOp(BinOp::Gt, Box::new(h.clone()), lit(0.0)),
+                    ),
+                    HirExpr::BinOp(BinOp::Gt, Box::new(h.clone()), Box::new(r)),
+                );
+                let shown = self.coerce_primitive_to_string(h)?;
+                body.push(HirStmt::If(
+                    invalid,
+                    vec![Self::node_error_throw(
+                        "RangeError",
+                        "ERR_OUT_OF_RANGE",
+                        "The value of \"headersTimeout\" is out of range. It must be <= requestTimeout. Received ",
+                        Some(shown),
+                    )],
+                    Vec::new(),
+                ));
+            }
+            body.push(HirStmt::Return(Some(lowered_server)));
+            // The locals are bound inside the block; they must not be captured from the enclosing scope.
+            for (_, local, _) in &server_timeouts { self.scope.remove(local); }
+            return Ok(self.block_as_expr(HirExpr::Block(body), server_type));
         }
 
         let signature = self.signatures.get(&callee_name).cloned();
