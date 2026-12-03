@@ -3342,6 +3342,10 @@ impl WireOut {
                         crate::builtins::json_quote(&k, &mut q);
                         parts.push(format!("[{q},{},7]", self.token(it, &val)?));
                     }
+                    // `Object.create(null)`: the native side records the null prototype (`NULL_PROTO_KEY`).
+                    if matches!(&*o.kind.borrow(), Kind::Plain) && o.proto.borrow().is_none() {
+                        parts.push(format!("[\"{NULL_PROTO_KEY}\",{{\"v\":true}},7]"));
+                    }
                     format!("{{\"o\":[{}]}}", parts.join(","))
                 };
                 self.nodes[index] = node;
@@ -5344,8 +5348,8 @@ pub(crate) fn awaited(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     }
 }
 
-/// `awaited` for a call whose result is kept as a handle: a Promise still pending when the loop has no more
-/// work is kept as it is (Node returns it pending); a later `await` of the handle drives the loop again.
+/// `awaited` for a call whose result is kept as a handle: a Promise that its jobs do not settle is kept as it is
+/// (Node returns it pending) and the host does not run the loop for it; the caller suspends on the handle.
 fn awaited_held(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     let was_handled = match &v {
         Value::Object(o) => match &*o.kind.borrow() {
@@ -5354,7 +5358,7 @@ fn awaited_held(it: &mut Interp, v: Value) -> Result<Value, HostError> {
         },
         _ => true,
     };
-    let out = awaited_or_pending(it, v)?;
+    let out = settled_now(it, v)?;
     if !was_handled && it.is_promise(&out) && it.promise_state(&out).is_none() {
         // still pending and nobody observed it: a later rejection is reported as unhandled, like Node
         if let Value::Object(o) = &out {
@@ -5375,15 +5379,6 @@ fn settled_now(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     it.mark_handled(&v);
     it.run_jobs().map_err(|c| classify(it, c))?;
     match it.promise_state(&v) {
-        Some(Ok(v)) => Ok(v),
-        Some(Err(e)) => Err(classify(it, Ctl::Throw(e))),
-        None => Ok(v),
-    }
-}
-
-/// `awaited` for a `\u{4}` call: a promise still pending when the loop runs out of work is returned as it is.
-fn awaited_or_pending(it: &mut Interp, v: Value) -> Result<Value, HostError> {
-    match it.await_settled(&v).map_err(|c| classify(it, c))? {
         Some(Ok(v)) => Ok(v),
         Some(Err(e)) => Err(classify(it, Ctl::Throw(e))),
         None => Ok(v),

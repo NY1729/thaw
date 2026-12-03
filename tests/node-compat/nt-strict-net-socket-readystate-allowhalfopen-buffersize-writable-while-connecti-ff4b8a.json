@@ -1,0 +1,5 @@
+{
+  "name": "nt-strict net socket readyState allowHalfOpen bufferSize writable while connecting",
+  "expect": "matched",
+  "source": "import * as net from 'node:net';\nfunction main() {\n  const server = net.createServer((s) => { s.end(); });\n  server.listen(0, () => {\n    const addr: any = server.address();\n    const client = net.connect(addr.port);\n    console.log(client.connecting, client.readyState, client.writable, client.allowHalfOpen);\n    client.write('a');\n    client.write('bc');\n    console.log(client.bufferSize);\n    client.on('connect', () => {\n      console.log(client.connecting, client.readyState, client.writable);\n      client.destroy();\n      console.log(client.readyState);\n      server.close();\n    });\n  });\n}\n"
+}
