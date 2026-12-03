@@ -7,6 +7,10 @@ use thaw_llvm::HirCompiler;
 mod event_emitter_base;
 mod module_graph;
 mod msvc;
+// thaw-js calls thaw-std symbols that MSVC's linker wants defined even in this (non-program) binary.
+#[cfg(windows)]
+#[path = "../../thaw-js/src/win_link_stubs.rs"]
+mod win_link_stubs;
 include!("compat.rs");
 include!("node_compat.rs");
 include!("completeness.rs");
