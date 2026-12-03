@@ -56,7 +56,7 @@ impl<'a> FnLowerer<'a> {
 
     /// A lambda-wrapped statement block (captures inferred from the scope), so a statement
     /// sequence with a `throw` can sit in expression position.
-    fn block_as_expr(&mut self, body: HirExpr, ret: HirType) -> HirExpr {
+    pub(in crate::lower) fn block_as_expr(&mut self, body: HirExpr, ret: HirType) -> HirExpr {
         let mut referenced = BTreeSet::new();
         collect_referenced_bindings(&body, &mut referenced);
         let captures = referenced
@@ -70,17 +70,38 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// `throw new <kind>(<prefix><detail>)` with a Node `code`, as a statement.
-    fn node_error_throw(kind: &str, code: &str, prefix: &str, detail: Option<HirExpr>) -> HirStmt {
-        let head = HirExpr::Lit(HirLit::Str(format!("\u{1}{kind}\u{1}{prefix}")));
-        let tail = HirExpr::Lit(HirLit::Str(format!("\u{5}{{\"code\":\"{code}\"}}")));
-        let concat = |a: HirExpr, b: HirExpr| {
-            HirExpr::Call(Box::new(HirExpr::Var("__thaw_string_concat".to_string())), vec![a, b])
-        };
+    pub(in crate::lower) fn node_error_throw(kind: &str, code: &str, prefix: &str, detail: Option<HirExpr>) -> HirStmt {
+        // A real Error value (`__thaw_error_frame` + its `code` property), not a bare tagged string: it keeps
+        // its identity and own properties when it crosses into thaw-js (`assert.throws(fn, { code })`).
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let name = format!("__thaw_node_error_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let head = HirExpr::Lit(HirLit::Str(prefix.to_string()));
         let message = match detail {
-            Some(detail) => concat(concat(head, detail), tail),
-            None => concat(head, tail),
+            Some(detail) => HirExpr::Call(Box::new(HirExpr::Var("__thaw_string_concat".to_string())), vec![head, detail]),
+            None => head,
         };
-        HirStmt::Throw(message)
+        let frame = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_error_frame".to_string())),
+            vec![HirExpr::Lit(HirLit::Str(kind.to_string())), message],
+        );
+        let set_code = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_error_set_prop".to_string())),
+            vec![
+                HirExpr::Var(name.clone()),
+                HirExpr::Lit(HirLit::Str("code".to_string())),
+                HirExpr::Lit(HirLit::Str(format!("\"{code}\""))),
+            ],
+        );
+        // One statement that terminates on every path (an always-taken `if` whose arms both throw).
+        let arm = vec![
+            HirStmt::Let(name.clone(), HirType::Str, frame),
+            HirStmt::Expr(set_code),
+            HirStmt::Throw(HirExpr::Call(
+                Box::new(HirExpr::Var("@@thaw_trusted_exception_text".to_string())),
+                vec![HirExpr::Var(name)],
+            )),
+        ];
+        HirStmt::If(HirExpr::Lit(HirLit::Bool(true)), arm.clone(), arm)
     }
 
     /// The `size` of `Buffer.alloc`-style calls. Node never coerces it: anything but a number is

@@ -5,11 +5,31 @@ use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::raw::{c_char, c_void};
-use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thaw_arena::NativeStr as CStr;
+
+/// Descriptor of a socket for the runtime's fd watcher.
+// ponytail: Windows sockets have no fd yet (pseudo-fd table pending); -1 makes watch registration fail cleanly.
+#[cfg(unix)]
+fn sock_fd<T: std::os::unix::io::AsRawFd>(socket: &T) -> i32 {
+    socket.as_raw_fd()
+}
+#[cfg(windows)]
+fn sock_fd<T>(_socket: &T) -> i32 {
+    -1
+}
+
+/// Hands a stream's descriptor to a new owner (`None` where sockets are not fds).
+#[cfg(unix)]
+fn adopt_stream_fd(stream: TcpStream) -> Option<i32> {
+    Some(std::os::fd::IntoRawFd::into_raw_fd(stream))
+}
+#[cfg(windows)]
+fn adopt_stream_fd(_stream: TcpStream) -> Option<i32> {
+    None
+}
 
 #[cfg(test)]
 use thaw_runtime as _;
@@ -350,6 +370,23 @@ fn http_date_at(secs: i64) -> String {
     )
 }
 
+thread_local! {
+    /// `Keep-Alive: timeout=N` seconds of the server whose response is being rendered (`floor(keepAliveTimeout / 1000)`).
+    static KEEP_ALIVE_SECONDS: Cell<u64> = const { Cell::new(5) };
+}
+
+/// Records the server's `keepAliveTimeout` for the `render_head` call that follows.
+fn note_keep_alive_seconds(connection: &ConnectionState) {
+    let record = unsafe { connection.server.as_ref() }
+        .map_or(0, |server| server.record.load(Ordering::Acquire));
+    let ms = if record == 0 {
+        5000.0
+    } else {
+        unsafe { (*(record as *const Server)).keep_alive_timeout }
+    };
+    KEEP_ALIVE_SECONDS.with(|cell| cell.set((ms.max(0.0) / 1000.0).floor() as u64));
+}
+
 /// Node's header order: caller headers, `Date`, `Connection`, `Keep-Alive`, then the body framing.
 fn render_head(
     status: u16,
@@ -376,11 +413,23 @@ fn render_head(
     {
         head.push_str(&format!("Date: {}\r\n", http_date()));
     }
-    head.push_str(if keep_alive {
-        "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n"
-    } else {
-        "Connection: close\r\n"
-    });
+    // A caller `Connection` / `Keep-Alive` header replaces ours (Node does not send both).
+    let has = |wanted: &str| {
+        headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(wanted))
+    };
+    if !has("Connection") {
+        head.push_str(if keep_alive {
+            "Connection: keep-alive\r\n"
+        } else {
+            "Connection: close\r\n"
+        });
+    }
+    if keep_alive && !has("Keep-Alive") {
+        let seconds = KEEP_ALIVE_SECONDS.with(Cell::get);
+        head.push_str(&format!("Keep-Alive: timeout={seconds}\r\n"));
+    }
     head.push_str(framing);
     head.push_str("\r\n");
     head
@@ -941,7 +990,7 @@ impl RequestContext {
                 std::ptr::null_mut(),
             ),
             end_bytes: NativeClosure::new(
-                response_end_bytes as *const c_void,
+                response_end_bytes_this as *const c_void,
                 std::ptr::null_mut(),
             ),
             _raw_body: body.to_vec(),
@@ -973,11 +1022,11 @@ impl RequestContext {
                 std::ptr::null_mut(),
             ),
             res_write_head: NativeClosure::new(
-                response_write_head as *const c_void,
+                response_write_head_this as *const c_void,
                 std::ptr::null_mut(),
             ),
             res_write_head_dynamic: NativeClosure::new(
-                response_write_head_dynamic as *const c_void,
+                response_write_head_dynamic_this as *const c_void,
                 std::ptr::null_mut(),
             ),
             res_flush_headers: NativeClosure::new(
@@ -1031,9 +1080,9 @@ impl RequestContext {
                 std::ptr::null_mut(),
             ),
             write: NativeClosure::new(response_write as *const c_void, std::ptr::null_mut()),
-            end: NativeClosure::new(response_end as *const c_void, std::ptr::null_mut()),
+            end: NativeClosure::new(response_end_this as *const c_void, std::ptr::null_mut()),
             end_encoded: NativeClosure::new(
-                response_end_encoded as *const c_void,
+                response_end_encoded_this as *const c_void,
                 std::ptr::null_mut(),
             ),
             _method: CString::new(method).unwrap_or_default(),
@@ -1308,13 +1357,13 @@ unsafe extern "C" fn request_get_header(
 
 /// A `HirType::Bytes` value is the ordinary two-word array handle whose data word
 /// points at a byte view record, `{ len: u64, tag: u64, base: *mut u8, store: *mut
-/// ByteStore }`, over a `{ data, len, js, reserved }` backing store holding one `u8`
+/// ByteStore, next: *mut ByteView }`, over a `{ data, len, js, flags, ab_view, views }` backing store holding one `u8`
 /// per byte -- the layout `thaw-runtime`'s `native_values/bytes.rs` owns. `tag` is
 /// `BYTE_VIEW_MAGIC | flags`.
 const BYTE_VIEW_MAGIC: u64 = 0x7FF8_5EED_B17E_B100;
 const BYTE_VIEW_BUFFER: u64 = 1;
-const BYTE_VIEW_BYTES: usize = 32;
-const BYTE_STORE_BYTES: usize = 32;
+const BYTE_VIEW_BYTES: usize = 40;
+const BYTE_STORE_BYTES: usize = 48;
 
 /// Reads a `HirType::Bytes` argument back into raw bytes. A null handle or record
 /// (a failed allocation upstream) reads as empty rather than faulting across the
@@ -1359,10 +1408,13 @@ fn native_bytes_from_slice(bytes: &[u8]) -> *mut u8 {
         (block.add(8) as *mut u64).write(BYTE_VIEW_MAGIC | BYTE_VIEW_BUFFER);
         (block.add(16) as *mut *mut u8).write(data);
         (block.add(24) as *mut *mut u8).write(store);
+        (block.add(32) as *mut *mut u8).write(std::ptr::null_mut());
         (store as *mut *mut u8).write(data);
         (store.add(8) as *mut u64).write(bytes.len() as u64);
         (store.add(16) as *mut u64).write(0);
         (store.add(24) as *mut u64).write(0);
+        (store.add(32) as *mut *mut u8).write(std::ptr::null_mut());
+        (store.add(40) as *mut *mut u8).write(std::ptr::null_mut());
     }
     let handle = thaw_arena::thaw_arena_alloc(16, 8);
     if handle.is_null() {
@@ -1622,6 +1674,54 @@ unsafe fn response_record(environment: *const c_void) -> *const c_void {
 unsafe fn request_context(environment: *const c_void) -> &'static mut RequestContext {
     let closure = &*(environment as *const NativeClosure);
     &mut *(closure.context as *mut RequestContext)
+}
+
+/// The `ServerResponse` members Node defines as returning the response (`end`, `writeHead`,
+/// `prependListener`, ...): the plain closures above keep their status result for internal callers; these
+/// are the ones the response record exposes.
+unsafe extern "C" fn response_end_this(
+    environment: *const c_void,
+    chunk: *const c_char,
+) -> *const c_void {
+    response_end(environment, chunk);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_end_encoded_this(
+    environment: *const c_void,
+    content: *const c_char,
+    encoding: *const c_char,
+) -> *const c_void {
+    response_end_encoded(environment, content, encoding);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_end_bytes_this(
+    environment: *const c_void,
+    chunk: *const u8,
+) -> *const c_void {
+    response_end_bytes(environment, chunk);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_write_head_this(
+    environment: *const c_void,
+    status: f64,
+    message: *const c_char,
+    headers: *const Value,
+) -> *const c_void {
+    response_write_head(environment, status, message, headers);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_write_head_dynamic_this(
+    environment: *const c_void,
+    status: f64,
+    first: *const Value,
+    second: *const Value,
+) -> *const c_void {
+    response_write_head_dynamic(environment, status, first, second);
+    response_record(environment)
 }
 
 /// A response event name Node emits on `ServerResponse` that this runtime can deliver.
@@ -2045,6 +2145,11 @@ unsafe extern "C" fn response_write_head_dynamic(
         let message = crate::json::thaw_json_as_string(first as *mut Value);
         return response_write_head(environment, status, message, second);
     }
+    // `writeHead(status, undefined, headers)`: an absent message leaves the headers in the third position.
+    let first_absent = first.is_null() || crate::http_glue::is_absent_header_argument(first);
+    if first_absent && !second.is_null() {
+        return response_write_head(environment, status, std::ptr::null(), second);
+    }
     response_write_head(environment, status, std::ptr::null(), first)
 }
 
@@ -2173,6 +2278,7 @@ fn stream_head_and_chunk(context: &mut RequestContext, payload: &[u8]) -> Vec<u8
             http10_keep_alive(unsafe { &mut *context.connection }, &context.state.headers);
         }
         let keep_alive = unsafe { (*context.connection).keep_alive };
+        note_keep_alive_seconds(unsafe { &*context.connection });
         outbound.extend(render_streaming_head(
             normalize_status(context.response.status_code),
             reason_of(context).as_deref(),
@@ -2261,6 +2367,7 @@ fn park_pending_context(
     if connection.http10 {
         http10_keep_alive(connection, &context.state.headers);
     }
+    note_keep_alive_seconds(connection);
     let mut head = render_streaming_head(
         normalize_status(context.response.status_code),
         reason_of(context).as_deref(),
@@ -2321,6 +2428,7 @@ fn finish_response(context: &mut RequestContext) {
         reason: reason_of(context),
     };
     http10_keep_alive(connection, &spec.headers);
+    note_keep_alive_seconds(connection);
     connection.response = render_response_for(spec, connection.keep_alive, connection.http10);
     // Deliberately does not write here: this runs inside the async
     // handler's resume, and any handler code after `response.end(...)`
@@ -2945,17 +3053,22 @@ unsafe fn arm_socket_timeout(
     (object, connection)
 }
 
-unsafe extern "C" fn socket_set_timeout(environment: *const c_void, ms: f64) -> bool {
-    let (_, _) = arm_socket_timeout(environment, ms);
-    true
+/// Node's `socket.setTimeout` / `destroy` return the socket: the record this closure belongs to.
+unsafe fn socket_record(object: *const SocketObject) -> *const c_void {
+    std::ptr::addr_of!((*object).record).cast()
+}
+
+unsafe extern "C" fn socket_set_timeout(environment: *const c_void, ms: f64) -> *const c_void {
+    let (object, _) = arm_socket_timeout(environment, ms);
+    socket_record(object)
 }
 
 unsafe extern "C" fn socket_set_timeout_with_callback(
     environment: *const c_void,
     ms: f64,
     callback: *const c_void,
-) -> bool {
-    let (_, connection) = arm_socket_timeout(environment, ms);
+) -> *const c_void {
+    let (object, connection) = arm_socket_timeout(environment, ms);
     if let Some(connection) = connection {
         if !callback.is_null() {
             connection
@@ -2963,15 +3076,15 @@ unsafe extern "C" fn socket_set_timeout_with_callback(
                 .push(RequestListener::new(callback as usize));
         }
     }
-    true
+    socket_record(object)
 }
 
-unsafe extern "C" fn socket_destroy(environment: *const c_void) -> bool {
-    let (_, connection) = socket_connection(environment);
+unsafe extern "C" fn socket_destroy(environment: *const c_void) -> *const c_void {
+    let (object, connection) = socket_connection(environment);
     if let Some(connection) = connection {
         mark_client_gone(connection);
     }
-    true
+    socket_record(object)
 }
 
 /// Node answers a stalled request head/body (headersTimeout/requestTimeout) with a 408 before closing;
@@ -3327,7 +3440,7 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
     }));
     let watcher = unsafe {
         thaw_runtime_watch_fd(
-            (*connection).stream.as_ref().unwrap().as_raw_fd(),
+            sock_fd((*connection).stream.as_ref().unwrap()),
             THAW_FD_READABLE,
             connection_ready,
             connection.cast(),
@@ -4080,6 +4193,7 @@ fn respond_expectation_failed(connection_ptr: *mut ConnectionState) -> bool {
         chunk_ends: Vec::new(),
         reason: None,
     };
+    note_keep_alive_seconds(connection);
     connection.response = render_response_for(spec, connection.keep_alive, connection.http10);
     true
 }
@@ -4164,6 +4278,7 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
                 return false;
             }
             http10_keep_alive(connection, &spec.headers);
+            note_keep_alive_seconds(connection);
             connection.response =
                 render_response_for(spec, connection.keep_alive, connection.http10);
             true
@@ -4369,7 +4484,7 @@ fn rewatch_connection(connection: &mut ConnectionState, interests: u8) -> bool {
     if interests == 0 {
         return true;
     }
-    let Some(fd) = connection.stream.as_ref().map(TcpStream::as_raw_fd) else {
+    let Some(fd) = connection.stream.as_ref().map(sock_fd) else {
         finish_connection(connection);
         return false;
     };
@@ -4557,7 +4672,7 @@ unsafe fn listen_on(environment: *const c_void, host: &str, port: f64) -> *const
     if old_watcher != 0 {
         thaw_runtime_unwatch_fd(old_watcher);
     }
-    let fd = state.listener.lock().unwrap().as_ref().unwrap().as_raw_fd();
+    let fd = sock_fd(state.listener.lock().unwrap().as_ref().unwrap());
     let watcher = thaw_runtime_watch_fd(
         fd,
         THAW_FD_READABLE,
@@ -4711,7 +4826,13 @@ unsafe extern "C" fn server_set_number_option(
     match name.as_str() {
         "keepAliveTimeout" => (*record).keep_alive_timeout = value,
         "headersTimeout" => (*record).headers_timeout = value,
-        "requestTimeout" => (*record).request_timeout = value,
+        "requestTimeout" => {
+            (*record).request_timeout = value;
+            // Node: headersTimeout defaults to min(60000, requestTimeout) when requestTimeout is set (0 disables).
+            if value > 0.0 && (*record).headers_timeout > value {
+                (*record).headers_timeout = value;
+            }
+        }
         "timeout" => (*record).timeout = value,
         _ => {}
     }
@@ -5080,7 +5201,10 @@ fn try_handover_upgrade(connection_ptr: *mut ConnectionState) -> Option<bool> {
         finish_connection(connection);
         return Some(false);
     };
-    let fd = std::os::fd::IntoRawFd::into_raw_fd(stream);
+    let Some(fd) = adopt_stream_fd(stream) else {
+        finish_connection(connection);
+        return Some(false);
+    };
     finish_connection(connection);
     request.connection = std::ptr::null_mut();
     // ponytail: the request record is leaked; the listener may keep it indefinitely.

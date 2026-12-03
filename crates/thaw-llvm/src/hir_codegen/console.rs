@@ -19,7 +19,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     Ok((Some(ty.clone()), self.compile_expr(value)?))
                 }
                 // An inline `new Promise<T>(..)` has no recorded type of its own.
-                HirExpr::PromiseNew(_, resolved, ..) | HirExpr::PromiseNewMixed(_, resolved, _) => {
+                HirExpr::PromiseNew(_, resolved, ..) | HirExpr::PromiseNewMixed(_, resolved, _, _) => {
                     Ok((Some(HirType::Promise(Box::new(resolved.clone()))), self.compile_expr(arg)?))
                 }
                 _ => Ok((self.expr_hir_type(arg), self.compile_expr(arg)?)),

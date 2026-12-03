@@ -96,8 +96,15 @@ impl Interp {
         let proto_scope = Scope::new(Some(cscope.clone()));
         proto_scope.declare("%home", Value::Object(proto.clone()), false);
         let mut fields: Vec<(Rc<str>, Option<a::Expr>)> = Vec::new();
-        for m in &class.body {
+        // computed keys of static fields are evaluated in source order with the instance fields' (their
+        // initialisers run after every method is defined)
+        let mut static_keys: std::collections::HashMap<usize, Rc<str>> = Default::default();
+        for (idx, m) in class.body.iter().enumerate() {
             match m {
+                a::ClassMember::ClassProp(p) if p.is_static => {
+                    let k = self.prop_name(&p.key, &proto_scope)?;
+                    static_keys.insert(idx, k);
+                }
                 a::ClassMember::ClassProp(p) if !p.is_static => {
                     let k = self.prop_name(&p.key, &proto_scope)?;
                     fields.push((k, p.value.as_ref().map(|v| (**v).clone())));
@@ -196,7 +203,14 @@ impl Interp {
         static_scope.set_this(ctor.clone());
         static_scope.declare("%class", ctor.clone(), false);
 
-        for m in &class.body {
+        // static field initialisers, private static fields and static blocks run in order once all methods exist
+        enum Deferred<'a> {
+            Field(Rc<str>, &'a Option<Box<a::Expr>>),
+            Private(Rc<str>, &'a Option<Box<a::Expr>>, &'a a::PrivateProp),
+            Block(&'a a::StaticBlock),
+        }
+        let mut deferred: Vec<Deferred> = Vec::new();
+        for (idx, m) in class.body.iter().enumerate() {
             match m {
                 a::ClassMember::Method(cm) => {
                     let target = if cm.is_static { &ctor_obj } else { &proto };
@@ -231,18 +245,10 @@ impl Interp {
                     }
                 }
                 a::ClassMember::ClassProp(p) if p.is_static => {
-                    let key = self.prop_name(&p.key, &static_scope)?;
-                    let v = match &p.value {
-                        Some(e) => {
-                            let v = self.eval(e, &static_scope)?;
-                            if crate::is_anonymous_fn_def(e) {
-                                crate::name_anonymous_fn(&v, &self.fn_name_of_key(&key));
-                            }
-                            v
-                        }
-                        None => Value::Undefined,
-                    };
-                    put(&ctor_obj, &key, v);
+                    let key = static_keys
+                        .remove(&idx)
+                        .expect("static field key evaluated up front");
+                    deferred.push(Deferred::Field(key, &p.value));
                 }
                 a::ClassMember::PrivateMethod(pm) => {
                     let mscope = if pm.is_static {
@@ -290,7 +296,34 @@ impl Interp {
                 }
                 a::ClassMember::PrivateProp(p) if p.is_static => {
                     let key: Rc<str> = private_keys[&*p.key.name].clone();
-                    let v = match &p.value {
+                    deferred.push(Deferred::Private(key, &p.value, p));
+                }
+                a::ClassMember::StaticBlock(block) => deferred.push(Deferred::Block(block)),
+                a::ClassMember::AutoAccessor(_) => return unsupported("auto-accessor"),
+                _ => {}
+            }
+        }
+        for d in deferred {
+            match d {
+                Deferred::Field(key, value) => {
+                    let v = match value {
+                        Some(e) => {
+                            let v = self.eval(e, &static_scope)?;
+                            if crate::is_anonymous_fn_def(e) {
+                                crate::name_anonymous_fn(&v, &self.fn_name_of_key(&key));
+                            }
+                            v
+                        }
+                        None => Value::Undefined,
+                    };
+                    if &*key == "prototype" {
+                        return self
+                            .throw_error("TypeError", "Cannot redefine property: prototype");
+                    }
+                    put(&ctor_obj, &key, v);
+                }
+                Deferred::Private(key, value, p) => {
+                    let v = match value {
                         Some(e) => {
                             let v = self.eval(e, &static_scope)?;
                             if crate::is_anonymous_fn_def(e) {
@@ -304,13 +337,11 @@ impl Interp {
                     };
                     self.private_add(&ctor_obj, &key, v)?;
                 }
-                a::ClassMember::StaticBlock(block) => {
+                Deferred::Block(block) => {
                     let inner = Scope::new(Some(static_scope.clone()));
                     hoist_vars(&block.body.stmts, &inner);
                     self.exec_stmts(&block.body.stmts, &inner)?;
                 }
-                a::ClassMember::AutoAccessor(_) => return unsupported("auto-accessor"),
-                _ => {}
             }
         }
         Ok(ctor)
@@ -505,6 +536,7 @@ impl Interp {
 
     /// `super(...args)` inside a derived constructor.
     pub(crate) fn super_call(&mut self, args: &[Value], scope: &Rc<Scope>) -> R<Value> {
+        self.rt.super_calls += 1;
         let class = self.lookup(scope, "%class").unwrap_or(Value::Undefined);
         let this = self.this_of(scope);
         let parent = match &class {
@@ -531,6 +563,21 @@ impl Interp {
             }
             _ => this,
         };
+        // a second super() in one constructor call runs the parent again, then fails on the already bound `this`
+        let mut cur = Some(scope.clone());
+        while let Some(s) = cur {
+            if s.vars.borrow().get("%superctor").is_some() {
+                if s.vars.borrow().get("%superdone").is_some() {
+                    return self.throw_error(
+                        "ReferenceError",
+                        "Super constructor may only be called once",
+                    );
+                }
+                s.declare("%superdone", Value::Bool(true), false);
+                break;
+            }
+            cur = s.parent.clone();
+        }
         self.run_fields(&class, &this)?;
         Ok(Value::Undefined)
     }

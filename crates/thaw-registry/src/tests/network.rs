@@ -156,6 +156,7 @@ fn net_socket_exchanges_bytes_with_a_real_tcp_peer() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+#[cfg(unix)]
 #[test]
 fn net_socket_end_delivers_bytes_received_before_a_reset() {
     use std::io::{Read, Write};
@@ -454,7 +455,7 @@ fn http_client_rejects_truncated_bodies_but_accepts_unframed_eof() {
             .collect::<Vec<_>>()
             .join("");
         assert_eq!(body, "abc");
-        assert_eq!(events[ended..].iter().map(String::as_str).collect::<Vec<_>>(), ["end:true", "request-close"]);
+        assert_eq!(events[ended..].iter().map(String::as_str).collect::<Vec<_>>(), ["end:true", "response-close", "request-close"]);
     }
     server.join().unwrap();
     let _ = fs::remove_dir_all(&dir);

@@ -1670,13 +1670,49 @@ impl<'a> FnLowerer<'a> {
                     Box::new(HirExpr::Var("getDynamicValue".to_string())),
                     vec![HirExpr::Lit(HirLit::Str(crate::compiler_helpers::GLOBAL_OBJECT.into()))],
                 );
-                let dynamic = HirExpr::Call(
+                // The live prototype object (a handle), not a snapshot: it must stay `=== Array.prototype`.
+                let live = HirExpr::Call(
+                    Box::new(HirExpr::Var("callDynamicMethodHandle".to_string())),
+                    vec![
+                        holder.clone(),
+                        HirExpr::Lit(HirLit::Str("getPrototypeOf".to_string())),
+                        json_arguments.clone(),
+                    ],
+                );
+                // A `null` prototype (`Object.create(null)` rows) stays a plain Json null, not a handle.
+                let snapshot = HirExpr::Call(
                     Box::new(HirExpr::Var("callDynamicMethod".to_string())),
                     vec![
                         holder,
                         HirExpr::Lit(HirLit::Str("getPrototypeOf".to_string())),
                         json_arguments,
                     ],
+                );
+                let live = self.coerce_to_declared(&HirType::Json, live)?;
+                let dynamic = HirExpr::Conditional(
+                    Box::new(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_json_is_null".into())),
+                        vec![snapshot.clone()],
+                    )),
+                    Box::new(snapshot),
+                    Box::new(live),
+                    HirType::Json,
+                );
+                // A native array/object with no recorded prototype reports its realm's `Array.prototype`/
+                // `Object.prototype`; only the realm can name those, so it is re-asked of the engine.
+                let unrecorded = HirExpr::BinOp(
+                    BinOp::EqEqEq,
+                    Box::new(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_json_prototype_unrecorded".into())),
+                        vec![target.clone()],
+                    )),
+                    Box::new(HirExpr::Lit(HirLit::I64(1))),
+                );
+                let native = HirExpr::Conditional(
+                    Box::new(unrecorded),
+                    Box::new(dynamic.clone()),
+                    Box::new(native),
+                    HirType::Json,
                 );
                 let result = HirExpr::Conditional(
                     Box::new(json_has_borrowed_handle(target.clone())),
@@ -3323,6 +3359,49 @@ impl<'a> FnLowerer<'a> {
                                     let invalid = HirExpr::Conditional(
                                         Box::new(is_live_bytes),
                                         Box::new(call("__thaw_bytes_from_array", vec![live])),
+                                        Box::new(invalid),
+                                        HirType::Bytes,
+                                    );
+                                    // `Buffer.from({ type: "Buffer", data: [...] })` (Node's `toJSON` output, e.g. parsed
+                                    // JSON) copies `data`.
+                                    let has_key = |key: &str| {
+                                        HirExpr::Conditional(
+                                            Box::new(call(
+                                                "__thaw_json_is_undefined",
+                                                vec![HirExpr::JsonGet(Box::new(HirExpr::Var(name.clone())), key.to_string())],
+                                            )),
+                                            Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                                            Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                                            HirType::Bool,
+                                        )
+                                    };
+                                    let type_text = self.coerce_to_declared(
+                                        &HirType::Str,
+                                        HirExpr::JsonGet(Box::new(HirExpr::Var(name.clone())), "type".to_string()),
+                                    )?;
+                                    let type_is_buffer = HirExpr::Conditional(
+                                        Box::new(has_key("type")),
+                                        Box::new(HirExpr::BinOp(
+                                            BinOp::EqEqEq,
+                                            Box::new(type_text),
+                                            Box::new(HirExpr::Lit(HirLit::Str("Buffer".to_string()))),
+                                        )),
+                                        Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                                        HirType::Bool,
+                                    );
+                                    let is_wrapper = HirExpr::Conditional(
+                                        Box::new(has_key("data")),
+                                        Box::new(type_is_buffer),
+                                        Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                                        HirType::Bool,
+                                    );
+                                    let wrapper_data = self.coerce_to_declared(
+                                        &HirType::Array(Box::new(HirType::F64)),
+                                        HirExpr::JsonGet(Box::new(HirExpr::Var(name.clone())), "data".to_string()),
+                                    )?;
+                                    let invalid = HirExpr::Conditional(
+                                        Box::new(is_wrapper),
+                                        Box::new(call("__thaw_bytes_from_array", vec![wrapper_data])),
                                         Box::new(invalid),
                                         HirType::Bytes,
                                     );

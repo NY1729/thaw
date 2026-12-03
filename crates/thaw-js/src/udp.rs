@@ -380,10 +380,15 @@ pub(crate) fn close(handle: u32) {
     });
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", windows)))]
 const IPV6_JOIN: libc::c_int = libc::IPV6_ADD_MEMBERSHIP;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", windows)))]
 const IPV6_LEAVE: libc::c_int = libc::IPV6_DROP_MEMBERSHIP;
+// ws2_32 IPV6_ADD_MEMBERSHIP / IPV6_DROP_MEMBERSHIP (= IPV6_JOIN_GROUP / IPV6_LEAVE_GROUP).
+#[cfg(windows)]
+const IPV6_JOIN: libc::c_int = 12;
+#[cfg(windows)]
+const IPV6_LEAVE: libc::c_int = 13;
 #[cfg(target_vendor = "apple")]
 const IPV6_JOIN: libc::c_int = libc::IPV6_JOIN_GROUP;
 #[cfg(target_vendor = "apple")]

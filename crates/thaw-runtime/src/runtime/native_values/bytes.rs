@@ -122,10 +122,20 @@ fn decode_string(text: &[u8], encoding: &str) -> Vec<u8> {
 struct ByteStore {
     data: *mut u8,
     len: usize,
-    /// Reserved for a pinned JS `ArrayBuffer` wrapper.
+    /// The owner's pin id of a store that a JS `ArrayBuffer` owns (`thaw_bytes_from_external`), else 0.
     js: u64,
-    _reserved: u64,
+    /// `STORE_DETACHED` / `STORE_TRACKED`.
+    flags: u64,
+    /// The `ArrayBuffer` view of this store, created once so `buf.buffer === buf.buffer`.
+    ab_view: *mut ByteView,
+    /// Every view of a tracked store, newest first (`ByteView::next`): `transfer()` detaches all of them.
+    views: *mut ByteView,
 }
+
+/// `ab.transfer()` moved the bytes out: every view of the store reads length 0.
+const STORE_DETACHED: u64 = 1;
+/// The store is an `ArrayBuffer` (or has exposed one): its views are linked in `ByteStore::views`.
+const STORE_TRACKED: u64 = 2;
 
 /// A view record. `len` is first so `[len]...` readers see the length; `tag` is
 /// `BYTE_VIEW_MAGIC | flags`, which tells a record from an `f64`-slot array (whose
@@ -136,6 +146,17 @@ struct ByteView {
     tag: u64,
     base: *mut u8,
     store: *mut ByteStore,
+    /// The next view of the same tracked store.
+    next: *mut ByteView,
+}
+
+/// Links `view` into its store's view list when the store is tracked.
+unsafe fn register_view(view: *mut ByteView) {
+    let store = unsafe { &mut *(*view).store };
+    if store.flags & STORE_TRACKED != 0 {
+        unsafe { (*view).next = store.views };
+        store.views = view;
+    }
 }
 
 const BYTE_VIEW_MAGIC: u64 = 0x7FF8_5EED_B17E_B100;
@@ -168,7 +189,7 @@ fn view_flags(view: &ByteView) -> u64 {
 }
 
 unsafe fn alloc_byte_owner(len: usize, flags: u64) -> *mut u8 {
-    let header = std::mem::size_of::<ByteView>() + std::mem::size_of::<ByteStore>();
+    let header = (std::mem::size_of::<ByteView>() + std::mem::size_of::<ByteStore>()).next_multiple_of(16);
     let Some(total) = header.checked_add(len) else {
         return std::ptr::null_mut();
     };
@@ -179,10 +200,18 @@ unsafe fn alloc_byte_owner(len: usize, flags: u64) -> *mut u8 {
     let view = block.cast::<ByteView>();
     let store = unsafe { block.add(std::mem::size_of::<ByteView>()) }.cast::<ByteStore>();
     let data = unsafe { block.add(header) };
+    let tracked = flags & BYTE_VIEW_ARRAY_BUFFER != 0;
     unsafe {
         data.write_bytes(0, len);
-        store.write(ByteStore { data, len, js: 0, _reserved: 0 });
-        view.write(ByteView { len, tag: BYTE_VIEW_MAGIC | flags, base: data, store });
+        store.write(ByteStore {
+            data,
+            len,
+            js: 0,
+            flags: if tracked { STORE_TRACKED } else { 0 },
+            ab_view: if tracked { view } else { std::ptr::null_mut() },
+            views: if tracked { view } else { std::ptr::null_mut() },
+        });
+        view.write(ByteView { len, tag: BYTE_VIEW_MAGIC | flags, base: data, store, next: std::ptr::null_mut() });
     }
     block
 }
@@ -200,7 +229,9 @@ unsafe fn new_byte_view(parent: *const u8, start: usize, len: usize) -> *mut u8 
             tag: parent.tag,
             base: parent.base.add(start),
             store: parent.store,
+            next: std::ptr::null_mut(),
         });
+        register_view(block.cast());
     }
     block
 }
@@ -645,19 +676,33 @@ pub unsafe extern "C" fn thaw_bytes_buffer(buffer: *const u8) -> *mut u8 {
     let Some(view) = (unsafe { buffer.as_ref() }) else {
         return std::ptr::null_mut();
     };
-    let store = unsafe { &*view.store };
+    let store = unsafe { &mut *view.store };
+    if !store.ab_view.is_null() {
+        return store.ab_view.cast();
+    }
     let block = thaw_arena::thaw_arena_alloc(std::mem::size_of::<ByteView>(), 8);
     if block.is_null() {
         return block;
     }
+    // The store now has an `ArrayBuffer`, so it can be transferred: track its views from here on (the view that
+    // exposed it first, then the `ArrayBuffer` itself).
+    let first = store.flags & STORE_TRACKED == 0;
+    store.flags |= STORE_TRACKED;
+    let detached = store.flags & STORE_DETACHED != 0;
     unsafe {
         block.cast::<ByteView>().write(ByteView {
-            len: store.len,
-            tag: BYTE_VIEW_MAGIC | BYTE_VIEW_ARRAY_BUFFER,
+            len: if detached { 0 } else { store.len },
+            tag: BYTE_VIEW_MAGIC | BYTE_VIEW_ARRAY_BUFFER | if detached { BYTE_VIEW_DETACHED } else { 0 },
             base: store.data,
             store: view.store,
+            next: std::ptr::null_mut(),
         });
+        if first {
+            register_view(buffer.cast_mut());
+        }
+        register_view(block.cast());
     }
+    store.ab_view = block.cast();
     block
 }
 
@@ -1151,6 +1196,60 @@ pub unsafe extern "C" fn thaw_bytes_equals(a: *const u8, b: *const u8) -> bool {
 }
 
 #[no_mangle]
+/// A view over a store the caller owns (a thaw-js `ArrayBuffer`), no copy: the store is `store_len` bytes at
+/// `store_data`, the view covers `len` bytes at `offset` in it, `kind` is 0 `Buffer`, 1 `ArrayBuffer` (the whole
+/// store), 2 `DataView`, 3 plain `Uint8Array`, and `js` is the owner's pin id (kept in `ByteStore::js`). Only the
+/// two records are allocated here; the caller keeps the memory alive until this record is reclaimed.
+///
+/// # Safety
+///
+/// `store_data` is valid for `store_len` bytes, and `offset + len <= store_len`, until the caller releases it.
+pub unsafe extern "C" fn thaw_bytes_from_external(
+    store_data: *mut u8,
+    store_len: usize,
+    offset: usize,
+    len: usize,
+    kind: u8,
+    js: u64,
+) -> *mut u8 {
+    if offset.checked_add(len).is_none_or(|end| end > store_len) {
+        return std::ptr::null_mut();
+    }
+    let header = std::mem::size_of::<ByteView>() + std::mem::size_of::<ByteStore>();
+    let block = thaw_arena::thaw_arena_alloc(header, 16);
+    if block.is_null() {
+        return block;
+    }
+    let (flags, view_len, view_offset) = match kind {
+        0 => (BYTE_VIEW_BUFFER, len, offset),
+        1 => (BYTE_VIEW_ARRAY_BUFFER, store_len, 0),
+        2 => (BYTE_VIEW_DATAVIEW, len, offset),
+        _ => (0, len, offset),
+    };
+    let view = block.cast::<ByteView>();
+    let store = unsafe { block.add(std::mem::size_of::<ByteView>()) }.cast::<ByteStore>();
+    let tracked = kind == 1;
+    unsafe {
+        store.write(ByteStore {
+            data: store_data,
+            len: store_len,
+            js,
+            flags: if tracked { STORE_TRACKED } else { 0 },
+            ab_view: if tracked { view } else { std::ptr::null_mut() },
+            views: if tracked { view } else { std::ptr::null_mut() },
+        });
+        view.write(ByteView {
+            len: view_len,
+            tag: BYTE_VIEW_MAGIC | flags,
+            base: store_data.add(view_offset),
+            store,
+            next: std::ptr::null_mut(),
+        });
+    }
+    block
+}
+
+#[no_mangle]
 /// `Buffer.alloc(size)` -- a zero-filled byte buffer of `size` bytes
 /// (clamped at 0; a fractional/negative size truncates like `Buffer`).
 pub extern "C" fn thaw_bytes_alloc(size: f64) -> *mut u8 {
@@ -1309,7 +1408,7 @@ fn dataview_range(len: usize, offset: f64, width: usize) -> Option<usize> {
 }
 
 #[no_mangle]
-/// Console / type-test support: `field` 2 is whether an `ArrayBuffer` is detached, `field` 0 is the inspect kind (`0` Buffer / `Uint8Array`, `1`
+/// Console / type-test support: `field` 2 is whether an `ArrayBuffer` is detached, `field` 3 the record's address, `field` 0 is the inspect kind (`0` Buffer / `Uint8Array`, `1`
 /// `ArrayBuffer`, `2` `DataView`), `field` 1 the view length.
 ///
 /// # Safety
@@ -1319,6 +1418,10 @@ pub unsafe extern "C" fn thaw_bytes_console_info(buffer: *const u8, field: f64) 
     let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else { return 0.0 };
     if field == 2.0 {
         return f64::from(u8::from(view.tag & BYTE_VIEW_DETACHED != 0));
+    }
+    // Field 3: the record's address, so `a === b` on two byte values is record identity (`buf.buffer === buf.buffer`).
+    if field == 3.0 {
+        return (view as *const ByteView as usize) as f64;
     }
     if field != 0.0 {
         return view.len as f64;
@@ -1412,8 +1515,19 @@ pub unsafe extern "C" fn thaw_arraybuffer_transfer(buffer: *mut u8, length: f64)
         let copied = size.min(source.len);
         target[..copied].copy_from_slice(unsafe { std::slice::from_raw_parts(source.base, copied) });
     }
+    // The bytes moved: every view of the store reads length 0, not just the one `transfer()` was called on.
     source.len = 0;
     source.tag |= BYTE_VIEW_DETACHED;
+    let store = unsafe { &mut *source.store };
+    store.flags |= STORE_DETACHED;
+    let mut view = store.views;
+    while !view.is_null() {
+        unsafe {
+            (*view).len = 0;
+            (*view).tag |= BYTE_VIEW_DETACHED;
+            view = (*view).next;
+        }
+    }
     output
 }
 

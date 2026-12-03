@@ -231,6 +231,19 @@ impl<'a> FnLowerer<'a> {
         let false_lit = || HirExpr::Lit(HirLit::Bool(false));
         match ty {
             HirType::Bool => Ok(value),
+            // `if (x--)`, `if (next())`: the number is tested for zero and for NaN, so a value with side effects
+            // must be evaluated once (it used to be cloned three times into the test).
+            HirType::F64 if !matches!(value, HirExpr::Var(_) | HirExpr::Lit(_)) => {
+                let param = "__thaw_truthy_number".to_string();
+                let inner = self.truthiness_expr(HirExpr::Var(param.clone()), ty)?;
+                let adapter = HirExpr::Lambda(
+                    Vec::new(),
+                    vec![HirParam { name: param, ty: HirType::F64 }],
+                    HirType::Bool,
+                    Box::new(HirExpr::Block(vec![HirStmt::Return(Some(inner))])),
+                );
+                Ok(HirExpr::Call(Box::new(adapter), vec![value]))
+            }
             HirType::F64 => {
                 let is_zero = HirExpr::BinOp(
                     BinOp::EqEqEq,
@@ -2029,6 +2042,17 @@ impl<'a> FnLowerer<'a> {
     /// Shared by ordinary strict operators and switch case tests. Both source
     /// operands are bound before any kind dispatch, including a static false.
     fn lower_strict_equality(&mut self, lhs: HirExpr, rhs: HirExpr) -> Result<HirExpr, String> {
+        // Two native byte values are the same object when they are the same view record
+        // (`buf.buffer` returns one `ArrayBuffer` record per store); their array handles are fresh per read.
+        if self.infer_expr_type_inner(&lhs)?.is_bytes() && self.infer_expr_type_inner(&rhs)?.is_bytes() {
+            let identity = |value: HirExpr| {
+                HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
+                    vec![value, HirExpr::Lit(HirLit::F64(3.0))],
+                )
+            };
+            return Ok(HirExpr::BinOp(BinOp::EqEqEq, Box::new(identity(lhs)), Box::new(identity(rhs))));
+        }
         let lhs_type = self.infer_expr_type(&lhs)?;
         let rhs_type = self.infer_expr_type(&rhs)?;
         // A caught Error keeps the framed text pointer of the thrown value. When the caught

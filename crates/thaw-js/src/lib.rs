@@ -95,6 +95,7 @@ pub mod scan_names;
 mod shared_globals;
 mod strict;
 mod symbol_table;
+mod sys;
 mod sysio;
 mod temporal;
 mod tls;
@@ -3519,6 +3520,21 @@ impl Interp {
                 return self.set_array_entry(o, i, e, value, strict);
             }
         }
+        // an absent element of an array whose prototype is a Proxy: the write reaches the proxy's `set` trap
+        if let Some(i) = array_index(key) {
+            let proxy_proto = o
+                .proto
+                .borrow()
+                .clone()
+                .filter(|p| matches!(&*p.kind.borrow(), Kind::Proxy(_)));
+            if let Some(p) = proxy_proto {
+                let absent = matches!(&*o.kind.borrow(), Kind::Array(items) if array_elem(o, items, i).is_none());
+                if absent {
+                    self.proxy_set_chain(&p, key, &value, target, strict)?;
+                    return Ok(());
+                }
+            }
+        }
         // set when a new array length is not a uint32 (a RangeError below)
         let mut bad_len = false;
         let refused = {
@@ -3886,10 +3902,19 @@ impl Interp {
             frame.declare("%newtarget", new_target.unwrap_or(Value::Undefined), false);
         }
         if !def.arrow {
-            let this = if !frame.strict.get() && matches!(this, Value::Undefined | Value::Null) {
-                Value::Object(self.global_object.clone())
-            } else {
+            let this = if frame.strict.get() {
                 this.clone()
+            } else {
+                match this {
+                    Value::Undefined | Value::Null => Value::Object(self.global_object.clone()),
+                    // a sloppy function sees a primitive `this` as its wrapper object
+                    Value::Str(_) | Value::Number(_) | Value::Bool(_) | Value::BigInt(_)
+                        if def.uses_this =>
+                    {
+                        Value::Object(self.box_primitive(this.clone()))
+                    }
+                    _ => this.clone(),
+                }
             };
             if def.uses_this {
                 frame.set_this(this);
@@ -4074,7 +4099,30 @@ impl Interp {
         // new.target reaches only closures (a host callback has no new.target of its own)
         self.rt.pending_nt = (!is_hostcb).then(|| new_target.clone());
         let result = if is_class {
-            self.init_instance(f, &this, args)
+            let super_calls = self.rt.super_calls;
+            let explicit_derived = matches!(&ctor_def, Some(d) if d.class.as_ref().is_some_and(|c| c.derived && c.explicit_ctor));
+            let r = self.init_instance(f, &this, args);
+            // a derived constructor that returns no object without ever calling super() leaves `this` uninitialised
+            if explicit_derived
+                && matches!(&r, Ok(v) if !matches!(v, Value::Object(_) | Value::Undefined))
+            {
+                self.rt.pending_nt = None;
+                return self.throw_error(
+                    "TypeError",
+                    "Derived constructors may only return object or undefined",
+                );
+            }
+            if explicit_derived
+                && matches!(&r, Ok(v) if !matches!(v, Value::Object(_)))
+                && self.rt.super_calls == super_calls
+            {
+                self.rt.pending_nt = None;
+                return self.throw_error(
+                    "ReferenceError",
+                    "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+                );
+            }
+            r
         } else {
             self.call(f, &this, args)
         };
@@ -4831,6 +4879,21 @@ impl Interp {
     /// `script`: a top-level script, whose vars and functions are non-configurable globals; an
     /// indirect `eval` declares configurable ones.
     fn run_parsed(
+        &mut self,
+        source: &str,
+        parsed: Result<a::Module, String>,
+        script: bool,
+    ) -> R<Value> {
+        // a run that starts while another script is executing (a lazily evaluated prelude or loader, a nested
+        // `run_sloppy`) must give the running script its run id back: `(run_id, span)` keys the function cache, so a
+        // leaked id made the rest of that script create functions from the other script's cached definitions
+        let saved_run = self.run_id;
+        let r = self.run_parsed_inner(source, parsed, script);
+        self.run_id = saved_run;
+        r
+    }
+
+    fn run_parsed_inner(
         &mut self,
         source: &str,
         parsed: Result<a::Module, String>,
@@ -5593,11 +5656,18 @@ impl Interp {
         });
         let Some(lo) = first else { return };
         let key = (self.run_id, lo);
-        let names = match self.tdz_names.get(&key) {
+        // the `using` lowering's declarations take their spans from a template text: they must not share a cache entry
+        let synthetic = stmts.iter().any(|s| {
+            matches!(s, a::Stmt::Decl(a::Decl::Var(v))
+                if matches!(v.decls.first().map(|d| &d.name), Some(a::Pat::Ident(i)) if i.id.sym.starts_with("__thaw_us_")))
+        });
+        let names = match self.tdz_names.get(&key).filter(|_| !synthetic) {
             Some(n) => n.clone(),
             None => {
                 let n: Rc<[Rc<str>]> = lexical_names(stmts).into();
-                self.tdz_names.insert(key, n.clone());
+                if !synthetic {
+                    self.tdz_names.insert(key, n.clone());
+                }
                 n
             }
         };
@@ -6579,9 +6649,15 @@ impl Interp {
                     self.require_object_coercible(&obj)?;
                     if let Value::Object(o) = obj {
                         let deleted = crate::reflect::delete_own(self, &o, &key)?;
-                        // a proxy's refused delete has its own message (a ceiling): not reported here
-                        if !deleted && !matches!(&*o.kind.borrow(), Kind::Proxy(_)) {
-                            self.refuse_delete(scope.strict.get(), &o, &key)?;
+                        if !deleted {
+                            if !matches!(&*o.kind.borrow(), Kind::Proxy(_)) {
+                                self.refuse_delete(scope.strict.get(), &o, &key)?;
+                            } else if scope.strict.get() {
+                                return self.throw_error(
+                                    "TypeError",
+                                    &format!("'deleteProperty' on proxy: trap returned falsish for property '{}'", &*key),
+                                );
+                            }
                         }
                         return Ok(Value::Bool(deleted));
                     }
@@ -7206,14 +7282,23 @@ impl Interp {
     pub(crate) fn set_index(&mut self, obj: &Value, i: usize, value: Value, strict: bool) -> R<()> {
         if let Value::Object(o) = obj {
             if !o.frozen.get() && o.ext.get() == 0 && !o.len_ro.get() {
+                // an absent element of an array under a Proxy prototype is written through its `set` trap
+                let proxy_proto = o
+                    .proto
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| matches!(&*p.kind.borrow(), Kind::Proxy(_)));
                 if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
                     // a hole may be a side-table element (an accessor): the generic path decides
-                    if i < items.len() && (!o.is_exotic() || !matches!(items[i], Value::Hole)) {
+                    if i < items.len()
+                        && (!o.is_exotic() || !matches!(items[i], Value::Hole))
+                        && (!proxy_proto || !matches!(items[i], Value::Hole))
+                    {
                         items[i] = value;
                         return Ok(());
                     }
                     // an exotic array takes its appends through `set_impl` (its tail may hold sparse entries)
-                    if i == items.len() && !o.is_exotic() {
+                    if i == items.len() && !o.is_exotic() && !proxy_proto {
                         let cap = items.capacity();
                         items.push(value);
                         grow_slots(o, std::mem::size_of::<Value>(), cap, items.capacity());

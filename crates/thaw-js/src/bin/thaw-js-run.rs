@@ -1,5 +1,9 @@
 //! `thaw-js-run <bundle.js> <path> [args-json]`: load a registry bundle on thaw-js, call
 //! `path` with a JSON array of arguments and print the JSON result (or `ERROR: ...`).
+#[cfg(windows)]
+#[path = "../win_link_stubs.rs"]
+mod win_link_stubs;
+
 use thaw_js::host::{Native, Package};
 
 fn main() {

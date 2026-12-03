@@ -274,7 +274,6 @@ thaw_json_brand_handle_placeholder
 thaw_json_brand_wrapper
 thaw_json_brand_wrapper_if
 thaw_json_buffer_inspect
-thaw_json_buffer_sync
 thaw_json_bytes_record
 thaw_json_callback_error
 thaw_json_callback_error_tuple
@@ -318,6 +317,7 @@ thaw_json_is_array
 thaw_json_is_bigint
 thaw_json_is_buffer
 thaw_json_is_buffer_shape
+thaw_json_is_bytes
 thaw_json_is_date_shape
 thaw_json_is_error_instance
 thaw_json_is_host_arraybuffer
@@ -370,6 +370,7 @@ thaw_json_own_keys
 thaw_json_parse
 thaw_json_parse_error_property
 thaw_json_property_is_enumerable
+thaw_json_prototype_unrecorded
 thaw_json_receiver_bigint
 thaw_json_receiver_bigint_decimal
 thaw_json_receiver_bool

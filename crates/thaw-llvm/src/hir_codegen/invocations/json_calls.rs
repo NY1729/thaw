@@ -115,6 +115,10 @@ impl<'ctx> HirCompiler<'ctx> {
                 let json = self.compile_expr(json)?;
                 return self.compile_json_as_bigint(json);
             }
+            "__thaw_json_prototype_unrecorded" => {
+                return self.compile_single_arg_call(
+                    "thaw_json_prototype_unrecorded", args, "JSON prototype probe");
+            }
             "__thaw_json_borrowed_handle_id" => {
                 return self.compile_single_arg_call(
                     "thaw_json_borrowed_handle_id", args, "borrowed JSON handle");
@@ -259,6 +263,28 @@ impl<'ctx> HirCompiler<'ctx> {
                 return self
                     .builder
                     .build_int_compare(inkwell::IntPredicate::NE, u8_val, zero, "json_is_primitive_operand")
+                    .map(Into::into)
+                    .map_err(|error| error.to_string());
+            }
+            "__thaw_json_is_bytes" => {
+                let [value] = args else {
+                    return Err("__thaw_json_is_bytes expects one argument".into());
+                };
+                let value = self.compile_expr(value)?;
+                let function = self.module.get_function("thaw_json_is_bytes").unwrap();
+                let call = self
+                    .builder
+                    .build_call(function, &[value.into()], "json_is_bytes_u8")
+                    .map_err(|error| error.to_string())?;
+                let u8_val = call
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_is_bytes did not return a value")?
+                    .into_int_value();
+                let zero = self.context.i8_type().const_int(0, false);
+                return self
+                    .builder
+                    .build_int_compare(inkwell::IntPredicate::NE, u8_val, zero, "json_is_bytes")
                     .map(Into::into)
                     .map_err(|error| error.to_string());
             }
@@ -972,24 +998,6 @@ impl<'ctx> HirCompiler<'ctx> {
                     .try_as_basic_value()
                     .basic()
                     .ok_or("thaw_json_array_assign returned no value".into());
-            }
-            "__thaw_json_buffer_sync" => {
-                let [target, source] = args else {
-                    return Err("buffer write-back expects two operands".into());
-                };
-                let target = self.compile_expr(target)?;
-                let source = self.compile_expr(source)?;
-                return self
-                    .builder
-                    .build_call(
-                        self.module.get_function("thaw_json_buffer_sync").unwrap(),
-                        &[target.into(), source.into()],
-                        "json_buffer_sync",
-                    )
-                    .map_err(|error| error.to_string())?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or("thaw_json_buffer_sync returned no value".into());
             }
             "__thaw_json_array_slice" => {
                 let [value, start] = args else {

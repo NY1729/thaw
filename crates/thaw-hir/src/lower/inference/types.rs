@@ -1961,6 +1961,7 @@ impl<'a> FnLowerer<'a> {
                         return Ok(HirType::Str);
                     }
                     "@@thaw_published_exception_text"
+                    | "@@thaw_trusted_exception_text"
                     | "@@thaw_rethrow_pending_exception"
                     | "@@thaw_snapshot_caught_exception" => return Ok(HirType::Str),
                     "__thaw_pending_exception_native_text" => return Ok(HirType::Str),
@@ -2696,14 +2697,6 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::Json, source, "array write-back source")?;
                         return Ok(HirType::Json);
                     }
-                    "__thaw_json_buffer_sync" => {
-                        let [target, source] = args.as_slice() else {
-                            return Err("buffer write-back expects two operands".into());
-                        };
-                        self.expect_type(&HirType::Json, target, "buffer write-back target")?;
-                        self.expect_type(&HirType::Json, source, "buffer write-back source")?;
-                        return Ok(HirType::Json);
-                    }
                     "__thaw_json_array_slice" => {
                         let [value, start] = args.as_slice() else {
                             return Err("dynamic array rest expects two operands".into());
@@ -2857,6 +2850,13 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::JsValue, projected, "live owner handle")?;
                         return self.infer_expr_type_inner(original);
                     }
+                    "__thaw_json_prototype_unrecorded" => {
+                        let [value] = args.as_slice() else {
+                            return Err("JSON prototype probe expects one operand".into());
+                        };
+                        self.expect_type(&HirType::Json, value, "JSON prototype probe")?;
+                        return Ok(HirType::I64);
+                    }
                     "__thaw_json_borrowed_handle_id" => {
                         let [value] = args.as_slice() else {
                             return Err("borrowed JSON handle probe expects one operand".into());
@@ -2890,7 +2890,7 @@ impl<'a> FnLowerer<'a> {
                         return Ok(HirType::BigInt);
                     }
                     "__thaw_json_is_date_shape" => return Ok(HirType::Bool),
-                    "__thaw_json_is_buffer_shape" | "__thaw_json_is_bigint" | "__thaw_json_is_live_iterable" | "__thaw_json_is_native_iterator" | "__thaw_json_is_not_iterable"
+                    "__thaw_json_is_buffer_shape" | "__thaw_json_is_bytes" | "__thaw_json_is_bigint" | "__thaw_json_is_live_iterable" | "__thaw_json_is_native_iterator" | "__thaw_json_is_not_iterable"
                     | "__thaw_json_is_primitive_operand" => return Ok(HirType::Bool),
                     "__thaw_is_unset_number" | "__thaw_live_add_guard" => return Ok(HirType::Bool),
                     "__thaw_native_subclass_mark" => {
@@ -3338,7 +3338,7 @@ impl<'a> FnLowerer<'a> {
             | HirExpr::PromiseAllSettledArray(_, element) => Ok(HirType::Promise(Box::new(
                 HirType::Array(Box::new(promise_settled_result_type(element.clone()))),
             ))),
-            HirExpr::PromiseNew(_, resolved, _, _) | HirExpr::PromiseNewMixed(_, resolved, _) => {
+            HirExpr::PromiseNew(_, resolved, _, _) | HirExpr::PromiseNewMixed(_, resolved, _, _) => {
                 Ok(HirType::Promise(Box::new(resolved.clone())))
             }
             HirExpr::PromiseThen(_, _, _, output, _, _) => {

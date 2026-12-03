@@ -6316,6 +6316,61 @@ fn a_back_edge_behind_a_method_is_reached_and_an_unrolled_layout_finds_its_key()
 }
 
 #[test]
+fn an_unrolled_copy_of_a_recursive_layout_folds_back_and_hashes_like_the_back_edge() {
+    let key = crate::new_recursive_key("Fold");
+    let method = |ret: HirType| ("fold_next".to_string(), HirType::Function(vec![HirType::F64], Box::new(ret)));
+    let layout = HirType::Object(vec![method(HirType::Recursive(key.clone())), ("fold_n".to_string(), HirType::F64)]);
+    crate::register_recursive_layout(&key, layout.clone());
+    let unrolled = HirType::Object(vec![method(layout.clone()), ("fold_n".to_string(), HirType::F64)]);
+    assert_eq!(crate::recursive_key_for_unrolled(&layout), Some(key.clone()));
+    assert_eq!(crate::recursive_key_for_unrolled(&unrolled), Some(key.clone()));
+    // A class instance keeps its own layout.
+    let class = HirType::Object(vec![("__thaw_class_identity_\u{1e}K".to_string(), HirType::Bool)]);
+    assert_eq!(crate::recursive_key_for_unrolled(&class), None);
+    // The token of a holder is the same whether it holds the layout inline or as its back-edge.
+    let inline = [("holder".to_string(), unrolled)];
+    let folded = [("holder".to_string(), HirType::Recursive(key))];
+    assert_eq!(crate::native_object_layout_token(&inline), crate::native_object_layout_token(&folded));
+}
+
+#[test]
+fn folding_unrolled_layouts_keeps_the_token_and_shrinks_the_type() {
+    let key = crate::new_recursive_key("Shrink");
+    let method = |ret: HirType| ("shrink_next".to_string(), HirType::Function(vec![HirType::F64], Box::new(ret)));
+    let layout = HirType::Object(vec![method(HirType::Recursive(key.clone())), ("shrink_n".to_string(), HirType::F64)]);
+    crate::register_recursive_layout(&key, layout.clone());
+    let deep = HirType::Object(vec![method(HirType::Object(vec![method(layout.clone()), ("shrink_n".to_string(), HirType::F64)])), ("shrink_n".to_string(), HirType::F64)]);
+    let mut folded = deep.clone();
+    crate::fold_unrolled_layouts(&mut folded);
+    assert!(format!("{folded:?}").len() < format!("{deep:?}").len());
+    let (HirType::Object(a), HirType::Object(b)) = (&deep, &folded) else { unreachable!() };
+    assert_eq!(crate::native_object_layout_token(a), crate::native_object_layout_token(b));
+}
+
+#[test]
+fn a_native_layout_token_is_a_field_wise_prefix_that_tells_types_apart() {
+    let one = vec![("a".to_string(), HirType::F64)];
+    let two = vec![("a".to_string(), HirType::F64), ("b".to_string(), HirType::Str)];
+    let other = vec![("a".to_string(), HirType::Str), ("b".to_string(), HirType::Str)];
+    let (short, long, different) = (
+        crate::native_object_layout_token(&one),
+        crate::native_object_layout_token(&two),
+        crate::native_object_layout_token(&other),
+    );
+    // A complete expected layout is a byte prefix of a wider allocation's layout ...
+    assert!(long.starts_with(&short));
+    // ... only when the preceding field name and type match, and the token is stable.
+    assert!(!different.starts_with(&short));
+    assert_eq!(long, crate::native_object_layout_token(&two));
+    // A huge unrolled type still gives a short token.
+    let mut nested = HirType::F64;
+    for _ in 0..8 {
+        nested = HirType::Object(vec![("x".to_string(), nested.clone()), ("y".to_string(), nested)]);
+    }
+    assert!(crate::native_object_layout_token(&[("n".to_string(), nested)]).len() < 200);
+}
+
+#[test]
 fn a_const_captured_by_a_wrapped_callback_in_its_own_initializer_lowers() {
     let program = lower(
         r#"

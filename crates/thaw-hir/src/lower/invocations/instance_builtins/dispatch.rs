@@ -423,8 +423,7 @@ impl<'a> FnLowerer<'a> {
 
     /// The typed `Buffer` lowering of `name(..args)` on the Buffer-shaped `any` binding
     /// `json_name`: the wrapper's bytes are copied into a `Bytes` local, the method runs on that
-    /// local, and a mutator (`mutates`) writes the bytes back into the wrapper's `data`
-    /// (`__thaw_json_buffer_sync`). The result is `Json`.
+    /// local that aliases the `Bytes` value, so a mutator already writes through. The result is `Json`.
     fn buffer_aware_json_call(
         &mut self,
         json_name: &str,
@@ -437,10 +436,8 @@ impl<'a> FnLowerer<'a> {
         self.next_binding += 1;
         let bytes_name = format!("__thaw_buffer_recv_{id}");
         let result_name = format!("__thaw_buffer_result_{id}");
-        let written_name = format!("__thaw_buffer_written_{id}");
         self.scope.insert(bytes_name.clone(), HirType::Bytes);
         self.scope.insert(result_name.clone(), HirType::Json);
-        self.scope.insert(written_name.clone(), HirType::Json);
         let member = swc_ecma_ast::MemberExpr {
             span,
             obj: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(bytes_name.clone().into(), span))),
@@ -486,12 +483,7 @@ impl<'a> FnLowerer<'a> {
         } else {
             self.coerce_to_declared(&HirType::Json, typed)?
         };
-        let mut bindings = vec![(bytes_name.clone(), HirType::Bytes, bytes), (result_name.clone(), HirType::Json, result)];
-        if mutates {
-            let written = self.coerce_to_declared(&HirType::Json, HirExpr::Var(bytes_name))?;
-            let sync = HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_buffer_sync".into())), vec![json, written]);
-            bindings.push((written_name, HirType::Json, sync));
-        }
+        let bindings = vec![(bytes_name.clone(), HirType::Bytes, bytes), (result_name.clone(), HirType::Json, result)];
         self.wrap_call_argument_bindings(HirExpr::Var(result_name), &bindings)
     }
 
@@ -550,7 +542,7 @@ impl<'a> FnLowerer<'a> {
             Err(_) => return Ok(fallback),
         };
         let shape = HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_json_is_buffer_shape".into())),
+            Box::new(HirExpr::Var("__thaw_json_is_bytes".into())),
             vec![HirExpr::Var(json_name.to_string())],
         );
         Ok(HirExpr::Conditional(Box::new(shape), Box::new(buffer), Box::new(fallback), result_type))
@@ -1125,6 +1117,8 @@ impl<'a> FnLowerer<'a> {
 fn buffer_method_mutates(name: &str) -> Option<bool> {
     match name {
         "fill" | "set" | "copy" | "reverse" | "sort" | "copyWithin" | "swap16" | "swap32" | "swap64" => Some(true),
+        // `ArrayBuffer.prototype` methods on an `ArrayBuffer` held in `any`.
+        "slice" | "transfer" | "transferToFixedLength" => Some(false),
         _ if name.starts_with("write") => Some(true),
         // `DataView.prototype.get*` / `set*` on a `DataView` held in `any`.
         _ => FnLowerer::dataview_accessor(name).map(|(_, _, write)| write),

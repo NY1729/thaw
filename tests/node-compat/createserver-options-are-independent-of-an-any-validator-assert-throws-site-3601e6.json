@@ -1,0 +1,5 @@
+{
+  "name": "createServer options are independent of an any-validator assert.throws site",
+  "expect": "matched",
+  "source": "import assert from 'assert';\nimport { createServer } from 'http';\n\nfunction expects(validator: any): void {\n  assert.throws(() => { throw new Error('x'); }, validator);\n}\n\nfunction show(label: string, timeouts: number[]): void {\n  console.log(label, timeouts[0], timeouts[1]);\n}\n\nfunction main() {\n  expects({ message: 'x' });\n  const a = createServer({ headersTimeout: 10000, requestTimeout: 20000 });\n  show('both', [a.headersTimeout, a.requestTimeout]);\n  const b = createServer({ requestTimeout: 100000 });\n  show('request only', [b.headersTimeout, b.requestTimeout]);\n  const c = createServer({ requestTimeout: 20000 });\n  show('request shorthand cap', [c.headersTimeout, c.requestTimeout]);\n  const d = createServer();\n  show('defaults', [d.headersTimeout, d.requestTimeout]);\n  assert.throws(() => {\n    createServer({ headersTimeout: 10000, requestTimeout: 20000 });\n    throw new Error('after create');\n  }, { message: 'after create' });\n  console.log('done');\n}\n"
+}

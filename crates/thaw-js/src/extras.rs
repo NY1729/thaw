@@ -113,23 +113,55 @@ pub(crate) const EXTRAS: &str = r#"
     for (var k = 0; k < n; k++) c.push(k === at ? value : o[k]);
     return c;
   });
-  // ponytail: no subclass `this` constructor; always a plain Array.
-  def(Array, 'fromAsync', async function fromAsync(items, mapfn, thisArg) {
-    if (mapfn !== undefined && typeof mapfn !== 'function') throw new TypeError(String(mapfn) + ' is not a function');
-    if (items == null) throw new TypeError('Array.fromAsync requires an iterable or array-like object');
-    var out = [], i = 0, v;
-    if (items[Symbol.asyncIterator] != null || items[Symbol.iterator] != null) {
-      for await (v of items) {
-        out.push(mapfn ? await mapfn.call(thisArg, v, i) : v);
-        i++;
+  // Array.fromAsync (ES2026): a plain function (so its [[Prototype]] is Function.prototype) returning the promise of the
+  // async body, which follows the spec's operation order; the intrinsic iterator symbols are captured here.
+  var SYM_ITER = Symbol.iterator, SYM_AITER = Symbol.asyncIterator;
+  function isCtor(f) { if (typeof f !== 'function') return false; try { Reflect.construct(Object, [], f); return true; } catch (e) { return false; } }
+  // Set(A, 'length', n, true): prelude code assigns silently, so the failure is raised here
+  function setLength(A, n) { if (!Reflect.set(A, 'length', n)) throw new TypeError("Cannot assign to read only property 'length' of object"); }
+  function getMethod(o, key) { var f = o[key]; if (f === undefined || f === null) return undefined; if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function'); return f; }
+  def(Array, 'fromAsync', function fromAsync(asyncItems) {
+    'use strict';
+    var C = this, mapfn = arguments[1], thisArg = arguments[2];
+    return (async function () {
+      'use strict';
+      var mapping = mapfn !== undefined;
+      if (mapping && typeof mapfn !== 'function') throw new TypeError(String(mapfn) + ' is not a function');
+      var am = getMethod(asyncItems, SYM_AITER), sm = am === undefined ? getMethod(asyncItems, SYM_ITER) : undefined;
+      var A, k = 0, define = function (i, v) { Object.defineProperty(A, i, { value: v, writable: true, enumerable: true, configurable: true }); };
+      if (am !== undefined || sm !== undefined) {
+        var sync = am === undefined;
+        A = isCtor(C) ? Reflect.construct(C, []) : [];
+        var iter = (sync ? sm : am).call(asyncItems);
+        if (Object(iter) !== iter) throw new TypeError('Result of the iterator method is not an object');
+        var next = iter.next;
+        var close = async function () {
+          try { var rf = iter.return; if (rf !== undefined && rf !== null) { var rr = rf.call(iter); if (!sync) await rr; } } catch (e) { }
+        };
+        for (;;) {
+          var r = sync ? next.call(iter) : await next.call(iter);
+          if (Object(r) !== r) throw new TypeError('Iterator result is not an object');
+          var done = !!r.done, v = r.value;
+          if (done) { setLength(A, k); return A; }
+          if (sync) { try { v = await v; } catch (e) { await close(); throw e; } }
+          try {
+            if (mapping) v = await mapfn.call(thisArg, v, k);
+            define(k, v);
+          } catch (e) { await close(); throw e; }
+          k++;
+        }
       }
-    } else {
-      for (var len = Math.trunc(Number(items.length)) || 0; i < len; i++) {
-        v = await items[i];
-        out.push(mapfn ? await mapfn.call(thisArg, v, i) : v);
+      var o = Object(asyncItems), n = +o.length;
+      var len = n !== n ? 0 : Math.min(Math.max(Math.trunc(n), 0), 9007199254740991);
+      A = isCtor(C) ? Reflect.construct(C, [len]) : new Array(len);
+      for (; k < len; k++) {
+        var kv = await o[k];
+        if (mapping) kv = await mapfn.call(thisArg, kv, k);
+        define(k, kv);
       }
-    }
-    return out;
+      setLength(A, len);
+      return A;
+    })();
   });
   var SP = String.prototype;
   def(SP, 'at', function (i) { i = Math.trunc(i) || 0; if (i < 0) i += this.length; return i >= 0 && i < this.length ? this[i] : undefined; });
@@ -1078,6 +1110,7 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     var pair = {
       get [key]() { return value; },
       set [key](v) {
+        'use strict';
         if (!isObj(this)) throw new TypeError('Iterator.prototype setter called on non-object');
         if (this === home) throw new TypeError("Cannot assign to read only property '" + String(key) + "' of object '[object Iterator]'");
         if (Object.getOwnPropertyDescriptor(this, key) === undefined) Object.defineProperty(this, key, { value: v, writable: true, enumerable: true, configurable: true });
@@ -1686,6 +1719,34 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     var ms = timeout === undefined ? Infinity : Number(timeout);
     if (ms !== ms) ms = Infinity;
     return __thaw_atomics_wait(ta, k, toInt(v), ms);
+  });
+  // Object.assign by the spec steps: ToObject target, [[OwnPropertyKeys]] / [[GetOwnProperty]] of every non-nullish source
+  // (proxy traps observed), Get, and a Set that throws when it fails (prelude assignments are silent, so Reflect.set).
+  var reflectOwnKeys = Reflect.ownKeys, reflectSet = Reflect.set, objectGopd = Object.getOwnPropertyDescriptor;
+  def(Object, 'assign', function assign(target, source) {
+    'use strict';
+    if (target === undefined || target === null) throw new TypeError('Cannot convert undefined or null to object');
+    var to = Object(target);
+    for (var i = 1; i < arguments.length; i++) {
+      var src = arguments[i];
+      // a Symbol is a primitive here (no wrapper object): it has no own keys
+      if (src === undefined || src === null || typeof src === 'symbol') continue;
+      var from = Object(src), keys = reflectOwnKeys(from);
+      for (var j = 0; j < keys.length; j++) {
+        var d = objectGopd(from, keys[j]);
+        if (d !== undefined && d.enumerable) {
+          if (!reflectSet(to, keys[j], from[keys[j]])) throw new TypeError("Cannot assign to read only property '" + String(keys[j]) + "' of object");
+        }
+      }
+    }
+    return to;
+  });
+  // Atomics.pause (ES2026): a spin-loop hint; the argument is undefined or an integral Number. Not in Node 22 (ledgered
+  // in tests/differential/KNOWN_NODE_DIVERGENCES.md).
+  def(Atomics, 'pause', function pause() {
+    'use strict';
+    var n = arguments[0];
+    if (n !== undefined && !(typeof n === 'number' && isFinite(n) && Math.trunc(n) === n)) throw new TypeError('Atomics.pause requires an integral Number or undefined');
   });
   // waitAsync: a queued waiter's promise settles from the loop (`__thaw_waitasync_dispatch`, fed by atomics.rs
   // poll_async), and a finite timeout is an unref'd timer, so a pending waitAsync alone keeps nothing alive (Node 22).
