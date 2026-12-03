@@ -792,6 +792,21 @@ fn this_str(it: &mut Interp, this: &Value, name: &str) -> R<JsStr> {
     it.tostr(this)
 }
 
+/// ECMAScript WhiteSpace and LineTerminator (Rust's `char::is_whitespace` has U+0085 but lacks U+FEFF).
+fn js_ws(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
 /// ToIntegerOrInfinity of a position argument, clamped to `0..=len` (`undefined` gives `default`).
 fn position_arg(it: &mut Interp, v: &Value, default: usize, len: usize) -> R<usize> {
     if matches!(v, Value::Undefined) {
@@ -3333,7 +3348,7 @@ impl Interp {
             self.set_native(o, "fromCharCode", |it, _, args| {
                 let units = args
                     .iter()
-                    .map(|v| it.tonum(v).map(|n| n as i64 as u16))
+                    .map(|v| it.tonum(v).map(|n| to_int32(n) as u16))
                     .collect::<R<Vec<u16>>>()?;
                 Ok(Value::Str(units_str(&units).into()))
             });
@@ -3350,7 +3365,7 @@ impl Interp {
         });
         self.set_native(&sp, "charAt", |it, this, args| {
             let s = this_str(it, this, "charAt")?;
-            let i = it.tonum(&arg(args, 0))?;
+            let i = to_integer_or_inf(it, &arg(args, 0))?;
             Ok(Value::Str(if i >= 0.0 && (i as usize) < s.len16() {
                 s.slice_units(i as usize, i as usize + 1).into()
             } else {
@@ -3359,7 +3374,7 @@ impl Interp {
         });
         self.set_native(&sp, "charCodeAt", |it, this, args| {
             let s = this_str(it, this, "charCodeAt")?;
-            let i = it.tonum(&arg(args, 0))?;
+            let i = to_integer_or_inf(it, &arg(args, 0))?;
             Ok(Value::Number(if i >= 0.0 {
                 s.unit_at(i as usize).map_or(f64::NAN, f64::from)
             } else {
@@ -3440,20 +3455,31 @@ impl Interp {
             ))
         });
         self.set_native(&sp, "trim", |it, this, _| {
-            Ok(Value::Str(this_str(it, this, "trim")?.trim().into()))
+            Ok(Value::Str(
+                this_str(it, this, "trim")?.trim_matches(js_ws).into(),
+            ))
         });
         self.set_native(&sp, "trimStart", |it, this, _| {
             Ok(Value::Str(
-                this_str(it, this, "trimStart")?.trim_start().into(),
+                this_str(it, this, "trimStart")?
+                    .trim_start_matches(js_ws)
+                    .into(),
             ))
         });
         self.set_native(&sp, "trimEnd", |it, this, _| {
-            Ok(Value::Str(this_str(it, this, "trimEnd")?.trim_end().into()))
+            Ok(Value::Str(
+                this_str(it, this, "trimEnd")?
+                    .trim_end_matches(js_ws)
+                    .into(),
+            ))
         });
         self.set_native(&sp, "repeat", |it, this, args| {
             let s = this_str(it, this, "repeat")?;
             let n = it.tonum(&arg(args, 0))?;
             let count = if n.is_nan() { 0.0 } else { n.trunc() };
+            if s.is_empty() && count >= 0.0 && count.is_finite() {
+                return Ok(Value::Str("".into()));
+            }
             if !(0.0..1e9).contains(&count) {
                 return it.throw_error(
                     "RangeError",

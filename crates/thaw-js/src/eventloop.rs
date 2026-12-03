@@ -3148,24 +3148,25 @@ const PROMISE_PRELUDE: &str = r#"
   def(P, 'allSettledKeyed', K.allSettledKeyed);
   var T = {
     try(callback, ...args) {
-      var C = this;
-      if (C === null || (typeof C !== 'object' && typeof C !== 'function')) throw new TypeError('Promise.try called on non-object');
-      var resolve, reject;
-      var promise = new C(function (a, b) {
-        if (resolve !== undefined || reject !== undefined) throw new TypeError('Promise executor has already been invoked with non-undefined arguments');
-        resolve = a; reject = b;
-      });
-      if (typeof resolve !== 'function' || typeof reject !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
-      try { resolve(Reflect.apply(callback, undefined, args)); } catch (e) { reject(e); }
-      return promise;
+      var cap = newCap(this, 'try');
+      try { cap.resolve(Reflect.apply(callback, undefined, args)); } catch (e) { cap.reject(e); }
+      return cap.promise;
     },
   };
   def(P, 'try', T.try);
-  def(P, 'withResolvers', function () {
-    var r = {};
-    r.promise = new P(function (a, b) { r.resolve = a; r.reject = b; });
-    return r;
-  });
+  // NewPromiseCapability(C): the executor may be called once, with callable resolvers
+  function newCap(C, name) {
+    if (typeof C !== 'function') throw new TypeError('Promise.' + name + ' called on a non-constructor');
+    var resolve, reject;
+    var promise = new C(function (a, b) {
+      if (resolve !== undefined || reject !== undefined) throw new TypeError('Promise executor has already been invoked with non-undefined arguments');
+      resolve = a; reject = b;
+    });
+    if (typeof resolve !== 'function' || typeof reject !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
+    return { promise: promise, resolve: resolve, reject: reject };
+  }
+  var WR = { withResolvers() { return newCap(this, 'withResolvers'); } };
+  def(P, 'withResolvers', WR.withResolvers);
 })();
 "#;
 

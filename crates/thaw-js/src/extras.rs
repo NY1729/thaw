@@ -335,31 +335,46 @@ pub(crate) const EXTRAS: &str = r#"
     for (var i = 0; i < names.length; i++) out[names[i]] = objectGetOwnPropertyDescriptor(o, names[i]);
     return out;
   });
-  def(String, 'raw', function (strings) {
-    var raw = strings.raw, out = '';
-    for (var i = 0; i < raw.length; i++) {
-      out += raw[i];
-      if (i + 1 < raw.length && i + 1 < arguments.length) out += String(arguments[i + 1]);
-    }
-    return out;
-  });
-  def(String, 'fromCodePoint', function () {
-    var out = '';
-    for (var i = 0; i < arguments.length; i++) {
-      var c = arguments[i];
-      if (c < 0 || c > 0x10ffff || c !== Math.floor(c)) throw new RangeError('Invalid code point ' + c);
-      if (c > 0xffff) { c -= 0x10000; out += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff)); }
-      else out += String.fromCharCode(c);
-    }
-    return out;
-  });
-  def(String.prototype, 'codePointAt', function (i) {
-    var c = this.charCodeAt(i);
-    if (c >= 0xd800 && c < 0xdc00 && i + 1 < this.length) {
-      var d = this.charCodeAt(i + 1);
+  var SR = {
+    raw(template, ...subs) {
+      if (template === undefined || template === null) throw new TypeError('Cannot convert undefined or null to object');
+      var raw = Object(template).raw;
+      if (raw === undefined || raw === null) throw new TypeError('Cannot convert undefined or null to object');
+      raw = Object(raw);
+      var n = +raw.length, out = '';
+      n = n !== n ? 0 : Math.min(Math.trunc(n), 9007199254740991);
+      for (var i = 0; i < n; i++) {
+        out += `${raw[i]}`;
+        if (i + 1 < n && i < subs.length) out += `${subs[i]}`;
+      }
+      return out;
+    },
+    fromCodePoint(...codes) {
+      var out = '';
+      for (var i = 0; i < codes.length; i++) {
+        var c = +codes[i];
+        if (c !== Math.trunc(c) || c < 0 || c > 0x10ffff) throw new RangeError('Invalid code point ' + String(codes[i]));
+        if (c > 0xffff) { c -= 0x10000; out += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff)); }
+        else out += String.fromCharCode(c);
+      }
+      return out;
+    },
+  };
+  def(String, 'raw', SR.raw);
+  def(String, 'fromCodePoint', SR.fromCodePoint);
+  var spCCA = String.prototype.charCodeAt;
+  def(String.prototype, 'codePointAt', function codePointAt(pos) {
+    'use strict';
+    if (this === undefined || this === null) throw new TypeError('String.prototype.codePointAt called on null or undefined');
+    var s = `${this}`, i = +pos;
+    i = i !== i ? 0 : Math.trunc(i);
+    if (i < 0 || i >= s.length) return undefined;
+    var c = spCCA.call(s, i);
+    if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
+      var d = spCCA.call(s, i + 1);
       if (d >= 0xdc00 && d < 0xe000) return (c - 0xd800) * 0x400 + (d - 0xdc00) + 0x10000;
     }
-    return c !== c ? undefined : c;
+    return c;
   });
   function b64error(msg) { return typeof DOMException === 'function' ? new DOMException(msg, 'InvalidCharacterError') : new Error(msg); }
   function missingArg(name) { var e = new TypeError('The "' + name + '" argument must be specified'); e.code = 'ERR_MISSING_ARGS'; return e; }
