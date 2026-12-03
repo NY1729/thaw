@@ -309,6 +309,8 @@ struct StorageGraph {
     class_types: Vec<HashMap<Symbol, Span>>,
     native_results: HashMap<(u32, u32), Span>,
     source_functions: HashMap<(u32, u32), (u32, u32)>,
+    /// Bindings of body-less (ambient/extern) function declarations: their types are fixed by the declaration.
+    extern_function_bindings: HashSet<(u32, u32)>,
     source_methods: HashMap<(u32, u32, Symbol, bool), (u32, u32)>,
     source_parents: HashMap<(u32, u32), (u32, u32)>,
     source_constructors: HashMap<(u32, u32), (u32, u32)>,
@@ -913,6 +915,7 @@ impl StorageGraph {
             }
             Decl::Fn(function) => {
                 self.bind(&function.ident);
+                if function.function.body.is_none() { self.extern_function_bindings.insert(storage_key(function.ident.span)); }
                 if function.function.body.is_some()
                     || ordinary_js_typed_symbol(function.ident.sym.as_ref()).is_some()
                         && function.function.type_params.as_ref().is_none_or(|params| params.params.is_empty())
@@ -1106,7 +1109,9 @@ impl Visit for StorageGraph {
         if let Some((binding, depth)) = self.lookup(identifier.sym.as_ref()) {
             self.link(identifier.span, binding);
             if let Some(&(function, local_depth)) = self.functions.last() {
-                if depth < local_depth {
+                // A closure that turns dynamic must not drag an extern function binding along: its type is
+                // fixed by the declaration, and the binding is shared by every other call site.
+                if depth < local_depth && !self.extern_function_bindings.contains(&storage_key(binding)) {
                     self.contain(function, binding);
                     self.captures.insert((storage_key(function), storage_key(binding)));
                     self.captures.insert((storage_key(binding), storage_key(function)));
