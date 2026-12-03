@@ -427,6 +427,22 @@ pub(crate) fn shared_bytes(shared: Rc<RefCell<Vec<u8>>>) -> Bytes {
     })
 }
 
+/// Whether `b` is a plain fixed-length store of this engine (not shared, not growable, not an alias): the
+/// kind whose memory can be handed to the compiled program as a view without a copy.
+pub(crate) fn bytes_is_plain_owned(b: &Bytes) -> bool {
+    b.sab.is_none()
+        && b.shared.is_none()
+        && b.max.is_none()
+        && b.external.borrow().is_none()
+        && !b.detached.get()
+}
+
+/// The address of the store's bytes and their length.
+pub(crate) fn bytes_raw(b: &Bytes) -> (*mut u8, usize) {
+    let mut v = b.cell.borrow_mut();
+    (v.as_mut_ptr(), v.len())
+}
+
 /// Detach a storage: its bytes are released (length 0) and it reports `detached`. Idempotent.
 /// A shared storage keeps its bytes (the engine owns them); only the flag changes.
 pub(crate) fn is_immutable(b: &Bytes) -> bool {
@@ -439,7 +455,10 @@ pub(crate) fn detach_bytes(b: &Bytes) {
         debug_assert!(false, "detach_bytes on a SharedArrayBuffer");
         return;
     }
-    if let Some(release) = b.external.borrow_mut().take() {
+    if crate::host::store_is_pinned(b) {
+        // The compiled program views these bytes: keep the memory (leak it) instead of freeing it under the view.
+        std::mem::forget(std::mem::take(&mut *b.cell.borrow_mut()));
+    } else if let Some(release) = b.external.borrow_mut().take() {
         // the Vec aliases the owner's memory: forget it, then let the owner unpin
         std::mem::forget(std::mem::take(&mut *b.cell.borrow_mut()));
         release();
