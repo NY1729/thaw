@@ -894,7 +894,9 @@ impl RequestContext {
         raw_headers: &[(String, String)],
         connection: *mut ConnectionState,
     ) -> Box<RequestContext> {
-        let headers = &merge_request_headers(raw_headers);
+        let join_duplicates = !connection.is_null()
+            && server_flag_option(unsafe { (*connection).server } as usize, "joinDuplicateHeaders");
+        let headers = &merge_request_headers_with(raw_headers, join_duplicates);
         let mut context = Box::new(RequestContext {
             connection,
             resumable: false,
@@ -3772,6 +3774,11 @@ fn parse_headers(request: &str) -> Vec<(String, String)> {
 /// Node's `request.headers`: lowercased names; a repeated name keeps its first value for the headers Node
 /// documents as discard-duplicates, joins `cookie` with `; `, and joins everything else with `, `.
 fn merge_request_headers(raw: &[(String, String)]) -> Vec<(String, String)> {
+    merge_request_headers_with(raw, false)
+}
+
+/// `join_duplicates` is the server's `joinDuplicateHeaders` option: the discard-duplicates headers are joined too.
+fn merge_request_headers_with(raw: &[(String, String)], join_duplicates: bool) -> Vec<(String, String)> {
     const DISCARD_DUPLICATES: &[&str] = &[
         "age",
         "authorization",
@@ -3796,7 +3803,7 @@ fn merge_request_headers(raw: &[(String, String)]) -> Vec<(String, String)> {
     for (name, value) in raw {
         let name = name.to_ascii_lowercase();
         match merged.iter_mut().find(|(key, _)| *key == name) {
-            Some(_) if DISCARD_DUPLICATES.contains(&name.as_str()) => {}
+            Some(_) if !join_duplicates && DISCARD_DUPLICATES.contains(&name.as_str()) => {}
             // `set-cookie` is the one header kept as an array; its entries are joined by `\n` here and split on read.
             Some((_, existing)) if name == "set-cookie" => {
                 existing.push('\n');
@@ -4862,6 +4869,14 @@ unsafe extern "C" fn server_ref(environment: *const c_void) -> *const c_void {
 /// The timeouts take effect now; every option is kept in `SERVER_OPTIONS` (keyed by `ServerState` address).
 // ponytail: options without behaviour yet (maxHeaderSize, noDelay, ...) are only retained here.
 static SERVER_OPTIONS: Mutex<Vec<(usize, String, f64)>> = Mutex::new(Vec::new());
+
+/// Whether `createServer({ name: true })` was given for the server whose state is at `state`.
+fn server_flag_option(state: usize, name: &str) -> bool {
+    SERVER_OPTIONS
+        .lock()
+        .map(|table| table.iter().rev().find(|(owner, key, _)| *owner == state && key == name).is_some_and(|(_, _, value)| *value != 0.0))
+        .unwrap_or(false)
+}
 
 unsafe extern "C" fn server_set_number_option(
     environment: *const c_void,
