@@ -3243,11 +3243,22 @@ impl WireOut {
                 },
                 _ => None,
             };
-            if let Some((store, off, len)) = external {
+            // An `ArrayBuffer` result is the whole store (`k` 1); a growable, shared, aliased or detached one stays a lease.
+            let external = external.map(|found| (found, 0)).or_else(|| match &v {
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::ArrayBuffer(data) if crate::typed::bytes_is_plain_owned(data) => {
+                        let len = crate::typed::bytes_raw(data).1;
+                        (len > 0).then(|| ((data.clone(), 0, len), 1))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            if let Some(((store, off, len), kind)) = external {
                 let (ptr, store_len) = crate::typed::bytes_raw(&store);
                 let pin = pin_store(&store);
                 self.nodes.push(format!(
-                    "{{\"xj\":{{\"p\":{},\"sl\":{store_len},\"o\":{off},\"l\":{len},\"k\":0,\"pin\":{pin},\"u\":{}}}}}",
+                    "{{\"xj\":{{\"p\":{},\"sl\":{store_len},\"o\":{off},\"l\":{len},\"k\":{kind},\"pin\":{pin},\"u\":{}}}}}",
                     ptr as usize,
                     thaw_tjs_release_store as extern "C" fn(u64) as usize
                 ));
@@ -9345,11 +9356,21 @@ mod live_result_lease_tests {
     }
 
     #[test]
-    fn plain_wire_keeps_an_arraybuffer_a_live_lease() {
-        // node 22: await crypto.subtle.digest(...) is a live ArrayBuffer (byteLength, Buffer.from(lease))
+    fn plain_wire_emits_a_fixed_arraybuffer_as_a_store_reference_and_keeps_a_growable_one_live() {
+        // a fixed plain ArrayBuffer crosses as an `xj` node of kind 1 (the whole store); a growable one stays a live lease
         let mut it = Interp::new();
         let buf = object(&mut it, "new Uint8Array([1, 2]).buffer");
         let (token, out) = token_of(&mut it, &buf);
+        assert_eq!(token, "{\"r\":0}");
+        assert!(out.leases.is_empty(), "{:?}", out.nodes);
+        assert!(
+            out.nodes[0].starts_with("{\"xj\":") && out.nodes[0].contains("\"l\":2,\"k\":1"),
+            "{:?}",
+            out.nodes
+        );
+
+        let growable = object(&mut it, "new ArrayBuffer(2, { maxByteLength: 4 })");
+        let (token, out) = token_of(&mut it, &growable);
         assert_eq!(token, "{\"r\":0}");
         assert_eq!(out.leases.len(), 1, "{:?}", out.nodes);
         thaw_tjs_release_handle(out.leases[0] as i64);
