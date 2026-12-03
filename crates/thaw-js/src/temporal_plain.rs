@@ -348,11 +348,7 @@ pub(super) fn op(name: &str, a: &[String]) -> Option<Res<String>> {
                         .map(|d| dt_str(&d))
                 })?
             }
-            _ => {
-                return super::zoned::op(name, a)
-                    .map(|r| r.map(|v| v))
-                    .unwrap_or(Err(("", String::new())))
-            }
+            _ => return super::zoned::op(name, a).unwrap_or(Err(("", String::new()))),
         })
     })();
     match r {
