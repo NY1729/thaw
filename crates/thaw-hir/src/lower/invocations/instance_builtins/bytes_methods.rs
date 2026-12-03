@@ -616,20 +616,35 @@ impl<'a> FnLowerer<'a> {
         ) || (property.len() > 3 && (property.starts_with("get") || property.starts_with("set")) && property.as_bytes()[3].is_ascii_uppercase())
     }
 
+    /// `0` while the `any` value `receiver` is not a detached or out-of-bounds byte view; throws a `TypeError` otherwise.
+    fn any_bytes_view_check(receiver: &HirExpr) -> HirExpr {
+        let state = HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_bytes_unusable".into())), vec![receiver.clone()]);
+        HirExpr::Conditional(
+            Box::new(state),
+            Box::new(Self::bytes_type_error_throw()),
+            Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+            HirType::F64,
+        )
+    }
+
+    fn bytes_type_error_throw() -> HirExpr {
+        let message = ["\u{1}TypeError\u{1}", "Cannot perform this method on a detached or out-of-bounds view"]
+            .map(|text| HirExpr::Lit(HirLit::Str(text.to_string())))
+            .into_iter()
+            .reduce(|left, right| HirExpr::Call(Box::new(HirExpr::Var("__thaw_string_concat".into())), vec![left, right]))
+            .expect("non-empty message");
+        HirExpr::ThrowValue(Box::new(message), Box::new(HirExpr::Lit(HirLit::F64(0.0))))
+    }
+
     /// `0` while `view` is attached and in bounds; throws a `TypeError` otherwise (field 6 of `__thaw_bytes_kind`).
     fn bytes_view_check(view: &HirExpr) -> HirExpr {
         let state = HirExpr::Call(
             Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
             vec![view.clone(), HirExpr::Lit(HirLit::F64(6.0))],
         );
-        let message = ["\u{1}TypeError\u{1}", "Cannot perform this method on a detached or out-of-bounds view"]
-            .map(|text| HirExpr::Lit(HirLit::Str(text.to_string())))
-            .into_iter()
-            .reduce(|left, right| HirExpr::Call(Box::new(HirExpr::Var("__thaw_string_concat".into())), vec![left, right]))
-            .expect("non-empty message");
         HirExpr::Conditional(
             Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(state), Box::new(HirExpr::Lit(HirLit::F64(1.0))))),
-            Box::new(HirExpr::ThrowValue(Box::new(message), Box::new(HirExpr::Lit(HirLit::F64(0.0))))),
+            Box::new(Self::bytes_type_error_throw()),
             Box::new(HirExpr::Lit(HirLit::F64(0.0))),
             HirType::F64,
         )
