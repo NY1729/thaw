@@ -5,11 +5,31 @@ use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::raw::{c_char, c_void};
-use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thaw_arena::NativeStr as CStr;
+
+/// Descriptor of a socket for the runtime's fd watcher.
+// ponytail: Windows sockets have no fd yet (pseudo-fd table pending); -1 makes watch registration fail cleanly.
+#[cfg(unix)]
+fn sock_fd<T: std::os::unix::io::AsRawFd>(socket: &T) -> i32 {
+    socket.as_raw_fd()
+}
+#[cfg(windows)]
+fn sock_fd<T>(_socket: &T) -> i32 {
+    -1
+}
+
+/// Hands a stream's descriptor to a new owner (`None` where sockets are not fds).
+#[cfg(unix)]
+fn adopt_stream_fd(stream: TcpStream) -> Option<i32> {
+    Some(std::os::fd::IntoRawFd::into_raw_fd(stream))
+}
+#[cfg(windows)]
+fn adopt_stream_fd(_stream: TcpStream) -> Option<i32> {
+    None
+}
 
 #[cfg(test)]
 use thaw_runtime as _;
@@ -3380,7 +3400,7 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
     }));
     let watcher = unsafe {
         thaw_runtime_watch_fd(
-            (*connection).stream.as_ref().unwrap().as_raw_fd(),
+            sock_fd((*connection).stream.as_ref().unwrap()),
             THAW_FD_READABLE,
             connection_ready,
             connection.cast(),
@@ -4422,7 +4442,7 @@ fn rewatch_connection(connection: &mut ConnectionState, interests: u8) -> bool {
     if interests == 0 {
         return true;
     }
-    let Some(fd) = connection.stream.as_ref().map(TcpStream::as_raw_fd) else {
+    let Some(fd) = connection.stream.as_ref().map(sock_fd) else {
         finish_connection(connection);
         return false;
     };
@@ -4610,7 +4630,7 @@ unsafe fn listen_on(environment: *const c_void, host: &str, port: f64) -> *const
     if old_watcher != 0 {
         thaw_runtime_unwatch_fd(old_watcher);
     }
-    let fd = state.listener.lock().unwrap().as_ref().unwrap().as_raw_fd();
+    let fd = sock_fd(state.listener.lock().unwrap().as_ref().unwrap());
     let watcher = thaw_runtime_watch_fd(
         fd,
         THAW_FD_READABLE,
@@ -5133,7 +5153,10 @@ fn try_handover_upgrade(connection_ptr: *mut ConnectionState) -> Option<bool> {
         finish_connection(connection);
         return Some(false);
     };
-    let fd = std::os::fd::IntoRawFd::into_raw_fd(stream);
+    let Some(fd) = adopt_stream_fd(stream) else {
+        finish_connection(connection);
+        return Some(false);
+    };
     finish_connection(connection);
     request.connection = std::ptr::null_mut();
     // ponytail: the request record is leaked; the listener may keep it indefinitely.

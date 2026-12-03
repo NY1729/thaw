@@ -4,6 +4,11 @@
 //! `--installed` names the registry packages installed (the build reads them from the registry; none by default).
 //! `--addon` lists the bundle file stems of native-addon packages (the build's `native_addon`, which the bundle
 //! file does not say), scanned in addon mode. This crate builds thaw-js with the `intl` and `wasm` features.
+
+#[cfg(windows)]
+#[path = "../../../thaw-js/src/win_link_stubs.rs"]
+mod win_link_stubs;
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut installed = std::collections::HashSet::new();

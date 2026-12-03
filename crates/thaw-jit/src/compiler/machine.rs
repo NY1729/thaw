@@ -331,6 +331,7 @@ fn emit_compare(code: &mut Vec<u8>, left: u8, right: u8, operation: CompareOp) {
     code.extend_from_slice(&[0x0f, 0xb6, 0xc0, 0xf2, 0x0f, 0x2a, 0xc0 | (left << 3)]);
 }
 
+#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 struct Code {
     memory: *mut libc::c_void,
     mapped_size: usize,
@@ -338,15 +339,19 @@ struct Code {
     required_args: usize,
 }
 
+#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 unsafe impl Send for Code {}
+#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 unsafe impl Sync for Code {}
 
+#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 impl Drop for Code {
     fn drop(&mut self) {
         unsafe { libc::munmap(self.memory, self.mapped_size) };
     }
 }
 
+#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 fn page_size() -> usize {
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if size > 0 {
@@ -415,6 +420,7 @@ mod executable_mapping_tests {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 fn cache() -> &'static Mutex<HashMap<String, Code>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Code>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -435,6 +441,13 @@ fn global_namespace(symbol: &str) -> &str {
     label
 }
 
+/// No code is ever compiled off x86-64 unix, so nothing can be cached there.
+#[cfg(not(all(target_arch = "x86_64", target_family = "unix")))]
+fn cached(_symbol: &str) -> Option<(*mut libc::c_void, *const JitGlobals, usize)> {
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 /// Cache hit for an already-compiled symbol, skipping the parse. `required_args` is cached so the
 /// per-call argument check needs no program.
 fn cached(symbol: &str) -> Option<(*mut libc::c_void, *const JitGlobals, usize)> {

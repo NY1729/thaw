@@ -156,6 +156,7 @@ fn net_socket_exchanges_bytes_with_a_real_tcp_peer() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+#[cfg(unix)]
 #[test]
 fn net_socket_end_delivers_bytes_received_before_a_reset() {
     use std::io::{Read, Write};

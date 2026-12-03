@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+mod dl;
 #[path = "napi/version.rs"]
 mod napi_version;
 
@@ -249,7 +250,7 @@ fn record_process_default_uv_loop() {
         return;
     }
     type UvDefaultLoop = unsafe extern "C" fn() -> *mut c_void;
-    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"uv_default_loop".as_ptr()) };
+    let symbol = unsafe { crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_default_loop".as_ptr()) };
     if symbol.is_null() {
         return;
     }

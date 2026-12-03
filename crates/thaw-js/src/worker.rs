@@ -714,7 +714,43 @@ fn thread_cpu_micros() -> (u64, u64) {
         let micros = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
         (micros(ru.ru_utime), micros(ru.ru_stime))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn GetThreadTimes(
+                thread: isize,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+        }
+        let (mut creation, mut exit, mut kernel, mut user) = Default::default();
+        if unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } == 0
+        {
+            return (0, 0);
+        }
+        // FILETIME counts 100 ns ticks.
+        let micros = |t: FileTime| ((u64::from(t.high) << 32) | u64::from(t.low)) / 10;
+        (micros(user), micros(kernel))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
         unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };

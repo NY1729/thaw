@@ -2660,6 +2660,7 @@ module.exports = function() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+#[cfg(unix)]
 #[test]
 fn child_process_refused_or_invalid_credentials_fail_synchronously_like_node() {
     // Node 22 as a non-root user (measured 3 runs): spawn/exec/execFile with uid or gid 0 throw EPERM

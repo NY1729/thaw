@@ -399,6 +399,7 @@ fn fs_directory_handles_support_reads_callbacks_and_async_iteration() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+#[cfg(unix)]
 #[test]
 fn fs_links_and_permissions_use_host_filesystem_semantics() {
     use std::os::unix::fs::PermissionsExt;
@@ -452,6 +453,7 @@ fn fs_stats_and_utimes_use_host_timestamps_across_api_styles() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+#[cfg(unix)]
 #[test]
 fn fs_ownership_apis_use_host_uid_and_gid() {
     use std::os::unix::fs::MetadataExt;
@@ -933,6 +935,7 @@ fn fs_creation_apis_honor_requested_modes() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+#[cfg(unix)]
 #[test]
 fn fs_truncate_and_file_handle_sync_methods_work() {
     use std::os::unix::fs::PermissionsExt;

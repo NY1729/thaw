@@ -204,6 +204,15 @@ pub extern "C" fn thaw_temporal_with_fields(
 
 /// The wall clock as `(seconds, nanoseconds since the epoch)` from
 /// `CLOCK_REALTIME`, or the epoch on failure.
+#[cfg(windows)]
+fn realtime_now() -> (i64, i64) {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => (since.as_secs() as i64, i64::from(since.subsec_nanos())),
+        Err(_) => (0, 0),
+    }
+}
+
+#[cfg(not(windows))]
 fn realtime_now() -> (i64, i64) {
     let mut timespec = libc::timespec {
         tv_sec: 0,

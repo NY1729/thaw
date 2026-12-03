@@ -5180,6 +5180,7 @@ setTimeout(function () {{ console.log(logs.join(',')); }}, 300);"
 /// Node 22 (3 probe runs, non-root uid 1000): a credential the kernel refuses (uid 0 from a non-root caller) is a
 /// SYNCHRONOUS throw from spawn/exec/execFile/fork with code 'EPERM', syscall 'spawn', errno -1, message
 /// 'spawn EPERM'; the child never starts. spawnSync reports it on result.error instead.
+#[cfg(unix)]
 #[test]
 fn child_process_refused_credential_throws_synchronously_like_node() {
     // SAFETY: geteuid has no preconditions.
@@ -5210,6 +5211,7 @@ waitFor(function () {{ return logs.some(function (l) {{ return l.indexOf('exit:'
 
 /// Node 22: uid/gid equal to the caller's own ids start normally (setuid/setgid to self succeed for any user).
 /// uid -1 is a synchronous EINVAL (errno -22) in Node.
+#[cfg(unix)]
 #[test]
 fn child_process_own_credentials_start_and_minus_one_is_einval_like_node() {
     // SAFETY: getuid/getgid have no preconditions.
@@ -12691,6 +12693,7 @@ fn class_constructor_arguments_are_its_own() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_os_signal_from_outside_reaches_a_process_listener() {
     let pid = std::process::id() as i32;

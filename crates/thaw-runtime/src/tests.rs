@@ -2116,6 +2116,7 @@ fn timer_promise_is_driven_without_a_worker_thread() {
     unsafe { thaw_promise_destroy(promise) };
 }
 
+#[cfg(unix)]
 #[test]
 fn fd_readiness_resolves_and_resumes_a_subscriber() {
     let mut fds = [0; 2];
@@ -2148,6 +2149,7 @@ fn fd_readiness_resolves_and_resumes_a_subscriber() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn persistent_fd_watcher_dispatches_through_the_shared_event_loop() {
     extern "C" fn record_watcher(context: *mut u8, events: i16) {
@@ -2181,6 +2183,7 @@ fn persistent_fd_watcher_dispatches_through_the_shared_event_loop() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn timer_completes_while_a_persistent_watcher_is_idle() {
     extern "C" fn ignore_watcher(_context: *mut u8, _events: i16) {}
@@ -2204,6 +2207,7 @@ fn timer_completes_while_a_persistent_watcher_is_idle() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn timer_can_finish_while_an_fd_wait_remains_pending() {
     let mut fds = [0; 2];
@@ -2221,6 +2225,7 @@ fn timer_can_finish_while_an_fd_wait_remains_pending() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn dns_resolution_completes_through_the_fd_event_loop() {
     let (fd, result) = start_dns_resolution("localhost".to_string(), 80).unwrap();
@@ -2246,6 +2251,7 @@ fn dns_resolution_completes_through_the_fd_event_loop() {
     }
 }
 
+#[cfg(unix)]
 #[cfg(not(target_vendor = "apple"))]
 #[test]
 fn dns_completion_after_cancellation_does_not_raise_sigpipe() {
@@ -2277,6 +2283,7 @@ fn invalid_fd_wait_is_rejected() {
     unsafe { thaw_promise_destroy(promise) };
 }
 
+#[cfg(unix)]
 #[test]
 fn fd_wait_timeout_rejects_without_readiness() {
     let mut fds = [0; 2];
@@ -2493,6 +2500,7 @@ fn async_http_and_timer_share_the_event_loop() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn async_http_ready_response_cannot_complete_after_absolute_deadline() {
     let mut fds = [-1; 2];
@@ -4832,6 +4840,7 @@ fn all_settled_consumes_distinct_inputs_on_early_failure() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn fd_poll_rounds_only_fractional_milliseconds_and_skips_removed_watchers() {
     assert_eq!(fd_poll_timeout_ms(Some(Duration::ZERO)), 0);
@@ -5107,6 +5116,7 @@ fn pending_timer_promise_survives_arena_reset_and_retires_after_slot_clear() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn pending_fd_wait_promise_survives_reset_and_destroy_removes_stale_waits() {
     run_in_fresh_tracing_thread(|| {

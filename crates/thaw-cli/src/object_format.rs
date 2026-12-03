@@ -1,10 +1,9 @@
 // Executable object formats `thaw inspect` and the build-time artifact check understand.
-// Coff (PE) is reserved for a later Windows port.
+// Coff is a PE32+ image (Windows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ObjFormat {
     Elf,
     MachO,
-    #[allow(dead_code)]
     Coff,
 }
 
@@ -12,6 +11,8 @@ fn obj_format(bytes: &[u8]) -> Result<ObjFormat, String> {
     // Anything that is not Mach-O goes to the ELF reader, which reports "not an ELF64 executable".
     if bytes.get(..4) == Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
         Ok(ObjFormat::MachO)
+    } else if bytes.get(..2) == Some(b"MZ") {
+        Ok(ObjFormat::Coff)
     } else {
         Ok(ObjFormat::Elf)
     }
@@ -22,8 +23,60 @@ fn artifact_section(bytes: &[u8]) -> Result<&[u8], String> {
     match obj_format(bytes)? {
         ObjFormat::Elf => elf_section(bytes, ARTIFACT_SECTION),
         ObjFormat::MachO => macho_section(bytes, b"__thaw_artifact"),
-        ObjFormat::Coff => Err("COFF executables are not supported yet".into()),
+        ObjFormat::Coff => coff_section(bytes, COFF_ARTIFACT_SECTION),
     }
+}
+
+/// Offset of the COFF file header (right after the `PE\0\0` signature) of a PE image.
+fn coff_header_offset(bytes: &[u8]) -> Result<usize, String> {
+    let pe = u32::from_le_bytes(
+        bytes
+            .get(0x3c..0x40)
+            .ok_or("truncated DOS header")?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    if bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Err("not a PE executable".into());
+    }
+    Ok(pe)
+}
+
+/// The raw data of the PE section called `name` (at most 8 bytes: images carry no string table).
+fn coff_section<'a>(bytes: &'a [u8], name: &[u8]) -> Result<&'a [u8], String> {
+    let pe = coff_header_offset(bytes)?;
+    let u16_at = |offset: usize| -> Result<usize, String> {
+        let raw = bytes.get(offset..offset + 2).ok_or("truncated PE header")?;
+        Ok(u16::from_le_bytes(raw.try_into().unwrap()) as usize)
+    };
+    let u32_at = |offset: usize| -> Result<usize, String> {
+        let raw = bytes.get(offset..offset + 4).ok_or("truncated PE header")?;
+        Ok(u32::from_le_bytes(raw.try_into().unwrap()) as usize)
+    };
+    let sections = u16_at(pe + 6)?;
+    let table = pe + 24 + u16_at(pe + 20)?;
+    let mut found = None;
+    for index in 0..sections {
+        let entry = table + index * 40;
+        let raw_name = bytes.get(entry..entry + 8).ok_or("truncated PE section table")?;
+        let end = raw_name.iter().position(|b| *b == 0).unwrap_or(8);
+        if &raw_name[..end] != name {
+            continue;
+        }
+        if found.is_some() {
+            return Err("executable contains duplicate Thaw artifact sections".into());
+        }
+        // VirtualSize is the real payload length; SizeOfRawData is padded to the file alignment.
+        let (virtual_size, raw_size, raw_offset) =
+            (u32_at(entry + 8)?, u32_at(entry + 16)?, u32_at(entry + 20)?);
+        let length = if virtual_size == 0 { raw_size } else { virtual_size.min(raw_size) };
+        found = Some(
+            bytes
+                .get(raw_offset..raw_offset.checked_add(length).ok_or("PE range overflows")?)
+                .ok_or("PE section extends beyond file")?,
+        );
+    }
+    found.ok_or_else(|| "executable does not contain a Thaw artifact section".into())
 }
 
 /// Little-endian 64-bit Mach-O only (arm64 and x86_64); universal binaries are not read.
