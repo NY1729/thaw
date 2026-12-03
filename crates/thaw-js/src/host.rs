@@ -1454,6 +1454,13 @@ impl Package {
         Ok(())
     }
 
+    /// Reads of member `name` select the root module of member `key`.
+    fn alias_root(&mut self, name: &str, key: &str) {
+        if let Some(root) = self.roots.get(key).cloned() {
+            self.roots.insert(name.to_string(), root);
+        }
+    }
+
     /// The export root a path addresses and the path under it. A `\u{0}name\u{0}` prefix (see `export_path`)
     /// selects the entry exports of member `name`; the first package's own exports are the fallback.
     fn select_root<'a>(&self, path: &'a str) -> (Value, &'a str) {
@@ -8442,6 +8449,14 @@ fn bundle_group(source: &str) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
+/// When `key` is a member of a group realm, `name` reads the same root module as `key`.
+fn alias_grouped_root(name: &str, key: &str, handle: usize) {
+    if GROUPED.with(|g| g.borrow().contains(key)) {
+        GROUPED.with(|g| g.borrow_mut().insert(name.to_string()));
+        let _ = with_package(handle, |p| Ok(p.alias_root(name, key)));
+    }
+}
+
 /// Name `name` as a view of the realm at `handle`, reading `member` of it.
 fn alias_name(name: String, handle: usize, member: &str) {
     BY_NAME.with(|m| m.borrow_mut().insert(name.clone(), handle));
@@ -8540,20 +8555,31 @@ fn register_bundle(name: String, src: &str) -> Result<(), HostError> {
     if declared_and_loaded {
         return Ok(());
     }
-    // a member of a group whose realm is loaded joins that realm: one Interp for the whole group
     let group = bundle_group(src);
-    if let Some(key) = &group {
-        if let Some(handle) = GROUP_REALM.with(|m| m.borrow().get(key).copied()) {
-            with_package(handle, |p| p.join(&name, src))?;
-            GROUPED.with(|g| g.borrow_mut().insert(name.clone()));
-            alias_name(name, handle, "");
+    let realm = bundle_realm(src);
+    // a view of a loaded realm root (`path/posix` of `node:path`) shares that root's module, grouped or not
+    if let Some((key, member)) = &realm {
+        if let Some(handle) = BY_NAME.with(|m| m.borrow().get(key).copied()) {
+            alias_grouped_root(&name, key, handle);
+            alias_name(name, handle, member);
             return Ok(());
         }
     }
-    let realm = bundle_realm(src);
-    if let Some((key, member)) = &realm {
-        if let Some(handle) = BY_NAME.with(|m| m.borrow().get(key).copied()) {
-            alias_name(name, handle, member);
+    // a member of a group whose realm is loaded joins that realm: one Interp for the whole group
+    if let Some(key) = &group {
+        if let Some(handle) = GROUP_REALM.with(|m| m.borrow().get(key).copied()) {
+            let load_name = realm
+                .as_ref()
+                .map_or(name.as_str(), |(key, _)| key.as_str());
+            with_package(handle, |p| p.join(load_name, src))?;
+            GROUPED.with(|g| g.borrow_mut().insert(load_name.to_string()));
+            if let Some((key, member)) = realm {
+                alias_name(key.clone(), handle, "");
+                alias_grouped_root(&name, &key, handle);
+                alias_name(name, handle, &member);
+            } else {
+                alias_name(name, handle, "");
+            }
             return Ok(());
         }
     }
