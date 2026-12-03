@@ -604,6 +604,37 @@ impl<'a> FnLowerer<'a> {
         HirExpr::ThrowValue(Box::new(message), Box::new(HirExpr::Lit(HirLit::F64(0.0))))
     }
 
+    /// The typed-array / DataView methods whose receiver must be in bounds and attached (`subarray`, `buffer`-level and
+    /// Buffer-only methods are not among them).
+    fn bytes_method_validates_view(property: &str) -> bool {
+        matches!(
+            property,
+            "at" | "indexOf" | "lastIndexOf" | "includes" | "fill" | "set" | "slice" | "copyWithin" | "reverse" | "sort"
+                | "toSorted" | "toReversed" | "with" | "map" | "filter" | "forEach" | "join" | "find" | "findIndex"
+                | "findLast" | "findLastIndex" | "every" | "some" | "reduce" | "reduceRight" | "entries" | "keys"
+                | "values"
+        ) || (property.len() > 3 && (property.starts_with("get") || property.starts_with("set")) && property.as_bytes()[3].is_ascii_uppercase())
+    }
+
+    /// `0` while `view` is attached and in bounds; throws a `TypeError` otherwise (field 6 of `__thaw_bytes_kind`).
+    fn bytes_view_check(view: &HirExpr) -> HirExpr {
+        let state = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
+            vec![view.clone(), HirExpr::Lit(HirLit::F64(6.0))],
+        );
+        let message = ["\u{1}TypeError\u{1}", "Cannot perform this method on a detached or out-of-bounds view"]
+            .map(|text| HirExpr::Lit(HirLit::Str(text.to_string())))
+            .into_iter()
+            .reduce(|left, right| HirExpr::Call(Box::new(HirExpr::Var("__thaw_string_concat".into())), vec![left, right]))
+            .expect("non-empty message");
+        HirExpr::Conditional(
+            Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(state), Box::new(HirExpr::Lit(HirLit::F64(1.0))))),
+            Box::new(HirExpr::ThrowValue(Box::new(message), Box::new(HirExpr::Lit(HirLit::F64(0.0))))),
+            Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+            HirType::F64,
+        )
+    }
+
     /// Node's `byteLength` check for the 1-6 byte `readUInt*`/`writeInt*` forms.
     fn bytes_byte_length_check(byte_length: &HirExpr) -> HirExpr {
         let number = |value: f64| HirExpr::Lit(HirLit::F64(value));
@@ -959,12 +990,12 @@ impl<'a> FnLowerer<'a> {
                     Self::bytes_range_throw(vec![text("Invalid array buffer length")], ""),
                     number(0.0),
                 );
-                // A max below the length, or beyond what a native buffer reserves inline, is a RangeError.
+                // A max below the length, or beyond what a native buffer reserves, is a RangeError.
                 let invalid_max = branch(
                     HirExpr::Conditional(
                         Box::new(HirExpr::BinOp(BinOp::Gt, Box::new(size.clone()), Box::new(max.clone()))),
                         Box::new(HirExpr::Lit(HirLit::Bool(true))),
-                        Box::new(HirExpr::BinOp(BinOp::Gt, Box::new(max.clone()), Box::new(number(67108864.0)))),
+                        Box::new(HirExpr::BinOp(BinOp::Gt, Box::new(max.clone()), Box::new(number(4294967296.0)))),
                         HirType::Bool,
                     ),
                     Self::bytes_range_throw(vec![text("Invalid array buffer max length")], ""),
