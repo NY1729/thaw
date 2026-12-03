@@ -801,7 +801,7 @@ fn hir_contains_preflight_query(program: &HirProgram, query: HirPreflightQuery<'
             | HirExpr::NonArrowThis { payload: inner, .. }
             | HirExpr::NonArrowReceiverPack { value: inner, .. }
             | HirExpr::PromiseNew(inner, _, _, _)
-            | HirExpr::PromiseNewMixed(inner, _, _)
+            | HirExpr::PromiseNewMixed(inner, _, _, _)
             | HirExpr::PropAccess(inner, _, _)
             | HirExpr::JsonGet(inner, _) => expr_has_call(inner, query),
             HirExpr::Lambda(_, _, _, body) => expr_has_call(body, query),
@@ -1680,7 +1680,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     || matches!(
                     inner.as_ref(),
                     HirExpr::PromiseNew(_, _, _, _)
-                        | HirExpr::PromiseNewMixed(_, _, _)
+                        | HirExpr::PromiseNewMixed(_, _, _, _)
                         | HirExpr::PromiseThen(_, _, _, _, _, _)
                         | HirExpr::PromiseThenBoth(_, _, _, _, _, _, _)
                         | HirExpr::PromiseFinally(_, _, _, _)

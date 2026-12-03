@@ -1,0 +1,5 @@
+{
+  "name": "new Promise reject keeps any strings, numbers, undefined and objects",
+  "expect": "matched",
+  "source": "async function t(name: string, f: () => Promise<any>): Promise<void> {\n  try { const v = await f(); console.log(name, 'resolved', v); }\n  catch (e: any) { console.log(name, typeof e, e && e.name, e && e.code, e && e.message); }\n}\nasync function main(): Promise<void> {\n  const s: any = JSON.parse('\"text\"');\n  const n: any = JSON.parse('42');\n  const o: any = JSON.parse('{\"a\":1}');\n  const u: any = o.missing;\n  await t('any string', () => new Promise((_r, rej) => rej(s)));\n  await t('any number', () => new Promise((_r, rej) => rej(n)));\n  await t('any undefined', () => new Promise((_r, rej) => rej(u)));\n  try { await new Promise((_r, rej) => rej(o)); } catch (e: any) { console.log('object', e.a, e === o); }\n  await t('native Error', () => new Promise((_r, rej) => rej(new Error('boom'))));\n  await t('resolve still works', () => new Promise((res) => res(7)));\n}\n"
+}

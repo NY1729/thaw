@@ -38,7 +38,7 @@ impl<'ctx> HirCompiler<'ctx> {
                         HirType::Str
                     }
                     HirExpr::PromiseNew(_, resolved, _, _)
-                    | HirExpr::PromiseNewMixed(_, resolved, _) => resolved.clone(),
+                    | HirExpr::PromiseNewMixed(_, resolved, _, _) => resolved.clone(),
                     HirExpr::PromiseThen(_, _, _, output, _, _) => output.clone(),
                     HirExpr::PromiseThenBoth(_, _, _, _, output, _, _) => output.clone(),
                     HirExpr::PromiseFinally(_, _, input, _) => input.clone(),
