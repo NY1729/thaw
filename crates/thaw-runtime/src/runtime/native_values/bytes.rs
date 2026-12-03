@@ -1411,6 +1411,9 @@ pub unsafe extern "C" fn thaw_bytes_byte_offset(buffer: *const u8) -> f64 {
     let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else {
         return 0.0;
     };
+    if view.tag & BYTE_VIEW_OUT_OF_BOUNDS != 0 {
+        return 0.0;
+    }
     let store = unsafe { &*view.store };
     (view.base as usize - store.data as usize) as f64
 }
@@ -1539,6 +1542,10 @@ pub unsafe extern "C" fn thaw_bytes_console_info(buffer: *const u8, field: f64) 
     // Field 3: the record's address, so `a === b` on two byte values is record identity (`buf.buffer === buf.buffer`).
     if field == 3.0 {
         return (view as *const ByteView as usize) as f64;
+    }
+    // Field 6: 1 when the view is detached or out of bounds (its methods then throw).
+    if field == 6.0 {
+        return f64::from(u8::from(view.tag & (BYTE_VIEW_DETACHED | BYTE_VIEW_OUT_OF_BOUNDS) != 0));
     }
     // Fields 4 / 5: `ArrayBuffer.prototype.resizable` / `maxByteLength`.
     if field == 4.0 || field == 5.0 {
