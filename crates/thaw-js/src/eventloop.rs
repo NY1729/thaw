@@ -3143,6 +3143,21 @@ const PROMISE_PRELUDE: &str = r#"
   };
   def(P, 'allKeyed', K.allKeyed);
   def(P, 'allSettledKeyed', K.allSettledKeyed);
+  var T = {
+    try(callback, ...args) {
+      var C = this;
+      if (C === null || (typeof C !== 'object' && typeof C !== 'function')) throw new TypeError('Promise.try called on non-object');
+      var resolve, reject;
+      var promise = new C(function (a, b) {
+        if (resolve !== undefined || reject !== undefined) throw new TypeError('Promise executor has already been invoked with non-undefined arguments');
+        resolve = a; reject = b;
+      });
+      if (typeof resolve !== 'function' || typeof reject !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
+      try { resolve(Reflect.apply(callback, undefined, args)); } catch (e) { reject(e); }
+      return promise;
+    },
+  };
+  def(P, 'try', T.try);
   def(P, 'withResolvers', function () {
     var r = {};
     r.promise = new P(function (a, b) { r.resolve = a; r.reject = b; });

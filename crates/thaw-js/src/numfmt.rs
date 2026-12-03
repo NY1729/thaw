@@ -25,6 +25,31 @@ fn bump(s: &str) -> String {
     chars.into_iter().collect()
 }
 
+/// `{:.d$e}` with an exact tie rounded up in magnitude (the spec picks the larger `n`; Rust rounds ties to even).
+fn exp_digits(n: f64, d: usize) -> String {
+    let s = format!("{n:.d$e}");
+    let long = format!("{:.*e}", d + 25, n.abs());
+    let (mant, exp) = long.split_once('e').unwrap_or((&long, "0"));
+    let tail = &mant.replace('.', "")[d + 1..];
+    if !(tail.starts_with('5') && tail[1..].bytes().all(|b| b == b'0')) {
+        return s;
+    }
+    let keep = mant.replace('.', "");
+    let keep = &keep[..d + 1];
+    let mut digits = bump(keep);
+    let mut e: i32 = exp.parse().unwrap_or(0);
+    if digits.len() > d + 1 {
+        digits.truncate(d + 1);
+        e += 1;
+    }
+    let mantissa = if d == 0 {
+        digits
+    } else {
+        format!("{}.{}", &digits[..1], &digits[1..])
+    };
+    format!("{}{mantissa}e{e}", if n < 0.0 { "-" } else { "" })
+}
+
 /// `x.toFixed(d)` for |x| < 1e21.
 pub(crate) fn to_fixed(x: f64, d: usize) -> String {
     let neg = x < 0.0;
@@ -98,9 +123,8 @@ impl Interp {
     pub(crate) fn install_numfmt(&mut self) {
         let np = self.number_proto.clone();
         self.set_native(&np, "toFixed", |it, this, args| {
-            let n = it.num(this);
-            let d = it.num(&arg(args, 0));
-            let d = if d.is_nan() { 0.0 } else { d.trunc() };
+            let n = crate::builtins::this_number_value(it, this, "toFixed")?;
+            let d = crate::builtins::to_integer_or_inf(it, &arg(args, 0))?;
             if !(0.0..=100.0).contains(&d) {
                 return it.throw_error(
                     "RangeError",
@@ -113,23 +137,25 @@ impl Interp {
             Ok(Value::Str(to_fixed(n, d as usize).into()))
         });
         self.set_native(&np, "toExponential", |it, this, args| {
-            let n = it.num(this);
+            let n = crate::builtins::this_number_value(it, this, "toExponential")?;
+            let digits = arg(args, 0);
+            let d = crate::builtins::to_integer_or_inf(it, &digits)?;
             if !n.is_finite() {
                 return Ok(Value::Str(number_to_string(n).into()));
             }
-            let s = match arg(args, 0) {
+            let s = match digits {
                 Value::Undefined => format!("{n:e}"),
-                v => {
-                    let d = it.num(&v).trunc();
+                _ => {
                     if !(0.0..=100.0).contains(&d) {
                         return it.throw_error(
                             "RangeError",
                             "toExponential() argument must be between 0 and 100",
                         );
                     }
-                    format!("{:.*e}", d as usize, n)
+                    exp_digits(n, d as usize)
                 }
             };
+            let s = s.replace("-0e", "0e");
             let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
             let sign = if exp.starts_with('-') { "-" } else { "+" };
             Ok(Value::Str(
@@ -137,7 +163,7 @@ impl Interp {
             ))
         });
         self.set_native(&np, "toLocaleString", |it, this, args| {
-            let n = it.num(this);
+            let n = crate::builtins::this_number_value(it, this, "toLocaleString")?;
             let locale = arg(args, 0);
             if !matches!(&locale, Value::Undefined)
                 && !matches!(&locale, Value::Str(s) if s.starts_with("en"))

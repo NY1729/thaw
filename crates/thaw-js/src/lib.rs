@@ -3535,6 +3535,15 @@ impl Interp {
                 }
             }
         }
+        // ArraySetLength: the new length is `ToNumber`'d first (valueOf runs once, abrupt completions propagate)
+        let value = if key == "length"
+            && !matches!(value, Value::Number(_))
+            && matches!(&*o.kind.borrow(), Kind::Array(_))
+        {
+            Value::Number(self.tonum(&value)?)
+        } else {
+            value
+        };
         // set when a new array length is not a uint32 (a RangeError below)
         let mut bad_len = false;
         let refused = {
