@@ -1720,6 +1720,27 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     if (ms !== ms) ms = Infinity;
     return __thaw_atomics_wait(ta, k, toInt(v), ms);
   });
+  // Object.assign by the spec steps: ToObject target, [[OwnPropertyKeys]] / [[GetOwnProperty]] of every non-nullish source
+  // (proxy traps observed), Get, and a Set that throws when it fails (prelude assignments are silent, so Reflect.set).
+  var reflectOwnKeys = Reflect.ownKeys, reflectSet = Reflect.set, objectGopd = Object.getOwnPropertyDescriptor;
+  def(Object, 'assign', function assign(target, source) {
+    'use strict';
+    if (target === undefined || target === null) throw new TypeError('Cannot convert undefined or null to object');
+    var to = Object(target);
+    for (var i = 1; i < arguments.length; i++) {
+      var src = arguments[i];
+      // a Symbol is a primitive here (no wrapper object): it has no own keys
+      if (src === undefined || src === null || typeof src === 'symbol') continue;
+      var from = Object(src), keys = reflectOwnKeys(from);
+      for (var j = 0; j < keys.length; j++) {
+        var d = objectGopd(from, keys[j]);
+        if (d !== undefined && d.enumerable) {
+          if (!reflectSet(to, keys[j], from[keys[j]])) throw new TypeError("Cannot assign to read only property '" + String(keys[j]) + "' of object");
+        }
+      }
+    }
+    return to;
+  });
   // Atomics.pause (ES2026): a spin-loop hint; the argument is undefined or an integral Number. Not in Node 22 (ledgered
   // in tests/differential/KNOWN_NODE_DIVERGENCES.md).
   def(Atomics, 'pause', function pause() {

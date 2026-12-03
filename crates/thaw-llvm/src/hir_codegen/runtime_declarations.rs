@@ -1621,6 +1621,8 @@ impl<'ctx> HirCompiler<'ctx> {
         );
         self.module.add_function("thaw_arraybuffer_transfer", i8_ptr.fn_type(&[i8_ptr.into(), f64_type.into()], false), Some(Linkage::External));
         self.module.add_function("thaw_arraybuffer_alloc", i8_ptr.fn_type(&[f64_type.into()], false), Some(Linkage::External));
+        self.module.add_function("thaw_arraybuffer_alloc_resizable", i8_ptr.fn_type(&[f64_type.into(), f64_type.into()], false), Some(Linkage::External));
+        self.module.add_function("thaw_arraybuffer_resize", f64_type.fn_type(&[i8_ptr.into(), f64_type.into()], false), Some(Linkage::External));
         self.module.add_function(
             "thaw_dataview_new",
             i8_ptr.fn_type(&[i8_ptr.into(), f64_type.into(), f64_type.into()], false),
@@ -3024,6 +3026,11 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_json_is_bytes",
+            json_as_bool_type,
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_json_is_bigint",
             json_as_bool_type,
             Some(Linkage::External),
@@ -3658,14 +3665,6 @@ impl<'ctx> HirCompiler<'ctx> {
         );
         self.module.add_function(
             "thaw_tjs_call_handle_mixed_exact_consuming_result",
-            exact_mixed_result_type.fn_type(
-                &[self.context.i64_type().into(), i8_ptr.into(), i8_ptr.into()],
-                false,
-            ),
-            Some(Linkage::External),
-        );
-        self.module.add_function(
-            "thaw_tjs_call_handle_mixed_exact_resolved_consuming_result",
             exact_mixed_result_type.fn_type(
                 &[self.context.i64_type().into(), i8_ptr.into(), i8_ptr.into()],
                 false,

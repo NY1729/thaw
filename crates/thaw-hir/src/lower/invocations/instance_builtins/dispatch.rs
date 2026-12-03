@@ -542,7 +542,7 @@ impl<'a> FnLowerer<'a> {
             Err(_) => return Ok(fallback),
         };
         let shape = HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_json_is_buffer_shape".into())),
+            Box::new(HirExpr::Var("__thaw_json_is_bytes".into())),
             vec![HirExpr::Var(json_name.to_string())],
         );
         Ok(HirExpr::Conditional(Box::new(shape), Box::new(buffer), Box::new(fallback), result_type))
@@ -1073,6 +1073,7 @@ impl<'a> FnLowerer<'a> {
                 self.lower_native_bytes_bigint_accessor(member, property, call)
             }
             "transfer" | "transferToFixedLength" => self.lower_native_arraybuffer_transfer(member, property, call),
+            "resize" => self.lower_native_arraybuffer_resize(member, property, call),
             other if Self::dataview_accessor(other).is_some() => {
                 self.lower_native_dataview_access(member, property, call)
             }
@@ -1117,6 +1118,9 @@ impl<'a> FnLowerer<'a> {
 fn buffer_method_mutates(name: &str) -> Option<bool> {
     match name {
         "fill" | "set" | "copy" | "reverse" | "sort" | "copyWithin" | "swap16" | "swap32" | "swap64" => Some(true),
+        // `ArrayBuffer.prototype` methods on an `ArrayBuffer` held in `any`.
+        "slice" | "transfer" | "transferToFixedLength" => Some(false),
+        "resize" => Some(true),
         _ if name.starts_with("write") => Some(true),
         // `DataView.prototype.get*` / `set*` on a `DataView` held in `any`.
         _ => FnLowerer::dataview_accessor(name).map(|(_, _, write)| write),

@@ -1148,6 +1148,7 @@ impl<'a> FnLowerer<'a> {
                     | "__thaw_bytes_reorder"
                     | "__thaw_bytes_store_length"
                     | "__thaw_bytes_byte_offset"
+                    | "__thaw_arraybuffer_resize"
                     | "__thaw_dataview_get"
                     | "__thaw_dataview_set"
                     | "__thaw_bytes_kind"
@@ -1961,6 +1962,7 @@ impl<'a> FnLowerer<'a> {
                         return Ok(HirType::Str);
                     }
                     "@@thaw_published_exception_text"
+                    | "@@thaw_trusted_exception_text"
                     | "@@thaw_rethrow_pending_exception"
                     | "@@thaw_snapshot_caught_exception" => return Ok(HirType::Str),
                     "__thaw_pending_exception_native_text" => return Ok(HirType::Str),
@@ -2889,7 +2891,7 @@ impl<'a> FnLowerer<'a> {
                         return Ok(HirType::BigInt);
                     }
                     "__thaw_json_is_date_shape" => return Ok(HirType::Bool),
-                    "__thaw_json_is_buffer_shape" | "__thaw_json_is_bigint" | "__thaw_json_is_live_iterable" | "__thaw_json_is_native_iterator" | "__thaw_json_is_not_iterable"
+                    "__thaw_json_is_buffer_shape" | "__thaw_json_is_bytes" | "__thaw_json_is_bigint" | "__thaw_json_is_live_iterable" | "__thaw_json_is_native_iterator" | "__thaw_json_is_not_iterable"
                     | "__thaw_json_is_primitive_operand" => return Ok(HirType::Bool),
                     "__thaw_is_unset_number" | "__thaw_live_add_guard" => return Ok(HirType::Bool),
                     "__thaw_native_subclass_mark" => {
