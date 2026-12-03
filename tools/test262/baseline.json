@@ -371,8 +371,8 @@
    "skip": 1
   },
   "language/export": {
-   "pass": 2,
-   "fail": 1,
+   "pass": 3,
+   "fail": 0,
    "skip": 0
   },
   "language/expressions": {
@@ -406,8 +406,8 @@
    "skip": 0
   },
   "language/import": {
-   "pass": 14,
-   "fail": 102,
+   "pass": 15,
+   "fail": 101,
    "skip": 13
   },
   "language/keywords": {
@@ -426,8 +426,8 @@
    "skip": 0
   },
   "language/module-code": {
-   "pass": 514,
-   "fail": 85,
+   "pass": 520,
+   "fail": 79,
    "skip": 0
   },
   "language/punctuators": {
@@ -471,11 +471,11 @@
    "skip": 0
   }
  },
- "commit": "8db837a159f6d3a6a38b6bc5d6a20e07ba09eeb1",
+ "commit": "f669e618ff6236e27a60ed34c0bfd5db3306a389",
  "test262": "2a1ade303f72d3de80565c921d685222405c32ce",
  "totals": {
-  "pass": 44249,
-  "fail": 2208,
+  "pass": 44257,
+  "fail": 2200,
   "skip": 2346
  }
 }
