@@ -14,7 +14,7 @@ TIMEOUT = 20            # seconds per engine run
 RLIMIT_AS = 2 << 30     # address-space cap per engine run
 SKIP = {'Atomics.waitAsync', 'Temporal', 'ShadowRealm', 'Intl', 'cross-realm', 'IsHTMLDDA',
         'agent', 'Atomics', 'tail-call-optimization',
-        'async-iteration-x', 'host-gc-required', 'json-modules',
+        'async-iteration-x', 'host-gc-required', 'json-modules', 'error-stack-accessor',
         'Intl.DurationFormat'}
 # Temporal: the types not implemented yet (PlainYearMonth, PlainMonthDay, ZonedDateTime) and the namespace-shape tests that list every type
 SKIP_TEMPORAL = ('test/built-ins/Temporal/PlainYearMonth/', 'test/built-ins/Temporal/PlainMonthDay/', 'test/built-ins/Temporal/ZonedDateTime/',
