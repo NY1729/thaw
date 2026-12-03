@@ -869,6 +869,40 @@ impl Interp {
             with_map!(this, it, |e| e.set(k, v));
             Ok(this.clone())
         });
+        // upsert proposal: Map.prototype.getOrInsert / getOrInsertComputed
+        self.set_native(&mp, "getOrInsert", |it, this, args| {
+            let (k, v) = (arg(args, 0), arg(args, 1));
+            if let Some(found) = with_map!(this, it, |e| e.get(&k)) {
+                return Ok(found);
+            }
+            let k = if matches!(k, Value::Number(0.0)) {
+                Value::Number(0.0)
+            } else {
+                k
+            };
+            with_map!(this, it, |e| e.set(k, v.clone()));
+            Ok(v)
+        });
+        self.set_native(&mp, "getOrInsertComputed", |it, this, args| {
+            let (k, f) = (arg(args, 0), arg(args, 1));
+            with_map!(this, it, |_e| ());
+            if !f.is_callable() {
+                let shown = it.to_str(&f);
+                return it.throw_error("TypeError", &format!("{shown} is not a function"));
+            }
+            if let Some(found) = with_map!(this, it, |e| e.get(&k)) {
+                return Ok(found);
+            }
+            // the key handed to the callback is canonical (-0 becomes +0)
+            let k = if matches!(k, Value::Number(0.0)) {
+                Value::Number(0.0)
+            } else {
+                k
+            };
+            let v = it.call(&f, &Value::Undefined, std::slice::from_ref(&k))?;
+            with_map!(this, it, |e| e.set(k, v.clone()));
+            Ok(v)
+        });
         self.set_native(&mp, "delete", |it, this, args| {
             let k = arg(args, 0);
             Ok(Value::Bool(with_map!(this, it, |e| e.delete(&k))))

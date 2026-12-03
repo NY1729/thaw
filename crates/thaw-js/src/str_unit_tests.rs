@@ -119,7 +119,7 @@ fn ascii_path_scans_the_string_once() {
 
 #[test]
 fn sign_nan_and_fraction_indices_keep_their_meaning() {
-    // Node: NaN for charCodeAt(-1), charCodeAt(NaN); fraction is truncated for charCodeAt and
+    // Node: NaN for charCodeAt(-1); charCodeAt(NaN) is charCodeAt(0); fraction is truncated for charCodeAt and
     // charAt; s[-1] and s[1.5] are undefined; charAt out of range is ""; length counts units.
     let src = "var s = 'é😀x';\
         console.log(s.length, s.charCodeAt(-1), s.charCodeAt(NaN), s.charCodeAt(1.5), s.charCodeAt(4), s.charCodeAt(5));\
@@ -129,6 +129,6 @@ fn sign_nan_and_fraction_indices_keep_their_meaning() {
     assert!(it.run(src).is_ok(), "script failed");
     assert_eq!(
         it.out.join("|"),
-        "4 NaN NaN 55357 NaN NaN|true true 55357 true true true|233 55357 56832 x 2 120"
+        "4 NaN 233 55357 NaN NaN|true true 55357 true true true|233 55357 56832 x 2 120"
     );
 }
