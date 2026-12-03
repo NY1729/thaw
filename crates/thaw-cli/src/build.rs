@@ -1878,7 +1878,7 @@ fn libm_and_dl_args() -> [&'static str; 2] {
 }
 
 #[cfg(windows)]
-fn libm_and_dl_args() -> [&'static str; 11] {
+fn libm_and_dl_args() -> [&'static str; 12] {
     crate::msvc::system_libs()
 }
 
