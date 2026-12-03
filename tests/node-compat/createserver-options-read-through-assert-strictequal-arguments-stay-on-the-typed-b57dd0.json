@@ -1,0 +1,5 @@
+{
+  "name": "createServer options read through assert.strictEqual arguments stay on the typed server",
+  "expect": "matched",
+  "source": "import assert from 'assert';\nimport { createServer } from 'http';\n\nfunction expects(validator: any): void {\n  assert.throws(() => { throw new Error('x'); }, validator);\n}\n\nfunction main() {\n  expects({ message: 'x' });\n  const first = createServer({ headersTimeout: 10000, requestTimeout: 20000 });\n  assert.strictEqual(first.headersTimeout, 10000);\n  assert.strictEqual(first.requestTimeout, 20000);\n  const second = createServer({ requestTimeout: 100000 });\n  assert.strictEqual(second.headersTimeout, 60000);\n  assert.strictEqual(second.requestTimeout, 100000);\n  const third = createServer();\n  assert.strictEqual(third.headersTimeout, 60000);\n  assert.strictEqual(third.requestTimeout, 300000);\n  console.log('ok');\n}\n"
+}

@@ -838,6 +838,21 @@ impl StorageGraph {
         for parameter in parameters {
             if reference_parameter(parameter) { escaped.push(storage_key(parameter.span())); }
         }
+        // A `Json` formal has one fixed layout whatever its actuals are: calls convert into it, so
+        // it must not unify with them. Otherwise one dynamic argument anywhere turns the arguments of every
+        // other call of the function dynamic too.
+        for parameter in parameters {
+            let ann = match parameter {
+                Pat::Ident(binding) => binding.type_ann.as_ref(),
+                Pat::Assign(default) => match default.left.as_ref() { Pat::Ident(binding) => binding.type_ann.as_ref(), _ => None },
+                _ => None,
+            };
+            if ann.is_some_and(|ann| matches!(self.resolve_annotation(&ann.type_ann).as_ref(),
+                TsType::TsTypeRef(reference) if matches!(&reference.type_name, swc_ecma_ast::TsEntityName::Ident(name) if name.sym == *"Json")))
+            {
+                self.readonly_formals.insert(storage_key(parameter.span()));
+            }
+        }
         if let Some(receiver) = receiver {
             if let Some(annotation) = &receiver.type_ann {
                 let annotation_type = self.resolve_annotation(&annotation.type_ann);
