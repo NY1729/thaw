@@ -169,6 +169,9 @@ pub(crate) struct Rt {
     pub(crate) has_instance_key: Option<Rc<str>>,
     /// The intrinsic `Function.prototype[Symbol.hasInstance]`: `instanceof` runs its native path for it.
     pub(crate) default_has_instance: Option<Obj>,
+    /// `arguments` objects: the %ThrowTypeError% of a strict `callee`, and the `Symbol.iterator` key with `Array.prototype.values`.
+    pub(crate) args_thrower: Option<Value>,
+    pub(crate) args_iter: Option<(Rc<str>, Value)>,
     /// Bound function (by address) -> its target, for `instanceof` (OrdinaryHasInstance unwraps a bound function).
     /// Entries whose bound function died are dropped when the map doubles.
     pub(crate) bound_targets: crate::FxMap<usize, (std::rc::Weak<crate::ObjData>, Value)>,
@@ -357,7 +360,29 @@ pub(crate) fn process_rss_bytes() -> u64 {
     crate::sys::rss_bytes()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn process_rss_bytes() -> u64 {
+    // SAFETY: task_info fills a mach_task_basic_info of the stated size.
+    unsafe {
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        #[allow(deprecated)]
+        let task = libc::mach_task_self();
+        let status = libc::task_info(
+            task,
+            libc::MACH_TASK_BASIC_INFO,
+            (&mut info as *mut libc::mach_task_basic_info).cast(),
+            &mut count,
+        );
+        if status == 0 {
+            info.resident_size
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn process_rss_bytes() -> u64 {
     let pages = std::fs::read_to_string("/proc/self/statm")
         .ok()
@@ -2424,8 +2449,8 @@ impl Interp {
         self.rt.process = Some(p.clone());
         put(&p, "title", Value::str("node"));
         put(&p, "version", Value::str("v22.23.1"));
-        put(&p, "platform", Value::str("linux"));
-        put(&p, "arch", Value::str("x64"));
+        put(&p, "platform", Value::str(crate::sysio::platform()));
+        put(&p, "arch", Value::str(crate::sysio::arch()));
         // node-gyp / bindings read `process.config.variables` and `target_defaults` (empty, as a build-free runtime)
         let config = self.plain();
         put(&config, "variables", Value::Object(self.plain()));
@@ -3143,11 +3168,27 @@ const PROMISE_PRELUDE: &str = r#"
   };
   def(P, 'allKeyed', K.allKeyed);
   def(P, 'allSettledKeyed', K.allSettledKeyed);
-  def(P, 'withResolvers', function () {
-    var r = {};
-    r.promise = new P(function (a, b) { r.resolve = a; r.reject = b; });
-    return r;
-  });
+  var T = {
+    try(callback, ...args) {
+      var cap = newCap(this, 'try');
+      try { cap.resolve(Reflect.apply(callback, undefined, args)); } catch (e) { cap.reject(e); }
+      return cap.promise;
+    },
+  };
+  def(P, 'try', T.try);
+  // NewPromiseCapability(C): the executor may be called once, with callable resolvers
+  function newCap(C, name) {
+    if (typeof C !== 'function') throw new TypeError('Promise.' + name + ' called on a non-constructor');
+    var resolve, reject;
+    var promise = new C(function (a, b) {
+      if (resolve !== undefined || reject !== undefined) throw new TypeError('Promise executor has already been invoked with non-undefined arguments');
+      resolve = a; reject = b;
+    });
+    if (typeof resolve !== 'function' || typeof reject !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
+    return { promise: promise, resolve: resolve, reject: reject };
+  }
+  var WR = { withResolvers() { return newCap(this, 'withResolvers'); } };
+  def(P, 'withResolvers', WR.withResolvers);
 })();
 "#;
 

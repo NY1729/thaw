@@ -288,6 +288,28 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map(Into::into)
                     .map_err(|error| error.to_string());
             }
+            "__thaw_json_bytes_unusable" => {
+                let [value] = args else {
+                    return Err("__thaw_json_bytes_unusable expects one argument".into());
+                };
+                let value = self.compile_expr(value)?;
+                let function = self.module.get_function("thaw_json_bytes_unusable").unwrap();
+                let call = self
+                    .builder
+                    .build_call(function, &[value.into()], "json_bytes_unusable_u8")
+                    .map_err(|error| error.to_string())?;
+                let u8_val = call
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_bytes_unusable did not return a value")?
+                    .into_int_value();
+                let zero = self.context.i8_type().const_int(0, false);
+                return self
+                    .builder
+                    .build_int_compare(inkwell::IntPredicate::NE, u8_val, zero, "json_bytes_unusable")
+                    .map(Into::into)
+                    .map_err(|error| error.to_string());
+            }
             "__thaw_json_is_bigint" => {
                 let [value] = args else {
                     return Err("__thaw_json_is_bigint expects one argument".into());

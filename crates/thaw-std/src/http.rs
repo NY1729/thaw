@@ -1042,11 +1042,11 @@ impl RequestContext {
             ),
             res_emitter: [
                 NativeClosure::new(
-                    response_prepend_listener as *const c_void,
+                    response_prepend_listener_this as *const c_void,
                     std::ptr::null_mut(),
                 ),
                 NativeClosure::new(
-                    response_prepend_once_listener as *const c_void,
+                    response_prepend_once_listener_this as *const c_void,
                     std::ptr::null_mut(),
                 ),
                 NativeClosure::new(response_emit as *const c_void, std::ptr::null_mut()),
@@ -1055,12 +1055,12 @@ impl RequestContext {
                     std::ptr::null_mut(),
                 ),
                 NativeClosure::new(
-                    response_remove_all_listeners as *const c_void,
+                    response_remove_all_listeners_this as *const c_void,
                     std::ptr::null_mut(),
                 ),
                 NativeClosure::new(response_event_names as *const c_void, std::ptr::null_mut()),
                 NativeClosure::new(
-                    response_set_max_listeners as *const c_void,
+                    response_set_max_listeners_this as *const c_void,
                     std::ptr::null_mut(),
                 ),
                 NativeClosure::new(
@@ -1681,6 +1681,40 @@ unsafe fn request_context(environment: *const c_void) -> &'static mut RequestCon
 /// The `ServerResponse` members Node defines as returning the response (`end`, `writeHead`,
 /// `prependListener`, ...): the plain closures above keep their status result for internal callers; these
 /// are the ones the response record exposes.
+unsafe extern "C" fn response_prepend_listener_this(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> *const c_void {
+    response_prepend_listener(environment, event, callback);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_prepend_once_listener_this(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> *const c_void {
+    response_prepend_once_listener(environment, event, callback);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_remove_all_listeners_this(
+    environment: *const c_void,
+    event: *const c_char,
+) -> *const c_void {
+    response_remove_all_listeners(environment, event);
+    response_record(environment)
+}
+
+unsafe extern "C" fn response_set_max_listeners_this(
+    environment: *const c_void,
+    count: f64,
+) -> *const c_void {
+    response_set_max_listeners(environment, count);
+    response_record(environment)
+}
+
 unsafe extern "C" fn response_end_this(
     environment: *const c_void,
     chunk: *const c_char,
@@ -1850,16 +1884,18 @@ unsafe extern "C" fn response_on(
     environment: *const c_void,
     event: *const c_char,
     callback: *const c_void,
-) -> bool {
-    add_response_listener(environment, event, callback, false)
+) -> *const c_void {
+    add_response_listener(environment, event, callback, false);
+    response_record(environment)
 }
 
 unsafe extern "C" fn response_once(
     environment: *const c_void,
     event: *const c_char,
     callback: *const c_void,
-) -> bool {
-    add_response_listener(environment, event, callback, true)
+) -> *const c_void {
+    add_response_listener(environment, event, callback, true);
+    response_record(environment)
 }
 
 unsafe extern "C" fn response_prepend_listener(
@@ -1973,14 +2009,14 @@ unsafe extern "C" fn response_off(
     environment: *const c_void,
     event: *const c_char,
     callback: *const c_void,
-) -> bool {
+) -> *const c_void {
     let context = request_context(environment);
     if let Some(event) = response_event_named(&string_from_ptr(event)) {
         context.response_listeners.retain(|entry| {
             !(entry.event == event && entry.listener.callback == callback as usize)
         });
     }
-    true
+    response_record(environment)
 }
 
 /// `response.destroy()`: drops the connection without a response, `close` fires with `writableFinished` false.
@@ -4580,6 +4616,7 @@ struct Server {
     keep_alive_timeout: f64,
     max_headers_count: f64,
     max_requests_per_socket: f64,
+    keep_alive_timeout_buffer: f64,
 }
 
 #[repr(C)]
@@ -4837,6 +4874,7 @@ unsafe extern "C" fn server_set_number_option(
     let record = server_record(state) as *mut Server;
     match name.as_str() {
         "keepAliveTimeout" => (*record).keep_alive_timeout = value,
+        "keepAliveTimeoutBuffer" => (*record).keep_alive_timeout_buffer = value,
         "headersTimeout" => (*record).headers_timeout = value,
         "requestTimeout" => {
             (*record).request_timeout = value;
@@ -5056,6 +5094,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         keep_alive_timeout: 5000.0,
         max_headers_count: 0.0,
         max_requests_per_socket: 0.0,
+        keep_alive_timeout_buffer: 1000.0,
     }));
     unsafe { (*state).record.store(server as usize, Ordering::Release) };
     let state_address = state as usize;
@@ -7263,13 +7302,14 @@ mod tests {
             let environment = (&context.res_on as *const NativeClosure).cast::<c_void>();
             for (name, callback) in [("finish", &on_finish), ("close", &on_close)] {
                 let name = CString::new(name).unwrap();
-                assert!(unsafe {
+                let returned = unsafe {
                     response_on(
                         environment,
                         name.as_ptr(),
                         (callback as *const NativeClosure).cast(),
                     )
-                });
+                };
+                assert!(!returned.is_null());
             }
             if aborted {
                 mark_response_aborted(&mut context);

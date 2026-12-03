@@ -34,3 +34,31 @@ fn native_resizable_arraybuffer_matches_node() {
         "4 true 8\n8 8 2 2 7\n1 1 0 0 7\n4 2 2 0\n2\nRangeError\nfalse 4\nTypeError\nRangeError\n3 true 8\n"
     );
 }
+
+// S5b: a large (out-of-arena) store and a `maxByteLength` far beyond the old 64 MiB inline limit; large buffers
+// created in a loop are released at arena reset.
+#[test]
+fn out_of_arena_stores_match_node() {
+    let source = r##"function main(): void {
+  const big = new ArrayBuffer(1024 * 1024, { maxByteLength: 2147483648 });
+  const u = new Uint8Array(big);
+  u[5] = 9;
+  big.resize(3 * 1024 * 1024);
+  u[3 * 1024 * 1024 - 1] = 4;
+  console.log(big.byteLength, big.maxByteLength, u.length, u[5], u[u.length - 1]);
+  big.resize(10);
+  console.log(u.length, u[5], u[10]);
+  let s = 0;
+  for (let i = 0; i < 64; i++) {
+    const b = new Uint8Array(4 * 1024 * 1024);
+    b[i] = i;
+    s += b[i] + b.length;
+  }
+  console.log(s);
+}
+"##;
+    assert_eq!(
+        compile_and_run(source, "out_of_arena_stores_match_node"),
+        "3145728 2147483648 3145728 9 4\n10 9 undefined\n268437472\n"
+    );
+}

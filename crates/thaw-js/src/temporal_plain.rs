@@ -11,7 +11,7 @@ use temporal_rs::partial::{PartialDate, PartialDateTime, PartialTime};
 use temporal_rs::{Calendar, MonthCode, PlainDate, PlainDateTime, PlainTime, TimeZone};
 use tinystr::TinyAsciiStr;
 
-fn opt<T: FromStr>(s: &str) -> Res<Option<T>> {
+pub(super) fn opt<T: FromStr>(s: &str) -> Res<Option<T>> {
     if s.is_empty() {
         Ok(None)
     } else {
@@ -19,7 +19,7 @@ fn opt<T: FromStr>(s: &str) -> Res<Option<T>> {
     }
 }
 
-fn overflow(s: &str) -> Res<Option<Overflow>> {
+pub(super) fn overflow(s: &str) -> Res<Option<Overflow>> {
     if s.is_empty() {
         return Ok(None);
     }
@@ -28,11 +28,11 @@ fn overflow(s: &str) -> Res<Option<Overflow>> {
         .or_else(|_| range("invalid overflow"))
 }
 
-fn cal(s: &str) -> Res<Calendar> {
+pub(super) fn cal(s: &str) -> Res<Calendar> {
     Calendar::from_str(s).map_err(terr)
 }
 
-fn time_from(s: &str) -> Res<PlainTime> {
+pub(super) fn time_from(s: &str) -> Res<PlainTime> {
     let f: Vec<&str> = s.split(',').collect();
     if f.len() != 6 {
         return range("bad time");
@@ -48,7 +48,7 @@ fn time_from(s: &str) -> Res<PlainTime> {
     .map_err(terr)
 }
 
-fn time_str(t: &PlainTime) -> String {
+pub(super) fn time_str(t: &PlainTime) -> String {
     format!(
         "{},{},{},{},{},{}",
         t.hour(),
@@ -60,7 +60,7 @@ fn time_str(t: &PlainTime) -> String {
     )
 }
 
-fn date_from(s: &str) -> Res<PlainDate> {
+pub(super) fn date_from(s: &str) -> Res<PlainDate> {
     let f: Vec<&str> = s.splitn(4, ',').collect();
     if f.len() != 4 {
         return range("bad date");
@@ -68,7 +68,7 @@ fn date_from(s: &str) -> Res<PlainDate> {
     PlainDate::try_new(int(f[0])?, int(f[1])?, int(f[2])?, cal(f[3])?).map_err(terr)
 }
 
-fn date_str(d: &PlainDate) -> String {
+pub(super) fn date_str(d: &PlainDate) -> String {
     format!(
         "{},{},{},{}",
         d.iso_year(),
@@ -78,7 +78,7 @@ fn date_str(d: &PlainDate) -> String {
     )
 }
 
-fn dt_from(s: &str) -> Res<PlainDateTime> {
+pub(super) fn dt_from(s: &str) -> Res<PlainDateTime> {
     let f: Vec<&str> = s.splitn(10, ',').collect();
     if f.len() != 10 {
         return range("bad date-time");
@@ -98,7 +98,7 @@ fn dt_from(s: &str) -> Res<PlainDateTime> {
     .map_err(terr)
 }
 
-fn dt_str(d: &PlainDateTime) -> String {
+pub(super) fn dt_str(d: &PlainDateTime) -> String {
     format!(
         "{},{},{},{},{},{},{},{},{},{}",
         d.iso_year(),
@@ -115,7 +115,7 @@ fn dt_str(d: &PlainDateTime) -> String {
 }
 
 /// `[era, eraYear, year, month, monthCode, day]`
-fn cal_fields(a: &[String]) -> Res<CalendarFields> {
+pub(super) fn cal_fields(a: &[String]) -> Res<CalendarFields> {
     let mut f = CalendarFields::new();
     if !a[0].is_empty() {
         f.era = Some(TinyAsciiStr::try_from_str(&a[0]).or_else(|_| range("invalid era"))?);
@@ -131,7 +131,7 @@ fn cal_fields(a: &[String]) -> Res<CalendarFields> {
 }
 
 /// `[hour, minute, second, millisecond, microsecond, nanosecond]`
-fn part_time(a: &[String]) -> Res<PartialTime> {
+pub(super) fn part_time(a: &[String]) -> Res<PartialTime> {
     Ok(PartialTime {
         hour: opt(&a[0])?,
         minute: opt(&a[1])?,
@@ -142,7 +142,7 @@ fn part_time(a: &[String]) -> Res<PartialTime> {
     })
 }
 
-fn date_get(d: &PlainDate, prop: &str) -> String {
+pub(super) fn date_get(d: &PlainDate, prop: &str) -> String {
     let n = |v: u64| v.to_string();
     let o = |v: Option<String>| v.unwrap_or_default();
     match prop {
@@ -348,7 +348,7 @@ pub(super) fn op(name: &str, a: &[String]) -> Option<Res<String>> {
                         .map(|d| dt_str(&d))
                 })?
             }
-            _ => return Err(("", String::new())),
+            _ => return super::zoned::op(name, a).unwrap_or(Err(("", String::new()))),
         })
     })();
     match r {

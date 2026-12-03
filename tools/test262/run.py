@@ -14,11 +14,10 @@ TIMEOUT = 20            # seconds per engine run
 RLIMIT_AS = 2 << 30     # address-space cap per engine run
 SKIP = {'Atomics.waitAsync', 'Temporal', 'ShadowRealm', 'Intl', 'cross-realm', 'IsHTMLDDA',
         'agent', 'Atomics', 'tail-call-optimization',
-        'async-iteration-x', 'host-gc-required', 'json-modules',
+        'async-iteration-x', 'host-gc-required', 'json-modules', 'error-stack-accessor',
         'Intl.DurationFormat'}
-# Temporal: the types not implemented yet (PlainYearMonth, PlainMonthDay, ZonedDateTime) and the namespace-shape tests that list every type
-SKIP_TEMPORAL = ('test/built-ins/Temporal/PlainYearMonth/', 'test/built-ins/Temporal/PlainMonthDay/', 'test/built-ins/Temporal/ZonedDateTime/',
-                 'test/built-ins/Temporal/getOwnPropertyNames.js', 'test/built-ins/Temporal/keys.js', 'test/built-ins/Temporal/prop-desc.js')
+# Temporal runs for test/built-ins/Temporal (every type is implemented); paths listed in SKIP_TEMPORAL are skipped
+SKIP_TEMPORAL = ()
 SKIP_SRC = ['$262.agent', 'createRealm', 'IsHTMLDDA']
 PRE = ("var print=console.log;var $262={global:globalThis,gc:function(){},evalScript:function(s){return __thaw_eval_script(String(s))},"
        "detachArrayBuffer:function(b){if(!b.detached)b.transfer()},agent:{},createRealm:function(){throw new Error('no realm')},"
@@ -105,7 +104,9 @@ def run_once(p, eng, tmp):
             os.unlink(modfn)
         out = r.stdout + r.stderr
         if neg:
-            if not (r.returncode != 0 and (neg.group(2) in out or neg.group(1) == 'parse')):
+            # the expected error type must be reported; an early error (parse / resolution) must fire before any code runs
+            if not (r.returncode != 0 and neg.group(2) in out
+                    and not (neg.group(1) in ('parse', 'resolution') and 'should not be evaluated' in out)):
                 return dict(path=rel, status='fail', message=mode + ': expected ' + neg.group(2))
             continue
         if r.returncode < 0 or r.returncode >= 124 and r.returncode not in (1, 3):

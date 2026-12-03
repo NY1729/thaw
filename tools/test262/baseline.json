@@ -6,8 +6,8 @@
    "skip": 16
   },
   "annexB/language": {
-   "pass": 810,
-   "fail": 9,
+   "pass": 808,
+   "fail": 11,
    "skip": 26
   },
   "built-ins/AbstractModuleSource": {
@@ -97,8 +97,8 @@
   },
   "built-ins/Error": {
    "pass": 38,
-   "fail": 50,
-   "skip": 5
+   "fail": 17,
+   "skip": 38
   },
   "built-ins/FinalizationRegistry": {
    "pass": 32,
@@ -186,8 +186,8 @@
    "skip": 0
   },
   "built-ins/RegExp": {
-   "pass": 1753,
-   "fail": 114,
+   "pass": 1561,
+   "fail": 306,
    "skip": 12
   },
   "built-ins/RegExpStringIteratorPrototype": {
@@ -236,9 +236,9 @@
    "skip": 19
   },
   "built-ins/Temporal": {
-   "pass": 2672,
-   "fail": 329,
-   "skip": 1615
+   "pass": 4585,
+   "fail": 31,
+   "skip": 0
   },
   "built-ins/ThrowTypeError": {
    "pass": 0,
@@ -336,13 +336,13 @@
    "skip": 0
   },
   "language/asi": {
-   "pass": 102,
-   "fail": 0,
+   "pass": 98,
+   "fail": 4,
    "skip": 0
   },
   "language/block-scope": {
-   "pass": 145,
-   "fail": 0,
+   "pass": 53,
+   "fail": 92,
    "skip": 0
   },
   "language/comments": {
@@ -361,8 +361,8 @@
    "skip": 0
   },
   "language/directive-prologue": {
-   "pass": 62,
-   "fail": 0,
+   "pass": 61,
+   "fail": 1,
    "skip": 0
   },
   "language/eval-code": {
@@ -376,8 +376,8 @@
    "skip": 0
   },
   "language/expressions": {
-   "pass": 10868,
-   "fail": 255,
+   "pass": 10332,
+   "fail": 791,
    "skip": 33
   },
   "language/function-code": {
@@ -386,13 +386,13 @@
    "skip": 0
   },
   "language/future-reserved-words": {
-   "pass": 55,
-   "fail": 0,
+   "pass": 49,
+   "fail": 6,
    "skip": 0
   },
   "language/global-code": {
-   "pass": 42,
-   "fail": 0,
+   "pass": 34,
+   "fail": 8,
    "skip": 0
   },
   "language/identifier-resolution": {
@@ -401,8 +401,8 @@
    "skip": 0
   },
   "language/identifiers": {
-   "pass": 268,
-   "fail": 0,
+   "pass": 263,
+   "fail": 5,
    "skip": 0
   },
   "language/import": {
@@ -411,23 +411,23 @@
    "skip": 13
   },
   "language/keywords": {
-   "pass": 25,
-   "fail": 0,
+   "pass": 24,
+   "fail": 1,
    "skip": 0
   },
   "language/line-terminators": {
-   "pass": 41,
-   "fail": 0,
+   "pass": 39,
+   "fail": 2,
    "skip": 0
   },
   "language/literals": {
-   "pass": 523,
-   "fail": 13,
+   "pass": 337,
+   "fail": 199,
    "skip": 0
   },
   "language/module-code": {
-   "pass": 520,
-   "fail": 79,
+   "pass": 490,
+   "fail": 109,
    "skip": 0
   },
   "language/punctuators": {
@@ -436,8 +436,8 @@
    "skip": 0
   },
   "language/reserved-words": {
-   "pass": 27,
-   "fail": 0,
+   "pass": 24,
+   "fail": 3,
    "skip": 0
   },
   "language/rest-parameters": {
@@ -456,8 +456,8 @@
    "skip": 0
   },
   "language/statements": {
-   "pass": 9240,
-   "fail": 141,
+   "pass": 8823,
+   "fail": 558,
    "skip": 18
   },
   "language/types": {
@@ -471,11 +471,11 @@
    "skip": 0
   }
  },
- "commit": "f669e618ff6236e27a60ed34c0bfd5db3306a389",
+ "commit": "1aee77aabf1e5dec1957e84e502172a5b112d3d2",
  "test262": "2a1ade303f72d3de80565c921d685222405c32ce",
  "totals": {
-  "pass": 44257,
-  "fail": 2200,
-  "skip": 2346
+  "pass": 44685,
+  "fail": 3354,
+  "skip": 764
  }
 }

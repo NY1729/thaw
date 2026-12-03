@@ -62,7 +62,7 @@ fn user_info(home: &str) -> String {
     )
 }
 
-fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -70,13 +70,17 @@ fn platform() -> &'static str {
     }
 }
 
-fn identity() -> String {
-    let platform = platform();
-    let arch = match std::env::consts::ARCH {
+pub(crate) fn arch() -> &'static str {
+    match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         v => v,
-    };
+    }
+}
+
+fn identity() -> String {
+    let platform = platform();
+    let arch = arch();
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let mut tmp = ["TMPDIR", "TMP", "TEMP"]
         .iter()
@@ -85,7 +89,7 @@ fn identity() -> String {
     if tmp.len() > 1 && tmp.ends_with('/') {
         tmp.pop();
     }
-    let mut host = read("/etc/hostname");
+    let mut host = host_name();
     if host.is_empty() {
         host = "localhost".into();
     }
@@ -94,16 +98,16 @@ fn identity() -> String {
          \"release\":{},\"version\":{},\"machine\":{},\"endianness\":{},\"userInfo\":{}}}",
         q(platform),
         q(arch),
-        q(if platform == "linux" {
-            "Linux"
-        } else {
-            platform
+        q(match platform {
+            "linux" => "Linux",
+            "darwin" => "Darwin",
+            other => other,
         }),
         q(&host),
         q(&home),
         q(&tmp),
-        q(&read("/proc/sys/kernel/osrelease")),
-        q(&read("/proc/sys/kernel/version")),
+        q(&kernel_release()),
+        q(&kernel_version()),
         q(std::env::consts::ARCH),
         q(if cfg!(target_endian = "little") {
             "LE"
@@ -173,7 +177,186 @@ pub(crate) fn linux_cpu_metadata(
         .collect()
 }
 
+#[cfg(not(target_os = "macos"))]
+fn host_name() -> String {
+    read("/etc/hostname")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn kernel_release() -> String {
+    read("/proc/sys/kernel/osrelease")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn kernel_version() -> String {
+    read("/proc/sys/kernel/version")
+}
+
+#[cfg(target_os = "macos")]
+fn host_name() -> String {
+    sysctl_string("kern.hostname")
+}
+
+#[cfg(target_os = "macos")]
+fn kernel_release() -> String {
+    sysctl_string("kern.osrelease")
+}
+
+#[cfg(target_os = "macos")]
+fn kernel_version() -> String {
+    sysctl_string("kern.version")
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_raw(name: &str) -> Vec<u8> {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return Vec::new();
+    };
+    let mut size = 0usize;
+    // SAFETY: the first call only asks for the size; the second fills a buffer of that size.
+    unsafe {
+        if libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+        {
+            return Vec::new();
+        }
+        let mut buffer = vec![0u8; size];
+        if libc::sysctlbyname(
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+        {
+            return Vec::new();
+        }
+        buffer.truncate(size);
+        buffer
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_string(name: &str) -> String {
+    let bytes = sysctl_raw(name);
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u64(name: &str) -> u64 {
+    let bytes = sysctl_raw(name);
+    match bytes.len() {
+        4 => u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64,
+        8 => u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
+        _ => 0,
+    }
+}
+
+/// Free memory in bytes from the Mach VM statistics (what libuv reports as `os.freemem()`).
+#[cfg(target_os = "macos")]
+pub(crate) fn free_memory_bytes() -> u64 {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+    // SAFETY: vm_statistics64 is plain data; the count is its size in integer_t units.
+    unsafe {
+        let mut stats: libc::vm_statistics64 = std::mem::zeroed();
+        let mut words = (std::mem::size_of::<libc::vm_statistics64>()
+            / std::mem::size_of::<libc::integer_t>())
+            as libc::mach_msg_type_number_t;
+        #[allow(deprecated)]
+        let host = libc::mach_host_self();
+        let status = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&mut stats as *mut libc::vm_statistics64).cast(),
+            &mut words,
+        );
+        if status == 0 {
+            stats.free_count as u64 * page
+        } else {
+            0
+        }
+    }
+}
+
+/// Mach-backed statistics: per-core load ticks, memory, boot time and load average.
+#[cfg(target_os = "macos")]
+fn info() -> String {
+    let model = sysctl_string("machdep.cpu.brand_string");
+    // Apple Silicon exposes no hw.cpufrequency; libuv reports 0 there too.
+    let speed = sysctl_u64("hw.cpufrequency") / 1_000_000;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    let milliseconds = |ticks: u32| ticks as u64 * 1000 / hz;
+    let mut cpus = Vec::new();
+    // SAFETY: host_processor_info allocates the array in our address space; it is freed with vm_deallocate.
+    unsafe {
+        let mut count: libc::natural_t = 0;
+        let mut data: libc::processor_info_array_t = std::ptr::null_mut();
+        let mut words: libc::mach_msg_type_number_t = 0;
+        #[allow(deprecated)]
+        let host = libc::mach_host_self();
+        if libc::host_processor_info(
+            host,
+            libc::PROCESSOR_CPU_LOAD_INFO,
+            &mut count,
+            &mut data,
+            &mut words,
+        ) == 0
+        {
+            let loads = data as *const libc::processor_cpu_load_info;
+            for index in 0..count as usize {
+                let ticks = (*loads.add(index)).cpu_ticks;
+                // CPU_STATE_USER, SYSTEM, IDLE, NICE
+                cpus.push(format!(
+                    "{{\"model\":{},\"speed\":{speed},\"times\":{{\"user\":{},\"nice\":{},\"sys\":{},\"idle\":{},\"irq\":0}}}}",
+                    q(&model),
+                    milliseconds(ticks[0]),
+                    milliseconds(ticks[3]),
+                    milliseconds(ticks[1]),
+                    milliseconds(ticks[2]),
+                ));
+            }
+            #[allow(deprecated)]
+            libc::vm_deallocate(
+                libc::mach_task_self(),
+                data as libc::vm_address_t,
+                words as libc::vm_size_t * std::mem::size_of::<libc::integer_t>(),
+            );
+        }
+    }
+    // kern.boottime is a `struct timeval`: tv_sec then tv_usec.
+    let boot = sysctl_raw("kern.boottime");
+    let uptime = if boot.len() >= 8 {
+        let started = i64::from_ne_bytes(boot[..8].try_into().unwrap());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        (now - started).max(0) as f64
+    } else {
+        0.0
+    };
+    let mut load = [0f64; 3];
+    // SAFETY: getloadavg fills at most three doubles.
+    unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+    let par = std::thread::available_parallelism().map_or(1, |n| n.get());
+    format!(
+        "{{\"cpus\":[{}],\"totalmem\":{},\"freemem\":{},\"uptime\":{uptime},\"loadavg\":[{},{},{}],\"availableParallelism\":{par}}}",
+        cpus.join(","),
+        sysctl_u64("hw.memsize"),
+        free_memory_bytes(),
+        load[0],
+        load[1],
+        load[2],
+    )
+}
+
 /// `/proc`-backed statistics (zeros where the host has none).
+#[cfg(not(target_os = "macos"))]
 fn info() -> String {
     let cpuinfo = read("/proc/cpuinfo");
     let field = |key: &str| {
