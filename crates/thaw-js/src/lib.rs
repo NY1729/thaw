@@ -4884,6 +4884,21 @@ impl Interp {
         parsed: Result<a::Module, String>,
         script: bool,
     ) -> R<Value> {
+        // a run that starts while another script is executing (a lazily evaluated prelude or loader, a nested
+        // `run_sloppy`) must give the running script its run id back: `(run_id, span)` keys the function cache, so a
+        // leaked id made the rest of that script create functions from the other script's cached definitions
+        let saved_run = self.run_id;
+        let r = self.run_parsed_inner(source, parsed, script);
+        self.run_id = saved_run;
+        r
+    }
+
+    fn run_parsed_inner(
+        &mut self,
+        source: &str,
+        parsed: Result<a::Module, String>,
+        script: bool,
+    ) -> R<Value> {
         let mut module = parsed.map_err(|e| Ctl::Throw(Value::str(&e)))?;
         hints::annotate(&mut module, &mut self.ident_hints);
         self.run_id = next_run_id();

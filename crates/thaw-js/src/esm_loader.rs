@@ -217,3 +217,39 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod run_id_tests {
+    use crate::*;
+
+    // A script that runs while another is executing (the loader, a lazy prelude) must give the running script its
+    // run id back: `(run_id, span)` keys the function cache.
+    #[test]
+    fn a_nested_script_run_restores_the_running_scripts_run_id() {
+        let mut it = Interp::new();
+        let before = it.run_id;
+        it.run("1 + 1").unwrap();
+        assert_eq!(it.run_id, before);
+        it.run_sloppy("(function () { return 1 })").unwrap();
+        assert_eq!(it.run_id, before);
+    }
+
+    // The user-visible symptom: the loader is evaluated lazily by the first `import()`, in the middle of the script; the
+    // script's functions created after it took cached definitions of the loader whose source offset matched, so a
+    // handler could be replaced by another function. The padding moves the handlers across the loader's offsets.
+    #[test]
+    fn handlers_created_after_the_first_import_are_the_scripts_own() {
+        // paddings that collided with the loader's function offsets when the leak existed (they move with the loader text)
+        for pad in [7, 44, 106, 147, 243, 334] {
+            let mut it = Interp::new();
+            it.install_module_loader();
+            let src = format!(
+                "import('/nonexistent/none.mjs'){}.then(function () {{ console.log('resolved') }}, function (e) {{ console.log('rejected') }});",
+                " ".repeat(pad)
+            );
+            it.run(&src).unwrap_or_else(|_| panic!("pad {pad}: threw"));
+            let _ = it.run_jobs();
+            assert_eq!(it.out.join("|"), "rejected", "pad {pad}");
+        }
+    }
+}
