@@ -805,8 +805,8 @@ unsafe fn poll_uv_loop() -> bool {
 
     let loops = known_uv_loops();
     if loops.is_empty() { return false; }
-    let run = libc::dlsym(libc::RTLD_DEFAULT, c"uv_run".as_ptr());
-    let alive = libc::dlsym(libc::RTLD_DEFAULT, c"uv_loop_alive".as_ptr());
+    let run = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_run".as_ptr());
+    let alive = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_loop_alive".as_ptr());
     if run.is_null() || alive.is_null() { return true; }
     let run = std::mem::transmute::<*mut c_void, UvRun>(run);
     let alive = std::mem::transmute::<*mut c_void, UvLoopAlive>(alive);
@@ -836,8 +836,8 @@ unsafe fn uv_loop_has_work(event_loop: *mut c_void) -> bool {
     unsafe extern "C" fn count_handle(_: *mut c_void, arg: *mut c_void) {
         *(arg as *mut usize) += 1;
     }
-    let walk_symbol = libc::dlsym(libc::RTLD_DEFAULT, c"uv_walk".as_ptr());
-    let alive_symbol = libc::dlsym(libc::RTLD_DEFAULT, c"uv_loop_alive".as_ptr());
+    let walk_symbol = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_walk".as_ptr());
+    let alive_symbol = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_loop_alive".as_ptr());
     if walk_symbol.is_null() || alive_symbol.is_null() { return true; }
     let walk = std::mem::transmute::<*mut c_void, UvWalk>(walk_symbol);
     let alive = std::mem::transmute::<*mut c_void, UvLoopAlive>(alive_symbol);
@@ -899,7 +899,7 @@ unsafe fn owner_uv_loops_referenced() -> bool {
     type UvLoopAlive = unsafe extern "C" fn(*const c_void) -> i32;
     let loops = known_uv_loops();
     if loops.is_empty() { return false; }
-    let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"uv_loop_alive".as_ptr());
+    let symbol = crate::dl::dlsym(crate::dl::RTLD_DEFAULT, c"uv_loop_alive".as_ptr());
     if symbol.is_null() { return true; }
     let alive = std::mem::transmute::<*mut c_void, UvLoopAlive>(symbol);
     loops.into_iter().any(|event_loop| alive(event_loop as *const c_void) != 0)

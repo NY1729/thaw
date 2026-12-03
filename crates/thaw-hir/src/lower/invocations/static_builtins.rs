@@ -1670,13 +1670,49 @@ impl<'a> FnLowerer<'a> {
                     Box::new(HirExpr::Var("getDynamicValue".to_string())),
                     vec![HirExpr::Lit(HirLit::Str(crate::compiler_helpers::GLOBAL_OBJECT.into()))],
                 );
-                let dynamic = HirExpr::Call(
+                // The live prototype object (a handle), not a snapshot: it must stay `=== Array.prototype`.
+                let live = HirExpr::Call(
+                    Box::new(HirExpr::Var("callDynamicMethodHandle".to_string())),
+                    vec![
+                        holder.clone(),
+                        HirExpr::Lit(HirLit::Str("getPrototypeOf".to_string())),
+                        json_arguments.clone(),
+                    ],
+                );
+                // A `null` prototype (`Object.create(null)` rows) stays a plain Json null, not a handle.
+                let snapshot = HirExpr::Call(
                     Box::new(HirExpr::Var("callDynamicMethod".to_string())),
                     vec![
                         holder,
                         HirExpr::Lit(HirLit::Str("getPrototypeOf".to_string())),
                         json_arguments,
                     ],
+                );
+                let live = self.coerce_to_declared(&HirType::Json, live)?;
+                let dynamic = HirExpr::Conditional(
+                    Box::new(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_json_is_null".into())),
+                        vec![snapshot.clone()],
+                    )),
+                    Box::new(snapshot),
+                    Box::new(live),
+                    HirType::Json,
+                );
+                // A native array/object with no recorded prototype reports its realm's `Array.prototype`/
+                // `Object.prototype`; only the realm can name those, so it is re-asked of the engine.
+                let unrecorded = HirExpr::BinOp(
+                    BinOp::EqEqEq,
+                    Box::new(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_json_prototype_unrecorded".into())),
+                        vec![target.clone()],
+                    )),
+                    Box::new(HirExpr::Lit(HirLit::I64(1))),
+                );
+                let native = HirExpr::Conditional(
+                    Box::new(unrecorded),
+                    Box::new(dynamic.clone()),
+                    Box::new(native),
+                    HirType::Json,
                 );
                 let result = HirExpr::Conditional(
                     Box::new(json_has_borrowed_handle(target.clone())),

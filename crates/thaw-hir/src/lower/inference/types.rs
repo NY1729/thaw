@@ -2696,14 +2696,6 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::Json, source, "array write-back source")?;
                         return Ok(HirType::Json);
                     }
-                    "__thaw_json_buffer_sync" => {
-                        let [target, source] = args.as_slice() else {
-                            return Err("buffer write-back expects two operands".into());
-                        };
-                        self.expect_type(&HirType::Json, target, "buffer write-back target")?;
-                        self.expect_type(&HirType::Json, source, "buffer write-back source")?;
-                        return Ok(HirType::Json);
-                    }
                     "__thaw_json_array_slice" => {
                         let [value, start] = args.as_slice() else {
                             return Err("dynamic array rest expects two operands".into());
@@ -2856,6 +2848,13 @@ impl<'a> FnLowerer<'a> {
                         };
                         self.expect_type(&HirType::JsValue, projected, "live owner handle")?;
                         return self.infer_expr_type_inner(original);
+                    }
+                    "__thaw_json_prototype_unrecorded" => {
+                        let [value] = args.as_slice() else {
+                            return Err("JSON prototype probe expects one operand".into());
+                        };
+                        self.expect_type(&HirType::Json, value, "JSON prototype probe")?;
+                        return Ok(HirType::I64);
                     }
                     "__thaw_json_borrowed_handle_id" => {
                         let [value] = args.as_slice() else {

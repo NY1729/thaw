@@ -1160,13 +1160,9 @@ fn open_numeric_flags(
     Ok(unsafe { std::fs::File::from_raw_fd(raw) })
 }
 
-#[cfg(not(unix))]
-fn open_numeric_flags(_: &std::path::Path, _: &str, _: u32) -> std::io::Result<std::fs::File> {
-    Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
-}
-
 /// `fd_open` (string flags: `r`, `w`, `a+`, `wx`, ...; numeric `#bits[,mode]`) and the `fd_*` operations
 /// on the files it opened.
+#[cfg(unix)]
 fn fd_op(op: &str, p: &std::path::Path, path: &str, value: &str) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
@@ -1544,14 +1540,17 @@ fn fs_fstatfs_type(fd: std::os::fd::RawFd) -> std::io::Result<u64> {
     Ok(unsafe { st.assume_init() }.f_type as u64)
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "aix"
-)))]
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "aix"
+    ))
+))]
 fn fs_fstatfs_type(_: std::os::fd::RawFd) -> std::io::Result<u64> {
     Ok(0)
 }

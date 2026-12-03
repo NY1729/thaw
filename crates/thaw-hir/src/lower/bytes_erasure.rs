@@ -85,7 +85,12 @@ fn erase_reached_recursive_layouts() {
             break;
         }
         for key in pending {
-            crate::update_recursive_layout(&key, erase_ty);
+            // Not under the registry lock: erasing may look layouts up.
+            let mut layout = HirType::Recursive(key.clone()).expand();
+            if matches!(layout, HirType::Object(_)) {
+                erase_ty(&mut layout);
+                crate::register_recursive_layout(&key, layout);
+            }
             done.insert(key);
         }
     }
@@ -226,6 +231,26 @@ fn erase_callable_ret(ty: &mut HirType) {
     }
 }
 
+/// A type nested in another (an object field, a function parameter or result) that is the registered
+/// layout of a recursive type, possibly unrolled a level or two, becomes its `Recursive` back-edge again:
+/// otherwise every use of such a native object (a method that returns itself) embeds a copy of the whole
+/// layout per unrolling level, which is megabytes per lambda capture and per binding.
+fn fold_to_back_edge(ty: &mut HirType) -> bool {
+    if !matches!(ty, HirType::Object(_)) {
+        return false;
+    }
+    match crate::recursive_key_for_unrolled(ty) {
+        Some(key) => {
+            SEEN_RECURSIVE.with(|keys| {
+                keys.borrow_mut().insert(key.clone());
+            });
+            *ty = HirType::Recursive(key);
+            true
+        }
+        None => false,
+    }
+}
+
 fn erase_ty(ty: &mut HirType) {
     match ty {
         HirType::Bytes => *ty = HirType::Array(Box::new(HirType::F64)),
@@ -248,14 +273,20 @@ fn erase_ty(ty: &mut HirType) {
         }
         HirType::Object(fields) => {
             for (_, field) in fields {
-                erase_ty(field);
+                if !fold_to_back_edge(field) {
+                    erase_ty(field);
+                }
             }
         }
         HirType::Function(params, ret) => {
             for param in params {
-                erase_ty(param);
+                if !fold_to_back_edge(param) {
+                    erase_ty(param);
+                }
             }
-            erase_callable_ret(ret);
+            if !fold_to_back_edge(ret) {
+                erase_callable_ret(ret);
+            }
         }
         HirType::FunctionWithThis(receiver, signature) => {
             erase_ty(receiver);

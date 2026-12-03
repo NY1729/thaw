@@ -409,6 +409,11 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_json_prototype_unrecorded",
+            i64_type.fn_type(&[i8_ptr.into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_json_borrowed_handle_id",
             i64_type.fn_type(&[i8_ptr.into()], false),
             Some(Linkage::External),
@@ -3178,11 +3183,6 @@ impl<'ctx> HirCompiler<'ctx> {
         );
         self.module.add_function(
             "thaw_json_array_assign",
-            i8_ptr.fn_type(&[i8_ptr.into(), i8_ptr.into()], false),
-            Some(Linkage::External),
-        );
-        self.module.add_function(
-            "thaw_json_buffer_sync",
             i8_ptr.fn_type(&[i8_ptr.into(), i8_ptr.into()], false),
             Some(Linkage::External),
         );

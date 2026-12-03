@@ -115,6 +115,10 @@ impl<'ctx> HirCompiler<'ctx> {
                 let json = self.compile_expr(json)?;
                 return self.compile_json_as_bigint(json);
             }
+            "__thaw_json_prototype_unrecorded" => {
+                return self.compile_single_arg_call(
+                    "thaw_json_prototype_unrecorded", args, "JSON prototype probe");
+            }
             "__thaw_json_borrowed_handle_id" => {
                 return self.compile_single_arg_call(
                     "thaw_json_borrowed_handle_id", args, "borrowed JSON handle");
@@ -972,24 +976,6 @@ impl<'ctx> HirCompiler<'ctx> {
                     .try_as_basic_value()
                     .basic()
                     .ok_or("thaw_json_array_assign returned no value".into());
-            }
-            "__thaw_json_buffer_sync" => {
-                let [target, source] = args else {
-                    return Err("buffer write-back expects two operands".into());
-                };
-                let target = self.compile_expr(target)?;
-                let source = self.compile_expr(source)?;
-                return self
-                    .builder
-                    .build_call(
-                        self.module.get_function("thaw_json_buffer_sync").unwrap(),
-                        &[target.into(), source.into()],
-                        "json_buffer_sync",
-                    )
-                    .map_err(|error| error.to_string())?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or("thaw_json_buffer_sync returned no value".into());
             }
             "__thaw_json_array_slice" => {
                 let [value, start] = args else {
