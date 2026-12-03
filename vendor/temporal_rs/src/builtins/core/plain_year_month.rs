@@ -336,15 +336,20 @@ impl PlainYearMonth {
     /// Returns the iso month value for this `YearMonth`.
     #[inline]
     #[must_use]
-    pub(crate) fn iso_month(&self) -> u8 {
+    pub fn iso_month(&self) -> u8 {
         self.iso.month
     }
 
     /// Returns the iso year value for this `YearMonth`.
     #[inline]
     #[must_use]
-    pub(crate) fn iso_year(&self) -> i32 {
+    pub fn iso_year(&self) -> i32 {
         self.iso.year
+    }
+
+    /// thaw: the ISO day of the reference date.
+    pub fn iso_day(&self) -> u8 {
+        self.iso.day
     }
 }
 
