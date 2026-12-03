@@ -1328,13 +1328,13 @@ unsafe extern "C" fn request_get_header(
 
 /// A `HirType::Bytes` value is the ordinary two-word array handle whose data word
 /// points at a byte view record, `{ len: u64, tag: u64, base: *mut u8, store: *mut
-/// ByteStore }`, over a `{ data, len, js, reserved }` backing store holding one `u8`
+/// ByteStore, next: *mut ByteView }`, over a `{ data, len, js, flags, ab_view, views }` backing store holding one `u8`
 /// per byte -- the layout `thaw-runtime`'s `native_values/bytes.rs` owns. `tag` is
 /// `BYTE_VIEW_MAGIC | flags`.
 const BYTE_VIEW_MAGIC: u64 = 0x7FF8_5EED_B17E_B100;
 const BYTE_VIEW_BUFFER: u64 = 1;
-const BYTE_VIEW_BYTES: usize = 32;
-const BYTE_STORE_BYTES: usize = 32;
+const BYTE_VIEW_BYTES: usize = 40;
+const BYTE_STORE_BYTES: usize = 48;
 
 /// Reads a `HirType::Bytes` argument back into raw bytes. A null handle or record
 /// (a failed allocation upstream) reads as empty rather than faulting across the
@@ -1379,10 +1379,13 @@ fn native_bytes_from_slice(bytes: &[u8]) -> *mut u8 {
         (block.add(8) as *mut u64).write(BYTE_VIEW_MAGIC | BYTE_VIEW_BUFFER);
         (block.add(16) as *mut *mut u8).write(data);
         (block.add(24) as *mut *mut u8).write(store);
+        (block.add(32) as *mut *mut u8).write(std::ptr::null_mut());
         (store as *mut *mut u8).write(data);
         (store.add(8) as *mut u64).write(bytes.len() as u64);
         (store.add(16) as *mut u64).write(0);
         (store.add(24) as *mut u64).write(0);
+        (store.add(32) as *mut *mut u8).write(std::ptr::null_mut());
+        (store.add(40) as *mut *mut u8).write(std::ptr::null_mut());
     }
     let handle = thaw_arena::thaw_arena_alloc(16, 8);
     if handle.is_null() {
