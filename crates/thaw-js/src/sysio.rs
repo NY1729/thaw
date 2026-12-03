@@ -62,7 +62,7 @@ fn user_info(home: &str) -> String {
     )
 }
 
-fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -70,13 +70,17 @@ fn platform() -> &'static str {
     }
 }
 
-fn identity() -> String {
-    let platform = platform();
-    let arch = match std::env::consts::ARCH {
+pub(crate) fn arch() -> &'static str {
+    match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         v => v,
-    };
+    }
+}
+
+fn identity() -> String {
+    let platform = platform();
+    let arch = arch();
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let mut tmp = ["TMPDIR", "TMP", "TEMP"]
         .iter()

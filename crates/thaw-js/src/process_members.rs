@@ -320,7 +320,7 @@ fn report_object(it: &mut Interp) -> Obj {
                 "x64"
             }),
         );
-        put(&header, "platform", Value::str("linux"));
+        put(&header, "platform", Value::str(crate::sysio::platform()));
         put(&report, "header", Value::Object(header));
         let stack = it.plain();
         put(&stack, "message", Value::str("No stack."));

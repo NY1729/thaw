@@ -2446,8 +2446,8 @@ impl Interp {
         self.rt.process = Some(p.clone());
         put(&p, "title", Value::str("node"));
         put(&p, "version", Value::str("v22.23.1"));
-        put(&p, "platform", Value::str("linux"));
-        put(&p, "arch", Value::str("x64"));
+        put(&p, "platform", Value::str(crate::sysio::platform()));
+        put(&p, "arch", Value::str(crate::sysio::arch()));
         // node-gyp / bindings read `process.config.variables` and `target_defaults` (empty, as a build-free runtime)
         let config = self.plain();
         put(&config, "variables", Value::Object(self.plain()));
