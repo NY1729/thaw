@@ -1357,13 +1357,13 @@ unsafe extern "C" fn request_get_header(
 
 /// A `HirType::Bytes` value is the ordinary two-word array handle whose data word
 /// points at a byte view record, `{ len: u64, tag: u64, base: *mut u8, store: *mut
-/// ByteStore, next: *mut ByteView }`, over a `{ data, len, js, flags, ab_view, views }` backing store holding one `u8`
+/// ByteStore, next: *mut ByteView, fixed_len }`, over a `{ data, len, js, flags, ab_view, views, max }` backing store holding one `u8`
 /// per byte -- the layout `thaw-runtime`'s `native_values/bytes.rs` owns. `tag` is
 /// `BYTE_VIEW_MAGIC | flags`.
 const BYTE_VIEW_MAGIC: u64 = 0x7FF8_5EED_B17E_B100;
 const BYTE_VIEW_BUFFER: u64 = 1;
-const BYTE_VIEW_BYTES: usize = 40;
-const BYTE_STORE_BYTES: usize = 48;
+const BYTE_VIEW_BYTES: usize = 48;
+const BYTE_STORE_BYTES: usize = 56;
 
 /// Reads a `HirType::Bytes` argument back into raw bytes. A null handle or record
 /// (a failed allocation upstream) reads as empty rather than faulting across the
@@ -1409,12 +1409,14 @@ fn native_bytes_from_slice(bytes: &[u8]) -> *mut u8 {
         (block.add(16) as *mut *mut u8).write(data);
         (block.add(24) as *mut *mut u8).write(store);
         (block.add(32) as *mut *mut u8).write(std::ptr::null_mut());
+        (block.add(40) as *mut u64).write(bytes.len() as u64);
         (store as *mut *mut u8).write(data);
         (store.add(8) as *mut u64).write(bytes.len() as u64);
         (store.add(16) as *mut u64).write(0);
         (store.add(24) as *mut u64).write(0);
         (store.add(32) as *mut *mut u8).write(std::ptr::null_mut());
         (store.add(40) as *mut *mut u8).write(std::ptr::null_mut());
+        (store.add(48) as *mut u64).write(0);
     }
     let handle = thaw_arena::thaw_arena_alloc(16, 8);
     if handle.is_null() {
@@ -4568,6 +4570,7 @@ struct Server {
     keep_alive_timeout: f64,
     max_headers_count: f64,
     max_requests_per_socket: f64,
+    keep_alive_timeout_buffer: f64,
 }
 
 #[repr(C)]
@@ -4825,6 +4828,7 @@ unsafe extern "C" fn server_set_number_option(
     let record = server_record(state) as *mut Server;
     match name.as_str() {
         "keepAliveTimeout" => (*record).keep_alive_timeout = value,
+        "keepAliveTimeoutBuffer" => (*record).keep_alive_timeout_buffer = value,
         "headersTimeout" => (*record).headers_timeout = value,
         "requestTimeout" => {
             (*record).request_timeout = value;
@@ -5044,6 +5048,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         keep_alive_timeout: 5000.0,
         max_headers_count: 0.0,
         max_requests_per_socket: 0.0,
+        keep_alive_timeout_buffer: 1000.0,
     }));
     unsafe { (*state).record.store(server as usize, Ordering::Release) };
     let state_address = state as usize;

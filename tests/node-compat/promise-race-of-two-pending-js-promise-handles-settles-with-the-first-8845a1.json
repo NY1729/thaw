@@ -1,0 +1,5 @@
+{
+  "name": "Promise.race of two pending js promise handles settles with the first",
+  "expect": "matched",
+  "source": "import * as tp from 'node:timers/promises';\nasync function main(): Promise<void> {\n  const sleep: any = tp.setTimeout;\n  const slow = sleep(30, 'slow');\n  const fast = sleep(2, 'fast');\n  console.log(await Promise.race([slow, fast]));\n  console.log(await slow);\n}\n"
+}

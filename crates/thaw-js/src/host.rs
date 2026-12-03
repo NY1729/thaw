@@ -1477,13 +1477,6 @@ impl Package {
         self.call_or_get(path, Some(args), false)
     }
 
-    /// Call an export addressed the way registry shims name it (the `.d.ts` function name). A package
-    /// whose `module.exports` is itself the function (`ms`, `minimist`) has no property of that name,
-    /// so an absent property falls back to `exports.default`, then to `exports` when callable.
-    pub fn call_export(&mut self, name: &str, args: &[Native]) -> Result<Native, HostError> {
-        self.call_or_get(name, Some(args), true)
-    }
-
     /// Read the value at `path` (`"VERSION"`, `"a.b"`) without calling it.
     pub fn get(&mut self, path: &str) -> Result<Native, HostError> {
         self.call_or_get(path, None, false)
@@ -1553,7 +1546,7 @@ impl Package {
     }
 
     /// A member of the entry exports by (possibly dotted) path, with the same fallbacks as
-    /// [`Package::call_export`] for a package whose `module.exports` is the value itself.
+    /// `Package::call_or_get` with the export fallback, for a package whose `module.exports` is the value itself.
     fn exports_member(&mut self, path: &str) -> Result<Value, HostError> {
         let (root, path) = self.select_root(path);
         let it = &mut self.interp;
@@ -3243,11 +3236,22 @@ impl WireOut {
                 },
                 _ => None,
             };
-            if let Some((store, off, len)) = external {
+            // An `ArrayBuffer` result is the whole store (`k` 1); a growable, shared, aliased or detached one stays a lease.
+            let external = external.map(|found| (found, 0)).or_else(|| match &v {
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::ArrayBuffer(data) if crate::typed::bytes_is_plain_owned(data) => {
+                        let len = crate::typed::bytes_raw(data).1;
+                        (len > 0).then(|| ((data.clone(), 0, len), 1))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            if let Some(((store, off, len), kind)) = external {
                 let (ptr, store_len) = crate::typed::bytes_raw(&store);
                 let pin = pin_store(&store);
                 self.nodes.push(format!(
-                    "{{\"xj\":{{\"p\":{},\"sl\":{store_len},\"o\":{off},\"l\":{len},\"k\":0,\"pin\":{pin},\"u\":{}}}}}",
+                    "{{\"xj\":{{\"p\":{},\"sl\":{store_len},\"o\":{off},\"l\":{len},\"k\":{kind},\"pin\":{pin},\"u\":{}}}}}",
                     ptr as usize,
                     thaw_tjs_release_store as extern "C" fn(u64) as usize
                 ));
@@ -4734,15 +4738,11 @@ pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_graph_result(
             let called = it
                 .call(&f, &Value::Undefined, &args)
                 .map_err(|c| classify(it, c))?;
-            let result = match it.await_settled(&called).map_err(|c| classify(it, c))? {
-                Some(Ok(v)) => v,
-                Some(Err(e)) => return Err(classify(it, Ctl::Throw(e))),
-                None => return Err(HostError::Thrown("promise never settled".into())),
-            };
+            let result = awaited_held(it, called)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
-                live_functions: false,
+                live_functions: true,
                 copy_root: false,
                 receiver: None,
                 nodes: Vec::new(),
@@ -4813,29 +4813,10 @@ pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_exact_consuming_result(
     args_json: *const c_char,
     handles: *const u8,
 ) -> ExactResult {
-    unsafe { exact_call(handle, args_json, handles, false) }
+    unsafe { exact_call(handle, args_json, handles) }
 }
 
-/// Like [`thaw_tjs_call_handle_mixed_exact_consuming_result`], but a returned Promise is awaited (the
-/// event loop runs until it settles): the result is its value, a rejection is the exception.
-///
-/// # Safety
-/// `handles` is a live native handle array (`[u64 count][u64; count]`).
-#[no_mangle]
-pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_exact_resolved_consuming_result(
-    handle: u64,
-    args_json: *const c_char,
-    handles: *const u8,
-) -> ExactResult {
-    unsafe { exact_call(handle, args_json, handles, true) }
-}
-
-unsafe fn exact_call(
-    handle: u64,
-    args_json: *const c_char,
-    handles: *const u8,
-    resolve: bool,
-) -> ExactResult {
+unsafe fn exact_call(handle: u64, args_json: *const c_char, handles: *const u8) -> ExactResult {
     let none = ExactResult {
         value: 0,
         exception_handle: 0,
@@ -4860,14 +4841,6 @@ unsafe fn exact_call(
             let mut args = it.array_items(&args);
             args.extend(values);
             let called = it.call(&f, &Value::Undefined, &args);
-            let called = match called {
-                Ok(v) if resolve => match it.await_settled(&v).map_err(|c| classify(it, c))? {
-                    Some(Ok(v)) => Ok(v),
-                    Some(Err(e)) => Err(Ctl::Throw(e)),
-                    None => return Err(HostError::Thrown("promise never settled".into())),
-                },
-                other => other,
-            };
             Ok(match called {
                 Ok(v) => Ok(store_handle(owner, v)),
                 Err(Ctl::Throw(t)) => {
@@ -5149,7 +5122,8 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
         eprintln!("thaw-js iterator_step({iterator}, {mode})");
     }
     let outcome: Result<Result<i64, (i64, bool)>, String> = (|| {
-        if mode > 23 {
+        // 6..=11 (an async step awaited in the host) no longer exist: `for await` begins and finishes its steps
+        if mode > 23 || (6..12).contains(&mode) {
             return Err("Invalid iterator step mode".to_string());
         }
         // 12..=17 begin an async step (the step Promise itself comes back, not awaited here), 18..=23 finish
@@ -5160,7 +5134,6 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
         } else {
             mode
         };
-        let (asynchronous, mode) = (mode >= 6, if mode >= 6 { mode - 6 } else { mode });
         let (capture, mode) = (mode >= 3, if mode >= 3 { mode - 3 } else { mode });
         let error = cstr(thrown_text);
         on_handle(iterator, |p, owner, iter| {
@@ -5190,13 +5163,6 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
                     if begin {
                         return Ok(step);
                     }
-                }
-                if asynchronous {
-                    step = match it.await_settled(&step)? {
-                        Some(Ok(v)) => v,
-                        Some(Err(e)) => return Err(Ctl::Throw(e)),
-                        None => return Err(Ctl::Throw(Value::str("promise never settled"))),
-                    };
                 }
                 if !matches!(step, Value::Object(_)) {
                     return it.throw_error("TypeError", "Iterator result is not an object");
@@ -9345,11 +9311,21 @@ mod live_result_lease_tests {
     }
 
     #[test]
-    fn plain_wire_keeps_an_arraybuffer_a_live_lease() {
-        // node 22: await crypto.subtle.digest(...) is a live ArrayBuffer (byteLength, Buffer.from(lease))
+    fn plain_wire_emits_a_fixed_arraybuffer_as_a_store_reference_and_keeps_a_growable_one_live() {
+        // a fixed plain ArrayBuffer crosses as an `xj` node of kind 1 (the whole store); a growable one stays a live lease
         let mut it = Interp::new();
         let buf = object(&mut it, "new Uint8Array([1, 2]).buffer");
         let (token, out) = token_of(&mut it, &buf);
+        assert_eq!(token, "{\"r\":0}");
+        assert!(out.leases.is_empty(), "{:?}", out.nodes);
+        assert!(
+            out.nodes[0].starts_with("{\"xj\":") && out.nodes[0].contains("\"l\":2,\"k\":1"),
+            "{:?}",
+            out.nodes
+        );
+
+        let growable = object(&mut it, "new ArrayBuffer(2, { maxByteLength: 4 })");
+        let (token, out) = token_of(&mut it, &growable);
         assert_eq!(token, "{\"r\":0}");
         assert_eq!(out.leases.len(), 1, "{:?}", out.nodes);
         thaw_tjs_release_handle(out.leases[0] as i64);
@@ -11417,7 +11393,7 @@ var __thaw_bundle_commonjs_contexts = JSON.parse("{\"p/index.js\":true,\"p/c.js\
 }
 
 /// thaw-js twins of the retired-engine-form module-wrapper behaviour tests that were removed from the bridge: how a
-/// registry bundle's exports are reached through [`Package::call_export`] (the production path), with the
+/// registry bundle's exports are reached through `Package::call_or_get` with the export fallback (the typed-call path), with the
 /// results Node 22 gives for the same source.
 #[cfg(test)]
 mod bridge_wrapper_behaviour_twin_tests {
@@ -11439,7 +11415,7 @@ var __thaw_bundle_entry_key = "p/index.js";
     fn call(body: &str, name: &str, args: &[Native]) -> Native {
         Package::load(&cjs(body))
             .expect("loads")
-            .call_export(name, args)
+            .call_or_get(name, Some(args), true)
             .expect("call")
     }
 
@@ -11504,7 +11480,8 @@ var __thaw_bundle_entry_key = "p/index.js";
         let body = "module.exports = function lodash() {}; module.exports.isNaN = function () { return false; };";
         let mut pkg = Package::load(&cjs(body)).expect("loads");
         assert_eq!(
-            pkg.call_export("isNaN", &[Native::Number(1.0)]).unwrap(),
+            pkg.call_or_get("isNaN", Some(&[Native::Number(1.0)]), true)
+                .unwrap(),
             Native::Bool(false)
         );
         let it = pkg.interp();
@@ -11556,12 +11533,19 @@ var __thaw_bundle_entry_key = "p/index.js";
             "module.exports = { stringify: function (x) { return 'hoek:' + x; } };",
         ))
         .unwrap();
-        assert_eq!(qs.call_export("stringify", &[s("a")]).unwrap(), s("qs:a"));
         assert_eq!(
-            hoek.call_export("stringify", &[s("a")]).unwrap(),
+            qs.call_or_get("stringify", Some(&[s("a")]), true).unwrap(),
+            s("qs:a")
+        );
+        assert_eq!(
+            hoek.call_or_get("stringify", Some(&[s("a")]), true)
+                .unwrap(),
             s("hoek:a")
         );
-        assert_eq!(qs.call_export("stringify", &[s("b")]).unwrap(), s("qs:b"));
+        assert_eq!(
+            qs.call_or_get("stringify", Some(&[s("b")]), true).unwrap(),
+            s("qs:b")
+        );
     }
 
     /// A hand-authored bundle with no factory (a bare global function, the retired-engine lane's old `loadScript` shape)
