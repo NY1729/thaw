@@ -144,8 +144,14 @@ const STORE_RESIZABLE: u64 = 4;
 const BYTE_VIEW_TRACKING: u64 = 16;
 /// A fixed-length view that a shrunk resizable store no longer covers: it reads length 0 until the store grows back.
 const BYTE_VIEW_OUT_OF_BOUNDS: u64 = 32;
-/// The largest `maxByteLength` a native resizable `ArrayBuffer` reserves inline; a larger one stays a thaw-js buffer.
-const MAX_INLINE_RESIZABLE: usize = 64 << 20;
+/// The store's bytes live outside the arena (`ByteStore::data` is a separate allocation released when the store's
+/// records are reclaimed): stores above `EXTERNAL_THRESHOLD`, so a big buffer neither bloats an arena block nor gets
+/// scanned as pointers.
+const STORE_EXTERNAL: u64 = 8;
+/// Stores larger than this are allocated outside the arena.
+const EXTERNAL_THRESHOLD: usize = 256 << 10;
+/// The largest `maxByteLength` of a native resizable `ArrayBuffer` (the bytes are reserved up front; untouched pages cost nothing).
+const MAX_RESIZABLE_BYTES: usize = 1 << 32;
 
 /// A view record. `len` is first so `[len]...` readers see the length; `tag` is
 /// `BYTE_VIEW_MAGIC | flags`, which tells a record from an `f64`-slot array (whose
@@ -205,10 +211,35 @@ unsafe fn alloc_byte_owner(len: usize, flags: u64) -> *mut u8 {
     unsafe { alloc_byte_owner_cap(len, len, flags, 0, false) }
 }
 
+thread_local! {
+    /// Out-of-arena store bytes: the owning view record (the arena allocation that tells when the store is
+    /// reclaimed), the bytes and their size.
+    static EXTERNAL_STORES: std::cell::RefCell<Vec<(usize, *mut u8, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Arena reset hook: frees the out-of-arena bytes of every store whose records were reclaimed (all of them on a
+/// non-tracing reset, the terminal cleanup).
+fn release_external_stores(tracing: bool) {
+    let dead: Vec<(usize, *mut u8, usize)> = EXTERNAL_STORES.with(|stores| {
+        let mut stores = stores.borrow_mut();
+        let (dead, live): (Vec<_>, Vec<_>) = std::mem::take(&mut *stores)
+            .into_iter()
+            .partition(|&(record, _, _)| !tracing || thaw_arena::was_reclaimed(record));
+        *stores = live;
+        dead
+    });
+    for (_, data, cap) in dead {
+        // SAFETY: allocated in `alloc_byte_owner_cap` with exactly this layout.
+        unsafe { std::alloc::dealloc(data, std::alloc::Layout::from_size_align_unchecked(cap, 16)) };
+    }
+}
+
 /// Like `alloc_byte_owner`, reserving `cap` bytes (`max` > 0: a resizable `ArrayBuffer` of that `maxByteLength`).
+/// A store above `EXTERNAL_THRESHOLD` keeps its bytes outside the arena.
 unsafe fn alloc_byte_owner_cap(len: usize, cap: usize, flags: u64, max: usize, resizable: bool) -> *mut u8 {
     let header = (std::mem::size_of::<ByteView>() + std::mem::size_of::<ByteStore>()).next_multiple_of(16);
-    let Some(total) = header.checked_add(cap) else {
+    let external = cap > EXTERNAL_THRESHOLD;
+    let Some(total) = header.checked_add(if external { 0 } else { cap }) else {
         return std::ptr::null_mut();
     };
     let block = thaw_arena::thaw_arena_alloc(total.max(header + 1), 16);
@@ -217,15 +248,31 @@ unsafe fn alloc_byte_owner_cap(len: usize, cap: usize, flags: u64, max: usize, r
     }
     let view = block.cast::<ByteView>();
     let store = unsafe { block.add(std::mem::size_of::<ByteView>()) }.cast::<ByteStore>();
-    let data = unsafe { block.add(header) };
+    let data = if external {
+        let Ok(layout) = std::alloc::Layout::from_size_align(cap, 16) else {
+            return std::ptr::null_mut();
+        };
+        let data = unsafe { std::alloc::alloc_zeroed(layout) };
+        if data.is_null() {
+            return data;
+        }
+        thaw_arena::register_reset_hook(release_external_stores);
+        EXTERNAL_STORES.with(|stores| stores.borrow_mut().push((block as usize, data, cap)));
+        data
+    } else {
+        let data = unsafe { block.add(header) };
+        unsafe { data.write_bytes(0, cap) };
+        data
+    };
     let tracked = flags & BYTE_VIEW_ARRAY_BUFFER != 0;
     unsafe {
-        data.write_bytes(0, cap);
         store.write(ByteStore {
             data,
             len,
             js: 0,
-            flags: (if tracked { STORE_TRACKED } else { 0 }) | if resizable { STORE_RESIZABLE } else { 0 },
+            flags: (if tracked { STORE_TRACKED } else { 0 })
+                | (if resizable { STORE_RESIZABLE } else { 0 })
+                | (if external { STORE_EXTERNAL } else { 0 }),
             ab_view: if tracked { view } else { std::ptr::null_mut() },
             views: if tracked { view } else { std::ptr::null_mut() },
             max,
@@ -1545,7 +1592,7 @@ fn f16_bits_to_f64(bits: u16) -> f64 {
 /// inline. Null (the caller throws a RangeError) when `len > max` or `max` is beyond the inline limit.
 pub extern "C" fn thaw_arraybuffer_alloc_resizable(len: f64, max: f64) -> *mut u8 {
     let (len, max) = (if len.is_finite() && len > 0.0 { len as usize } else { 0 }, if max.is_finite() && max > 0.0 { max as usize } else { 0 });
-    if len > max || max > MAX_INLINE_RESIZABLE {
+    if len > max || max > MAX_RESIZABLE_BYTES {
         return std::ptr::null_mut();
     }
     unsafe { alloc_byte_owner_cap(len, max, BYTE_VIEW_ARRAY_BUFFER, max, true) }
@@ -1635,6 +1682,25 @@ pub unsafe extern "C" fn thaw_arraybuffer_transfer(buffer: *mut u8, length: f64)
         }
     }
     output
+}
+
+#[cfg(test)]
+mod external_store_tests {
+    use super::*;
+
+    #[test]
+    fn a_non_tracing_reset_frees_every_out_of_arena_store() {
+        let cap = EXTERNAL_THRESHOLD + 16;
+        let layout = std::alloc::Layout::from_size_align(cap, 16).unwrap();
+        let before = EXTERNAL_STORES.with(|stores| stores.borrow().len());
+        for record in [0x10usize, 0x20, 0x30] {
+            let data = unsafe { std::alloc::alloc_zeroed(layout) };
+            EXTERNAL_STORES.with(|stores| stores.borrow_mut().push((record, data, cap)));
+        }
+        assert_eq!(EXTERNAL_STORES.with(|stores| stores.borrow().len()), before + 3);
+        release_external_stores(false);
+        assert_eq!(EXTERNAL_STORES.with(|stores| stores.borrow().len()), 0);
+    }
 }
 
 #[cfg(test)]
