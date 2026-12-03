@@ -2074,7 +2074,7 @@ mod entry_native_tests {
         let json = it.to_str(&ok).to_string();
         assert!(json.starts_with("{\"code\":\""), "{json}");
         assert!(
-            json.ends_with("\"tla\":true,\"imports\":[\"a\"]}"),
+            json.ends_with("\"tla\":true,\"imports\":[\"a\"],\"links\":{\"local\":[],\"indirect\":[],\"stars\":[],\"imports\":[]}}"),
             "{json}"
         );
         let bad = it
