@@ -109,6 +109,13 @@ impl<'a> FnLowerer<'a> {
         object: HirExpr,
         object_type: HirType,
     ) -> Result<Target, String> {
+        // A recursive declaration's back-edge names its layout: assign through the layout.
+        if matches!(object_type, HirType::Recursive(_)) {
+            let layout = object_type.expand();
+            if layout != object_type {
+                return self.lower_member_target_from_receiver(member, object, layout);
+            }
+        }
         // `stack[i] = v` / `stack.length = n` on a class extending `Array`
         // write through to the wrapped array.
         if let Some(base @ HirType::Array(_)) = native_base_type(&object_type).cloned() {

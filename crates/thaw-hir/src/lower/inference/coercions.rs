@@ -1124,6 +1124,21 @@ impl<'a> FnLowerer<'a> {
             if actual.contains_recursive() && actual.expand() == *declared {
                 return Ok(value);
             }
+            // A value typed through a back-edge is converted through its layout: bind it at the
+            // expanded type first (a back-edge value is already that layout), then coerce the binding.
+            if actual.contains_recursive() && !declared.contains_recursive() {
+                let expanded = actual.expand();
+                if expanded != actual {
+                    let name = format!("__thaw_recursive_view_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(name.clone(), expanded.clone());
+                    let coerced = self.coerce_to_declared(declared, HirExpr::Var(name.clone()))?;
+                    return Ok(HirExpr::Block(vec![
+                        HirStmt::Let(name, expanded, value),
+                        HirStmt::Return(Some(coerced)),
+                    ]));
+                }
+            }
         }
         self.coerce_to_declared_expanded(declared, value)
     }
