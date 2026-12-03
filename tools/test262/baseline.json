@@ -341,8 +341,8 @@
    "skip": 0
   },
   "language/block-scope": {
-   "pass": 53,
-   "fail": 92,
+   "pass": 144,
+   "fail": 1,
    "skip": 0
   },
   "language/comments": {
@@ -376,8 +376,8 @@
    "skip": 0
   },
   "language/expressions": {
-   "pass": 10332,
-   "fail": 791,
+   "pass": 10499,
+   "fail": 624,
    "skip": 33
   },
   "language/function-code": {
@@ -426,8 +426,8 @@
    "skip": 0
   },
   "language/module-code": {
-   "pass": 490,
-   "fail": 109,
+   "pass": 494,
+   "fail": 105,
    "skip": 0
   },
   "language/punctuators": {
@@ -456,8 +456,8 @@
    "skip": 0
   },
   "language/statements": {
-   "pass": 8823,
-   "fail": 558,
+   "pass": 9032,
+   "fail": 349,
    "skip": 18
   },
   "language/types": {
@@ -471,11 +471,11 @@
    "skip": 0
   }
  },
- "commit": "1aee77aabf1e5dec1957e84e502172a5b112d3d2",
+ "commit": "38895a8e6cc94b481bc6dd92d39fb0a371091e44",
  "test262": "2a1ade303f72d3de80565c921d685222405c32ce",
  "totals": {
-  "pass": 44685,
-  "fail": 3354,
+  "pass": 45156,
+  "fail": 2883,
   "skip": 764
  }
 }

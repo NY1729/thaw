@@ -247,7 +247,7 @@ pub fn parse_javascript_with_source_map_named(
         }
         return Err("failed to parse JavaScript source".into());
     }
-    if let Some((span, msg)) = early::first_error(&module) {
+    if let Some((span, msg)) = early::first_error(&module, false) {
         let (line, col) = cm
             .try_lookup_char_pos(span.lo)
             .map(|l| (l.line, l.col.0 + 1))
@@ -332,7 +332,7 @@ pub fn parse_javascript_module_located(
     })?;
     match parser.take_errors().first() {
         None => {
-            if let Some((span, msg)) = early::first_error(&module) {
+            if let Some((span, msg)) = early::first_error(&module, false) {
                 return Err(failure(&cm, span, msg));
             }
             let mut module = module;
@@ -409,7 +409,7 @@ pub fn parse_javascript_eval_located(
                     "using declarations are not allowed at the top level of a script".into(),
                 ));
             }
-            if let Some((span, msg)) = early::first_error(&module) {
+            if let Some((span, msg)) = early::first_error(&module, true) {
                 return Err(failure(&cm, span, msg));
             }
             if !cx.super_call && using::has_super_call(&module) {
