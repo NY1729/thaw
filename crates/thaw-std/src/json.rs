@@ -9015,7 +9015,7 @@ fn is_thaw_internal_wrapper(value: &Value) -> bool {
 /// fixed set.
 /// `Error.captureStackTrace(target)` on a plain object: an own `stack` of `name: message` (V8's
 /// `Error.prototype.toString` defaults) plus the generated frame line.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn thaw_json_capture_stack_trace(
@@ -9032,7 +9032,7 @@ pub unsafe extern "C" fn thaw_json_capture_stack_trace(
 }
 
 /// See the x86-64 variant.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn thaw_json_capture_stack_trace(
@@ -9049,7 +9049,7 @@ pub unsafe extern "C" fn thaw_json_capture_stack_trace(
 
 /// See the x86-64 variant; without a known frame layout no frames are captured.
 #[cfg(not(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 #[no_mangle]
@@ -9257,6 +9257,15 @@ fn is_native_iterator(value: &Value) -> bool {
 #[no_mangle]
 pub extern "C" fn thaw_json_is_bytes(value: *const Value) -> u8 {
     u8::from(matches!(unsafe { value.as_ref() }, Some(Value::Bytes(_))))
+}
+
+/// Whether `value` is a byte view that is detached or out of bounds (its typed-array / DataView methods then throw).
+#[no_mangle]
+pub extern "C" fn thaw_json_bytes_unusable(value: *const Value) -> u8 {
+    u8::from(match unsafe { value.as_ref() } {
+        Some(Value::Bytes(bytes)) => (unsafe { thaw_bytes_console_info(bytes.record, 6.0) }) != 0.0,
+        _ => false,
+    })
 }
 
 /// Whether `value` holds a BigInt (a cheap check for the `any` arithmetic dispatch).

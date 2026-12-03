@@ -66,7 +66,10 @@ impl CompiledFn {
         // and takes its own buffer, so no live frame is ever shared
         // `arguments` copies the values before the parameters move them out of `args`
         let arguments = match &self.frame {
-            Some(init) if init.arguments => Some(it.array(args.to_vec())),
+            Some(init) if init.arguments => {
+                let strict = self.strict || scope.strict.get();
+                Some(it.make_arguments(args, callee, strict)?)
+            }
             _ => None,
         };
         let mut slots = it.frame_pool.pop().unwrap_or_default();

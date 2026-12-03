@@ -354,6 +354,8 @@ pub struct ObjData {
     error_proto: Cell<bool>,
     /// Made by an Error constructor ([[ErrorData]]): stays an error after its prototype changes (`util.types`).
     error_instance: Cell<bool>,
+    /// An `arguments` object (class tag `Arguments`).
+    arguments_obj: Cell<bool>,
     proto: RefCell<Option<Obj>>,
     kind: RefCell<Kind>,
     frozen: Cell<bool>,
@@ -1629,6 +1631,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         raw_this: Cell::new(false),
         error_proto: Cell::new(false),
         error_instance: Cell::new(false),
+        arguments_obj: Cell::new(false),
         proto: RefCell::new(proto),
         kind: RefCell::new(kind),
         frozen: Cell::new(false),
@@ -2286,6 +2289,69 @@ impl Interp {
         Value::Object(new_obj(Some(self.array_proto.clone()), Kind::Array(items)))
     }
 
+    /// An `arguments` object: an ordinary object with indexed copies of the call's arguments (the parameters are not
+    /// aliased), `length`, `Symbol.iterator` (`Array.prototype.values`) and `callee` (the function when sloppy, a
+    /// thrower accessor when strict).
+    pub(crate) fn make_arguments(
+        &mut self,
+        args: &[Value],
+        callee: &Value,
+        strict: bool,
+    ) -> R<Value> {
+        let o = self.plain();
+        o.arguments_obj.set(true);
+        for (i, v) in args.iter().enumerate() {
+            put(&o, &i.to_string(), v.clone());
+        }
+        put_with(
+            &o,
+            "length",
+            Value::Number(args.len() as f64),
+            true,
+            false,
+            true,
+        );
+        if self.rt.args_iter.is_none() {
+            let sym = self
+                .lookup(&self.global.clone(), "Symbol")
+                .unwrap_or(Value::Undefined);
+            let tag = self.get(&sym, "iterator")?;
+            let key = self.key_of(&tag);
+            let values = self.get(&Value::Object(self.array_proto.clone()), "values")?;
+            self.rt.args_iter = Some((key, values));
+        }
+        if let Some((key, values)) = self.rt.args_iter.clone() {
+            put_with(&o, &key, values, true, false, true);
+        }
+        if strict {
+            if self.rt.args_thrower.is_none() {
+                let t = self.native(|it, _, _| {
+                    it.throw_error("TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
+                });
+                self.rt.args_thrower = Some(t);
+            }
+            let t = self.rt.args_thrower.clone();
+            let mut props = o.raw_props.borrow_mut();
+            push_prop(
+                &o,
+                &mut props,
+                Prop {
+                    key: "callee".into(),
+                    slot: Slot::Accessor {
+                        get: t.clone(),
+                        set: t,
+                    },
+                    enumerable: false,
+                    writable: false,
+                    configurable: false,
+                },
+            );
+        } else {
+            put_with(&o, "callee", callee.clone(), true, false, true);
+        }
+        Ok(Value::Object(o))
+    }
+
     pub(crate) fn plain(&self) -> Obj {
         new_obj(Some(self.object_proto.clone()), Kind::Plain)
     }
@@ -2733,7 +2799,29 @@ impl Interp {
             return self.join_items(&items, sep).map(Into::into);
         }
         if !matches!(&*o.kind.borrow(), Kind::Array(_)) {
-            return Ok("".into());
+            // a generic array-like: `length` (ToLength), then each index through [[Get]]
+            if !self.enter_walk(o) {
+                return Ok("".into());
+            }
+            let out = (|| {
+                let length = self.get(this, "length")?;
+                let n = self.tonum(&length)?;
+                let n = if n.is_nan() {
+                    0.0
+                } else {
+                    n.trunc().clamp(0.0, 9007199254740991.0)
+                };
+                if n > 50_000_000.0 {
+                    return self.throw_error("RangeError", "Invalid string length");
+                }
+                let mut items = Vec::with_capacity(n as usize);
+                for k in 0..n as usize {
+                    items.push(self.get_index(this, k)?);
+                }
+                self.join_items(&items, sep)
+            })();
+            self.leave_walk();
+            return out.map(Into::into);
         }
         // ES: an array that reaches itself joins that reference as the empty string
         if !self.enter_walk(o) {
@@ -2846,6 +2934,17 @@ impl Interp {
         match v {
             Value::Str(s) if top => s.to_string(),
             Value::Str(s) => format!("'{s}'"),
+            Value::Object(o) if o.arguments_obj.get() => {
+                let n = match self.get(v, "length") {
+                    Ok(Value::Number(n)) => n as usize,
+                    _ => 0,
+                };
+                let items: Vec<Value> = (0..n)
+                    .map(|i| self.get(v, &i.to_string()).unwrap_or(Value::Undefined))
+                    .collect();
+                let arr = self.array(items);
+                format!("[Arguments] {}", self.inspect(&arr, false))
+            }
             Value::Object(o) => {
                 // inspect cannot throw: past the stack guard a nested value prints as a placeholder
                 if self.too_deep() {
@@ -3535,6 +3634,15 @@ impl Interp {
                 }
             }
         }
+        // ArraySetLength: the new length is `ToNumber`'d first (valueOf runs once, abrupt completions propagate)
+        let value = if key == "length"
+            && !matches!(value, Value::Number(_))
+            && matches!(&*o.kind.borrow(), Kind::Array(_))
+        {
+            Value::Number(self.tonum(&value)?)
+        } else {
+            value
+        };
         // set when a new array length is not a uint32 (a RangeError below)
         let mut bad_len = false;
         let refused = {
@@ -3926,7 +4034,9 @@ impl Interp {
                 frame.declare("%superctor", Value::Bool(true), false);
             }
             if def.uses_arguments {
-                frame.declare("arguments", self.array(args.to_vec()), true);
+                let strict = def.strict || frame.strict.get();
+                let made = self.make_arguments(args, f, strict)?;
+                frame.declare("arguments", made, true);
             }
         }
         // a parameter list with an initializer: every parameter name is in its TDZ until its own turn, so a
@@ -7919,7 +8029,18 @@ fn host_thread_stack_has_room(sp: usize) -> bool {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn host_thread_stack_has_room(sp: usize) -> bool {
+    // SAFETY: plain pthread queries on the current thread; Apple reports the high address.
+    unsafe {
+        let me = libc::pthread_self();
+        let high = libc::pthread_get_stackaddr_np(me) as usize;
+        let size = libc::pthread_get_stacksize_np(me);
+        size != 0 && high >= size && sp >= high - size + (size / 8 + (4 << 20)).min(size / 2)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn host_thread_stack_has_room(_sp: usize) -> bool {
     false
 }
