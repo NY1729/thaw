@@ -50,12 +50,17 @@ impl CompiledFn {
         // the same normalisation as `call_closure_ast`: sloppy undefined/null `this` is the global object
         let this = if self.arrow || !self.uses_this {
             Value::Undefined
-        } else if !(self.strict || scope.strict.get())
-            && matches!(this, Value::Undefined | Value::Null)
-        {
-            Value::Object(it.global_object.clone())
-        } else {
+        } else if self.strict || scope.strict.get() {
             this.clone()
+        } else {
+            match this {
+                Value::Undefined | Value::Null => Value::Object(it.global_object.clone()),
+                // a sloppy function sees a primitive `this` as its wrapper object
+                Value::Str(_) | Value::Number(_) | Value::Bool(_) | Value::BigInt(_) => {
+                    Value::Object(it.box_primitive(this.clone()))
+                }
+                _ => this.clone(),
+            }
         };
         // a recycled buffer (`resize` fills it with Undefined); a nested call finds the pool empty or smaller
         // and takes its own buffer, so no live frame is ever shared

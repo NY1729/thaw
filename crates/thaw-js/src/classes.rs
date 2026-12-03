@@ -505,6 +505,7 @@ impl Interp {
 
     /// `super(...args)` inside a derived constructor.
     pub(crate) fn super_call(&mut self, args: &[Value], scope: &Rc<Scope>) -> R<Value> {
+        self.rt.super_calls += 1;
         let class = self.lookup(scope, "%class").unwrap_or(Value::Undefined);
         let this = self.this_of(scope);
         let parent = match &class {
