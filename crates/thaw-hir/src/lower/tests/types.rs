@@ -6334,6 +6334,20 @@ fn an_unrolled_copy_of_a_recursive_layout_folds_back_and_hashes_like_the_back_ed
 }
 
 #[test]
+fn folding_unrolled_layouts_keeps_the_token_and_shrinks_the_type() {
+    let key = crate::new_recursive_key("Shrink");
+    let method = |ret: HirType| ("shrink_next".to_string(), HirType::Function(vec![HirType::F64], Box::new(ret)));
+    let layout = HirType::Object(vec![method(HirType::Recursive(key.clone())), ("shrink_n".to_string(), HirType::F64)]);
+    crate::register_recursive_layout(&key, layout.clone());
+    let deep = HirType::Object(vec![method(HirType::Object(vec![method(layout.clone()), ("shrink_n".to_string(), HirType::F64)])), ("shrink_n".to_string(), HirType::F64)]);
+    let mut folded = deep.clone();
+    crate::fold_unrolled_layouts(&mut folded);
+    assert!(format!("{folded:?}").len() < format!("{deep:?}").len());
+    let (HirType::Object(a), HirType::Object(b)) = (&deep, &folded) else { unreachable!() };
+    assert_eq!(crate::native_object_layout_token(a), crate::native_object_layout_token(b));
+}
+
+#[test]
 fn a_native_layout_token_is_a_field_wise_prefix_that_tells_types_apart() {
     let one = vec![("a".to_string(), HirType::F64)];
     let two = vec![("a".to_string(), HirType::F64), ("b".to_string(), HirType::Str)];
