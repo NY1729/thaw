@@ -31,10 +31,6 @@ const TABLE: &[(&str, Policy)] = &[
         "thaw_tjs_call_handle_mixed_exact_consuming_result",
         Policy::Lenient,
     ),
-    (
-        "thaw_tjs_call_handle_mixed_exact_resolved_consuming_result",
-        Policy::Lenient,
-    ),
     ("thaw_tjs_call_handle_mixed_graph_result", Policy::Lenient),
     (
         "thaw_tjs_call_handle_mixed_handle_graph_args_consuming_result",
