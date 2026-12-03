@@ -1148,6 +1148,7 @@ impl<'a> FnLowerer<'a> {
                     | "__thaw_bytes_reorder"
                     | "__thaw_bytes_store_length"
                     | "__thaw_bytes_byte_offset"
+                    | "__thaw_arraybuffer_resize"
                     | "__thaw_dataview_get"
                     | "__thaw_dataview_set"
                     | "__thaw_bytes_kind"

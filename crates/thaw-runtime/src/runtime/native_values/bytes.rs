@@ -128,14 +128,24 @@ struct ByteStore {
     flags: u64,
     /// The `ArrayBuffer` view of this store, created once so `buf.buffer === buf.buffer`.
     ab_view: *mut ByteView,
-    /// Every view of a tracked store, newest first (`ByteView::next`): `transfer()` detaches all of them.
+    /// Every view of a tracked store, newest first (`ByteView::next`): `transfer()` and `resize()` update all of them.
     views: *mut ByteView,
+    /// `maxByteLength` of a resizable `ArrayBuffer` (its bytes are reserved inline up to here).
+    max: usize,
 }
 
 /// `ab.transfer()` moved the bytes out: every view of the store reads length 0.
 const STORE_DETACHED: u64 = 1;
 /// The store is an `ArrayBuffer` (or has exposed one): its views are linked in `ByteStore::views`.
 const STORE_TRACKED: u64 = 2;
+/// A resizable `ArrayBuffer` (`ByteStore::max` is its `maxByteLength`, possibly 0).
+const STORE_RESIZABLE: u64 = 4;
+/// A view without an explicit length over a resizable store follows the store's length (`new Uint8Array(rab)`).
+const BYTE_VIEW_TRACKING: u64 = 16;
+/// A fixed-length view that a shrunk resizable store no longer covers: it reads length 0 until the store grows back.
+const BYTE_VIEW_OUT_OF_BOUNDS: u64 = 32;
+/// The largest `maxByteLength` a native resizable `ArrayBuffer` reserves inline; a larger one stays a thaw-js buffer.
+const MAX_INLINE_RESIZABLE: usize = 64 << 20;
 
 /// A view record. `len` is first so `[len]...` readers see the length; `tag` is
 /// `BYTE_VIEW_MAGIC | flags`, which tells a record from an `f64`-slot array (whose
@@ -148,6 +158,9 @@ struct ByteView {
     store: *mut ByteStore,
     /// The next view of the same tracked store.
     next: *mut ByteView,
+    /// The length the view was created with: a fixed-length view over a resizable store comes back in bounds
+    /// when the store grows again (`resize()` restores `len` from here).
+    fixed_len: usize,
 }
 
 /// Links `view` into its store's view list when the store is tracked.
@@ -189,8 +202,13 @@ fn view_flags(view: &ByteView) -> u64 {
 }
 
 unsafe fn alloc_byte_owner(len: usize, flags: u64) -> *mut u8 {
+    unsafe { alloc_byte_owner_cap(len, len, flags, 0, false) }
+}
+
+/// Like `alloc_byte_owner`, reserving `cap` bytes (`max` > 0: a resizable `ArrayBuffer` of that `maxByteLength`).
+unsafe fn alloc_byte_owner_cap(len: usize, cap: usize, flags: u64, max: usize, resizable: bool) -> *mut u8 {
     let header = (std::mem::size_of::<ByteView>() + std::mem::size_of::<ByteStore>()).next_multiple_of(16);
-    let Some(total) = header.checked_add(len) else {
+    let Some(total) = header.checked_add(cap) else {
         return std::ptr::null_mut();
     };
     let block = thaw_arena::thaw_arena_alloc(total.max(header + 1), 16);
@@ -202,16 +220,24 @@ unsafe fn alloc_byte_owner(len: usize, flags: u64) -> *mut u8 {
     let data = unsafe { block.add(header) };
     let tracked = flags & BYTE_VIEW_ARRAY_BUFFER != 0;
     unsafe {
-        data.write_bytes(0, len);
+        data.write_bytes(0, cap);
         store.write(ByteStore {
             data,
             len,
             js: 0,
-            flags: if tracked { STORE_TRACKED } else { 0 },
+            flags: (if tracked { STORE_TRACKED } else { 0 }) | if resizable { STORE_RESIZABLE } else { 0 },
             ab_view: if tracked { view } else { std::ptr::null_mut() },
             views: if tracked { view } else { std::ptr::null_mut() },
+            max,
         });
-        view.write(ByteView { len, tag: BYTE_VIEW_MAGIC | flags, base: data, store, next: std::ptr::null_mut() });
+        view.write(ByteView {
+            len,
+            tag: BYTE_VIEW_MAGIC | flags,
+            base: data,
+            store,
+            next: std::ptr::null_mut(),
+            fixed_len: len,
+        });
     }
     block
 }
@@ -230,6 +256,7 @@ unsafe fn new_byte_view(parent: *const u8, start: usize, len: usize) -> *mut u8 
             base: parent.base.add(start),
             store: parent.store,
             next: std::ptr::null_mut(),
+            fixed_len: len,
         });
         register_view(block.cast());
     }
@@ -696,6 +723,7 @@ pub unsafe extern "C" fn thaw_bytes_buffer(buffer: *const u8) -> *mut u8 {
             base: store.data,
             store: view.store,
             next: std::ptr::null_mut(),
+            fixed_len: store.len,
         });
         if first {
             register_view(buffer.cast_mut());
@@ -730,7 +758,13 @@ pub unsafe extern "C" fn thaw_bytes_from_buffer_like(
         let available = view.len;
         let start = if byte_offset.is_nan() { 0 } else { (byte_offset.max(0.0) as usize).min(available) };
         let count = if length.is_nan() { available - start } else { (length.max(0.0) as usize).min(available - start) };
-        unsafe { new_byte_view(source.cast(), start, count) }
+        let created = unsafe { new_byte_view(source.cast(), start, count) };
+        if length.is_nan() && unsafe { (*view.store).flags } & STORE_RESIZABLE != 0 {
+            if let Some(made) = unsafe { created.cast::<ByteView>().as_mut() } {
+                made.tag |= BYTE_VIEW_TRACKING;
+            }
+        }
+        created
     } else {
         let bytes = unsafe { view_bytes(source.cast()) }.unwrap_or_default();
         let start = if byte_offset.is_nan() { 0 } else { (byte_offset.max(0.0) as usize).min(bytes.len()) };
@@ -742,7 +776,7 @@ pub unsafe extern "C" fn thaw_bytes_from_buffer_like(
         output
     };
     if let Some(view) = unsafe { result.cast::<ByteView>().as_mut() } {
-        view.tag = BYTE_VIEW_MAGIC | flags;
+        view.tag = BYTE_VIEW_MAGIC | flags | (view.tag & BYTE_VIEW_TRACKING);
     }
     result
 }
@@ -1237,6 +1271,7 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
             flags: if tracked { STORE_TRACKED } else { 0 },
             ab_view: if tracked { view } else { std::ptr::null_mut() },
             views: if tracked { view } else { std::ptr::null_mut() },
+            max: 0,
         });
         view.write(ByteView {
             len: view_len,
@@ -1244,6 +1279,7 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
             base: store_data.add(view_offset),
             store,
             next: std::ptr::null_mut(),
+            fixed_len: view_len,
         });
     }
     block
@@ -1330,8 +1366,9 @@ pub unsafe extern "C" fn thaw_dataview_new(buffer: *const u8, offset: f64, len: 
     let start = if offset.is_nan() { 0 } else { (offset.max(0.0) as usize).min(source.len) };
     let count = if len.is_nan() { source.len - start } else { (len.max(0.0) as usize).min(source.len - start) };
     let view = unsafe { new_byte_view(buffer, start, count) };
-    if let Some(view) = unsafe { view.cast::<ByteView>().as_mut() } {
-        view.tag = BYTE_VIEW_MAGIC | BYTE_VIEW_DATAVIEW;
+    if let Some(made) = unsafe { view.cast::<ByteView>().as_mut() } {
+        let tracking = if len.is_nan() && unsafe { (*source.store).flags } & STORE_RESIZABLE != 0 { BYTE_VIEW_TRACKING } else { 0 };
+        made.tag = BYTE_VIEW_MAGIC | BYTE_VIEW_DATAVIEW | tracking;
     }
     view
 }
@@ -1423,6 +1460,11 @@ pub unsafe extern "C" fn thaw_bytes_console_info(buffer: *const u8, field: f64) 
     if field == 3.0 {
         return (view as *const ByteView as usize) as f64;
     }
+    // Fields 4 / 5: `ArrayBuffer.prototype.resizable` / `maxByteLength`.
+    if field == 4.0 || field == 5.0 {
+        let store = unsafe { &*view.store };
+        return if field == 4.0 { f64::from(u8::from(store.flags & STORE_RESIZABLE != 0)) } else if store.flags & STORE_RESIZABLE != 0 { store.max as f64 } else { store.len as f64 };
+    }
     if field != 0.0 {
         return view.len as f64;
     }
@@ -1496,6 +1538,70 @@ fn f16_bits_to_f64(bits: u16) -> f64 {
         31 => f64::NAN,
         _ => (1.0 + mantissa / 1024.0) * 2f64.powi(exponent - 15),
     }
+}
+
+#[no_mangle]
+/// `new ArrayBuffer(len, { maxByteLength })`: a zero-filled resizable `ArrayBuffer` whose `max` bytes are reserved
+/// inline. Null (the caller throws a RangeError) when `len > max` or `max` is beyond the inline limit.
+pub extern "C" fn thaw_arraybuffer_alloc_resizable(len: f64, max: f64) -> *mut u8 {
+    let (len, max) = (if len.is_finite() && len > 0.0 { len as usize } else { 0 }, if max.is_finite() && max > 0.0 { max as usize } else { 0 });
+    if len > max || max > MAX_INLINE_RESIZABLE {
+        return std::ptr::null_mut();
+    }
+    unsafe { alloc_byte_owner_cap(len, max, BYTE_VIEW_ARRAY_BUFFER, max, true) }
+}
+
+#[no_mangle]
+/// `ab.resize(newLength)`: `0` done, `1` not resizable (or detached; the caller throws a TypeError), `2` a length
+/// beyond `maxByteLength` (RangeError). Every view of the store is updated: the `ArrayBuffer` view and
+/// length-tracking views follow the new length, fixed-length views go out of bounds (length 0) when the store no
+/// longer covers them and come back when it grows.
+///
+/// # Safety
+///
+/// `buffer` must be an `ArrayBuffer` view record.
+pub unsafe extern "C" fn thaw_arraybuffer_resize(buffer: *const u8, length: f64) -> f64 {
+    let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else {
+        return 1.0;
+    };
+    let store = unsafe { &mut *view.store };
+    if store.flags & STORE_RESIZABLE == 0 || store.flags & STORE_DETACHED != 0 {
+        return 1.0;
+    }
+    if !(length >= 0.0 && length.is_finite()) || length > store.max as f64 {
+        return 2.0;
+    }
+    let new_len = length as usize;
+    if new_len < store.len {
+        unsafe { std::slice::from_raw_parts_mut(store.data.add(new_len), store.len - new_len) }.fill(0);
+    }
+    store.len = new_len;
+    let mut current = store.views;
+    while !current.is_null() {
+        unsafe {
+            let v = &mut *current;
+            let offset = (v.base as usize).saturating_sub(store.data as usize);
+            if v.tag & BYTE_VIEW_ARRAY_BUFFER != 0 {
+                v.len = new_len;
+            } else if v.tag & BYTE_VIEW_TRACKING != 0 {
+                if offset <= new_len {
+                    v.len = new_len - offset;
+                    v.tag &= !BYTE_VIEW_OUT_OF_BOUNDS;
+                } else {
+                    v.len = 0;
+                    v.tag |= BYTE_VIEW_OUT_OF_BOUNDS;
+                }
+            } else if offset + v.fixed_len <= new_len {
+                v.len = v.fixed_len;
+                v.tag &= !BYTE_VIEW_OUT_OF_BOUNDS;
+            } else {
+                v.len = 0;
+                v.tag |= BYTE_VIEW_OUT_OF_BOUNDS;
+            }
+            current = v.next;
+        }
+    }
+    0.0
 }
 
 #[no_mangle]
