@@ -8435,7 +8435,10 @@ fn bundle_group(source: &str) -> Option<String> {
 fn alias_grouped_root(name: &str, key: &str, handle: usize) {
     if GROUPED.with(|g| g.borrow().contains(key)) {
         GROUPED.with(|g| g.borrow_mut().insert(name.to_string()));
-        let _ = with_package(handle, |p| Ok(p.alias_root(name, key)));
+        let _ = with_package(handle, |p| {
+            p.alias_root(name, key);
+            Ok(())
+        });
     }
 }
 
