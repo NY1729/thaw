@@ -1151,6 +1151,51 @@ pub unsafe extern "C" fn thaw_bytes_equals(a: *const u8, b: *const u8) -> bool {
 }
 
 #[no_mangle]
+/// A view over a store the caller owns (a thaw-js `ArrayBuffer`), no copy: the store is `store_len` bytes at
+/// `store_data`, the view covers `len` bytes at `offset` in it, `kind` is 0 `Buffer`, 1 `ArrayBuffer` (the whole
+/// store), 2 `DataView`, 3 plain `Uint8Array`, and `js` is the owner's pin id (kept in `ByteStore::js`). Only the
+/// two records are allocated here; the caller keeps the memory alive until this record is reclaimed.
+///
+/// # Safety
+///
+/// `store_data` is valid for `store_len` bytes, and `offset + len <= store_len`, until the caller releases it.
+pub unsafe extern "C" fn thaw_bytes_from_external(
+    store_data: *mut u8,
+    store_len: usize,
+    offset: usize,
+    len: usize,
+    kind: u8,
+    js: u64,
+) -> *mut u8 {
+    if offset.checked_add(len).is_none_or(|end| end > store_len) {
+        return std::ptr::null_mut();
+    }
+    let header = std::mem::size_of::<ByteView>() + std::mem::size_of::<ByteStore>();
+    let block = thaw_arena::thaw_arena_alloc(header, 16);
+    if block.is_null() {
+        return block;
+    }
+    let (flags, view_len, view_offset) = match kind {
+        0 => (BYTE_VIEW_BUFFER, len, offset),
+        1 => (BYTE_VIEW_ARRAY_BUFFER, store_len, 0),
+        2 => (BYTE_VIEW_DATAVIEW, len, offset),
+        _ => (0, len, offset),
+    };
+    let view = block.cast::<ByteView>();
+    let store = unsafe { block.add(std::mem::size_of::<ByteView>()) }.cast::<ByteStore>();
+    unsafe {
+        store.write(ByteStore { data: store_data, len: store_len, js, _reserved: 0 });
+        view.write(ByteView {
+            len: view_len,
+            tag: BYTE_VIEW_MAGIC | flags,
+            base: store_data.add(view_offset),
+            store,
+        });
+    }
+    block
+}
+
+#[no_mangle]
 /// `Buffer.alloc(size)` -- a zero-filled byte buffer of `size` bytes
 /// (clamped at 0; a fractional/negative size truncates like `Buffer`).
 pub extern "C" fn thaw_bytes_alloc(size: f64) -> *mut u8 {
