@@ -48,5 +48,5 @@ the baseline with `--update-baseline` in the same change.
 A negative test passes only if the engine exits non-zero, prints the expected error type, and (for `parse` / `resolution`
 phases) runs none of the test's code. Before, any non-zero exit passed, so an early error the engine does not detect
 (the script ran and threw `$DONOTEVALUATE`) counted as a pass. The totals therefore fell once, by an apparent drop, not a
-regression: pass 44302 -> 42772 (-1530; language/ -1336, built-ins/RegExp -192, annexB -2), fail 2155 -> 3684.
+regression: pass 46215 -> 44685 (-1530; language/ -1336, built-ins/RegExp -192, annexB -2), fail 1857 -> 3354 (the 33 `error-stack-accessor` tests moved to skip: 731 -> 764).
 The tests that fell are the real list of early errors the parser does not report.
