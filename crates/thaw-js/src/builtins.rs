@@ -94,9 +94,14 @@ pub(crate) const PRELUDE: &str = r#"
     return C;
   }
   var E = mkError('Error', null);
-  def(E.prototype, 'toString', function () {
-    var m = String(this.message);
-    return m ? this.name + ': ' + m : String(this.name);
+  def(E.prototype, 'toString', function toString() {
+    'use strict';
+    var O = this;
+    if (O === null || (typeof O !== 'object' && typeof O !== 'function')) throw new TypeError('Error.prototype.toString requires that \'this\' be an Object');
+    var name = O.name, msg = O.message;
+    name = name === undefined ? 'Error' : `${name}`;
+    msg = msg === undefined ? '' : `${msg}`;
+    return name === '' ? msg : msg === '' ? name : name + ': ' + msg;
   });
   // default stack is the header and one frame line; with Error.prepareStackTrace set, the frames above ctorOpt are cut
   function captureStackTrace(target, ctorOpt) {
@@ -111,6 +116,9 @@ pub(crate) const PRELUDE: &str = r#"
     objectDefineProperty(target, 'stack', { value: value, writable: true, enumerable: false, configurable: true });
   }
   def(E, 'captureStackTrace', captureStackTrace);
+  var errorBrand = __thaw_brand;
+  var isErrorFns = { isError(arg) { return arg !== null && typeof arg === 'object' && errorBrand(arg) === 'Error'; } };
+  def(E, 'isError', isErrorFns.isError);
   // V8 hook (plain node 22 default: a named function); assignable by addon loaders (`bindings` saves and restores it);
   // the engine does not call it yet (no CallSites)
   function ErrorPrepareStackTrace(error, callsites) { return String(error); }
@@ -304,48 +312,45 @@ pub(crate) const PRELUDE: &str = r#"
 /// the object, else the internal class tag. Shared with the host query that asks for a live
 /// handle's tag (thaw-js host.rs, operation 32).
 pub(crate) fn object_prototype_to_string(it: &mut Interp, this: &Value) -> R<Value> {
-    // an own or inherited string `Symbol.toStringTag` names the object
-    if matches!(this, Value::Object(_)) {
-        let symbol = it
-            .lookup(&it.global.clone(), "Symbol")
-            .unwrap_or(Value::Undefined);
-        let tag = it.get(&symbol, "toStringTag")?;
-        let key = it.key_of(&tag);
-        if let Value::Str(tag) = it.get(this, &key)? {
-            return Ok(Value::str(&format!("[object {tag}]")));
+    // ToObject(this): a primitive is boxed so its prototype's `Symbol.toStringTag` is consulted
+    let subject = match this {
+        Value::Undefined | Value::Hole => return Ok(Value::str("[object Undefined]")),
+        Value::Null => return Ok(Value::str("[object Null]")),
+        Value::Object(_) => this.clone(),
+        p => Value::Object(it.box_primitive(p.clone())),
+    };
+    // builtinTag: only Array, Function, Error, Boolean, Number, String, Date and RegExp name themselves;
+    // IsArray looks through a proxy (a revoked one throws)
+    let target = it.proxy_unwrap(&subject, "isArray")?;
+    let is_array =
+        matches!(&target, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)));
+    let builtin = if is_array {
+        "Array"
+    } else if subject.is_callable() {
+        "Function"
+    } else if let Value::Object(o) = &subject {
+        match &*o.kind.borrow() {
+            Kind::RegExp(_) => "RegExp",
+            Kind::Wrapper(Value::Number(_)) => "Number",
+            Kind::Wrapper(Value::Str(_)) => "String",
+            Kind::Wrapper(Value::Bool(_)) => "Boolean",
+            Kind::Plain if o.arguments_obj.get() => "Arguments",
+            Kind::Plain if find_in_chain(o, "__time").is_some() => "Date",
+            Kind::Plain if is_error_instance(o) => "Error",
+            _ => "Object",
         }
+    } else {
+        "Object"
+    };
+    let symbol = it
+        .lookup(&it.global.clone(), "Symbol")
+        .unwrap_or(Value::Undefined);
+    let tag = it.get(&symbol, "toStringTag")?;
+    let key = it.key_of(&tag);
+    if let Value::Str(tag) = it.get(&subject, &key)? {
+        return Ok(Value::str(&format!("[object {tag}]")));
     }
-    Ok(Value::str(match this {
-        Value::Undefined | Value::Hole => "[object Undefined]",
-        Value::Null => "[object Null]",
-        Value::Number(_) => "[object Number]",
-        Value::Bool(_) => "[object Boolean]",
-        Value::Str(_) => "[object String]",
-        Value::BigInt(_) => "[object BigInt]",
-        Value::Object(o) => match &*o.kind.borrow() {
-            Kind::Array(_) => "[object Array]",
-            Kind::Closure { .. } | Kind::Native(_) => "[object Function]",
-            Kind::RegExp(_) => "[object RegExp]",
-            Kind::Map(_) => "[object Map]",
-            Kind::Set(_) => "[object Set]",
-            Kind::Symbol { .. } => "[object Symbol]",
-            Kind::Promise(_) => "[object Promise]",
-            Kind::ArrayBuffer(_) => "[object ArrayBuffer]",
-            Kind::Typed(t) => t.ty.tag(),
-            Kind::Wrapper(Value::Number(_)) => "[object Number]",
-            Kind::Wrapper(Value::Str(_)) => "[object String]",
-            Kind::Wrapper(Value::BigInt(_)) => "[object BigInt]",
-            Kind::Wrapper(_) => "[object Boolean]",
-            Kind::Plain if find_in_chain(o, "__time").is_some() => "[object Date]",
-            Kind::Plain if is_error_instance(o) => "[object Error]",
-            Kind::Plain
-            | Kind::Global
-            | Kind::Generator(_)
-            | Kind::CollIter(_)
-            | Kind::Proxy(_)
-            | Kind::RawJson(_) => "[object Object]",
-        },
-    }))
+    Ok(Value::str(&format!("[object {builtin}]")))
 }
 
 /// `__thaw_brand(v)`: the internal class of an object, read from its kind or its hidden slots (never from the
@@ -787,6 +792,21 @@ fn this_str(it: &mut Interp, this: &Value, name: &str) -> R<JsStr> {
     it.tostr(this)
 }
 
+/// ECMAScript WhiteSpace and LineTerminator (Rust's `char::is_whitespace` has U+0085 but lacks U+FEFF).
+fn js_ws(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
 /// ToIntegerOrInfinity of a position argument, clamped to `0..=len` (`undefined` gives `default`).
 fn position_arg(it: &mut Interp, v: &Value, default: usize, len: usize) -> R<usize> {
     if matches!(v, Value::Undefined) {
@@ -869,7 +889,8 @@ fn canonical_flags(flags: &str) -> String {
 fn put_regexp_slots(o: &Obj, source: &str, flags: &str) {
     put_hidden(o, "source", Value::str(&escape_regexp_source(source)));
     put_hidden(o, "flags", Value::str(&canonical_flags(flags)));
-    put_hidden(o, "lastIndex", Value::Number(0.0));
+    // an own data property: writable, not enumerable, not configurable
+    put_with(o, "lastIndex", Value::Number(0.0), true, false, false);
 }
 
 /// `anonymous(params) {body}` for the `Function` constructor family: the last argument is the body,
@@ -986,19 +1007,45 @@ impl Interp {
         None
     }
 
+    /// `Set(R, "lastIndex", n, true)`: a read-only `lastIndex` throws.
+    fn set_last_index(&mut self, o: &Obj, n: f64) -> R<()> {
+        let writable = o
+            .position("lastIndex")
+            .is_none_or(|i| o.raw_props.borrow()[i].writable);
+        if !writable {
+            return self.throw_error(
+                "TypeError",
+                "Cannot assign to read only property 'lastIndex' of object '[object RegExp]'",
+            );
+        }
+        put_hidden(o, "lastIndex", Value::Number(n));
+        Ok(())
+    }
+
     /// One `exec`: returns the match array (with `index`/`input`) and updates `lastIndex`.
     fn regexp_exec(&mut self, re_obj: &Obj, re: &regress::Regex, s: &JsStr) -> R<Value> {
         let flags = regexp_flags(re_obj);
         let (global, sticky) = (flags.contains('g'), flags.contains('y'));
-        let last = if global || sticky {
+        // RegExpBuiltinExec always reads lastIndex (ToLength, which can run user code), but only g/y use it
+        let last = {
             let v = self.get(&Value::Object(re_obj.clone()), "lastIndex")?;
-            self.num(&v).max(0.0) as usize
-        } else {
-            0
+            let n = self.tonum(&v)?;
+            let n = if n.is_nan() {
+                0.0
+            } else {
+                n.trunc().clamp(0.0, 9007199254740991.0)
+            };
+            if global || sticky {
+                n as usize
+            } else {
+                0
+            }
         };
         let ascii = s.is_ascii_cached();
         if last > str_len_with(s, ascii) {
-            put_hidden(re_obj, "lastIndex", Value::Number(0.0));
+            if global || sticky {
+                self.set_last_index(re_obj, 0.0)?;
+            }
             return Ok(Value::Null);
         }
         let start = unit_to_byte_with(s, ascii, last);
@@ -1008,17 +1055,13 @@ impl Interp {
             .filter(|m| !sticky || m.start() == start);
         let Some(m) = found else {
             if global || sticky {
-                put_hidden(re_obj, "lastIndex", Value::Number(0.0));
+                self.set_last_index(re_obj, 0.0)?;
             }
             return Ok(Value::Null);
         };
         self.record_match(s, &m);
         if global || sticky {
-            put_hidden(
-                re_obj,
-                "lastIndex",
-                Value::Number(byte_to_unit_with(s, ascii, m.end()) as f64),
-            );
+            self.set_last_index(re_obj, byte_to_unit_with(s, ascii, m.end()) as f64)?;
         }
         let mut items = vec![Value::str(&s[m.range()])];
         for g in m.groups().skip(1) {
@@ -1037,11 +1080,42 @@ impl Interp {
             if named.is_empty() {
                 put(ao, "groups", Value::Undefined);
             } else {
-                let g = self.plain();
-                for (n, r) in named {
-                    put(&g, &n, r.map_or(Value::Undefined, |r| Value::str(&s[r])));
+                // the groups object has a null prototype
+                let g = new_obj(None, Kind::Plain);
+                for (n, r) in &named {
+                    put(
+                        &g,
+                        n,
+                        r.clone().map_or(Value::Undefined, |r| Value::str(&s[r])),
+                    );
                 }
                 put(ao, "groups", Value::Object(g));
+            }
+            // the `d` flag: `indices` holds [start, end] in UTF-16 units per group, and the same split by group name
+            if flags.contains('d') {
+                let pair = |it: &mut Interp, r: Option<std::ops::Range<usize>>| match r {
+                    Some(r) => it.array(vec![
+                        Value::Number(byte_to_unit_with(s, ascii, r.start) as f64),
+                        Value::Number(byte_to_unit_with(s, ascii, r.end) as f64),
+                    ]),
+                    None => Value::Undefined,
+                };
+                let all: Vec<_> = m.groups().collect();
+                let items: Vec<Value> = all.into_iter().map(|r| pair(self, r)).collect();
+                let indices = self.array(items);
+                if let Value::Object(io) = &indices {
+                    if named.is_empty() {
+                        put(io, "groups", Value::Undefined);
+                    } else {
+                        let g = new_obj(None, Kind::Plain);
+                        for (n, r) in named {
+                            let v = pair(self, r);
+                            put(&g, &n, v);
+                        }
+                        put(io, "groups", Value::Object(g));
+                    }
+                }
+                put(ao, "indices", indices);
             }
         }
         Ok(arr)
@@ -1276,6 +1350,8 @@ impl Interp {
     /// descriptor, a `get`/`set` that is neither callable nor undefined, or accessor fields mixed with
     /// `value`/`writable` throw a TypeError. Every define path calls this once before it applies anything.
     pub(crate) fn prop_desc_of(&mut self, desc: &Value) -> R<PropDesc> {
+        let is_sym =
+            matches!(desc, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. }));
         let Value::Object(d) = desc else {
             let shown = self.to_str(desc);
             return self.throw_error(
@@ -1283,8 +1359,14 @@ impl Interp {
                 &format!("Property description must be an object: {shown}"),
             );
         };
+        if is_sym {
+            return self.throw_error(
+                "TypeError",
+                "Property description must be an object: Symbol()",
+            );
+        }
         let has = |it: &mut Interp, k: &str| -> R<Option<Value>> {
-            if find_in_chain(d, k).is_some() {
+            if it.has_property(desc, k)? {
                 return Ok(Some(it.get(desc, k)?));
             }
             Ok(None)
@@ -1446,7 +1528,33 @@ impl Interp {
         }
         if is_array_elem {
             if let Some(v) = d.value {
-                self.set(&Value::Object(o.clone()), key, v)?;
+                if key == "length" {
+                    // ArraySetLength: ToUint32(v) must equal ToNumber(v); a truncation stopped by a
+                    // non-configurable element shortens as far as it can and then refuses
+                    let n = self.tonum(&v)?;
+                    if n.fract() != 0.0 || !(0.0..=4294967295.0).contains(&n) {
+                        return self.throw_error("RangeError", "Invalid array length");
+                    }
+                    let cur_len = match &*o.kind.borrow() {
+                        Kind::Array(items) => array_length(o, items.len()),
+                        _ => n,
+                    };
+                    if n != cur_len {
+                        self.set(&Value::Object(o.clone()), key, Value::Number(n))?;
+                        let now = match &*o.kind.borrow() {
+                            Kind::Array(items) => array_length(o, items.len()),
+                            _ => n,
+                        };
+                        if now != n {
+                            if d.writable.as_ref().is_some_and(|w| !w.truthy()) {
+                                o.len_ro.set(true);
+                            }
+                            return Ok(false);
+                        }
+                    }
+                } else {
+                    self.set(&Value::Object(o.clone()), key, v)?;
+                }
             }
             // the value applies before the flag: `{value: 1, writable: false}` truncates, then freezes
             if key == "length" && d.writable.as_ref().is_some_and(|w| !w.truthy()) {
@@ -1500,11 +1608,11 @@ impl Interp {
                 Some(Slot::Accessor { get, set }) => (get, set),
                 _ => (None, None),
             };
-            if let Some(v) = d.get.clone().filter(|v| v.is_callable()) {
-                g = Some(v);
+            if let Some(v) = &d.get {
+                g = v.is_callable().then(|| v.clone());
             }
-            if let Some(v) = d.set.clone().filter(|v| v.is_callable()) {
-                s = Some(v);
+            if let Some(v) = &d.set {
+                s = v.is_callable().then(|| v.clone());
             }
             Slot::Accessor { get: g, set: s }
         } else {
@@ -1841,16 +1949,65 @@ impl Interp {
         math1!("log", f64::ln);
         math1!("log2", f64::log2);
         math1!("log10", f64::log10);
-        math1!("round", |x: f64| (x + 0.5).floor());
+        math1!("sinh", f64::sinh);
+        math1!("cosh", f64::cosh);
+        math1!("tanh", f64::tanh);
+        math1!("asinh", f64::asinh);
+        math1!("acosh", f64::acosh);
+        math1!("atanh", f64::atanh);
+        math1!("expm1", f64::exp_m1);
+        math1!("log1p", f64::ln_1p);
+        math1!("round", |x: f64| {
+            if !x.is_finite() || x.fract() == 0.0 {
+                return x;
+            }
+            // floor(x + 0.5) double-rounds near 0.5; -0 is kept for -0.5 <= x < 0
+            let r = x.floor();
+            let r = if x - r >= 0.5 { r + 1.0 } else { r };
+            if r == 0.0 && x < 0.0 {
+                -0.0
+            } else {
+                r
+            }
+        });
         math1!("sign", |x: f64| if x.is_nan() || x == 0.0 {
             x
         } else {
             x.signum()
         });
         self.set_native(&math, "pow", |it, _, args| {
-            Ok(Value::Number(
-                it.num(&arg(args, 0)).powf(it.num(&arg(args, 1))),
-            ))
+            let (x, y) = (
+                it.tonum_numeric(&arg(args, 0))?,
+                it.tonum_numeric(&arg(args, 1))?,
+            );
+            // Number::exponentiate differs from powf for a NaN exponent, and for |x| = 1 with an infinite one
+            Ok(Value::Number(if y.is_nan() {
+                f64::NAN
+            } else if y == 0.0 {
+                1.0
+            } else if x.abs() == 1.0 && y.is_infinite() {
+                f64::NAN
+            } else {
+                x.powf(y)
+            }))
+        });
+        self.set_native(&math, "hypot", |it, _, args| {
+            let mut nums = Vec::with_capacity(args.len());
+            for v in args {
+                nums.push(it.tonum_numeric(v)?);
+            }
+            if nums.iter().any(|n| n.is_infinite()) {
+                return Ok(Value::Number(f64::INFINITY));
+            }
+            if nums.iter().any(|n| n.is_nan()) {
+                return Ok(Value::Number(f64::NAN));
+            }
+            let max = nums.iter().fold(0.0f64, |m, n| m.max(n.abs()));
+            if max == 0.0 {
+                return Ok(Value::Number(0.0));
+            }
+            let sum: f64 = nums.iter().map(|n| (n / max) * (n / max)).sum();
+            Ok(Value::Number(sum.sqrt() * max))
         });
         self.set_native(&math, "atan2", |it, _, args| {
             Ok(Value::Number(
@@ -1870,28 +2027,30 @@ impl Interp {
                 .map_or(1, |d| d.subsec_nanos()) as f64;
             Ok(Value::Number((n * 0.618_033_988_749_895).fract()))
         });
+        // every argument is coerced (an abrupt ToNumber propagates), then NaN wins and +0 is above -0
         self.set_native(&math, "max", |it, _, args| {
-            Ok(Value::Number(args.iter().fold(
-                f64::NEG_INFINITY,
-                |m, v| {
-                    let n = it.num(v);
-                    if n.is_nan() || m.is_nan() {
-                        f64::NAN
-                    } else {
-                        m.max(n)
-                    }
-                },
-            )))
+            let mut m = f64::NEG_INFINITY;
+            let mut nan = false;
+            for v in args {
+                let n = it.tonum_numeric(v)?;
+                nan |= n.is_nan();
+                if n > m || (n == 0.0 && m == 0.0 && !n.is_sign_negative()) {
+                    m = n;
+                }
+            }
+            Ok(Value::Number(if nan { f64::NAN } else { m }))
         });
         self.set_native(&math, "min", |it, _, args| {
-            Ok(Value::Number(args.iter().fold(f64::INFINITY, |m, v| {
-                let n = it.num(v);
-                if n.is_nan() || m.is_nan() {
-                    f64::NAN
-                } else {
-                    m.min(n)
+            let mut m = f64::INFINITY;
+            let mut nan = false;
+            for v in args {
+                let n = it.tonum_numeric(v)?;
+                nan |= n.is_nan();
+                if n < m || (n == 0.0 && m == 0.0 && n.is_sign_negative()) {
+                    m = n;
                 }
-            })))
+            }
+            Ok(Value::Number(if nan { f64::NAN } else { m }))
         });
         put_with(
             &math,
@@ -1966,20 +2125,18 @@ impl Interp {
             self.set_native(o, "create", |it, _, args| {
                 let proto = match arg(args, 0) {
                     Value::Object(p) => Some(p),
-                    _ => None,
+                    Value::Null => None,
+                    other => {
+                        let shown = it.to_str(&other);
+                        return it.throw_error(
+                            "TypeError",
+                            &format!("Object prototype may only be an Object or null: {shown}"),
+                        );
+                    }
                 };
                 let obj = Value::Object(new_obj(proto, Kind::Plain));
-                if let Value::Object(props) = arg(args, 1) {
-                    let pv = Value::Object(props.clone());
-                    let keys: Vec<_> = it
-                        .own_keys(&pv)
-                        .into_iter()
-                        .chain(it.own_enumerable_symbol_keys(&pv))
-                        .collect();
-                    for k in keys {
-                        let d = it.get(&pv, &k)?;
-                        it.define_property(&obj, &k, &d)?;
-                    }
+                if !matches!(arg(args, 1), Value::Undefined) {
+                    it.define_properties(&obj, &arg(args, 1))?;
                 }
                 Ok(obj)
             });
@@ -1988,17 +2145,11 @@ impl Interp {
                 Ok(arg(args, 0))
             });
             self.set_native(o, "defineProperties", |it, _, args| {
-                let props = arg(args, 1);
-                let keys: Vec<_> = it
-                    .own_keys(&props)
-                    .into_iter()
-                    .chain(it.own_enumerable_symbol_keys(&props))
-                    .collect();
-                for k in keys {
-                    let d = it.get(&props, &k)?;
-                    let key = it.key_value(&k);
-                    it.define_through_proxy(&arg(args, 0), &key, &d)?;
+                if !matches!(arg(args, 0), Value::Object(_)) {
+                    return it
+                        .throw_error("TypeError", "Object.defineProperties called on non-object");
                 }
+                it.define_properties(&arg(args, 0), &arg(args, 1))?;
                 Ok(arg(args, 0))
             });
             self.set_native(o, "getPrototypeOf", |it, _, args| match arg(args, 0) {
@@ -2459,7 +2610,10 @@ impl Interp {
         });
         self.set_native(&op, "valueOf", |it, this, _| {
             it.require_object_coercible(this)?;
-            Ok(this.clone())
+            Ok(match this {
+                Value::Object(_) => this.clone(),
+                p => Value::Object(it.box_primitive(p.clone())),
+            })
         });
         self.set_native(&op, "toString", |it, this, _| {
             object_prototype_to_string(it, this)
@@ -2470,16 +2624,23 @@ impl Interp {
             it.call(this, &arg(args, 0), args.get(1..).unwrap_or(&[]))
         });
         self.set_native(&fp, "apply", |it, this, args| {
+            // callability is checked before the argument list is read (CreateListFromArrayLike may run user code)
+            if !this.is_callable() {
+                return it.throw_error(
+                    "TypeError",
+                    "Function.prototype.apply was called on a non-function",
+                );
+            }
             let list = match arg(args, 1) {
                 Value::Undefined | Value::Null => Vec::new(),
-                v => {
-                    it.sparse_unsupported(&v)?;
-                    it.array_items(&v)
-                }
+                v => crate::reflect::list_from(it, &v)?,
             };
             it.call(this, &arg(args, 0), &list)
         });
         self.set_native(&fp, "bind", |it, this, args| {
+            if !this.is_callable() {
+                return it.throw_error("TypeError", "Bind must be called on a function");
+            }
             let (target, bound_this, bound_args) = (
                 this.clone(),
                 arg(args, 0),
@@ -2487,15 +2648,17 @@ impl Interp {
             );
             let (target0, bound_count) = (target.clone(), bound_args.len());
             // `bound f` and `max(0, length - bound args)`, as V8 derives them
-            let name = match it.get(&target0, "name") {
-                Ok(Value::Str(n)) => n.to_string(),
-                _ => String::new(),
-            };
             // HasOwnProperty(target, "length") first: an inherited `length` does not count
             let own_length = it.has_own_property(&target0, &Value::str("length"))?;
-            let length = match it.get(&target0, "length") {
-                Ok(Value::Number(n)) if own_length => (n - bound_count as f64).max(0.0),
+            let length = match own_length.then(|| it.get(&target0, "length")).transpose()? {
+                // ToIntegerOrInfinity of a Number length, minus the bound arguments, floored at 0
+                Some(Value::Number(n)) if n.is_nan() => 0.0,
+                Some(Value::Number(n)) => (n.trunc() - bound_count as f64).max(0.0),
                 _ => 0.0,
+            };
+            let name = match it.get(&target0, "name")? {
+                Value::Str(n) => n.to_string(),
+                _ => String::new(),
             };
             let bound_fn = it.native(move |it, _, call_args| {
                 let mut all = bound_args.clone();
@@ -2526,7 +2689,10 @@ impl Interp {
         });
         self.set_native(&fp, "toString", |it, this, _| {
             if !this.is_callable() {
-                return Ok(Value::str(""));
+                return it.throw_error(
+                    "TypeError",
+                    "Function.prototype.toString requires that 'this' be a Function",
+                );
             }
             // a script function prints its source text, a native one `function name() { [native code] }`
             if let Value::Object(o) = this {
@@ -3182,7 +3348,7 @@ impl Interp {
             self.set_native(o, "fromCharCode", |it, _, args| {
                 let units = args
                     .iter()
-                    .map(|v| it.tonum(v).map(|n| n as i64 as u16))
+                    .map(|v| it.tonum(v).map(|n| to_int32(n) as u16))
                     .collect::<R<Vec<u16>>>()?;
                 Ok(Value::Str(units_str(&units).into()))
             });
@@ -3199,7 +3365,7 @@ impl Interp {
         });
         self.set_native(&sp, "charAt", |it, this, args| {
             let s = this_str(it, this, "charAt")?;
-            let i = it.tonum(&arg(args, 0))?;
+            let i = to_integer_or_inf(it, &arg(args, 0))?;
             Ok(Value::Str(if i >= 0.0 && (i as usize) < s.len16() {
                 s.slice_units(i as usize, i as usize + 1).into()
             } else {
@@ -3208,7 +3374,7 @@ impl Interp {
         });
         self.set_native(&sp, "charCodeAt", |it, this, args| {
             let s = this_str(it, this, "charCodeAt")?;
-            let i = it.tonum(&arg(args, 0))?;
+            let i = to_integer_or_inf(it, &arg(args, 0))?;
             Ok(Value::Number(if i >= 0.0 {
                 s.unit_at(i as usize).map_or(f64::NAN, f64::from)
             } else {
@@ -3289,20 +3455,31 @@ impl Interp {
             ))
         });
         self.set_native(&sp, "trim", |it, this, _| {
-            Ok(Value::Str(this_str(it, this, "trim")?.trim().into()))
+            Ok(Value::Str(
+                this_str(it, this, "trim")?.trim_matches(js_ws).into(),
+            ))
         });
         self.set_native(&sp, "trimStart", |it, this, _| {
             Ok(Value::Str(
-                this_str(it, this, "trimStart")?.trim_start().into(),
+                this_str(it, this, "trimStart")?
+                    .trim_start_matches(js_ws)
+                    .into(),
             ))
         });
         self.set_native(&sp, "trimEnd", |it, this, _| {
-            Ok(Value::Str(this_str(it, this, "trimEnd")?.trim_end().into()))
+            Ok(Value::Str(
+                this_str(it, this, "trimEnd")?
+                    .trim_end_matches(js_ws)
+                    .into(),
+            ))
         });
         self.set_native(&sp, "repeat", |it, this, args| {
             let s = this_str(it, this, "repeat")?;
             let n = it.tonum(&arg(args, 0))?;
             let count = if n.is_nan() { 0.0 } else { n.trunc() };
+            if s.is_empty() && count >= 0.0 && count.is_finite() {
+                return Ok(Value::Str("".into()));
+            }
             if !(0.0..1e9).contains(&count) {
                 return it.throw_error(
                     "RangeError",
@@ -3665,10 +3842,10 @@ impl Interp {
         }
         g.declare("Number", number, true);
         self.set_native(&self.number_proto.clone(), "toString", |it, this, args| {
-            let n = it.num(this);
+            let n = this_number_value(it, this, "toString")?;
             let radix = match arg(args, 0) {
                 Value::Undefined => 10.0,
-                v => it.num(&v).trunc(),
+                v => to_integer_or_inf(it, &v)?,
             };
             if !(2.0..=36.0).contains(&radix) {
                 return it.throw_error(
@@ -3694,11 +3871,25 @@ impl Interp {
             }
             Ok(Value::Str(digits.iter().rev().collect::<String>().into()))
         });
-        self.set_native(&self.number_proto.clone(), "valueOf", |_, this, _| {
-            Ok(this.clone())
+        self.set_native(&self.number_proto.clone(), "valueOf", |it, this, _| {
+            Ok(Value::Number(this_number_value(it, this, "valueOf")?))
         });
         self.set_native(&self.bool_proto.clone(), "toString", |it, this, _| {
-            Ok(Value::Str(it.to_str(this)))
+            let b = match this {
+                Value::Bool(b) => Some(*b),
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::Wrapper(Value::Bool(b)) => Some(*b),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match b {
+                Some(b) => Ok(Value::str(if b { "true" } else { "false" })),
+                None => it.throw_error(
+                    "TypeError",
+                    "Boolean.prototype.toString requires that 'this' be a Boolean",
+                ),
+            }
         });
         // thisBooleanValue: a boolean, or a Boolean wrapper; anything else is a TypeError
         self.set_native(&self.bool_proto.clone(), "valueOf", |it, this, _| {
@@ -3963,6 +4154,25 @@ impl Interp {
 impl Interp {
     /// `Object.defineProperty(target, key, desc)`: a Proxy target runs its `defineProperty` trap (or defines on
     /// its target), anything else defines directly.
+    /// `ObjectDefineProperties`: `ToObject(props)`, every descriptor is read first, then each is defined in order.
+    fn define_properties(&mut self, target: &Value, props: &Value) -> R<()> {
+        self.require_object_coercible(props)?;
+        let keys: Vec<_> = self
+            .own_keys_checked(props)?
+            .into_iter()
+            .chain(self.own_enumerable_symbol_keys(props))
+            .collect();
+        let mut descs = Vec::with_capacity(keys.len());
+        for k in keys {
+            let d = self.get(props, &k)?;
+            descs.push((self.key_value(&k), d));
+        }
+        for (key, d) in descs {
+            self.define_through_proxy(target, &key, &d)?;
+        }
+        Ok(())
+    }
+
     fn define_through_proxy(&mut self, target: &Value, key: &Value, desc: &Value) -> R<()> {
         let key_text = self.key_of(key);
         if let Value::Object(po) = target {
@@ -4081,6 +4291,32 @@ pub(crate) fn mark_error_proto(it: &mut Interp) {
 }
 
 /// Whether `o` inherits from some realm's `Error.prototype` (a subclass or a native error type alike).
+/// `thisNumberValue`: a Number, or a Number wrapper; anything else is a TypeError.
+pub(crate) fn this_number_value(it: &mut Interp, this: &Value, method: &str) -> R<f64> {
+    match this {
+        Value::Number(n) => Ok(*n),
+        Value::Object(o) => {
+            if let Kind::Wrapper(Value::Number(n)) = &*o.kind.borrow() {
+                return Ok(*n);
+            }
+            it.throw_error(
+                "TypeError",
+                &format!("Number.prototype.{method} requires that 'this' be a Number"),
+            )
+        }
+        _ => it.throw_error(
+            "TypeError",
+            &format!("Number.prototype.{method} requires that 'this' be a Number"),
+        ),
+    }
+}
+
+/// `ToIntegerOrInfinity(v)` (abrupt completions of `ToNumber` propagate).
+pub(crate) fn to_integer_or_inf(it: &mut Interp, v: &Value) -> R<f64> {
+    let n = it.tonum(v)?;
+    Ok(if n.is_nan() { 0.0 } else { n.trunc() })
+}
+
 pub(crate) fn is_error_instance(o: &Obj) -> bool {
     let mut cur = o.proto.borrow().clone();
     while let Some(c) = cur {

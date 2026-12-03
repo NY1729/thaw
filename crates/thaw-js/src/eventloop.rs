@@ -169,6 +169,9 @@ pub(crate) struct Rt {
     pub(crate) has_instance_key: Option<Rc<str>>,
     /// The intrinsic `Function.prototype[Symbol.hasInstance]`: `instanceof` runs its native path for it.
     pub(crate) default_has_instance: Option<Obj>,
+    /// `arguments` objects: the %ThrowTypeError% of a strict `callee`, and the `Symbol.iterator` key with `Array.prototype.values`.
+    pub(crate) args_thrower: Option<Value>,
+    pub(crate) args_iter: Option<(Rc<str>, Value)>,
     /// Bound function (by address) -> its target, for `instanceof` (OrdinaryHasInstance unwraps a bound function).
     /// Entries whose bound function died are dropped when the map doubles.
     pub(crate) bound_targets: crate::FxMap<usize, (std::rc::Weak<crate::ObjData>, Value)>,
@@ -3165,11 +3168,27 @@ const PROMISE_PRELUDE: &str = r#"
   };
   def(P, 'allKeyed', K.allKeyed);
   def(P, 'allSettledKeyed', K.allSettledKeyed);
-  def(P, 'withResolvers', function () {
-    var r = {};
-    r.promise = new P(function (a, b) { r.resolve = a; r.reject = b; });
-    return r;
-  });
+  var T = {
+    try(callback, ...args) {
+      var cap = newCap(this, 'try');
+      try { cap.resolve(Reflect.apply(callback, undefined, args)); } catch (e) { cap.reject(e); }
+      return cap.promise;
+    },
+  };
+  def(P, 'try', T.try);
+  // NewPromiseCapability(C): the executor may be called once, with callable resolvers
+  function newCap(C, name) {
+    if (typeof C !== 'function') throw new TypeError('Promise.' + name + ' called on a non-constructor');
+    var resolve, reject;
+    var promise = new C(function (a, b) {
+      if (resolve !== undefined || reject !== undefined) throw new TypeError('Promise executor has already been invoked with non-undefined arguments');
+      resolve = a; reject = b;
+    });
+    if (typeof resolve !== 'function' || typeof reject !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
+    return { promise: promise, resolve: resolve, reject: reject };
+  }
+  var WR = { withResolvers() { return newCap(this, 'withResolvers'); } };
+  def(P, 'withResolvers', WR.withResolvers);
 })();
 "#;
 
