@@ -334,6 +334,7 @@ pub(crate) fn object_prototype_to_string(it: &mut Interp, this: &Value) -> R<Val
             Kind::Wrapper(Value::Number(_)) => "Number",
             Kind::Wrapper(Value::Str(_)) => "String",
             Kind::Wrapper(Value::Bool(_)) => "Boolean",
+            Kind::Plain if o.arguments_obj.get() => "Arguments",
             Kind::Plain if find_in_chain(o, "__time").is_some() => "Date",
             Kind::Plain if is_error_instance(o) => "Error",
             _ => "Object",

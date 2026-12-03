@@ -169,6 +169,9 @@ pub(crate) struct Rt {
     pub(crate) has_instance_key: Option<Rc<str>>,
     /// The intrinsic `Function.prototype[Symbol.hasInstance]`: `instanceof` runs its native path for it.
     pub(crate) default_has_instance: Option<Obj>,
+    /// `arguments` objects: the %ThrowTypeError% of a strict `callee`, and the `Symbol.iterator` key with `Array.prototype.values`.
+    pub(crate) args_thrower: Option<Value>,
+    pub(crate) args_iter: Option<(Rc<str>, Value)>,
     /// Bound function (by address) -> its target, for `instanceof` (OrdinaryHasInstance unwraps a bound function).
     /// Entries whose bound function died are dropped when the map doubles.
     pub(crate) bound_targets: crate::FxMap<usize, (std::rc::Weak<crate::ObjData>, Value)>,
