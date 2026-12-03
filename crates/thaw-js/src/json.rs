@@ -43,20 +43,31 @@ impl Interp {
             Ok(Value::Bool(raw))
         });
         self.set_native(json, "stringify", |it, _, args| {
-            let gap = match arg(args, 2) {
-                Value::Number(n) => " ".repeat(n.clamp(0.0, 10.0) as usize),
-                Value::Str(s) => s.chars().take(10).collect(),
-                _ => String::new(),
-            };
             let (mut replacer, mut allow) = (None, None);
-            match arg(args, 1) {
-                f if f.is_callable() => replacer = Some(f),
-                Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)) => {
+            let rep = arg(args, 1);
+            if rep.is_callable() {
+                replacer = Some(rep);
+            } else if matches!(&rep, Value::Object(_)) {
+                // IsArray looks through proxies; the list items are read with [[Get]]
+                let target = it.proxy_unwrap(&rep, "IsArray")?;
+                if matches!(&target, Value::Object(t) if matches!(&*t.kind.borrow(), Kind::Array(_))) {
+                    let len = it.get(&rep, "length")?;
+                    let len = it.tonum(&len)?;
+                    let len = if len.is_nan() { 0.0 } else { len.trunc().clamp(0.0, 9007199254740991.0) };
                     let mut keys: Vec<Rc<str>> = Vec::new();
-                    it.sparse_unsupported(&Value::Object(o.clone()))?;
-                    for item in it.array_items(&Value::Object(o.clone())) {
-                        if matches!(item, Value::Str(_) | Value::Number(_)) {
-                            let k = it.to_str(&item).into_rc();
+                    let mut i = 0.0;
+                    while i < len {
+                        let item = it.get(&rep, &number_to_string(i))?;
+                        i += 1.0;
+                        let key = match &item {
+                            Value::Str(_) | Value::Number(_) => Some(it.tostr(&item)?),
+                            Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Wrapper(Value::Str(_) | Value::Number(_))) => {
+                                Some(it.tostr(&item)?)
+                            }
+                            _ => None,
+                        };
+                        if let Some(k) = key {
+                            let k = k.to_string().into();
                             if !keys.contains(&k) {
                                 keys.push(k);
                             }
@@ -64,8 +75,26 @@ impl Interp {
                     }
                     allow = Some(keys);
                 }
-                _ => {}
             }
+            // `space`: a Number / String object is coerced first; a number gives that many spaces (at most 10)
+            let mut space = arg(args, 2);
+            if let Value::Object(o) = &space {
+                let kind = match &*o.kind.borrow() {
+                    Kind::Wrapper(Value::Number(_)) => 1,
+                    Kind::Wrapper(Value::Str(_)) => 2,
+                    _ => 0,
+                };
+                if kind == 1 {
+                    space = Value::Number(it.tonum(&space)?);
+                } else if kind == 2 {
+                    space = Value::Str(it.tostr(&space)?);
+                }
+            }
+            let gap = match &space {
+                Value::Number(n) => " ".repeat(if n.is_nan() { 0 } else { n.trunc().clamp(0.0, 10.0) as usize }),
+                Value::Str(s) => s.chars().take(10).collect(),
+                _ => String::new(),
+            };
             let mut ser = Ser {
                 replacer,
                 allow,
@@ -90,7 +119,7 @@ impl Interp {
             })
         });
         self.set_native(json, "parse", |it, _, args| {
-            let text = it.to_str(&arg(args, 0));
+            let text = it.tostr(&arg(args, 0))?;
             let reviver = arg(args, 1);
             let mut p = Parser {
                 s: text.as_bytes(),
@@ -125,17 +154,49 @@ impl Interp {
         sources: &Sources,
     ) -> R<Value> {
         let val = self.get(holder, key)?;
-        if let Value::Object(o) = &val {
-            let is_arr = matches!(&*o.kind.borrow(), Kind::Array(_));
-            let keys: Vec<Rc<str>> = self.own_keys(&val);
+        if let Value::Object(_) = &val {
+            let target = self.proxy_unwrap(&val, "IsArray")?;
+            let is_arr =
+                matches!(&target, Value::Object(t) if matches!(&*t.kind.borrow(), Kind::Array(_)));
+            let keys: Vec<Rc<str>> = if is_arr {
+                let len = self.get(&val, "length")?;
+                let len = self.tonum(&len)?;
+                let len = if len.is_nan() {
+                    0.0
+                } else {
+                    len.trunc().clamp(0.0, 9007199254740991.0)
+                };
+                let mut ks = Vec::new();
+                let mut i = 0.0;
+                while i < len {
+                    ks.push(Rc::from(number_to_string(i).as_str()));
+                    i += 1.0;
+                }
+                ks
+            } else {
+                self.own_keys_checked(&val)?
+            };
             for k in keys {
                 let nv = self.revive(&val, &k, reviver, sources)?;
                 if matches!(nv, Value::Undefined) {
-                    if !is_arr {
-                        o.remove_prop(&k);
+                    if let Value::Object(o) = &val {
+                        crate::reflect::delete_own(self, o, &k)?;
                     }
-                } else {
-                    self.set(&val, &k, nv)?;
+                } else if let Value::Object(o) = &val {
+                    // CreateDataProperty: a refused definition is ignored
+                    let d = self.plain();
+                    put(&d, "value", nv);
+                    for f in ["writable", "enumerable", "configurable"] {
+                        put(&d, f, Value::Bool(true));
+                    }
+                    if let Value::Object(po) = &val {
+                        if matches!(&*po.kind.borrow(), Kind::Proxy(_)) {
+                            // a proxy's defineProperty trap runs; a falsy answer is ignored
+                            let _ = self.proxy_define(po, &k, &Value::Object(d))?;
+                            continue;
+                        }
+                    }
+                    let _ = self.try_define(o, &k, &Value::Object(d))?;
                 }
             }
         }
@@ -224,6 +285,19 @@ impl Interp {
         if let Some(r) = ser.replacer.clone() {
             v = self.call(&r, holder, &[Value::Str(key.into()), v])?;
         }
+        // a Number / String wrapper is coerced through its own valueOf / toString; Boolean and BigInt are unwrapped
+        if let Value::Object(o) = &v {
+            let kind = match &*o.kind.borrow() {
+                Kind::Wrapper(p) => Some(p.clone()),
+                _ => None,
+            };
+            match kind {
+                Some(Value::Number(_)) => v = Value::Number(self.tonum(&v)?),
+                Some(Value::Str(_)) => v = Value::Str(self.tostr(&v)?),
+                Some(p) => v = p,
+                None => {}
+            }
+        }
         match &v {
             Value::Undefined | Value::Hole => Ok(false),
             Value::Null => {
@@ -260,13 +334,6 @@ impl Interp {
                 }
                 if v.is_callable() || matches!(&*o.kind.borrow(), Kind::Symbol { .. }) {
                     return Ok(false);
-                }
-                let wrapped = match &*o.kind.borrow() {
-                    Kind::Wrapper(p) => Some(p.clone()),
-                    _ => None,
-                };
-                if let Some(p) = wrapped {
-                    return self.json_ser(holder, key, p, ser, cur, out);
                 }
                 let is_proxy = matches!(&*o.kind.borrow(), Kind::Proxy(_));
                 // IsArray looks through proxies (a revoked one throws)

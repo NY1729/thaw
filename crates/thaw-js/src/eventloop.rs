@@ -169,6 +169,8 @@ pub(crate) struct Rt {
     pub(crate) has_instance_key: Option<Rc<str>>,
     /// The intrinsic `Function.prototype[Symbol.hasInstance]`: `instanceof` runs its native path for it.
     pub(crate) default_has_instance: Option<Obj>,
+    /// The intrinsic `Promise` constructor (`then` compares `@@species` against it).
+    pub(crate) promise_ctor: Option<Obj>,
     /// Bound function (by address) -> its target, for `instanceof` (OrdinaryHasInstance unwraps a bound function).
     /// Entries whose bound function died are dropped when the map doubles.
     pub(crate) bound_targets: crate::FxMap<usize, (std::rc::Weak<crate::ObjData>, Value)>,
@@ -742,6 +744,13 @@ impl Interp {
             }
             Ok(Value::Undefined)
         });
+        // anonymous built-in functions of length 1 (`length` before `name`)
+        for f in [&res, &rej] {
+            if let Value::Object(o) = f {
+                put_with(o, "length", Value::Number(1.0), false, false, true);
+                put_with(o, "name", Value::str(""), false, false, true);
+            }
+        }
         (res, rej)
     }
 
@@ -2226,11 +2235,58 @@ impl Interp {
                     "Method Promise.prototype.then called on incompatible receiver",
                 );
             }
+            // SpeciesConstructor(promise, %Promise%): `constructor`, then its @@species; anything but the
+            // intrinsic goes through the self-hosted capability path (`__thaw_pthen`)
+            let c = it.get(this, "constructor")?;
+            if !matches!(c, Value::Undefined) {
+                if !matches!(c, Value::Object(_)) {
+                    return it.throw_error("TypeError", "The .constructor property is not an object");
+                }
+                let key = it.well_known_key("species");
+                let sp = it.get(&c, &key)?;
+                let intrinsic = matches!((&sp, it.rt.promise_ctor.as_ref()), (Value::Object(a), Some(b)) if Rc::ptr_eq(a, b));
+                if !intrinsic && !matches!(sp, Value::Undefined | Value::Null) {
+                    if !sp.is_constructor() {
+                        return it.throw_error(
+                            "TypeError",
+                            "object.constructor[Symbol.species] is not a constructor",
+                        );
+                    }
+                    // a realm without the self-hosted helper (a vm context) keeps the default path
+                    let helper = it
+                        .lookup(&it.global.clone(), "__thaw_pthen")
+                        .unwrap_or(Value::Undefined);
+                    if helper.is_callable() {
+                        return it.call(
+                            &helper,
+                            &Value::Undefined,
+                            &[this.clone(), sp, arg(a, 0), arg(a, 1)],
+                        );
+                    }
+                }
+            }
             let result = it.new_promise_child(p);
             let pick = |v: Value| if v.is_callable() { v } else { Value::Undefined };
             it.promise_then(p, pick(arg(a, 0)), pick(arg(a, 1)), Some(result.clone()));
             Ok(Value::Object(result))
         });
+        // the species-free reaction registration the self-hosted `then` path uses
+        let raw_then = self.native(|it, this, a| {
+            let Value::Object(p) = this else {
+                return it.throw_error(
+                    "TypeError",
+                    "Method Promise.prototype.then called on incompatible receiver",
+                );
+            };
+            let result = it.new_promise_child(p);
+            let pick = |v: Value| if v.is_callable() { v } else { Value::Undefined };
+            it.promise_then(p, pick(arg(a, 0)), pick(arg(a, 1)), Some(result.clone()));
+            Ok(Value::Object(result))
+        });
+        g.declare("__thaw_rawthen", raw_then, true);
+        if let Value::Object(c) = &ctor {
+            self.rt.promise_ctor = Some(c.clone());
+        }
         g.declare("Promise", ctor, true);
 
         // ----- timers -----
@@ -3034,12 +3090,27 @@ const PROMISE_PRELUDE: &str = r#"
   def(AE.prototype, 'message', '');
   AggregateError = AE;
   def(P.prototype, 'catch', function (r) { return this.then(undefined, r); });
-  def(P.prototype, 'finally', function (f) {
-    if (typeof f !== 'function') return this.then(f, f);
-    return this.then(
-      function (v) { return P.resolve(f()).then(function () { return v; }); },
-      function (e) { return P.resolve(f()).then(function () { throw e; }); });
-  });
+  var PF = {
+    finally(onFinally) {
+      var promise = this;
+      if (promise === null || (typeof promise !== 'object' && typeof promise !== 'function')) throw new TypeError('Promise.prototype.finally called on a non-object');
+      var C = promise.constructor;
+      if (C === undefined) C = P;
+      else {
+        if (C === null || (typeof C !== 'object' && typeof C !== 'function')) throw new TypeError('The .constructor property is not an object');
+        var sp = C[Symbol.species];
+        C = sp === undefined || sp === null ? P : sp;
+        if (typeof C !== 'function') throw new TypeError('object.constructor[Symbol.species] is not a constructor');
+      }
+      var thenFinally = onFinally, catchFinally = onFinally;
+      if (typeof onFinally === 'function') {
+        thenFinally = (0, (value) => PResolve.call(C, onFinally()).then(() => value));
+        catchFinally = (0, (reason) => PResolve.call(C, onFinally()).then(() => { throw reason; }));
+      }
+      return promise.then(thenFinally, catchFinally);
+    },
+  };
+  def(P.prototype, 'finally', PF.finally);
   // The spec's combinator shape: `resolve` is read once before iterating, the iterable is stepped lazily, a
   // throw anywhere rejects (the executor throws) and the for-of closes the iterator.
   function resolver(C) {
@@ -3047,23 +3118,21 @@ const PROMISE_PRELUDE: &str = r#"
     if (typeof resolve !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
     return function (x) { return resolve.call(C, x); };
   }
-  // `new C(executor)` for the receiver C; a throw in the body (also after a for-of closed the iterator) rejects.
+  // NewPromiseCapability(C), then the body; a throw (also after a for-of closed the iterator) rejects through it.
+  // Element functions are arrows: anonymous, length 1, not constructors.
   function combine(C, name, body) {
-    if (C === null || (typeof C !== 'object' && typeof C !== 'function')) throw new TypeError('Promise.' + name + ' called on non-object');
-    return new C(function (res, rej) {
-      try { body(res, rej, resolver(C)); } catch (e) { rej(e); }
-    });
+    var cap = capability(C, name);
+    try { body(cap.res, cap.rej, resolver(C)); } catch (e) { cap.rej(e); }
+    return cap.promise;
   }
   def(P, 'all', function (it) {
     return combine(this, 'all', function (res, rej, resolve) {
       var out = [], left = 1, i = 0;
       for (var x of it) {
-        (function (i) {
-          var done = false;
-          out.push(undefined);
-          left++;
-          resolve(x).then(function (v) { if (done) return; done = true; out[i] = v; if (--left === 0) res(out); }, rej);
-        })(i++);
+        let idx = i++, done = false;
+        out.push(undefined);
+        left++;
+        resolve(x).then((v) => { if (done) return; done = true; out[idx] = v; if (--left === 0) res(out); }, rej);
       }
       if (--left === 0) res(out);
     });
@@ -3072,14 +3141,12 @@ const PROMISE_PRELUDE: &str = r#"
     return combine(this, 'allSettled', function (res, rej, resolve) {
       var out = [], left = 1, i = 0;
       for (var x of it) {
-        (function (i) {
-          var done = false;
-          out.push(undefined);
-          left++;
-          resolve(x).then(
-            function (v) { if (done) return; done = true; out[i] = { status: 'fulfilled', value: v }; if (--left === 0) res(out); },
-            function (e) { if (done) return; done = true; out[i] = { status: 'rejected', reason: e }; if (--left === 0) res(out); });
-        })(i++);
+        let idx = i++, done = false;
+        out.push(undefined);
+        left++;
+        resolve(x).then(
+          (v) => { if (done) return; done = true; out[idx] = { status: 'fulfilled', value: v }; if (--left === 0) res(out); },
+          (e) => { if (done) return; done = true; out[idx] = { status: 'rejected', reason: e }; if (--left === 0) res(out); });
       }
       if (--left === 0) res(out);
     });
@@ -3093,17 +3160,15 @@ const PROMISE_PRELUDE: &str = r#"
     return combine(this, 'any', function (res, rej, resolve) {
       var errs = [], left = 1, i = 0;
       for (var x of it) {
-        (function (i) {
-          var done = false;
-          errs.push(undefined);
-          left++;
-          resolve(x).then(res, function (e) {
-            if (done) return;
-            done = true;
-            errs[i] = e;
-            if (--left === 0) rej(new AE(errs, 'All promises were rejected'));
-          });
-        })(i++);
+        let idx = i++, done = false;
+        errs.push(undefined);
+        left++;
+        resolve(x).then(res, (e) => {
+          if (done) return;
+          done = true;
+          errs[idx] = e;
+          if (--left === 0) rej(new AE(errs, 'All promises were rejected'));
+        });
       }
       if (--left === 0) rej(new AE(errs, 'All promises were rejected'));
     });
@@ -3165,11 +3230,39 @@ const PROMISE_PRELUDE: &str = r#"
   };
   def(P, 'allKeyed', K.allKeyed);
   def(P, 'allSettledKeyed', K.allSettledKeyed);
-  def(P, 'withResolvers', function () {
-    var r = {};
-    r.promise = new P(function (a, b) { r.resolve = a; r.reject = b; });
-    return r;
-  });
+  var WR = {
+    withResolvers() {
+      var cap = capability(this, 'withResolvers');
+      return { promise: cap.promise, resolve: cap.res, reject: cap.rej };
+    },
+    // Promise.try: a callback that returns a promise of this constructor is returned as is (PromiseResolve)
+    try(callback, ...args) {
+      var C = this;
+      if (C === null || (typeof C !== 'object' && typeof C !== 'function')) throw new TypeError('Promise.try called on non-object');
+      var value;
+      try { value = Reflect.apply(callback, undefined, args); } catch (e) {
+        var cap = capability(C, 'try');
+        cap.rej(e);
+        return cap.promise;
+      }
+      return PResolve.call(C, value);
+    },
+  };
+  var nativeThen = __thaw_rawthen;
+  var PT = {
+    // `then` with a species constructor other than %Promise%: the result is a capability of that constructor
+    then(self, S, onF, onR) {
+      var cap = capability(S, 'then');
+      var f = typeof onF === 'function' ? (v) => { try { cap.res(onF(v)); } catch (e) { cap.rej(e); } } : (v) => { cap.res(v); };
+      var r = typeof onR === 'function' ? (e) => { try { cap.res(onR(e)); } catch (x) { cap.rej(x); } } : (e) => { cap.rej(e); };
+      nativeThen.call(self, f, r);
+      return cap.promise;
+    },
+  };
+  Object.defineProperty(globalThis, '__thaw_pthen', { value: PT.then, writable: true, enumerable: false, configurable: true });
+  var PResolve = P.resolve;
+  def(P, 'withResolvers', WR.withResolvers);
+  def(P, 'try', WR.try);
 })();
 "#;
 

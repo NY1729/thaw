@@ -3288,6 +3288,34 @@ impl Interp {
                 this_str(it, this, "toLowerCase")?.to_lowercase().into(),
             ))
         });
+        self.set_native(&sp, "normalize", |it, this, args| {
+            let s = this_str(it, this, "normalize")?;
+            let form = match arg(args, 0) {
+                Value::Undefined => "NFC".into(),
+                v => it.tostr(&v)?,
+            };
+            let out = match &*form {
+                "NFC" => icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+                    .normalize(&s)
+                    .into_owned(),
+                "NFD" => icu_normalizer::DecomposingNormalizerBorrowed::new_nfd()
+                    .normalize(&s)
+                    .into_owned(),
+                "NFKC" => icu_normalizer::ComposingNormalizerBorrowed::new_nfkc()
+                    .normalize(&s)
+                    .into_owned(),
+                "NFKD" => icu_normalizer::DecomposingNormalizerBorrowed::new_nfkd()
+                    .normalize(&s)
+                    .into_owned(),
+                _ => {
+                    return it.throw_error(
+                        "RangeError",
+                        "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+                    )
+                }
+            };
+            Ok(Value::Str(out.into()))
+        });
         self.set_native(&sp, "trim", |it, this, _| {
             Ok(Value::Str(this_str(it, this, "trim")?.trim().into()))
         });
