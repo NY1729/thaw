@@ -1747,7 +1747,9 @@ fn module_declaration_conflict(module: &a::Module) -> Option<String> {
                     };
                     // module code is strict: `eval` and `arguments` cannot be bound
                     if local == "eval" || local == "arguments" {
-                        return Some(format!("Unexpected eval or arguments in strict mode ('{local}')"));
+                        return Some(format!(
+                            "Unexpected eval or arguments in strict mode ('{local}')"
+                        ));
                     }
                     lex.push(local);
                 }
@@ -2017,8 +2019,8 @@ pub(crate) fn convert_record_json(source: &str) -> Result<String, String> {
         o
     };
     let mut requests: Vec<(String, &'static str, Vec<(String, String)>)> = Vec::new();
-    let mut request = |spec: String, phase: &'static str, attrs: Vec<(String, String)>| {
-        match requests
+    let mut request =
+        |spec: String, phase: &'static str, attrs: Vec<(String, String)>| match requests
             .iter()
             .position(|r| r.0 == spec && r.1 == phase && r.2 == attrs)
         {
@@ -2027,8 +2029,7 @@ pub(crate) fn convert_record_json(source: &str) -> Result<String, String> {
                 requests.push((spec, phase, attrs));
                 requests.len() - 1
             }
-        }
-    };
+        };
     // (local name, request, imported name or "*")
     let mut imports: Vec<(String, usize, String)> = Vec::new();
     // exported name -> read expression of a local binding
@@ -2050,7 +2051,9 @@ pub(crate) fn convert_record_json(source: &str) -> Result<String, String> {
                     match d {
                         a::Decl::Class(c) => ns.push(c.ident.sym.to_string()),
                         a::Decl::Fn(f) => ns.push(f.ident.sym.to_string()),
-                        a::Decl::Var(v) => v.decls.iter().for_each(|d| binding_names(&d.name, &mut ns)),
+                        a::Decl::Var(v) => {
+                            v.decls.iter().for_each(|d| binding_names(&d.name, &mut ns))
+                        }
                         _ => {}
                     }
                     declared.extend(ns);
@@ -2097,7 +2100,10 @@ pub(crate) fn convert_record_json(source: &str) -> Result<String, String> {
                     match &e.decl {
                         a::Decl::Fn(f) => names.push(f.ident.sym.to_string()),
                         a::Decl::Class(c) => names.push(c.ident.sym.to_string()),
-                        a::Decl::Var(v) => v.decls.iter().for_each(|d| binding_names(&d.name, &mut names)),
+                        a::Decl::Var(v) => v
+                            .decls
+                            .iter()
+                            .for_each(|d| binding_names(&d.name, &mut names)),
                         _ => return Err("unsupported module syntax: esm-declaration".into()),
                     }
                     for n in names {
@@ -2209,7 +2215,9 @@ pub(crate) fn convert_record_json(source: &str) -> Result<String, String> {
         impl Visit for Vars {
             fn visit_var_decl(&mut self, v: &a::VarDecl) {
                 if v.kind == a::VarDeclKind::Var {
-                    v.decls.iter().for_each(|d| binding_names(&d.name, &mut self.0));
+                    v.decls
+                        .iter()
+                        .for_each(|d| binding_names(&d.name, &mut self.0));
                 }
                 v.visit_children_with(self);
             }
@@ -2227,7 +2235,9 @@ pub(crate) fn convert_record_json(source: &str) -> Result<String, String> {
             return Err(format!("Export '{local}' is not defined in module"));
         }
         match imports.iter().find(|i| i.0 == local) {
-            Some((_, r, imported)) if imported != "*" => indirect.push((name, *r, imported.clone())),
+            Some((_, r, imported)) if imported != "*" => {
+                indirect.push((name, *r, imported.clone()))
+            }
             // `import * as ns from "m"; export { ns }` is `export * as ns from "m"`
             Some((_, r, _)) => indirect.push((name, *r, "*".into())),
             None => locals.push((name, local)),

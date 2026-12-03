@@ -397,9 +397,8 @@ impl Interp {
         });
         self.global
             .declare("__thaw_module_read_bytes", read_bytes, true);
-        let ns_proxy = self.native(|it, _, args| {
-            it.make_proxy_with(&arg(args, 0), &arg(args, 1), true)
-        });
+        let ns_proxy =
+            self.native(|it, _, args| it.make_proxy_with(&arg(args, 0), &arg(args, 1), true));
         self.global.declare("__thaw_ns_proxy", ns_proxy, true);
         let referrer = self.native(|_, _, _| {
             let path = std::env::var("THAW_JS_REFERRER").unwrap_or_default();

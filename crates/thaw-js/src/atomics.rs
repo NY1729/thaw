@@ -6,9 +6,7 @@
 use crate::typed::{Ty, TypedArr};
 use crate::*;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{
-    AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst,
-};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -152,8 +150,16 @@ pub(crate) fn atomic(it: &mut Interp, a: &[Value]) -> R<Value> {
     let k = it.num(&arg(a, 2)) as usize;
     if ta.ty.is_big() {
         // `load` has no operand and only `compareExchange` a second one (the prelude passes 0 there)
-        let w1 = if &*op == "load" { 0 } else { big_bits(it, &arg(a, 3))? };
-        let w2 = if &*op == "compareExchange" { big_bits(it, &arg(a, 4))? } else { 0 };
+        let w1 = if &*op == "load" {
+            0
+        } else {
+            big_bits(it, &arg(a, 3))?
+        };
+        let w2 = if &*op == "compareExchange" {
+            big_bits(it, &arg(a, 4))?
+        } else {
+            0
+        };
         let addr = element_addr(it, &ta, k)?;
         return match op64(addr, &op, w1, w2) {
             Some(bits) if ta.ty == Ty::I64 => Ok(crate::bigint::big(BigInt::from(bits as i64))),
@@ -217,7 +223,10 @@ fn unpark(addr: usize, waiter: &Arc<Waiter>) -> bool {
 pub(crate) fn wait(it: &mut Interp, a: &[Value]) -> R<Value> {
     let ta = integer_view(it, &arg(a, 0))?;
     if ta.ty != Ty::I32 && ta.ty != Ty::I64 {
-        return it.throw_error("TypeError", "Atomics.wait requires a shared Int32Array or BigInt64Array");
+        return it.throw_error(
+            "TypeError",
+            "Atomics.wait requires a shared Int32Array or BigInt64Array",
+        );
     }
     let k = it.num(&arg(a, 1)) as usize;
     let value = element_bits(it, &ta, &arg(a, 2))?;
