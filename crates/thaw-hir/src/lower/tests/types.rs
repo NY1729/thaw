@@ -6316,6 +6316,29 @@ fn a_back_edge_behind_a_method_is_reached_and_an_unrolled_layout_finds_its_key()
 }
 
 #[test]
+fn a_native_layout_token_is_a_field_wise_prefix_that_tells_types_apart() {
+    let one = vec![("a".to_string(), HirType::F64)];
+    let two = vec![("a".to_string(), HirType::F64), ("b".to_string(), HirType::Str)];
+    let other = vec![("a".to_string(), HirType::Str), ("b".to_string(), HirType::Str)];
+    let (short, long, different) = (
+        crate::native_object_layout_token(&one),
+        crate::native_object_layout_token(&two),
+        crate::native_object_layout_token(&other),
+    );
+    // A complete expected layout is a byte prefix of a wider allocation's layout ...
+    assert!(long.starts_with(&short));
+    // ... only when the preceding field name and type match, and the token is stable.
+    assert!(!different.starts_with(&short));
+    assert_eq!(long, crate::native_object_layout_token(&two));
+    // A huge unrolled type still gives a short token.
+    let mut nested = HirType::F64;
+    for _ in 0..8 {
+        nested = HirType::Object(vec![("x".to_string(), nested.clone()), ("y".to_string(), nested)]);
+    }
+    assert!(crate::native_object_layout_token(&[("n".to_string(), nested)]).len() < 200);
+}
+
+#[test]
 fn a_const_captured_by_a_wrapped_callback_in_its_own_initializer_lowers() {
     let program = lower(
         r#"
