@@ -51,15 +51,71 @@ const LOADER_JS: &str = r#"
     });
     return rec.ns;
   }
+  // read + convert the module and, recursively, every module it requests (nothing runs yet)
+  var meta = new Map();
+  function prepare(path) {
+    var m = meta.get(path);
+    if (m) return m;
+    var src = __thaw_module_read(path);
+    if (src === undefined) { var e = new Error("Cannot find module '" + path + "'"); e.code = 'ERR_MODULE_NOT_FOUND'; throw e; }
+    m = { path: path, conv: JSON.parse(__thaw_esm_convert(src)), deps: {}, linked: false };
+    meta.set(path, m);
+    try {
+      m.conv.imports.forEach(function (spec) { if (!(spec in m.deps)) m.deps[spec] = prepare(resolve(spec, path)); });
+    } catch (err) { meta.delete(path); throw err; }
+    return m;
+  }
+  // ResolveExport: { m, name } for a local binding, { m, ns } for a namespace, null (unresolvable) or 'ambiguous'
+  function resolveExport(m, name, seen) {
+    for (var i = 0; i < seen.length; i++) if (seen[i][0] === m && seen[i][1] === name) return null;
+    seen.push([m, name]);
+    var L = m.conv.links;
+    if (L.local.indexOf(name) !== -1) return { m: m, name: name };
+    for (var j = 0; j < L.indirect.length; j++) {
+      var ind = L.indirect[j];
+      if (ind[0] !== name) continue;
+      var dep = m.deps[ind[1]];
+      return ind[2] === '*' ? { m: dep, ns: true } : resolveExport(dep, ind[2], seen);
+    }
+    if (name === 'default') return null;
+    var star = null;
+    for (var k = 0; k < L.stars.length; k++) {
+      var r = resolveExport(m.deps[L.stars[k]], name, seen);
+      if (r === 'ambiguous') return r;
+      if (r !== null) {
+        if (star === null) star = r;
+        else if (r.m !== star.m || r.name !== star.name || r.ns !== star.ns) return 'ambiguous';
+      }
+    }
+    return star;
+  }
+  // the link-time early errors: every indirect export and named import must resolve to exactly one binding
+  function link(m) {
+    if (m.linked) return;
+    m.linked = true;
+    var L = m.conv.links, bad = function (spec, name, r) {
+      m.linked = false;
+      throw new SyntaxError("The requested module '" + spec + "' " + (r === 'ambiguous' ? 'contains conflicting star exports for name' : 'does not provide an export named') + " '" + name + "'");
+    };
+    L.indirect.forEach(function (ind) {
+      if (ind[2] === '*') return;
+      var r = resolveExport(m.deps[ind[1]], ind[2], []);
+      if (r === null || r === 'ambiguous') bad(ind[1], ind[2], r);
+    });
+    L.imports.forEach(function (im) {
+      var r = resolveExport(m.deps[im[0]], im[1], []);
+      if (r === null || r === 'ambiguous') bad(im[0], im[1], r);
+    });
+    Object.keys(m.deps).forEach(function (s) { link(m.deps[s]); });
+  }
   function load(path) {
     var rec = cache.get(path);
     if (rec) { if (rec.failed) throw rec.error; return rec; }
-    var src = __thaw_module_read(path);
-    if (src === undefined) { var e = new Error("Cannot find module '" + path + "'"); e.code = 'ERR_MODULE_NOT_FOUND'; throw e; }
+    var m = prepare(path);
     rec = { path: path, exports: {}, ns: null, p: undefined, failed: false, error: undefined };
     cache.set(path, rec);
     try {
-      var conv = JSON.parse(__thaw_esm_convert(src));
+      var conv = m.conv;
       var req = function (s) { return load(resolve(s, path)).exports; };
       var dyn = function (s, o) { return importFrom(s, o, path); };
       var F = conv.tla ? AsyncFunction : Function;
@@ -75,7 +131,9 @@ const LOADER_JS: &str = r#"
     return Promise.resolve().then(function () {
       var s = `${spec}`;
       if (options !== undefined && (options === null || (typeof options !== 'object' && typeof options !== 'function'))) throw new TypeError('The second argument of import() must be an object');
-      var rec = load(resolve(s, referrer || __thaw_module_referrer()));
+      var path = resolve(s, referrer || __thaw_module_referrer());
+      link(prepare(path));
+      var rec = load(path);
       return Promise.resolve(rec.p).then(function () { if (rec.failed) throw rec.error; return namespace(rec); });
     });
   }
