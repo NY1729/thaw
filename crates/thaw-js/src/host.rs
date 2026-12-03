@@ -4734,15 +4734,11 @@ pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_graph_result(
             let called = it
                 .call(&f, &Value::Undefined, &args)
                 .map_err(|c| classify(it, c))?;
-            let result = match it.await_settled(&called).map_err(|c| classify(it, c))? {
-                Some(Ok(v)) => v,
-                Some(Err(e)) => return Err(classify(it, Ctl::Throw(e))),
-                None => return Err(HostError::Thrown("promise never settled".into())),
-            };
+            let result = awaited_held(it, called)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
-                live_functions: false,
+                live_functions: true,
                 copy_root: false,
                 receiver: None,
                 nodes: Vec::new(),
@@ -5149,7 +5145,8 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
         eprintln!("thaw-js iterator_step({iterator}, {mode})");
     }
     let outcome: Result<Result<i64, (i64, bool)>, String> = (|| {
-        if mode > 23 {
+        // 6..=11 (an async step awaited in the host) no longer exist: `for await` begins and finishes its steps
+        if mode > 23 || (6..12).contains(&mode) {
             return Err("Invalid iterator step mode".to_string());
         }
         // 12..=17 begin an async step (the step Promise itself comes back, not awaited here), 18..=23 finish
@@ -5160,7 +5157,6 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
         } else {
             mode
         };
-        let (asynchronous, mode) = (mode >= 6, if mode >= 6 { mode - 6 } else { mode });
         let (capture, mode) = (mode >= 3, if mode >= 3 { mode - 3 } else { mode });
         let error = cstr(thrown_text);
         on_handle(iterator, |p, owner, iter| {
@@ -5190,13 +5186,6 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
                     if begin {
                         return Ok(step);
                     }
-                }
-                if asynchronous {
-                    step = match it.await_settled(&step)? {
-                        Some(Ok(v)) => v,
-                        Some(Err(e)) => return Err(Ctl::Throw(e)),
-                        None => return Err(Ctl::Throw(Value::str("promise never settled"))),
-                    };
                 }
                 if !matches!(step, Value::Object(_)) {
                     return it.throw_error("TypeError", "Iterator result is not an object");

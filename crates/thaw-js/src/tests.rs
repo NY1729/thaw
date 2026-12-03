@@ -6029,6 +6029,18 @@ fn new_function_for_await_break_runs_finally() {
     assert_eq!(it.out, vec!["x 1", "x 2", "cleanup", "after break"]);
 }
 
+/// An async iterator step as compiled `for await` runs it: begin it (the step Promise), then settle that Promise.
+fn async_step(iter: u64, mode: u8) -> crate::host::ExactResult {
+    use crate::host::{thaw_tjs_iterator_step_exact_result, thaw_tjs_resolve_handle_handle_result};
+    let none = std::ffi::CString::new("").unwrap();
+    let begun = thaw_tjs_iterator_step_exact_result(iter, mode + 6, none.as_ptr());
+    if begun.error.is_null() && begun.exception_handle == 0 {
+        let settled = thaw_tjs_resolve_handle_handle_result(begun.value);
+        assert!(settled.error.is_null(), "async step did not settle");
+    }
+    begun
+}
+
 #[test]
 fn hosted_new_function_async_iterator_return_runs_finally() {
     use crate::host::{
@@ -6048,11 +6060,11 @@ fn hosted_new_function_async_iterator_return_runs_finally() {
     assert!(acquired.error.is_null() && acquired.exception_handle == 0);
     let iter = acquired.value;
     let none = CString::new("").unwrap();
-    let n1 = thaw_tjs_iterator_step_exact_result(iter, 6, none.as_ptr());
+    let n1 = async_step(iter, 6);
     assert!(n1.error.is_null() && n1.exception_handle == 0);
-    let n2 = thaw_tjs_iterator_step_exact_result(iter, 6, none.as_ptr());
+    let n2 = async_step(iter, 6);
     assert!(n2.error.is_null() && n2.exception_handle == 0);
-    let ret = thaw_tjs_iterator_step_exact_result(iter, 7, none.as_ptr());
+    let ret = async_step(iter, 7);
     assert!(ret.error.is_null() && ret.exception_handle == 0);
     let probe = CString::new("if (!globalThis.cleaned) throw new Error('no cleanup');").unwrap();
     assert_eq!(thaw_tjs_load_script(probe.as_ptr()), 1);
@@ -6076,9 +6088,9 @@ fn host_realm_streams_console_output_from_a_closed_new_function_generator() {
         thaw_tjs_to_async_iterator_exact_result(thaw_tjs_get_global(name.as_ptr()) as u64);
     let iter = acquired.value;
     let none = CString::new("").unwrap();
-    thaw_tjs_iterator_step_exact_result(iter, 6, none.as_ptr());
-    thaw_tjs_iterator_step_exact_result(iter, 6, none.as_ptr());
-    let ret = thaw_tjs_iterator_step_exact_result(iter, 7, none.as_ptr());
+    async_step(iter, 6);
+    async_step(iter, 6);
+    let ret = async_step(iter, 7);
     assert!(ret.error.is_null() && ret.exception_handle == 0);
     // the compiled program never drains `Interp::out`, so the host realm must print as it goes
     let (streamed, buffered) = with_package(default_realm(), |p| {
@@ -6105,9 +6117,9 @@ fn hosted_async_step_return_runs_generator_finally() {
     assert!(iter > 0);
     let none = CString::new("").unwrap();
     // mode 6 = async next, mode 7 = async return (the compiled for-await break close)
-    let next = thaw_tjs_iterator_step_exact_result(iter as u64, 6, none.as_ptr());
+    let next = async_step(iter as u64, 6);
     assert!(next.error.is_null() && next.exception_handle == 0);
-    let ret = thaw_tjs_iterator_step_exact_result(iter as u64, 7, none.as_ptr());
+    let ret = async_step(iter as u64, 7);
     assert!(ret.error.is_null() && ret.exception_handle == 0);
     // thaw_tjs_load_script returns 0 when the probe throws
     let probe = CString::new("if (!globalThis.cleaned) throw new Error('no cleanup');").unwrap();
