@@ -3008,6 +3008,18 @@ pub extern "C" fn thaw_json_get_prototype(object: *const Value) -> *mut Value {
     )
 }
 
+/// 1 when `object` is a native array/object whose prototype was never recorded (it has the realm's
+/// default `Array.prototype`/`Object.prototype`), else 0 (a recorded prototype, `Object.create(null)`, a scalar).
+#[no_mangle]
+pub extern "C" fn thaw_json_prototype_unrecorded(object: *const Value) -> u64 {
+    let Some(value @ (Value::Array(_) | Value::Object(_))) = (unsafe { object.as_ref() }) else {
+        return 0;
+    };
+    let recorded = object_identity_key(value)
+        .is_some_and(|key| PROTOTYPES.with(|table| table.borrow().contains_key(&key)));
+    u64::from(!recorded)
+}
+
 /// Gives a borrowed Json value (e.g. the arena-owned result of a caught
 /// exception projection) a new owned handle that shares its containers
 /// (`Value::clone` is `Rc::clone` for arrays/objects), so the caller can
@@ -5101,6 +5113,13 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                         Value::Wtf8(bytes) => bytes,
                         _ => return None,
                     };
+                    if bytes == NULL_PROTO_WIRE_KEY {
+                        if let Some(identity) = object_identity_key(node) {
+                            PROTOTYPES
+                                .with(|table| table.borrow_mut().insert(identity, Value::Null));
+                        }
+                        continue;
+                    }
                     shared_object_ref_mut(object)
                         .insert(canonical_key(bytes), graph_token_value(token, &nodes)?);
                 }

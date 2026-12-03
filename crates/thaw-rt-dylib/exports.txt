@@ -370,6 +370,7 @@ thaw_json_own_keys
 thaw_json_parse
 thaw_json_parse_error_property
 thaw_json_property_is_enumerable
+thaw_json_prototype_unrecorded
 thaw_json_receiver_bigint
 thaw_json_receiver_bigint_decimal
 thaw_json_receiver_bool
