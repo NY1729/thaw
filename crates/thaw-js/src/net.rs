@@ -549,7 +549,8 @@ pub(crate) fn net_poll_read(handle: u32) -> String {
 
 fn net_poll_read_impl(handle: u32, retain_on_eof: bool) -> String {
     let result = net_poll_read_stream(handle, retain_on_eof);
-    if result == "pending" {
+    // After EOF a half-open reader still owes the caller a failed queued write (EPIPE/ECONNRESET), not a silent close.
+    if result == "pending" || (result == "eof" && retain_on_eof) {
         if let Some(error) = net_writer_failure(handle) {
             net_destroy(handle);
             return format!("err:{error}");
