@@ -1697,6 +1697,68 @@ mod convert_pin_tests {
     }
 }
 
+/// Module top-level early errors the parser does not report: a name declared twice among the lexical declarations (let,
+/// const, class, function and import bindings are all lexical in a module), or a `var` of a lexically declared name.
+fn module_declaration_conflict(module: &a::Module) -> Option<String> {
+    use swc_ecma_visit::{Visit, VisitWith};
+    fn decl_names(d: &a::Decl, out: &mut Vec<String>) {
+        match d {
+            a::Decl::Class(c) => out.push(c.ident.sym.to_string()),
+            a::Decl::Fn(f) => out.push(f.ident.sym.to_string()),
+            a::Decl::Var(v) if v.kind != a::VarDeclKind::Var => {
+                v.decls.iter().for_each(|d| binding_names(&d.name, out))
+            }
+            _ => {}
+        }
+    }
+    #[derive(Default)]
+    struct Vars(Vec<String>);
+    impl Visit for Vars {
+        fn visit_var_decl(&mut self, v: &a::VarDecl) {
+            if v.kind == a::VarDeclKind::Var {
+                v.decls
+                    .iter()
+                    .for_each(|d| binding_names(&d.name, &mut self.0));
+            }
+            v.visit_children_with(self);
+        }
+        fn visit_function(&mut self, _: &a::Function) {}
+        fn visit_arrow_expr(&mut self, _: &a::ArrowExpr) {}
+        fn visit_class(&mut self, _: &a::Class) {}
+    }
+    let mut lex = Vec::new();
+    for item in &module.body {
+        match item {
+            a::ModuleItem::Stmt(a::Stmt::Decl(d)) => decl_names(d, &mut lex),
+            a::ModuleItem::ModuleDecl(a::ModuleDecl::ExportDecl(e)) => {
+                decl_names(&e.decl, &mut lex)
+            }
+            a::ModuleItem::ModuleDecl(a::ModuleDecl::Import(i)) => {
+                for sp in &i.specifiers {
+                    lex.push(match sp {
+                        a::ImportSpecifier::Named(n) => n.local.sym.to_string(),
+                        a::ImportSpecifier::Default(d) => d.local.sym.to_string(),
+                        a::ImportSpecifier::Namespace(n) => n.local.sym.to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for n in &lex {
+        if !seen.insert(n.clone()) {
+            return Some(format!("Identifier '{n}' has already been declared"));
+        }
+    }
+    let mut vars = Vars::default();
+    module.visit_with(&mut vars);
+    vars.0
+        .into_iter()
+        .find(|n| seen.contains(n))
+        .map(|n| format!("Identifier '{n}' has already been declared"))
+}
+
 /// A runtime ES-module entry as a CommonJS-style body: its helpers are `__thaw_esm_require` and
 /// `__thaw_esm_exports`, so user code's `require`/`exports` are never shadowed.
 #[derive(Debug, PartialEq)]
@@ -1716,6 +1778,9 @@ pub(crate) fn convert_entry(source: &str) -> Result<EntryModule, String> {
             f.message, f.line, f.col
         )
     })?;
+    if let Some(msg) = module_declaration_conflict(&module) {
+        return Err(msg);
+    }
     let converted = convert_module(
         &module,
         &cm,
