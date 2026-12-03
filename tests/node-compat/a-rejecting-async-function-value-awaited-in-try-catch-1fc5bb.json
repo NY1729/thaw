@@ -1,0 +1,5 @@
+{
+  "name": "a rejecting async function value awaited in try catch",
+  "expect": "matched",
+  "source": "import * as fs from 'node:fs/promises';\nasync function main(): Promise<void> {\n  const readFile: any = fs.readFile;\n  try {\n    await readFile('/nonexistent-dir/none.txt');\n    console.log('no throw');\n  } catch (e: any) {\n    console.log(e.code, e.syscall);\n  }\n}\n"
+}

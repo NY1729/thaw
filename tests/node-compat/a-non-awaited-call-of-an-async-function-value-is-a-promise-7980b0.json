@@ -1,0 +1,5 @@
+{
+  "name": "a non-awaited call of an async function value is a Promise",
+  "expect": "matched",
+  "source": "import * as tp from 'node:timers/promises';\nasync function main(): Promise<void> {\n  const sleep: any = tp.setTimeout;\n  const p = sleep(1, 'x');\n  console.log(p instanceof Promise, typeof p.then);\n  console.log(await p);\n}\n"
+}

@@ -142,6 +142,50 @@ pub(crate) unsafe fn header_values_of(value: *const Value) -> Vec<String> {
     header_texts(value)
 }
 
+/// `undefined` / `null` where `writeHead` expects its status message or headers.
+pub(crate) fn is_absent_header_argument(value: *const Value) -> bool {
+    match unsafe { value.as_ref() } {
+        None => true,
+        Some(value) => super::is_json_undefined(value) || matches!(value, Value::Null),
+    }
+}
+
+/// `[k, v, k, v]` or `[[k, v], [k, v]]`; a repeated name keeps every value (Node removes the earlier headers of
+/// that name, then appends each one).
+fn header_entries_of_list(items: &[Value]) -> Vec<(String, Vec<String>)> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if matches!(items.first(), Some(Value::Array(_))) {
+        for item in items.iter() {
+            if let Value::Array(pair) = item {
+                if let [name, value] = super::shared_array_ref(pair).as_slice() {
+                    if let (Some(name), Some(value)) = (scalar_text(name), scalar_text(value)) {
+                        pairs.push((name, value));
+                    }
+                }
+            }
+        }
+    } else {
+        for pair in items.chunks(2) {
+            if let [name, value] = pair {
+                if let (Some(name), Some(value)) = (scalar_text(name), scalar_text(value)) {
+                    pairs.push((name, value));
+                }
+            }
+        }
+    }
+    let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+    for (name, value) in pairs {
+        match grouped
+            .iter_mut()
+            .find(|(known, _)| known.eq_ignore_ascii_case(&name))
+        {
+            Some((_, values)) => values.push(value),
+            None => grouped.push((name, vec![value])),
+        }
+    }
+    grouped
+}
+
 /// `writeHead`'s headers argument: an object (`{name: value | value[]}`) or a flat `[name, value, ...]` array.
 ///
 /// # Safety
@@ -166,25 +210,30 @@ pub(crate) unsafe fn header_entries_of(value: *const Value) -> Vec<(String, Vec<
             })
             .collect(),
         // An object built by the JS engine (`Object.fromEntries(response.headers)`): its own enumerable entries.
-        Value::Host(lease) => super::host_enumerable_entries(lease)
-            .into_iter()
-            .filter(|(_, value)| !super::is_json_undefined(value))
-            .map(|(name, value)| {
-                (
-                    String::from_utf8_lossy(&name).into_owned(),
-                    header_texts(&value),
-                )
-            })
-            .collect(),
-        Value::Array(items) => super::shared_array_ref(items)
-            .chunks(2)
-            .filter_map(|pair| match pair {
-                [name, value] => {
-                    Some((scalar_text(name)?, scalar_text(value).into_iter().collect()))
-                }
-                _ => None,
-            })
-            .collect(),
+        Value::Host(lease) => {
+            let entries = super::host_enumerable_entries(lease);
+            // A JS array arrives as an object keyed `0`, `1`, ...: read it as the `[k, v, ...]` list it is.
+            if !entries.is_empty()
+                && entries
+                    .iter()
+                    .enumerate()
+                    .all(|(position, (name, _))| name.as_slice() == position.to_string().as_bytes())
+            {
+                let items: Vec<Value> = entries.into_iter().map(|(_, value)| value).collect();
+                return header_entries_of_list(&items);
+            }
+            entries
+                .into_iter()
+                .filter(|(_, value)| !super::is_json_undefined(value))
+                .map(|(name, value)| {
+                    (
+                        String::from_utf8_lossy(&name).into_owned(),
+                        header_texts(&value),
+                    )
+                })
+                .collect()
+        }
+        Value::Array(items) => header_entries_of_list(super::shared_array_ref(items)),
         _ => Vec::new(),
     }
 }

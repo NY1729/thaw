@@ -370,6 +370,23 @@ fn http_date_at(secs: i64) -> String {
     )
 }
 
+thread_local! {
+    /// `Keep-Alive: timeout=N` seconds of the server whose response is being rendered (`floor(keepAliveTimeout / 1000)`).
+    static KEEP_ALIVE_SECONDS: Cell<u64> = const { Cell::new(5) };
+}
+
+/// Records the server's `keepAliveTimeout` for the `render_head` call that follows.
+fn note_keep_alive_seconds(connection: &ConnectionState) {
+    let record = unsafe { connection.server.as_ref() }
+        .map_or(0, |server| server.record.load(Ordering::Acquire));
+    let ms = if record == 0 {
+        5000.0
+    } else {
+        unsafe { (*(record as *const Server)).keep_alive_timeout }
+    };
+    KEEP_ALIVE_SECONDS.with(|cell| cell.set((ms.max(0.0) / 1000.0).floor() as u64));
+}
+
 /// Node's header order: caller headers, `Date`, `Connection`, `Keep-Alive`, then the body framing.
 fn render_head(
     status: u16,
@@ -396,11 +413,23 @@ fn render_head(
     {
         head.push_str(&format!("Date: {}\r\n", http_date()));
     }
-    head.push_str(if keep_alive {
-        "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n"
-    } else {
-        "Connection: close\r\n"
-    });
+    // A caller `Connection` / `Keep-Alive` header replaces ours (Node does not send both).
+    let has = |wanted: &str| {
+        headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(wanted))
+    };
+    if !has("Connection") {
+        head.push_str(if keep_alive {
+            "Connection: keep-alive\r\n"
+        } else {
+            "Connection: close\r\n"
+        });
+    }
+    if keep_alive && !has("Keep-Alive") {
+        let seconds = KEEP_ALIVE_SECONDS.with(Cell::get);
+        head.push_str(&format!("Keep-Alive: timeout={seconds}\r\n"));
+    }
     head.push_str(framing);
     head.push_str("\r\n");
     head
@@ -1328,13 +1357,13 @@ unsafe extern "C" fn request_get_header(
 
 /// A `HirType::Bytes` value is the ordinary two-word array handle whose data word
 /// points at a byte view record, `{ len: u64, tag: u64, base: *mut u8, store: *mut
-/// ByteStore }`, over a `{ data, len, js, reserved }` backing store holding one `u8`
+/// ByteStore, next: *mut ByteView }`, over a `{ data, len, js, flags, ab_view, views }` backing store holding one `u8`
 /// per byte -- the layout `thaw-runtime`'s `native_values/bytes.rs` owns. `tag` is
 /// `BYTE_VIEW_MAGIC | flags`.
 const BYTE_VIEW_MAGIC: u64 = 0x7FF8_5EED_B17E_B100;
 const BYTE_VIEW_BUFFER: u64 = 1;
-const BYTE_VIEW_BYTES: usize = 32;
-const BYTE_STORE_BYTES: usize = 32;
+const BYTE_VIEW_BYTES: usize = 40;
+const BYTE_STORE_BYTES: usize = 48;
 
 /// Reads a `HirType::Bytes` argument back into raw bytes. A null handle or record
 /// (a failed allocation upstream) reads as empty rather than faulting across the
@@ -1379,10 +1408,13 @@ fn native_bytes_from_slice(bytes: &[u8]) -> *mut u8 {
         (block.add(8) as *mut u64).write(BYTE_VIEW_MAGIC | BYTE_VIEW_BUFFER);
         (block.add(16) as *mut *mut u8).write(data);
         (block.add(24) as *mut *mut u8).write(store);
+        (block.add(32) as *mut *mut u8).write(std::ptr::null_mut());
         (store as *mut *mut u8).write(data);
         (store.add(8) as *mut u64).write(bytes.len() as u64);
         (store.add(16) as *mut u64).write(0);
         (store.add(24) as *mut u64).write(0);
+        (store.add(32) as *mut *mut u8).write(std::ptr::null_mut());
+        (store.add(40) as *mut *mut u8).write(std::ptr::null_mut());
     }
     let handle = thaw_arena::thaw_arena_alloc(16, 8);
     if handle.is_null() {
@@ -2113,6 +2145,11 @@ unsafe extern "C" fn response_write_head_dynamic(
         let message = crate::json::thaw_json_as_string(first as *mut Value);
         return response_write_head(environment, status, message, second);
     }
+    // `writeHead(status, undefined, headers)`: an absent message leaves the headers in the third position.
+    let first_absent = first.is_null() || crate::http_glue::is_absent_header_argument(first);
+    if first_absent && !second.is_null() {
+        return response_write_head(environment, status, std::ptr::null(), second);
+    }
     response_write_head(environment, status, std::ptr::null(), first)
 }
 
@@ -2241,6 +2278,7 @@ fn stream_head_and_chunk(context: &mut RequestContext, payload: &[u8]) -> Vec<u8
             http10_keep_alive(unsafe { &mut *context.connection }, &context.state.headers);
         }
         let keep_alive = unsafe { (*context.connection).keep_alive };
+        note_keep_alive_seconds(unsafe { &*context.connection });
         outbound.extend(render_streaming_head(
             normalize_status(context.response.status_code),
             reason_of(context).as_deref(),
@@ -2329,6 +2367,7 @@ fn park_pending_context(
     if connection.http10 {
         http10_keep_alive(connection, &context.state.headers);
     }
+    note_keep_alive_seconds(connection);
     let mut head = render_streaming_head(
         normalize_status(context.response.status_code),
         reason_of(context).as_deref(),
@@ -2389,6 +2428,7 @@ fn finish_response(context: &mut RequestContext) {
         reason: reason_of(context),
     };
     http10_keep_alive(connection, &spec.headers);
+    note_keep_alive_seconds(connection);
     connection.response = render_response_for(spec, connection.keep_alive, connection.http10);
     // Deliberately does not write here: this runs inside the async
     // handler's resume, and any handler code after `response.end(...)`
@@ -4153,6 +4193,7 @@ fn respond_expectation_failed(connection_ptr: *mut ConnectionState) -> bool {
         chunk_ends: Vec::new(),
         reason: None,
     };
+    note_keep_alive_seconds(connection);
     connection.response = render_response_for(spec, connection.keep_alive, connection.http10);
     true
 }
@@ -4237,6 +4278,7 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
                 return false;
             }
             http10_keep_alive(connection, &spec.headers);
+            note_keep_alive_seconds(connection);
             connection.response =
                 render_response_for(spec, connection.keep_alive, connection.http10);
             true

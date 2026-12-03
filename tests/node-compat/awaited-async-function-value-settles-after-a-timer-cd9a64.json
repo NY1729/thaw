@@ -1,0 +1,5 @@
+{
+  "name": "awaited async function value settles after a timer",
+  "expect": "matched",
+  "source": "import * as tp from 'node:timers/promises';\nasync function main(): Promise<void> {\n  const sleep: any = tp.setTimeout;\n  console.log(await sleep(5, 'done'));\n  console.log(await sleep(1, 'again'));\n}\n"
+}

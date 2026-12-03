@@ -3362,6 +3362,49 @@ impl<'a> FnLowerer<'a> {
                                         Box::new(invalid),
                                         HirType::Bytes,
                                     );
+                                    // `Buffer.from({ type: "Buffer", data: [...] })` (Node's `toJSON` output, e.g. parsed
+                                    // JSON) copies `data`.
+                                    let has_key = |key: &str| {
+                                        HirExpr::Conditional(
+                                            Box::new(call(
+                                                "__thaw_json_is_undefined",
+                                                vec![HirExpr::JsonGet(Box::new(HirExpr::Var(name.clone())), key.to_string())],
+                                            )),
+                                            Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                                            Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                                            HirType::Bool,
+                                        )
+                                    };
+                                    let type_text = self.coerce_to_declared(
+                                        &HirType::Str,
+                                        HirExpr::JsonGet(Box::new(HirExpr::Var(name.clone())), "type".to_string()),
+                                    )?;
+                                    let type_is_buffer = HirExpr::Conditional(
+                                        Box::new(has_key("type")),
+                                        Box::new(HirExpr::BinOp(
+                                            BinOp::EqEqEq,
+                                            Box::new(type_text),
+                                            Box::new(HirExpr::Lit(HirLit::Str("Buffer".to_string()))),
+                                        )),
+                                        Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                                        HirType::Bool,
+                                    );
+                                    let is_wrapper = HirExpr::Conditional(
+                                        Box::new(has_key("data")),
+                                        Box::new(type_is_buffer),
+                                        Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                                        HirType::Bool,
+                                    );
+                                    let wrapper_data = self.coerce_to_declared(
+                                        &HirType::Array(Box::new(HirType::F64)),
+                                        HirExpr::JsonGet(Box::new(HirExpr::Var(name.clone())), "data".to_string()),
+                                    )?;
+                                    let invalid = HirExpr::Conditional(
+                                        Box::new(is_wrapper),
+                                        Box::new(call("__thaw_bytes_from_array", vec![wrapper_data])),
+                                        Box::new(invalid),
+                                        HirType::Bytes,
+                                    );
                                     HirExpr::Conditional(
                                         Box::new(is_string),
                                         Box::new(call("__thaw_bytes_from_string", vec![text, encoding])),
