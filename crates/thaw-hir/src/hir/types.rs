@@ -344,15 +344,34 @@ pub struct HirParam {
 /// A complete expected descriptor is a byte prefix of a wider allocation's
 /// descriptor only when every preceding field name and HIR type matches.
 pub fn native_object_layout_token(fields: &[(Symbol, HirType)]) -> String {
+    use std::fmt::Write;
+    // Streams `Debug` text into two FNV-1a hashes: the token is compared byte for byte (and as a prefix
+    // per field), never decoded, and a field's type text can be hundreds of KB once a layout whose
+    // methods return itself is unrolled, so it is hashed instead of hex-encoded.
+    struct Fnv(u64, u64);
+    impl Write for Fnv {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            for byte in text.bytes() {
+                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                self.1 =
+                    (self.1 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3) ^ (self.1 >> 29);
+            }
+            Ok(())
+        }
+    }
     // The token passes through a static C string ABI. Hex encoding avoids a
     // user property name containing NUL truncating the trusted layout test.
     let mut token = String::new();
     for (name, ty) in fields {
-        let type_name = format!("{ty:?}");
+        let mut canonical = ty.clone();
+        canonical_nested(&mut canonical);
+        let mut hash = Fnv(0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4);
+        let _ = write!(hash, "{canonical:?}");
+        let type_name = format!("h{:016x}{:016x}", hash.0, hash.1);
         for part in [name.as_bytes(), type_name.as_bytes()] {
-            token.push_str(&format!("{}:", part.len()));
+            let _ = write!(token, "{}:", part.len());
             for byte in part {
-                token.push_str(&format!("{byte:02x}"));
+                let _ = write!(token, "{byte:02x}");
             }
         }
     }
@@ -389,7 +408,18 @@ pub fn new_recursive_key(name: &str) -> Symbol {
     format!("{name}\u{1e}{id}")
 }
 
+thread_local! {
+    /// The recursive layouts registered by this thread: a build lowers and generates on one thread, while
+    /// other builds in the same process (`thaw node-compat` runs cases in parallel) register their own, so
+    /// folding a type back into its back-edge only considers layouts of the build at hand.
+    static LOCAL_LAYOUT_KEYS: std::cell::RefCell<std::collections::HashSet<Symbol>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
 pub fn register_recursive_layout(key: &str, layout: HirType) {
+    LOCAL_LAYOUT_KEYS.with(|keys| {
+        keys.borrow_mut().insert(key.to_string());
+    });
     RECURSIVE_LAYOUTS
         .get_or_init(Default::default)
         .lock()
@@ -409,6 +439,118 @@ pub fn update_recursive_layout(key: &str, f: impl FnOnce(&mut HirType)) -> bool 
             true
         }
         None => false,
+    }
+}
+
+/// The key of the registered recursive layout that `ty` is a copy of, possibly unrolled a level or two
+/// (an `Object` whose method results are the object inline instead of the back-edge). Cheap: one level
+/// is compared shallowly, so it is safe on the megabyte-sized unrolled types.
+pub fn recursive_key_for_unrolled(ty: &HirType) -> Option<Symbol> {
+    let HirType::Object(fields) = ty else {
+        return None;
+    };
+    // A class instance keeps its own layout (its accessors and brands check it exactly).
+    if fields
+        .first()
+        .is_some_and(|(name, _)| name.starts_with("__thaw_class_identity_"))
+    {
+        return None;
+    }
+    // A field that is the same type, or the same kind of type with the same arity (a method whose result
+    // is the object itself, inline or as the back-edge).
+    fn alike(a: &HirType, b: &HirType) -> bool {
+        match (a, b) {
+            (HirType::Function(ap, ar), HirType::Function(bp, br)) => {
+                ap.len() == bp.len() && self_result(ar) == self_result(br)
+            }
+            (HirType::Object(a), HirType::Object(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|((an, _), (bn, _))| an == bn)
+            }
+            _ => a == b || std::mem::discriminant(a) == std::mem::discriminant(b),
+        }
+    }
+    // Whether a result type is an object-like value (the back-edge or an unrolled copy).
+    fn self_result(ty: &HirType) -> bool {
+        matches!(ty, HirType::Recursive(_) | HirType::Object(_))
+    }
+    let layouts = RECURSIVE_LAYOUTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap();
+    // Several instances of one interface register equal layouts under different keys: the choice must
+    // not depend on the map's iteration order.
+    let local = LOCAL_LAYOUT_KEYS.with(|keys| keys.borrow().clone());
+    layouts
+        .iter()
+        .filter(|(key, _)| local.contains(*key))
+        .filter(|(_, layout)| {
+            matches!(layout, HirType::Object(layout_fields)
+                if layout_fields.len() == fields.len()
+                    && layout_fields.iter().zip(fields).all(|((an, at), (bn, bt))| an == bn && alike(at, bt)))
+        })
+        .map(|(key, _)| key.clone())
+        // The newest registration: a build that ran earlier on this thread left its own equal layouts.
+        .max_by_key(|key| key.split('\u{1e}').nth(1).and_then(|id| id.parse::<u64>().ok()).unwrap_or(0))
+}
+
+fn recursive_name(key: &str) -> String {
+    key.split('\u{1e}').next().unwrap_or(key).to_string()
+}
+
+/// `ty` as a layout token sees it when it is a field or another nested type (or the field's own type): a copy
+/// of a recursive layout, inline or as its back-edge, is `Recursive(<interface name>)`.
+fn canonical_nested(ty: &mut HirType) {
+    match ty {
+        HirType::Recursive(key) => *key = recursive_name(key),
+        HirType::Object(_) => match recursive_key_for_unrolled(ty) {
+            Some(key) => *ty = HirType::Recursive(recursive_name(&key)),
+            None => canonicalize_for_token(ty),
+        },
+        _ => canonicalize_for_token(ty),
+    }
+}
+
+/// Rewrites `ty` into the form a layout token hashes: every nested object that is a copy of a recursive
+/// layout (inline or as the back-edge) becomes `Recursive(<interface name>)`, so the same layout gives
+/// the same token whether a type holds it unrolled or folded back into its back-edge.
+fn canonicalize_for_token(ty: &mut HirType) {
+    let child = canonical_nested;
+    match ty {
+        HirType::Array(inner)
+        | HirType::Promise(inner)
+        | HirType::Dictionary(inner)
+        | HirType::Set(inner)
+        | HirType::WeakSet(inner)
+        | HirType::Optional(inner)
+        | HirType::Nullable(inner)
+        | HirType::Nullish(inner)
+        | HirType::NonArrowReceiver(inner) => child(inner),
+        HirType::Map(key, value) | HirType::WeakMap(key, value) => {
+            child(key);
+            child(value);
+        }
+        HirType::Tuple(items) | HirType::Union(items) => items.iter_mut().for_each(child),
+        HirType::Object(fields) => fields.iter_mut().for_each(|(_, field)| child(field)),
+        HirType::Function(params, ret) => {
+            params.iter_mut().for_each(child);
+            child(ret);
+        }
+        HirType::CallableFunction(params, _, rest, ret) => {
+            params.iter_mut().for_each(child);
+            if let Some(rest) = rest {
+                child(rest);
+            }
+            child(ret);
+        }
+        HirType::FunctionWithThis(receiver, signature) => {
+            child(receiver);
+            child(signature);
+        }
+        HirType::OverloadedFunction(public, physical) => {
+            public.iter_mut().for_each(child);
+            child(physical);
+        }
+        _ => {}
     }
 }
 

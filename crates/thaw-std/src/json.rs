@@ -1236,6 +1236,15 @@ pub(crate) struct BytesRef {
 
 unsafe extern "C" {
     fn thaw_bytes_clone_kind(buffer: *const u8) -> *mut u8;
+    fn thaw_bytes_alloc(size: f64) -> *mut u8;
+    fn thaw_bytes_from_external(
+        store_data: *mut u8,
+        store_len: usize,
+        offset: usize,
+        len: usize,
+        kind: u8,
+        js: u64,
+    ) -> *mut u8;
     fn thaw_bytes_console_info(buffer: *const u8, field: f64) -> f64;
     fn thaw_bytes_data(buffer: *const u8) -> *mut u8;
     fn thaw_bytes_byte_offset(buffer: *const u8) -> f64;
@@ -1320,6 +1329,73 @@ fn write_bytes_node(bytes: &Rc<BytesRef>, out: &mut Vec<u8>) {
         )
         .as_bytes(),
     );
+}
+
+thread_local! {
+    /// Native views over a thaw-js store (`{"xj":...}` result nodes): the view record, the thaw-js release function and
+    /// the pin id. When the record is reclaimed the pin is released so thaw-js may free the store.
+    static EXTERNAL_VIEWS: RefCell<Vec<(usize, extern "C" fn(u64), u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn release_external_views(tracing: bool) {
+    let released: Vec<_> = EXTERNAL_VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        let (dead, live): (Vec<_>, Vec<_>) = std::mem::take(&mut *views)
+            .into_iter()
+            .partition(|&(record, _, _)| !tracing || thaw_arena::was_reclaimed(record));
+        *views = live;
+        dead
+    });
+    for (_, release, pin) in released {
+        release(pin);
+    }
+}
+
+/// A fresh native `Buffer` holding a copy of `bytes`, as a `Value::Bytes`.
+fn native_buffer_from_bytes(bytes: &[u8]) -> Option<Value> {
+    let record = unsafe { thaw_bytes_alloc(bytes.len() as f64) };
+    if record.is_null() {
+        return None;
+    }
+    let data = unsafe { thaw_bytes_data(record) };
+    if !data.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+    }
+    Some(Value::Bytes(Rc::new(BytesRef {
+        record,
+        _root: thaw_arena::ArenaRoot::new(record as usize),
+    })))
+}
+
+/// A native view over the thaw-js store described by an `xj` node (no copy), pinned until its record is reclaimed.
+fn external_bytes_value(node: &indexmap::IndexMap<Vec<u8>, Value>) -> Option<Value> {
+    let number = |name: &str| node.get(name.as_bytes()).and_then(Value::as_f64);
+    let (ptr, store_len, offset, len, kind, pin, release) = (
+        number("p")? as usize,
+        number("sl")? as usize,
+        number("o")? as usize,
+        number("l")? as usize,
+        number("k")? as u8,
+        number("pin")? as u64,
+        number("u")? as usize,
+    );
+    if ptr == 0 || release == 0 {
+        return None;
+    }
+    // SAFETY: the address of an `extern "C" fn(u64)` written by this process.
+    let release: extern "C" fn(u64) = unsafe { std::mem::transmute(release) };
+    let record =
+        unsafe { thaw_bytes_from_external(ptr as *mut u8, store_len, offset, len, kind, pin) };
+    if record.is_null() {
+        release(pin);
+        return None;
+    }
+    thaw_arena::register_reset_hook(release_external_views);
+    EXTERNAL_VIEWS.with(|views| views.borrow_mut().push((record as usize, release, pin)));
+    Some(Value::Bytes(Rc::new(BytesRef {
+        record,
+        _root: thaw_arena::ArenaRoot::new(record as usize),
+    })))
 }
 
 /// A copy of a `Bytes` value with its own store and the same kind (`structuredClone`).
@@ -5019,6 +5095,8 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 b"timestamp".to_vec(),
                 timestamp,
             )])))
+        } else if let Some(node) = fields.get(b"xj".as_slice()).and_then(Value::as_object) {
+            external_bytes_value(node)?
         } else if let Some(bytes) = fields.get(b"b".as_slice()).and_then(Value::as_array) {
             if !bytes.iter().all(|byte| {
                 byte.as_f64()
@@ -5026,10 +5104,13 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
             }) {
                 return None;
             }
-            brand_internal_value(Value::shared_object(indexmap::IndexMap::from([
-                (b"type".to_vec(), Value::String("Buffer".to_string())),
-                (b"data".to_vec(), Value::shared_array(bytes.to_vec())),
-            ])))
+            // A thaw-js byte result that cannot be viewed in place crosses as a copy: a native Buffer of its own.
+            native_buffer_from_bytes(
+                &bytes
+                    .iter()
+                    .filter_map(|byte| byte.as_f64().map(|n| n as u8))
+                    .collect::<Vec<_>>(),
+            )?
         } else if let Some(handle) = fields.get(b"nh".as_slice()).and_then(Value::as_str) {
             let handle = handle.parse::<u64>().ok()?;
             if handle == 0 {
@@ -15903,7 +15984,21 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(graph["nodes"][0]["a"][0]["r"], 0);
-        assert_eq!(graph["nodes"][1]["b"], serde_json::json!([0, 127, 255]));
+        // The decoded byte copy is a native Buffer now: it re-encodes as a store reference, not a byte array.
+        let node = &graph["nodes"][1]["x"];
+        assert_eq!(
+            (node["l"].as_u64(), node["k"].as_u64()),
+            (Some(3), Some(0)),
+            "{graph}"
+        );
+        let (p, sl, o) = (
+            node["p"].as_u64().unwrap(),
+            node["sl"].as_u64().unwrap(),
+            node["o"].as_u64().unwrap(),
+        );
+        let store = unsafe { std::slice::from_raw_parts(p as *const u8, sl as usize) };
+        assert_eq!(&store[o as usize..o as usize + 3], &[0, 127, 255]);
+        thaw_bytes_unpin(node["pin"].as_u64().unwrap());
         let malformed = CString::new(r#"{"root":{"r":3},"nodes":[]}"#).unwrap();
         let invalid = thaw_json_graph_decode(malformed.as_ptr());
         assert_eq!(thaw_json_take_graph_error(), 1);

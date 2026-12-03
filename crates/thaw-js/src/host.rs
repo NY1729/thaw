@@ -1820,6 +1820,36 @@ pub(crate) fn live_handle_of(v: &Value) -> Option<u64> {
     LIVE_BY_OBJECT.with(|m| m.borrow().get(&key).and_then(|ids| ids.first().copied()))
 }
 
+thread_local! {
+    /// Stores whose bytes the compiled program views without a copy (`{"xj":...}` result nodes), by pin id; the
+    /// program releases a pin when its view record is reclaimed (`thaw_tjs_release_store`).
+    static STORE_PINS: RefCell<HashMap<u64, crate::typed::Bytes>> = RefCell::new(HashMap::new());
+    static NEXT_STORE_PIN: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Pins `store` for the compiled program and returns the id it passes back to `thaw_tjs_release_store`.
+pub(crate) fn pin_store(store: &crate::typed::Bytes) -> u64 {
+    let id = NEXT_STORE_PIN.with(|next| next.replace(next.get() + 1));
+    STORE_PINS.with(|pins| pins.borrow_mut().insert(id, store.clone()));
+    id
+}
+
+/// Whether the compiled program holds a view of `store`.
+pub(crate) fn store_is_pinned(store: &crate::typed::Bytes) -> bool {
+    STORE_PINS.with(|pins| {
+        pins.borrow()
+            .values()
+            .any(|pinned| Rc::ptr_eq(pinned, store))
+    })
+}
+
+/// The compiled program no longer views the store pinned as `id` (its record was reclaimed).
+#[no_mangle]
+pub extern "C" fn thaw_tjs_release_store(id: u64) {
+    let released = STORE_PINS.with(|pins| pins.borrow_mut().remove(&id));
+    drop(released);
+}
+
 /// Take another reference on a handle; returns 1 when it is live.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_retain_handle(handle: i64) -> u8 {
@@ -3200,6 +3230,29 @@ impl WireOut {
                 },
                 _ => None,
             };
+            // A fixed plain store crosses by reference (`xj`): the program views the engine's bytes; the
+            // store stays pinned until the program's view record is reclaimed.
+            let external = match &v {
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8) && !t.track && !t.rz => {
+                        let len = t.view_len().unwrap_or(0);
+                        (len > 0 && crate::typed::bytes_is_plain_owned(&t.data))
+                            .then(|| (t.data.clone(), t.off, len))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((store, off, len)) = external {
+                let (ptr, store_len) = crate::typed::bytes_raw(&store);
+                let pin = pin_store(&store);
+                self.nodes.push(format!(
+                    "{{\"xj\":{{\"p\":{},\"sl\":{store_len},\"o\":{off},\"l\":{len},\"k\":0,\"pin\":{pin},\"u\":{}}}}}",
+                    ptr as usize,
+                    thaw_tjs_release_store as extern "C" fn(u64) as usize
+                ));
+                return Ok(format!("{{\"r\":{}}}", self.nodes.len() - 1));
+            }
             if let Some(items) = bytes {
                 self.nodes.push(format!("{{\"b\":[{}]}}", items.join(",")));
                 return Ok(format!("{{\"r\":{}}}", self.nodes.len() - 1));
@@ -9152,17 +9205,29 @@ mod live_result_lease_tests {
     }
 
     #[test]
-    fn plain_wire_emits_bytes_as_b_node_and_keeps_buffer_shaped_literal_as_object() {
+    fn plain_wire_emits_bytes_as_xj_node_and_keeps_buffer_shaped_literal_as_object() {
         let mut it = Interp::new();
         let buf = object(&mut it, "Buffer.from([1, 2])");
         let (token, out) = token_of(&mut it, &buf);
         assert_eq!(token, "{\"r\":0}");
-        assert_eq!(out.nodes, vec!["{\"b\":[1,2]}".to_string()]);
+        assert!(
+            out.nodes[0].starts_with("{\"xj\":{\"p\":") && out.nodes[0].contains("\"l\":2,\"k\":0"),
+            "{:?}",
+            out.nodes
+        );
 
         let u8 = object(&mut it, "new Uint8Array([1, 2])");
         let (token, out) = token_of(&mut it, &u8);
         assert_eq!(token, "{\"r\":0}");
-        assert_eq!(out.nodes, vec!["{\"b\":[1,2]}".to_string()]);
+        assert!(out.nodes[0].starts_with("{\"xj\":"), "{:?}", out.nodes);
+
+        // a growable store cannot be viewed in place: it crosses as a copy
+        let growable = object(
+            &mut it,
+            "new Uint8Array(new ArrayBuffer(2, { maxByteLength: 4 }))",
+        );
+        let (_, out) = token_of(&mut it, &growable);
+        assert_eq!(out.nodes, vec!["{\"b\":[0,0]}".to_string()]);
 
         // a plain user object with the Buffer shape is still an object node, not bytes
         let literal = object(&mut it, "({type: 'Buffer', data: [1, 2]})");

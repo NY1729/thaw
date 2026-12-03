@@ -174,6 +174,8 @@ pub(crate) struct Rt {
     pub(crate) bound_targets: crate::FxMap<usize, (std::rc::Weak<crate::ObjData>, Value)>,
     pub(crate) bound_sweep_at: usize,
     pub(crate) pending_nt: Option<Value>,
+    /// Count of `super(...)` calls made so far: a derived constructor that returns without raising it never called super.
+    pub(crate) super_calls: u64,
     /// The new target of the native constructor being run by `construct_with`, and the `prototype` it already
     /// read (a native that must read it before allocating takes both, see `Interp::native_proto`).
     pub(crate) native_nt: Option<Value>,
