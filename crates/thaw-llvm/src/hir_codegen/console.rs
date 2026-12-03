@@ -161,6 +161,11 @@ impl<'ctx> HirCompiler<'ctx> {
         values: Vec<(Option<HirType>, BasicValueEnum<'ctx>)>,
         descriptor: u64,
     ) -> Result<(), String> {
+        // A value typed through a back-edge prints as the layout it names.
+        let values: Vec<_> = values
+            .into_iter()
+            .map(|(ty, value)| (ty.map(|ty| if ty.contains_recursive() { ty.expand() } else { ty }), value))
+            .collect();
         if values.is_empty() {
             let empty = self.intern_string("", "console_empty")
                 .map_err(|error| error.to_string())?;

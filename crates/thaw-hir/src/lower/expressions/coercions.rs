@@ -316,6 +316,7 @@ impl<'a> FnLowerer<'a> {
             HirType::Array(_)
             | HirType::Tuple(_)
             | HirType::Object(_)
+            | HirType::Recursive(_)
             | HirType::Dictionary(_)
             | HirType::Map(..)
             | HirType::Set(_)
