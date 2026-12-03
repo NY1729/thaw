@@ -107,7 +107,21 @@ fn own_thread_stack_limit() -> u64 {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn own_thread_stack_limit() -> u64 {
+    // SAFETY: plain pthread queries on the current thread; Apple returns the high address.
+    unsafe {
+        let me = libc::pthread_self();
+        let high = libc::pthread_get_stackaddr_np(me) as u64;
+        let size = libc::pthread_get_stacksize_np(me) as u64;
+        if high == 0 || size == 0 {
+            return 0;
+        }
+        limit_for_stack(high - size, size)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn own_thread_stack_limit() -> u64 {
     0
 }

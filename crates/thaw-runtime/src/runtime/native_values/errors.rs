@@ -61,7 +61,7 @@ fn metadata_suffix(message: &str) -> &str {
 /// return address to the implementation, so compiled code needs no extra call.
 /// # Safety
 /// Both pointers must reference live native strings.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn thaw_error_frame(
@@ -79,7 +79,7 @@ pub unsafe extern "C" fn thaw_error_frame(
 /// See the x86-64 variant.
 /// # Safety
 /// Both pointers must reference live native strings.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn thaw_error_frame(
@@ -98,7 +98,7 @@ pub unsafe extern "C" fn thaw_error_frame(
 /// # Safety
 /// Both pointers must reference live native strings.
 #[cfg(not(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 #[no_mangle]
@@ -134,7 +134,7 @@ unsafe extern "C" fn thaw_error_frame_at(
 /// stack, like `thaw_error_frame` does for `new Error`.
 /// # Safety
 /// `value` must reference a live native string.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn thaw_error_frame_own(value: *const c_char) -> *const c_char {
@@ -149,7 +149,7 @@ pub unsafe extern "C" fn thaw_error_frame_own(value: *const c_char) -> *const c_
 /// See the x86-64 variant.
 /// # Safety
 /// `value` must reference a live native string.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn thaw_error_frame_own(value: *const c_char) -> *const c_char {
@@ -165,7 +165,7 @@ pub unsafe extern "C" fn thaw_error_frame_own(value: *const c_char) -> *const c_
 /// # Safety
 /// `value` must reference a live native string.
 #[cfg(not(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 #[no_mangle]
@@ -1772,7 +1772,21 @@ fn query_stack_bounds() -> (usize, usize) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn query_stack_bounds() -> (usize, usize) {
+    unsafe {
+        let me = libc::pthread_self();
+        let high = libc::pthread_get_stackaddr_np(me) as usize;
+        let size = libc::pthread_get_stacksize_np(me);
+        if high == 0 || size == 0 || high < size {
+            (0, 0)
+        } else {
+            (high - size, high)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn query_stack_bounds() -> (usize, usize) {
     (0, 0)
 }

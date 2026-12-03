@@ -14,11 +14,10 @@ impl<'ctx> HirCompiler<'ctx> {
         let mode = self.builder.build_int_truncate(mode, self.context.i8_type(),
             "iterator_step_mode").map_err(|error| error.to_string())?;
         let error_text = self.compile_expr(error_text)?.into_pointer_value();
-        let result = self.builder.build_call(
-            self.module.get_function("thaw_tjs_iterator_step_exact_result").unwrap(),
+        let result = self.call_exact_mixed_result(
+            "thaw_tjs_iterator_step_exact_result",
             &[iterator.into(), mode.into(), error_text.into()], "iterator_step_exact",
-        ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
-            .ok_or("exact iterator step returned no result")?.into_struct_value();
+        )?;
         let value = self.compile_exact_iterator_handle_result(result, "iterator_step")?;
         if begin {
             return Ok(value);
@@ -38,11 +37,10 @@ impl<'ctx> HirCompiler<'ctx> {
         self.compile_register_js_callback_host_operations()?;
         let receiver = self.compile_expr(receiver)?.into_int_value();
         let key = self.compile_expr(key)?.into_pointer_value();
-        let result = self.builder.build_call(
-            self.module.get_function("thaw_tjs_get_property_exact_result").unwrap(),
+        let result = self.call_exact_mixed_result(
+            "thaw_tjs_get_property_exact_result",
             &[receiver.into(), key.into()], "dynamic_property_exact",
-        ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
-            .ok_or("exact property read returned no result")?.into_struct_value();
+        )?;
         self.compile_exact_iterator_handle_result(result, "property_read")
     }
 
@@ -60,11 +58,9 @@ impl<'ctx> HirCompiler<'ctx> {
         } else {
             "thaw_tjs_to_iterator_exact_result"
         };
-        let result = self.builder.build_call(
-            self.module.get_function(function).unwrap(),
-            &[source.into()], "to_iterator_exact",
-        ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
-            .ok_or("exact iterator acquisition returned no result")?.into_struct_value();
+        let result = self.call_exact_mixed_result(
+            function, &[source.into()], "to_iterator_exact",
+        )?;
         self.compile_exact_iterator_handle_result(result, "iterator_acquire")
     }
 

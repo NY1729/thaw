@@ -792,6 +792,20 @@ fn thaw_arena_reset_if_grown_forced() {
 #[no_mangle]
 pub extern "C" fn thaw_arena_enable_safepoints() {
     #[cfg(all(
+        target_os = "macos",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    unsafe {
+        // Apple reports the stack's high address and its size.
+        let me = libc::pthread_self();
+        let high = libc::pthread_get_stackaddr_np(me) as usize;
+        let size = libc::pthread_get_stacksize_np(me);
+        if high != 0 && size != 0 {
+            SAFEPOINT_STACK_BASE.with(|base| base.set(high));
+            arm_reclaim();
+        }
+    }
+    #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
