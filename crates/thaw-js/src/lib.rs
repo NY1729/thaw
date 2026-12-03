@@ -2154,6 +2154,7 @@ impl Interp {
                 .unwrap_or_else(|_| panic!("thaw-js globalThis tag must install"));
             #[cfg(feature = "intl")]
             it.install_intl();
+            it.install_temporal();
             crate::mem_trace::mem_trace_report("host-tail");
         }
         it.run_prelude(extras::EXTRAS_LATE)
