@@ -106,8 +106,24 @@ jobs:
       - name: Build runtime crates
         if: always()
         run: cargo build -p thaw-arena -p thaw-runtime --release 2>&1 | tail -40
+      # First real link: build the CLI and its static runtime archives, then compile and run a hello program.
+      - name: Build thaw and link hello
+        if: always()
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo build -p thaw-cli -p thaw-std -p thaw-runtime -p thaw-js -p thaw-arena -p thaw-jit -p thaw-intl 2>&1 | tee link.log | tail -40
+          printf 'function main() { console.log("hello from thaw"); }\n' > hello.ts
+          { ./target/debug/thaw.exe build hello.ts -o hello.exe && ./hello.exe; } 2>&1 | tee -a link.log
+          {
+            echo "## link smoke test (${{ matrix.name }})"; echo '```'
+            tail -60 link.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: windows-check-log-${{ matrix.name }}
-          path: check.log
+          path: |
+            check.log
+            link.log
