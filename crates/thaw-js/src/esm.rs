@@ -1704,6 +1704,8 @@ pub(crate) struct EntryModule {
     pub code: String,
     pub tla: bool,
     pub imports: Vec<String>,
+    /// The module's static link table as JSON: local exports, indirect exports, star exports, named imports.
+    pub links: String,
 }
 
 /// Converts a runtime ES-module entry. Imports, re-exports and `export *` all count as static specifiers.
@@ -1731,6 +1733,7 @@ pub(crate) fn convert_entry(source: &str) -> Result<EntryModule, String> {
         code: converted.body,
         tla: has_top_level_await(&module),
         imports: converted.specs,
+        links: link_table(&module),
     })
 }
 
@@ -1755,6 +1758,108 @@ fn has_top_level_await(module: &a::Module) -> bool {
     v.0
 }
 
+/// The static link table of `module` as JSON `{"local":[..],"indirect":[[name,spec,import]..],"stars":[..],"imports":[[spec,name]..]}`
+/// (`import` is `"*"` for `export * as name from`); the loader resolves exports from it before running anything.
+fn link_table(module: &a::Module) -> String {
+    let q = |s: &str| {
+        let mut o = String::new();
+        json_quote(s, &mut o);
+        o
+    };
+    let (mut local, mut indirect, mut stars, mut imports) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for item in &module.body {
+        let a::ModuleItem::ModuleDecl(d) = item else {
+            continue;
+        };
+        match d {
+            a::ModuleDecl::Import(i) => {
+                let spec = i.src.value.to_string_lossy().into_owned();
+                for sp in &i.specifiers {
+                    match sp {
+                        a::ImportSpecifier::Named(n) => {
+                            let name = n
+                                .imported
+                                .as_ref()
+                                .map(export_name)
+                                .unwrap_or_else(|| n.local.sym.to_string());
+                            imports.push(format!("[{},{}]", q(&spec), q(&name)));
+                        }
+                        a::ImportSpecifier::Default(_) => {
+                            imports.push(format!("[{},\"default\"]", q(&spec)))
+                        }
+                        a::ImportSpecifier::Namespace(_) => {}
+                    }
+                }
+            }
+            a::ModuleDecl::ExportDecl(e) => {
+                let mut names = Vec::new();
+                match &e.decl {
+                    a::Decl::Class(c) => names.push(c.ident.sym.to_string()),
+                    a::Decl::Fn(f) => names.push(f.ident.sym.to_string()),
+                    a::Decl::Var(v) => v
+                        .decls
+                        .iter()
+                        .for_each(|d| binding_names(&d.name, &mut names)),
+                    _ => {}
+                }
+                local.extend(names.iter().map(|n| q(n)));
+            }
+            a::ModuleDecl::ExportDefaultDecl(_) | a::ModuleDecl::ExportDefaultExpr(_) => {
+                local.push(q("default"))
+            }
+            a::ModuleDecl::ExportAll(e) => stars.push(q(&e.src.value.to_string_lossy())),
+            a::ModuleDecl::ExportNamed(e) => {
+                let src = e
+                    .src
+                    .as_ref()
+                    .map(|s| s.value.to_string_lossy().into_owned());
+                for sp in &e.specifiers {
+                    match (sp, &src) {
+                        (a::ExportSpecifier::Named(n), None) => {
+                            let ex = n
+                                .exported
+                                .as_ref()
+                                .map(export_name)
+                                .unwrap_or_else(|| export_name(&n.orig));
+                            local.push(q(&ex));
+                        }
+                        (a::ExportSpecifier::Named(n), Some(spec)) => {
+                            let ex = n
+                                .exported
+                                .as_ref()
+                                .map(export_name)
+                                .unwrap_or_else(|| export_name(&n.orig));
+                            indirect.push(format!(
+                                "[{},{},{}]",
+                                q(&ex),
+                                q(spec),
+                                q(&export_name(&n.orig))
+                            ));
+                        }
+                        (a::ExportSpecifier::Namespace(n), Some(spec)) => {
+                            indirect.push(format!(
+                                "[{},{},\"*\"]",
+                                q(&export_name(&n.name)),
+                                q(spec)
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    format!(
+        "{{\"local\":[{}],\"indirect\":[{}],\"stars\":[{}],\"imports\":[{}]}}",
+        local.join(","),
+        indirect.join(","),
+        stars.join(","),
+        imports.join(",")
+    )
+}
+
 /// `convert_entry` as the JSON text `{"code", "tla", "imports"}` that `__thaw_esm_convert` returns.
 pub(crate) fn convert_entry_json(source: &str) -> Result<String, String> {
     let entry = convert_entry(source)?;
@@ -1770,9 +1875,10 @@ pub(crate) fn convert_entry_json(source: &str) -> Result<String, String> {
         })
         .collect();
     Ok(format!(
-        "{{\"code\":{code},\"tla\":{},\"imports\":[{}]}}",
+        "{{\"code\":{code},\"tla\":{},\"imports\":[{}],\"links\":{}}}",
         entry.tla,
-        imports.join(",")
+        imports.join(","),
+        entry.links
     ))
 }
 
@@ -1968,7 +2074,7 @@ mod entry_native_tests {
         let json = it.to_str(&ok).to_string();
         assert!(json.starts_with("{\"code\":\""), "{json}");
         assert!(
-            json.ends_with("\"tla\":true,\"imports\":[\"a\"]}"),
+            json.ends_with("\"tla\":true,\"imports\":[\"a\"],\"links\":{\"local\":[],\"indirect\":[],\"stars\":[],\"imports\":[]}}"),
             "{json}"
         );
         let bad = it
