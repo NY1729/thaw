@@ -1,0 +1,5 @@
+{
+  "name": "Readable.wrap destroys the wrapper when the old stream emits destroy",
+  "expect": "matched",
+  "source": "import { Readable } from 'stream';\nimport { EventEmitter } from 'events';\nfunction main() {\n  const old: any = new EventEmitter();\n  old.pause = () => {};\n  old.resume = () => {};\n  new Readable({ autoDestroy: false, destroy() { console.log('destroy called'); } }).wrap(old);\n  old.emit('destroy');\n}\n"
+}
