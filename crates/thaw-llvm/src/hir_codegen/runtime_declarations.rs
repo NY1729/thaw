@@ -3665,14 +3665,6 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
-            "thaw_tjs_call_handle_mixed_exact_resolved_consuming_result",
-            exact_mixed_result_type.fn_type(
-                &[self.context.i64_type().into(), i8_ptr.into(), i8_ptr.into()],
-                false,
-            ),
-            Some(Linkage::External),
-        );
-        self.module.add_function(
             "thaw_js_call_handle_mixed_native_json_result",
             result_type.fn_type(
                 &[
