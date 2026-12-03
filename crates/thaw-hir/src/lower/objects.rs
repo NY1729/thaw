@@ -5536,7 +5536,8 @@ impl<'a> FnLowerer<'a> {
         live: bool,
         class_methods: bool,
     ) -> Result<HirExpr, String> {
-        let source_type = HirType::Object(fields.to_vec());
+        let mut source_type = HirType::Object(fields.to_vec());
+        crate::fold_unrolled_layouts(&mut source_type);
         // A class receiver is entered through the ordinary callback ABI, so its
         // parameter must not carry the non-arrow `__thaw_this` name.
         let this_name = if class_name_from_type(&source_type).is_some() {
