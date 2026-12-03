@@ -105,7 +105,9 @@ def run_once(p, eng, tmp):
             os.unlink(modfn)
         out = r.stdout + r.stderr
         if neg:
-            if not (r.returncode != 0 and (neg.group(2) in out or neg.group(1) == 'parse')):
+            # the expected error type must be reported; an early error (parse / resolution) must fire before any code runs
+            if not (r.returncode != 0 and neg.group(2) in out
+                    and not (neg.group(1) in ('parse', 'resolution') and 'should not be evaluated' in out)):
                 return dict(path=rel, status='fail', message=mode + ': expected ' + neg.group(2))
             continue
         if r.returncode < 0 or r.returncode >= 124 and r.returncode not in (1, 3):
