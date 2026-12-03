@@ -304,6 +304,19 @@ fn resolve_interfaces(
             &mut Vec::new(),
         )?;
     }
+    // A recursive declaration is its back-edge for every later reference (a parameter type, a method
+    // result): a copy of its whole layout per reference would, for mutually recursive declarations,
+    // multiply with every method that names one. A use that needs the fields expands it one level.
+    let edges: Vec<(Symbol, HirType)> = resolved
+        .iter()
+        .filter_map(|(name, ty)| {
+            let declaration = name.strip_prefix(RECURSIVE_KEY_PREFIX)?;
+            matches!(resolved.get(declaration), Some(HirType::Object(_))).then(|| (declaration.to_string(), ty.clone()))
+        })
+        .collect();
+    for (name, edge) in edges {
+        resolved.insert(name, edge);
+    }
     resolved.retain(|name, _| !name.starts_with(RECURSIVE_KEY_PREFIX));
     Ok((resolved, generic))
 }
