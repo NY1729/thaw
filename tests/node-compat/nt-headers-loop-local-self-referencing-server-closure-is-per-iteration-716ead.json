@@ -1,0 +1,5 @@
+{
+  "name": "nt-headers loop-local self-referencing server closure is per iteration",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nfunction main() {\n  const seen: string[] = [];\n  for (const c of ['a', 'b', 'c']) {\n    const server = http.createServer((req, res) => {\n      seen.push('handler ' + c + ' ' + req.headers['x-c']);\n      res.end('ok');\n      server.close();\n      if (seen.length === 3) console.log(seen.sort().join('\\n'));\n    });\n    server.listen(0, () => {\n      const port = (server.address() as any).port;\n      http.request({ port, headers: { 'x-c': c } }).end();\n    });\n  }\n}\n"
+}
