@@ -4333,13 +4333,20 @@ impl<'a> FnLowerer<'a> {
             ];
             for prop in &options.props {
                 let swc_ecma_ast::PropOrSpread::Prop(prop) = prop else { continue };
-                let swc_ecma_ast::Prop::KeyValue(kv) = prop.as_ref() else { continue };
-                let swc_ecma_ast::PropName::Ident(key) = &kv.key else { continue };
-                let name = key.sym.to_string();
+                // `{ requestTimeout }` (shorthand) and `{ 'requestTimeout': n }` are the same option as `{ requestTimeout: n }`.
+                let (name, option_value) = match prop.as_ref() {
+                    swc_ecma_ast::Prop::KeyValue(kv) => match &kv.key {
+                        swc_ecma_ast::PropName::Ident(key) => (key.sym.to_string(), kv.value.as_ref().clone()),
+                        swc_ecma_ast::PropName::Str(key) => (key.value.to_string_lossy().into_owned(), kv.value.as_ref().clone()),
+                        _ => continue,
+                    },
+                    swc_ecma_ast::Prop::Shorthand(ident) => (ident.sym.to_string(), Expr::Ident(ident.clone())),
+                    _ => continue,
+                };
                 let value = if NUMBER_OPTIONS.contains(&name.as_str()) {
-                    kv.value.as_ref().clone()
+                    option_value
                 } else if BOOLEAN_OPTIONS.contains(&name.as_str()) {
-                    match kv.value.as_ref() {
+                    match &option_value {
                         Expr::Lit(Lit::Bool(flag)) => Expr::Lit(Lit::Num(swc_ecma_ast::Number {
                             span: call.span,
                             value: if flag.value { 1.0 } else { 0.0 },

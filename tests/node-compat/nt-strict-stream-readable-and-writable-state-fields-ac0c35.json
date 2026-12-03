@@ -1,0 +1,5 @@
+{
+  "name": "nt-strict stream readable and writable state fields",
+  "expect": "matched",
+  "source": "import { Readable, Writable } from 'node:stream';\nfunction main() {\n  const r = new Readable({ read() {} });\n  const s: any = (r as any)._readableState;\n  console.log(s.encoding, s.readableListening, s.flowing, s.ended, s.objectMode);\n  r.setEncoding('hex');\n  r.on('readable', () => {});\n  const s2: any = (r as any)._readableState;\n  console.log(s2.encoding, s2.readableListening);\n  const w = new Writable({ write(_c: any, _e: any, cb: any) { cb(); } });\n  const ws: any = (w as any)._writableState;\n  console.log(ws.ending, ws.bufferedRequestCount, ws.corked);\n  w.cork();\n  w.write('x');\n  const ws2: any = (w as any)._writableState;\n  console.log(ws2.corked, ws2.bufferedRequestCount, ws2.ending);\n  w.end();\n  console.log((w as any)._writableState.ending);\n}\n"
+}

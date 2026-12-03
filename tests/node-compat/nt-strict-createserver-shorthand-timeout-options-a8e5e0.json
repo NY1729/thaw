@@ -1,0 +1,5 @@
+{
+  "name": "nt-strict createServer shorthand timeout options",
+  "expect": "matched",
+  "source": "import { createServer } from 'node:http';\nfunction main() {\n  const requestTimeout = 2000;\n  const a = createServer({ headersTimeout: 0, requestTimeout, keepAliveTimeout: 0 }, () => {});\n  console.log(a.headersTimeout, a.requestTimeout, a.keepAliveTimeout);\n  const b = createServer({ requestTimeout: 20000 });\n  console.log(b.headersTimeout, b.requestTimeout);\n  const c = createServer({ requestTimeout: 100000 });\n  console.log(c.headersTimeout, c.requestTimeout);\n}\n"
+}
