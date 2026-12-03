@@ -993,8 +993,7 @@ fn thaw_js_path_bundle(root_bundle: &str, builtin: &str) -> String {
 }
 
 /// The peer-group key of each routed bundle (`names[i]`; `deps[i]` = the routed bundles `i` requires by name): the
-/// least name of its connected component in the peer-require graph (all `node:*` builtins are one component), `None`
-/// for a singleton (it runs in its own realm).
+/// least name of its connected component in the peer-require graph, `None` for a singleton (it runs in its own realm).
 pub(crate) fn thaw_js_peer_group_keys(names: &[&str], deps: &[Vec<usize>]) -> Vec<Option<String>> {
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
@@ -1007,15 +1006,6 @@ pub(crate) fn thaw_js_peer_group_keys(names: &[&str], deps: &[Vec<usize>]) -> Ve
     for (i, requires) in deps.iter().enumerate() {
         for &j in requires {
             let (a, b) = (root(&mut parent, i), root(&mut parent, j));
-            parent[a] = b;
-        }
-    }
-    // Node's builtins are one realm: every routed `node:*` bundle shares it, so a value one builtin made
-    // (an `http` header array) has the same intrinsics (`Array.prototype`) in the others (`assert`).
-    let mut builtins = (0..names.len()).filter(|&i| names[i].starts_with("node:"));
-    if let Some(first) = builtins.next() {
-        for i in builtins {
-            let (a, b) = (root(&mut parent, i), root(&mut parent, first));
             parent[a] = b;
         }
     }
@@ -1484,14 +1474,6 @@ fn thaw_js_peer_pair_gets_one_group_key_and_an_unrelated_package_none() {
     let deps = vec![vec![1], vec![], vec![]];
     let keys = thaw_js_peer_group_keys(&["drizzle-orm", "pg", "zod"], &deps);
     assert_eq!(keys, vec![Some("drizzle-orm".to_string()), Some("drizzle-orm".to_string()), None]);
-}
-
-#[test]
-fn thaw_js_node_builtins_share_one_realm_without_a_peer_edge() {
-    let keys = thaw_js_peer_group_keys(&["node:http", "pg", "node:assert", "node:path"], &[vec![], vec![], vec![], vec![]]);
-    assert_eq!(keys, vec![Some("node:assert".to_string()), None, Some("node:assert".to_string()), Some("node:assert".to_string())]);
-    // a lone builtin stays a singleton
-    assert_eq!(thaw_js_peer_group_keys(&["node:http", "pg"], &[vec![], vec![]]), vec![None, None]);
 }
 
 #[test]
