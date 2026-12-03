@@ -44,13 +44,13 @@ fn set_native_clock(ms: Option<f64>) {
     unsafe {
         match ms {
             Some(ms) => {
-                let sym = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_mock_clock_set".as_ptr());
+                let sym = crate::host_symbol(c"thaw_mock_clock_set");
                 if !sym.is_null() {
                     std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn(f64)>(sym)(ms);
                 }
             }
             None => {
-                let sym = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_mock_clock_clear".as_ptr());
+                let sym = crate::host_symbol(c"thaw_mock_clock_clear");
                 if !sym.is_null() {
                     std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn()>(sym)();
                 }

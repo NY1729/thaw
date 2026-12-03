@@ -8013,6 +8013,49 @@ fn thread_stack_has_room(sp: usize) -> bool {
     host_thread_stack_has_room(sp)
 }
 
+/// One `(name, address)` pair of the program's host-symbol table (see [`thaw_tjs_register_host_symbols`]).
+#[repr(C)]
+pub struct HostSymbol {
+    name: *const std::ffi::c_char,
+    address: *const std::ffi::c_void,
+}
+
+static HOST_SYMBOLS: std::sync::atomic::AtomicPtr<HostSymbol> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static HOST_SYMBOL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Called once by a compiled program's entry point with a static table of the runtime symbols thaw-js
+/// calls back into (entries whose address is null are absent from this build). `host_symbol` consults it
+/// before `dlsym`, so a platform without an exported dynamic symbol table (Windows) still resolves them.
+///
+/// # Safety
+/// `table` must point to `count` entries that live for the whole process.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_register_host_symbols(table: *const HostSymbol, count: usize) {
+    use std::sync::atomic::Ordering::Release;
+    HOST_SYMBOL_COUNT.store(count, Release);
+    HOST_SYMBOLS.store(table.cast_mut(), Release);
+}
+
+/// The address of the runtime symbol `name` (`thaw_*`), or null when this program does not contain it.
+/// Looks in the registered table first, then falls back to `dlsym(RTLD_DEFAULT)`.
+pub(crate) fn host_symbol(name: &std::ffi::CStr) -> *mut std::ffi::c_void {
+    use std::sync::atomic::Ordering::Acquire;
+    let table = HOST_SYMBOLS.load(Acquire);
+    if !table.is_null() {
+        let count = HOST_SYMBOL_COUNT.load(Acquire);
+        // SAFETY: `thaw_tjs_register_host_symbols` guarantees `count` valid entries with NUL-terminated names.
+        let entries = unsafe { std::slice::from_raw_parts(table, count) };
+        for entry in entries {
+            if !entry.address.is_null() && unsafe { std::ffi::CStr::from_ptr(entry.name) } == name {
+                return entry.address.cast_mut();
+            }
+        }
+    }
+    // SAFETY: plain symbol lookup in the running executable.
+    unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }
+}
+
 #[cfg(target_os = "linux")]
 fn host_thread_stack_has_room(sp: usize) -> bool {
     // SAFETY: plain pthread queries on the current thread with a zeroed attribute object.
@@ -8850,4 +8893,30 @@ fn literal_proto_entry(obj: &Obj, key: &a::PropName, name: &str, v: &Value) -> b
         _ => {}
     }
     true
+}
+
+#[cfg(test)]
+mod host_symbol_tests {
+    use super::*;
+
+    extern "C" fn marker() {}
+
+    #[test]
+    fn registered_table_wins_and_unknown_names_fall_back_to_dlsym() {
+        let address = marker as extern "C" fn() as *const std::ffi::c_void;
+        let table: &'static [HostSymbol] = Box::leak(Box::new([
+            HostSymbol {
+                name: c"thaw_test_host_symbol".as_ptr(),
+                address,
+            },
+            HostSymbol {
+                name: c"thaw_test_absent_symbol".as_ptr(),
+                address: std::ptr::null(),
+            },
+        ]));
+        unsafe { thaw_tjs_register_host_symbols(table.as_ptr(), table.len()) };
+        assert_eq!(host_symbol(c"thaw_test_host_symbol").cast_const(), address);
+        assert!(host_symbol(c"thaw_test_absent_symbol").is_null());
+        assert!(!host_symbol(c"malloc").is_null());
+    }
 }
