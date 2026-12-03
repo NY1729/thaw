@@ -236,9 +236,9 @@
    "skip": 19
   },
   "built-ins/Temporal": {
-   "pass": 2672,
-   "fail": 329,
-   "skip": 1615
+   "pass": 4566,
+   "fail": 50,
+   "skip": 0
   },
   "built-ins/ThrowTypeError": {
    "pass": 0,
@@ -471,11 +471,11 @@
    "skip": 0
   }
  },
- "commit": "f669e618ff6236e27a60ed34c0bfd5db3306a389",
+ "commit": "6b091d3f6a3eed16c03432280df442f49a589cb9",
  "test262": "2a1ade303f72d3de80565c921d685222405c32ce",
  "totals": {
-  "pass": 44257,
-  "fail": 2200,
-  "skip": 2346
+  "pass": 46151,
+  "fail": 1921,
+  "skip": 731
  }
 }
