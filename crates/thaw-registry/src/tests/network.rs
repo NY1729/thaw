@@ -454,7 +454,7 @@ fn http_client_rejects_truncated_bodies_but_accepts_unframed_eof() {
             .collect::<Vec<_>>()
             .join("");
         assert_eq!(body, "abc");
-        assert_eq!(events[ended..].iter().map(String::as_str).collect::<Vec<_>>(), ["end:true", "request-close"]);
+        assert_eq!(events[ended..].iter().map(String::as_str).collect::<Vec<_>>(), ["end:true", "response-close", "request-close"]);
     }
     server.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
