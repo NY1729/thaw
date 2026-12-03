@@ -3243,11 +3243,22 @@ impl WireOut {
                 },
                 _ => None,
             };
-            if let Some((store, off, len)) = external {
+            // An `ArrayBuffer` result is the whole store (`k` 1); a growable, shared, aliased or detached one stays a lease.
+            let external = external.map(|found| (found, 0)).or_else(|| match &v {
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::ArrayBuffer(data) if crate::typed::bytes_is_plain_owned(data) => {
+                        let len = crate::typed::bytes_raw(data).1;
+                        (len > 0).then(|| ((data.clone(), 0, len), 1))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            if let Some(((store, off, len), kind)) = external {
                 let (ptr, store_len) = crate::typed::bytes_raw(&store);
                 let pin = pin_store(&store);
                 self.nodes.push(format!(
-                    "{{\"xj\":{{\"p\":{},\"sl\":{store_len},\"o\":{off},\"l\":{len},\"k\":0,\"pin\":{pin},\"u\":{}}}}}",
+                    "{{\"xj\":{{\"p\":{},\"sl\":{store_len},\"o\":{off},\"l\":{len},\"k\":{kind},\"pin\":{pin},\"u\":{}}}}}",
                     ptr as usize,
                     thaw_tjs_release_store as extern "C" fn(u64) as usize
                 ));
@@ -4809,29 +4820,10 @@ pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_exact_consuming_result(
     args_json: *const c_char,
     handles: *const u8,
 ) -> ExactResult {
-    unsafe { exact_call(handle, args_json, handles, false) }
+    unsafe { exact_call(handle, args_json, handles) }
 }
 
-/// Like [`thaw_tjs_call_handle_mixed_exact_consuming_result`], but a returned Promise is awaited (the
-/// event loop runs until it settles): the result is its value, a rejection is the exception.
-///
-/// # Safety
-/// `handles` is a live native handle array (`[u64 count][u64; count]`).
-#[no_mangle]
-pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_exact_resolved_consuming_result(
-    handle: u64,
-    args_json: *const c_char,
-    handles: *const u8,
-) -> ExactResult {
-    unsafe { exact_call(handle, args_json, handles, true) }
-}
-
-unsafe fn exact_call(
-    handle: u64,
-    args_json: *const c_char,
-    handles: *const u8,
-    resolve: bool,
-) -> ExactResult {
+unsafe fn exact_call(handle: u64, args_json: *const c_char, handles: *const u8) -> ExactResult {
     let none = ExactResult {
         value: 0,
         exception_handle: 0,
@@ -4856,14 +4848,6 @@ unsafe fn exact_call(
             let mut args = it.array_items(&args);
             args.extend(values);
             let called = it.call(&f, &Value::Undefined, &args);
-            let called = match called {
-                Ok(v) if resolve => match it.await_settled(&v).map_err(|c| classify(it, c))? {
-                    Some(Ok(v)) => Ok(v),
-                    Some(Err(e)) => Err(Ctl::Throw(e)),
-                    None => return Err(HostError::Thrown("promise never settled".into())),
-                },
-                other => other,
-            };
             Ok(match called {
                 Ok(v) => Ok(store_handle(owner, v)),
                 Err(Ctl::Throw(t)) => {
@@ -9334,11 +9318,21 @@ mod live_result_lease_tests {
     }
 
     #[test]
-    fn plain_wire_keeps_an_arraybuffer_a_live_lease() {
-        // node 22: await crypto.subtle.digest(...) is a live ArrayBuffer (byteLength, Buffer.from(lease))
+    fn plain_wire_emits_a_fixed_arraybuffer_as_a_store_reference_and_keeps_a_growable_one_live() {
+        // a fixed plain ArrayBuffer crosses as an `xj` node of kind 1 (the whole store); a growable one stays a live lease
         let mut it = Interp::new();
         let buf = object(&mut it, "new Uint8Array([1, 2]).buffer");
         let (token, out) = token_of(&mut it, &buf);
+        assert_eq!(token, "{\"r\":0}");
+        assert!(out.leases.is_empty(), "{:?}", out.nodes);
+        assert!(
+            out.nodes[0].starts_with("{\"xj\":") && out.nodes[0].contains("\"l\":2,\"k\":1"),
+            "{:?}",
+            out.nodes
+        );
+
+        let growable = object(&mut it, "new ArrayBuffer(2, { maxByteLength: 4 })");
+        let (token, out) = token_of(&mut it, &growable);
         assert_eq!(token, "{\"r\":0}");
         assert_eq!(out.leases.len(), 1, "{:?}", out.nodes);
         thaw_tjs_release_handle(out.leases[0] as i64);
