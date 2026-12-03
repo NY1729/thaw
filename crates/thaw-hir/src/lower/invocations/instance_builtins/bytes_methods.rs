@@ -959,12 +959,12 @@ impl<'a> FnLowerer<'a> {
                     Self::bytes_range_throw(vec![text("Invalid array buffer length")], ""),
                     number(0.0),
                 );
-                // A max below the length, or beyond what a native buffer reserves inline, is a RangeError.
+                // A max below the length, or beyond what a native buffer reserves, is a RangeError.
                 let invalid_max = branch(
                     HirExpr::Conditional(
                         Box::new(HirExpr::BinOp(BinOp::Gt, Box::new(size.clone()), Box::new(max.clone()))),
                         Box::new(HirExpr::Lit(HirLit::Bool(true))),
-                        Box::new(HirExpr::BinOp(BinOp::Gt, Box::new(max.clone()), Box::new(number(67108864.0)))),
+                        Box::new(HirExpr::BinOp(BinOp::Gt, Box::new(max.clone()), Box::new(number(4294967296.0)))),
                         HirType::Bool,
                     ),
                     Self::bytes_range_throw(vec![text("Invalid array buffer max length")], ""),

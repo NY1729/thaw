@@ -680,6 +680,46 @@ fn native_loop_reclaims_arena_between_turns() {
 }
 
 #[test]
+fn out_of_arena_byte_stores_stay_bounded_under_churn() {
+    let directory =
+        std::env::temp_dir().join(format!("thaw-cli-arena-bytes-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let input = directory.join("main.ts");
+    let output = directory.join("app");
+    // 256 x 4 MiB = 1 GiB of stores; each page is touched so the memory is real.
+    std::fs::write(
+        &input,
+        "async function tick(i: number): Promise<number> { return i + 1; } async function main(): Promise<void> { let s = 0; for (let i = 0; i < 256; i++) { const b = new Uint8Array(4 * 1024 * 1024); for (let j = 0; j < b.length; j += 4096) b[j] = 1; s += b[0] + b.length; s += await tick(i); } console.log(s); }",
+    )
+    .unwrap();
+    run_build(&run_build_args(input.to_str().unwrap(), &output, None)).unwrap();
+    // The address space is capped well below 1 GiB, so unreleased stores would fail the run.
+    let result = Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -v 900000; exec {}", output.display()))
+        .env("THAW_ARENA_STATS", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.stdout, b"1073774976\n", "{stderr}");
+    let field = |key: &str| -> u64 {
+        let at = stderr
+            .find(&format!("{key}="))
+            .unwrap_or_else(|| panic!("{key} in {stderr}"));
+        stderr[at + key.len() + 1..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(field("external_allocs"), 256, "{stderr}");
+    assert!(field("external_frees") >= 200, "{stderr}");
+    assert!(field("external_peak") < 256 << 20, "{stderr}");
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
 fn dynamic_add_alone_keeps_turn_resets() {
     let directory = std::env::temp_dir().join(format!("thaw-cli-arena-add-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
