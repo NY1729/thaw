@@ -2042,6 +2042,17 @@ impl<'a> FnLowerer<'a> {
     /// Shared by ordinary strict operators and switch case tests. Both source
     /// operands are bound before any kind dispatch, including a static false.
     fn lower_strict_equality(&mut self, lhs: HirExpr, rhs: HirExpr) -> Result<HirExpr, String> {
+        // Two native byte values are the same object when they are the same view record
+        // (`buf.buffer` returns one `ArrayBuffer` record per store); their array handles are fresh per read.
+        if self.infer_expr_type_inner(&lhs)?.is_bytes() && self.infer_expr_type_inner(&rhs)?.is_bytes() {
+            let identity = |value: HirExpr| {
+                HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
+                    vec![value, HirExpr::Lit(HirLit::F64(3.0))],
+                )
+            };
+            return Ok(HirExpr::BinOp(BinOp::EqEqEq, Box::new(identity(lhs)), Box::new(identity(rhs))));
+        }
         let lhs_type = self.infer_expr_type(&lhs)?;
         let rhs_type = self.infer_expr_type(&rhs)?;
         // A caught Error keeps the framed text pointer of the thrown value. When the caught
