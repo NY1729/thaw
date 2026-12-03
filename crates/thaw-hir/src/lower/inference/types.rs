@@ -1961,6 +1961,7 @@ impl<'a> FnLowerer<'a> {
                         return Ok(HirType::Str);
                     }
                     "@@thaw_published_exception_text"
+                    | "@@thaw_trusted_exception_text"
                     | "@@thaw_rethrow_pending_exception"
                     | "@@thaw_snapshot_caught_exception" => return Ok(HirType::Str),
                     "__thaw_pending_exception_native_text" => return Ok(HirType::Str),
