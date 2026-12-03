@@ -1670,13 +1670,28 @@ impl<'a> FnLowerer<'a> {
                     Box::new(HirExpr::Var("getDynamicValue".to_string())),
                     vec![HirExpr::Lit(HirLit::Str(crate::compiler_helpers::GLOBAL_OBJECT.into()))],
                 );
-                let dynamic = HirExpr::Call(
-                    Box::new(HirExpr::Var("callDynamicMethod".to_string())),
+                // The live prototype object (a handle), not a snapshot: it must stay `=== Array.prototype`.
+                let live = HirExpr::Call(
+                    Box::new(HirExpr::Var("callDynamicMethodHandle".to_string())),
                     vec![
                         holder,
                         HirExpr::Lit(HirLit::Str("getPrototypeOf".to_string())),
                         json_arguments,
                     ],
+                );
+                let dynamic = self.coerce_to_declared(&HirType::Json, live)?;
+                // A native container with no recorded prototype (a plain array/object/primitive) reports
+                // its realm's `Array.prototype`/`Object.prototype`; only the realm can name those, so
+                // an unrecorded (`null`) native answer is re-asked of the engine.
+                let unrecorded = HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_json_is_null".into())),
+                    vec![native.clone()],
+                );
+                let native = HirExpr::Conditional(
+                    Box::new(unrecorded),
+                    Box::new(dynamic.clone()),
+                    Box::new(native),
+                    HirType::Json,
                 );
                 let result = HirExpr::Conditional(
                     Box::new(json_has_borrowed_handle(target.clone())),
