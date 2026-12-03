@@ -72,9 +72,14 @@
     const u = Object.prototype.hasOwnProperty.call(UNITS, v) ? UNITS[v] : undefined;
     if (u === undefined) throw new RangeError('invalid unit ' + v);
     if (u === 'auto') { if (extra !== 'auto') throw new RangeError('invalid unit auto'); return u; }
-    if (group === 'time' && !TIME_UNITS.includes(u)) throw new RangeError('invalid unit ' + v);
-    if (group === 'date' && !DATE_UNITS.includes(u)) throw new RangeError('invalid unit ' + v);
+    unitInGroup(u, group);
     return u;
+  }
+  // the unit must belong to the operation's group; checked after every option has been read when the caller defers it
+  function unitInGroup(u, group) {
+    if (u === '' || u === 'auto') return;
+    if (group === 'time' && !TIME_UNITS.includes(u)) throw new RangeError('invalid unit ' + u);
+    if (group === 'date' && !DATE_UNITS.includes(u)) throw new RangeError('invalid unit ' + u);
   }
   function incrementOption(options) {
     let v = options.roundingIncrement;
@@ -237,10 +242,12 @@
   }
   const wrapInst = ns => create(proto.Instant, { kind: 'Instant', ns });
   function diffOptions(options) {
-    const largest = unitOption(options, 'largestUnit', 'time', false, 'auto');
+    const largest = unitOption(options, 'largestUnit', 'any', false, 'auto');
     const inc = incrementOption(options);
     const mode = modeOption(options);
-    const smallest = unitOption(options, 'smallestUnit', 'time', false);
+    const smallest = unitOption(options, 'smallestUnit', 'any', false);
+    unitInGroup(largest, 'time');
+    unitInGroup(smallest, 'time');
     return [largest, smallest, inc, mode];
   }
   class Instant {
@@ -391,10 +398,12 @@
     }
   }
   const diffGroup = (options, group) => {
-    const largest = unitOption(options, 'largestUnit', group, false, 'auto');
+    const largest = unitOption(options, 'largestUnit', 'any', false, 'auto');
     const inc = incrementOption(options);
     const mode = modeOption(options);
-    const smallest = unitOption(options, 'smallestUnit', group, false);
+    const smallest = unitOption(options, 'smallestUnit', 'any', false);
+    unitInGroup(largest, group);
+    unitInGroup(smallest, group);
     return [largest, smallest, inc, mode];
   };
   function roundOptions(roundTo, group) {
