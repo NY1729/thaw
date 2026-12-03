@@ -120,6 +120,8 @@ pub(crate) enum RtVariant {
 impl RtVariant {
     pub(crate) fn soname(self) -> &'static str {
         match self {
+            RtVariant::Base if cfg!(target_vendor = "apple") => "libthaw_rt.1.dylib",
+            RtVariant::Intl if cfg!(target_vendor = "apple") => "libthaw_rt_intl.1.dylib",
             RtVariant::Base => "libthaw_rt.so.1",
             RtVariant::Intl => "libthaw_rt_intl.so.1",
         }
@@ -2355,28 +2357,10 @@ fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf,
             .map_err(|e| format!("failed to create `{}`: {e}", dir.display()))?;
         // Link under a private name, then rename: concurrent builds never see a partial file.
         let map = dir.join(format!("thaw_rt.map.tmp-{}-{}", std::process::id(), unique_suffix()));
-        std::fs::write(&map, include_str!("../../thaw-rt-dylib/thaw_rt.map"))
+        std::fs::write(&map, rt_shared_export_file())
             .map_err(|e| format!("failed to write `{}`: {e}", map.display()))?;
         let tmp = dir.join(format!("{soname}.tmp-{}-{}", std::process::id(), unique_suffix()));
-        let output = Command::new("cc")
-            .args(["-shared", "-Wl,--whole-archive"])
-            .arg(&archive)
-            .args([
-                "-Wl,--no-whole-archive",
-                "-Wl,-z,defs",
-                "-Wl,-Bsymbolic",
-                "-Wl,--no-undefined-version",
-                "-Wl,--build-id=none",
-                &format!("-Wl,-soname,{soname}"),
-                "-Wl,--gc-sections",
-                "-Wl,--strip-all",
-                "-lm",
-                "-ldl",
-                "-lpthread",
-            ])
-            .arg(format!("-Wl,--version-script={}", map.display()))
-            .arg("-o")
-            .arg(&tmp)
+        let output = rt_shared_link_command(&archive, &map, &tmp, soname)
             .output()
             .map_err(|e| format!("failed to invoke `cc` for {soname}: {e}"))?;
         let _ = std::fs::remove_file(&map);
@@ -2391,6 +2375,56 @@ fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf,
             .map_err(|e| format!("failed to install `{}`: {e}", lib.display()))?;
     }
     Ok(lib)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn rt_shared_export_file() -> &'static str {
+    include_str!("../../thaw-rt-dylib/thaw_rt.map")
+}
+
+/// The Mach-O equivalent of the version script: every `thaw_*` / `__thaw_*` symbol (C names carry a `_` prefix).
+#[cfg(target_vendor = "apple")]
+fn rt_shared_export_file() -> &'static str {
+    "_thaw_*\n___thaw_*\n"
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn rt_shared_link_command(archive: &Path, map: &Path, output: &Path, soname: &str) -> Command {
+    let mut command = Command::new("cc");
+    command
+        .args(["-shared", "-Wl,--whole-archive"])
+        .arg(archive)
+        .args([
+            "-Wl,--no-whole-archive",
+            "-Wl,-z,defs",
+            "-Wl,-Bsymbolic",
+            "-Wl,--no-undefined-version",
+            "-Wl,--build-id=none",
+            &format!("-Wl,-soname,{soname}"),
+            "-Wl,--gc-sections",
+            "-Wl,--strip-all",
+            "-lm",
+            "-ldl",
+            "-lpthread",
+        ])
+        .arg(format!("-Wl,--version-script={}", map.display()))
+        .arg("-o")
+        .arg(output);
+    command
+}
+
+#[cfg(target_vendor = "apple")]
+fn rt_shared_link_command(archive: &Path, map: &Path, output: &Path, soname: &str) -> Command {
+    let mut command = Command::new("cc");
+    command
+        .arg("-dynamiclib")
+        .arg(format!("-Wl,-force_load,{}", archive.display()))
+        .arg(format!("-Wl,-install_name,@rpath/{soname}"))
+        .arg(format!("-Wl,-exported_symbols_list,{}", map.display()))
+        .args(["-Wl,-dead_strip", "-Wl,-S", "-Wl,-x", "-lm", "-ldl", "-lpthread", "-lresolv"])
+        .arg("-o")
+        .arg(output);
+    command
 }
 
 /// Distinguishes temp files made by concurrent builds inside one process.
