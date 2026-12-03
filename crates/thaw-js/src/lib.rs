@@ -6602,9 +6602,15 @@ impl Interp {
                     self.require_object_coercible(&obj)?;
                     if let Value::Object(o) = obj {
                         let deleted = crate::reflect::delete_own(self, &o, &key)?;
-                        // a proxy's refused delete has its own message (a ceiling): not reported here
-                        if !deleted && !matches!(&*o.kind.borrow(), Kind::Proxy(_)) {
-                            self.refuse_delete(scope.strict.get(), &o, &key)?;
+                        if !deleted {
+                            if !matches!(&*o.kind.borrow(), Kind::Proxy(_)) {
+                                self.refuse_delete(scope.strict.get(), &o, &key)?;
+                            } else if scope.strict.get() {
+                                return self.throw_error(
+                                    "TypeError",
+                                    &format!("'deleteProperty' on proxy: trap returned falsish for property '{}'", &*key),
+                                );
+                            }
                         }
                         return Ok(Value::Bool(deleted));
                     }
