@@ -1,0 +1,5 @@
+{
+  "name": "for await over a js async iterator with a rejecting step",
+  "expect": "matched",
+  "source": "import { once } from 'node:events';\nimport { Readable } from 'node:stream';\nasync function main(): Promise<void> {\n  const r: any = new Readable({ read() {} });\n  setTimeout(() => { r.push('x'); setTimeout(() => r.destroy(new Error('boom')), 5); }, 5);\n  const seen: string[] = [];\n  try {\n    for await (const chunk of r) seen.push(String(chunk));\n    console.log('done');\n  } catch (e: any) {\n    console.log('rejected', e.message, seen.join(','));\n  }\n}\n"
+}
