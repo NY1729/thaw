@@ -2849,6 +2849,13 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::JsValue, projected, "live owner handle")?;
                         return self.infer_expr_type_inner(original);
                     }
+                    "__thaw_json_prototype_unrecorded" => {
+                        let [value] = args.as_slice() else {
+                            return Err("JSON prototype probe expects one operand".into());
+                        };
+                        self.expect_type(&HirType::Json, value, "JSON prototype probe")?;
+                        return Ok(HirType::I64);
+                    }
                     "__thaw_json_borrowed_handle_id" => {
                         let [value] = args.as_slice() else {
                             return Err("borrowed JSON handle probe expects one operand".into());

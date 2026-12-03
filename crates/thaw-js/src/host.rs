@@ -3342,6 +3342,10 @@ impl WireOut {
                         crate::builtins::json_quote(&k, &mut q);
                         parts.push(format!("[{q},{},7]", self.token(it, &val)?));
                     }
+                    // `Object.create(null)`: the native side records the null prototype (`NULL_PROTO_KEY`).
+                    if matches!(&*o.kind.borrow(), Kind::Plain) && o.proto.borrow().is_none() {
+                        parts.push(format!("[\"{NULL_PROTO_KEY}\",{{\"v\":true}},7]"));
+                    }
                     format!("{{\"o\":[{}]}}", parts.join(","))
                 };
                 self.nodes[index] = node;
