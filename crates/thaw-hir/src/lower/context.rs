@@ -97,6 +97,10 @@ struct FnLowerer<'a> {
     conservative_sparse_arrays: HashSet<Symbol>,
     sparse_array_functions: HashSet<Symbol>,
     next_binding: usize,
+    /// Source names of the `reject` parameters of the `new Promise` executors being lowered, and whether
+    /// the innermost one has settled with a typed (non-string) reason.
+    executor_rejects: Vec<String>,
+    executor_reject_typed: bool,
     signatures: &'a HashMap<Symbol, FnSignature>,
     interfaces: &'a HashMap<Symbol, HirType>,
     generic_interfaces: &'a GenericInterfaces<'a>,

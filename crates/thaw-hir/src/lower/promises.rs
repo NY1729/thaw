@@ -979,6 +979,83 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_promise_new(&mut self, new_expr: &swc_ecma_ast::NewExpr) -> Result<HirExpr, String> {
+        // The executor's `reject` parameter: a call passing it a dynamic (`any`) reason keeps the value
+        // (see `try_lower_executor_reject`), which marks the promise's rejections as typed.
+        let reject_name = new_expr.args.as_deref().and_then(|args| match args {
+            [argument] => match argument.expr.as_ref() {
+                Expr::Arrow(arrow) => arrow.params.get(1).and_then(|pat| match pat {
+                    Pat::Ident(binding) => Some(binding.id.sym.to_string()),
+                    _ => None,
+                }),
+                Expr::Fn(function) => function.function.params.get(1).and_then(|param| match &param.pat {
+                    Pat::Ident(binding) => Some(binding.id.sym.to_string()),
+                    _ => None,
+                }),
+                _ => None,
+            },
+            _ => None,
+        });
+        let saved_typed = std::mem::replace(&mut self.executor_reject_typed, false);
+        let pushed = reject_name.is_some();
+        if let Some(name) = reject_name {
+            self.executor_rejects.push(name);
+        }
+        let result = self.lower_promise_new_inner(new_expr);
+        if pushed {
+            self.executor_rejects.pop();
+        }
+        let typed = std::mem::replace(&mut self.executor_reject_typed, saved_typed);
+        match result {
+            Ok(HirExpr::PromiseNew(executor, resolved, adopt, _)) if typed => {
+                Ok(HirExpr::PromiseNew(executor, resolved, adopt, true))
+            }
+            Ok(HirExpr::PromiseNewMixed(executor, resolved, resolver, _)) if typed => {
+                Ok(HirExpr::PromiseNewMixed(executor, resolved, resolver, true))
+            }
+            other => other,
+        }
+    }
+
+    /// `reject(reason)` inside a `new Promise` executor with an `any`/`JsValue` reason: settle the promise
+    /// the way `Promise.reject(reason)` does, publishing the reason's provenance (tag, object, original
+    /// value) before the string packet, so `await`/`catch` observe the same value (`===`, `name`, `code`).
+    fn try_lower_executor_reject(&mut self, call: &CallExpr) -> Result<Option<HirExpr>, String> {
+        let Callee::Expr(callee) = &call.callee else { return Ok(None) };
+        let Expr::Ident(ident) = callee.as_ref() else { return Ok(None) };
+        if !self.executor_rejects.iter().any(|name| name.as_str() == ident.sym.as_ref())
+            || call.args.len() != 1
+            || call.args[0].spread.is_some()
+            || call.type_args.is_some()
+        {
+            return Ok(None);
+        }
+        let name = self.resolve_binding(ident.sym.as_ref());
+        if self.scope.get(&name) != Some(&HirType::Function(vec![HirType::Str], Box::new(HirType::Void))) {
+            return Ok(None);
+        }
+        let value = self.lower_expr(&call.args[0].expr)?;
+        let value_type = self.infer_expr_type_inner(&value)?;
+        if !matches!(value_type, HirType::Json | HirType::JsValue) {
+            return Ok(None);
+        }
+        let value_name = format!("__thaw_rejected_value_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(value_name.clone(), value_type.clone());
+        let value_var = HirExpr::Var(value_name.clone());
+        let setters = self.rejection_provenance_statements(value_var.clone(), &value_type)?;
+        let message = self.rejection_display_without_user_coercion(value_var, &value_type)?;
+        let mut block = vec![HirStmt::Let(value_name, value_type, value)];
+        block.push(HirStmt::Expr(HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_clear_pending_exception_provenance".into())),
+            Vec::new(),
+        )));
+        block.extend(setters);
+        block.push(HirStmt::Return(Some(HirExpr::Call(Box::new(HirExpr::Var(name)), vec![message]))));
+        self.executor_reject_typed = true;
+        Ok(Some(HirExpr::Block(block)))
+    }
+
+    fn lower_promise_new_inner(&mut self, new_expr: &swc_ecma_ast::NewExpr) -> Result<HirExpr, String> {
         let Expr::Ident(callee) = new_expr.callee.as_ref() else {
             return Err("only `new Promise<T>(...)` is supported".into());
         };
@@ -1152,7 +1229,7 @@ impl<'a> FnLowerer<'a> {
             )?
         };
         let result = if kind == PromiseResolveKind::Mixed {
-            HirExpr::PromiseNewMixed(Box::new(executor), resolved, available[0].clone())
+            HirExpr::PromiseNewMixed(Box::new(executor), resolved, available[0].clone(), false)
         } else {
             HirExpr::PromiseNew(
                 Box::new(executor), resolved,
