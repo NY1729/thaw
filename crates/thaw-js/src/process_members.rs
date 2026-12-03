@@ -7,7 +7,9 @@ use crate::eventloop::node_error;
 use crate::process_env::apply_dotenv;
 use crate::{arg, define_accessor, put, put_with, Ctl, Interp, Kind, Obj, Value, R};
 use std::cell::{Cell, RefCell};
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::io::Write;
 use std::rc::Rc;
 
@@ -120,6 +122,8 @@ impl Interp {
             "argv0",
             Value::str(&std::env::args().next().unwrap_or_default()),
         );
+        // ponytail: Windows has no getppid in the CRT; `ppid` stays undefined there rather than wrong.
+        #[cfg(unix)]
         put(p, "ppid", Value::Number(unsafe { libc::getppid() } as f64));
         put(p, "debugPort", Value::Number(9229.0));
         let features = self.plain();
@@ -350,6 +354,37 @@ fn really_exit(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
 }
 
 /// `process._kill(pid, sig)`: 0, or the negated errno (Node's internal contract).
+/// Windows has no implementation of these yet (CRT/Win32 equivalents pending): each throws instead of guessing.
+#[cfg(windows)]
+macro_rules! unsupported_on_windows {
+    ($($name:ident => $label:literal),* $(,)?) => {$(
+        fn $name(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
+            Err(node_error(
+                it,
+                "Error",
+                "ERR_UNSUPPORTED_OPERATION",
+                concat!("unsupported on Windows: process.", $label),
+            ))
+        }
+    )*};
+}
+#[cfg(windows)]
+unsupported_on_windows!(
+    execve => "execve",
+    kill_pid => "kill_pid",
+    cpu_usage => "cpu_usage",
+    thread_cpu_usage => "thread_cpu_usage",
+    resource_usage => "resource_usage",
+    getgroups => "getgroups",
+    setuid => "setuid",
+    seteuid => "seteuid",
+    setgid => "setgid",
+    setegid => "setegid",
+    setgroups => "setgroups",
+    initgroups => "initgroups",
+);
+
+#[cfg(unix)]
 fn kill_pid(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     let pid = it.num(&arg(a, 0)) as libc::pid_t;
     let sig = it.num(&arg(a, 1)) as libc::c_int;
@@ -391,6 +426,7 @@ fn empty_array(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
 }
 
 /// `{user, system}` in microseconds of `who` (`RUSAGE_SELF` or `RUSAGE_THREAD`), minus `previous` when given.
+#[cfg(unix)]
 fn cpu_usage_of(it: &mut Interp, who: libc::c_int, previous: &Value) -> R<Value> {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(who, &mut ru) };
@@ -409,10 +445,12 @@ fn cpu_usage_of(it: &mut Interp, who: libc::c_int, previous: &Value) -> R<Value>
     Ok(Value::Object(o))
 }
 
+#[cfg(unix)]
 fn cpu_usage(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     cpu_usage_of(it, libc::RUSAGE_SELF, &arg(a, 0))
 }
 
+#[cfg(unix)]
 fn thread_cpu_usage(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     // Apple has no RUSAGE_THREAD; fall back to process-wide usage.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -422,6 +460,7 @@ fn thread_cpu_usage(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     cpu_usage_of(it, who, &arg(a, 0))
 }
 
+#[cfg(unix)]
 fn resource_usage(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
@@ -474,6 +513,7 @@ fn constrained_memory(_: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
     Ok(Value::Number(limit as f64))
 }
 
+#[cfg(unix)]
 fn getgroups(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
     let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
     if n < 0 {
@@ -491,6 +531,7 @@ fn getgroups(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
 }
 
 /// A failed `set*id` / `setgroups` / `initgroups` throws Node's errno error (`EPERM: operation not permitted, setuid`).
+#[cfg(unix)]
 fn errno_throw(it: &mut Interp, syscall: &str) -> R<Value> {
     let err = std::io::Error::last_os_error();
     let code = match err.raw_os_error() {
@@ -503,6 +544,7 @@ fn errno_throw(it: &mut Interp, syscall: &str) -> R<Value> {
     Err(node_error(it, "Error", code, &msg))
 }
 
+#[cfg(unix)]
 fn setuid(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     let id = it.num(&arg(a, 0)) as libc::uid_t;
     if unsafe { libc::setuid(id) } == 0 {
@@ -512,6 +554,7 @@ fn setuid(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     }
 }
 
+#[cfg(unix)]
 fn seteuid(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     let id = it.num(&arg(a, 0)) as libc::uid_t;
     if unsafe { libc::seteuid(id) } == 0 {
@@ -521,6 +564,7 @@ fn seteuid(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     }
 }
 
+#[cfg(unix)]
 fn setgid(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     let id = it.num(&arg(a, 0)) as libc::gid_t;
     if unsafe { libc::setgid(id) } == 0 {
@@ -530,6 +574,7 @@ fn setgid(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     }
 }
 
+#[cfg(unix)]
 fn setegid(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     let id = it.num(&arg(a, 0)) as libc::gid_t;
     if unsafe { libc::setegid(id) } == 0 {
@@ -539,6 +584,7 @@ fn setegid(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     }
 }
 
+#[cfg(unix)]
 fn setgroups(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     it.sparse_unsupported(&arg(a, 0))?;
     let groups: Vec<libc::gid_t> = it
@@ -553,6 +599,7 @@ fn setgroups(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     }
 }
 
+#[cfg(unix)]
 fn initgroups(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     let user = std::ffi::CString::new(it.to_str(&arg(a, 0)).to_string()).unwrap_or_default();
     let gid = it.num(&arg(a, 1)) as libc::gid_t;
@@ -734,6 +781,7 @@ fn dlopen(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
 
 /// `process.execve(execPath, args = [execPath], env = process.env)`: validates like Node, flushes stdio, then replaces
 /// the process. Returns only on failure, which throws the errno error.
+#[cfg(unix)]
 fn execve(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     let path_v = arg(a, 0);
     if !matches!(path_v, Value::Str(_)) {

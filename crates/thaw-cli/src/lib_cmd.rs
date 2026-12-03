@@ -388,6 +388,9 @@ fn lib_private_dir(path: &Path) -> Result<(), String> {
 
 /// Links `obj` into the shared library `output` against the store's runtime image.
 fn link_library(obj: &Path, output: &Path, mode: &LibBuildMode) -> Result<(), String> {
+    if cfg!(windows) {
+        return Err("unsupported on Windows: `thaw lib build` (shared runtime libraries)".into());
+    }
     let map = output.with_extension("map");
     let globals: Vec<&str> = mode.exports.iter().map(|e| e.c_symbol.as_str()).collect();
     std::fs::write(

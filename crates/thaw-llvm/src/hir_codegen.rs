@@ -72,12 +72,17 @@ const STACK_FRAME_START: &str = "\x01section$start$__TEXT$__thaw_fns";
 #[cfg(target_vendor = "apple")]
 const STACK_FRAME_END: &str = "\x01section$end$__TEXT$__thaw_fns";
 /// Section for the artifact / package metadata blobs (Mach-O needs `segment,section`, 16 chars max).
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", windows)))]
 const ARTIFACT_SECTION: &str = ".thaw.artifact";
+// PE images keep only 8-character section names (the COFF string table is dropped at link time).
+#[cfg(windows)]
+const ARTIFACT_SECTION: &str = ".thawart";
 #[cfg(target_vendor = "apple")]
 const ARTIFACT_SECTION: &str = "__DATA,__thaw_artifact";
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", windows)))]
 const PACKAGE_SECTION: &str = ".thaw.pkg";
+#[cfg(windows)]
+const PACKAGE_SECTION: &str = ".thawpkg";
 #[cfg(target_vendor = "apple")]
 const PACKAGE_SECTION: &str = "__DATA,__thaw_pkg";
 /// Magic function name a registry-generated shim can define (see

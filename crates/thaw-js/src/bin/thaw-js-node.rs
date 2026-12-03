@@ -1,5 +1,9 @@
 //! `thaw-js-node <script.js>`: run a script like `node` does (event loop included); used by the
 //! differential tests to compare stdout and the exit code with real Node.
+#[cfg(windows)]
+#[path = "../win_link_stubs.rs"]
+mod win_link_stubs;
+
 use thaw_js::host::Package;
 use thaw_js::Interp;
 
