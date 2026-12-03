@@ -3871,10 +3871,22 @@ impl<'a> FnLowerer<'a> {
                             "byteLength" | "byteOffset" | "buffer" | "maxByteLength" | "resizable" | "detached"
                         ) && self.infer_expr_type_inner(&obj)?.is_bytes() =>
                     {
-                        Ok(if prop.sym == *"byteLength" || prop.sym == *"maxByteLength" {
+                        Ok(if prop.sym == *"byteLength" {
                             HirExpr::ArrayLen(Box::new(obj))
+                        } else if prop.sym == *"maxByteLength" {
+                            HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
+                                vec![obj, HirExpr::Lit(HirLit::F64(5.0))],
+                            )
                         } else if prop.sym == *"resizable" {
-                            HirExpr::EvalThen(Box::new(obj), Box::new(HirExpr::Lit(HirLit::Bool(false))))
+                            HirExpr::BinOp(
+                                BinOp::EqEqEq,
+                                Box::new(HirExpr::Call(
+                                    Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
+                                    vec![obj, HirExpr::Lit(HirLit::F64(4.0))],
+                                )),
+                                Box::new(HirExpr::Lit(HirLit::F64(1.0))),
+                            )
                         } else if prop.sym == *"detached" {
                             HirExpr::BinOp(
                                 BinOp::EqEqEq,

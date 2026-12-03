@@ -1073,6 +1073,7 @@ impl<'a> FnLowerer<'a> {
                 self.lower_native_bytes_bigint_accessor(member, property, call)
             }
             "transfer" | "transferToFixedLength" => self.lower_native_arraybuffer_transfer(member, property, call),
+            "resize" => self.lower_native_arraybuffer_resize(member, property, call),
             other if Self::dataview_accessor(other).is_some() => {
                 self.lower_native_dataview_access(member, property, call)
             }
@@ -1119,6 +1120,7 @@ fn buffer_method_mutates(name: &str) -> Option<bool> {
         "fill" | "set" | "copy" | "reverse" | "sort" | "copyWithin" | "swap16" | "swap32" | "swap64" => Some(true),
         // `ArrayBuffer.prototype` methods on an `ArrayBuffer` held in `any`.
         "slice" | "transfer" | "transferToFixedLength" => Some(false),
+        "resize" => Some(true),
         _ if name.starts_with("write") => Some(true),
         // `DataView.prototype.get*` / `set*` on a `DataView` held in `any`.
         _ => FnLowerer::dataview_accessor(name).map(|(_, _, write)| write),

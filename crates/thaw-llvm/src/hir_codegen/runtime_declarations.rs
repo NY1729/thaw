@@ -1621,6 +1621,8 @@ impl<'ctx> HirCompiler<'ctx> {
         );
         self.module.add_function("thaw_arraybuffer_transfer", i8_ptr.fn_type(&[i8_ptr.into(), f64_type.into()], false), Some(Linkage::External));
         self.module.add_function("thaw_arraybuffer_alloc", i8_ptr.fn_type(&[f64_type.into()], false), Some(Linkage::External));
+        self.module.add_function("thaw_arraybuffer_alloc_resizable", i8_ptr.fn_type(&[f64_type.into(), f64_type.into()], false), Some(Linkage::External));
+        self.module.add_function("thaw_arraybuffer_resize", f64_type.fn_type(&[i8_ptr.into(), f64_type.into()], false), Some(Linkage::External));
         self.module.add_function(
             "thaw_dataview_new",
             i8_ptr.fn_type(&[i8_ptr.into(), f64_type.into(), f64_type.into()], false),

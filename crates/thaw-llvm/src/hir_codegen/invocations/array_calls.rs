@@ -91,6 +91,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 | "__thaw_bytes_store_array"
                 | "__thaw_bytes_store_length"
                 | "__thaw_bytes_byte_offset"
+                | "__thaw_arraybuffer_resize"
                 | "__thaw_array_to_reversed"
                 | "__thaw_array_push"
                 | "__thaw_array_unshift"
@@ -783,19 +784,48 @@ impl<'ctx> HirCompiler<'ctx> {
                     .ok_or("Buffer.byteLength returned no value".to_string());
             }
             "__thaw_arraybuffer_alloc" => {
-                let [size] = args else {
-                    return Err("`__thaw_arraybuffer_alloc` expects one operand".into());
+                let (size, max) = match args {
+                    [size] => (size, None),
+                    [size, max] => (size, Some(max)),
+                    _ => return Err("`__thaw_arraybuffer_alloc` expects a size and an optional maxByteLength".into()),
                 };
                 let size = self.compile_expr(size)?;
-                let result = self
-                    .builder
-                    .build_call(self.module.get_function("thaw_arraybuffer_alloc").unwrap(), &[size.into()], "arraybuffer_alloc")
+                let call = match max {
+                    Some(max) => {
+                        let max = self.compile_expr(max)?;
+                        self.builder.build_call(
+                            self.module.get_function("thaw_arraybuffer_alloc_resizable").unwrap(),
+                            &[size.into(), max.into()],
+                            "arraybuffer_alloc_resizable",
+                        )
+                    }
+                    None => self.builder.build_call(
+                        self.module.get_function("thaw_arraybuffer_alloc").unwrap(),
+                        &[size.into()],
+                        "arraybuffer_alloc",
+                    ),
+                };
+                let result = call
                     .map_err(|error| error.to_string())?
                     .try_as_basic_value()
                     .basic()
                     .ok_or("`__thaw_arraybuffer_alloc` returned no value")?
                     .into_pointer_value();
                 return Ok(self.compile_array_wrap(result)?.into());
+            }
+            "__thaw_arraybuffer_resize" => {
+                let [receiver, length] = args else {
+                    return Err("`__thaw_arraybuffer_resize` expects a buffer and a length".into());
+                };
+                let record = self.compile_bytes_record(receiver)?;
+                let length = self.compile_expr(length)?;
+                return self
+                    .builder
+                    .build_call(self.module.get_function("thaw_arraybuffer_resize").unwrap(), &[record.into(), length.into()], "arraybuffer_resize")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "`__thaw_arraybuffer_resize` returned no value".to_string());
             }
             "__thaw_dataview_new" => {
                 let [source, offset, length] = args else {
