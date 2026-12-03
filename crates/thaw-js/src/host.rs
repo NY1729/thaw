@@ -8679,6 +8679,13 @@ fn refresh_handle_refs(it: &mut Interp) {
 }
 
 /// The main thread's stack limit (`RLIMIT_STACK`), capped at 1 GiB (256 MiB when unlimited); 0 when unknown.
+#[cfg(windows)]
+fn process_stack_bytes() -> usize {
+    // ponytail: the PE stack reserve is not read yet; 0 means "unknown", as when `getrlimit` fails.
+    0
+}
+
+#[cfg(not(windows))]
 fn process_stack_bytes() -> usize {
     #[repr(C)]
     struct RLimit {

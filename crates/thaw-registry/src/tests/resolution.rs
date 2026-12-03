@@ -6008,6 +6008,7 @@ fn module_targets_that_escape_the_package_are_rejected() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn collect_relative_files_does_not_follow_symlink_cycles() {
     let dir = temp_registry("symlink_cycle_collect");

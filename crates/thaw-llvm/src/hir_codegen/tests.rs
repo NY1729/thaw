@@ -121,6 +121,16 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// The terminating signal of a finished child (always `None` on Windows).
+#[cfg(unix)]
+fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(status)
+}
+#[cfg(windows)]
+fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
 #[test]
 fn napi_constructor_arity_symbols_share_the_same_export() {
     assert_eq!(
@@ -209,7 +219,7 @@ fn compile_and_run_output_with_env(
         output.status.success(),
         "binary exited {:?} (terminated by signal {:?}): stdout: {} stderr: {}",
         output.status.code(),
-        std::os::unix::process::ExitStatusExt::signal(&output.status),
+        exit_signal(&output.status),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -374,7 +384,7 @@ fn compile_and_run_raw_once(
         .envs(envs.iter().copied())
         .output()
         .expect("failed to execute compiled binary");
-    if std::os::unix::process::ExitStatusExt::signal(&output.status).is_some() {
+    if exit_signal(&output.status).is_some() {
         diagnose_crashed_binary(&exe_path, envs);
     }
     // THAW_TEST_KEEP=1 keeps the built binary for debugging.
@@ -408,12 +418,12 @@ fn diagnose_crashed_binary(exe_path: &std::path::Path, envs: &[(&str, &str)]) {
             .env("MALLOC_PERTURB_", ((attempt % 254) + 1).to_string())
             .output();
         let Ok(out) = out else { continue };
-        if std::os::unix::process::ExitStatusExt::signal(&out.status).is_some() {
+        if exit_signal(&out.status).is_some() {
             crashes += 1;
             if crashes <= 3 {
                 eprintln!(
                     "checked rerun {attempt}: signal {:?}: stderr: {}",
-                    std::os::unix::process::ExitStatusExt::signal(&out.status),
+                    exit_signal(&out.status),
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
             }
