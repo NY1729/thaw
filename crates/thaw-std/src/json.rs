@@ -3387,7 +3387,7 @@ fn ordered_json(value: &Value) -> Value {
     // instead of a plain object. The kind is always `Buffer` on this path.
     if DATE_WIRE.with(Cell::get)
         && is_branded_wrapper(value)
-        && thaw_json_is_buffer_shape(value as *const Value) == 1
+        && buffer_shape_legacy(value as *const Value) == 1
     {
         if let Some(data) = value
             .as_object()
@@ -4469,7 +4469,7 @@ fn is_branded_wrapper(value: &Value) -> bool {
 /// any other value. A plain object with the same shape is not a Buffer (Node prints it as
 /// `[object Object]`), so the brand is required.
 fn branded_buffer_bytes(value: &Value) -> Option<Vec<u8>> {
-    if !is_branded_wrapper(value) || thaw_json_is_buffer_shape(value as *const Value) != 1 {
+    if !is_branded_wrapper(value) || buffer_shape_legacy(value as *const Value) != 1 {
         return None;
     }
     let items = value
@@ -4747,8 +4747,7 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
                     .and_then(Value::as_str)
                     .filter(|kind| matches!(*kind, "ArrayBuffer" | "DataView" | "Uint8Array"));
                 if is_branded_wrapper(&node)
-                    && (bytes_kind.is_some()
-                        || thaw_json_is_buffer_shape(&node as *const Value) == 1)
+                    && (bytes_kind.is_some() || buffer_shape_legacy(&node as *const Value) == 1)
                 {
                     if let Some(Value::Array(data)) = fields_ref.get(b"data".as_slice()) {
                         let data = shared_array_ref(data);
@@ -8178,7 +8177,7 @@ pub unsafe extern "C" fn thaw_json_index_set(
             && index >= 0.0
             && index <= (u32::MAX - 1) as f64
             && index.fract() == 0.0
-            && thaw_json_is_buffer_shape(container) == 1
+            && buffer_shape_legacy(container) == 1
         {
             json_buffer_index_store(container, index, value);
             return stored;
@@ -8892,7 +8891,7 @@ fn branded_collection_tag(value: &Value) -> Option<&'static str> {
 
 /// A branded `{"type":"Buffer","data":[..]}` wrapper (see `branded_buffer_bytes`).
 fn branded_buffer_bytes_shape(value: &Value) -> bool {
-    is_branded_wrapper(value) && thaw_json_is_buffer_shape(value as *const Value) == 1
+    is_branded_wrapper(value) && buffer_shape_legacy(value as *const Value) == 1
 }
 
 /// Returns `0` or `1` rather than a Rust `bool` -- deliberately avoids
@@ -9147,18 +9146,9 @@ fn non_finite_number(value: &Value) -> Option<f64> {
     }
 }
 
-/// A `Buffer`/`Uint8Array` crossing into `any`/`Json` is wrapped as
-/// `{"type":"Buffer","data":[...]}` (`coerce_to_declared`'s `Json`-
-/// target branch, `inference/coercions.rs`), matching real Node's own
-/// `Buffer.prototype.toJSON`. Used by `instanceof Uint8Array` on a
-/// `Json`-typed value -- deliberately *not* the same check `json_array_
-/// or_buffer_data` (used for indexing/`.length`) makes, since that one
-/// also accepts a bare JSON array for read purposes; `instanceof
-/// Uint8Array` must stay `false` for a plain `number[]` the way real
-/// JS's `[1,2,3] instanceof Uint8Array` does, only `true` for the
-/// tagged wrapper shape specifically.
-#[no_mangle]
-pub extern "C" fn thaw_json_is_buffer_shape(value: *const Value) -> u8 {
+/// Whether `value` is a native byte view or a `{"type":"Buffer","data":[...]}` object (Node's `Buffer.toJSON` shape).
+/// Internal wire code uses this; compiled code asks `thaw_json_is_buffer_shape`, which only a real byte view answers.
+fn buffer_shape_legacy(value: *const Value) -> u8 {
     let Some(value) = (unsafe { value.as_ref() }) else {
         return 0;
     };
@@ -9175,6 +9165,16 @@ pub extern "C" fn thaw_json_is_buffer_shape(value: *const Value) -> u8 {
     u8::from(
         fields.get(b"type".as_slice()).and_then(Value::as_str) == Some("Buffer")
             && fields.get(b"data".as_slice()).is_some_and(Value::is_array),
+    )
+}
+
+/// Whether `value` is a native `Buffer` / `Uint8Array` (`instanceof Uint8Array`, Buffer-method dispatch on `any`).
+/// Only a real byte view qualifies: a parsed `{"type":"Buffer","data":[...]}` object is plain data, as in Node
+/// (`Buffer.from(obj)` still accepts it). An `ArrayBuffer` / `DataView` is not a Uint8Array.
+#[no_mangle]
+pub extern "C" fn thaw_json_is_buffer_shape(value: *const Value) -> u8 {
+    u8::from(
+        matches!(unsafe { value.as_ref() }, Some(Value::Bytes(bytes)) if matches!(bytes.kind(), 0 | 3)),
     )
 }
 
@@ -9241,7 +9241,7 @@ pub extern "C" fn thaw_json_is_not_iterable(value: *const Value) -> u8 {
             let fields = shared_object_ref(object);
             let carrier = fields.contains_key(b"__thaw_map_entries__".as_slice())
                 || fields.contains_key(b"__thaw_set_values__".as_slice());
-            u8::from(!carrier && thaw_json_is_buffer_shape(value) == 0)
+            u8::from(!carrier && buffer_shape_legacy(value) == 0)
         }
     }
 }
@@ -9981,13 +9981,8 @@ pub unsafe extern "C" fn thaw_json_is_buffer(value: *const Value) -> u8 {
         // ponytail: also serves `ArrayBuffer.isView`, so a Uint8Array/DataView counts; an ArrayBuffer does not
         return u8::from(bytes.kind() != 1);
     }
-    let Some(fields) = value.as_object() else {
-        return 0;
-    };
-    u8::from(
-        fields.get(b"type".as_slice()).and_then(Value::as_str) == Some("Buffer")
-            && fields.get(b"data".as_slice()).is_some_and(Value::is_array),
-    )
+    // A `{"type":"Buffer","data":[...]}` object is plain data (Node's `Buffer.toJSON` output), not a Buffer.
+    0
 }
 
 /// Whether a number[] request for `value` reads an ArrayBuffer's bytes (`thaw_json_to_number_array`)
@@ -12187,45 +12182,6 @@ pub extern "C" fn thaw_json_array_assign(target: *mut Value, source: *mut Value)
     };
     if let Some(mut slot) = (unsafe { target.as_ref() }).and_then(Value::as_array_mut) {
         *slot = items;
-    }
-    target
-}
-
-/// Write-back for a Buffer-shaped `any` receiver: replaces the bytes of the
-/// wrapper `target` (its `data` array) with those of `source` (a Buffer wrapper
-/// or byte array) and returns `target`. A non-Buffer target is left unchanged.
-#[no_mangle]
-pub extern "C" fn thaw_json_buffer_sync(target: *mut Value, source: *mut Value) -> *mut Value {
-    // A `Bytes` target already aliases the bytes the method ran on; another source is copied over it.
-    if let Some(Value::Bytes(dest)) = unsafe { target.as_ref() } {
-        if let Some(src) = unsafe { source.as_ref() } {
-            if !matches!(src, Value::Bytes(same) if same.record == dest.record) {
-                let items = json_array_or_buffer_data(src)
-                    .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_default();
-                for (slot, item) in dest.bytes().iter_mut().zip(items.iter()) {
-                    *slot = item.as_f64().unwrap_or(0.0) as i64 as u8;
-                }
-            }
-        }
-        return target;
-    }
-    let Some(items) = (unsafe { source.as_ref() })
-        .and_then(json_array_or_buffer_data)
-        .map(|items| items.to_vec())
-    else {
-        return target;
-    };
-    if thaw_json_is_buffer_shape(target) != 1 {
-        return target;
-    }
-    if let Some(mut fields) = (unsafe { target.as_ref() }).and_then(Value::as_object_mut) {
-        if let Some(mut data) = fields
-            .get_mut(b"data".as_slice())
-            .and_then(|slot| slot.as_array_mut())
-        {
-            *data = items;
-        }
     }
     target
 }
