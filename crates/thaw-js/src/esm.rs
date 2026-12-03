@@ -1733,13 +1733,23 @@ fn module_declaration_conflict(module: &a::Module) -> Option<String> {
             a::ModuleItem::ModuleDecl(a::ModuleDecl::ExportDecl(e)) => {
                 decl_names(&e.decl, &mut lex)
             }
+            a::ModuleItem::ModuleDecl(a::ModuleDecl::ExportDefaultDecl(e)) => match &e.decl {
+                a::DefaultDecl::Fn(f) => lex.extend(f.ident.iter().map(|i| i.sym.to_string())),
+                a::DefaultDecl::Class(c) => lex.extend(c.ident.iter().map(|i| i.sym.to_string())),
+                _ => {}
+            },
             a::ModuleItem::ModuleDecl(a::ModuleDecl::Import(i)) => {
                 for sp in &i.specifiers {
-                    lex.push(match sp {
+                    let local = match sp {
                         a::ImportSpecifier::Named(n) => n.local.sym.to_string(),
                         a::ImportSpecifier::Default(d) => d.local.sym.to_string(),
                         a::ImportSpecifier::Namespace(n) => n.local.sym.to_string(),
-                    });
+                    };
+                    // module code is strict: `eval` and `arguments` cannot be bound
+                    if local == "eval" || local == "arguments" {
+                        return Some(format!("Unexpected eval or arguments in strict mode ('{local}')"));
+                    }
+                    lex.push(local);
                 }
             }
             _ => {}
@@ -1925,6 +1935,333 @@ fn link_table(module: &a::Module) -> String {
     )
 }
 
+/// The `with { .. }` attributes of an import or re-export as `(key, value)` pairs.
+fn import_attributes(with: &Option<Box<a::ObjectLit>>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(obj) = with {
+        for p in &obj.props {
+            if let a::PropOrSpread::Prop(p) = p {
+                if let a::Prop::KeyValue(kv) = &**p {
+                    let key = match &kv.key {
+                        a::PropName::Ident(i) => i.sym.to_string(),
+                        a::PropName::Str(s) => s.value.to_string_lossy().into_owned(),
+                        _ => continue,
+                    };
+                    if let a::Expr::Lit(a::Lit::Str(v)) = &*kv.value {
+                        out.push((key, v.value.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The name of a `ModuleExportName`, `None` for a string that is not well-formed UTF-16 (an early error).
+fn well_formed_export_name(n: &a::ModuleExportName) -> Option<String> {
+    match n {
+        a::ModuleExportName::Ident(i) => Some(i.sym.to_string()),
+        a::ModuleExportName::Str(s) => s.value.as_str().map(str::to_string),
+    }
+}
+
+/// The module-record form of a module (used by the file loader behind `import()`): a generator factory
+/// `(__thaw_esm_meta, __thaw_esm_import, __thaw_reg, __thaw_I)` whose first step registers getters for its local
+/// exports (`__thaw_reg({name: () => binding})`) and yields, and whose second step runs the body. Imported names are
+/// read through `__thaw_I["local"]` accessors the loader defines at link time. The static link data comes back as JSON.
+pub(crate) fn convert_record_json(source: &str) -> Result<String, String> {
+    let located = |s: &str| {
+        thaw_parser::parse_javascript_module_located(s).map_err(|f| {
+            format!(
+                "failed to parse module: {} ({}:{})",
+                f.message, f.line, f.col
+            )
+        })
+    };
+    let (module, cm) = located(source)?;
+    if let Some(msg) = module_declaration_conflict(&module) {
+        return Err(msg);
+    }
+    // local import name -> its read through the import environment
+    let (mut live, mut named) = (BTreeMap::new(), BTreeSet::new());
+    for item in &module.body {
+        if let a::ModuleItem::ModuleDecl(a::ModuleDecl::Import(i)) = item {
+            for sp in &i.specifiers {
+                let (local, is_named) = match sp {
+                    a::ImportSpecifier::Default(d) => (d.local.sym.to_string(), true),
+                    a::ImportSpecifier::Named(n) => (n.local.sym.to_string(), true),
+                    a::ImportSpecifier::Namespace(n) => (n.local.sym.to_string(), false),
+                };
+                let mut q = String::new();
+                json_quote(&local, &mut q);
+                if is_named {
+                    named.insert(local.clone());
+                }
+                live.insert(local, format!("__thaw_I[{q}]"));
+            }
+        }
+    }
+    let (module, cm) = if live.is_empty() {
+        (module, cm)
+    } else {
+        match crate::esm_live::rewrite_import_references(source, &module, &cm, &live, &named, true)
+        {
+            Some(rewritten) => located(&rewritten)?,
+            None => (module, cm),
+        }
+    };
+    let snippet = |span| cm.span_to_snippet(span).unwrap_or_default();
+    let q = |s: &str| {
+        let mut o = String::new();
+        json_quote(s, &mut o);
+        o
+    };
+    let mut requests: Vec<(String, &'static str, Vec<(String, String)>)> = Vec::new();
+    let mut request = |spec: String, phase: &'static str, attrs: Vec<(String, String)>| {
+        match requests
+            .iter()
+            .position(|r| r.0 == spec && r.1 == phase && r.2 == attrs)
+        {
+            Some(i) => i,
+            None => {
+                requests.push((spec, phase, attrs));
+                requests.len() - 1
+            }
+        }
+    };
+    // (local name, request, imported name or "*")
+    let mut imports: Vec<(String, usize, String)> = Vec::new();
+    // exported name -> read expression of a local binding
+    let mut locals: Vec<(String, String)> = Vec::new();
+    // (exported name, request, imported name or "*")
+    let mut indirect: Vec<(String, usize, String)> = Vec::new();
+    let mut stars: Vec<usize> = Vec::new();
+    let mut head = String::new();
+    let mut body = String::new();
+    let mut exported: Vec<String> = Vec::new();
+    // names bound at the top level (declarations, imports, hoisted vars) for the `export { x }` early error
+    let mut declared: BTreeSet<String> = BTreeSet::new();
+    let mut export_locals: Vec<(String, String)> = Vec::new();
+    for item in &module.body {
+        match item {
+            a::ModuleItem::Stmt(s) => {
+                if let a::Stmt::Decl(d) = s {
+                    let mut ns = Vec::new();
+                    match d {
+                        a::Decl::Class(c) => ns.push(c.ident.sym.to_string()),
+                        a::Decl::Fn(f) => ns.push(f.ident.sym.to_string()),
+                        a::Decl::Var(v) => v.decls.iter().for_each(|d| binding_names(&d.name, &mut ns)),
+                        _ => {}
+                    }
+                    declared.extend(ns);
+                }
+                body.push_str(&snippet(s.span()));
+                body.push_str(";\n");
+            }
+            a::ModuleItem::ModuleDecl(decl) => match decl {
+                a::ModuleDecl::Import(i) => {
+                    let phase = match i.phase {
+                        a::ImportPhase::Evaluation => "evaluation",
+                        a::ImportPhase::Source => "source",
+                        a::ImportPhase::Defer => "defer",
+                    };
+                    let r = request(
+                        i.src.value.to_string_lossy().into_owned(),
+                        phase,
+                        import_attributes(&i.with),
+                    );
+                    for sp in &i.specifiers {
+                        match sp {
+                            a::ImportSpecifier::Default(d) => {
+                                declared.insert(d.local.sym.to_string());
+                                imports.push((d.local.sym.to_string(), r, "default".into()))
+                            }
+                            a::ImportSpecifier::Named(n) => {
+                                declared.insert(n.local.sym.to_string());
+                                let name = match &n.imported {
+                                    Some(x) => well_formed_export_name(x)
+                                        .ok_or("export name is not well-formed")?,
+                                    None => n.local.sym.to_string(),
+                                };
+                                imports.push((n.local.sym.to_string(), r, name))
+                            }
+                            a::ImportSpecifier::Namespace(n) => {
+                                declared.insert(n.local.sym.to_string());
+                                imports.push((n.local.sym.to_string(), r, "*".into()))
+                            }
+                        }
+                    }
+                }
+                a::ModuleDecl::ExportDecl(e) => {
+                    let mut names = Vec::new();
+                    match &e.decl {
+                        a::Decl::Fn(f) => names.push(f.ident.sym.to_string()),
+                        a::Decl::Class(c) => names.push(c.ident.sym.to_string()),
+                        a::Decl::Var(v) => v.decls.iter().for_each(|d| binding_names(&d.name, &mut names)),
+                        _ => return Err("unsupported module syntax: esm-declaration".into()),
+                    }
+                    for n in names {
+                        declared.insert(n.clone());
+                        exported.push(n.clone());
+                        locals.push((n.clone(), n));
+                    }
+                    body.push_str(&snippet(e.decl.span()));
+                    body.push_str(";\n");
+                }
+                a::ModuleDecl::ExportDefaultDecl(e) => {
+                    exported.push("default".into());
+                    let (name, text, is_fn) = match &e.decl {
+                        a::DefaultDecl::Fn(f) => (
+                            f.ident.as_ref().map(|i| i.sym.to_string()),
+                            snippet(f.function.span()),
+                            true,
+                        ),
+                        a::DefaultDecl::Class(c) => (
+                            c.ident.as_ref().map(|i| i.sym.to_string()),
+                            snippet(c.class.span()),
+                            false,
+                        ),
+                        _ => return Err("unsupported module syntax: esm-declaration".into()),
+                    };
+                    match name {
+                        Some(n) => {
+                            declared.insert(n.clone());
+                            body.push_str(&text);
+                            body.push_str(";\n");
+                            locals.push(("default".into(), n));
+                        }
+                        // an anonymous function declaration is hoisted like a named one and then named "default"
+                        None if is_fn => {
+                            let at = text.find('(').unwrap_or(0);
+                            body.push_str(&format!("{} {DFLT}{};\n", &text[..at], &text[at..]));
+                            head.push_str(&format!("Object.defineProperty({DFLT}, 'name', {{ value: 'default', configurable: true }});\n"));
+                            locals.push(("default".into(), DFLT.into()));
+                        }
+                        None => {
+                            body.push_str(&format!(
+                                "const {DFLT} = ({{ default: ({text}) }}).default;\n"
+                            ));
+                            locals.push(("default".into(), DFLT.into()));
+                        }
+                    }
+                }
+                a::ModuleDecl::ExportDefaultExpr(e) => {
+                    exported.push("default".into());
+                    body.push_str(&format!(
+                        "const {DFLT} = ({{ default: ({}) }}).default;\n",
+                        snippet(e.expr.span())
+                    ));
+                    locals.push(("default".into(), DFLT.into()));
+                }
+                a::ModuleDecl::ExportNamed(e) => {
+                    let from = e.src.as_ref().map(|s| {
+                        request(
+                            s.value.to_string_lossy().into_owned(),
+                            "evaluation",
+                            import_attributes(&e.with),
+                        )
+                    });
+                    for sp in &e.specifiers {
+                        match sp {
+                            a::ExportSpecifier::Named(n) => {
+                                let local = well_formed_export_name(&n.orig)
+                                    .ok_or("export name is not well-formed")?;
+                                let name = match &n.exported {
+                                    Some(x) => well_formed_export_name(x)
+                                        .ok_or("export name is not well-formed")?,
+                                    None => local.clone(),
+                                };
+                                exported.push(name.clone());
+                                match from {
+                                    Some(r) => indirect.push((name, r, local)),
+                                    None => export_locals.push((name, local)),
+                                }
+                            }
+                            a::ExportSpecifier::Namespace(n) => {
+                                let name = well_formed_export_name(&n.name)
+                                    .ok_or("export name is not well-formed")?;
+                                exported.push(name.clone());
+                                if let Some(r) = from {
+                                    indirect.push((name, r, "*".into()));
+                                }
+                            }
+                            a::ExportSpecifier::Default(_) => {
+                                return Err("unsupported module syntax: esm-declaration".into())
+                            }
+                        }
+                    }
+                }
+                a::ModuleDecl::ExportAll(e) => {
+                    stars.push(request(
+                        e.src.value.to_string_lossy().into_owned(),
+                        "evaluation",
+                        import_attributes(&e.with),
+                    ));
+                }
+                _ => return Err("unsupported module syntax: esm-declaration".into()),
+            },
+        }
+    }
+    // hoisted `var`s anywhere at the top level (not inside functions) are declared names too
+    {
+        use swc_ecma_visit::{Visit, VisitWith};
+        struct Vars(Vec<String>);
+        impl Visit for Vars {
+            fn visit_var_decl(&mut self, v: &a::VarDecl) {
+                if v.kind == a::VarDeclKind::Var {
+                    v.decls.iter().for_each(|d| binding_names(&d.name, &mut self.0));
+                }
+                v.visit_children_with(self);
+            }
+            fn visit_function(&mut self, _: &a::Function) {}
+            fn visit_arrow_expr(&mut self, _: &a::ArrowExpr) {}
+            fn visit_class(&mut self, _: &a::Class) {}
+        }
+        let mut v = Vars(Vec::new());
+        module.visit_with(&mut v);
+        declared.extend(v.0);
+    }
+    // `export { x as y }` of an imported name re-exports the import's own binding (or its namespace)
+    for (name, local) in export_locals {
+        if !declared.contains(&local) {
+            return Err(format!("Export '{local}' is not defined in module"));
+        }
+        match imports.iter().find(|i| i.0 == local) {
+            Some((_, r, imported)) if imported != "*" => indirect.push((name, *r, imported.clone())),
+            Some(_) => locals.push((name, format!("__thaw_I[{}]", q(&local)))),
+            None => locals.push((name, local)),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for n in &exported {
+        if !seen.insert(n.clone()) {
+            return Err(format!("Duplicate export of '{n}'"));
+        }
+    }
+    let reg: Vec<String> = locals
+        .iter()
+        .map(|(n, e)| format!("{}: function () {{ return {e}; }}", q(n)))
+        .collect();
+    let tla = has_top_level_await(&module);
+    // an async module registers its exports when it starts running (an async function cannot pause before its first
+    // await without a tick); a sync module is a generator that registers them at link time and yields before its body
+    let pause = if tla { "" } else { "yield;\n" };
+    let code = format!(
+        "\"use strict\";\n{head}__thaw_reg({{ {} }});\n{pause}{body}",
+        reg.join(", ")
+    );
+    let json = serde_json::json!({
+        "code": code,
+        "tla": tla,
+        "requests": requests.iter().map(|(s, p, at)| serde_json::json!([s, p, at.iter().map(|(k, v)| serde_json::json!([k, v])).collect::<Vec<_>>()])).collect::<Vec<_>>(),
+        "local": locals.iter().map(|l| l.0.clone()).collect::<Vec<_>>(),
+        "indirect": indirect.iter().map(|(n, r, i)| serde_json::json!([n, r, i])).collect::<Vec<_>>(),
+        "stars": stars,
+        "imports": imports.iter().map(|(l, r, n)| serde_json::json!([l, r, n])).collect::<Vec<_>>(),
+    });
+    Ok(json.to_string())
+}
+
 /// `convert_entry` as the JSON text `{"code", "tla", "imports"}` that `__thaw_esm_convert` returns.
 pub(crate) fn convert_entry_json(source: &str) -> Result<String, String> {
     let entry = convert_entry(source)?;
@@ -1958,6 +2295,15 @@ impl crate::Interp {
             }
         });
         self.global.declare("__thaw_esm_convert", convert, true);
+        let record = self.native(|it, _, a| {
+            let source = it.to_str(&crate::arg(a, 0)).to_string();
+            match convert_record_json(&source) {
+                Ok(json) => Ok(crate::Value::str(&json)),
+                Err(msg) => it.throw_error("SyntaxError", &msg),
+            }
+        });
+        self.global
+            .declare("__thaw_esm_convert_record", record, true);
         // the ESM loader's factory text, parsed with the module goal (`import.meta` and `import()` parse there)
         let compile = self.native(|it, _, a| {
             let source = it.to_str(&crate::arg(a, 0)).to_string();

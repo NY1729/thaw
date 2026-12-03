@@ -14,14 +14,14 @@ TIMEOUT = 20            # seconds per engine run
 RLIMIT_AS = 2 << 30     # address-space cap per engine run
 SKIP = {'Atomics.waitAsync', 'Temporal', 'ShadowRealm', 'Intl', 'cross-realm', 'IsHTMLDDA',
         'agent', 'Atomics', 'tail-call-optimization',
-        'async-iteration-x', 'host-gc-required', 'json-modules', 'error-stack-accessor',
+        'async-iteration-x', 'host-gc-required', 'error-stack-accessor',
         'Intl.DurationFormat'}
 # Temporal runs for test/built-ins/Temporal (every type is implemented); paths listed in SKIP_TEMPORAL are skipped
 SKIP_TEMPORAL = ()
 SKIP_SRC = ['$262.agent', 'createRealm', 'IsHTMLDDA']
 PRE = ("var print=console.log;var $262={global:globalThis,gc:function(){},evalScript:function(s){return __thaw_eval_script(String(s))},"
        "detachArrayBuffer:function(b){if(!b.detached)b.transfer()},agent:{},createRealm:function(){throw new Error('no realm')},"
-       "IsHTMLDDA:undefined};\n"
+       "IsHTMLDDA:undefined,AbstractModuleSource:" + open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'host', 'abstract_module_source.js'), encoding='utf-8').read() + "};\n"
        # an unhandled rejection is not a test failure in the test262 host model (Node 22 would exit 1 on it)
        "process.on('unhandledRejection',function(){});\n")
 T = os.environ.get('TEST262_DIR')
@@ -81,11 +81,9 @@ def run_once(p, eng, tmp):
         body = ('"use strict";\n' if mode == 'strict' else '') + h + src
         modfn = None
         if 'module' in fl:
-            # a module test runs as `import()` of a temporary .mjs placed beside it (its fixtures resolve relative to it);
-            # the harness is defined as globals in the entry script
-            modfn = os.path.join(os.path.dirname(p), '__t%d_%d_%s.mjs' % (os.getpid(), id(body) % 99999, os.path.basename(p)[:-3]))
-            with open(modfn, 'w', encoding='utf-8') as mf:
-                mf.write(src)
+            # a module test runs as `import()` of the test file itself (so a fixture that imports the test by name gets the
+            # same module instance); the harness is defined as globals in the entry script
+            modfn = p
             body = h + "import(%s).then(function(){},function(e){console.log('Test262:ModuleReject '+e);process.exitCode=1;});\n" % json.dumps(modfn)
         with tempfile.NamedTemporaryFile('w', suffix='.js', dir=tmp, delete=False, encoding='utf-8') as f:
             f.write(body)
@@ -96,12 +94,8 @@ def run_once(p, eng, tmp):
                                env=dict(os.environ, THAW_JS_REFERRER=os.path.abspath(p)))
         except subprocess.TimeoutExpired:
             os.unlink(fn)
-            if modfn:
-                os.unlink(modfn)
             return dict(path=rel, status='timeout', message=mode)
         os.unlink(fn)
-        if modfn:
-            os.unlink(modfn)
         out = r.stdout + r.stderr
         if neg:
             # the expected error type must be reported; an early error (parse / resolution) must fire before any code runs
