@@ -6,6 +6,7 @@ use swc_common::errors::Handler;
 use swc_common::sync::Lrc;
 use swc_common::{FileName, SourceMap, Span, Spanned};
 use swc_ecma_ast::{Module, ModuleItem};
+pub mod early;
 pub mod using;
 use swc_ecma_parser::{lexer::Lexer, Context, EsSyntax, Parser, StringInput, Syntax, TsSyntax};
 
@@ -246,6 +247,15 @@ pub fn parse_javascript_with_source_map_named(
         }
         return Err("failed to parse JavaScript source".into());
     }
+    if let Some((span, msg)) = early::first_error(&module) {
+        let (line, col) = cm
+            .try_lookup_char_pos(span.lo)
+            .map(|l| (l.line, l.col.0 + 1))
+            .unwrap_or((1, 1));
+        let _ = Handler::with_emitter_writer(Box::new(std::io::stderr()), Some(cm.clone()));
+        eprintln!("error: {msg}\n --> input.js:{line}:{col}");
+        return Err("failed to parse JavaScript source".into());
+    }
     let mut module = module;
     using::lower_using(source, &mut module);
     Ok((module, cm))
@@ -322,6 +332,9 @@ pub fn parse_javascript_module_located(
     })?;
     match parser.take_errors().first() {
         None => {
+            if let Some((span, msg)) = early::first_error(&module) {
+                return Err(failure(&cm, span, msg));
+            }
             let mut module = module;
             using::lower_using(source, &mut module);
             Ok((module, cm))
@@ -395,6 +408,9 @@ pub fn parse_javascript_eval_located(
                     module.span,
                     "using declarations are not allowed at the top level of a script".into(),
                 ));
+            }
+            if let Some((span, msg)) = early::first_error(&module) {
+                return Err(failure(&cm, span, msg));
             }
             if !cx.super_call && using::has_super_call(&module) {
                 return Err(failure(
