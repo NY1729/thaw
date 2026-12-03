@@ -217,3 +217,20 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod run_id_tests {
+    use crate::*;
+
+    // A script that runs while another is executing (the loader, a lazy prelude) must give the running script its
+    // run id back: `(run_id, span)` keys the function cache.
+    #[test]
+    fn a_nested_script_run_restores_the_running_scripts_run_id() {
+        let mut it = Interp::new();
+        let before = it.run_id;
+        it.run("1 + 1").unwrap();
+        assert_eq!(it.run_id, before);
+        it.run_sloppy("(function () { return 1 })").unwrap();
+        assert_eq!(it.run_id, before);
+    }
+}
