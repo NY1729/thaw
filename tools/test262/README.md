@@ -30,10 +30,10 @@ present in the results, so partial runs are fine, and `--update-baseline` only r
 Per test: harness prelude (`print`, a `$262` stub with a native-Script `evalScript` (`__thaw_eval_script`)/`detachArrayBuffer`/`gc`), `assert.js`, `sta.js`
 (+ `doneprintHandle.js` for async), the `includes`, then the test. Default flags run sloppy then strict, both must pass;
 `raw`, `onlyStrict`, `noStrict` are honoured. Negative tests pass if the engine exits non-zero (parse phase) or prints
-the expected error type. 20 s wall timeout and a 2 GB `RLIMIT_AS` per engine process. Skipped (counted as `skip`):
-module flag, and features Intl, ShadowRealm, Atomics/SharedArrayBuffer/agent, resizable-arraybuffer,
-cross-realm, IsHTMLDDA, WeakRef/FinalizationRegistry, import-attributes, source-phase-imports, json-modules,
-tail-call-optimization (see `SKIP` in `run.py`). Temporal runs for `test/built-ins/Temporal` except PlainYearMonth, PlainMonthDay, ZonedDateTime and the namespace-shape files (`SKIP_TEMPORAL`); Temporal tests outside that directory stay skipped. The engine is built with default features (no `intl`).
+the expected error type. 20 s wall timeout and a 2 GB `RLIMIT_AS` per engine process. A `module` test runs as `import()` of a temporary `.mjs` written beside it
+(fixtures resolve relative to it; the harness is defined as globals in the entry script). Skipped (counted as `skip`):
+features Intl, ShadowRealm, Atomics/agent, cross-realm, IsHTMLDDA, json-modules, tail-call-optimization (see `SKIP` in `run.py`).
+Temporal runs for `test/built-ins/Temporal` except PlainYearMonth, PlainMonthDay, ZonedDateTime and the namespace-shape files (`SKIP_TEMPORAL`); Temporal tests outside that directory stay skipped. The engine is built with default features (no `intl`).
 
 Flaky tolerance: `compare.py` re-runs every would-be regression once and drops those that pass the second time.
 
