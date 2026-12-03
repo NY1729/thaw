@@ -1477,13 +1477,6 @@ impl Package {
         self.call_or_get(path, Some(args), false)
     }
 
-    /// Call an export addressed the way registry shims name it (the `.d.ts` function name). A package
-    /// whose `module.exports` is itself the function (`ms`, `minimist`) has no property of that name,
-    /// so an absent property falls back to `exports.default`, then to `exports` when callable.
-    pub fn call_export(&mut self, name: &str, args: &[Native]) -> Result<Native, HostError> {
-        self.call_or_get(name, Some(args), true)
-    }
-
     /// Read the value at `path` (`"VERSION"`, `"a.b"`) without calling it.
     pub fn get(&mut self, path: &str) -> Result<Native, HostError> {
         self.call_or_get(path, None, false)
@@ -1553,7 +1546,7 @@ impl Package {
     }
 
     /// A member of the entry exports by (possibly dotted) path, with the same fallbacks as
-    /// [`Package::call_export`] for a package whose `module.exports` is the value itself.
+    /// `Package::call_or_get` with the export fallback, for a package whose `module.exports` is the value itself.
     fn exports_member(&mut self, path: &str) -> Result<Value, HostError> {
         let (root, path) = self.select_root(path);
         let it = &mut self.interp;
@@ -4745,15 +4738,11 @@ pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_graph_result(
             let called = it
                 .call(&f, &Value::Undefined, &args)
                 .map_err(|c| classify(it, c))?;
-            let result = match it.await_settled(&called).map_err(|c| classify(it, c))? {
-                Some(Ok(v)) => v,
-                Some(Err(e)) => return Err(classify(it, Ctl::Throw(e))),
-                None => return Err(HostError::Thrown("promise never settled".into())),
-            };
+            let result = awaited_held(it, called)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
-                live_functions: false,
+                live_functions: true,
                 copy_root: false,
                 receiver: None,
                 nodes: Vec::new(),
@@ -5133,7 +5122,8 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
         eprintln!("thaw-js iterator_step({iterator}, {mode})");
     }
     let outcome: Result<Result<i64, (i64, bool)>, String> = (|| {
-        if mode > 23 {
+        // 6..=11 (an async step awaited in the host) no longer exist: `for await` begins and finishes its steps
+        if mode > 23 || (6..12).contains(&mode) {
             return Err("Invalid iterator step mode".to_string());
         }
         // 12..=17 begin an async step (the step Promise itself comes back, not awaited here), 18..=23 finish
@@ -5144,7 +5134,6 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
         } else {
             mode
         };
-        let (asynchronous, mode) = (mode >= 6, if mode >= 6 { mode - 6 } else { mode });
         let (capture, mode) = (mode >= 3, if mode >= 3 { mode - 3 } else { mode });
         let error = cstr(thrown_text);
         on_handle(iterator, |p, owner, iter| {
@@ -5174,13 +5163,6 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
                     if begin {
                         return Ok(step);
                     }
-                }
-                if asynchronous {
-                    step = match it.await_settled(&step)? {
-                        Some(Ok(v)) => v,
-                        Some(Err(e)) => return Err(Ctl::Throw(e)),
-                        None => return Err(Ctl::Throw(Value::str("promise never settled"))),
-                    };
                 }
                 if !matches!(step, Value::Object(_)) {
                     return it.throw_error("TypeError", "Iterator result is not an object");
@@ -11411,7 +11393,7 @@ var __thaw_bundle_commonjs_contexts = JSON.parse("{\"p/index.js\":true,\"p/c.js\
 }
 
 /// thaw-js twins of the retired-engine-form module-wrapper behaviour tests that were removed from the bridge: how a
-/// registry bundle's exports are reached through [`Package::call_export`] (the production path), with the
+/// registry bundle's exports are reached through `Package::call_or_get` with the export fallback (the typed-call path), with the
 /// results Node 22 gives for the same source.
 #[cfg(test)]
 mod bridge_wrapper_behaviour_twin_tests {
@@ -11433,7 +11415,7 @@ var __thaw_bundle_entry_key = "p/index.js";
     fn call(body: &str, name: &str, args: &[Native]) -> Native {
         Package::load(&cjs(body))
             .expect("loads")
-            .call_export(name, args)
+            .call_or_get(name, Some(args), true)
             .expect("call")
     }
 
@@ -11498,7 +11480,8 @@ var __thaw_bundle_entry_key = "p/index.js";
         let body = "module.exports = function lodash() {}; module.exports.isNaN = function () { return false; };";
         let mut pkg = Package::load(&cjs(body)).expect("loads");
         assert_eq!(
-            pkg.call_export("isNaN", &[Native::Number(1.0)]).unwrap(),
+            pkg.call_or_get("isNaN", Some(&[Native::Number(1.0)]), true)
+                .unwrap(),
             Native::Bool(false)
         );
         let it = pkg.interp();
@@ -11550,12 +11533,19 @@ var __thaw_bundle_entry_key = "p/index.js";
             "module.exports = { stringify: function (x) { return 'hoek:' + x; } };",
         ))
         .unwrap();
-        assert_eq!(qs.call_export("stringify", &[s("a")]).unwrap(), s("qs:a"));
         assert_eq!(
-            hoek.call_export("stringify", &[s("a")]).unwrap(),
+            qs.call_or_get("stringify", Some(&[s("a")]), true).unwrap(),
+            s("qs:a")
+        );
+        assert_eq!(
+            hoek.call_or_get("stringify", Some(&[s("a")]), true)
+                .unwrap(),
             s("hoek:a")
         );
-        assert_eq!(qs.call_export("stringify", &[s("b")]).unwrap(), s("qs:b"));
+        assert_eq!(
+            qs.call_or_get("stringify", Some(&[s("b")]), true).unwrap(),
+            s("qs:b")
+        );
     }
 
     /// A hand-authored bundle with no factory (a bare global function, the retired-engine lane's old `loadScript` shape)
