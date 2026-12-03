@@ -5803,7 +5803,7 @@ fn function_label(identity: usize) -> Option<String> {
 fn function_label_symbol(identity: usize) -> *const std::ffi::c_char {
     // SAFETY: the symbol is `extern "C" fn(*const u8) -> *const c_char`; its argument is a closure pointer.
     unsafe {
-        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_function_label_for".as_ptr());
+        let sym = crate::host_symbol(c"thaw_function_label_for");
         if sym.is_null() {
             return std::ptr::null();
         }
@@ -6016,10 +6016,7 @@ fn throw_type_error<T>(it: &mut Interp, message: &str) -> R<T> {
 fn tracked_handle_id(object: usize) -> u64 {
     // SAFETY: the symbol, when present, is thaw-std's `thaw_json_borrowed_tracked_handle_id`.
     unsafe {
-        let sym = libc::dlsym(
-            libc::RTLD_DEFAULT,
-            c"thaw_json_borrowed_tracked_handle_id".as_ptr(),
-        );
+        let sym = crate::host_symbol(c"thaw_json_borrowed_tracked_handle_id");
         if sym.is_null() {
             if trace_wire() {
                 eprintln!("thaw-js tracked_handle_id: thaw_json_borrowed_tracked_handle_id symbol missing");
@@ -6098,7 +6095,7 @@ pub(crate) fn native_error_write(id: u64, key: &str, json: Option<&str>) {
         };
         match json {
             Some(json) => {
-                let sym = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_error_set_prop".as_ptr());
+                let sym = crate::host_symbol(c"thaw_error_set_prop");
                 let Ok(json) = CString::new(json) else {
                     return;
                 };
@@ -6112,7 +6109,7 @@ pub(crate) fn native_error_write(id: u64, key: &str, json: Option<&str>) {
                 }
             }
             None => {
-                let sym = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_error_delete_prop".as_ptr());
+                let sym = crate::host_symbol(c"thaw_error_delete_prop");
                 if !sym.is_null() {
                     std::mem::transmute::<
                         *mut c_void,
@@ -6437,7 +6434,7 @@ pub(crate) static TEST_SERVER_POLL: std::sync::Mutex<Option<extern "C" fn() -> u
 fn drain_native() -> bool {
     // SAFETY: the symbol is the compiled runtime's `extern "C" fn() -> usize`, looked up like the other natives.
     unsafe {
-        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_runtime_run_until_idle".as_ptr());
+        let sym = crate::host_symbol(c"thaw_runtime_run_until_idle");
         if sym.is_null() {
             return false;
         }
@@ -6507,10 +6504,7 @@ pub(crate) fn native_async_frames_set(on: bool) {
         type Set = extern "C" fn(u8);
         // SAFETY: the symbol is the compiled runtime's `Set`, exported by the link's `--export-dynamic-symbol` list.
         unsafe {
-            let sym = libc::dlsym(
-                libc::RTLD_DEFAULT,
-                c"thaw_runtime_async_frames_set".as_ptr(),
-            );
+            let sym = crate::host_symbol(c"thaw_runtime_async_frames_set");
             if !sym.is_null() {
                 std::mem::transmute::<*mut c_void, Set>(sym)(u8::from(on));
             }
@@ -6526,7 +6520,7 @@ fn native_async_hooks_set_symbol(on: bool, sink: Option<NativeHookSink>) {
     type Set = extern "C" fn(u8, Option<NativeHookSink>);
     // SAFETY: the symbol is the compiled runtime's `Set`, exported by `thaw_js_extra_export_args`.
     unsafe {
-        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_runtime_async_hooks_set".as_ptr());
+        let sym = crate::host_symbol(c"thaw_runtime_async_hooks_set");
         if sym.is_null() {
             return;
         }
@@ -6568,7 +6562,7 @@ fn poll_native_servers() -> u8 {
 fn poll_native_servers_symbol() -> u8 {
     // SAFETY: the symbol is the compiled thaw-std's `extern "C" fn() -> u8`, exported by `thaw_js_extra_export_args`.
     unsafe {
-        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_http_poll_servers".as_ptr());
+        let sym = crate::host_symbol(c"thaw_http_poll_servers");
         if sym.is_null() {
             return 0;
         }
@@ -6615,7 +6609,7 @@ fn native_unhandled_failure() -> bool {
 pub(crate) fn native_callback_failed() -> bool {
     // SAFETY: the symbol is the compiled runtime's `extern "C" fn() -> u8`, looked up like the other natives.
     unsafe {
-        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_runtime_callback_failed".as_ptr());
+        let sym = crate::host_symbol(c"thaw_runtime_callback_failed");
         !sym.is_null() && std::mem::transmute::<*mut c_void, extern "C" fn() -> u8>(sym)() != 0
     }
 }
@@ -6631,10 +6625,7 @@ pub(crate) fn native_callback_failed() -> bool {
 fn abort_native_pending_work() {
     // SAFETY: the symbol is the compiled runtime's `extern "C" fn()`, looked up like the other natives.
     unsafe {
-        let sym = libc::dlsym(
-            libc::RTLD_DEFAULT,
-            c"thaw_runtime_abort_pending_work".as_ptr(),
-        );
+        let sym = crate::host_symbol(c"thaw_runtime_abort_pending_work");
         if !sym.is_null() {
             std::mem::transmute::<*mut c_void, extern "C" fn()>(sym)();
         }
@@ -6745,10 +6736,7 @@ fn register_js_job_hooks() {
     // SAFETY: the symbol, when present, is the compiled runtime's `thaw_runtime_set_js_job_hooks`; it writes
     // the thread-local table we pass (valid for the thread's lifetime) and only during this call.
     unsafe {
-        let sym = libc::dlsym(
-            libc::RTLD_DEFAULT,
-            c"thaw_runtime_set_js_job_hooks".as_ptr(),
-        );
+        let sym = crate::host_symbol(c"thaw_runtime_set_js_job_hooks");
         if sym.is_null() {
             return;
         }
@@ -6767,10 +6755,7 @@ fn register_js_job_hooks() {
             hooks,
             thaw_tjs_exception_report_text,
         );
-        let turn = libc::dlsym(
-            libc::RTLD_DEFAULT,
-            c"thaw_runtime_set_js_turn_hook".as_ptr(),
-        );
+        let turn = crate::host_symbol(c"thaw_runtime_set_js_turn_hook");
         if !turn.is_null() {
             std::mem::transmute::<*mut c_void, extern "C" fn(extern "C" fn() -> u8)>(turn)(
                 js_turn_hook,
@@ -6806,10 +6791,7 @@ fn register_js_job_hooks() {}
 pub(crate) fn native_checkpoint() {
     // SAFETY: the symbol is the compiled runtime's, looked up like the retired-engine host does.
     unsafe {
-        let checkpoint = libc::dlsym(
-            libc::RTLD_DEFAULT,
-            c"thaw_runtime_microtask_checkpoint".as_ptr(),
-        );
+        let checkpoint = crate::host_symbol(c"thaw_runtime_microtask_checkpoint");
         if !checkpoint.is_null() {
             std::mem::transmute::<*mut c_void, extern "C" fn()>(checkpoint)();
         }
@@ -6823,8 +6805,8 @@ pub(crate) fn native_checkpoint() {}
 fn native_promise_state(promise: usize) -> u8 {
     // SAFETY: both symbols are the compiled runtime's, looked up like the retired-engine host does.
     unsafe {
-        let poll = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_runtime_poll_one".as_ptr());
-        let state = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_promise_state".as_ptr());
+        let poll = crate::host_symbol(c"thaw_runtime_poll_one");
+        let state = crate::host_symbol(c"thaw_promise_state");
         if poll.is_null() || state.is_null() {
             return 1;
         }
@@ -6839,7 +6821,7 @@ fn native_promise_state(promise: usize) -> u8 {
 fn native_promise_mark_handled(promise: usize) {
     // SAFETY: as above.
     unsafe {
-        let mark = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_promise_mark_handled".as_ptr());
+        let mark = crate::host_symbol(c"thaw_promise_mark_handled");
         if !mark.is_null() {
             std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> u8>(mark)(
                 promise as *mut c_void,
