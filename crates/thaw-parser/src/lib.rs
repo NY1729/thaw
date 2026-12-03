@@ -247,7 +247,8 @@ pub fn parse_javascript_with_source_map_named(
         }
         return Err("failed to parse JavaScript source".into());
     }
-    if let Some((span, msg)) = early::first_error(&module, false) {
+    // sources parsed here may be CommonJS packages (sloppy, script-scoped): the top level is checked as a script
+    if let Some((span, msg)) = early::first_error(&module, true) {
         let (line, col) = cm
             .try_lookup_char_pos(span.lo)
             .map(|l| (l.line, l.col.0 + 1))
