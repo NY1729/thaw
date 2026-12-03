@@ -2018,7 +2018,8 @@ pub(crate) fn convert_record_json(source: &str) -> Result<String, String> {
         json_quote(s, &mut o);
         o
     };
-    let mut requests: Vec<(String, &'static str, Vec<(String, String)>)> = Vec::new();
+    type Request = (String, &'static str, Vec<(String, String)>);
+    let mut requests: Vec<Request> = Vec::new();
     let mut request =
         |spec: String, phase: &'static str, attrs: Vec<(String, String)>| match requests
             .iter()
