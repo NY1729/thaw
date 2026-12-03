@@ -4088,6 +4088,15 @@ impl Interp {
             let r = self.init_instance(f, &this, args);
             // a derived constructor that returns no object without ever calling super() leaves `this` uninitialised
             if explicit_derived
+                && matches!(&r, Ok(v) if !matches!(v, Value::Object(_) | Value::Undefined))
+            {
+                self.rt.pending_nt = None;
+                return self.throw_error(
+                    "TypeError",
+                    "Derived constructors may only return object or undefined",
+                );
+            }
+            if explicit_derived
                 && matches!(&r, Ok(v) if !matches!(v, Value::Object(_)))
                 && self.rt.super_calls == super_calls
             {
