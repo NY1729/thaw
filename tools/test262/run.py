@@ -12,9 +12,9 @@ from concurrent.futures import ThreadPoolExecutor
 ROOTS = ['test/built-ins', 'test/language', 'test/annexB']  # staging and intl402 are out of scope
 TIMEOUT = 20            # seconds per engine run
 RLIMIT_AS = 2 << 30     # address-space cap per engine run
-SKIP = {'Atomics.waitAsync', 'resizable-arraybuffer', 'Temporal', 'ShadowRealm', 'Intl', 'cross-realm', 'IsHTMLDDA',
-        'agent', 'SharedArrayBuffer', 'Atomics', 'tail-call-optimization', 'FinalizationRegistry', 'WeakRef',
-        'async-iteration-x', 'host-gc-required', 'import-attributes', 'source-phase-imports', 'json-modules',
+SKIP = {'Atomics.waitAsync', 'Temporal', 'ShadowRealm', 'Intl', 'cross-realm', 'IsHTMLDDA',
+        'agent', 'Atomics', 'tail-call-optimization',
+        'async-iteration-x', 'host-gc-required', 'json-modules',
         'Intl.DurationFormat'}
 # Temporal: the types not implemented yet (PlainYearMonth, PlainMonthDay, ZonedDateTime) and the namespace-shape tests that list every type
 SKIP_TEMPORAL = ('test/built-ins/Temporal/PlainYearMonth/', 'test/built-ins/Temporal/PlainMonthDay/', 'test/built-ins/Temporal/ZonedDateTime/',
@@ -62,8 +62,6 @@ def run(p, eng, tmp):
     src = open(p, encoding='utf-8').read()
     inc, fl, ft, neg = meta(src)
     rel = os.path.relpath(p, T)
-    if 'module' in fl:
-        return dict(path=rel, status='skip', message='skip:module')
     temporal_runs = rel.startswith('test/built-ins/Temporal/') and not rel.startswith(SKIP_TEMPORAL)
     for f in ft:
         if f in SKIP and not (f == 'Temporal' and temporal_runs):
@@ -71,13 +69,21 @@ def run(p, eng, tmp):
     for s in SKIP_SRC:
         if s in src:
             return dict(path=rel, status='skip', message='skip:src:' + s)
-    modes = ['raw'] if 'raw' in fl else ['strict'] if 'onlyStrict' in fl else ['sloppy'] if 'noStrict' in fl else ['sloppy', 'strict']
+    modes = ['sloppy'] if 'module' in fl else ['raw'] if 'raw' in fl else ['strict'] if 'onlyStrict' in fl else ['sloppy'] if 'noStrict' in fl else ['sloppy', 'strict']
     for mode in modes:
         h = '' if mode == 'raw' else PRE
         if mode != 'raw':
             for n in ['assert.js', 'sta.js'] + (['doneprintHandle.js'] if 'async' in fl else []) + inc:
                 h += harness(n)
         body = ('"use strict";\n' if mode == 'strict' else '') + h + src
+        modfn = None
+        if 'module' in fl:
+            # a module test runs as `import()` of a temporary .mjs placed beside it (its fixtures resolve relative to it);
+            # the harness is defined as globals in the entry script
+            modfn = os.path.join(os.path.dirname(p), '__t%d_%d_%s.mjs' % (os.getpid(), id(body) % 99999, os.path.basename(p)[:-3]))
+            with open(modfn, 'w', encoding='utf-8') as mf:
+                mf.write(src)
+            body = h + "import(%s).then(function(){},function(e){console.log('Test262:ModuleReject '+e);process.exitCode=1;});\n" % json.dumps(modfn)
         with tempfile.NamedTemporaryFile('w', suffix='.js', dir=tmp, delete=False, encoding='utf-8') as f:
             f.write(body)
             fn = f.name
@@ -87,8 +93,12 @@ def run(p, eng, tmp):
                                env=dict(os.environ, THAW_JS_REFERRER=os.path.abspath(p)))
         except subprocess.TimeoutExpired:
             os.unlink(fn)
+            if modfn:
+                os.unlink(modfn)
             return dict(path=rel, status='timeout', message=mode)
         os.unlink(fn)
+        if modfn:
+            os.unlink(modfn)
         out = r.stdout + r.stderr
         if neg:
             if not (r.returncode != 0 and (neg.group(2) in out or neg.group(1) == 'parse')):
