@@ -6350,7 +6350,15 @@ impl Interp {
                     else {
                         return unsupported("import()");
                     };
-                    let args = self.eval_args(&c.args, scope)?;
+                    let mut args = self.eval_args(&c.args, scope)?;
+                    // `import.source(spec)`: the loader rejects it (a source text module has no source phase)
+                    if let a::Callee::Import(imp) = &c.callee {
+                        if matches!(imp.phase, a::ImportPhase::Source) {
+                            args.resize(2, Value::Undefined);
+                            args.push(Value::Undefined);
+                            args.push(Value::str("source"));
+                        }
+                    }
                     return self.call(&hook, &Value::Undefined, &args);
                 };
                 let (f, this) = match &**callee {
