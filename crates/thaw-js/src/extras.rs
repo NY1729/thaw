@@ -1110,6 +1110,7 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     var pair = {
       get [key]() { return value; },
       set [key](v) {
+        'use strict';
         if (!isObj(this)) throw new TypeError('Iterator.prototype setter called on non-object');
         if (this === home) throw new TypeError("Cannot assign to read only property '" + String(key) + "' of object '[object Iterator]'");
         if (Object.getOwnPropertyDescriptor(this, key) === undefined) Object.defineProperty(this, key, { value: v, writable: true, enumerable: true, configurable: true });
