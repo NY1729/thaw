@@ -1,0 +1,5 @@
+{
+  "name": "createServer rejects headersTimeout above requestTimeout with ERR_OUT_OF_RANGE",
+  "expect": "matched",
+  "source": "import { createServer } from 'http';\n\nfunction attempt(label: string, make: () => void): void {\n  try {\n    make();\n    console.log(label, 'ok');\n  } catch (error: any) {\n    console.log(label, error.name, error.code);\n  }\n}\n\nfunction main() {\n  const high = 20000;\n  const low = 10000;\n  attempt('headers above request', () => { createServer({ headersTimeout: high, requestTimeout: low }); });\n  attempt('headers above default request', () => { createServer({ headersTimeout: 400000 }); });\n  attempt('equal', () => { createServer({ headersTimeout: low, requestTimeout: low }); });\n  attempt('request disabled', () => { createServer({ headersTimeout: high, requestTimeout: 0 }); });\n  attempt('headers disabled', () => { createServer({ headersTimeout: 0, requestTimeout: low }); });\n  attempt('request only', () => { createServer({ requestTimeout: low }); });\n  const server = createServer({ headersTimeout: low, requestTimeout: high });\n  console.log(server.headersTimeout, server.requestTimeout);\n}\n"
+}

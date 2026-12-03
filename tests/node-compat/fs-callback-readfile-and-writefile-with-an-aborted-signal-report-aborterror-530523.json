@@ -1,0 +1,5 @@
+{
+  "name": "fs callback readFile and writeFile with an aborted signal report AbortError",
+  "expect": "matched",
+  "source": "import fs from 'node:fs';\nimport os from 'node:os';\nimport path from 'node:path';\nasync function main(): Promise<void> {\n  const controller = new AbortController();\n  controller.abort();\n  const file = path.join(os.tmpdir(), 'thaw-abort-signal-' + process.pid + '.txt');\n  fs.writeFileSync(file, 'data');\n  const signal = controller.signal;\n  await new Promise<void>((done) => {\n    fs.readFile(file, { signal }, (e: any) => { console.log('readFile', e && e.name, e && e.code); done(); });\n  });\n  await new Promise<void>((done) => {\n    fs.writeFile(file, 'other', { signal }, (e: any) => { console.log('writeFile', e && e.name, e && e.code); done(); });\n  });\n  console.log(fs.readFileSync(file, 'utf8'));\n  fs.unlinkSync(file);\n}\n"
+}

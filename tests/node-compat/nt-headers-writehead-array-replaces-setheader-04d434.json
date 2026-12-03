@@ -1,0 +1,5 @@
+{
+  "name": "nt-headers writeHead array replaces setHeader",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nfunction main() {\n  const server = http.createServer((req, res) => {\n    console.log(req.headers.accept, req.headers['x-bar']);\n    res.setHeader('test', '1');\n    res.writeHead(200, ['test', '2', 'test2', '2']);\n    res.end();\n  });\n  server.listen(0, () => {\n    http.get({ port: (server.address() as any).port, headers: { accept: 'abc', 'x-bar': 'banjo' } }, (res) => {\n      console.log(res.headers.test, res.headers.test2);\n      res.resume();\n      server.close();\n    });\n  });\n}\n"
+}

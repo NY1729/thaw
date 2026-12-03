@@ -317,6 +317,7 @@ thaw_json_is_array
 thaw_json_is_bigint
 thaw_json_is_buffer
 thaw_json_is_buffer_shape
+thaw_json_is_bytes
 thaw_json_is_date_shape
 thaw_json_is_error_instance
 thaw_json_is_host_arraybuffer
