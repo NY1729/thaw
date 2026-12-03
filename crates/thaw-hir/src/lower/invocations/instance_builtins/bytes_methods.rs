@@ -929,6 +929,55 @@ impl<'a> FnLowerer<'a> {
                     Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_arraybuffer_alloc".into())), vec![size])),
                 )
             }
+            ("ArrayBuffer", 2) => {
+                // `new ArrayBuffer(n, { maxByteLength: m })` with an object literal that names only `maxByteLength`.
+                let Expr::Object(options) = args[1].expr.as_ref() else {
+                    return Ok(None);
+                };
+                let [swc_ecma_ast::PropOrSpread::Prop(prop)] = options.props.as_slice() else {
+                    return Ok(None);
+                };
+                let swc_ecma_ast::Prop::KeyValue(pair) = prop.as_ref() else {
+                    return Ok(None);
+                };
+                let named = match &pair.key {
+                    swc_ecma_ast::PropName::Ident(name) => name.sym == *"maxByteLength",
+                    swc_ecma_ast::PropName::Str(text) => text.value == *"maxByteLength",
+                    _ => false,
+                };
+                if !named {
+                    return Ok(None);
+                }
+                let size = self.lower_expr(&args[0].expr)?;
+                let size = self.coerce_primitive_to_number(size)?;
+                let size = self.bind_bytes_number("__thaw_arraybuffer_size", size, &mut bindings);
+                let max = self.lower_expr(&pair.value)?;
+                let max = self.coerce_primitive_to_number(max)?;
+                let max = self.bind_bytes_number("__thaw_arraybuffer_max", max, &mut bindings);
+                let invalid_length = branch(
+                    HirExpr::BinOp(BinOp::Lt, Box::new(size.clone()), Box::new(number(0.0))),
+                    Self::bytes_range_throw(vec![text("Invalid array buffer length")], ""),
+                    number(0.0),
+                );
+                // A max below the length, or beyond what a native buffer reserves inline, is a RangeError.
+                let invalid_max = branch(
+                    HirExpr::Conditional(
+                        Box::new(HirExpr::BinOp(BinOp::Gt, Box::new(size.clone()), Box::new(max.clone()))),
+                        Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                        Box::new(HirExpr::BinOp(BinOp::Gt, Box::new(max.clone()), Box::new(number(67108864.0)))),
+                        HirType::Bool,
+                    ),
+                    Self::bytes_range_throw(vec![text("Invalid array buffer max length")], ""),
+                    number(0.0),
+                );
+                HirExpr::EvalThen(
+                    Box::new(invalid_length),
+                    Box::new(HirExpr::EvalThen(
+                        Box::new(invalid_max),
+                        Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_arraybuffer_alloc".into())), vec![size, max])),
+                    )),
+                )
+            }
             ("DataView", 1..=3) => {
                 let source = self.lower_expr(&args[0].expr)?;
                 if !self.infer_expr_type_inner(&source)?.is_bytes() {
@@ -1068,7 +1117,7 @@ impl<'a> FnLowerer<'a> {
 
     /// Methods only a native `ArrayBuffer` / `DataView` has, so only claimed for a `Bytes` receiver.
     fn is_native_view_only_method(property: &str) -> bool {
-        Self::dataview_accessor(property).is_some() || matches!(property, "transfer" | "transferToFixedLength" | "write")
+        Self::dataview_accessor(property).is_some() || matches!(property, "transfer" | "transferToFixedLength" | "resize" | "write")
     }
 
     /// `ab.transfer(newLength?)` / `ab.transferToFixedLength(newLength?)`.
@@ -1087,6 +1136,44 @@ impl<'a> FnLowerer<'a> {
             _ => return Err(format!("`ArrayBuffer.prototype.{}` takes at most one argument", property.sym)),
         };
         let result = HirExpr::Call(Box::new(HirExpr::Var("__thaw_arraybuffer_transfer".into())), vec![receiver, length]);
+        self.wrap_call_argument_bindings(result, &bindings)
+    }
+
+    /// `ab.resize(newLength)` on a native resizable `ArrayBuffer`.
+    fn lower_native_arraybuffer_resize(
+        &mut self,
+        member: &MemberExpr,
+        property: &swc_ecma_ast::IdentName,
+        call: &CallExpr,
+    ) -> Result<HirExpr, String> {
+        let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
+        let (arguments, mut bindings) = self.lower_native_spread_values(&call.args, "ArrayBuffer.resize")?;
+        let receiver = self.bind_native_bytes_receiver(receiver, &mut bindings);
+        let [length] = arguments.as_slice() else {
+            return Err("`ArrayBuffer.prototype.resize` takes one argument".into());
+        };
+        let length = self.coerce_primitive_to_number(length.clone())?;
+        let status = HirExpr::Call(Box::new(HirExpr::Var("__thaw_arraybuffer_resize".into())), vec![receiver, length]);
+        let status = self.bind_bytes_number("__thaw_arraybuffer_resize_status", status, &mut bindings);
+        let throw = |class: &str, message: &str| {
+            HirExpr::ThrowValue(
+                Box::new(HirExpr::Lit(HirLit::Str(format!("\u{1}{class}\u{1}{message}")))),
+                Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+            )
+        };
+        let is = |code: f64| HirExpr::BinOp(BinOp::EqEqEq, Box::new(status.clone()), Box::new(HirExpr::Lit(HirLit::F64(code))));
+        let check = HirExpr::Conditional(
+            Box::new(is(1.0)),
+            Box::new(throw("TypeError", "Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>")),
+            Box::new(HirExpr::Conditional(
+                Box::new(is(2.0)),
+                Box::new(throw("RangeError", "ArrayBuffer.prototype.resize: Invalid length parameter")),
+                Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+                HirType::F64,
+            )),
+            HirType::F64,
+        );
+        let result = HirExpr::EvalThen(Box::new(check), Box::new(HirExpr::Lit(HirLit::Undefined)));
         self.wrap_call_argument_bindings(result, &bindings)
     }
 
