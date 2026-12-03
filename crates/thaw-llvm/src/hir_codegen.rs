@@ -558,6 +558,9 @@ pub struct HirCompiler<'ctx> {
     /// Backend optimisation level for `write_object_file` (`Default` unless `set_codegen_opt`).
     codegen_opt: OptimizationLevel,
     uses_thaw_js: bool,
+    /// Register a static table of the runtime symbols thaw-js calls back into (see `thaw_tjs_register_host_symbols`)
+    /// at the C entry point, so those lookups do not depend on the executable's dynamic symbol table.
+    host_symbol_table: bool,
     uses_intl: bool,
     /// The module imports `async_hooks`: a plain `await <literal>` reports its outer promise as the trigger.
     uses_async_hooks: bool,
@@ -921,6 +924,7 @@ impl<'ctx> HirCompiler<'ctx> {
             uses_native_timers: false,
             has_lambda_handler: false,
             uses_thaw_js: false,
+            host_symbol_table: false,
             uses_intl: false,
             uses_async_hooks: false,
             live_add_branch: true,
@@ -1147,6 +1151,11 @@ impl<'ctx> HirCompiler<'ctx> {
 
     pub fn uses_thaw_js(&self) -> bool {
         self.uses_thaw_js
+    }
+
+    /// Enables the host-symbol table registration at the C entry point (thaw-js programs linked statically).
+    pub fn set_host_symbol_table(&mut self, enabled: bool) {
+        self.host_symbol_table = enabled;
     }
 
     pub fn uses_napi(&self) -> bool {
