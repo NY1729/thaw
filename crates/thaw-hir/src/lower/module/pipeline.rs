@@ -5,6 +5,9 @@ thread_local! {
     /// The program can hold a BigInt (a literal, `BigInt`, a `bigint` type or member), so `any`
     /// arithmetic checks for one at run time; without one the checks would only cost time.
     static PROGRAM_USES_BIGINT: Cell<bool> = const { Cell::new(false) };
+    /// The program names `maxByteLength` or `resize`, so a byte view can fall out of bounds; only then do typed-array
+    /// and DataView methods check their receiver for that.
+    static PROGRAM_USES_RESIZABLE: Cell<bool> = const { Cell::new(false) };
     /// Maps a decorated class's own identity marker field name (the
     /// `__thaw_class_identity_<chain>` field every native class carries
     /// as `fields[0]`, see `module/classes.rs`'s `resolve_layout`) to the
@@ -225,6 +228,7 @@ fn lower_module_once(module: &Module) -> Result<HirProgram, String> {
     PRIVATE_CLASS_SLOTS.with(|slots| slots.borrow_mut().clear());
     PROGRAM_DELETES_STACK.with(|flag| flag.set(module_deletes_stack(module)));
     PROGRAM_USES_BIGINT.with(|flag| flag.set(module_uses_bigint(module)));
+    PROGRAM_USES_RESIZABLE.with(|flag| flag.set(module_uses_resizable(module)));
     FN_LOCS.with(|locs| locs.borrow_mut().clear());
     CALLBACK_VIA.with(|via| via.borrow_mut().clear());
     let mut normalized = normalize_module_for_lowering(module)?;
@@ -3256,6 +3260,22 @@ fn module_uses_bigint(module: &Module) -> bool {
             if !decl.declare {
                 decl.visit_children_with(self);
             }
+        }
+    }
+    let mut finder = Finder(false);
+    module.visit_with(&mut finder);
+    finder.0
+}
+
+/// Whether `module` names `maxByteLength` (a resizable `ArrayBuffer`'s only constructor option).
+fn module_uses_resizable(module: &Module) -> bool {
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_ident_name(&mut self, ident: &swc_ecma_ast::IdentName) {
+            self.0 |= ident.sym == *"maxByteLength";
+        }
+        fn visit_str(&mut self, text: &swc_ecma_ast::Str) {
+            self.0 |= text.value == *"maxByteLength";
         }
     }
     let mut finder = Finder(false);
