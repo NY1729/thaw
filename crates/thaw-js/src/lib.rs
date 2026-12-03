@@ -7915,7 +7915,18 @@ fn host_thread_stack_has_room(sp: usize) -> bool {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn host_thread_stack_has_room(sp: usize) -> bool {
+    // SAFETY: plain pthread queries on the current thread; Apple reports the high address.
+    unsafe {
+        let me = libc::pthread_self();
+        let high = libc::pthread_get_stackaddr_np(me) as usize;
+        let size = libc::pthread_get_stacksize_np(me);
+        size != 0 && high >= size && sp >= high - size + (size / 8 + (4 << 20)).min(size / 2)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn host_thread_stack_has_room(_sp: usize) -> bool {
     false
 }
