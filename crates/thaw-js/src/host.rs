@@ -4813,29 +4813,10 @@ pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_exact_consuming_result(
     args_json: *const c_char,
     handles: *const u8,
 ) -> ExactResult {
-    unsafe { exact_call(handle, args_json, handles, false) }
+    unsafe { exact_call(handle, args_json, handles) }
 }
 
-/// Like [`thaw_tjs_call_handle_mixed_exact_consuming_result`], but a returned Promise is awaited (the
-/// event loop runs until it settles): the result is its value, a rejection is the exception.
-///
-/// # Safety
-/// `handles` is a live native handle array (`[u64 count][u64; count]`).
-#[no_mangle]
-pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_exact_resolved_consuming_result(
-    handle: u64,
-    args_json: *const c_char,
-    handles: *const u8,
-) -> ExactResult {
-    unsafe { exact_call(handle, args_json, handles, true) }
-}
-
-unsafe fn exact_call(
-    handle: u64,
-    args_json: *const c_char,
-    handles: *const u8,
-    resolve: bool,
-) -> ExactResult {
+unsafe fn exact_call(handle: u64, args_json: *const c_char, handles: *const u8) -> ExactResult {
     let none = ExactResult {
         value: 0,
         exception_handle: 0,
@@ -4860,14 +4841,6 @@ unsafe fn exact_call(
             let mut args = it.array_items(&args);
             args.extend(values);
             let called = it.call(&f, &Value::Undefined, &args);
-            let called = match called {
-                Ok(v) if resolve => match it.await_settled(&v).map_err(|c| classify(it, c))? {
-                    Some(Ok(v)) => Ok(v),
-                    Some(Err(e)) => Err(Ctl::Throw(e)),
-                    None => return Err(HostError::Thrown("promise never settled".into())),
-                },
-                other => other,
-            };
             Ok(match called {
                 Ok(v) => Ok(store_handle(owner, v)),
                 Err(Ctl::Throw(t)) => {

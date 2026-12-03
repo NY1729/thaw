@@ -5690,46 +5690,25 @@ fn graph_mask_pads_missing_masked_argument() {
 }
 
 #[test]
-fn exact_calls_await_returned_promises_only_when_resolving() {
+fn exact_calls_return_a_returned_promise_as_it_is() {
     use crate::host::*;
     let source = std::ffi::CString::new(GRAPH_BUNDLE.replace("gr/", "pr/")).unwrap();
     assert_eq!(thaw_tjs_register(c"pr".as_ptr(), source.as_ptr()), 1);
     let wire = c"{\"root\":{\"r\":0},\"nodes\":[{\"a\":[]}]}";
     let none: [u64; 1] = [0];
-    let call = |export: &str, resolve: bool| {
-        let function = thaw_tjs_get_global(
-            std::ffi::CString::new(format!("pr::{export}"))
-                .unwrap()
-                .as_ptr(),
-        );
-        let handles = none.as_ptr().cast::<u8>();
-        unsafe {
-            if resolve {
-                thaw_tjs_call_handle_mixed_exact_resolved_consuming_result(
-                    function as u64,
-                    wire.as_ptr(),
-                    handles,
-                )
-            } else {
-                thaw_tjs_call_handle_mixed_exact_consuming_result(
-                    function as u64,
-                    wire.as_ptr(),
-                    handles,
-                )
-            }
-        }
+    let function = thaw_tjs_get_global(std::ffi::CString::new("pr::later").unwrap().as_ptr());
+    let result = unsafe {
+        thaw_tjs_call_handle_mixed_exact_consuming_result(
+            function as u64,
+            wire.as_ptr(),
+            none.as_ptr().cast::<u8>(),
+        )
     };
-    let text = |h: u64| {
-        unsafe { std::ffi::CStr::from_ptr(thaw_tjs_handle_to_string(h)) }
-            .to_str()
-            .unwrap()
-            .to_string()
-    };
-    assert_eq!(text(call("later", true).value), "42");
-    assert_eq!(text(call("later", false).value), "[object Promise]");
-    let rejected = call("laterThrow", true);
-    assert_eq!(rejected.value, 0);
-    assert!(rejected.exception_handle > 0 && rejected.exception_object_like == 1);
+    let text = unsafe { std::ffi::CStr::from_ptr(thaw_tjs_handle_to_string(result.value)) }
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(text, "[object Promise]");
 }
 
 #[test]
