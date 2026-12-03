@@ -134,8 +134,8 @@ fn ready_hooks() -> Option<(ReadyHook, ReadyHook)> {
 fn resolve_native_ready_hooks() -> Option<(ReadyHook, ReadyHook)> {
     // SAFETY: the symbols are the compiled runtime's `extern "C" fn()`s, looked up like the other natives.
     unsafe {
-        let park = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_runtime_park_ready".as_ptr());
-        let adopt = libc::dlsym(libc::RTLD_DEFAULT, c"thaw_runtime_adopt_ready".as_ptr());
+        let park = crate::host_symbol(c"thaw_runtime_park_ready");
+        let adopt = crate::host_symbol(c"thaw_runtime_adopt_ready");
         if park.is_null() || adopt.is_null() {
             return None;
         }
