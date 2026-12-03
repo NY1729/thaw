@@ -2114,6 +2114,170 @@ const TYPED_PRELUDE: &str = r#"
     if (avail > 0) new Uint8Array(r).set(new Uint8Array(this, first, avail));
     return r;
   });
+  // Uint8Array base64 / hex (proposal-arraybuffer-base64): FromBase64 / FromHex return {read, bytes, error}.
+  var tbrand = __thaw_brand;
+  var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  var B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  function u8this(o) {
+    if (o === null || typeof o !== 'object' || tbrand(o) !== 'Uint8Array') throw new TypeError('Receiver is not a Uint8Array');
+    return o;
+  }
+  function u8mutable(o) { if (immGet.call(o.buffer)) throw new TypeError('Cannot write to an immutable ArrayBuffer'); return o; }
+  function u8live(o) { if (gone(o)) throw new TypeError('Cannot perform this operation on a detached or out-of-bounds Uint8Array'); }
+  function optionsObject(options) {
+    if (options === undefined) return Object.create(null);
+    if (options !== null && typeof options === 'object' || typeof options === 'function') return options;
+    throw new TypeError('options must be an object');
+  }
+  function oneOf(v, name, list) {
+    if (v === undefined) return list[0];
+    if (typeof v !== 'string' || list.indexOf(v) < 0) throw new TypeError('Invalid ' + name + ' option');
+    return v;
+  }
+  function isWs(c) { return c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r'; }
+  function skipWs(str, i) { while (i < str.length && isWs(str[i])) i++; return i; }
+  function chunkBytes(chunk, strictBits) {
+    var n = chunk.length, v = 0;
+    for (var i = 0; i < 4; i++) v = v * 64 + (i < n ? B64.indexOf(chunk[i]) : 0);
+    var all = [Math.floor(v / 65536) % 256, Math.floor(v / 256) % 256, v % 256];
+    if (n === 2) { if (strictBits && all[1] !== 0) return null; return all.slice(0, 1); }
+    if (n === 3) { if (strictBits && all[2] !== 0) return null; return all.slice(0, 2); }
+    return all;
+  }
+  function fromBase64(str, alphabet, last, maxLength) {
+    var bad = function (read, bytes) { return { read: read, bytes: bytes, error: new SyntaxError('Invalid base64 string') }; };
+    var read = 0, bytes = [], chunk = '', index = 0, length = str.length;
+    if (maxLength === 0) return { read: 0, bytes: bytes };
+    for (;;) {
+      index = skipWs(str, index);
+      if (index === length) {
+        if (chunk.length > 0) {
+          if (last === 'stop-before-partial') return { read: read, bytes: bytes };
+          if (last === 'loose') {
+            if (chunk.length === 1) return bad(read, bytes);
+            bytes = bytes.concat(chunkBytes(chunk, false));
+          } else return bad(read, bytes);
+        }
+        return { read: length, bytes: bytes };
+      }
+      var ch = str[index++];
+      if (ch === '=') {
+        if (chunk.length < 2) return bad(read, bytes);
+        index = skipWs(str, index);
+        if (chunk.length === 2) {
+          if (index === length) {
+            if (last === 'stop-before-partial') return { read: read, bytes: bytes };
+            return bad(read, bytes);
+          }
+          if (str[index] === '=') index = skipWs(str, index + 1);
+        }
+        if (index < length) return bad(read, bytes);
+        var more = chunkBytes(chunk, last === 'strict');
+        if (more === null) return bad(read, bytes);
+        return { read: length, bytes: bytes.concat(more) };
+      }
+      if (alphabet === 'base64url') {
+        if (ch === '+' || ch === '/') return bad(read, bytes);
+        if (ch === '-') ch = '+'; else if (ch === '_') ch = '/';
+      }
+      if (B64.indexOf(ch) < 0 || ch.length !== 1) return bad(read, bytes);
+      var remaining = maxLength - bytes.length;
+      if ((remaining === 1 && chunk.length === 2) || (remaining === 2 && chunk.length === 3)) return { read: read, bytes: bytes };
+      chunk += ch;
+      if (chunk.length === 4) {
+        bytes = bytes.concat(chunkBytes(chunk, false));
+        chunk = '';
+        read = index;
+        if (bytes.length === maxLength) return { read: read, bytes: bytes };
+      }
+    }
+  }
+  function fromHex(str, maxLength) {
+    var length = str.length, bytes = [], read = 0;
+    if (length % 2 !== 0) return { read: 0, bytes: bytes, error: new SyntaxError('Invalid hex string') };
+    while (read < length && bytes.length < maxLength) {
+      var pair = str.slice(read, read + 2);
+      if (!/^[0-9a-fA-F]{2}$/.test(pair)) return { read: read, bytes: bytes, error: new SyntaxError('Invalid hex string') };
+      read += 2;
+      bytes.push(parseInt(pair, 16));
+    }
+    return { read: read, bytes: bytes };
+  }
+  function u8make(bytes) {
+    var out = new Uint8Array(bytes.length);
+    for (var i = 0; i < bytes.length; i++) out[i] = bytes[i];
+    return out;
+  }
+  function u8store(target, bytes) { for (var i = 0; i < bytes.length; i++) target[i] = bytes[i]; }
+  var U8 = {
+    fromBase64(string, options) {
+      if (typeof string !== 'string') throw new TypeError('fromBase64 requires a string');
+      var opts = optionsObject(options);
+      var alphabet = oneOf(opts.alphabet, 'alphabet', ['base64', 'base64url']);
+      var last = oneOf(opts.lastChunkHandling, 'lastChunkHandling', ['loose', 'strict', 'stop-before-partial']);
+      var r = fromBase64(string, alphabet, last, 9007199254740991);
+      if (r.error) throw r.error;
+      return u8make(r.bytes);
+    },
+    fromHex(string) {
+      if (typeof string !== 'string') throw new TypeError('fromHex requires a string');
+      var r = fromHex(string, 9007199254740991);
+      if (r.error) throw r.error;
+      return u8make(r.bytes);
+    },
+  };
+  def(Uint8Array, 'fromBase64', U8.fromBase64);
+  def(Uint8Array, 'fromHex', U8.fromHex);
+  var UP = Uint8Array.prototype;
+  var U8P = {
+    setFromBase64(string, options) {
+      var into = u8mutable(u8this(this));
+      if (typeof string !== 'string') throw new TypeError('setFromBase64 requires a string');
+      var opts = optionsObject(options);
+      var alphabet = oneOf(opts.alphabet, 'alphabet', ['base64', 'base64url']);
+      var last = oneOf(opts.lastChunkHandling, 'lastChunkHandling', ['loose', 'strict', 'stop-before-partial']);
+      u8live(into);
+      var r = fromBase64(string, alphabet, last, into.length);
+      u8store(into, r.bytes);
+      if (r.error) throw r.error;
+      return { read: r.read, written: r.bytes.length };
+    },
+    setFromHex(string) {
+      var into = u8mutable(u8this(this));
+      if (typeof string !== 'string') throw new TypeError('setFromHex requires a string');
+      u8live(into);
+      var r = fromHex(string, into.length);
+      u8store(into, r.bytes);
+      if (r.error) throw r.error;
+      return { read: r.read, written: r.bytes.length };
+    },
+    toBase64(options) {
+      var o = u8this(this);
+      var opts = optionsObject(options);
+      var alphabet = oneOf(opts.alphabet, 'alphabet', ['base64', 'base64url']);
+      var omitPadding = !!opts.omitPadding;
+      u8live(o);
+      var table = alphabet === 'base64url' ? B64URL : B64, out = '', n = o.length;
+      for (var i = 0; i < n; i += 3) {
+        var b0 = o[i], b1 = i + 1 < n ? o[i + 1] : 0, b2 = i + 2 < n ? o[i + 2] : 0;
+        out += table[b0 >> 2] + table[((b0 & 3) << 4) | (b1 >> 4)];
+        out += i + 1 < n ? table[((b1 & 15) << 2) | (b2 >> 6)] : (omitPadding ? '' : '=');
+        out += i + 2 < n ? table[b2 & 63] : (omitPadding ? '' : '=');
+      }
+      return out;
+    },
+    toHex() {
+      var o = u8this(this);
+      u8live(o);
+      var out = '';
+      for (var i = 0; i < o.length; i++) out += (o[i] < 16 ? '0' : '') + o[i].toString(16);
+      return out;
+    },
+  };
+  def(UP, 'setFromBase64', U8P.setFromBase64);
+  def(UP, 'setFromHex', U8P.setFromHex);
+  def(UP, 'toBase64', U8P.toBase64);
+  def(UP, 'toHex', U8P.toHex);
   // Spec: %TypedArray%.prototype[Symbol.iterator] is the `values` function (the guarded one now).
   def(TP, Symbol.iterator, TP.values);
 })();

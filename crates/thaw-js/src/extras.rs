@@ -167,8 +167,9 @@ pub(crate) const EXTRAS: &str = r#"
   def(SP, 'at', function (i) { i = Math.trunc(i) || 0; if (i < 0) i += this.length; return i >= 0 && i < this.length ? this[i] : undefined; });
   def(SP, 'trimLeft', SP.trimStart);
   def(SP, 'trimRight', SP.trimEnd);
-  def(SP, 'toLocaleLowerCase', function () { return this.toLowerCase(); });
-  def(SP, 'toLocaleUpperCase', function () { return this.toUpperCase(); });
+  var spLower = SP.toLowerCase, spUpper = SP.toUpperCase;
+  def(SP, 'toLocaleLowerCase', function toLocaleLowerCase() { 'use strict'; return spLower.call(this); });
+  def(SP, 'toLocaleUpperCase', function toLocaleUpperCase() { 'use strict'; return spUpper.call(this); });
   function strThis(self, name) {
     if (self == null) throw new TypeError('String.prototype.' + name + ' called on null or undefined');
     return String(self);
@@ -203,27 +204,127 @@ pub(crate) const EXTRAS: &str = r#"
     for (var x of items) { var k = f(x, i++); (out[k] = out[k] || []).push(x); }
     return out;
   });
-  def(Math, 'sinh', function (x) { return (Math.exp(x) - Math.exp(-x)) / 2; });
-  def(Math, 'cosh', function (x) { return (Math.exp(x) + Math.exp(-x)) / 2; });
-  def(Math, 'tanh', function (x) { if (x === Infinity) return 1; if (x === -Infinity) return -1; var a = Math.exp(x), b = Math.exp(-x); return (a - b) / (a + b); });
-  def(Math, 'asinh', function (x) { return x === -Infinity ? x : Math.log(x + Math.sqrt(x * x + 1)); });
-  def(Math, 'acosh', function (x) { return Math.log(x + Math.sqrt(x * x - 1)); });
-  def(Math, 'atanh', function (x) { return Math.log((1 + x) / (1 - x)) / 2; });
-  def(Math, 'expm1', function (x) { return Math.exp(x) - 1; });
-  def(Math, 'log1p', function (x) { return Math.log(1 + x); });
-  def(Math, 'hypot', function () { var s = 0; for (var i = 0; i < arguments.length; i++) s += arguments[i] * arguments[i]; return Math.sqrt(s); });
+  // Math.sumPrecise: the exact sum as a BigInt in units of 2^-1074, rounded once (ties to even)
+  var MS = {
+    sumPrecise(items) {
+      var nan = false, pinf = false, ninf = false, negZero = true, S = 0n;
+      for (var x of items) {
+        if (typeof x !== 'number') throw new TypeError('Math.sumPrecise: value is not a number');
+        if (x !== x) { nan = true; continue; }
+        if (x === Infinity) { pinf = true; negZero = false; continue; }
+        if (x === -Infinity) { ninf = true; negZero = false; continue; }
+        if (x === 0) { if (1 / x > 0) negZero = false; continue; }
+        negZero = false;
+        var e = 0;
+        while (!Number.isInteger(x)) { x *= 2; e--; }
+        S += BigInt(x) << BigInt(1074 + e);
+      }
+      if (nan || (pinf && ninf)) return NaN;
+      if (pinf) return Infinity;
+      if (ninf) return -Infinity;
+      if (negZero) return -0;
+      if (S === 0n) return 0;
+      var neg = S < 0n;
+      if (neg) S = -S;
+      var L = S.toString(2).length, shift = L > 53 ? L - 53 : 0, m = S >> BigInt(shift);
+      if (shift > 0) {
+        var rem = S - (m << BigInt(shift)), half = 1n << BigInt(shift - 1);
+        if (rem > half || (rem === half && (m & 1n) === 1n)) m += 1n;
+      }
+      var p = shift - 1074, h = Math.trunc(p / 2), r = Number(m) * 2 ** h * 2 ** (p - h);
+      return neg ? -r : r;
+    },
+  };
+  def(Math, 'sumPrecise', MS.sumPrecise);
   def(Math, 'clz32', function (x) { x = x >>> 0; if (x === 0) return 32; var n = 0; while (!(x & 0x80000000)) { x <<= 1; n++; } return n; });
   var consts = { LN10: Math.log(10), LN2: Math.log(2), LOG10E: 1 / Math.log(10), LOG2E: 1 / Math.log(2), SQRT2: Math.sqrt(2), SQRT1_2: Math.sqrt(0.5) };
   for (var cn in consts) Object.defineProperty(Math, cn, { value: consts[cn], writable: false, enumerable: false, configurable: false });
   if (Number.MIN_VALUE === undefined) Object.defineProperty(Number, 'MIN_VALUE', { value: 5e-324, writable: false, enumerable: false, configurable: false });
   var SetP = Set.prototype;
-  def(SetP, 'union', function (o) { var r = new Set(this); for (var x of o.keys()) r.add(x); return r; });
-  def(SetP, 'intersection', function (o) { var r = new Set(); for (var x of this) if (o.has(x)) r.add(x); return r; });
-  def(SetP, 'difference', function (o) { var r = new Set(); for (var x of this) if (!o.has(x)) r.add(x); return r; });
-  def(SetP, 'symmetricDifference', function (o) { var r = new Set(this); for (var x of o.keys()) { if (this.has(x)) r.delete(x); else r.add(x); } return r; });
-  def(SetP, 'isSubsetOf', function (o) { for (var x of this) if (!o.has(x)) return false; return true; });
-  def(SetP, 'isSupersetOf', function (o) { for (var x of o.keys()) if (!this.has(x)) return false; return true; });
-  def(SetP, 'isDisjointFrom', function (o) { for (var x of this) if (o.has(x)) return false; return true; });
+  // ES2025 set methods: GetSetRecord, then the spec's loops over the receiver (live) or the other set's keys iterator.
+  var sSize = Object.getOwnPropertyDescriptor(SetP, 'size').get, sHas = SetP.has, sAdd = SetP.add, sDel = SetP['delete'], sValues = SetP.values;
+  var sNext = Object.getPrototypeOf(new Set().values()).next, SetC = Set;
+  function setRecord(o) {
+    if (o === null || (typeof o !== 'object' && typeof o !== 'function')) throw new TypeError('The "other" argument must be an object');
+    var n = +o.size;
+    if (n !== n) throw new TypeError("The 'size' property must be a number");
+    n = Math.trunc(n);
+    if (n < 0) throw new RangeError("The 'size' property must not be negative");
+    var has = o.has;
+    if (typeof has !== 'function') throw new TypeError("The 'has' property must be a function");
+    var keys = o.keys;
+    if (typeof keys !== 'function') throw new TypeError("The 'keys' property must be a function");
+    return { set: o, size: n, has: has, keys: keys };
+  }
+  // iterate `fn(value)` over the other set's keys; fn returns true to stop (the iterator is then closed)
+  function eachKey(rec, fn) {
+    var it = rec.keys.call(rec.set);
+    if (it === null || (typeof it !== 'object' && typeof it !== 'function')) throw new TypeError('keys() must return an object');
+    var next = it.next;
+    for (;;) {
+      var r = next.call(it);
+      if (r === null || (typeof r !== 'object' && typeof r !== 'function')) throw new TypeError('iterator result is not an object');
+      if (r.done) return false;
+      var v = r.value;
+      if (fn(v === 0 ? 0 : v)) {
+        var ret = it['return'];
+        if (ret !== undefined && ret !== null) ret.call(it);
+        return true;
+      }
+    }
+  }
+  // the receiver's elements in order, live: elements added during the walk are visited, deleted ones are not
+  function eachThis(self, fn) {
+    var it = sValues.call(self);
+    for (;;) {
+      var r = sNext.call(it);
+      if (r.done) return false;
+      if (fn(r.value)) return true;
+    }
+  }
+  function copyOf(self) { var r = new SetC(); eachThis(self, function (v) { sAdd.call(r, v); }); return r; }
+  var SM = {
+    union(other) {
+      sSize.call(this);
+      var rec = setRecord(other), r = copyOf(this);
+      eachKey(rec, function (v) { sAdd.call(r, v); });
+      return r;
+    },
+    intersection(other) {
+      var thisSize = sSize.call(this), rec = setRecord(other), self = this, r = new SetC();
+      if (thisSize <= rec.size) eachThis(self, function (e) { if (rec.has.call(rec.set, e)) sAdd.call(r, e); });
+      else eachKey(rec, function (v) { if (sHas.call(self, v)) sAdd.call(r, v); });
+      return r;
+    },
+    difference(other) {
+      var thisSize = sSize.call(this), rec = setRecord(other), self = this, r = copyOf(this);
+      if (thisSize <= rec.size) eachThis(self, function (e) { if (rec.has.call(rec.set, e)) sDel.call(r, e); });
+      else eachKey(rec, function (v) { sDel.call(r, v); });
+      return r;
+    },
+    symmetricDifference(other) {
+      sSize.call(this);
+      var rec = setRecord(other), self = this, r = copyOf(this);
+      eachKey(rec, function (v) { if (sHas.call(self, v)) sDel.call(r, v); else sAdd.call(r, v); });
+      return r;
+    },
+    isSubsetOf(other) {
+      var thisSize = sSize.call(this), rec = setRecord(other);
+      if (thisSize > rec.size) return false;
+      return !eachThis(this, function (e) { return !rec.has.call(rec.set, e); });
+    },
+    isSupersetOf(other) {
+      var thisSize = sSize.call(this), rec = setRecord(other), self = this;
+      if (thisSize < rec.size) return false;
+      return !eachKey(rec, function (v) { return !sHas.call(self, v); });
+    },
+    isDisjointFrom(other) {
+      var thisSize = sSize.call(this), rec = setRecord(other), self = this;
+      if (thisSize <= rec.size) return !eachThis(self, function (e) { return !!rec.has.call(rec.set, e); });
+      return !eachKey(rec, function (v) { return sHas.call(self, v); });
+    },
+  };
+  for (var smName in SM) def(SetP, smName, SM[smName]);
   def(Object, 'is', function (a, b) {
     if (a !== a) return b !== b;
     if (a === 0 && b === 0) return 1 / a === 1 / b;
@@ -234,31 +335,46 @@ pub(crate) const EXTRAS: &str = r#"
     for (var i = 0; i < names.length; i++) out[names[i]] = objectGetOwnPropertyDescriptor(o, names[i]);
     return out;
   });
-  def(String, 'raw', function (strings) {
-    var raw = strings.raw, out = '';
-    for (var i = 0; i < raw.length; i++) {
-      out += raw[i];
-      if (i + 1 < raw.length && i + 1 < arguments.length) out += String(arguments[i + 1]);
-    }
-    return out;
-  });
-  def(String, 'fromCodePoint', function () {
-    var out = '';
-    for (var i = 0; i < arguments.length; i++) {
-      var c = arguments[i];
-      if (c < 0 || c > 0x10ffff || c !== Math.floor(c)) throw new RangeError('Invalid code point ' + c);
-      if (c > 0xffff) { c -= 0x10000; out += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff)); }
-      else out += String.fromCharCode(c);
-    }
-    return out;
-  });
-  def(String.prototype, 'codePointAt', function (i) {
-    var c = this.charCodeAt(i);
-    if (c >= 0xd800 && c < 0xdc00 && i + 1 < this.length) {
-      var d = this.charCodeAt(i + 1);
+  var SR = {
+    raw(template, ...subs) {
+      if (template === undefined || template === null) throw new TypeError('Cannot convert undefined or null to object');
+      var raw = Object(template).raw;
+      if (raw === undefined || raw === null) throw new TypeError('Cannot convert undefined or null to object');
+      raw = Object(raw);
+      var n = +raw.length, out = '';
+      n = n !== n ? 0 : Math.min(Math.trunc(n), 9007199254740991);
+      for (var i = 0; i < n; i++) {
+        out += `${raw[i]}`;
+        if (i + 1 < n && i < subs.length) out += `${subs[i]}`;
+      }
+      return out;
+    },
+    fromCodePoint(...codes) {
+      var out = '';
+      for (var i = 0; i < codes.length; i++) {
+        var c = +codes[i];
+        if (c !== Math.trunc(c) || c < 0 || c > 0x10ffff) throw new RangeError('Invalid code point ' + String(codes[i]));
+        if (c > 0xffff) { c -= 0x10000; out += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff)); }
+        else out += String.fromCharCode(c);
+      }
+      return out;
+    },
+  };
+  def(String, 'raw', SR.raw);
+  def(String, 'fromCodePoint', SR.fromCodePoint);
+  var spCCA = String.prototype.charCodeAt;
+  def(String.prototype, 'codePointAt', function codePointAt(pos) {
+    'use strict';
+    if (this === undefined || this === null) throw new TypeError('String.prototype.codePointAt called on null or undefined');
+    var s = `${this}`, i = +pos;
+    i = i !== i ? 0 : Math.trunc(i);
+    if (i < 0 || i >= s.length) return undefined;
+    var c = spCCA.call(s, i);
+    if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
+      var d = spCCA.call(s, i + 1);
       if (d >= 0xdc00 && d < 0xe000) return (c - 0xd800) * 0x400 + (d - 0xdc00) + 0x10000;
     }
-    return c !== c ? undefined : c;
+    return c;
   });
   function b64error(msg) { return typeof DOMException === 'function' ? new DOMException(msg, 'InvalidCharacterError') : new Error(msg); }
   function missingArg(name) { var e = new TypeError('The "' + name + '" argument must be specified'); e.code = 'ERR_MISSING_ARGS'; return e; }
@@ -277,6 +393,10 @@ pub(crate) const EXTRAS: &str = r#"
   // WeakMap / WeakSet / WeakRef / FinalizationRegistry. ponytail: entries are held strongly (no GC is
   // observable from a short-lived process); only the key checks and the API surface matter.
   function isObject(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
+  var brandOf = __thaw_brand;
+  var weakBrand = function (o, b) { return o !== null && typeof o === 'object' && brandOf(o) === b; };
+  // CanBeHeldWeakly: an object, or a symbol that is not in the global registry
+  function canBeHeldWeakly(v) { return isObject(v) || (typeof v === 'symbol' && Symbol.keyFor(v) === undefined); }
   function weakCollection(name, isMap) {
     var C = function (iterable) {
       if (!(this instanceof C)) throw new TypeError("Constructor " + name + " requires 'new'");
@@ -295,17 +415,37 @@ pub(crate) const EXTRAS: &str = r#"
       }
     };
     var bad = isMap ? 'Invalid value used as weak map key' : 'Invalid value used in weak set';
+    function need(o) { if (!weakBrand(o, name)) throw new TypeError('Method ' + name + '.prototype method called on incompatible receiver ' + String(o)); }
     var P = C.prototype;
     def(C, 'name', name);
     def(P, 'constructor', C);
     if (isMap) {
-      def(P, 'set', function set(k, v) { if (!isObject(k)) throw new TypeError(bad); this.__store.set(k, v); return this; });
-      def(P, 'get', function get(k) { return this.__store.get(k); });
+      def(P, 'set', function set(k, v) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); this.__store.set(k, v); return this; });
+      def(P, 'get', function get(k) { need(this); return this.__store.get(k); });
+      var up = {
+        getOrInsert(k, v) {
+          if (!weakBrand(this, 'WeakMap') || !canBeHeldWeakly(k)) throw new TypeError(weakBrand(this, 'WeakMap') ? bad : 'Method WeakMap.prototype.getOrInsert called on incompatible receiver');
+          if (this.__store.has(k)) return this.__store.get(k);
+          this.__store.set(k, v);
+          return v;
+        },
+        getOrInsertComputed(k, f) {
+          if (!weakBrand(this, 'WeakMap')) throw new TypeError('Method WeakMap.prototype.getOrInsertComputed called on incompatible receiver');
+          if (!canBeHeldWeakly(k)) throw new TypeError(bad);
+          if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function');
+          if (this.__store.has(k)) return this.__store.get(k);
+          var v = f(k);
+          this.__store.set(k, v);
+          return v;
+        },
+      };
+      def(P, 'getOrInsert', up.getOrInsert);
+      def(P, 'getOrInsertComputed', up.getOrInsertComputed);
     } else {
-      def(P, 'add', function add(k) { if (!isObject(k)) throw new TypeError(bad); this.__store.add(k); return this; });
+      def(P, 'add', function add(k) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); this.__store.add(k); return this; });
     }
-    def(P, 'has', function has(k) { return this.__store.has(k); });
-    def(P, 'delete', function (k) { return this.__store['delete'](k); });
+    def(P, 'has', function has(k) { need(this); return this.__store.has(k); });
+    def(P, 'delete', function (k) { need(this); return this.__store['delete'](k); });
     def(P, Symbol.toStringTag, name);
     return C;
   }
@@ -313,20 +453,38 @@ pub(crate) const EXTRAS: &str = r#"
   WeakSet = weakCollection('WeakSet', false);
   WeakRef = function WeakRef(target) {
     if (!(this instanceof WeakRef)) throw new TypeError("Constructor WeakRef requires 'new'");
-    if (!isObject(target)) throw new TypeError('WeakRef: target must be an object');
+    if (!canBeHeldWeakly(target)) throw new TypeError('WeakRef: invalid target');
     def(this, '__target', target);
   };
-  def(WeakRef.prototype, 'deref', function deref() { return this.__target; });
+  def(WeakRef.prototype, 'deref', function deref() {
+    if (!weakBrand(this, 'WeakRef')) throw new TypeError('Method WeakRef.prototype.deref called on incompatible receiver ' + String(this));
+    return this.__target;
+  });
   def(WeakRef.prototype, 'constructor', WeakRef);
   def(WeakRef.prototype, Symbol.toStringTag, 'WeakRef');
   FinalizationRegistry = function FinalizationRegistry(cleanup) {
     if (!(this instanceof FinalizationRegistry)) throw new TypeError("Constructor FinalizationRegistry requires 'new'");
     if (typeof cleanup !== 'function') throw new TypeError('FinalizationRegistry: cleanup must be callable');
+    frCells.set(this, []);
   };
-  def(FinalizationRegistry.prototype, 'register', function register(target) {
-    if (!isObject(target)) throw new TypeError('FinalizationRegistry.prototype.register: invalid target');
+  // the cells of each registry (no GC runs, so a cleanup callback is never called)
+  var frCells = new Map();
+  function frNeed(o, m) { if (o === null || typeof o !== 'object' || !frCells.has(o)) throw new TypeError('Method FinalizationRegistry.prototype.' + m + ' called on incompatible receiver ' + String(o)); }
+  def(FinalizationRegistry.prototype, 'register', function register(target, heldValue, unregisterToken) {
+    frNeed(this, 'register');
+    if (!canBeHeldWeakly(target)) throw new TypeError('FinalizationRegistry.prototype.register: invalid target');
+    if (Object.is(target, heldValue)) throw new TypeError('FinalizationRegistry.prototype.register: target and holdings must not be same');
+    if (!canBeHeldWeakly(unregisterToken)) {
+      if (unregisterToken !== undefined) throw new TypeError('FinalizationRegistry.prototype.register: invalid unregister token');
+    } else frCells.get(this).push(unregisterToken);
   });
-  def(FinalizationRegistry.prototype, 'unregister', function unregister() { return false; });
+  def(FinalizationRegistry.prototype, 'unregister', function unregister(unregisterToken) {
+    frNeed(this, 'unregister');
+    if (!canBeHeldWeakly(unregisterToken)) throw new TypeError('Invalid unregisterToken (' + String(unregisterToken) + ')');
+    var cells = frCells.get(this), n = cells.length;
+    frCells.set(this, cells.filter(function (t) { return t !== unregisterToken; }));
+    return frCells.get(this).length !== n;
+  });
   def(FinalizationRegistry.prototype, 'constructor', FinalizationRegistry);
   def(FinalizationRegistry.prototype, Symbol.toStringTag, 'FinalizationRegistry');
 
@@ -444,6 +602,7 @@ pub(crate) const EXTRAS: &str = r#"
     n = n !== n ? 0 : Math.trunc(n);
     return n <= 0 ? 0 : Math.min(n, 9007199254740991);
   }
+  function setLI(rx, v) { if (!Reflect.set(rx, 'lastIndex', v)) throw new TypeError('Cannot assign to read only property \'lastIndex\' of object'); }
   function advance(S, i, unicode) {
     if (!unicode || i + 1 >= S.length) return i + 1;
     return i + (sCPA.call(S, i) > 0xFFFF ? 2 : 1);
@@ -469,14 +628,14 @@ pub(crate) const EXTRAS: &str = r#"
     var S = `${string}`, flags = `${rx.flags}`;
     if (!has(flags, 'g')) return regExpExec(rx, S);
     var fullUnicode = has(flags, 'u') || has(flags, 'v');
-    rx.lastIndex = 0;
+    setLI(rx, 0);
     var A = [], n = 0;
     for (;;) {
       var result = regExpExec(rx, S);
       if (result === null) return n === 0 ? null : A;
       var m = `${result[0]}`;
       A[n++] = m;
-      if (m === '') rx.lastIndex = advance(S, toLength(rx.lastIndex), fullUnicode);
+      if (m === '') setLI(rx, advance(S, toLength(rx.lastIndex), fullUnicode));
     }
   });
   function getSub(matched, str, position, captures, named, tpl) {
@@ -514,14 +673,14 @@ pub(crate) const EXTRAS: &str = r#"
     var S = `${string}`, lengthS = S.length, functional = typeof replaceValue === 'function';
     if (!functional) replaceValue = `${replaceValue}`;
     var flags = `${rx.flags}`, global = has(flags, 'g'), fullUnicode = false;
-    if (global) { fullUnicode = has(flags, 'u') || has(flags, 'v'); rx.lastIndex = 0; }
+    if (global) { fullUnicode = has(flags, 'u') || has(flags, 'v'); setLI(rx, 0); }
     var results = [];
     for (;;) {
       var result = regExpExec(rx, S);
       if (result === null) break;
       results.push(result);
       if (!global) break;
-      if (`${result[0]}` === '') rx.lastIndex = advance(S, toLength(rx.lastIndex), fullUnicode);
+      if (`${result[0]}` === '') setLI(rx, advance(S, toLength(rx.lastIndex), fullUnicode));
     }
     var acc = '', next = 0;
     for (var r = 0; r < results.length; r++) {
@@ -554,7 +713,7 @@ pub(crate) const EXTRAS: &str = r#"
     var match = regExpExec(st.R, st.S);
     if (match === null) { st.done = true; return { value: undefined, done: true }; }
     if (!st.global) { st.done = true; return { value: match, done: false }; }
-    if (`${match[0]}` === '') st.R.lastIndex = advance(st.S, toLength(st.R.lastIndex), st.unicode);
+    if (`${match[0]}` === '') setLI(st.R, advance(st.S, toLength(st.R.lastIndex), st.unicode));
     return { value: match, done: false };
   });
   Object.defineProperty(RSIProto, Symbol.toStringTag, { value: 'RegExp String Iterator', configurable: true });
@@ -568,7 +727,7 @@ pub(crate) const EXTRAS: &str = r#"
       if (sc !== undefined && sc !== null) { if (typeof sc !== 'function') throw new TypeError('object.constructor[Symbol.species] is not a constructor'); sp = sc; }
     }
     var flags = `${R.flags}`, matcher = new sp(R, flags);
-    matcher.lastIndex = toLength(R.lastIndex);
+    setLI(matcher, toLength(R.lastIndex));
     var it = Object.create(RSIProto);
     rsiState.set(it, { R: matcher, S: S, global: has(flags, 'g'), unicode: has(flags, 'u') || has(flags, 'v'), done: false });
     return it;
@@ -599,10 +758,10 @@ pub(crate) const EXTRAS: &str = r#"
     var rx = needObj(this, '@@search');
     if (pristine(rx)) return spSearch.call(`${string}`, rx);
     var S = `${string}`, prev = rx.lastIndex;
-    if (!Object.is(prev, 0)) rx.lastIndex = 0;
+    if (!Object.is(prev, 0)) setLI(rx, 0);
     var result = regExpExec(rx, S);
     var cur = rx.lastIndex;
-    if (!Object.is(cur, prev)) rx.lastIndex = prev;
+    if (!Object.is(cur, prev)) setLI(rx, prev);
     return result === null ? -1 : result.index;
   });
   def(RXP, Symbol.split, function (string, limit) {
@@ -631,7 +790,7 @@ pub(crate) const EXTRAS: &str = r#"
     }
     var p = 0, q = 0;
     while (q < size) {
-      splitter.lastIndex = q;
+      setLI(splitter, q);
       var z = regExpExec(splitter, S);
       if (z === null) { q = advance(S, q, unicode); continue; }
       var e = Math.min(toLength(splitter.lastIndex), size);
@@ -651,9 +810,10 @@ pub(crate) const EXTRAS: &str = r#"
   });
   var NP = Number.prototype;
   def(NP, 'toPrecision', function (p) {
-    var x = Number(this);
-    if (p === undefined || !isFinite(x)) return String(x);
-    p = Math.trunc(p);
+    var x = Number.prototype.valueOf.call(this);
+    if (p === undefined) return String(x);
+    p = +p; p = p !== p ? 0 : Math.trunc(p);
+    if (!isFinite(x)) return String(x);
     if (p < 1 || p > 100) throw new RangeError('toPrecision() argument must be between 1 and 100');
     if (x === 0) return p > 1 ? '0.' + '0'.repeat(p - 1) : '0';
     var m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(x.toExponential(p - 1));
