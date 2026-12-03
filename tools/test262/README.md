@@ -42,3 +42,11 @@ Flaky tolerance: `compare.py` re-runs every would-be regression once and drops t
 `.github/workflows/test262.yml`: label `thaw-js-measure` or manual dispatch; one build job, one matrix job per shard,
 a failing shard fails the `ratchet` aggregate job (the required check), details in the job summary. To bump test262, edit `TEST262_COMMIT` and regenerate
 the baseline with `--update-baseline` in the same change.
+
+## Negative tests (stricter since the honest-negative change)
+
+A negative test passes only if the engine exits non-zero, prints the expected error type, and (for `parse` / `resolution`
+phases) runs none of the test's code. Before, any non-zero exit passed, so an early error the engine does not detect
+(the script ran and threw `$DONOTEVALUATE`) counted as a pass. The totals therefore fell once, by an apparent drop, not a
+regression: pass 44302 -> 42772 (-1530; language/ -1336, built-ins/RegExp -192, annexB -2), fail 2155 -> 3684.
+The tests that fell are the real list of early errors the parser does not report.
