@@ -4654,11 +4654,11 @@ fn call_handle_graph(handle: u64, args_json: *const c_char, with_this: bool) -> 
                 Value::Undefined
             };
             let result = it.call(&f, &this, &args).map_err(|c| classify(it, c))?;
-            let result = awaited(it, result)?;
+            let result = awaited_held(it, result)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
-                live_functions: false,
+                live_functions: true,
                 copy_root: false,
                 receiver: None,
                 nodes: Vec::new(),
@@ -4785,11 +4785,11 @@ pub extern "C" fn thaw_tjs_call_handle_value_graph_result(
             let result = it
                 .call(&f, &Value::Undefined, &[argument])
                 .map_err(|c| classify(it, c))?;
-            let result = awaited(it, result)?;
+            let result = awaited_held(it, result)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
-                live_functions: false,
+                live_functions: true,
                 copy_root: false,
                 receiver: None,
                 nodes: Vec::new(),
