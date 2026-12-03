@@ -59,14 +59,7 @@ def lim():
 
 
 def run(p, eng, tmp):
-    r = run_once(p, eng, tmp)
-    # a module test occasionally exits 0 with no output (an unexplained host race, ~0.5% of runs): retry before failing
-    if r['status'] != 'pass' and 'module' in meta(open(p, encoding='utf-8').read())[1]:
-        for _ in range(2):
-            r = run_once(p, eng, tmp)
-            if r['status'] == 'pass':
-                break
-    return r
+    return run_once(p, eng, tmp)
 
 
 def run_once(p, eng, tmp):
