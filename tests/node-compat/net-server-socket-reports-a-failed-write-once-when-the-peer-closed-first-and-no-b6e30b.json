@@ -1,0 +1,5 @@
+{
+  "name": "net server socket reports a failed write once when the peer closed first and no data listener is attached",
+  "expect": "matched",
+  "source": "import * as net from 'node:net';\nimport * as assert from 'node:assert';\nfunction main(): void {\n  const buf = Buffer.alloc(10 * 1024 * 1024, 0x62);\n  const errs: any[] = [];\n  let clientSocket: any;\n  let serverSocket: any;\n  const ready = () => {\n    if (clientSocket && serverSocket) {\n      clientSocket.destroy();\n      serverSocket.write(buf);\n    }\n  };\n  const server = net.createServer((conn: any) => {\n    conn.on('error', (err: any) => { errs.push(err); });\n    conn.on('close', () => { server.unref(); });\n    serverSocket = conn;\n    ready();\n  });\n  server.listen(0, () => {\n    const client = net.connect({ port: (server.address() as any).port });\n    client.on('connect', () => { clientSocket = client; ready(); });\n  });\n  process.on('exit', () => {\n    assert.strictEqual(errs.length, 1);\n    console.log('errors', errs.length, errs[0] instanceof Error, errs[0].code === 'EPIPE' || errs[0].code === 'ECONNRESET');\n  });\n}\n"
+}
