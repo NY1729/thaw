@@ -5616,11 +5616,18 @@ impl Interp {
         });
         let Some(lo) = first else { return };
         let key = (self.run_id, lo);
-        let names = match self.tdz_names.get(&key) {
+        // the `using` lowering's declarations take their spans from a template text: they must not share a cache entry
+        let synthetic = stmts.iter().any(|s| {
+            matches!(s, a::Stmt::Decl(a::Decl::Var(v))
+                if matches!(v.decls.first().map(|d| &d.name), Some(a::Pat::Ident(i)) if i.id.sym.starts_with("__thaw_us_")))
+        });
+        let names = match self.tdz_names.get(&key).filter(|_| !synthetic) {
             Some(n) => n.clone(),
             None => {
                 let n: Rc<[Rc<str>]> = lexical_names(stmts).into();
-                self.tdz_names.insert(key, n.clone());
+                if !synthetic {
+                    self.tdz_names.insert(key, n.clone());
+                }
                 n
             }
         };
