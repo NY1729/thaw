@@ -12,14 +12,14 @@ from concurrent.futures import ThreadPoolExecutor
 ROOTS = ['test/built-ins', 'test/language', 'test/annexB']  # staging and intl402 are out of scope
 TIMEOUT = 20            # seconds per engine run
 RLIMIT_AS = 2 << 30     # address-space cap per engine run
-SKIP = {'Temporal', 'ShadowRealm', 'Intl', 'cross-realm', 'IsHTMLDDA', 'tail-call-optimization',
+SKIP = {'Temporal', 'ShadowRealm', 'Intl', 'IsHTMLDDA', 'tail-call-optimization',
         'async-iteration-x', 'host-gc-required', 'error-stack-accessor',
         'Intl.DurationFormat'}
 # Temporal runs for test/built-ins/Temporal (every type is implemented); paths listed in SKIP_TEMPORAL are skipped
 SKIP_TEMPORAL = ()
-SKIP_SRC = ['createRealm', 'IsHTMLDDA']
+SKIP_SRC = ['IsHTMLDDA']
 PRE = ("var print=console.log;var $262={global:globalThis,gc:function(){},evalScript:function(s){return __thaw_eval_script(String(s))},"
-       "detachArrayBuffer:function(b){if(!b.detached)b.transfer()},get agent(){var a=" + open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'host', 'agent.js'), encoding='utf-8').read() + ";Object.defineProperty(this,'agent',{value:a,writable:true,configurable:true});return a},createRealm:function(){throw new Error('no realm')},"
+       "detachArrayBuffer:function(b){if(!b.detached)b.transfer()},get agent(){var a=" + open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'host', 'agent.js'), encoding='utf-8').read() + ";Object.defineProperty(this,'agent',{value:a,writable:true,configurable:true});return a},createRealm:function(){var f=" + json.dumps(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'host', 'create_realm.js'), encoding='utf-8').read()) + ";var c=(0,eval)(f);$262.createRealm=c;return c.apply(this,arguments)},"
        "IsHTMLDDA:undefined,AbstractModuleSource:" + open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'host', 'abstract_module_source.js'), encoding='utf-8').read() + "};\n"
        # an unhandled rejection is not a test failure in the test262 host model (Node 22 would exit 1 on it)
        "process.on('unhandledRejection',function(){});\n")
