@@ -66,9 +66,11 @@ const LOADER_JS: &str = r#"
     meta.set(key, m);
     try {
       conv.requests.forEach(function (r, i) {
+        // resolution comes first (a host-defined failure); a source text module then has no source to give
+        var target = resolve(r[0], path);
         if (r[1] === 'source') throw new SyntaxError("The requested module '" + r[0] + "' does not provide a source phase import");
         m.phases[i] = r[1];
-        m.deps[i] = prepare(resolve(r[0], path), attrType(r[2], SyntaxError));
+        m.deps[i] = prepare(target, attrType(r[2], SyntaxError));
       });
     } catch (err) { meta.delete(key); throw err; }
     return m;
@@ -348,8 +350,9 @@ const LOADER_JS: &str = r#"
     return new Prom(function (res, rej) {
       thenOf.call(boot.resolve(undefined), function () {
         try {
+          var target = resolve(s, referrer || __thaw_module_referrer());
           if (phase === 'source') throw new SyntaxError("The requested module '" + s + "' does not provide a source phase import");
-          var m = prepare(resolve(s, referrer || __thaw_module_referrer()), type);
+          var m = prepare(target, type);
           link(m);
           if (phase === 'defer') {
             var waits = gatherAsync(m, [], []), left = waits.length, done = function () {

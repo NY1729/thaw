@@ -1971,7 +1971,6 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     var length = intTA(ta, 'notify', true, false);
     var k = atomicIndex(length, i);
     var c = count === undefined ? Infinity : Math.max(toIntOrInf(count), 0);
-    revalidate(ta, 'notify');
     if (!isShared(ta)) return 0;
     return __thaw_atomics_notify(ta, k, c);
   });
