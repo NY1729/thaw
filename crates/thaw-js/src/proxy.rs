@@ -398,6 +398,11 @@ impl Interp {
             return Ok(Value::Undefined);
         };
         if !trap.is_callable() {
+            if let Value::Object(t) = &target {
+                if matches!(&*t.kind.borrow(), Kind::Proxy(_)) {
+                    return self.proxy_gopd(t, key);
+                }
+            }
             let object = self
                 .lookup(&self.global.clone(), "Object")
                 .unwrap_or(Value::Undefined);
@@ -470,6 +475,9 @@ impl Interp {
             let Value::Object(t) = &target else {
                 return Ok(false);
             };
+            if matches!(&*t.kind.borrow(), Kind::Proxy(_)) {
+                return self.proxy_define(t, key, desc);
+            }
             return crate::reflect::define(self, t, key, desc);
         }
         let k = self.key_value(key);
@@ -741,6 +749,10 @@ impl Interp {
         };
         if !trap.is_callable() {
             if let Value::Object(t) = &target {
+                // a Proxy target answers through its own handler
+                if matches!(&*t.kind.borrow(), Kind::Proxy(_)) {
+                    return self.proxy_delete(t, key);
+                }
                 return Ok(Some(crate::reflect::delete_own(self, t, key)?));
             }
             return Ok(Some(true));

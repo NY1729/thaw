@@ -3520,6 +3520,21 @@ impl Interp {
                 return self.set_array_entry(o, i, e, value, strict);
             }
         }
+        // an absent element of an array whose prototype is a Proxy: the write reaches the proxy's `set` trap
+        if let Some(i) = array_index(key) {
+            let proxy_proto = o
+                .proto
+                .borrow()
+                .clone()
+                .filter(|p| matches!(&*p.kind.borrow(), Kind::Proxy(_)));
+            if let Some(p) = proxy_proto {
+                let absent = matches!(&*o.kind.borrow(), Kind::Array(items) if array_elem(o, items, i).is_none());
+                if absent {
+                    self.proxy_set_chain(&p, key, &value, target, strict)?;
+                    return Ok(());
+                }
+            }
+        }
         // set when a new array length is not a uint32 (a RangeError below)
         let mut bad_len = false;
         let refused = {
@@ -5626,11 +5641,18 @@ impl Interp {
         });
         let Some(lo) = first else { return };
         let key = (self.run_id, lo);
-        let names = match self.tdz_names.get(&key) {
+        // the `using` lowering's declarations take their spans from a template text: they must not share a cache entry
+        let synthetic = stmts.iter().any(|s| {
+            matches!(s, a::Stmt::Decl(a::Decl::Var(v))
+                if matches!(v.decls.first().map(|d| &d.name), Some(a::Pat::Ident(i)) if i.id.sym.starts_with("__thaw_us_")))
+        });
+        let names = match self.tdz_names.get(&key).filter(|_| !synthetic) {
             Some(n) => n.clone(),
             None => {
                 let n: Rc<[Rc<str>]> = lexical_names(stmts).into();
-                self.tdz_names.insert(key, n.clone());
+                if !synthetic {
+                    self.tdz_names.insert(key, n.clone());
+                }
                 n
             }
         };
@@ -6612,9 +6634,15 @@ impl Interp {
                     self.require_object_coercible(&obj)?;
                     if let Value::Object(o) = obj {
                         let deleted = crate::reflect::delete_own(self, &o, &key)?;
-                        // a proxy's refused delete has its own message (a ceiling): not reported here
-                        if !deleted && !matches!(&*o.kind.borrow(), Kind::Proxy(_)) {
-                            self.refuse_delete(scope.strict.get(), &o, &key)?;
+                        if !deleted {
+                            if !matches!(&*o.kind.borrow(), Kind::Proxy(_)) {
+                                self.refuse_delete(scope.strict.get(), &o, &key)?;
+                            } else if scope.strict.get() {
+                                return self.throw_error(
+                                    "TypeError",
+                                    &format!("'deleteProperty' on proxy: trap returned falsish for property '{}'", &*key),
+                                );
+                            }
                         }
                         return Ok(Value::Bool(deleted));
                     }
@@ -7239,14 +7267,23 @@ impl Interp {
     pub(crate) fn set_index(&mut self, obj: &Value, i: usize, value: Value, strict: bool) -> R<()> {
         if let Value::Object(o) = obj {
             if !o.frozen.get() && o.ext.get() == 0 && !o.len_ro.get() {
+                // an absent element of an array under a Proxy prototype is written through its `set` trap
+                let proxy_proto = o
+                    .proto
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| matches!(&*p.kind.borrow(), Kind::Proxy(_)));
                 if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
                     // a hole may be a side-table element (an accessor): the generic path decides
-                    if i < items.len() && (!o.is_exotic() || !matches!(items[i], Value::Hole)) {
+                    if i < items.len()
+                        && (!o.is_exotic() || !matches!(items[i], Value::Hole))
+                        && (!proxy_proto || !matches!(items[i], Value::Hole))
+                    {
                         items[i] = value;
                         return Ok(());
                     }
                     // an exotic array takes its appends through `set_impl` (its tail may hold sparse entries)
-                    if i == items.len() && !o.is_exotic() {
+                    if i == items.len() && !o.is_exotic() && !proxy_proto {
                         let cap = items.capacity();
                         items.push(value);
                         grow_slots(o, std::mem::size_of::<Value>(), cap, items.capacity());
