@@ -16,6 +16,9 @@ SKIP = {'Atomics.waitAsync', 'resizable-arraybuffer', 'Temporal', 'ShadowRealm',
         'agent', 'SharedArrayBuffer', 'Atomics', 'tail-call-optimization', 'FinalizationRegistry', 'WeakRef',
         'async-iteration-x', 'host-gc-required', 'import-attributes', 'source-phase-imports', 'json-modules',
         'Intl.DurationFormat'}
+# Temporal: the types not implemented yet (PlainYearMonth, PlainMonthDay, ZonedDateTime) and the namespace-shape tests that list every type
+SKIP_TEMPORAL = ('test/built-ins/Temporal/PlainYearMonth/', 'test/built-ins/Temporal/PlainMonthDay/', 'test/built-ins/Temporal/ZonedDateTime/',
+                 'test/built-ins/Temporal/getOwnPropertyNames.js', 'test/built-ins/Temporal/keys.js', 'test/built-ins/Temporal/prop-desc.js')
 SKIP_SRC = ['$262.agent', 'createRealm', 'IsHTMLDDA']
 PRE = ("var print=console.log;var $262={global:globalThis,gc:function(){},evalScript:function(s){return __thaw_eval_script(String(s))},"
        "detachArrayBuffer:function(b){if(!b.detached)b.transfer()},agent:{},createRealm:function(){throw new Error('no realm')},"
@@ -61,8 +64,9 @@ def run(p, eng, tmp):
     rel = os.path.relpath(p, T)
     if 'module' in fl:
         return dict(path=rel, status='skip', message='skip:module')
+    temporal_runs = rel.startswith('test/built-ins/Temporal/') and not rel.startswith(SKIP_TEMPORAL)
     for f in ft:
-        if f in SKIP:
+        if f in SKIP and not (f == 'Temporal' and temporal_runs):
             return dict(path=rel, status='skip', message='skip:feature:' + f)
     for s in SKIP_SRC:
         if s in src:
