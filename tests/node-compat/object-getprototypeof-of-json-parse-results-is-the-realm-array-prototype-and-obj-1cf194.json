@@ -1,0 +1,5 @@
+{
+  "name": "Object.getPrototypeOf of JSON.parse results is the realm Array.prototype and Object.prototype",
+  "expect": "matched",
+  "source": "import util from 'node:util';\nfunction main(): void {\n  const a: any = JSON.parse('[\"callback1\"]');\n  console.log(Object.getPrototypeOf(a) === Array.prototype, a instanceof Array, a.constructor === Array);\n  console.log(util.isDeepStrictEqual(['callback1'], a), util.isDeepStrictEqual([{ k: [1] }], JSON.parse('[{\"k\":[1]}]')));\n  const o: any = JSON.parse('{\"a\":1}');\n  console.log(Object.getPrototypeOf(o) === Object.prototype, util.isDeepStrictEqual({ a: 1 }, o));\n  const n: any = Object.create(null);\n  console.log(Object.getPrototypeOf(n));\n  const base: any = { x: 1 };\n  const c: any = Object.create(base);\n  console.log(Object.getPrototypeOf(c) === base);\n  console.log(Object.getPrototypeOf(Object.getPrototypeOf(a)) === Object.prototype);\n}\n"
+}

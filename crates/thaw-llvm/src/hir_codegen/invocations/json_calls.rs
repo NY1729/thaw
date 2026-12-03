@@ -115,6 +115,10 @@ impl<'ctx> HirCompiler<'ctx> {
                 let json = self.compile_expr(json)?;
                 return self.compile_json_as_bigint(json);
             }
+            "__thaw_json_prototype_unrecorded" => {
+                return self.compile_single_arg_call(
+                    "thaw_json_prototype_unrecorded", args, "JSON prototype probe");
+            }
             "__thaw_json_borrowed_handle_id" => {
                 return self.compile_single_arg_call(
                     "thaw_json_borrowed_handle_id", args, "borrowed JSON handle");
