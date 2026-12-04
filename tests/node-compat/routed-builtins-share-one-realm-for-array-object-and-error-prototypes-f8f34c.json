@@ -1,0 +1,5 @@
+{
+  "name": "routed builtins share one realm for Array, Object and Error prototypes",
+  "expect": "matched",
+  "source": "import * as qs from 'node:querystring'; import * as os from 'node:os'; import * as path from 'node:path'; import * as util from 'node:util'; function main(): void { const a: any = qs.parse('a=1&a=2').a; const b: any = os.cpus(); const o1: any = path.parse('/a/b.c'); const o2: any = util.inspect.defaultOptions; let e1: any = null; let e2: any = null; try { (util as any).promisify(1); } catch (e) { e1 = e; } try { (path as any).basename(1); } catch (e) { e2 = e; } const p = (x: any) => Object.getPrototypeOf(x); console.log(JSON.stringify([p(a) === p(b), p(a) === p([]) , p(o1) === p(o2), p(e1) === p(e2), e1 instanceof TypeError, e2 instanceof TypeError, a instanceof Array, b instanceof Array])); }"
+}
