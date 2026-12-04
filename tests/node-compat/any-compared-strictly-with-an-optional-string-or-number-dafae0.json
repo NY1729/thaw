@@ -1,0 +1,5 @@
+{
+  "name": "any compared strictly with an optional string or number",
+  "expect": "matched",
+  "source": "function main(): void {\n  const s: any = 'a';\n  const n: any = 3;\n  const u: any = undefined;\n  const z: any = null;\n  const os: string | undefined = 'a' as string | undefined;\n  const ou: string | undefined = undefined as string | undefined;\n  const on: number | undefined = 3 as number | undefined;\n  console.log(s === os, s !== os, s === ou, s !== ou);\n  console.log(u === ou, u !== ou, u === os, z === ou, z === os);\n  console.log(n === on, n !== on, n === os, s === on);\n  const w: any = { f(): string { return 'a'; } };\n  console.log(w.f() === os, os === w.f(), w.f() !== ou);\n}\n"
+}
