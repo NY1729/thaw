@@ -1,0 +1,5 @@
+{
+  "name": "well-known symbol reads and in checks on an any-typed live handle",
+  "expect": "matched",
+  "source": "function main(): void {\n  const sp = new URLSearchParams('a=1&b=2');\n  const keys: any = sp.keys();\n  console.log(typeof keys[Symbol.iterator], typeof keys[Symbol.iterator]().next);\n  console.log(Symbol.iterator in keys, Symbol.asyncIterator in keys);\n  const t: any = sp;\n  console.log(t[Symbol.toStringTag], Symbol.toStringTag in t, typeof t[Symbol.toPrimitive]);\n  const f: any = Function.prototype;\n  console.log(typeof f[Symbol.hasInstance]);\n  const A: any = Array;\n  console.log(A[Symbol.species] === Array);\n}\n"
+}

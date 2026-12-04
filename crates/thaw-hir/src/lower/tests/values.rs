@@ -4329,6 +4329,47 @@ fn object_prototype_to_string_of_json_value_reads_runtime_tag() {
     );
 }
 
+/// A live `URL` handle is a JsValue: its `Object.prototype.toString` tag is read from the realm, and
+/// `x[Symbol.toStringTag]` on an `any` value is a runtime read, not a compile-time `undefined`.
+#[test]
+fn live_handle_tags_are_read_at_runtime() {
+    let program = lower(
+        r#"
+            function main(): void {
+                const u = new URL("http://example.org/");
+                console.log(Object.prototype.toString.call(u));
+                const v: any = u;
+                console.log(v[Symbol.toStringTag]);
+            }
+        "#,
+    );
+    let source = format!("{:?}", program.functions);
+    assert!(source.contains("__thaw_json_object_tag"), "{source}");
+    assert!(source.contains("getDynamicProperty") && source.contains("@@toStringTag"), "{source}");
+}
+
+/// `buf[name](..)` with a run-time name on a byte buffer (typed or `any`) is a live call on a handle lifted from
+/// the buffer's view (`retainDynamicJson`), not a call on a borrowed handle that a plain value does not have.
+#[test]
+fn computed_name_call_on_a_buffer_lifts_it_to_a_live_receiver() {
+    for receiver in ["const b = Buffer.from('ab');", "const b: any = Buffer.from('ab');"] {
+        let program = lower(&format!(
+            r#"
+            function main(): void {{
+                {receiver}
+                const names = ['toString'];
+                console.log(b[names[0]]('hex'));
+            }}
+        "#
+        ));
+        let source = format!("{:?}", program.functions);
+        assert!(
+            source.contains("retainDynamicJson") && source.contains("__thaw_json_borrowed_handle_id"),
+            "{receiver}\n{source}"
+        );
+    }
+}
+
 /// A void call handed to a dynamic (`any`/`unknown`/JsValue) slot evaluates the call and
 /// yields the dynamic `undefined`, in every slot `coerce_to_declared` serves: return,
 /// `const` annotation, argument and expression-bodied arrow.
