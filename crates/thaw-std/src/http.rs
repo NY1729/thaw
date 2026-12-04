@@ -697,6 +697,8 @@ struct IncomingMessage {
     aborted: u64,
     /// `request.socket`: the connection's socket object.
     socket: *const NativeSocket,
+    /// `request.resume()` -- returns the request itself.
+    resume: *const NativeClosure,
 }
 
 #[repr(C)]
