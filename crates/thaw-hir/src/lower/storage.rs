@@ -302,7 +302,7 @@ struct StorageCall {
     arguments: Vec<(Span, bool)>,
     result: Span,
     source_function: Option<(u32, u32)>,
-    /// A method call on a native record: the record's own methods never run the callbacks stored beside it.
+    /// A method call on a native record: its result is the record's own, never a stored callback's result.
     native_receiver: bool,
 }
 type StorageAlias = (Span, Vec<Symbol>, Box<TsType>);
@@ -683,10 +683,10 @@ impl StorageGraph {
                         if let Some(class) = self.native_results.get(&node) {
                             links.push((storage_key(self.calls[index].result), storage_key(*class)));
                         }
-                        if let Some(callable) = self.callables.get(&node).filter(|_| !self.calls[index].native_receiver) {
+                        if let Some(callable) = self.callables.get(&node) {
                             connected_calls.insert(index);
                             let call = &self.calls[index];
-                            links.push((storage_key(call.result), callable.result));
+                            if !call.native_receiver { links.push((storage_key(call.result), callable.result)); }
                             let mut spread_seen = false;
                             for (position, &(actual, spread)) in call.arguments.iter().enumerate() {
                                 if spread || spread_seen {
@@ -728,9 +728,9 @@ impl StorageGraph {
                     if let Some(class) = self.native_results.get(&node) {
                         if native_connected.insert((index, node)) { links.push((storage_key(call.result), storage_key(*class))); }
                     }
-                    if let Some(callable) = self.callables.get(&node).filter(|_| !call.native_receiver) {
+                    if let Some(callable) = self.callables.get(&node) {
                         if connected.insert((index, node)) {
-                            links.push((storage_key(call.result), callable.result));
+                            if !call.native_receiver { links.push((storage_key(call.result), callable.result)); }
                             let mut spread_seen = false;
                             for (position, &(actual, spread)) in call.arguments.iter().enumerate() {
                                 if spread || spread_seen {
