@@ -1,0 +1,5 @@
+{
+  "name": "deepStrictEqual of a node:http header array and error against literals",
+  "expect": "matched",
+  "source": "import { spawn } from 'node:child_process'; import { get } from 'node:http'; import assert from 'node:assert'; function main(): void { const child = spawn('node', ['-e', \"const s=require('http').createServer((_q,r)=>{r.setHeader('set-cookie',['a=1','b=2']);r.end('ok')});s.listen(0,'127.0.0.1',()=>console.log(s.address().port))\"]); let started: boolean = false; child.stdout.on('data', (chunk) => { if (started) return; started = true; const port: string = String(chunk).trim(); get('http://127.0.0.1:' + port, (response) => { const sc: any = response.headers['set-cookie']; assert.deepStrictEqual(sc, ['a=1', 'b=2']); console.log(sc instanceof Array, Array.isArray(sc), Object.getPrototypeOf(sc) === Array.prototype); response.resume(); response.on('end', () => child.kill()); }); }); }"
+}
