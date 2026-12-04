@@ -2023,6 +2023,71 @@ impl<'a> FnLowerer<'a> {
                     } else {
                         HirExpr::Lit(HirLit::F64(0.0))
                     };
+                    // A dynamic (`any`/JsValue) needle against a native primitive array: walk the
+                    // elements with real Strict Equality instead of the type-mismatch `false`.
+                    if matches!(needle_type, HirType::Json | HirType::JsValue)
+                        && matches!(element.as_ref(), HirType::Str | HirType::F64 | HirType::Bool)
+                    {
+                        let method = property.sym.to_string();
+                        let names = (0..4).map(|offset| format!("__thaw_dyn_search_{}_{offset}", self.next_binding))
+                            .collect::<Vec<_>>();
+                        self.next_binding += 1;
+                        let [array, needle_name, index, length] = [&names[0], &names[1], &names[2], &names[3]];
+                        for (name, ty) in [
+                            (array, receiver_type.clone()), (needle_name, needle_type.clone()),
+                            (index, HirType::F64), (length, HirType::F64),
+                        ] {
+                            self.scope.insert(name.clone(), ty);
+                        }
+                        let var = |name: &String| HirExpr::Var(name.clone());
+                        let number = |value: f64| HirExpr::Lit(HirLit::F64(value));
+                        let bin = |op: BinOp, l: HirExpr, r: HirExpr| HirExpr::BinOp(op, Box::new(l), Box::new(r));
+                        let last = method == "lastIndexOf";
+                        let from_name = format!("__thaw_dyn_search_from_{}", self.next_binding);
+                        self.next_binding += 1;
+                        self.scope.insert(from_name.clone(), HirType::F64);
+                        let negative = bin(BinOp::Lt, var(&from_name), number(0.0));
+                        let relative = bin(BinOp::Add, var(length), var(&from_name));
+                        let start = if last {
+                            let clamped = HirExpr::Conditional(
+                                Box::new(bin(BinOp::Gt, var(&from_name), bin(BinOp::Sub, var(length), number(1.0)))),
+                                Box::new(bin(BinOp::Sub, var(length), number(1.0))),
+                                Box::new(var(&from_name)), HirType::F64);
+                            HirExpr::Conditional(Box::new(negative), Box::new(relative), Box::new(clamped), HirType::F64)
+                        } else {
+                            let floor = HirExpr::Conditional(
+                                Box::new(bin(BinOp::Lt, relative.clone(), number(0.0))),
+                                Box::new(number(0.0)), Box::new(relative), HirType::F64);
+                            HirExpr::Conditional(Box::new(negative), Box::new(floor), Box::new(var(&from_name)), HirType::F64)
+                        };
+                        let element_value = HirExpr::TypedIndex(
+                            Box::new(var(array)), Box::new(var(index)), element.as_ref().clone());
+                        let matches = self.lower_strict_equality(element_value, var(needle_name))?;
+                        let (found, missing) = if method == "includes" {
+                            (HirExpr::Lit(HirLit::Bool(true)), HirExpr::Lit(HirLit::Bool(false)))
+                        } else {
+                            (var(index), number(-1.0))
+                        };
+                        let (condition, step) = if last {
+                            (bin(BinOp::GtEq, var(index), number(0.0)), BinOp::Sub)
+                        } else {
+                            (bin(BinOp::Lt, var(index), var(length)), BinOp::Add)
+                        };
+                        let result = HirExpr::Block(vec![
+                            HirStmt::Let(length.clone(), HirType::F64, HirExpr::ArrayLen(Box::new(var(array)))),
+                            HirStmt::Let(index.clone(), HirType::F64, start),
+                            HirStmt::While(condition, vec![
+                                HirStmt::If(matches, vec![HirStmt::Return(Some(found))], Vec::new()),
+                                HirStmt::Expr(HirExpr::Assign(index.clone(), Box::new(bin(step, var(index), number(1.0))))),
+                            ]),
+                            HirStmt::Return(Some(missing)),
+                        ]);
+                        let mut bindings = vec![(array.clone(), receiver_type, receiver)];
+                        bindings.extend(spread_bindings);
+                        bindings.push((needle_name.clone(), needle_type, needle));
+                        bindings.push((from_name, HirType::F64, from_index));
+                        return self.wrap_call_argument_bindings(result, &bindings);
+                    }
                     if *element == HirType::Json {
                         // A `Json` (`any`-typed) element can hold any
                         // primitive shape, so a plain-typed needle

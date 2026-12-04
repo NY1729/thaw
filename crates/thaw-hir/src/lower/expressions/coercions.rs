@@ -2336,6 +2336,15 @@ impl<'a> FnLowerer<'a> {
             // One native layout seen at two unrolling depths (a Recursive-typed receiver's method
             // result): the same allocation compares by pointer, not through a function-field walk.
             HirExpr::BinOp(BinOp::EqEqEq, Box::new(left.clone()), Box::new(right.clone()))
+        } else if lhs_type == HirType::JsValue
+            && matches!(&rhs_type, HirType::Optional(p) if matches!(p.as_ref(), HirType::Str | HirType::F64 | HirType::Bool))
+        {
+            // A dynamic value against an optional scalar compares by value, not as a function identity.
+            self.strict_handle_vs_native(left, right, &rhs_type)?
+        } else if rhs_type == HirType::JsValue
+            && matches!(&lhs_type, HirType::Optional(p) if matches!(p.as_ref(), HirType::Str | HirType::F64 | HirType::Bool))
+        {
+            self.strict_handle_vs_native(right, left, &lhs_type)?
         } else if tagged_function_pair {
             self.function_present_pair(left.clone(), &lhs_type, right.clone(), &rhs_type, true)?
         } else if let Some(result) =
@@ -2773,6 +2782,20 @@ impl<'a> FnLowerer<'a> {
         native: HirExpr,
         ty: &HirType,
     ) -> Result<HirExpr, String> {
+        // A dynamic value against `T | undefined`: absent compares as `undefined`, present as the payload.
+        if let HirType::Optional(payload) = ty {
+            let present = self.strict_handle_vs_native(
+                handle.clone(),
+                HirExpr::OptionalValue(Box::new(native.clone()), payload.as_ref().clone()),
+                payload,
+            )?;
+            let absent = self.lower_strict_equality(handle, HirExpr::Lit(HirLit::Undefined))?;
+            return Ok(Self::strict_if(
+                HirExpr::OptionalIsNone(Box::new(native), payload.as_ref().clone()),
+                absent,
+                present,
+            ));
+        }
         let (helper, json) = match ty {
             HirType::F64 => {
                 let text = self.coerce_primitive_to_string(native)?;
