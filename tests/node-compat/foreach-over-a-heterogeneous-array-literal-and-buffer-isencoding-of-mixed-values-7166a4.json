@@ -1,0 +1,5 @@
+{
+  "name": "forEach over a heterogeneous array literal and Buffer.isEncoding of mixed values",
+  "expect": "matched",
+  "source": "function main(): void {\n  ['utf9', 1].forEach((v) => { console.log(typeof v, String(v)); });\n  ['hex', false, NaN, {}, 1, 'UTF-8'].forEach((enc) => {\n    console.log(Buffer.isEncoding(enc as any));\n  });\n  [Buffer.isEncoding('base64'), Buffer.isEncoding('nope')].forEach((r) => console.log(r));\n}\n"
+}
