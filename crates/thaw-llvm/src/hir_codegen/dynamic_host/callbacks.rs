@@ -1819,7 +1819,8 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map_err(|error| error.to_string())?;
             }
         }
-        // A `JsValue` result is an owned handle (returns retain borrowed reads); the encoder holds its own lease.
+        // A `JsValue` result is an owned handle (returns retain borrowed reads); only the graph encoder takes its own
+        // lease (the text lane's marker carries the reference itself).
         if *ret == HirType::JsValue {
             if let Some(result_handle) = call_result.filter(|value| value.is_int_value()) {
                 self.builder
