@@ -316,7 +316,7 @@ pub(crate) fn object_prototype_to_string(it: &mut Interp, this: &Value) -> R<Val
     let subject = match this {
         Value::Undefined | Value::Hole => return Ok(Value::str("[object Undefined]")),
         Value::Null => return Ok(Value::str("[object Null]")),
-        Value::Object(_) => this.clone(),
+        Value::Object(_) if !crate::is_symbol_object(this) => this.clone(),
         p => Value::Object(it.box_primitive(p.clone())),
     };
     // builtinTag: only Array, Function, Error, Boolean, Number, String, Date and RegExp name themselves;
@@ -2076,10 +2076,12 @@ impl Interp {
         // ----- Object -----
         let object = self.native(|it, _, args| {
             Ok(match arg(args, 0) {
-                v @ Value::Object(_) => v,
-                v @ (Value::Number(_) | Value::Str(_) | Value::Bool(_) | Value::BigInt(_)) => {
-                    Value::Object(it.box_primitive(v))
-                }
+                v @ Value::Object(_) if !crate::is_symbol_object(&v) => v,
+                v @ (Value::Number(_)
+                | Value::Str(_)
+                | Value::Bool(_)
+                | Value::BigInt(_)
+                | Value::Object(_)) => Value::Object(it.box_primitive(v)),
                 _ => Value::Object(it.plain()),
             })
         });
@@ -2614,7 +2616,7 @@ impl Interp {
         self.set_native(&op, "valueOf", |it, this, _| {
             it.require_object_coercible(this)?;
             Ok(match this {
-                Value::Object(_) => this.clone(),
+                Value::Object(_) if !crate::is_symbol_object(this) => this.clone(),
                 p => Value::Object(it.box_primitive(p.clone())),
             })
         });
@@ -2888,7 +2890,7 @@ impl Interp {
                     a
                 } else {
                     let obj = match &src {
-                        Value::Object(_) => src.clone(),
+                        Value::Object(_) if !crate::is_symbol_object(&src) => src.clone(),
                         p => Value::Object(it.box_primitive(p.clone())),
                     };
                     let n = it.get(&obj, "length")?;
@@ -4360,7 +4362,7 @@ impl Interp {
                     "TypeError",
                     &format!("Array.prototype.{method} called on null or undefined"),
                 ),
-                Value::Object(_) => Ok(this.clone()),
+                Value::Object(_) if !crate::is_symbol_object(this) => Ok(this.clone()),
                 p => Ok(Value::Object(it.box_primitive(p.clone()))),
             }
         }
@@ -4643,7 +4645,7 @@ fn chain_has_index(it: &mut Interp) -> bool {
 
 fn generic_array_search(it: &mut Interp, this: &Value, args: &[Value], mode: u8) -> R<Value> {
     let o = match this {
-        Value::Object(_) => this.clone(),
+        Value::Object(_) if !crate::is_symbol_object(this) => this.clone(),
         p => Value::Object(it.box_primitive(p.clone())),
     };
     let l = it.get(&o, "length")?;
@@ -4727,7 +4729,7 @@ fn generic_array_search(it: &mut Interp, this: &Value, args: &[Value], mode: u8)
 /// spec steps with Get/Set/HasProperty/DeletePropertyOrThrow, every write strict.
 fn generic_array_mutator(it: &mut Interp, this: &Value, args: &[Value], which: &str) -> R<Value> {
     let o = match this {
-        Value::Object(_) => this.clone(),
+        Value::Object(_) if !crate::is_symbol_object(this) => this.clone(),
         Value::Undefined | Value::Null => {
             return it.throw_error(
                 "TypeError",
@@ -4840,7 +4842,7 @@ fn generic_array_reverse_splice(
     splice: bool,
 ) -> R<Value> {
     let o = match this {
-        Value::Object(_) => this.clone(),
+        Value::Object(_) if !crate::is_symbol_object(this) => this.clone(),
         Value::Undefined | Value::Null => {
             return it.throw_error(
                 "TypeError",
@@ -5006,7 +5008,7 @@ fn generic_concat(
 ) -> R<Value> {
     const MAX: f64 = 9007199254740991.0;
     let o = match this {
-        Value::Object(_) => this.clone(),
+        Value::Object(_) if !crate::is_symbol_object(this) => this.clone(),
         p => Value::Object(it.box_primitive(p.clone())),
     };
     let species = match ctor {
@@ -5793,7 +5795,7 @@ fn index_search(items: &[Value], last: bool, needle: &Value, from: Option<f64>) 
 
 fn it_object(it: &mut Interp, this: &Value) -> Value {
     match this {
-        Value::Object(_) => this.clone(),
+        Value::Object(_) if !crate::is_symbol_object(this) => this.clone(),
         p => Value::Object(it.box_primitive(p.clone())),
     }
 }
