@@ -172,6 +172,7 @@ impl Interp {
                 handler: RefCell::new(Value::Object(handler)),
                 callable: false,
                 env_view: true,
+                exotic: false,
             })),
         ))
     }

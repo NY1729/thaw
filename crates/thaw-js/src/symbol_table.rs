@@ -76,6 +76,17 @@ pub(crate) fn by_id(id: u64) -> Option<Obj> {
         .flatten()
 }
 
+/// This thread's id table, moved out at a coroutine hand-off (`host::park_host_tls`) so the thread taking control resolves
+/// a symbol key (`@@sym:<id>`) to its symbol, as the giving thread did.
+pub(crate) fn take_by_id() -> HashMap<u64, Obj> {
+    BY_ID.with(|m| std::mem::take(&mut *m.borrow_mut()))
+}
+
+/// Puts back a table from `take_by_id`; the table it replaces is empty.
+pub(crate) fn restore_by_id(table: HashMap<u64, Obj>) {
+    drop(BY_ID.with(|m| m.replace(table)));
+}
+
 /// The well-known symbols in `WELL_KNOWN_NAMES` order, made on first call with `proto` as their prototype.
 pub(crate) fn well_known(proto: &Obj) -> Vec<Obj> {
     WELL_KNOWN.with(|w| {

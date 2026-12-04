@@ -34,6 +34,22 @@ pub fn has_super_call(module: &Module) -> bool {
     f.0
 }
 
+/// Whether `module` mentions `import.meta` anywhere (an early error unless the goal symbol is Module).
+pub fn has_import_meta(module: &Module) -> bool {
+    struct Find(bool);
+    impl swc_ecma_visit::Visit for Find {
+        fn visit_meta_prop_expr(&mut self, m: &swc_ecma_ast::MetaPropExpr) {
+            if matches!(m.kind, swc_ecma_ast::MetaPropKind::ImportMeta) {
+                self.0 = true;
+            }
+        }
+    }
+    use swc_ecma_visit::VisitWith;
+    let mut f = Find(false);
+    module.visit_with(&mut f);
+    f.0
+}
+
 struct Lower {
     next: usize,
 }

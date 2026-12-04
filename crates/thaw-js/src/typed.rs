@@ -1500,6 +1500,8 @@ impl Interp {
         // Atomics over a SharedArrayBuffer (extras.rs sends only shared buffers here; the logic is atomics.rs)
         let atomic = self.native(|it, _, a| crate::atomics::atomic(it, a));
         g.declare("__thaw_atomic", atomic, true);
+        let to_bigint = self.native(|it, _, a| crate::atomics::to_bigint(it, a));
+        g.declare("__thaw_to_bigint", to_bigint, true);
         let wait = self.native(|it, _, a| crate::atomics::wait(it, a));
         g.declare("__thaw_atomics_wait", wait, true);
         let notify = self.native(|it, _, a| crate::atomics::notify(it, a));
@@ -1797,7 +1799,7 @@ const TYPED_PRELUDE: &str = r#"
   // The native getter, captured before any script can replace it; views over a detached (or shrunk, see
   // `__thaw_ta_oob`) buffer clamp to length 0 and the methods below throw V8's messages (recorded from Node 22).
   var detGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get;
-  function gone(t) { return isTA(t) && (detGet.call(t.buffer) || __thaw_ta_oob(t)); }
+  function gone(t) { if (!isTA(t)) return false; var b = t.buffer; return (!(b instanceof SharedArrayBuffer) && detGet.call(b)) || __thaw_ta_oob(t); }
   Object.defineProperty(SharedArrayBuffer.prototype, TAG, { value: 'SharedArrayBuffer', configurable: true });
   ['at', 'toString', 'keys', 'values', 'entries'].forEach(function (n) {
     if (AP[n]) def(TP, n, AP[n]);
