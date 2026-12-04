@@ -131,7 +131,7 @@ impl Interp {
         let proto = rp.clone();
         let source = self.native(move |it, this, _| match this {
             Value::Object(o) if matches!(&*o.kind.borrow(), Kind::RegExp(_)) => {
-                Ok(match find_own(o, "source") {
+                Ok(match find_own(o, "@@source") {
                     Some((Slot::Data(v), _)) => v,
                     _ => Value::str("(?:)"),
                 })

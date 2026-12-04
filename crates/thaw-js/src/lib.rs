@@ -6733,7 +6733,13 @@ impl Interp {
                             .tpl
                             .quasis
                             .iter()
-                            .map(|q| Value::str(&builtins::from_scalar(&q.raw)))
+                            .map(|q| {
+                                Value::str(
+                                    &builtins::from_scalar(&q.raw)
+                                        .replace("\r\n", "\n")
+                                        .replace('\r', "\n"),
+                                )
+                            })
                             .collect();
                         let strings = self.array(cooked);
                         if let Value::Object(o) = &strings {
