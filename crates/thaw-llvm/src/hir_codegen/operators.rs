@@ -436,6 +436,7 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "__thaw_dynamic_iterator_step_begin"
                         | "resolveDynamicValue" => return Some(HirType::JsValue),
                         "__thaw_js_await_handle" => return Some(HirType::Promise(Box::new(HirType::JsValue))),
+                        "__thaw_js_release_local" => return Some(HirType::Void),
                         "readDynamicValue"
                         | "callDynamicMethod"
                         | "__thaw_call_selected_dynamic_method"
