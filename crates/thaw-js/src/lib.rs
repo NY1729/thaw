@@ -614,9 +614,14 @@ impl PropVec {
     /// Tombstones exist exactly when a live index holds fewer keys than the vector has slots (a delete only
     /// tombstones while the index is built, and dropping the index always follows a compaction).
     fn compact(&self) {
-        let stale = match (self.index.try_borrow(), self.v.try_borrow()) {
-            (Ok(i), Ok(v)) => i.as_ref().is_some_and(|m| m.len() != v.len()),
-            _ => false,
+        // no index (every object under `INDEX_MIN` properties): nothing is tombstoned, skip the second borrow
+        let stale = match self.index.try_borrow() {
+            Ok(i) if i.is_none() => return,
+            Ok(i) => match self.v.try_borrow() {
+                Ok(v) => i.as_ref().is_some_and(|m| m.len() != v.len()),
+                Err(_) => false,
+            },
+            Err(_) => false,
         };
         if stale && TOMB.try_with(|_| ()).is_ok() {
             let t = tomb();
@@ -3605,6 +3610,24 @@ impl Interp {
         // a frozen object is not extensible, and its own properties are non-writable (checked below);
         // accessors survive a freeze, so the setter lookup still runs
         let frozen = o.frozen.get();
+        // fast path: an own writable data property of an ordinary object takes the write (no accessor, prototype
+        // holder, proxy or typed array can intervene once the receiver itself owns the data property)
+        if !frozen && self.native_errors.is_empty() && matches!(&*o.kind.borrow(), Kind::Plain) {
+            if let Some(i) = o.position(key) {
+                let old = {
+                    let mut props = o.raw_props.borrow_mut();
+                    let p = &mut props[i];
+                    if p.writable && matches!(p.slot, Slot::Data(_)) {
+                        Some(std::mem::replace(&mut p.slot, Slot::Data(value.clone())))
+                    } else {
+                        None
+                    }
+                };
+                if old.is_some() {
+                    return Ok(());
+                }
+            }
+        }
         let not_ext = frozen || o.ext.get() != 0;
         let len_ro = o.len_ro.get();
         // fast path: an existing dense data element takes the write. A non-hole dense slot never has a side-table
