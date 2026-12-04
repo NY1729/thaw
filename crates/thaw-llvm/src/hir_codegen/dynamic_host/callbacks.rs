@@ -1819,7 +1819,8 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map_err(|error| error.to_string())?;
             }
         }
-        // A `JsValue` result is an owned handle (returns retain borrowed reads); the encoder holds its own lease.
+        // A `JsValue` result is an owned handle (returns retain borrowed reads); only the graph encoder takes its own
+        // lease (the text lane's marker carries the reference itself).
         if *ret == HirType::JsValue {
             if let Some(result_handle) = call_result.filter(|value| value.is_int_value()) {
                 self.builder
@@ -2165,13 +2166,11 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|error| error.to_string())?;
         self.builder.position_at_end(fulfilled_block);
         let mut result_array = None;
-        let mut resolved_value: Option<BasicValueEnum<'ctx>> = None;
         let result_json = if *resolved == HirType::Void {
             self.drive_promise_to_completion(promise)?;
             self.compile_napi_undefined_json()?
         } else {
             let value = self.drive_promise_to_resolved_value(promise, resolved)?;
-            resolved_value = Some(value);
             let array = self
                 .builder
                 .build_call(
@@ -2228,13 +2227,6 @@ impl<'ctx> HirCompiler<'ctx> {
             .try_as_basic_value()
             .basic()
             .unwrap();
-        if let (HirType::JsValue, Some(resolved_handle)) = (resolved, resolved_value) {
-            // the async function's JsValue result is an owned handle; the encoded wire holds its own lease
-            self.builder.build_call(
-                self.module.get_function("thaw_tjs_release_handle").unwrap(),
-                &[resolved_handle.into()], "release_promise_callback_result",
-            ).map_err(|error| error.to_string())?;
-        }
         self.builder.build_call(
             self.module.get_function("thaw_json_destroy").unwrap(),
             &[result_json.into()],
