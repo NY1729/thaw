@@ -196,8 +196,25 @@ impl Interp {
         gc_registry::capture_scope(&frame);
         let proto = match self.get(f, "prototype")? {
             Value::Object(p) => Some(p),
-            _ if def.is_async => self.rt.async_generator_proto.clone(),
-            _ => self.rt.generator_proto.clone(),
+            _ => {
+                // the default is the generator prototype of the function's own realm
+                let (is_async, realm) = (def.is_async, crate::vm::function_realm(self, f)?);
+                crate::vm::with_realm(self, realm, |i| {
+                    if is_async {
+                        i.rt.async_generator_proto.clone()
+                    } else {
+                        i.rt.generator_proto.clone()
+                    }
+                })
+                .flatten()
+                .or_else(|| {
+                    if def.is_async {
+                        self.rt.async_generator_proto.clone()
+                    } else {
+                        self.rt.generator_proto.clone()
+                    }
+                })
+            }
         };
         let data = Rc::new(GenData {
             status: Cell::new(GStatus::Start),
