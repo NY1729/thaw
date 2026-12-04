@@ -35,6 +35,7 @@ fn jit_type_needs_live_json_adaptation(ty: &thaw_hir::HirType) -> bool {
         | HirType::Recursive(_)
         | HirType::Dictionary(_)
         | HirType::Bytes
+        | HirType::TypedArray(_)
         | HirType::Map(..)
         | HirType::WeakMap(..)
         | HirType::Set(_)
