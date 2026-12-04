@@ -357,6 +357,8 @@ pub struct ObjData {
     error_instance: Cell<bool>,
     /// An `arguments` object (class tag `Arguments`).
     arguments_obj: Cell<bool>,
+    /// A sloppy `arguments` object whose indices alias parameters: the hidden `@@argmap` property holds a `Kind::ArgMap`.
+    args_mapped: Cell<bool>,
     proto: RefCell<Option<Obj>>,
     kind: RefCell<Kind>,
     frozen: Cell<bool>,
@@ -373,6 +375,8 @@ pub struct ObjData {
     /// Bytes this object has charged to the heap limit (`heap_limit`); credited back when it drops.
     // ponytail: u32 (saturating) keeps ObjData one word smaller; an object past 4 GB under-credits. Widen if that matters.
     charged: Cell<u32>,
+    /// `realm_id` of the vm realm that made this native function (0: the host or unknown): see `vm::call_native_in`.
+    realm_tag: Cell<u16>,
     /// Created as a closure (`Kind::Closure`), so `mem_trace` counts it as one (kind may change later).
     closure_counted: bool,
     /// Index in the `gc_registry` object list, or `gc_registry::NONE`.
@@ -473,6 +477,7 @@ impl ObjData {
     /// The own property table with a pending lazy `prototype` materialised first.
     pub(crate) fn props(&self) -> &PropVec {
         self.force_lazy();
+        self.sync_mapped(None);
         &self.raw_props
     }
 
@@ -480,6 +485,98 @@ impl ObjData {
     pub(crate) fn force_key(&self, key: &str) {
         if key == "prototype" {
             self.force_lazy();
+        }
+        if self.args_mapped.get() {
+            self.sync_mapped(Some(key));
+        }
+    }
+
+    /// The `ArgMap` holder of a mapped arguments object.
+    fn argmap(&self) -> Option<Obj> {
+        let i = self.position_raw("@@argmap")?;
+        match &self.raw_props.v.try_borrow().ok()?[i].slot {
+            Slot::Data(Value::Object(m)) => Some(m.clone()),
+            _ => None,
+        }
+    }
+
+    /// The parameter name index `key` is mapped to, with the map's frame.
+    fn args_slot(&self, key: &str) -> Option<(Rc<Scope>, Rc<str>)> {
+        if !self.args_mapped.get() {
+            return None;
+        }
+        let i = array_index(key)?;
+        let m = self.argmap()?;
+        let Kind::ArgMap(map) = &*m.kind.borrow() else {
+            return None;
+        };
+        let name = map.names.borrow().get(i)?.clone()?;
+        Some((map.frame.clone(), name))
+    }
+
+    /// Whether index `key` still aliases its parameter.
+    pub(crate) fn args_is_mapped(&self, key: &str) -> bool {
+        self.args_slot(key).is_some()
+    }
+
+    /// The aliased parameter's current value.
+    pub(crate) fn args_param_value(&self, key: &str) -> Option<Value> {
+        let (frame, name) = self.args_slot(key)?;
+        let v = frame.vars.borrow().get(&name).map(|b| b.value.clone());
+        v
+    }
+
+    /// `[[Set]]` on a mapped index writes the parameter too.
+    pub(crate) fn args_write(&self, key: &str, v: &Value) {
+        if let Some((frame, name)) = self.args_slot(key) {
+            if let Some(b) = frame.vars.borrow_mut().get_mut(&name) {
+                b.value = v.clone();
+            }
+        }
+    }
+
+    /// Removes the alias of index `key` (delete, accessor or `writable: false` define).
+    pub(crate) fn args_unmap(&self, key: &str) {
+        let (Some(i), Some(m)) = (array_index(key), self.argmap()) else {
+            return;
+        };
+        let kind = m.kind.borrow();
+        if let Kind::ArgMap(map) = &*kind {
+            if let Some(n) = map.names.borrow_mut().get_mut(i) {
+                *n = None;
+            }
+        }
+    }
+
+    /// A parameter written since the last read shows through the property: copies the binding's current value into the
+    /// own data property of `key` (`None`: every mapped index). A frozen object no longer follows its parameters.
+    fn sync_mapped(&self, key: Option<&str>) {
+        if !self.args_mapped.get() || self.frozen.get() {
+            return;
+        }
+        let keys: Vec<String> = match key {
+            Some(k) => vec![k.to_string()],
+            None => {
+                let Some(m) = self.argmap() else { return };
+                let Kind::ArgMap(map) = &*m.kind.borrow() else {
+                    return;
+                };
+                let n = map.names.borrow().len();
+                (0..n).map(|i| i.to_string()).collect()
+            }
+        };
+        for k in keys {
+            let Some(v) = self.args_param_value(&k) else {
+                continue;
+            };
+            let Some(pos) = self.position_raw(&k) else {
+                continue;
+            };
+            if let Ok(mut props) = self.raw_props.v.try_borrow_mut() {
+                if let Slot::Data(cur) = &mut props[pos].slot {
+                    *cur = v;
+                }
+            }
         }
     }
 
@@ -709,6 +806,14 @@ enum Kind {
     WeakToken(Rc<weak::WkTok>),
     /// A WeakRef's target (`weak.rs`).
     WeakTarget(std::rc::Weak<ObjData>),
+    /// The parameter map of a mapped `arguments` object (see `ObjData::args_mapped`).
+    ArgMap(ArgMap),
+}
+
+/// [[ParameterMap]]: `names[i]` is the parameter binding of `frame` that index `i` aliases, while it is mapped.
+struct ArgMap {
+    frame: Rc<Scope>,
+    names: RefCell<Vec<Option<Rc<str>>>>,
 }
 
 type NativeFn = Rc<dyn Fn(&mut Interp, &Value, &[Value]) -> R<Value>>;
@@ -747,7 +852,7 @@ struct FuncDef {
 }
 
 enum Body {
-    Block(Vec<a::Stmt>),
+    Block(Rc<Vec<a::Stmt>>),
     Expr(Box<a::Expr>),
 }
 
@@ -1653,6 +1758,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         error_proto: Cell::new(false),
         error_instance: Cell::new(false),
         arguments_obj: Cell::new(false),
+        args_mapped: Cell::new(false),
         proto: RefCell::new(proto),
         kind: RefCell::new(kind),
         frozen: Cell::new(false),
@@ -1661,6 +1767,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         sparse: OnceCell::new(),
         weak: OnceCell::new(),
         charged: Cell::new(0),
+        realm_tag: Cell::new(0),
         closure_counted,
         reg_idx: Cell::new(gc_registry::NONE),
         watched: Cell::new(false),
@@ -1828,6 +1935,9 @@ pub struct Interp {
     /// failed writes never throw. `builtin_pending` marks the next run started by `run_builtin`.
     strict_mode: strict::StrictMode,
     builtin_runs: std::collections::HashSet<u32>,
+    /// Run ids of preludes parsed once per thread (`run_shared`): their AST outlives every realm, so a function's body
+    /// can be shared between realms instead of cloned (`shared_body`).
+    shared_runs: std::collections::HashSet<u32>,
     builtin_pending: bool,
     compile_stats: bool,
     /// Set by a prelude install that opts out of compilation (`web/console.rs`): the closures it creates get
@@ -1840,6 +1950,8 @@ pub struct Interp {
     arg_pool: Vec<Vec<Value>>,
     /// Process-unique id of this realm: tags the zlib jobs it starts so only it collects their results.
     pub(crate) realm_id: usize,
+    /// A `node:vm` context realm: its natives run on this realm's Interp whoever calls them.
+    pub(crate) is_vm: bool,
     depth: usize,
     /// Closures being run, innermost last, with whether the call constructs (`call_frames.rs`).
     pub(crate) call_frames: Vec<(Rc<FuncDef>, bool)>,
@@ -2022,6 +2134,7 @@ impl Interp {
             compile_after: compile::DEFAULT_AFTER,
             strict_mode: strict::StrictMode::parse(std::env::var("THAW_JS_STRICT").ok().as_deref()),
             builtin_runs: Default::default(),
+            shared_runs: Default::default(),
             builtin_pending: false,
             compile_stats: compile::stats_enabled(
                 std::env::var("THAW_JS_COMPILE_STATS").ok().as_deref(),
@@ -2033,6 +2146,7 @@ impl Interp {
             frame_pool: Vec::new(),
             arg_pool: Vec::new(),
             realm_id: next_realm_id(),
+            is_vm: !host,
             depth: 0,
             call_frames: Vec::new(),
             frame_base: 0,
@@ -2077,10 +2191,6 @@ impl Interp {
         // before the preludes: the Error prelude captures it (a `__thaw_` name is hidden in a vm realm afterwards)
         vm::install_script_file(&mut it);
         it.install_collections();
-        if !host {
-            // a vm realm keeps its own `Symbol.for` registry, as it always has (host realms share the thread's)
-            it.symbol_registry = Some(it.plain());
-        }
         it.install_eventloop();
         it.install_generators();
         it.install_bigint();
@@ -2286,6 +2396,19 @@ impl Interp {
         &self,
         f: impl Fn(&mut Interp, &Value, &[Value]) -> R<Value> + 'static,
     ) -> Value {
+        if self.is_vm {
+            // a context's native runs on the context's own Interp when another realm calls it
+            let tag = vm::tag_of(self.realm_id);
+            let inner: NativeFn = Rc::new(f);
+            let o = new_obj(
+                Some(self.function_proto.clone()),
+                Kind::Native(Rc::new(move |it, this, args| {
+                    vm::call_native_in(it, tag, &inner, this, args)
+                })),
+            );
+            o.realm_tag.set(tag);
+            return Value::Object(o);
+        }
         Value::Object(new_obj(
             Some(self.function_proto.clone()),
             Kind::Native(Rc::new(f)),
@@ -3002,6 +3125,7 @@ impl Interp {
                     | Kind::RawJson(_)
                     | Kind::WeakToken(_)
                     | Kind::WeakTarget(_)
+                    | Kind::ArgMap(_)
                     | Kind::Symbol { .. } => K::Plain,
                     Kind::Promise(_) => K::Prom,
                     Kind::Wrapper(p) => K::Bytes(match p {
@@ -3595,6 +3719,9 @@ impl Interp {
         if self.proxy_set(o, key, &value, target, strict)? {
             return Ok(());
         }
+        if o.args_mapped.get() {
+            o.args_write(key, &value);
+        }
         if matches!(&*o.kind.borrow(), Kind::Global) {
             // a context's global object: the write is a write of its sandbox, which holds the context's vars
             if let Some(sb) = vm::sandbox_of(o) {
@@ -4072,6 +4199,39 @@ impl Interp {
             if def.uses_arguments {
                 let strict = def.strict || frame.strict.get();
                 let made = self.make_arguments(args, f, strict)?;
+                // a sloppy function with a simple parameter list: indices alias the parameters
+                if !strict
+                    && def
+                        .param_names
+                        .iter()
+                        .all(|n| matches!(n, Some(n) if &**n != "arguments"))
+                    && def.params.len() == def.param_names.len()
+                {
+                    if let Value::Object(o) = &made {
+                        let mut names: Vec<Option<Rc<str>>> =
+                            vec![None; def.params.len().min(args.len())];
+                        let mut seen: Vec<&Rc<str>> = Vec::new();
+                        // a duplicated name aliases only its last position
+                        for (i, n) in def.param_names.iter().enumerate().rev() {
+                            let n = n.as_ref().expect("simple parameters");
+                            if !seen.contains(&n) {
+                                seen.push(n);
+                                if i < names.len() {
+                                    names[i] = Some(n.clone());
+                                }
+                            }
+                        }
+                        let holder = new_obj(
+                            None,
+                            Kind::ArgMap(ArgMap {
+                                frame: frame.clone(),
+                                names: RefCell::new(names),
+                            }),
+                        );
+                        put_hidden(o, "@@argmap", Value::Object(holder));
+                        o.args_mapped.set(true);
+                    }
+                }
                 frame.declare("arguments", made, true);
             }
         }
@@ -4163,6 +4323,74 @@ impl Interp {
         Ok(())
     }
 
+    /// OrdinaryCreateFromConstructor's fallback for a closure constructor: a builtin written in JS (`WeakMap`, `Error`)
+    /// takes its own `prototype` (the one of the new target's realm), any other function `%Object.prototype%` of that realm.
+    fn closure_default_proto(&mut self, f: &Value, new_target: &Value) -> R<Obj> {
+        let builtin = matches!(f, Value::Object(o) if matches!(&*o.kind.borrow(),
+            Kind::Closure { def, .. } if self.builtin_runs.contains(&def.src.0)));
+        if builtin {
+            if let Some(p) = self.realm_default_proto(f, new_target)? {
+                return Ok(p);
+            }
+            if let Value::Object(p) = self.get(f, "prototype")? {
+                return Ok(p);
+            }
+            return Ok(self.object_proto.clone());
+        }
+        let realm = vm::function_realm(self, new_target)?;
+        let own = if self.is_vm {
+            vm::tag_of(self.realm_id)
+        } else {
+            0
+        };
+        if realm != own {
+            if let Some(c @ Value::Object(_)) = vm::realm_global(self, realm, "Object") {
+                if let Value::Object(p) = self.get(&c, "prototype")? {
+                    return Ok(p);
+                }
+            }
+        }
+        Ok(self.object_proto.clone())
+    }
+
+    /// The `prototype` of the constructor `f`'s counterpart in the realm of `new_target`, when that realm is another one.
+    fn realm_default_proto(&mut self, f: &Value, new_target: &Value) -> R<Option<Obj>> {
+        let (nt_realm, f_realm) = (
+            vm::function_realm(self, new_target)?,
+            vm::function_realm(self, f)?,
+        );
+        if nt_realm == f_realm {
+            return Ok(None);
+        }
+        let Value::Str(name) = self.get(f, "name")? else {
+            return Ok(None);
+        };
+        // the function-kind constructors are not globals: their prototypes are realm intrinsics
+        let kind = match &*name {
+            "GeneratorFunction" => 1,
+            "AsyncFunction" => 2,
+            "AsyncGeneratorFunction" => 3,
+            _ => 0,
+        };
+        if kind != 0 {
+            let found = vm::with_realm(self, nt_realm, |i| match kind {
+                1 => i.rt.generator_function_proto.clone(),
+                2 => i.rt.async_function_proto.clone(),
+                _ => i.rt.async_generator_function_proto.clone(),
+            });
+            if let Some(Some(p)) = found {
+                return Ok(Some(p));
+            }
+        }
+        match vm::realm_global(self, nt_realm, &name) {
+            Some(c @ Value::Object(_)) => Ok(match self.get(&c, "prototype")? {
+                Value::Object(p) => Some(p),
+                _ => None,
+            }),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn construct_with(
         &mut self,
         f: &Value,
@@ -4206,9 +4434,13 @@ impl Interp {
             };
             let proto = match read {
                 Value::Object(p) if !is_symbol_object(&Value::Object(p.clone())) => p,
-                _ => match self.get(f, "prototype")? {
-                    Value::Object(p) => p,
-                    _ => self.object_proto.clone(),
+                // GetPrototypeFromConstructor: the default is the intrinsic of the new target's realm
+                _ => match self.realm_default_proto(f, new_target)? {
+                    Some(p) => p,
+                    None => match self.get(f, "prototype")? {
+                        Value::Object(p) => p,
+                        _ => self.object_proto.clone(),
+                    },
                 },
             };
             if !matches!(r, Value::Object(_)) && find_own(fo, "@@wrap").is_some() {
@@ -4230,8 +4462,8 @@ impl Interp {
         let late = !matches!(new_target, Value::Object(n) if Rc::ptr_eq(n, fo))
             && find_own(fo, "@@lateproto").is_some();
         let proto = match self.get(if late { f } else { new_target }, "prototype")? {
-            Value::Object(p) => p,
-            _ => self.object_proto.clone(),
+            Value::Object(p) if !is_symbol_object(&Value::Object(p.clone())) => p,
+            _ => self.closure_default_proto(f, new_target)?,
         };
         let this_obj = new_obj(Some(proto), Kind::Plain);
         let ctor_def = match &*fo.kind.borrow() {
@@ -4281,6 +4513,25 @@ impl Interp {
             r @ Value::Object(_) => Ok(r),
             _ => Ok(this),
         }
+    }
+
+    /// A function body's statements. A body of a shared prelude (its AST lives as long as the thread) is shared
+    /// between realms, so creating a context does not deep-clone every prelude function; any other body is cloned.
+    fn shared_body(&self, stmts: &[a::Stmt]) -> Rc<Vec<a::Stmt>> {
+        type Bodies = RefCell<FxMap<(usize, usize), Rc<Vec<a::Stmt>>>>;
+        thread_local! {
+            static BODIES: Bodies = RefCell::new(FxMap::default());
+        }
+        if !self.shared_runs.contains(&self.run_id) {
+            return Rc::new(stmts.to_vec());
+        }
+        let key = (stmts.as_ptr() as usize, stmts.len());
+        BODIES.with(|m| {
+            m.borrow_mut()
+                .entry(key)
+                .or_insert_with(|| Rc::new(stmts.to_vec()))
+                .clone()
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5247,6 +5498,7 @@ impl Interp {
             }
         };
         self.run_id = shared.run_id;
+        self.shared_runs.insert(shared.run_id);
         self.mark_builtin_run();
         self.sources.insert(shared.run_id, shared.source.clone());
         self.run_global(&shared.stmts, true)
@@ -5682,7 +5934,10 @@ impl Interp {
         if let Some(def) = self.fn_cache.get(&(self.run_id, f.span.lo.0)).cloned() {
             return Ok(self.closure_from_def(def, scope));
         }
-        let body = Body::Block(f.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default());
+        let body = Body::Block(match &f.body {
+            Some(b) => self.shared_body(&b.stmts),
+            None => Rc::default(),
+        });
         Ok(self.make_function(
             Some(name),
             fn_pats(&f.params),
@@ -5708,7 +5963,10 @@ impl Interp {
         if let Some(def) = self.fn_cache.get(&(self.run_id, f.span.lo.0)).cloned() {
             return Ok(self.closure_from_def(def, scope));
         }
-        let body = Body::Block(f.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default());
+        let body = Body::Block(match &f.body {
+            Some(b) => self.shared_body(&b.stmts),
+            None => Rc::default(),
+        });
         Ok(self.make_function(
             name,
             fn_pats(&f.params),
@@ -5739,7 +5997,7 @@ impl Interp {
             return Ok(self.closure_from_def(def, scope));
         }
         let body = match &*f.body {
-            a::ArrowFunctionBody::FunctionBody(b) => Body::Block(b.stmts.clone()),
+            a::ArrowFunctionBody::FunctionBody(b) => Body::Block(self.shared_body(&b.stmts)),
             a::ArrowFunctionBody::Expr(e) => Body::Expr(e.clone()),
         };
         Ok(self.make_function(
@@ -6733,7 +6991,13 @@ impl Interp {
                             .tpl
                             .quasis
                             .iter()
-                            .map(|q| Value::str(&builtins::from_scalar(&q.raw)))
+                            .map(|q| {
+                                Value::str(
+                                    &builtins::from_scalar(&q.raw)
+                                        .replace("\r\n", "\n")
+                                        .replace('\r', "\n"),
+                                )
+                            })
                             .collect();
                         let strings = self.array(cooked);
                         if let Value::Object(o) = &strings {
@@ -8614,6 +8878,8 @@ fn declare_hoisted(names: &[Rc<str>], scope: &Rc<Scope>) {
     }
 }
 
+#[cfg(test)]
+mod arguments_mapped_tests;
 #[cfg(test)]
 mod array_exotic_tests;
 #[cfg(test)]

@@ -64,13 +64,8 @@ impl Interp {
                 f if f.is_callable() => replacer = Some(f),
                 r @ Value::Object(_) if it.is_array_value(&r)? => {
                     let mut keys: Vec<Rc<str>> = Vec::new();
-                    let items = match &r {
-                        Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)) => {
-                            it.sparse_unsupported(&r)?;
-                            it.array_items(&r)
-                        }
-                        _ => it.proxy_array_items(&r)?,
-                    };
+                    // LengthOfArrayLike, then [[Get]] per index: accessors and proxies run their code
+                    let items = it.proxy_array_items(&r)?;
                     for item in items {
                         let item = match &item {
                             Value::Object(w)
@@ -297,19 +292,34 @@ impl Interp {
         &mut self,
         holder: &Value,
         key: &str,
-        mut v: Value,
+        v: Value,
         ser: &mut Ser,
         cur: &str,
         out: &mut String,
     ) -> R<bool> {
+        self.json_ser_in(holder, key, v, ser, cur, out, false)
+    }
+
+    /// SerializeJSONProperty; `unwrapped` is a primitive taken out of a wrapper object, which skips `toJSON` and the replacer.
+    #[allow(clippy::too_many_arguments)]
+    fn json_ser_in(
+        &mut self,
+        holder: &Value,
+        key: &str,
+        mut v: Value,
+        ser: &mut Ser,
+        cur: &str,
+        out: &mut String,
+        unwrapped: bool,
+    ) -> R<bool> {
         self.check_stack()?;
-        if matches!(v, Value::Object(_) | Value::BigInt(_)) {
+        if !unwrapped && matches!(v, Value::Object(_) | Value::BigInt(_)) {
             let f = self.get(&v, "toJSON")?;
             if f.is_callable() {
                 v = self.call(&f, &v, &[Value::Str(key.into())])?;
             }
         }
-        if let Some(r) = ser.replacer.clone() {
+        if let Some(r) = ser.replacer.clone().filter(|_| !unwrapped) {
             v = self.call(&r, holder, &[Value::Str(key.into()), v])?;
         }
         match &v {
@@ -359,7 +369,7 @@ impl Interp {
                         Value::Str(_) => Value::Str(self.tostr(&v)?),
                         p => p,
                     };
-                    return self.json_ser(holder, key, p, ser, cur, out);
+                    return self.json_ser_in(holder, key, p, ser, cur, out, true);
                 }
                 let is_proxy = matches!(&*o.kind.borrow(), Kind::Proxy(_));
                 // IsArray looks through proxies (a revoked one throws)

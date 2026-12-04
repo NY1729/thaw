@@ -74,7 +74,7 @@ pub(crate) const PRELUDE: &str = r#"
   var markError = __thaw_mark_error;
   function mkError(name, Parent) {
     var C = function (message, options) {
-      if (!(this instanceof C)) return new C(message, options);
+      if (new.target === undefined && !(this instanceof C)) return new C(message, options);
       if (message !== undefined) def(this, 'message', String(message));
       if (options !== null && typeof options === 'object' && 'cause' in options) def(this, 'cause', options.cause);
       var hook = usableHook();
@@ -368,6 +368,7 @@ pub(crate) fn install_util_brand(it: &mut Interp) {
             | Kind::WeakToken(_)
             | Kind::WeakTarget(_)
             | Kind::Proxy(_)
+            | Kind::ArgMap(_)
             | Kind::Symbol { .. } => None,
             Kind::Closure { def, .. } => Some(match (def.is_async, def.is_gen) {
                 (true, true) => "AsyncGeneratorFunction",
@@ -837,7 +838,7 @@ fn this_string_value(it: &mut Interp, this: &Value, name: &str) -> R<JsStr> {
 /// The own `flags` slot of a RegExp instance, in canonical order ("" if absent). Readers test single
 /// flags on it, so the flag getters on `RegExp.prototype` and the exec core agree.
 pub(crate) fn regexp_flags(o: &Obj) -> JsStr {
-    match find_own(o, "flags") {
+    match find_own(o, "@@flags") {
         Some((Slot::Data(Value::Str(f)), _)) => f,
         _ => "".into(),
     }
@@ -890,8 +891,8 @@ fn canonical_flags(flags: &str) -> String {
 
 /// Store the per-instance slots that host marshalling reads (`source`, `flags`, `lastIndex`).
 fn put_regexp_slots(o: &Obj, source: &str, flags: &str) {
-    put_hidden(o, "source", Value::str(&escape_regexp_source(source)));
-    put_hidden(o, "flags", Value::str(&canonical_flags(flags)));
+    put_hidden(o, "@@source", Value::str(&escape_regexp_source(source)));
+    put_hidden(o, "@@flags", Value::str(&canonical_flags(flags)));
     // an own data property: writable, not enumerable, not configurable
     put_with(o, "lastIndex", Value::Number(0.0), true, false, false);
 }
@@ -1414,7 +1415,38 @@ impl Interp {
         if let Some(sb) = crate::vm::sandbox_of(o) {
             return self.try_define(&sb, key, desc);
         }
-        let d = self.prop_desc_of(desc)?;
+        let mut d = self.prop_desc_of(desc)?;
+        // a mapped arguments index: `{writable: false}` alone freezes the parameter's current value, and a successful
+        // define writes the parameter or cuts the alias
+        let mapped = o.args_is_mapped(key);
+        if mapped
+            && d.get.is_none()
+            && d.set.is_none()
+            && d.value.is_none()
+            && matches!(&d.writable, Some(w) if !w.truthy())
+        {
+            d.value = o.args_param_value(key);
+        }
+        let accessor = d.get.is_some() || d.set.is_some();
+        let read_only = matches!(&d.writable, Some(w) if !w.truthy());
+        let new_value = d.value.clone();
+        let ok = self.try_define_pd(o, key, d)?;
+        if ok && mapped {
+            if accessor {
+                o.args_unmap(key);
+            } else {
+                if let Some(v) = new_value {
+                    o.args_write(key, &v);
+                }
+                if read_only {
+                    o.args_unmap(key);
+                }
+            }
+        }
+        Ok(ok)
+    }
+
+    fn try_define_pd(&mut self, o: &Obj, key: &str, d: PropDesc) -> R<bool> {
         // a typed array's element takes only a plain data descriptor (no accessor, no false attribute)
         if let Some(valid) = crate::typed::typed_own_key(o, key) {
             let refused = |x: &Option<Value>| x.as_ref().is_some_and(|v| !v.truthy());
@@ -1698,6 +1730,24 @@ impl Interp {
             return Ok(None);
         }
         let mut c = self.get(original, "constructor")?;
+        // another realm's own %Array% is not a species: a fresh array of this realm is made instead
+        if let Value::Object(co) = &c {
+            let (tag, own) = (
+                crate::vm::function_realm(self, &c)?,
+                if self.is_vm {
+                    crate::vm::tag_of(self.realm_id)
+                } else {
+                    0
+                },
+            );
+            if tag != own {
+                if let Some(Value::Object(a)) = crate::vm::realm_global(self, tag, "Array") {
+                    if Rc::ptr_eq(co, &a) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
         let array_ctor = self.lookup(&self.global.clone(), "Array");
         if matches!((&c, &array_ctor), (Value::Object(a), Some(Value::Object(b))) if Rc::ptr_eq(a, b))
         {
@@ -2722,10 +2772,13 @@ impl Interp {
                 if let (Kind::Closure { def, .. }, false) = (&*o.kind.borrow(), o.native_text.get())
                 {
                     let (run, lo, hi) = def.src;
-                    if let Some(text) = it.sources.get(&run).and_then(|s| {
-                        s.get(lo.saturating_sub(1) as usize..hi.saturating_sub(1) as usize)
-                    }) {
-                        return Ok(Value::str(text.trim_start()));
+                    // prelude (builtin) code reads as native, like every other builtin
+                    if !it.builtin_runs.contains(&run) {
+                        if let Some(text) = it.sources.get(&run).and_then(|s| {
+                            s.get(lo.saturating_sub(1) as usize..hi.saturating_sub(1) as usize)
+                        }) {
+                            return Ok(Value::str(strip_static(text.trim_start())));
+                        }
                     }
                 }
             }
@@ -2733,6 +2786,23 @@ impl Interp {
                 Ok(Value::Str(n)) => n.to_string(),
                 _ => String::new(),
             };
+            // a name that is no PropertyName (`get $&`) is left out, as V8 does
+            let bare = name
+                .strip_prefix("get ")
+                .or_else(|| name.strip_prefix("set "))
+                .unwrap_or(&name);
+            let ident = |t: &str| {
+                !t.starts_with(|c: char| c.is_ascii_digit())
+                    && t.chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            };
+            let name =
+                if bare.is_empty() || ident(bare) || (bare.starts_with('[') && bare.ends_with(']'))
+                {
+                    name
+                } else {
+                    String::new()
+                };
             Ok(Value::str(&format!(
                 "function {name}() {{ [native code] }}"
             )))
@@ -3479,6 +3549,34 @@ impl Interp {
                 this_str(it, this, "toLowerCase")?.to_lowercase().into(),
             ))
         });
+        self.set_native(&sp, "normalize", |it, this, args| {
+            let s = this_str(it, this, "normalize")?;
+            let form = match arg(args, 0) {
+                Value::Undefined => "NFC".into(),
+                v => it.tostr(&v)?,
+            };
+            let out = match &*form {
+                "NFC" => icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+                    .normalize(&s)
+                    .into_owned(),
+                "NFD" => icu_normalizer::DecomposingNormalizerBorrowed::new_nfd()
+                    .normalize(&s)
+                    .into_owned(),
+                "NFKC" => icu_normalizer::ComposingNormalizerBorrowed::new_nfkc()
+                    .normalize(&s)
+                    .into_owned(),
+                "NFKD" => icu_normalizer::DecomposingNormalizerBorrowed::new_nfkd()
+                    .normalize(&s)
+                    .into_owned(),
+                _ => {
+                    return it.throw_error(
+                        "RangeError",
+                        "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+                    )
+                }
+            };
+            Ok(Value::Str(out.into()))
+        });
         self.set_native(&sp, "trim", |it, this, _| {
             Ok(Value::Str(
                 this_str(it, this, "trim")?.trim_matches(js_ws).into(),
@@ -3707,22 +3805,68 @@ impl Interp {
 
         // ----- RegExp -----
         let rp = self.regexp_proto.clone();
-        let regexp = self.native(|it, _, args| {
-            let src = match arg(args, 0) {
-                v @ Value::Object(_) if it.regexp_of(&v).is_some() => it.get(&v, "source")?,
-                v => v,
+        let me: Rc<std::cell::OnceCell<std::rc::Weak<ObjData>>> = Rc::default();
+        let me_c = me.clone();
+        let regexp = self.native(move |it, _, args| {
+            let (pattern, flags) = (arg(args, 0), arg(args, 1));
+            // IsRegExp(pattern): a defined `Symbol.match` decides, else the object's own [[RegExpMatcher]]
+            let is_re = match &pattern {
+                Value::Object(_) => {
+                    let key = it.well_known_key("match");
+                    match it.get(&pattern, &key)? {
+                        Value::Undefined => it.regexp_of(&pattern).is_some(),
+                        m => m.truthy(),
+                    }
+                }
+                _ => false,
             };
-            let src = if matches!(src, Value::Undefined) {
-                "(?:)".into()
-            } else {
-                it.to_str(&src)
+            if it.rt.native_nt.is_none() && is_re && matches!(flags, Value::Undefined) {
+                // called as a function: a RegExp built by this very constructor is returned as is
+                let ctor = it.get(&pattern, "constructor")?;
+                if let (Value::Object(c), Some(m)) =
+                    (&ctor, me_c.get().and_then(std::rc::Weak::upgrade))
+                {
+                    if Rc::ptr_eq(c, &m) {
+                        return Ok(pattern);
+                    }
+                }
+            }
+            let (p, f) = match &pattern {
+                Value::Object(_) if it.regexp_of(&pattern).is_some() => {
+                    let po = it.regexp_of(&pattern).map(|(o, _)| o).expect("checked");
+                    let src = match find_own(&po, "@@source") {
+                        Some((Slot::Data(v), _)) => v,
+                        _ => Value::Undefined,
+                    };
+                    let f = match flags {
+                        Value::Undefined => Value::Str(regexp_flags(&po)),
+                        v => v,
+                    };
+                    (src, f)
+                }
+                Value::Object(_) if is_re => {
+                    let src = it.get(&pattern, "source")?;
+                    let f = match flags {
+                        Value::Undefined => it.get(&pattern, "flags")?,
+                        v => v,
+                    };
+                    (src, f)
+                }
+                _ => (pattern, flags),
             };
-            let flags = match arg(args, 1) {
+            let src = match p {
+                Value::Undefined => "(?:)".into(),
+                v => it.tostr(&v)?,
+            };
+            let flags = match f {
                 Value::Undefined => "".into(),
-                v => it.to_str(&v),
+                v => it.tostr(&v)?,
             };
             it.new_regexp(&src, &flags)
         });
+        if let Value::Object(o) = &regexp {
+            let _ = me.set(Rc::downgrade(o));
+        }
         if let Value::Object(o) = &regexp {
             put_hidden(o, "prototype", Value::Object(rp.clone()));
             put_hidden(&rp, "constructor", regexp.clone());
@@ -5801,4 +5945,31 @@ fn it_object(it: &mut Interp, this: &Value) -> Value {
         Value::Object(_) if !crate::is_symbol_object(this) => this.clone(),
         p => Value::Object(it.box_primitive(p.clone())),
     }
+}
+
+/// A static class member's source text starts after `static` (the method definition excludes the modifier):
+/// drops the keyword and the comments and whitespace after it, unless it is the member's own name (`static() {}`).
+fn strip_static(text: &str) -> &str {
+    let Some(mut rest) = text.strip_prefix("static") else {
+        return text;
+    };
+    let start = rest;
+    loop {
+        rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix("//") {
+            rest = r.find(['\n', '\r']).map_or("", |i| &r[i..]);
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.find("*/").map_or("", |i| &r[i + 2..]);
+        } else {
+            break;
+        }
+    }
+    // `static` glued to an identifier character is a longer name; `static (` is a method named static
+    if rest.is_empty()
+        || std::ptr::eq(rest, start) && !start.starts_with(['[', '*', '#', '"', '\''])
+        || rest.starts_with('(')
+    {
+        return text;
+    }
+    rest
 }

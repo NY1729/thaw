@@ -908,7 +908,7 @@ pub(crate) fn analyze(def: &FuncDef) -> FnPlan {
         .filter(|n| def.bind_self && idents.0.contains(*n));
     if let Body::Block(stmts) = &def.body {
         let mut vars = VarNames(Vec::new());
-        for s in stmts {
+        for s in stmts.iter() {
             match s {
                 a::Stmt::Decl(a::Decl::Fn(f)) => w.declare_fn_level(&f.ident.sym, DeclKind::FnDecl),
                 _ => s.visit_with(&mut vars),
@@ -966,7 +966,10 @@ pub(crate) fn analyze(def: &FuncDef) -> FnPlan {
     }
 
     // a declaration named `arguments` (parameter, `var`, `let`, function) interacts with the implicit binding
-    if args_used && decls.iter().any(|d| d.name == "arguments") {
+    // a sloppy function with simple parameters has a mapped `arguments` (its indices alias the parameters, which a
+    // compiled frame keeps in slots); it stays interpreted when it could observe that
+    let mapped_args = args_used && !def.strict && maps_arguments(def);
+    if args_used && (mapped_args || decls.iter().any(|d| d.name == "arguments")) {
         blockers |= FallbackReason::Arguments.bit();
         if reason.is_none_or(|cur| FallbackReason::Arguments.priority() > cur.priority()) {
             reason = Some(FallbackReason::Arguments);
@@ -1114,7 +1117,7 @@ fn pattern_param_ok(def: &FuncDef, i: usize) -> bool {
     }
     if let Body::Block(stmts) = &def.body {
         let mut vars = VarNames(Vec::new());
-        for s in stmts {
+        for s in stmts.iter() {
             s.visit_with(&mut vars);
         }
         later.extend(vars.0);
@@ -1165,4 +1168,103 @@ fn shadow_names(params: &[&a::Pat], body: Option<&[a::Stmt]>) -> BTreeSet<String
         names.extend(vars.0);
     }
     names.into_iter().collect()
+}
+
+/// Whether a sloppy function with simple parameters can observe `arguments` aliasing a parameter: it assigns a
+/// parameter, or writes, deletes or defines through `arguments`. ponytail: `arguments` handed to another function
+/// that writes it is not seen (the compiled frame's parameters are slots); a slot-aware map would close that.
+fn maps_arguments(def: &FuncDef) -> bool {
+    if def.params.is_empty() || !def.params.iter().all(|p| matches!(p, a::Pat::Ident(_))) {
+        return false;
+    }
+    let mut names = Vec::new();
+    for p in &def.params {
+        pat_names(p, &mut names);
+    }
+    let mut risk = MapRisk {
+        params: names.into_iter().collect(),
+        risky: false,
+    };
+    match &def.body {
+        Body::Block(stmts) => stmts.visit_with(&mut risk),
+        Body::Expr(e) => e.visit_with(&mut risk),
+    }
+    risk.risky
+}
+
+struct MapRisk {
+    params: BTreeSet<String>,
+    risky: bool,
+}
+
+fn is_arguments(e: &a::Expr) -> bool {
+    matches!(e, a::Expr::Ident(i) if &*i.sym == "arguments")
+}
+
+impl Visit for MapRisk {
+    fn visit_assign_expr(&mut self, n: &a::AssignExpr) {
+        match &n.left {
+            a::AssignTarget::Pat(_) => self.risky = true,
+            a::AssignTarget::Simple(a::SimpleAssignTarget::Ident(b)) => {
+                self.risky |= self.params.contains(&*b.id.sym)
+            }
+            a::AssignTarget::Simple(a::SimpleAssignTarget::Member(m)) => {
+                self.risky |= is_arguments(&m.obj)
+            }
+            _ => {}
+        }
+        n.visit_children_with(self);
+    }
+
+    fn visit_update_expr(&mut self, n: &a::UpdateExpr) {
+        match &*n.arg {
+            a::Expr::Ident(b) => self.risky |= self.params.contains(&*b.sym),
+            a::Expr::Member(m) => self.risky |= is_arguments(&m.obj),
+            _ => {}
+        }
+        n.visit_children_with(self);
+    }
+
+    fn visit_unary_expr(&mut self, n: &a::UnaryExpr) {
+        if n.op == a::UnaryOp::Delete {
+            if let a::Expr::Member(m) = &*n.arg {
+                self.risky |= is_arguments(&m.obj);
+            }
+        }
+        n.visit_children_with(self);
+    }
+
+    fn visit_call_expr(&mut self, n: &a::CallExpr) {
+        // Object.defineProperty(arguments, ...), Reflect.set(arguments, ...), Object.freeze(arguments), ...
+        if let a::Callee::Expr(c) = &n.callee {
+            if let a::Expr::Member(m) = &**c {
+                let reflective =
+                    matches!(&*m.obj, a::Expr::Ident(i) if matches!(&*i.sym, "Object" | "Reflect"));
+                self.risky |= reflective && n.args.iter().any(|x| is_arguments(&x.expr));
+            }
+        }
+        n.visit_children_with(self);
+    }
+
+    fn visit_var_declarator(&mut self, n: &a::VarDeclarator) {
+        if let (a::Pat::Ident(b), Some(_)) = (&n.name, &n.init) {
+            self.risky |= self.params.contains(&*b.id.sym);
+        }
+        n.visit_children_with(self);
+    }
+
+    fn visit_fn_decl(&mut self, n: &a::FnDecl) {
+        self.risky |= self.params.contains(&*n.ident.sym);
+        n.visit_children_with(self);
+    }
+
+    fn visit_for_in_stmt(&mut self, n: &a::ForInStmt) {
+        self.risky |= matches!(n.left, a::ForHead::Pat(_));
+        n.visit_children_with(self);
+    }
+
+    fn visit_for_of_stmt(&mut self, n: &a::ForOfStmt) {
+        self.risky |= matches!(n.left, a::ForHead::Pat(_));
+        n.visit_children_with(self);
+    }
 }
