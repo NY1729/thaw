@@ -6,11 +6,12 @@
 use crate::typed::{Ty, TypedArr};
 use crate::*;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{
-    AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst,
-};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use num_bigint::BigInt;
+use num_traits::ToPrimitive;
 
 /// How often a parked thread checks its interrupt flag (so `worker.terminate()` ends an infinite wait).
 const INTERRUPT_POLL: Duration = Duration::from_millis(10);
@@ -84,7 +85,7 @@ fn integer_view(it: &mut Interp, v: &Value) -> R<TypedArr> {
         Some(ta)
             if matches!(
                 ta.ty,
-                Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16 | Ty::I32 | Ty::U32
+                Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16 | Ty::I32 | Ty::U32 | Ty::I64 | Ty::U64
             ) =>
         {
             Ok(ta)
@@ -125,6 +126,21 @@ macro_rules! atomic_op {
 atomic_op!(op8, AtomicU8, u8);
 atomic_op!(op16, AtomicU16, u16);
 atomic_op!(op32, AtomicU32, u32);
+atomic_op!(op64, AtomicU64, u64);
+
+/// The 64 bits a BigInt wraps to (a BigInt64Array / BigUint64Array element).
+fn big_bits(it: &mut Interp, v: &Value) -> R<u64> {
+    let b = match v {
+        Value::BigInt(b) => (**b).clone(),
+        other => it.bigint_element_of(other)?,
+    };
+    Ok((b & BigInt::from(u64::MAX)).to_u64().unwrap_or(0))
+}
+
+/// ToBigInt of `v` (a Number is a TypeError), for `Atomics.store`'s result and the operand checks.
+pub(crate) fn to_bigint(it: &mut Interp, a: &[Value]) -> R<Value> {
+    Ok(crate::bigint::big(it.bigint_element_of(&arg(a, 0))?))
+}
 
 /// `__thaw_atomic(op, ta, index, v1, v2)`: the element's old value (the stored value for `store`), operands wrapped to
 /// the element's width. The JS prelude has checked the op name's caller, the index and the integer kind.
@@ -132,6 +148,25 @@ pub(crate) fn atomic(it: &mut Interp, a: &[Value]) -> R<Value> {
     let op = it.to_str(&arg(a, 0));
     let ta = integer_view(it, &arg(a, 1))?;
     let k = it.num(&arg(a, 2)) as usize;
+    if ta.ty.is_big() {
+        // `load` has no operand and only `compareExchange` a second one (the prelude passes 0 there)
+        let w1 = if &*op == "load" {
+            0
+        } else {
+            big_bits(it, &arg(a, 3))?
+        };
+        let w2 = if &*op == "compareExchange" {
+            big_bits(it, &arg(a, 4))?
+        } else {
+            0
+        };
+        let addr = element_addr(it, &ta, k)?;
+        return match op64(addr, &op, w1, w2) {
+            Some(bits) if ta.ty == Ty::I64 => Ok(crate::bigint::big(BigInt::from(bits as i64))),
+            Some(bits) => Ok(crate::bigint::big(BigInt::from(bits))),
+            None => it.throw_error("TypeError", "unknown Atomics operation"),
+        };
+    }
     let (w1, w2) = (wrap_bits(it.num(&arg(a, 3))), wrap_bits(it.num(&arg(a, 4))));
     let addr = element_addr(it, &ta, k)?;
     let old = match ta.ty.size() {
@@ -142,6 +177,27 @@ pub(crate) fn atomic(it: &mut Interp, a: &[Value]) -> R<Value> {
     match old {
         Some(bits) => Ok(Value::Number(elem_value(ta.ty, bits))),
         None => it.throw_error("TypeError", "unknown Atomics operation"),
+    }
+}
+
+/// The wait value as the bits of an element of `ta` (an Int32Array or BigInt64Array): ToInt32 / ToBigInt64.
+fn element_bits(it: &mut Interp, ta: &TypedArr, v: &Value) -> R<u64> {
+    if ta.ty == Ty::I64 {
+        big_bits(it, v)
+    } else {
+        Ok(u64::from(wrap_bits(it.num(v))))
+    }
+}
+
+/// The element at `addr` as bits (atomic load).
+fn load_bits(ta: &TypedArr, addr: usize) -> u64 {
+    // SAFETY: an aligned element of this width inside the live view (`element_addr`); the load is atomic.
+    unsafe {
+        if ta.ty == Ty::I64 {
+            AtomicU64::from_ptr(addr as *mut u64).load(SeqCst)
+        } else {
+            u64::from(AtomicU32::from_ptr(addr as *mut u32).load(SeqCst))
+        }
     }
 }
 
@@ -166,11 +222,14 @@ fn unpark(addr: usize, waiter: &Arc<Waiter>) -> bool {
 /// An interrupt (worker terminate) ends the wait as an exit, as it ends any other loop.
 pub(crate) fn wait(it: &mut Interp, a: &[Value]) -> R<Value> {
     let ta = integer_view(it, &arg(a, 0))?;
-    if ta.ty != Ty::I32 {
-        return it.throw_error("TypeError", "Atomics.wait requires a shared Int32Array");
+    if ta.ty != Ty::I32 && ta.ty != Ty::I64 {
+        return it.throw_error(
+            "TypeError",
+            "Atomics.wait requires a shared Int32Array or BigInt64Array",
+        );
     }
     let k = it.num(&arg(a, 1)) as usize;
-    let value = wrap_bits(it.num(&arg(a, 2))) as i32;
+    let value = element_bits(it, &ta, &arg(a, 2))?;
     let ms = it.num(&arg(a, 3));
     let addr = element_addr(it, &ta, k)?;
     let deadline = if ms.is_finite() {
@@ -186,9 +245,7 @@ pub(crate) fn wait(it: &mut Interp, a: &[Value]) -> R<Value> {
     });
     {
         let mut park = lock(&PARK);
-        // SAFETY: an aligned i32 element inside the live view (`element_addr`); the load is atomic.
-        let now = unsafe { AtomicI32::from_ptr(addr as *mut i32) }.load(SeqCst);
-        if now != value {
+        if load_bits(&ta, addr) != value {
             return Ok(Value::str("not-equal"));
         }
         park.entry(addr)
@@ -281,13 +338,11 @@ fn take_async(pred: impl Fn(usize, u64) -> bool) -> usize {
 pub(crate) fn wait_async(it: &mut Interp, a: &[Value]) -> R<Value> {
     let ta = integer_view(it, &arg(a, 0))?;
     let k = it.num(&arg(a, 1)) as usize;
-    let value = wrap_bits(it.num(&arg(a, 2))) as i32;
+    let value = element_bits(it, &ta, &arg(a, 2))?;
     let immediate = arg(a, 3).truthy();
     let addr = element_addr(it, &ta, k)?;
     let mut park = lock(&PARK);
-    // SAFETY: an aligned i32 element inside the live view (`element_addr`); the load is atomic.
-    let now = unsafe { AtomicI32::from_ptr(addr as *mut i32) }.load(SeqCst);
-    if now != value {
+    if load_bits(&ta, addr) != value {
         return Ok(Value::str("not-equal"));
     }
     if immediate {
