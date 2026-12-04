@@ -1,0 +1,5 @@
+{
+  "name": "path.join with a spread of many segments",
+  "expect": "matched",
+  "source": "import path from 'node:path';\n\nfunction main(): void {\n  const parts = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l'];\n  console.log(path.join(...parts));\n  console.log(path.join(...['/root'].concat(Array(20).fill('seg'))).length);\n  console.log(path.resolve('/x', ...parts).length);\n}\n"
+}
