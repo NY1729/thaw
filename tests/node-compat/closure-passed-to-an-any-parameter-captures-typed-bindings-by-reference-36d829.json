@@ -1,0 +1,5 @@
+{
+  "name": "closure passed to an any parameter captures typed bindings by reference",
+  "expect": "matched",
+  "source": "import http from 'http';\nfunction mc(fn?: any): any { return fn; }\nclass Box { n = 1; bump() { this.n++; } }\nfunction main() {\n  const o = { a: 1 };\n  const box = new Box();\n  const f = mc(() => { console.log('in', o.a, box.n); o.a = 20; box.n = 30; });\n  o.a = 2; box.n = 3; box.bump();\n  f();\n  console.log('out', o.a, box.n);\n  const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Length': 2 }); res.end('hi'); });\n  server.keepAliveTimeout = 12010;\n  const agent = new http.Agent({ maxSockets: 1, keepAlive: true });\n  server.listen(0, mc(() => {\n    console.log('listening', server.listening, server.keepAliveTimeout);\n    http.get({ path: '/', port: server.address()!.port, agent }, (res: any) => {\n      res.resume();\n      console.log(res.headers['keep-alive']);\n      server.close(); agent.destroy();\n    });\n  }));\n}\n"
+}

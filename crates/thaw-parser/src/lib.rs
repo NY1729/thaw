@@ -413,6 +413,13 @@ pub fn parse_javascript_eval_located(
             if let Some((span, msg)) = early::first_error(&module, true) {
                 return Err(failure(&cm, span, msg));
             }
+            if using::has_import_meta(&module) {
+                return Err(failure(
+                    &cm,
+                    module.span,
+                    "Cannot use 'import.meta' outside a module".into(),
+                ));
+            }
             if !cx.super_call && using::has_super_call(&module) {
                 return Err(failure(
                     &cm,
