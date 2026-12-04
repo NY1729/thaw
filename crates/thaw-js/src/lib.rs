@@ -4504,18 +4504,19 @@ impl Interp {
 
     /// A function body's statements. A body of a shared prelude (its AST lives as long as the thread) is shared
     /// between realms, so creating a context does not deep-clone every prelude function; any other body is cloned.
-    fn shared_body(&self, stmts: &Vec<a::Stmt>) -> Rc<Vec<a::Stmt>> {
+    fn shared_body(&self, stmts: &[a::Stmt]) -> Rc<Vec<a::Stmt>> {
+        type Bodies = RefCell<FxMap<(usize, usize), Rc<Vec<a::Stmt>>>>;
         thread_local! {
-            static BODIES: RefCell<FxMap<(usize, usize), Rc<Vec<a::Stmt>>>> = RefCell::new(FxMap::default());
+            static BODIES: Bodies = RefCell::new(FxMap::default());
         }
         if !self.shared_runs.contains(&self.run_id) {
-            return Rc::new(stmts.clone());
+            return Rc::new(stmts.to_vec());
         }
         let key = (stmts.as_ptr() as usize, stmts.len());
         BODIES.with(|m| {
             m.borrow_mut()
                 .entry(key)
-                .or_insert_with(|| Rc::new(stmts.clone()))
+                .or_insert_with(|| Rc::new(stmts.to_vec()))
                 .clone()
         })
     }
