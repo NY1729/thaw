@@ -35,11 +35,14 @@ fn shared_rt_hello_runs_and_matches_inline() {
     assert!(shared_run.status.success(), "{}", String::from_utf8_lossy(&shared_run.stderr));
     assert_eq!(inline_run.stdout, shared_run.stdout);
 
-    let readelf = |path: &Path| {
-        String::from_utf8_lossy(&Command::new("readelf").arg("-d").arg(path).output().unwrap().stdout).into_owned()
+    // Dynamic dependencies: `readelf -d` on ELF, `otool -L` on Mach-O.
+    let needed = |path: &Path| {
+        let (tool, flag) = if cfg!(target_vendor = "apple") { ("otool", "-L") } else { ("readelf", "-d") };
+        String::from_utf8_lossy(&Command::new(tool).arg(flag).arg(path).output().unwrap().stdout).into_owned()
     };
-    assert!(readelf(&shared).contains("libthaw_rt.so.1"), "{}", readelf(&shared));
-    assert!(!readelf(&inline).contains("libthaw_rt"), "{}", readelf(&inline));
+    let soname = if cfg!(target_vendor = "apple") { "libthaw_rt.1.dylib" } else { "libthaw_rt.so.1" };
+    assert!(needed(&shared).contains(soname), "{}", needed(&shared));
+    assert!(!needed(&inline).contains("libthaw_rt"), "{}", needed(&inline));
     let manifest = artifact_manifest_from_bytes(&std::fs::read(&shared).unwrap()).unwrap();
     assert_eq!(manifest["shared_rt"], true);
     let _ = std::fs::remove_dir_all(dir);
