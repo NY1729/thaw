@@ -152,6 +152,47 @@ mod optional_mask_tests {
     }
 }
 
+/// Element kind of a native typed array. The codes are shared with the runtime (`thaw_typed_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedKind {
+    I8 = 1,
+    U8Clamped = 2,
+    I16 = 3,
+    U16 = 4,
+    I32 = 5,
+    U32 = 6,
+}
+
+impl TypedKind {
+    pub fn from_class(name: &str) -> Option<Self> {
+        Some(match name {
+            "Int8Array" => Self::I8,
+            "Uint8ClampedArray" => Self::U8Clamped,
+            "Int16Array" => Self::I16,
+            "Uint16Array" => Self::U16,
+            "Int32Array" => Self::I32,
+            "Uint32Array" => Self::U32,
+            _ => return None,
+        })
+    }
+
+    pub fn from_code(code: f64) -> Option<Self> {
+        Some(match code as u8 {
+            1 => Self::I8,
+            2 => Self::U8Clamped,
+            3 => Self::I16,
+            4 => Self::U16,
+            5 => Self::I32,
+            6 => Self::U32,
+            _ => return None,
+        })
+    }
+
+    pub fn code(self) -> f64 {
+        f64::from(self as u8)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirType {
     F64,
@@ -182,6 +223,9 @@ pub enum HirType {
     /// dispatch can tell `buf.toString("utf8")` (decode) from an array's
     /// `.toString()` (comma-join). Elements are logically `u8`.
     Bytes,
+    /// A native element-typed array (`Int32Array`, ...): a `ByteView` whose `len` counts elements. Lowering-time
+    /// only (like `Bytes`, erased to `Array(F64)`); element access goes through the `__thaw_typed_*` intrinsics.
+    TypedArray(TypedKind),
     /// A native hash-table-backed `Map<K, V>`. `K` must be `F64` or `Str`
     /// (SameValueZero-equal numbers or content-equal strings) -- there is
     /// no reference-identity hashing for object/array keys, since nothing
@@ -267,7 +311,7 @@ pub fn native_exception_tag(ty: &HirType) -> Option<u64> {
     Some(match ty {
         HirType::Symbol => 20,
         HirType::Array(_) => 21,
-        HirType::Bytes => 22,
+        HirType::Bytes | HirType::TypedArray(_) => 22,
         HirType::Map(_, _) => 23,
         HirType::WeakMap(_, _) => 24,
         HirType::Set(_) => 25,
@@ -614,7 +658,7 @@ impl HirType {
     /// Whether this is the byte-buffer type (`Buffer` / `Uint8Array` / `ArrayBuffer` / `DataView`). Every check goes
     /// through here so the type can later carry its kind (`Bytes(kind)`) without touching the call sites again.
     pub fn is_bytes(&self) -> bool {
-        matches!(self, HirType::Bytes)
+        matches!(self, HirType::Bytes | HirType::TypedArray(_))
     }
 
     /// Type equality that treats a `Recursive` back-edge and the layout it names as the same type

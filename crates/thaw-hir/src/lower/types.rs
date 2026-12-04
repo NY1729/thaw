@@ -140,7 +140,7 @@ fn supports_generic_native_layout(ty: &HirType) -> bool {
         // `Object`/`Json` case above turned out to be.
         HirType::Array(inner) => supports_generic_native_layout(inner),
         // A byte buffer is the same native layout as `number[]` (see `erase_bytes`).
-        HirType::Bytes => true,
+        HirType::Bytes | HirType::TypedArray(_) => true,
         HirType::Optional(inner) | HirType::Nullable(inner) | HirType::Nullish(inner) => {
             supports_generic_native_layout(inner)
         }
