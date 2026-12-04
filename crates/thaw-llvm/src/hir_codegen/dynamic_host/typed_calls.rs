@@ -1922,6 +1922,23 @@ impl<'ctx> HirCompiler<'ctx> {
                 "js_await_watch",
             )
             .map_err(|error| error.to_string())?;
+        // The watch took its own lease on the value, so a fresh dynamic-call result (+1, owned by nobody
+        // else) is dropped here; a variable operand is borrowed and stays.
+        let fresh = match &args[0] {
+            HirExpr::DynamicCall(..) => true,
+            HirExpr::Call(callee, _) => matches!(callee.as_ref(), HirExpr::Var(n)
+                if n.starts_with("callDynamic") || n.starts_with("__thaw_call_selected_dynamic")),
+            _ => false,
+        };
+        if fresh {
+            self.builder
+                .build_call(
+                    self.module.get_function("thaw_tjs_release_handle").unwrap(),
+                    &[handle.into()],
+                    "js_await_release_operand",
+                )
+                .map_err(|error| error.to_string())?;
+        }
         Ok(promise.into())
     }
 
