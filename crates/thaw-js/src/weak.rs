@@ -147,3 +147,24 @@ pub(crate) fn install(it: &mut Interp) {
     });
     it.global.declare("__thaw_wr_deref", wr_deref, true);
 }
+
+/// Stores a bound function's `[target, this, ...args]` in its own `weak` table under `tok` (the closure keeps the
+/// token, so the table owns the values and the collector sees them as edges of the bound function).
+pub(crate) fn bound_put(f: &Obj, tok: &Rc<WkTok>, parts: Vec<Value>, it: &Interp) {
+    let data = it.array(parts);
+    f.weak
+        .get_or_init(Default::default)
+        .borrow_mut()
+        .push((Rc::downgrade(tok), data));
+}
+
+/// The `[target, this, ...args]` stored by `bound_put`.
+pub(crate) fn bound_parts(f: &ObjData, tok: &Rc<WkTok>) -> Option<Vec<Value>> {
+    match f.weak_find(tok)? {
+        Value::Object(a) => match &*a.kind.borrow() {
+            Kind::Array(items) => Some(items.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}

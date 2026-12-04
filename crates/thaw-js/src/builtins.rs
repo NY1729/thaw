@@ -2663,8 +2663,21 @@ impl Interp {
                 Value::Str(n) => n.to_string(),
                 _ => String::new(),
             };
+            // the values live in the bound function's own `weak` table (an edge for the cycle collector); the closure
+            // holds only the token and a weak pointer to its object
+            let tok = Rc::new(crate::weak::WkTok);
+            let me: Rc<std::cell::OnceCell<std::rc::Weak<ObjData>>> = Rc::default();
+            let (tok_c, me_c) = (tok.clone(), me.clone());
             let bound_fn = it.native(move |it, _, call_args| {
-                let mut all = bound_args.clone();
+                let parts = me_c
+                    .get()
+                    .and_then(std::rc::Weak::upgrade)
+                    .and_then(|b| crate::weak::bound_parts(&b, &tok_c));
+                let Some(parts) = parts else {
+                    return Ok(Value::Undefined);
+                };
+                let (target, bound_this) = (parts[0].clone(), parts[1].clone());
+                let mut all = parts[2..].to_vec();
                 all.extend_from_slice(call_args);
                 // `new bound(...)` constructs the target. ponytail: newTarget is the target itself, not the bound
                 // function, so `bound.prototype` is not consulted.
@@ -2674,7 +2687,11 @@ impl Interp {
                 it.call(&target, &bound_this, &all)
             });
             if let Value::Object(b) = &bound_fn {
-                it.rt.note_bound(b, target0.clone());
+                let mut parts = vec![target.clone(), bound_this.clone()];
+                parts.extend(bound_args.iter().cloned());
+                crate::weak::bound_put(b, &tok, parts, it);
+                let _ = me.set(Rc::downgrade(b));
+                it.rt.note_bound(b, tok.clone());
                 if target0.is_constructor() {
                     put_hidden(b, "@@ctor", Value::Bool(true));
                 }

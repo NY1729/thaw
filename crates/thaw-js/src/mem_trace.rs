@@ -416,39 +416,165 @@ fn describe(o: &Obj) -> String {
     )
 }
 
-/// Debug aid: the referrer chain (up to 12 levels) of the first live object whose description starts with `sig`.
+/// Debug aid: the referrer chain (up to 14 levels, objects and captured scopes) of the first live object whose
+/// description contains `sig`. A node whose strong count exceeds its referrer count is held from outside the
+/// registered graph (a Rust value, a native closure, a root).
 fn heap_referrers(sig: &str) {
-    use crate::gc::{obj_edges, Edge};
-    let objs = crate::gc_registry::live_objs();
-    let mut refs: HashMap<*const ObjData, Vec<usize>> = HashMap::new();
+    use crate::gc::{obj_edges, scope_edges, Edge};
+    let (objs, scopes) = crate::gc_registry::snapshot();
+    let objs: Vec<Obj> = objs.into_iter().flatten().collect();
+    let scopes: Vec<Rc<Scope>> = scopes.into_iter().flatten().collect();
+    // node = (is_scope, index)
+    let mut refs: HashMap<usize, Vec<(bool, usize)>> = HashMap::new();
+    let mut add = |from: (bool, usize), e: Edge| match e {
+        Edge::Obj(t) => refs
+            .entry(Rc::as_ptr(t) as *const u8 as usize)
+            .or_default()
+            .push(from),
+        Edge::Scope(t) => refs
+            .entry(Rc::as_ptr(t) as *const u8 as usize)
+            .or_default()
+            .push(from),
+    };
     for (i, o) in objs.iter().enumerate() {
-        obj_edges(o, &mut |e| {
-            if let Edge::Obj(t) = e {
-                refs.entry(Rc::as_ptr(t)).or_default().push(i);
-            }
-        });
+        obj_edges(o, &mut |e| add((false, i), e));
     }
+    for (i, s) in scopes.iter().enumerate() {
+        scope_edges(s, &mut |e| add((true, i), e));
+    }
+    let addr = |n: (bool, usize)| {
+        if n.0 {
+            Rc::as_ptr(&scopes[n.1]) as *const u8 as usize
+        } else {
+            Rc::as_ptr(&objs[n.1]) as *const u8 as usize
+        }
+    };
+    let rc = |n: (bool, usize)| {
+        if n.0 {
+            Rc::strong_count(&scopes[n.1])
+        } else {
+            Rc::strong_count(&objs[n.1])
+        }
+    };
+    let show = |n: (bool, usize)| {
+        if n.0 {
+            let names: Vec<String> = scopes[n.1]
+                .vars
+                .borrow()
+                .list
+                .iter()
+                .take(6)
+                .map(|(k, _)| k.to_string())
+                .collect();
+            format!("scope@{:#x} vars[{}]", addr(n), names.join(","))
+        } else {
+            describe(&objs[n.1])
+        }
+    };
     let Some(start) = objs.iter().position(|o| describe(o).contains(sig)) else {
         eprintln!("thaw-js heap-refs: no object matches {sig}");
         return;
     };
-    let mut cur = start;
-    let mut seen = std::collections::HashSet::new();
-    for depth in 0..12 {
-        eprintln!("thaw-js heap-refs {depth}: {}", describe(&objs[cur]));
-        seen.insert(cur);
-        let up = refs
-            .get(&Rc::as_ptr(&objs[cur]))
-            .cloned()
-            .unwrap_or_default();
-        eprintln!(
-            "thaw-js heap-refs    ({} referrers; rc {})",
-            up.len(),
-            Rc::strong_count(&objs[cur]) - 1
-        );
-        match up.into_iter().find(|i| !seen.contains(i)) {
-            Some(n) => cur = n,
-            None => break,
+    // shortest path from a root (a node held from outside the registered graph) to the target, by BFS over
+    // the forward edges; prints each hop with its root marker
+    let all: Vec<(bool, usize)> = (0..objs.len())
+        .map(|i| (false, i))
+        .chain((0..scopes.len()).map(|i| (true, i)))
+        .collect();
+    let ext = |n: (bool, usize)| {
+        rc(n)
+            .saturating_sub(1)
+            .saturating_sub(refs.get(&addr(n)).map_or(0, Vec::len))
+    };
+    let mut fwd: HashMap<(bool, usize), Vec<(bool, usize)>> = HashMap::new();
+    for (&t, froms) in &refs {
+        let _ = t;
+        let _ = froms;
+    }
+    let by_addr: HashMap<usize, (bool, usize)> = all.iter().map(|&n| (addr(n), n)).collect();
+    for (t, froms) in &refs {
+        if let Some(&tn) = by_addr.get(t) {
+            for &f in froms {
+                fwd.entry(f).or_default().push(tn);
+            }
         }
+    }
+    let mut prev: HashMap<(bool, usize), Option<(bool, usize)>> = HashMap::new();
+    let mut q = std::collections::VecDeque::new();
+    for &n in &all {
+        if ext(n) > 0 {
+            prev.insert(n, None);
+            q.push_back(n);
+        }
+    }
+    let target = (false, start);
+    while let Some(n) = q.pop_front() {
+        for &m in fwd.get(&n).map(Vec::as_slice).unwrap_or(&[]) {
+            if !prev.contains_key(&m) {
+                prev.insert(m, Some(n));
+                q.push_back(m);
+            }
+        }
+    }
+    // histogram of the roots that keep the matching objects alive
+    let mut by_root: HashMap<String, usize> = HashMap::new();
+    let mut deepest = (0usize, (false, start));
+    for (i, o) in objs.iter().enumerate() {
+        if !describe(o).contains(sig) {
+            continue;
+        }
+        let mut n = (false, i);
+        let mut hops = 0;
+        while let Some(Some(p)) = prev.get(&n) {
+            n = *p;
+            hops += 1;
+        }
+        if hops > deepest.0 {
+            deepest = (hops, (false, i));
+        }
+        let key = if prev.contains_key(&(false, i)) {
+            format!(
+                "{} hops={}",
+                show(n).split('@').next().unwrap_or(""),
+                hops.min(1)
+            ) + &format!(
+                " root={}",
+                show(n)
+                    .replace(|c: char| c == '@', "#")
+                    .split(' ')
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        } else {
+            "UNREACHABLE (garbage the collector skipped)".to_string()
+        };
+        *by_root.entry(key).or_default() += 1;
+    }
+    let mut v: Vec<_> = by_root.into_iter().collect();
+    v.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    for (k, n) in v.into_iter().take(12) {
+        eprintln!("thaw-js heap-refs-roots {n:>6}  {k}");
+    }
+    let target = deepest.1;
+    eprintln!(
+        "thaw-js heap-refs: deepest match is {} hops from its root",
+        deepest.0
+    );
+    if !prev.contains_key(&target) {
+        eprintln!("thaw-js heap-refs: the target is not reachable from any root (a garbage cycle the collector skipped)");
+        return;
+    }
+    let mut path = vec![target];
+    while let Some(Some(p)) = prev.get(path.last().unwrap()) {
+        path.push(*p);
+    }
+    path.reverse();
+    for (d, n) in path.iter().enumerate() {
+        eprintln!(
+            "thaw-js heap-refs {d}: {}  external_rc={}",
+            show(*n),
+            ext(*n)
+        );
     }
 }

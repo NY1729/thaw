@@ -77,3 +77,24 @@ fn weak_entries_of_a_dropped_map_are_pruned() {
         "var k={}; for(var i=0;i<100;i++){ var m=new WeakMap(); m.set(k,{}); } var last=new WeakMap(); last.set(k,1); last.get(k)===1",
     );
 }
+
+#[test]
+fn bound_function_cycles_are_collected() {
+    force_enabled();
+    let mut it = Interp::new();
+    run(
+        &mut it,
+        "var refs=[]; (function(){ for(var i=0;i<50;i++){ var o={n:i}; o.f=function(a){ return this.n+a }.bind(o,1); refs.push(new WeakRef(o)); } })();",
+    );
+    it.collect_cycles();
+    truthy(
+        &mut it,
+        "refs.every(function(r){ return r.deref()===undefined })",
+    );
+    truthy(
+        &mut it,
+        "var live={n:2}; live.f=function(a,b){ return this.n+a+b }.bind(live,3); live.f(4)===9 && new (function P(x){this.x=x}.bind(null,5))().x===5",
+    );
+    it.collect_cycles();
+    truthy(&mut it, "live.f(1)===6");
+}

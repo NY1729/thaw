@@ -174,7 +174,10 @@ pub(crate) struct Rt {
     pub(crate) args_iter: Option<(Rc<str>, Value)>,
     /// Bound function (by address) -> its target, for `instanceof` (OrdinaryHasInstance unwraps a bound function).
     /// Entries whose bound function died are dropped when the map doubles.
-    pub(crate) bound_targets: crate::FxMap<usize, (std::rc::Weak<crate::ObjData>, Value)>,
+    /// Bound function -> the token under which its `[target, this, ...args]` array sits in its `weak` table
+    /// (`weak.rs`); no value is held here, so a bound function stays collectible.
+    pub(crate) bound_targets:
+        crate::FxMap<usize, (std::rc::Weak<crate::ObjData>, Rc<crate::weak::WkTok>)>,
     pub(crate) bound_sweep_at: usize,
     pub(crate) pending_nt: Option<Value>,
     /// Count of `super(...)` calls made so far: a derived constructor that returns without raising it never called super.
@@ -215,18 +218,19 @@ pub(crate) struct Rt {
 }
 
 impl Rt {
-    pub(crate) fn note_bound(&mut self, bound: &Obj, target: Value) {
+    pub(crate) fn note_bound(&mut self, bound: &Obj, tok: Rc<crate::weak::WkTok>) {
         if self.bound_targets.len() >= self.bound_sweep_at.max(256) {
             self.bound_targets.retain(|_, (w, _)| w.strong_count() > 0);
             self.bound_sweep_at = self.bound_targets.len() * 2;
         }
         self.bound_targets
-            .insert(Rc::as_ptr(bound) as usize, (Rc::downgrade(bound), target));
+            .insert(Rc::as_ptr(bound) as usize, (Rc::downgrade(bound), tok));
     }
 
     pub(crate) fn bound_target(&self, f: &Obj) -> Option<Value> {
-        let (w, t) = self.bound_targets.get(&(Rc::as_ptr(f) as usize))?;
-        w.upgrade().filter(|o| Rc::ptr_eq(o, f)).map(|_| t.clone())
+        let (w, tok) = self.bound_targets.get(&(Rc::as_ptr(f) as usize))?;
+        w.upgrade().filter(|o| Rc::ptr_eq(o, f))?;
+        crate::weak::bound_parts(f, tok).map(|mut p| p.swap_remove(0))
     }
 
     /// The intrinsic prototypes and host objects this realm's loop holds (teardown roots, lib.rs).
