@@ -120,6 +120,31 @@ jobs:
             tail -60 link.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      # A small socket/fd-free slice of tests/node-compat (thaw vs the runner's node); failures are listed, not gating.
+      - name: node-compat subset
+        if: always()
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          mkdir -p subset
+          ls tests/node-compat | grep -E '^(console|path|json|date|buffer|string|array|math|number|regexp|map|set)-' \
+            | awk -F- '{c[$1]++; if (c[$1] <= 12) print}' | while read -r f; do cp "tests/node-compat/$f" subset/; done
+          ls subset | wc -l
+          THAW_NODE_COMPAT_JOBS=2 ./target/debug/thaw.exe node-compat subset > nc.json 2> nc.err || true
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          print("## node-compat subset (${{ matrix.name }})")
+          try:
+              report = json.load(open("nc.json"))
+          except Exception as error:
+              print("no report:", error)
+              print("```"); print(open("nc.err").read()[-3000:]); print("```")
+          else:
+              print(f"total {report['total']}, bugs {report['bugs']}, reference errors {report['referenceErrors']}")
+              for row in report["results"]:
+                  if row["classification"] == "bug" or row["actual"] == "unsupported":
+                      print("- `%s`: %s (%s) %s" % (row["name"], row["classification"], row["actual"], row.get("detail", "")[:200].replace("\n", " ")))
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -127,3 +152,5 @@ jobs:
           path: |
             check.log
             link.log
+            nc.json
+            nc.err
