@@ -64,8 +64,8 @@ def run(p, eng, tmp):
 
 
 def run_once(p, eng, tmp):
-    src = open(p, encoding='utf-8').read()
-    inc, fl, ft, neg = meta(src)
+    src = open(p, encoding='utf-8', newline='').read()
+    inc, fl, ft, neg = meta(src.replace('\r\n', '\n').replace('\r', '\n'))
     rel = os.path.relpath(p, T)
     temporal_runs = rel.startswith('test/built-ins/Temporal/') and not rel.startswith(SKIP_TEMPORAL)
     for f in ft:

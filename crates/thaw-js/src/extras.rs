@@ -591,15 +591,13 @@ pub(crate) const EXTRAS: &str = r#"
   var sIdx = SP.indexOf, sSlice = SP.slice, sCPA = SP.codePointAt;
   function has(str, c) { return sIdx.call(str, c) >= 0; }
   function isObj(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
-  // instances carry own `source` / `flags` data props in thaw-js; any other own key (exec, global, ...) means a user override
+  // an instance's only own key is `lastIndex`; any other (exec, flags, global, ...) means a user override
   function pristine(rx) {
     if (gpo(rx) !== RXP || RXP.exec !== origExec) return false;
     var names = gopn(rx);
-    if (names.length > 3) return false;
+    if (names.length > 1) return false;
     var d = gopd(rx, 'lastIndex');
-    if (!d || !d.writable) return false;
-    d = gopd(rx, 'flags');
-    return !d || 'value' in d;
+    return !!d && d.writable;
   }
   function isRX(v) {
     if (!isObj(v) || v === RXP) return false;
