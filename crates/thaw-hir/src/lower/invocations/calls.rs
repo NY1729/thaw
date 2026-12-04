@@ -3538,10 +3538,12 @@ impl<'a> FnLowerer<'a> {
         if let Expr::Member(member) = callee_expr.as_ref() {
             if let MemberProp::Computed(computed) = &member.prop {
                 // A `Json` key is only taken for a non-identifier receiver (`this[k]()`); `arr[i]()` stays an element call.
-                let named = self.json_receiver_candidate(&member.obj)
+                let bytes_receiver = self.peek_type_without_lowering(&member.obj).is_some_and(|ty| ty.is_bytes());
+                let named = (self.json_receiver_candidate(&member.obj) || bytes_receiver)
                     && match self.computed_key_type(&computed.expr) {
                         Some(HirType::Str) => true,
-                        Some(HirType::Json) => !matches!(member.obj.as_ref(), Expr::Ident(_)),
+                        Some(HirType::Optional(inner)) => bytes_receiver && *inner == HirType::Str,
+                        Some(HirType::Json) => bytes_receiver || !matches!(member.obj.as_ref(), Expr::Ident(_)),
                         _ => false,
                     };
                 if named {

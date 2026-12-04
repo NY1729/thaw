@@ -1,0 +1,5 @@
+{
+  "name": "Object.prototype.toString.call on live URL handles reports the class tag",
+  "expect": "matched",
+  "source": "function main(): void {\n  const sp = new URLSearchParams('a=1');\n  const u = new URL('http://example.org/');\n  console.log(Object.prototype.toString.call(sp));\n  console.log(Object.prototype.toString.call(u));\n  const any1: any = u;\n  console.log(Object.prototype.toString.call(any1));\n}\n"
+}
