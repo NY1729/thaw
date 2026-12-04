@@ -499,6 +499,8 @@ pub struct HirCompiler<'ctx> {
     /// is not zeroed by a loop's in-place append state (the body compiles
     /// separately), so it must keep the plain path.
     function_body_text: String,
+    /// Entry-block slots holding fresh JsValue handles to release once the enclosing dynamic call has used them.
+    deferred_arg_releases: Vec<PointerValue<'ctx>>,
     /// Names captured by real (non-inlined) closures; see `function_body_text`.
     real_closure_names: std::collections::BTreeSet<String>,
     /// Loop-local string variable cell -> its `[owned, len, cap]` append state.
@@ -894,6 +896,7 @@ impl<'ctx> HirCompiler<'ctx> {
             pending_js_capture_claims: HashMap::new(),
             captured_names: None,
             function_body_text: String::new(),
+            deferred_arg_releases: Vec::new(),
             real_closure_names: std::collections::BTreeSet::new(),
             string_append_states: HashMap::new(),
             async_frame_cells: HashSet::new(),

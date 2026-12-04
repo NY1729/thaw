@@ -10,6 +10,100 @@ use super::*;
 
 /// Name of the intrinsic the generated statement calls (compiled to `thaw_tjs_release_handle`).
 pub const RELEASE_LOCAL: &str = "__thaw_js_release_local";
+/// Wraps a fresh handle whose release the enclosing dynamic call performs after the call.
+pub const DEFER_RELEASE: &str = "__thaw_js_defer_release";
+
+const DYNAMIC_METHOD_CALLEES: &[&str] = &[
+    "callDynamicMethod",
+    "callDynamicMethodHandle",
+    "__thaw_call_selected_dynamic_method",
+    "__thaw_call_selected_dynamic_method_handle",
+];
+
+/// In the argument graph of a dynamic method call, an object literal's `JsValue` field that is a fresh call
+/// result is owned by a temporary struct nobody frees: let the call release it after the call.
+fn defer_object_field_releases(expr: &mut HirExpr) {
+    match expr {
+        HirExpr::ArrayLit(values) => values.iter_mut().for_each(defer_object_field_releases),
+        HirExpr::Call(callee, args) => {
+            defer_field_binding(callee, args);
+            args.iter_mut().for_each(defer_object_field_releases);
+        }
+        _ => {}
+    }
+}
+
+/// `Call(Lambda(params -> body), args)` binding object fields; the next field binds in the body (a nested call).
+fn defer_field_binding(callee: &mut HirExpr, args: &mut Vec<HirExpr>) {
+    flatten_field_bindings(callee, args);
+    let HirExpr::Lambda(_, params, HirType::Object(_), body) = callee else {
+        return;
+    };
+    if !field_iife_body(body) {
+        return;
+    }
+    for (param, arg) in params.iter().zip(args.iter_mut()) {
+        if param.ty == HirType::JsValue
+            && param.name.starts_with("__thaw_object_field_")
+            && fresh_value(arg)
+        {
+            let inner = std::mem::replace(arg, HirExpr::Lit(HirLit::Bool(false)));
+            *arg = HirExpr::Call(Box::new(HirExpr::Var(DEFER_RELEASE.into())), vec![inner]);
+        }
+    }
+}
+
+/// `Call(Lambda([c], [f1] -> Call(Lambda([f1], [f2] -> literal), [a2])), [a1])` becomes one binding
+/// `Call(Lambda([], [f1, f2] -> literal), [a1, a2])` (same evaluation order, no closure capturing `f1`).
+fn flatten_field_bindings(callee: &mut HirExpr, args: &mut Vec<HirExpr>) {
+    loop {
+        let HirExpr::Lambda(captures, params, HirType::Object(_), body) = callee else {
+            return;
+        };
+        let nested = matches!(body.as_ref(), HirExpr::Call(inner, _)
+            if matches!(inner.as_ref(), HirExpr::Lambda(_, inner_params, HirType::Object(_), _)
+                if inner_params.iter().all(|p| p.name.starts_with("__thaw_object_field_"))))
+            && params
+                .iter()
+                .all(|p| p.name.starts_with("__thaw_object_field_"))
+            && field_iife_body(body);
+        if !nested {
+            return;
+        }
+        let HirExpr::Call(inner, inner_args) =
+            std::mem::replace(body.as_mut(), HirExpr::Lit(HirLit::Bool(false)))
+        else {
+            unreachable!()
+        };
+        let HirExpr::Lambda(_, inner_params, _, inner_body) = *inner else {
+            unreachable!()
+        };
+        captures.clear();
+        params.extend(inner_params);
+        args.extend(inner_args);
+        **body = *inner_body;
+    }
+}
+
+/// The body of an object-field binding lambda: the literal itself, or the next field's binding call.
+fn field_iife_body(body: &HirExpr) -> bool {
+    match body {
+        HirExpr::ObjectLit(_) => true,
+        HirExpr::Call(callee, _) => {
+            matches!(callee.as_ref(), HirExpr::Lambda(_, _, HirType::Object(_), inner) if field_iife_body(inner))
+        }
+        _ => false,
+    }
+}
+
+fn fresh_value(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::DynamicCall(..) => true,
+        HirExpr::Call(callee, _) => matches!(callee.as_ref(), HirExpr::Var(n)
+            if n.starts_with("callDynamic") || n.starts_with("__thaw_call_selected_dynamic")),
+        _ => false,
+    }
+}
 
 const BORROWING_CALLEES: &[&str] = &[
     "callDynamicMethodHandle",
@@ -200,6 +294,11 @@ fn visit_expr(expr: &mut HirExpr, cx: &Cx) {
             visit_expr(second, cx);
         }
         HirExpr::Call(callee, args) => {
+            if let HirExpr::Var(f) = callee.as_ref() {
+                if !cx.counting && args.len() == 3 && DYNAMIC_METHOD_CALLEES.contains(&f.as_str()) {
+                    defer_object_field_releases(&mut args[2]);
+                }
+            }
             match callee.as_ref() {
                 HirExpr::Var(f) if BORROWING_CALLEES.contains(&f.as_str()) => {
                     if let Some(HirExpr::Var(receiver)) = args.first() {
