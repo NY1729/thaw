@@ -222,7 +222,11 @@ fn lib_build_clamp_fixture_exports_scalar_symbol() {
 
     // GNU nm lists the dynamic table; Apple nm lists global defined symbols with a leading `_`.
     let nm = if cfg!(target_vendor = "apple") {
-        lib_command_stdout(Command::new("nm").args(["-g", "-U"]).arg(&so)).replace(" _thaw_", " thaw_")
+        lib_command_stdout(Command::new("nm").args(["-g", "-U"]).arg(&so))
+            .lines()
+            .map(|line| line.replacen(" _", " ", 1))
+            .collect::<Vec<_>>()
+            .join("\n")
     } else {
         lib_command_stdout(Command::new("nm").arg("-D").arg("--defined-only").arg(&so))
     };
@@ -311,7 +315,11 @@ fn lib_called_from_c_with_ahead_of_time_scalar_programs() {
             .arg(&exe),
     );
     // No call into the JIT remains: every program was lowered by the code generator.
-    let undefined = lib_command_stdout(Command::new("nm").arg("-D").arg("--undefined-only").arg(&so));
+    let undefined = if cfg!(target_vendor = "apple") {
+        lib_command_stdout(Command::new("nm").arg("-u").arg(&so))
+    } else {
+        lib_command_stdout(Command::new("nm").arg("-D").arg("--undefined-only").arg(&so))
+    };
     assert!(!undefined.contains("thaw_jit_call_f64"), "{undefined}");
     let out = lib_command_stdout(Command::new(&exe).env_remove("LD_LIBRARY_PATH"));
     assert_eq!(out, "3\n1\n2\nnan\n1.5\n");
