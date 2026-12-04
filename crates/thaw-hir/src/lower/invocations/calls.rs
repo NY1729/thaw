@@ -3107,6 +3107,32 @@ impl<'a> FnLowerer<'a> {
                             );
                         }
                     }
+                    // `server.on('request', cb)` on a typed server: one more request listener. The free function takes
+                    // the record's `__thaw_setNumberOption` closure (it carries the server state) because an FFI argument
+                    // of record type is flattened field by field.
+                    if requested_property == "on"
+                        && call.args.len() == 2
+                        && call.args.iter().all(|arg| arg.spread.is_none())
+                        && matches!(call.args[0].expr.as_ref(), Expr::Lit(Lit::Str(event)) if event.value == *"request")
+                        && matches!(&object_ty, HirType::Object(fields) if fields.iter().any(|(name, _)| name == "__thaw_setNumberOption"))
+                        && self.signatures.contains_key("__thaw_serverOnRequest")
+                    {
+                        let handle = Expr::Member(MemberExpr {
+                            span: member.span,
+                            obj: member.obj.clone(),
+                            prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("__thaw_setNumberOption".into(), member.span)),
+                        });
+                        let mut routed = call.clone();
+                        routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                            "__thaw_serverOnRequest".into(),
+                            call.span,
+                        ))));
+                        routed.args = vec![
+                            swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(handle) },
+                            call.args[1].clone(),
+                        ];
+                        return self.lower_call(&routed);
+                    }
                     let resolved_property = match (requested_property, call.args.len()) {
                         ("listen", 2) => "__thaw_listenWithCallback",
                         ("listen", 3) => "__thaw_listenWithHostCallback",
