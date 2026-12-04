@@ -164,7 +164,12 @@ pub(crate) const EXTRAS: &str = r#"
     })();
   });
   var SP = String.prototype;
-  def(SP, 'at', function (i) { i = Math.trunc(i) || 0; if (i < 0) i += this.length; return i >= 0 && i < this.length ? this[i] : undefined; });
+  // RequireObjectCoercible(this) then ToString(this) (a Symbol throws)
+  function thisStr(t, name) {
+    if (t === null || t === undefined) throw new TypeError('String.prototype.' + name + ' called on null or undefined');
+    return '' + t;
+  }
+  def(SP, 'at', function (i) { 'use strict'; var s = thisStr(this, 'at'); i = Math.trunc(i) || 0; if (i < 0) i += s.length; return i >= 0 && i < s.length ? s[i] : undefined; });
   def(SP, 'trimLeft', SP.trimStart);
   def(SP, 'trimRight', SP.trimEnd);
   var spLower = SP.toLowerCase, spUpper = SP.toUpperCase;
@@ -547,7 +552,7 @@ pub(crate) const EXTRAS: &str = r#"
   var unscopableNames = ['at', 'copyWithin', 'entries', 'fill', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'includes', 'keys', 'toReversed', 'toSorted', 'toSpliced', 'values'];
   for (var u = 0; u < unscopableNames.length; u++) unscopables[unscopableNames[u]] = true;
   Object.defineProperty(AP, Symbol.unscopables, { value: unscopables, writable: false, enumerable: false, configurable: true });
-  def(SP, Symbol.iterator, function () { return makeIter(Array.from(String(this)), 'String Iterator'); });
+  def(SP, Symbol.iterator, function () { 'use strict'; return makeIter(Array.from(thisStr(this, '[Symbol.iterator]')), 'String Iterator'); });
   Object.defineProperty(Object.prototype, '__proto__', {
     get: function () { return Object.getPrototypeOf(this); },
     set: function (p) { Object.setPrototypeOf(this, p); },
