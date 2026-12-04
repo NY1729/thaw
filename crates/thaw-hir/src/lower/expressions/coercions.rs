@@ -2615,6 +2615,20 @@ impl<'a> FnLowerer<'a> {
         native: HirExpr,
         ty: &HirType,
     ) -> Result<HirExpr, String> {
+        // `any === (string | undefined)`: absent compares as `undefined`, present as the payload.
+        if let HirType::Optional(payload) = ty {
+            let present = self.strict_json_vs_native(
+                json.clone(),
+                HirExpr::OptionalValue(Box::new(native.clone()), payload.as_ref().clone()),
+                payload,
+            )?;
+            let absent = self.lower_strict_equality(json, HirExpr::Lit(HirLit::Undefined))?;
+            return Ok(Self::strict_if(
+                HirExpr::OptionalIsNone(Box::new(native), payload.as_ref().clone()),
+                absent,
+                present,
+            ));
+        }
         if matches!(ty, HirType::Object(fields)
             if !fields.iter().any(|(name, _)| name.starts_with("__thaw_class_identity_\u{1e}"))
                 && Self::fixed_object_supports_live_projection(ty))
