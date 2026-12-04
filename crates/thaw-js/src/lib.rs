@@ -371,11 +371,12 @@ pub struct ObjData {
     /// Weak-collection entries keyed by this object (`weak.rs`): value per WeakMap token, owned by the key.
     weak: weak::WeakTable,
     /// Bytes this object has charged to the heap limit (`heap_limit`); credited back when it drops.
-    charged: Cell<usize>,
+    // ponytail: u32 (saturating) keeps ObjData one word smaller; an object past 4 GB under-credits. Widen if that matters.
+    charged: Cell<u32>,
     /// Created as a closure (`Kind::Closure`), so `mem_trace` counts it as one (kind may change later).
     closure_counted: bool,
     /// Index in the `gc_registry` object list, or `gc_registry::NONE`.
-    reg_idx: Cell<usize>,
+    reg_idx: Cell<u32>,
     /// An object a native addon holds a finalizable reference to (`napi_weak`): its drop queues the release.
     watched: Cell<bool>,
     /// Bit 0 `name`, bit 1 `length`: a closure's synthesized own key that was `delete`d (no real `Prop` to remove).
@@ -392,7 +393,7 @@ impl ObjData {
 
 impl Drop for ObjData {
     fn drop(&mut self) {
-        heap_limit::credit(self.charged.get());
+        heap_limit::credit(self.charged.get() as usize);
         crate::mem_trace::obj_dropped(self.closure_counted);
         gc_registry::unregister_obj(self);
         if self.watched.get() {
@@ -410,11 +411,19 @@ pub(crate) fn grow_slots(o: &ObjData, elem: usize, before: usize, after: usize) 
     }
     if after > before {
         let n = heap_limit::charge(elem * (after - before));
-        o.charged.set(o.charged.get() + n);
+        o.charged.set(
+            o.charged
+                .get()
+                .saturating_add(n.min(u32::MAX as usize) as u32),
+        );
     } else {
         let n = elem * (before - after);
         heap_limit::credit(n);
-        o.charged.set(o.charged.get().saturating_sub(n));
+        o.charged.set(
+            o.charged
+                .get()
+                .saturating_sub(n.min(u32::MAX as usize) as u32),
+        );
     }
 }
 
@@ -439,7 +448,7 @@ pub(crate) fn account(o: &ObjData) {
         return;
     }
     let now = estimate_bytes(o);
-    let before = o.charged.replace(now);
+    let before = o.charged.replace(now.min(u32::MAX as usize) as u32) as usize;
     if now > before {
         heap_limit::charge(now - before);
     } else {
@@ -1348,7 +1357,7 @@ pub struct Scope {
     /// `SK_*` bits: what kind of frame this scope is, for direct eval.
     kind: Cell<u8>,
     /// Index in the `gc_registry` scope list, or `gc_registry::NONE` (set only once a closure captures it).
-    reg_idx: Cell<usize>,
+    reg_idx: Cell<u32>,
 }
 
 /// A scope that receives the `var`s and functions of sloppy direct eval code: a call frame, the global

@@ -291,12 +291,12 @@ impl Graph {
     fn id_of(&self, e: Edge) -> Option<usize> {
         match e {
             Edge::Obj(o) => {
-                let i = o.reg_idx.get();
+                let i = o.reg_idx.get() as usize;
                 (i < self.objs.len() && self.objs[i].as_ref().is_some_and(|s| Rc::ptr_eq(s, o)))
                     .then_some(i)
             }
             Edge::Scope(s) => {
-                let j = s.reg_idx.get();
+                let j = s.reg_idx.get() as usize;
                 (j < self.scopes.len() && self.scopes[j].as_ref().is_some_and(|x| Rc::ptr_eq(x, s)))
                     .then(|| self.objs.len() + j)
             }
