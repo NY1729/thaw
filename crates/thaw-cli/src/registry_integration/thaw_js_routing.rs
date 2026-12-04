@@ -994,7 +994,13 @@ fn thaw_js_path_bundle(root_bundle: &str, builtin: &str) -> String {
 
 /// The peer-group key of each routed bundle (`names[i]`; `deps[i]` = the routed bundles `i` requires by name): the
 /// least name of its connected component in the peer-require graph, `None` for a singleton (it runs in its own realm).
-pub(crate) fn thaw_js_peer_group_keys(names: &[&str], deps: &[Vec<usize>]) -> Vec<Option<String>> {
+/// The `shared` bundles (the built-in `node:*` modules) are one component too: Node has one realm, so an array made by
+/// `node:http` has the program's `Array.prototype`.
+pub(crate) fn thaw_js_peer_group_keys(
+    names: &[&str],
+    deps: &[Vec<usize>],
+    shared: &[bool],
+) -> Vec<Option<String>> {
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
             parent[i] = parent[parent[i]];
@@ -1008,6 +1014,12 @@ pub(crate) fn thaw_js_peer_group_keys(names: &[&str], deps: &[Vec<usize>]) -> Ve
             let (a, b) = (root(&mut parent, i), root(&mut parent, j));
             parent[a] = b;
         }
+    }
+    let mut first_shared = None;
+    for i in (0..deps.len()).filter(|&i| shared[i]) {
+        let first = *first_shared.get_or_insert(i);
+        let (a, b) = (root(&mut parent, i), root(&mut parent, first));
+        parent[a] = b;
     }
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); deps.len()];
     for i in 0..deps.len() {
@@ -1472,16 +1484,16 @@ fn thaw_js_class_accessor_lines_are_class_members_like_methods() {
 fn thaw_js_peer_pair_gets_one_group_key_and_an_unrelated_package_none() {
     // index 1 (`pg`) is required by index 0 (`drizzle-orm`); index 2 (`zod`) has no peer edge
     let deps = vec![vec![1], vec![], vec![]];
-    let keys = thaw_js_peer_group_keys(&["drizzle-orm", "pg", "zod"], &deps);
+    let keys = thaw_js_peer_group_keys(&["drizzle-orm", "pg", "zod"], &deps, &[false; 3]);
     assert_eq!(keys, vec![Some("drizzle-orm".to_string()), Some("drizzle-orm".to_string()), None]);
 }
 
 #[test]
 fn thaw_js_peer_group_key_is_the_least_member_name_whatever_the_order() {
     // the same pair listed the other way round, and a transitive chain a -> b -> c: one key each
-    let pair = thaw_js_peer_group_keys(&["pg", "drizzle-orm"], &[vec![1], vec![]]);
+    let pair = thaw_js_peer_group_keys(&["pg", "drizzle-orm"], &[vec![1], vec![]], &[false; 2]);
     assert_eq!(pair, vec![Some("drizzle-orm".to_string()); 2]);
-    let chain = thaw_js_peer_group_keys(&["c", "b", "a"], &[vec![1], vec![2], vec![]]);
+    let chain = thaw_js_peer_group_keys(&["c", "b", "a"], &[vec![1], vec![2], vec![]], &[false; 3]);
     assert_eq!(chain, vec![Some("a".to_string()); 3]);
 }
 

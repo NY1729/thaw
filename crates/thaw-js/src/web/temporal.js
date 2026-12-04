@@ -115,10 +115,12 @@
   function relativeToOption(options) { return toRelativeTo(options.relativeTo); }
 
   // [precision, smallestUnit, roundingMode] for toString of a time-bearing type (digits, rounding, unit read in spec order)
-  function stringOptions(options) {
+  // `after` runs once every option is read (Instant.toString reads `timeZone` there) and before the unit is validated
+  function stringOptions(options, after) {
     const digits = digitsOption(options);
     const mode = modeOption(options);
-    const unit = unitOption(options, 'smallestUnit', 'time', false);
+    const unit = unitOption(options, 'smallestUnit', after ? null : 'time', false);
+    if (after) { after(); unitInGroup(unit, 'time'); }
     if (unit === 'hour') throw new RangeError('smallestUnit must be minute or smaller');
     return [digits, unit, mode];
   }
@@ -303,8 +305,8 @@
     toString(options = undefined) {
       const s = need(this, 'Instant');
       const o = getOptions(options);
-      let tz = o.timeZone;
-      const so = stringOptions(o);
+      let tz;
+      const so = stringOptions(o, () => { tz = o.timeZone; });
       if (tz !== undefined) tz = toTimeZoneId(tz);
       return call('inst_str', s.ns, tz === undefined ? '' : tz, ...so);
     }
@@ -354,6 +356,14 @@
     if (o.timeZone !== undefined) return false;
     return true;
   }
+  // constructors take an identifier, never an ISO string (ParseTemporal*String is for from/with)
+  function ctorId(v, bad) { if (bad.test(v)) throw new RangeError('invalid identifier ' + v); return v; }
+  // field-time syntax checks (before later fields' types are read)
+  function checkField(n, p) {
+    if (n === 'monthCode' && !/^M\d\dL?$/.test(p)) throw new RangeError('invalid monthCode ' + p);
+    if (n === 'offset' && !/^[+-]\d\d(?::\d\d(?::\d\d(?:[.,]\d{1,9})?)?|\d\d(?:\d\d(?:[.,]\d{1,9})?)?)?$/.test(p)) throw new RangeError('invalid offset ' + p);
+    return p;
+  }
   function calendarOf(item) { const c = item.calendar; return c === undefined ? 'iso8601' : toCalendarId(c); }
   function toCalendarId(c) {
     if (isObject(c)) { const s = slots.get(c); if (s && s.cal !== undefined) return s.cal; }
@@ -365,7 +375,7 @@
   // PrepareCalendarFields over a property bag: `want` = [dateFields?, timeFields?]. Values come back as strings for the natives
   function readFields(item, cal, withDate, withTime, partial) {
     const names = [];
-    if (withDate) names.push('day', 'month', 'monthCode', 'year');
+    if (withDate) names.push(...(withDate === 'ym' ? ['month', 'monthCode', 'year'] : withDate === 'y' ? ['year'] : ['day', 'month', 'monthCode', 'year']));
     if (withDate && ERA_CALENDARS.has(cal)) names.push('era', 'eraYear');
     if (withTime) names.push('hour', 'microsecond', 'millisecond', 'minute', 'nanosecond', 'second');
     names.sort();
@@ -376,11 +386,11 @@
       if (v === undefined) continue;
       any = true;
       switch (n) {
-        case 'day': case 'month': out[n] = String(posInt(v)); break;
+        case 'day': case 'month': out[n] = String(Math.min(posInt(v), 255)); break;
         case 'monthCode': {
           const p = toPrimitive(v, 'string');
           if (typeof p !== 'string') throw new TypeError('monthCode must be a string');
-          out[n] = p; break;
+          out[n] = checkField(n, p); break;
         }
         case 'era': out[n] = toStr(v); break;
         default: out[n] = dec(truncInt(v));
@@ -513,7 +523,7 @@
       const y = truncInt(isoYear), m = truncInt(isoMonth), d = truncInt(isoDay);
       if (calendar === undefined) calendar = 'iso8601';
       if (typeof calendar !== 'string') throw new TypeError('calendar must be a string');
-      const c = call('cal_canon', calendar);
+      const c = call('cal_canon', ctorId(calendar, /[^A-Za-z0-9-]|^\d/));
       slots.set(this, { kind: 'PlainDate', d: call('d_new', dec(y), dec(m), dec(d), c), cal: c });
     }
     static from(item, options = undefined) { return wrapDate(toDate(item, options)); }
@@ -580,7 +590,7 @@
       return wrapDur(call('d_since', s.d, o, ...diffGroup(getOptions(options), 'date')));
     }
     equals(other) { const s = need(this, 'PlainDate'); return s.d === toDate(other); }
-    toPlainDateTime(temporalTime = undefined) { const s = need(this, 'PlainDate'); return wrapDateTime(call('d_todt', s.d, toTimeOrMidnight(temporalTime) === midnight ? '' : toTimeOrMidnight(temporalTime))); }
+    toPlainDateTime(temporalTime = undefined) { const s = need(this, 'PlainDate'); const t = toTimeOrMidnight(temporalTime); return wrapDateTime(call('d_todt', s.d, t === midnight ? '' : t)); }
     toString(options = undefined) { const s = need(this, 'PlainDate'); return call('d_str', s.d, showCalendarOption(getOptions(options))); }
     toJSON() { return call('d_str', need(this, 'PlainDate').d, 'auto'); }
     toLocaleString(locales = undefined, options = undefined) { const s = need(this, 'PlainDate'); return localeString(this, () => call('d_str', s.d, 'auto'), locales, options); }
@@ -617,7 +627,7 @@
       const t = [hour, minute, second, millisecond, microsecond, nanosecond].map(v => (v === undefined ? '0' : dec(truncInt(v))));
       if (calendar === undefined) calendar = 'iso8601';
       if (typeof calendar !== 'string') throw new TypeError('calendar must be a string');
-      const c = call('cal_canon', calendar);
+      const c = call('cal_canon', ctorId(calendar, /[^A-Za-z0-9-]|^\d/));
       slots.set(this, { kind: 'PlainDateTime', dt: call('dt_new', dec(y), dec(m), dec(d), ...t, c), cal: c });
     }
     static from(item, options = undefined) { return wrapDateTime(toDateTime(item, options)); }
@@ -730,17 +740,17 @@
       const v = item[n];
       if (v === undefined) continue;
       switch (n) {
-        case 'day': case 'month': out[n] = String(posInt(v)); break;
+        case 'day': case 'month': out[n] = String(Math.min(posInt(v), 255)); break;
         case 'monthCode': {
           const p = toPrimitive(v, 'string');
           if (typeof p !== 'string') throw new TypeError('monthCode must be a string');
-          out[n] = p; break;
+          out[n] = checkField(n, p); break;
         }
         case 'era': out[n] = toStr(v); break;
         case 'offset': {
           const p = toPrimitive(v, 'string');
           if (typeof p !== 'string') throw new TypeError('offset must be a string');
-          out[n] = p; break;
+          out[n] = checkField(n, p); break;
         }
         case 'timeZone': out[n] = toTimeZoneId(v); break;
         default: out[n] = dec(truncInt(v));
@@ -786,12 +796,12 @@
       return call('z_fields', ov, d, off, cal, out.timeZone, f(out, 'offset'), ...dateParts(out), ...timeParts(out));
     }
     if (typeof item !== 'string') throw new TypeError('invalid zoned date-time');
-    const probe = call('z_parse', item, '', '');
+    call('z_parse', item, '', 'ignore'); // syntax first; an offset mismatch is judged under the offset option
     const o = getOptions(options);
     const d = disambiguationOption(o);
     const off = offsetOption(o, 'reject');
     overflowOption(o);
-    return d === '' && off === 'reject' ? probe : call('z_parse', item, d, off);
+    return call('z_parse', item, d, off);
   }
   const zGet = (o, p) => call('z_get', need(o, 'ZonedDateTime').z, p);
   const zNum = (o, p) => { const v = zGet(o, p); return v === '' ? undefined : +v; };
@@ -803,8 +813,7 @@
       const s = slots.get(item);
       if (s && s.kind === 'PlainYearMonth') { overflowOption(getOptions(options)); return s.ym; }
       const c = calendarOf(item);
-      const { out } = readFields(item, c, true, false);
-      delete out.day;
+      const { out } = readFields(item, c, 'ym', false);
       if ((out.year === undefined && !(out.era !== undefined && out.eraYear !== undefined)) || (out.month === undefined && out.monthCode === undefined)) throw new TypeError('year-month fields are required');
       const ov = overflowOption(getOptions(options));
       return call('ym_fields', ov, c, f(out, 'era'), f(out, 'eraYear'), f(out, 'year'), f(out, 'month'), f(out, 'monthCode'));
@@ -822,7 +831,7 @@
       const y = truncInt(isoYear), m = truncInt(isoMonth);
       if (calendar === undefined) calendar = 'iso8601';
       if (typeof calendar !== 'string') throw new TypeError('calendar must be a string');
-      const c = call('cal_canon', calendar);
+      const c = call('cal_canon', ctorId(calendar, /[^A-Za-z0-9-]|^\d/));
       const d = truncInt(referenceISODay);
       slots.set(this, { kind: 'PlainYearMonth', ym: call('ym_new', dec(y), dec(m), dec(d), c), cal: c });
     }
@@ -841,7 +850,7 @@
     with(temporalYearMonthLike, options = undefined) {
       const s = need(this, 'PlainYearMonth');
       if (!isPartial(temporalYearMonthLike)) throw new TypeError('invalid year-month-like');
-      const { out, any } = readFields(temporalYearMonthLike, s.cal, true, false);
+      const { out, any } = readFields(temporalYearMonthLike, s.cal, 'ym', false);
       delete out.day;
       if (out.year === undefined && out.month === undefined && out.monthCode === undefined && out.era === undefined && out.eraYear === undefined) throw new TypeError('year-month-like has no properties');
       const ov = overflowOption(getOptions(options));
@@ -889,6 +898,8 @@
       const c = calendarOf(item);
       const { out } = readFields(item, c, true, false);
       if (out.day === undefined || (out.month === undefined && out.monthCode === undefined)) throw new TypeError('month-day fields are required');
+      // the year only decides leap-ness (a 400-year cycle), it is not range checked
+      if (c === 'iso8601' && out.year !== undefined) out.year = String(2000 + Number(((BigInt(out.year) % 400n) + 400n) % 400n));
       const ov = overflowOption(getOptions(options));
       return call('md_fields', ov, c, ...dateParts(out));
     }
@@ -905,7 +916,7 @@
       const m = truncInt(isoMonth), d = truncInt(isoDay);
       if (calendar === undefined) calendar = 'iso8601';
       if (typeof calendar !== 'string') throw new TypeError('calendar must be a string');
-      const c = call('cal_canon', calendar);
+      const c = call('cal_canon', ctorId(calendar, /[^A-Za-z0-9-]|^\d/));
       const y = truncInt(referenceISOYear);
       slots.set(this, { kind: 'PlainMonthDay', md: call('md_new', dec(y), dec(m), dec(d), c), cal: c });
     }
@@ -929,7 +940,7 @@
     toPlainDate(item) {
       const s = need(this, 'PlainMonthDay');
       if (!isObject(item)) throw new TypeError('item must be an object');
-      const { out } = readFields(item, s.cal, true, false);
+      const { out } = readFields(item, s.cal, 'y', false);
       if (out.year === undefined && !(out.era !== undefined && out.eraYear !== undefined)) throw new TypeError('year is required');
       return wrapDate(call('md_todate', s.md, f(out, 'era'), f(out, 'eraYear'), f(out, 'year')));
     }
@@ -942,10 +953,10 @@
       if (new.target === undefined) throw new TypeError("Constructor Temporal.ZonedDateTime requires 'new'");
       const ns = toBigInt(epochNanoseconds);
       if (typeof timeZone !== 'string') throw new TypeError('timeZone must be a string');
-      const tz = call('tz_canon', timeZone);
+      const tz = call('tz_canon', ctorId(timeZone, /\[|^[+-]?\d{4,}-?\d\d-?\d\d/));
       if (calendar === undefined) calendar = 'iso8601';
       if (typeof calendar !== 'string') throw new TypeError('calendar must be a string');
-      const c = call('cal_canon', calendar);
+      const c = call('cal_canon', ctorId(calendar, /[^A-Za-z0-9-]|^\d/));
       const z = call('z_new', ns.toString(), tz, c);
       const p = z.split('|'), n = p[0], t = p[1], k = p[2];
       slots.set(this, { kind: 'ZonedDateTime', z, ns: n, tz: t, cal: k, dt: () => call('z_todt', z) });
@@ -994,11 +1005,11 @@
         const v = temporalZonedDateTimeLike[n];
         if (v === undefined) continue;
         any = true;
-        if (n === 'day' || n === 'month') out[n] = String(posInt(v));
+        if (n === 'day' || n === 'month') out[n] = String(Math.min(posInt(v), 255));
         else if (n === 'monthCode' || n === 'offset') {
           const p = toPrimitive(v, 'string');
           if (typeof p !== 'string') throw new TypeError(n + ' must be a string');
-          out[n] = p;
+          out[n] = checkField(n, p);
         } else if (n === 'era') out[n] = toStr(v);
         else out[n] = dec(truncInt(v));
       }
@@ -1042,9 +1053,10 @@
       const digits = digitsOption(o);
       const off = choiceOption(o, 'offset', ['auto', 'never'], 'auto');
       const mode = modeOption(o);
-      const unit = unitOption(o, 'smallestUnit', 'time', false);
-      if (unit === 'hour') throw new RangeError('smallestUnit must be minute or smaller');
+      const unit = unitOption(o, 'smallestUnit', null, false);
       const tzn = choiceOption(o, 'timeZoneName', ['auto', 'never', 'critical'], 'auto');
+      unitInGroup(unit, 'time');
+      if (unit === 'hour') throw new RangeError('smallestUnit must be minute or smaller');
       return call('z_str', s.z, cn, off, tzn, digits, unit, mode);
     }
     toJSON() { return call('z_str', need(this, 'ZonedDateTime').z, 'auto', 'auto', 'auto', 'auto', '', ''); }
@@ -1089,6 +1101,10 @@
     return undefined;
   }
   let fmtZoned = false;
+  Object.defineProperty(globalThis, '__thaw_temporal_duration', {
+    value: x => { const s = isObject(x) ? slots.get(x) : undefined; return s && s.kind === 'Duration' ? s.f.split(',').map(Number) : undefined; },
+    writable: true, enumerable: false, configurable: true,
+  });
   Object.defineProperty(globalThis, '__thaw_temporal_fmt', { value: fmtInfo, writable: true, enumerable: false, configurable: true });
   function localeString(self, iso, locales, options) {
     if (typeof Intl === 'undefined' || typeof Intl.DateTimeFormat !== 'function') return iso();

@@ -120,6 +120,8 @@ pub(crate) enum RtVariant {
 impl RtVariant {
     pub(crate) fn soname(self) -> &'static str {
         match self {
+            RtVariant::Base if cfg!(target_vendor = "apple") => "libthaw_rt.1.dylib",
+            RtVariant::Intl if cfg!(target_vendor = "apple") => "libthaw_rt_intl.1.dylib",
             RtVariant::Base => "libthaw_rt.so.1",
             RtVariant::Intl => "libthaw_rt_intl.so.1",
         }
@@ -632,6 +634,30 @@ mod native_timers_retry_tests {
     }
 }
 
+thread_local! {
+    static LIB_BUILD_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the current thread as building a `thaw lib` library, where thaw-jit specialisation is the only way
+/// to run a package function (there is no JS engine) and is lowered ahead of time on non-x86-64 targets.
+struct LibBuildScope(bool);
+
+impl LibBuildScope {
+    fn enter(active: bool) -> Self {
+        Self(LIB_BUILD_ACTIVE.with(|flag| flag.replace(active)))
+    }
+}
+
+impl Drop for LibBuildScope {
+    fn drop(&mut self) {
+        LIB_BUILD_ACTIVE.with(|flag| flag.set(self.0));
+    }
+}
+
+fn building_library() -> bool {
+    LIB_BUILD_ACTIVE.with(std::cell::Cell::get)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_with_thaw_js_routing_shared(
     input: &Path,
@@ -649,6 +675,7 @@ fn build_with_thaw_js_routing_shared(
     shared_rt: bool,
     lib_mode: Option<&LibBuildMode>,
 ) -> Result<(), String> {
+    let _lib_build = LibBuildScope::enter(lib_mode.is_some());
     clear_thaw_js_blockers();
     // Timers lower to thaw-runtime's queue first (no JS context for timer-only programs); any
     // failure, or a program that also needs a JS engine, is rebuilt with engine-served timers (the
@@ -1203,6 +1230,12 @@ fn build_with_native_mode_routed(
         compiler.set_commonjs_entry(commonjs_entry);
         compiler.set_uses_async_hooks(user_source.contains("async_hooks"));
         compiler.set_live_add_branch(live_add_branch);
+        compiler.set_host_symbol_table(!shared_rt && lib_mode.is_none());
+        compiler.set_jit_aot(match std::env::var("THAW_JIT_AOT").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
         if let Some(lib) = lib_mode {
             compiler.set_library_mode(lib.exports.clone());
         }
@@ -1679,7 +1712,15 @@ fn rollback_publish_failure(
     }
 }
 
-fn nm_symbols(path: &Path, args: &[&str]) -> Result<Vec<String>, String> {
+/// Symbol names from `nm`. `defined` selects the global definitions of an archive/library, otherwise the
+/// undefined imports of an addon. GNU nm and Apple nm take different flags, and Mach-O names carry a `_`.
+fn nm_symbols(path: &Path, defined: bool) -> Result<Vec<String>, String> {
+    let args: &[&str] = match (cfg!(target_vendor = "apple"), defined) {
+        (false, true) => &["-g", "--defined-only"],
+        (false, false) => &["-D", "--undefined-only"],
+        (true, true) => &["-g", "-U"],
+        (true, false) => &["-u"],
+    };
     // `llvm-nm` ships with the LLVM distribution on Windows; it has no dynamic-symbol (`-D`) mode for PE files.
     let program = if cfg!(windows) { "llvm-nm" } else { "nm" };
     let output = Command::new(program)
@@ -1687,7 +1728,9 @@ fn nm_symbols(path: &Path, args: &[&str]) -> Result<Vec<String>, String> {
         .arg(path)
         .output()
         .map_err(|error| format!("failed to inspect `{}` with nm: {error}", path.display()))?;
-    if !output.status.success() {
+    // Apple's nm exits nonzero when a Rust archive holds an object from a newer LLVM, yet still lists the rest.
+    let usable = output.status.success() || (cfg!(target_vendor = "apple") && !output.stdout.is_empty());
+    if !usable {
         return Err(format!(
             "failed to inspect `{}` with nm: {}",
             path.display(),
@@ -1697,16 +1740,20 @@ fn nm_symbols(path: &Path, args: &[&str]) -> Result<Vec<String>, String> {
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.split_whitespace().last().map(str::to_string))
+        .map(|name| match name.strip_prefix('_') {
+            Some(stripped) if cfg!(target_vendor = "apple") => stripped.to_string(),
+            _ => name,
+        })
         .collect())
 }
 
 fn validate_native_addon_imports(addons: &[PathBuf], napi_lib: &Path) -> Result<(), String> {
-    let supported = nm_symbols(napi_lib, &["-g", "--defined-only"])?
+    let supported = nm_symbols(napi_lib, true)?
         .into_iter()
         .filter(|name| name.starts_with("napi_") || name.starts_with("node_api_"))
         .collect::<std::collections::HashSet<_>>();
     for addon in addons {
-        let imports = nm_symbols(addon, &["-D", "--undefined-only"])?;
+        let imports = nm_symbols(addon, false)?;
         if let Some(error) = native_addon_compatibility_error(addon, &imports, &supported) {
             return Err(error);
         }
@@ -2355,28 +2402,10 @@ fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf,
             .map_err(|e| format!("failed to create `{}`: {e}", dir.display()))?;
         // Link under a private name, then rename: concurrent builds never see a partial file.
         let map = dir.join(format!("thaw_rt.map.tmp-{}-{}", std::process::id(), unique_suffix()));
-        std::fs::write(&map, include_str!("../../thaw-rt-dylib/thaw_rt.map"))
+        std::fs::write(&map, rt_shared_export_file())
             .map_err(|e| format!("failed to write `{}`: {e}", map.display()))?;
         let tmp = dir.join(format!("{soname}.tmp-{}-{}", std::process::id(), unique_suffix()));
-        let output = Command::new("cc")
-            .args(["-shared", "-Wl,--whole-archive"])
-            .arg(&archive)
-            .args([
-                "-Wl,--no-whole-archive",
-                "-Wl,-z,defs",
-                "-Wl,-Bsymbolic",
-                "-Wl,--no-undefined-version",
-                "-Wl,--build-id=none",
-                &format!("-Wl,-soname,{soname}"),
-                "-Wl,--gc-sections",
-                "-Wl,--strip-all",
-                "-lm",
-                "-ldl",
-                "-lpthread",
-            ])
-            .arg(format!("-Wl,--version-script={}", map.display()))
-            .arg("-o")
-            .arg(&tmp)
+        let output = rt_shared_link_command(&archive, &map, &tmp, soname)
             .output()
             .map_err(|e| format!("failed to invoke `cc` for {soname}: {e}"))?;
         let _ = std::fs::remove_file(&map);
@@ -2391,6 +2420,56 @@ fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf,
             .map_err(|e| format!("failed to install `{}`: {e}", lib.display()))?;
     }
     Ok(lib)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn rt_shared_export_file() -> &'static str {
+    include_str!("../../thaw-rt-dylib/thaw_rt.map")
+}
+
+/// The Mach-O equivalent of the version script: every `thaw_*` / `__thaw_*` symbol (C names carry a `_` prefix).
+#[cfg(target_vendor = "apple")]
+fn rt_shared_export_file() -> &'static str {
+    "_thaw_*\n___thaw_*\n"
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn rt_shared_link_command(archive: &Path, map: &Path, output: &Path, soname: &str) -> Command {
+    let mut command = Command::new("cc");
+    command
+        .args(["-shared", "-Wl,--whole-archive"])
+        .arg(archive)
+        .args([
+            "-Wl,--no-whole-archive",
+            "-Wl,-z,defs",
+            "-Wl,-Bsymbolic",
+            "-Wl,--no-undefined-version",
+            "-Wl,--build-id=none",
+            &format!("-Wl,-soname,{soname}"),
+            "-Wl,--gc-sections",
+            "-Wl,--strip-all",
+            "-lm",
+            "-ldl",
+            "-lpthread",
+        ])
+        .arg(format!("-Wl,--version-script={}", map.display()))
+        .arg("-o")
+        .arg(output);
+    command
+}
+
+#[cfg(target_vendor = "apple")]
+fn rt_shared_link_command(archive: &Path, map: &Path, output: &Path, soname: &str) -> Command {
+    let mut command = Command::new("cc");
+    command
+        .arg("-dynamiclib")
+        .arg(format!("-Wl,-force_load,{}", archive.display()))
+        .arg(format!("-Wl,-install_name,@rpath/{soname}"))
+        .arg(format!("-Wl,-exported_symbols_list,{}", map.display()))
+        .args(["-Wl,-dead_strip", "-Wl,-S", "-Wl,-x", "-lm", "-ldl", "-lpthread", "-lresolv"])
+        .arg("-o")
+        .arg(output);
+    command
 }
 
 /// Distinguishes temp files made by concurrent builds inside one process.
@@ -2580,14 +2659,30 @@ fn prepared_staticlib(
 
 /// A cached archive is reused only when the current user owns it and nobody
 /// else can write it. The effective uid is read from `/proc/self`, which is
-/// owned by the process's euid; without it, the copy is rebuilt.
+/// owned by the process's euid (on Apple from `geteuid`); without it, the copy is rebuilt.
 #[cfg(unix)]
 fn cache_file_is_private(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let (Ok(file), Ok(process)) = (std::fs::metadata(path), std::fs::metadata("/proc/self")) else {
+    let (Ok(file), Some(uid)) = (std::fs::metadata(path), process_euid()) else {
         return false;
     };
-    file.uid() == process.uid() && file.mode() & 0o022 == 0
+    file.uid() == uid && file.mode() & 0o022 == 0
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn process_euid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|process| process.uid())
+}
+
+/// Apple has no `/proc`; ask libSystem directly.
+#[cfg(target_vendor = "apple")]
+fn process_euid() -> Option<u32> {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    Some(unsafe { geteuid() })
 }
 
 #[cfg(not(unix))]

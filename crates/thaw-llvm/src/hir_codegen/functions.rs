@@ -327,9 +327,9 @@ impl<'ctx> HirCompiler<'ctx> {
 
     /// Makes `function` visible to `Error.stack`: it keeps a frame pointer (so the runtime can walk
     /// the call chain) and lives in `STACK_FRAME_SECTION` (so a return address is attributed to
-    /// compiled code only). Linux only; elsewhere errors keep the single anonymous frame.
+    /// compiled code only). Linux and macOS; elsewhere errors keep the single anonymous frame.
     fn mark_for_stack_frames(&mut self, function: FunctionValue<'ctx>, hir_name: &str) {
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             // A function without a recorded definition (a lifted lambda) takes its parent's file.
             let loc = self.fn_locs.get(hir_name).cloned().or_else(|| {
                 let parent = self.builder.get_insert_block()?.get_parent()?;
@@ -399,7 +399,7 @@ impl<'ctx> HirCompiler<'ctx> {
 
     /// At process start: hands the runtime the names of the compiled functions.
     fn emit_stack_table_registration(&self) -> Result<(), String> {
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             // Adapters and wrappers the compiler emits between source functions must keep the
             // frame-pointer chain unbroken, or the frames above them vanish from a stack.
             let frame_pointer = self.context.create_string_attribute("frame-pointer", "all");

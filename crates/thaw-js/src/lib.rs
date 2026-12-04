@@ -100,6 +100,7 @@ mod sysio;
 mod temporal;
 mod tls;
 mod typed;
+mod weak;
 pub(crate) use typed::TypedKey;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -367,12 +368,15 @@ pub struct ObjData {
     /// and never cleared (`is_exotic`); an ordinary array keeps `length` = dense slots and the cell empty. One
     /// pointer wide, so an ordinary object's record does not grow past one word for this.
     sparse: OnceCell<Box<RefCell<SparseArr>>>,
+    /// Weak-collection entries keyed by this object (`weak.rs`): value per WeakMap token, owned by the key.
+    weak: weak::WeakTable,
     /// Bytes this object has charged to the heap limit (`heap_limit`); credited back when it drops.
-    charged: Cell<usize>,
+    // ponytail: u32 (saturating) keeps ObjData one word smaller; an object past 4 GB under-credits. Widen if that matters.
+    charged: Cell<u32>,
     /// Created as a closure (`Kind::Closure`), so `mem_trace` counts it as one (kind may change later).
     closure_counted: bool,
     /// Index in the `gc_registry` object list, or `gc_registry::NONE`.
-    reg_idx: Cell<usize>,
+    reg_idx: Cell<u32>,
     /// An object a native addon holds a finalizable reference to (`napi_weak`): its drop queues the release.
     watched: Cell<bool>,
     /// Bit 0 `name`, bit 1 `length`: a closure's synthesized own key that was `delete`d (no real `Prop` to remove).
@@ -389,7 +393,7 @@ impl ObjData {
 
 impl Drop for ObjData {
     fn drop(&mut self) {
-        heap_limit::credit(self.charged.get());
+        heap_limit::credit(self.charged.get() as usize);
         crate::mem_trace::obj_dropped(self.closure_counted);
         gc_registry::unregister_obj(self);
         if self.watched.get() {
@@ -407,11 +411,19 @@ pub(crate) fn grow_slots(o: &ObjData, elem: usize, before: usize, after: usize) 
     }
     if after > before {
         let n = heap_limit::charge(elem * (after - before));
-        o.charged.set(o.charged.get() + n);
+        o.charged.set(
+            o.charged
+                .get()
+                .saturating_add(n.min(u32::MAX as usize) as u32),
+        );
     } else {
         let n = elem * (before - after);
         heap_limit::credit(n);
-        o.charged.set(o.charged.get().saturating_sub(n));
+        o.charged.set(
+            o.charged
+                .get()
+                .saturating_sub(n.min(u32::MAX as usize) as u32),
+        );
     }
 }
 
@@ -436,7 +448,7 @@ pub(crate) fn account(o: &ObjData) {
         return;
     }
     let now = estimate_bytes(o);
-    let before = o.charged.replace(now);
+    let before = o.charged.replace(now.min(u32::MAX as usize) as u32) as usize;
     if now > before {
         heap_limit::charge(now - before);
     } else {
@@ -602,9 +614,14 @@ impl PropVec {
     /// Tombstones exist exactly when a live index holds fewer keys than the vector has slots (a delete only
     /// tombstones while the index is built, and dropping the index always follows a compaction).
     fn compact(&self) {
-        let stale = match (self.index.try_borrow(), self.v.try_borrow()) {
-            (Ok(i), Ok(v)) => i.as_ref().is_some_and(|m| m.len() != v.len()),
-            _ => false,
+        // no index (every object under `INDEX_MIN` properties): nothing is tombstoned, skip the second borrow
+        let stale = match self.index.try_borrow() {
+            Ok(i) if i.is_none() => return,
+            Ok(i) => match self.v.try_borrow() {
+                Ok(v) => i.as_ref().is_some_and(|m| m.len() != v.len()),
+                Err(_) => false,
+            },
+            Err(_) => false,
         };
         if stale && TOMB.try_with(|_| ()).is_ok() {
             let t = tomb();
@@ -688,6 +705,10 @@ enum Kind {
     Wrapper(Value),
     /// `JSON.rawJSON(text)`: serializes as `text` verbatim.
     RawJson(Rc<str>),
+    /// Identity of one WeakMap/WeakSet (`weak.rs`).
+    WeakToken(Rc<weak::WkTok>),
+    /// A WeakRef's target (`weak.rs`).
+    WeakTarget(std::rc::Weak<ObjData>),
 }
 
 type NativeFn = Rc<dyn Fn(&mut Interp, &Value, &[Value]) -> R<Value>>;
@@ -1341,7 +1362,7 @@ pub struct Scope {
     /// `SK_*` bits: what kind of frame this scope is, for direct eval.
     kind: Cell<u8>,
     /// Index in the `gc_registry` scope list, or `gc_registry::NONE` (set only once a closure captures it).
-    reg_idx: Cell<usize>,
+    reg_idx: Cell<u32>,
 }
 
 /// A scope that receives the `var`s and functions of sloppy direct eval code: a call frame, the global
@@ -1638,6 +1659,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         len_ro: Cell::new(false),
         ext: Cell::new(0),
         sparse: OnceCell::new(),
+        weak: OnceCell::new(),
         charged: Cell::new(0),
         closure_counted,
         reg_idx: Cell::new(gc_registry::NONE),
@@ -2664,10 +2686,7 @@ impl Interp {
             Value::Number(n) => number_to_string(*n).into(),
             Value::Str(s) => s.clone(),
             Value::BigInt(b) => b.to_string().into(),
-            Value::Object(o) => {
-                if matches!(&*o.kind.borrow(), Kind::Array(_)) {
-                    return self.join(v, ",");
-                }
+            Value::Object(_) => {
                 if let Ok(p) = self.primitive_of(v, extras::Hint::String) {
                     return self.to_str(&p);
                 }
@@ -2775,10 +2794,7 @@ impl Interp {
     /// `to_str`, fallible: a nested array recurses through `try_join`, and an exception thrown by a
     /// user `toString` / `valueOf` / `@@toPrimitive` propagates (ToString(object) in Node).
     pub(crate) fn try_to_str(&mut self, v: &Value) -> R<JsStr> {
-        if let Value::Object(o) = v {
-            if matches!(&*o.kind.borrow(), Kind::Array(_)) {
-                return self.try_join(v, ",");
-            }
+        if let Value::Object(_) = v {
             let p = self.primitive_of(v, extras::Hint::String)?;
             // ToString of a boxed Symbol whose ToPrimitive gives the symbol itself throws (a bare symbol is
             // stringified by the caller, as `String(sym)` does)
@@ -2902,12 +2918,6 @@ impl Interp {
         Ok(out)
     }
 
-    /// Infallible `join` for the `to_str` callers. ponytail: an array nested past the stack guard
-    /// joins as "" here (Node throws a RangeError); the paths that can throw use `try_join`.
-    pub(crate) fn join(&mut self, this: &Value, sep: &str) -> JsStr {
-        self.try_join(this, sep).unwrap_or_else(|_| "".into())
-    }
-
     /// The string `Symbol.toStringTag` of a plain object on `Object.prototype` (Node prints it as
     /// `Object [Tag] {..}`); `None` for anything else.
     pub(crate) fn tagged_plain(&mut self, o: &Obj) -> Option<Rc<str>> {
@@ -2990,6 +3000,8 @@ impl Interp {
                     | Kind::Generator(_)
                     | Kind::Proxy(_)
                     | Kind::RawJson(_)
+                    | Kind::WeakToken(_)
+                    | Kind::WeakTarget(_)
                     | Kind::Symbol { .. } => K::Plain,
                     Kind::Promise(_) => K::Prom,
                     Kind::Wrapper(p) => K::Bytes(match p {
@@ -3577,6 +3589,9 @@ impl Interp {
             }
             return self.refuse_primitive_write(strict, target, key);
         };
+        if is_symbol_object(target) {
+            return self.refuse_primitive_write(strict, target, key);
+        }
         if self.proxy_set(o, key, &value, target, strict)? {
             return Ok(());
         }
@@ -3595,6 +3610,24 @@ impl Interp {
         // a frozen object is not extensible, and its own properties are non-writable (checked below);
         // accessors survive a freeze, so the setter lookup still runs
         let frozen = o.frozen.get();
+        // fast path: an own writable data property of an ordinary object takes the write (no accessor, prototype
+        // holder, proxy or typed array can intervene once the receiver itself owns the data property)
+        if !frozen && self.native_errors.is_empty() && matches!(&*o.kind.borrow(), Kind::Plain) {
+            if let Some(i) = o.position(key) {
+                let old = {
+                    let mut props = o.raw_props.borrow_mut();
+                    let p = &mut props[i];
+                    if p.writable && matches!(p.slot, Slot::Data(_)) {
+                        Some(std::mem::replace(&mut p.slot, Slot::Data(value.clone())))
+                    } else {
+                        None
+                    }
+                };
+                if old.is_some() {
+                    return Ok(());
+                }
+            }
+        }
         let not_ext = frozen || o.ext.get() != 0;
         let len_ro = o.len_ro.get();
         // fast path: an existing dense data element takes the write. A non-hole dense slot never has a side-table
@@ -4021,6 +4054,9 @@ impl Interp {
                     {
                         Value::Object(self.box_primitive(this.clone()))
                     }
+                    Value::Object(_) if def.uses_this && is_symbol_object(this) => {
+                        Value::Object(self.box_primitive(this.clone()))
+                    }
                     _ => this.clone(),
                 }
             };
@@ -4395,6 +4431,14 @@ impl Interp {
                 .rt
                 .bigint_proto
                 .clone()
+                .unwrap_or_else(|| self.object_proto.clone()),
+            Value::Object(_) => self
+                .symbol_ctor
+                .as_ref()
+                .and_then(|c| match find_in_chain(c, "prototype") {
+                    Some(Slot::Data(Value::Object(p))) => Some(p),
+                    _ => None,
+                })
                 .unwrap_or_else(|| self.object_proto.clone()),
             _ => self.bool_proto.clone(),
         };
@@ -5124,7 +5168,7 @@ impl Interp {
                 for s in stmts {
                     if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                         let name = self.intern(&f.ident.sym);
-                        let func = self.function_value(Some(name.clone()), &f.function, sc)?;
+                        let func = self.function_decl_value(name.clone(), &f.function, sc)?;
                         global.declare_rc(name, func, true);
                     }
                 }
@@ -5522,7 +5566,7 @@ impl Interp {
         for s in stmts {
             if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                 let name = self.intern(&f.ident.sym);
-                let func = self.function_value(Some(name.clone()), &f.function, lex)?;
+                let func = self.function_decl_value(name.clone(), &f.function, lex)?;
                 // an existing global binding keeps its attributes: only its value is replaced
                 let mut vars = var_scope.vars.borrow_mut();
                 match vars.get_mut(&name) {
@@ -5627,6 +5671,33 @@ impl Interp {
         self.function_value_ex(name, f, scope, true)
     }
 
+    /// A function declaration's value: its name is a binding of the enclosing scope only, so an assignment to it
+    /// inside the body writes that outer binding (a function expression has its own immutable self binding).
+    fn function_decl_value(
+        &mut self,
+        name: Rc<str>,
+        f: &a::Function,
+        scope: &Rc<Scope>,
+    ) -> R<Value> {
+        if let Some(def) = self.fn_cache.get(&(self.run_id, f.span.lo.0)).cloned() {
+            return Ok(self.closure_from_def(def, scope));
+        }
+        let body = Body::Block(f.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default());
+        Ok(self.make_function(
+            Some(name),
+            fn_pats(&f.params),
+            body,
+            false,
+            f.is_async,
+            f.is_generator,
+            false,
+            false,
+            f.span.lo.0,
+            f.span.hi.0,
+            scope,
+        ))
+    }
+
     fn function_value_ex(
         &mut self,
         name: Option<Rc<str>>,
@@ -5691,7 +5762,7 @@ impl Interp {
         for s in stmts {
             if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                 let name = self.intern(&f.ident.sym);
-                let func = self.function_value(Some(name.clone()), &f.function, scope)?;
+                let func = self.function_decl_value(name.clone(), &f.function, scope)?;
                 // a function declared at the top of a variable scope is var-like, not a lexical binding
                 let origin = if scope.kind.get() & SK_VAR != 0 {
                     Origin::Decl
@@ -6467,10 +6538,14 @@ impl Interp {
                     let mut args = self.eval_args(&c.args, scope)?;
                     // `import.source(spec)`: the loader rejects it (a source text module has no source phase)
                     if let a::Callee::Import(imp) = &c.callee {
-                        if matches!(imp.phase, a::ImportPhase::Source) {
+                        if matches!(imp.phase, a::ImportPhase::Source | a::ImportPhase::Defer) {
                             args.resize(2, Value::Undefined);
                             args.push(Value::Undefined);
-                            args.push(Value::str("source"));
+                            args.push(Value::str(if matches!(imp.phase, a::ImportPhase::Defer) {
+                                "defer"
+                            } else {
+                                "source"
+                            }));
                         }
                     }
                     return self.call(&hook, &Value::Undefined, &args);
@@ -7671,7 +7746,9 @@ impl Interp {
         match (l, r) {
             (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
             (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => false,
-            (Value::Object(_), Value::Object(_)) => strict_equals(l, r),
+            (Value::Object(_), Value::Object(_)) if is_symbol_object(l) == is_symbol_object(r) => {
+                strict_equals(l, r)
+            }
             (Value::Str(_), Value::Str(_)) => strict_equals(l, r),
             (Value::BigInt(x), Value::BigInt(y)) => x == y,
             (Value::BigInt(x), Value::Str(s)) | (Value::Str(s), Value::BigInt(x)) => {
@@ -8011,6 +8088,49 @@ fn thread_stack_has_room(sp: usize) -> bool {
         return sp >= lo + (size / 8 + (4 << 20)).min(size / 2);
     }
     host_thread_stack_has_room(sp)
+}
+
+/// One `(name, address)` pair of the program's host-symbol table (see [`thaw_tjs_register_host_symbols`]).
+#[repr(C)]
+pub struct HostSymbol {
+    name: *const std::ffi::c_char,
+    address: *const std::ffi::c_void,
+}
+
+static HOST_SYMBOLS: std::sync::atomic::AtomicPtr<HostSymbol> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static HOST_SYMBOL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Called once by a compiled program's entry point with a static table of the runtime symbols thaw-js
+/// calls back into (entries whose address is null are absent from this build). `host_symbol` consults it
+/// before `dlsym`, so a platform without an exported dynamic symbol table (Windows) still resolves them.
+///
+/// # Safety
+/// `table` must point to `count` entries that live for the whole process.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_register_host_symbols(table: *const HostSymbol, count: usize) {
+    use std::sync::atomic::Ordering::Release;
+    HOST_SYMBOL_COUNT.store(count, Release);
+    HOST_SYMBOLS.store(table.cast_mut(), Release);
+}
+
+/// The address of the runtime symbol `name` (`thaw_*`), or null when this program does not contain it.
+/// Looks in the registered table first, then falls back to `dlsym(RTLD_DEFAULT)`.
+pub(crate) fn host_symbol(name: &std::ffi::CStr) -> *mut std::ffi::c_void {
+    use std::sync::atomic::Ordering::Acquire;
+    let table = HOST_SYMBOLS.load(Acquire);
+    if !table.is_null() {
+        let count = HOST_SYMBOL_COUNT.load(Acquire);
+        // SAFETY: `thaw_tjs_register_host_symbols` guarantees `count` valid entries with NUL-terminated names.
+        let entries = unsafe { std::slice::from_raw_parts(table, count) };
+        for entry in entries {
+            if !entry.address.is_null() && unsafe { std::ffi::CStr::from_ptr(entry.name) } == name {
+                return entry.address.cast_mut();
+            }
+        }
+    }
+    // SAFETY: plain symbol lookup in the running executable.
+    unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }
 }
 
 #[cfg(target_os = "linux")]
@@ -8637,6 +8757,8 @@ mod timers_shape_tests;
 #[cfg(test)]
 mod twin_audit_gap_tests;
 #[cfg(test)]
+mod weak_tests;
+#[cfg(test)]
 mod websocket_tests;
 
 #[cfg(test)]
@@ -8850,4 +8972,30 @@ fn literal_proto_entry(obj: &Obj, key: &a::PropName, name: &str, v: &Value) -> b
         _ => {}
     }
     true
+}
+
+#[cfg(test)]
+mod host_symbol_tests {
+    use super::*;
+
+    extern "C" fn marker() {}
+
+    #[test]
+    fn registered_table_wins_and_unknown_names_fall_back_to_dlsym() {
+        let address = marker as extern "C" fn() as *const std::ffi::c_void;
+        let table: &'static [HostSymbol] = Box::leak(Box::new([
+            HostSymbol {
+                name: c"thaw_test_host_symbol".as_ptr(),
+                address,
+            },
+            HostSymbol {
+                name: c"thaw_test_absent_symbol".as_ptr(),
+                address: std::ptr::null(),
+            },
+        ]));
+        unsafe { thaw_tjs_register_host_symbols(table.as_ptr(), table.len()) };
+        assert_eq!(host_symbol(c"thaw_test_host_symbol").cast_const(), address);
+        assert!(host_symbol(c"thaw_test_absent_symbol").is_null());
+        assert!(!host_symbol(c"malloc").is_null());
+    }
 }
