@@ -2251,7 +2251,7 @@ impl<'ctx> HirCompiler<'ctx> {
                             {
                                 self.compile_native_promise_result_for_return(expr, ret)?
                             }
-                            _ => self.compile_expr(expr)?,
+                            _ => self.compile_owned_return_value(expr)?,
                         };
                         self.emit_stack_promise_cleanup()?;
                         self.builder
@@ -2374,6 +2374,16 @@ impl<'ctx> HirCompiler<'ctx> {
                 .try_as_basic_value()
                 .basic()
                 .ok_or("function reference returned no value")?;
+            if *ret == HirType::JsValue && value.is_int_value() {
+                // a named function may return its borrowed argument; the callback adapter releases the result
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_tjs_retain_handle").unwrap(),
+                        &[value.into()],
+                        "retain_function_ref_result",
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
             self.builder
                 .build_return(Some(&value))
                 .map_err(|e| e.to_string())?;
