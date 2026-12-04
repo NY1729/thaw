@@ -98,7 +98,7 @@ def run_once(p, eng, tmp):
         try:
             r = subprocess.run(eng + [fn], capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=lim,
                                stdin=subprocess.DEVNULL, errors='replace',
-                               env=dict(os.environ, THAW_JS_REFERRER=os.path.abspath(p)))
+                               env=dict(os.environ, THAW_JS_REFERRER=os.path.abspath(p), THAW_JS_EXPOSE='durationformat'))
         except subprocess.TimeoutExpired:
             os.unlink(fn)
             return dict(path=rel, status='timeout', message=mode)
