@@ -501,6 +501,15 @@ impl<'ctx> HirCompiler<'ctx> {
     /// but a variable, field or other borrowed read is retained so the receiver (for example a callback
     /// adapter, which releases the result once it is encoded) may always drop one reference.
     pub(super) fn compile_owned_return_value(&mut self, expr: &HirExpr) -> Result<BasicValueEnum<'ctx>, String> {
+        self.compile_owned_return(expr, false)
+    }
+
+    /// The async-function form: the result a callback finisher releases is owned for every async function.
+    pub(super) fn compile_owned_async_return_value(&mut self, expr: &HirExpr) -> Result<BasicValueEnum<'ctx>, String> {
+        self.compile_owned_return(expr, true)
+    }
+
+    fn compile_owned_return(&mut self, expr: &HirExpr, any_function: bool) -> Result<BasicValueEnum<'ctx>, String> {
         let value = self.compile_expr(expr)?;
         // only lambdas (the callbacks whose adapters release their result) return owned handles; a named
         // function keeps returning its borrowed argument as is, and its callers do not release the result
@@ -509,7 +518,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .get_name()
             .to_str()
             .is_ok_and(|name| name.starts_with("__thaw_lambda"));
-        if in_lambda
+        if (in_lambda || any_function)
             && self.expr_hir_type(expr) == Some(HirType::JsValue)
             && value.is_int_value()
             && !jsvalue_expr_is_fresh(expr)
@@ -634,7 +643,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     let (completion, frame) = frame;
                     match value {
                         Some(expr) if ret != HirType::Void => {
-                            let result = self.compile_expr(expr)?;
+                            let result = self.compile_owned_async_return_value(expr)?;
                             let result_slot =
                                 self.async_frame_field(frame, ASYNC_RESULT_OFFSET, "async_result")?;
                             self.builder
