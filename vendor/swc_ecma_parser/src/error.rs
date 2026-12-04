@@ -198,6 +198,8 @@ pub enum SyntaxError {
 
     TrailingCommaInsideImport,
     ImportRequiresOneOrTwoArgs,
+    ImportCallSpreadArg,
+    ImportCallIsNotConstructible,
 
     ExportDefaultWithOutFrom,
     ExportExpectFrom(Atom),
@@ -505,6 +507,11 @@ impl SyntaxError {
 
             SyntaxError::ImportRequiresOneOrTwoArgs => {
                 "`import()` requires exactly one or two arguments".into()
+            }
+
+            SyntaxError::ImportCallSpreadArg => "`import()` does not accept spread arguments".into(),
+            SyntaxError::ImportCallIsNotConstructible => {
+                "`import()` is a call expression and cannot follow `new`".into()
             }
 
             SyntaxError::ExportDefaultWithOutFrom => {
