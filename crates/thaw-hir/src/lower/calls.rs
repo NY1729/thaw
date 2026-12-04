@@ -861,6 +861,13 @@ impl<'a> FnLowerer<'a> {
         }
         // An `any` value has no static kind (a Map, a Buffer and a plain object are all Json): the
         // runtime reads its brand, or the engine's own tag for a live handle.
+        // A live engine handle: its realm tag (`Symbol.toStringTag`, class brand) via the Json path.
+        let json_type = HirType::Json;
+        let (value, ty) = if *ty == HirType::JsValue {
+            (self.coerce_to_declared(&json_type, value)?, &json_type)
+        } else {
+            (value, ty)
+        };
         if *ty == HirType::Json {
             let name = format!("__thaw_object_tag_json_{}", self.next_binding);
             self.next_binding += 1;
