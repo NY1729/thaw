@@ -208,22 +208,18 @@ extern "C" fn number_array_map_math(value: f64, operation: f64) -> f64 {
     number_array_map(value, |element, _| function(element))
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn floor_number(value: f64) -> f64 {
     value.floor()
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn ceil_number(value: f64) -> f64 {
     value.ceil()
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn truncate_number(value: f64) -> f64 {
     value.trunc()
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn round_number(value: f64) -> f64 {
     if !value.is_finite() || value == 0.0 {
         return value;
@@ -237,14 +233,12 @@ extern "C" fn round_number(value: f64) -> f64 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 macro_rules! unary_math_helpers {
     ($($function:ident => $method:ident),+ $(,)?) => {
         $(extern "C" fn $function(value: f64) -> f64 { value.$method() })+
     };
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 unary_math_helpers! {
     acos_number => acos,
     acosh_number => acosh,
@@ -267,7 +261,6 @@ unary_math_helpers! {
     tanh_number => tanh,
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn sign_number(value: f64) -> f64 {
     if value.is_nan() || value == 0.0 {
         value
@@ -278,44 +271,36 @@ extern "C" fn sign_number(value: f64) -> f64 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn atan2_number(y: f64, x: f64) -> f64 {
     y.atan2(x)
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn hypot_number(left: f64, right: f64) -> f64 {
     left.hypot(right)
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn fround_number(value: f64) -> f64 {
     value as f32 as f64
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn number_is_nan(value: f64) -> f64 {
     f64::from(u8::from(value.is_nan()))
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn number_is_finite(value: f64) -> f64 {
     f64::from(u8::from(value.is_finite()))
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn number_is_integer(value: f64) -> f64 {
     f64::from(u8::from(value.is_finite() && value.fract() == 0.0))
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn number_is_safe_integer(value: f64) -> f64 {
     f64::from(u8::from(
         value.is_finite() && value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0,
     ))
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 fn to_uint32(value: f64) -> u32 {
     if !value.is_finite() || value == 0.0 {
         return 0;
@@ -327,12 +312,10 @@ fn to_uint32(value: f64) -> u32 {
     modulo as u32
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn clz32_number(value: f64) -> f64 {
     to_uint32(value).leading_zeros() as f64
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn imul_number(left: f64, right: f64) -> f64 {
     to_uint32(left).wrapping_mul(to_uint32(right)) as i32 as f64
 }

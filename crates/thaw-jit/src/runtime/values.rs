@@ -1482,42 +1482,34 @@ fn intern_string(encoded: &str) -> Option<*const c_char> {
     Some(pointer)
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn bit_and(left: f64, right: f64) -> f64 {
     (to_uint32(left) & to_uint32(right)) as i32 as f64
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn bit_or(left: f64, right: f64) -> f64 {
     (to_uint32(left) | to_uint32(right)) as i32 as f64
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn bit_xor(left: f64, right: f64) -> f64 {
     (to_uint32(left) ^ to_uint32(right)) as i32 as f64
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn shift_left(left: f64, right: f64) -> f64 {
     (to_uint32(left) << (to_uint32(right) & 31)) as i32 as f64
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn shift_right(left: f64, right: f64) -> f64 {
     ((to_uint32(left) as i32) >> (to_uint32(right) & 31)) as f64
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn shift_right_unsigned(left: f64, right: f64) -> f64 {
     (to_uint32(left) >> (to_uint32(right) & 31)) as f64
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn bit_not(value: f64) -> f64 {
     (!to_uint32(value)) as i32 as f64
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 fn is_odd_integer(value: f64) -> bool {
     value.is_finite()
         && value.trunc() == value
@@ -1525,7 +1517,6 @@ fn is_odd_integer(value: f64) -> bool {
         && value.abs() % 2.0 == 1.0
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn power(base: f64, exponent: f64) -> f64 {
     if exponent.is_nan() {
         return f64::NAN;

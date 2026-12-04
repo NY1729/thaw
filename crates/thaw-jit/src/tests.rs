@@ -3,6 +3,229 @@ mod tests {
     use super::*;
     use std::ffi::CString;
 
+    /// Reference evaluator for `ScalarOp` programs: the inline operations as thaw-llvm lowers them, and the
+    /// exported `thaw_jit_scalar_*` helpers for the rest.
+    fn eval_scalar(ops: &[ScalarOp], args: &[f64]) -> f64 {
+        fn helper1(name: &str) -> extern "C" fn(f64) -> f64 {
+            match name {
+                "bit_not" => thaw_jit_scalar_bit_not,
+                "is_finite" => thaw_jit_scalar_is_finite,
+                "is_integer" => thaw_jit_scalar_is_integer,
+                "is_nan" => thaw_jit_scalar_is_nan,
+                "is_safe_integer" => thaw_jit_scalar_is_safe_integer,
+                "acos" => thaw_jit_scalar_acos,
+                "acosh" => thaw_jit_scalar_acosh,
+                "asin" => thaw_jit_scalar_asin,
+                "asinh" => thaw_jit_scalar_asinh,
+                "atan" => thaw_jit_scalar_atan,
+                "atanh" => thaw_jit_scalar_atanh,
+                "cbrt" => thaw_jit_scalar_cbrt,
+                "ceil" => thaw_jit_scalar_ceil,
+                "clz32" => thaw_jit_scalar_clz32,
+                "cos" => thaw_jit_scalar_cos,
+                "cosh" => thaw_jit_scalar_cosh,
+                "exp" => thaw_jit_scalar_exp,
+                "expm1" => thaw_jit_scalar_expm1,
+                "floor" => thaw_jit_scalar_floor,
+                "fround" => thaw_jit_scalar_fround,
+                "log" => thaw_jit_scalar_log,
+                "log1p" => thaw_jit_scalar_log1p,
+                "log2" => thaw_jit_scalar_log2,
+                "log10" => thaw_jit_scalar_log10,
+                "round" => thaw_jit_scalar_round,
+                "sign" => thaw_jit_scalar_sign,
+                "sin" => thaw_jit_scalar_sin,
+                "sinh" => thaw_jit_scalar_sinh,
+                "tan" => thaw_jit_scalar_tan,
+                "tanh" => thaw_jit_scalar_tanh,
+                "truncate" => thaw_jit_scalar_truncate,
+                "boolean_not" => thaw_jit_scalar_boolean_not,
+                other => panic!("unknown unary helper {other}"),
+            }
+        }
+        fn helper2(name: &str) -> extern "C" fn(f64, f64) -> f64 {
+            match name {
+                "bit_and" => thaw_jit_scalar_bit_and,
+                "bit_or" => thaw_jit_scalar_bit_or,
+                "bit_xor" => thaw_jit_scalar_bit_xor,
+                "shift_left" => thaw_jit_scalar_shift_left,
+                "shift_right" => thaw_jit_scalar_shift_right,
+                "shift_right_unsigned" => thaw_jit_scalar_shift_right_unsigned,
+                "fmod" => thaw_jit_scalar_fmod,
+                "minimum" => thaw_jit_scalar_minimum,
+                "maximum" => thaw_jit_scalar_maximum,
+                "power" => thaw_jit_scalar_power,
+                "atan2" => thaw_jit_scalar_atan2,
+                "hypot" => thaw_jit_scalar_hypot,
+                "imul" => thaw_jit_scalar_imul,
+                "same_value" => thaw_jit_scalar_same_value,
+                other => panic!("unknown binary helper {other}"),
+            }
+        }
+        let mut stack: Vec<f64> = Vec::new();
+        // Matching `Else` / `EndIf` positions for the branch that is skipped.
+        let skip_to = |from: usize, stop_at_else: bool| -> usize {
+            let mut nesting = 0usize;
+            for (offset, op) in ops[from..].iter().enumerate() {
+                match op {
+                    ScalarOp::If => nesting += 1,
+                    ScalarOp::Else if nesting == 0 && stop_at_else => return from + offset,
+                    ScalarOp::EndIf if nesting == 0 => return from + offset,
+                    ScalarOp::EndIf => nesting -= 1,
+                    _ => {}
+                }
+            }
+            panic!("unbalanced branch");
+        };
+        let mut pc = 0;
+        while pc < ops.len() {
+            let op = &ops[pc];
+            pc += 1;
+            match *op {
+                ScalarOp::If => {
+                    let condition = stack.pop().unwrap();
+                    if condition == 0.0 || condition.is_nan() {
+                        // Jump past the matching `Else` (or to `EndIf` when there is none).
+                        let target = skip_to(pc, true);
+                        pc = if matches!(ops[target], ScalarOp::Else) { target + 1 } else { target };
+                    }
+                }
+                ScalarOp::Else => pc = skip_to(pc, false),
+                ScalarOp::EndIf => {}
+                ScalarOp::Arg(index) => stack.push(args[usize::from(index)]),
+                ScalarOp::Const(value) => stack.push(value),
+                ScalarOp::Add | ScalarOp::Sub | ScalarOp::Mul | ScalarOp::Div | ScalarOp::ReverseSub | ScalarOp::ReverseDiv => {
+                    let right = stack.pop().unwrap();
+                    let left = stack.pop().unwrap();
+                    stack.push(match op {
+                        ScalarOp::Add => left + right,
+                        ScalarOp::Sub => left - right,
+                        ScalarOp::Mul => left * right,
+                        ScalarOp::Div => left / right,
+                        ScalarOp::ReverseSub => right - left,
+                        _ => right / left,
+                    });
+                }
+                ScalarOp::Less | ScalarOp::LessEqual | ScalarOp::Greater | ScalarOp::GreaterEqual | ScalarOp::Equal | ScalarOp::NotEqual => {
+                    let right = stack.pop().unwrap();
+                    let left = stack.pop().unwrap();
+                    stack.push(f64::from(match op {
+                        ScalarOp::Less => left < right,
+                        ScalarOp::LessEqual => left <= right,
+                        ScalarOp::Greater => left > right,
+                        ScalarOp::GreaterEqual => left >= right,
+                        ScalarOp::Equal => left == right,
+                        _ => left != right,
+                    }));
+                }
+                ScalarOp::Abs => {
+                    let value = stack.pop().unwrap();
+                    stack.push(value.abs());
+                }
+                ScalarOp::Negate => {
+                    let value = stack.pop().unwrap();
+                    stack.push(-value);
+                }
+                ScalarOp::Sqrt => {
+                    let value = stack.pop().unwrap();
+                    stack.push(value.sqrt());
+                }
+                ScalarOp::Select => {
+                    let alternate = stack.pop().unwrap();
+                    let consequent = stack.pop().unwrap();
+                    let condition = stack.pop().unwrap();
+                    stack.push(if condition != 0.0 && !condition.is_nan() { consequent } else { alternate });
+                }
+                ScalarOp::Duplicate => stack.push(*stack.last().unwrap()),
+                ScalarOp::Drop => {
+                    stack.pop().unwrap();
+                }
+                ScalarOp::Nothing => {}
+                ScalarOp::DropUnder => {
+                    let top = stack.pop().unwrap();
+                    stack.pop().unwrap();
+                    stack.push(top);
+                }
+                ScalarOp::Call1(name) => {
+                    let value = stack.pop().unwrap();
+                    stack.push(helper1(name)(value));
+                }
+                ScalarOp::Call2(name) | ScalarOp::Call2Reversed(name) => {
+                    let right = stack.pop().unwrap();
+                    let left = stack.pop().unwrap();
+                    let (first, second) = if matches!(op, ScalarOp::Call2Reversed(_)) { (right, left) } else { (left, right) };
+                    stack.push(helper2(name)(first, second));
+                }
+            }
+        }
+        assert_eq!(stack.len(), 1);
+        stack[0]
+    }
+
+    /// Every scalar program shape gives the same bits through the JIT and through the ahead-of-time
+    /// evaluation (JavaScript semantics: NaN, -0, infinities, rounding, 32-bit shifts, pow edge cases).
+    #[cfg(all(target_arch = "x86_64", target_family = "unix"))]
+    #[test]
+    fn scalar_matches_jit() {
+        let grid = [
+            0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.5, 2.5, -2.5, 3.0, 7.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
+            2147483647.0, 2147483648.0, -2147483649.0, 4294967301.0, 9007199254740991.0, 9007199254740993.0,
+            1e308, 5e-324, 0.1, 255.5, -255.5, 31.0, 32.0, 33.0,
+        ];
+        let unary = [
+            "bnot", "abs", "neg", "isfinite", "isinteger", "isnan", "issafeinteger", "boolnot", "asbool", "acos", "acosh",
+            "asin", "asinh", "atan", "atanh", "cbrt", "ceil", "clz32", "cos", "cosh", "exp", "expm1", "floor", "fround",
+            "log", "log1p", "log2", "log10", "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
+        ];
+        let binary = [
+            "+", "-", "rsub", "*", "/", "rdiv", "<", "<=", ">", ">=", "==", "!=", "band", "bor", "bxor", "shl", "shr", "ushr",
+            "%", "rrem", "pow", "rpow", "max", "min", "atan2", "hypot", "imul", "numsame",
+        ];
+        let mut programs: Vec<(String, usize)> = Vec::new();
+        for token in unary {
+            programs.push((format!("expr:a0,{token}:u"), 1));
+        }
+        for token in binary {
+            programs.push((format!("expr:a0,a1,{token}:b"), 2));
+        }
+        programs.push(("expr:a0,a1,a2,?:select".into(), 3));
+        programs.push(("expr:a0,a1,<,if,a0,else,a1,end:min-if".into(), 2));
+        programs.push(("expr:a0,c0000000000000000,<,if,c0000000000000000,else,a0,a1,>,if,a1,else,a0,end,end:clamp".into(), 2));
+        programs.push(("expr:a0,isnan,if,a1,a0,+,else,a0,a1,*,end:two-ops".into(), 2));
+        programs.push(("expr:a0,dup,*,a1,+:compound".into(), 2));
+        programs.push(("expr:a0,a1,nip:nip".into(), 2));
+        programs.push((format!("expr:a0,c{:016x},max,a1,min:const", 1.5f64.to_bits()), 2));
+        for (text, arity) in programs {
+            let ops = scalar_program(&text).unwrap_or_else(|| panic!("`{text}` is not a scalar program"));
+            let symbol = CString::new(text.clone()).unwrap();
+            let mut inputs = vec![0usize; arity];
+            let width = if arity == 3 { 7 } else { grid.len() };
+            let total = (0..arity).fold(1usize, |count, _| count * width);
+            for case in 0..total {
+                let mut rest = case;
+                for slot in inputs.iter_mut() {
+                    *slot = rest % width;
+                    rest /= width;
+                }
+                let args: Vec<f64> = inputs.iter().map(|index| grid[*index]).collect();
+                let jit = call(&symbol, &args);
+                assert!(jit.error.is_null(), "`{text}` failed on the JIT");
+                let aot = eval_scalar(&ops, &args);
+                let same = (jit.value.is_nan() && aot.is_nan()) || jit.value.to_bits() == aot.to_bits();
+                assert!(same, "`{text}` {args:?}: JIT {:?} (bits {:#x}) vs AOT {aot:?} (bits {:#x})", jit.value, jit.value.to_bits(), aot.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_program_rejects_what_is_outside_the_subset() {
+        assert!(scalar_program("expr:a0,a1,+:ok").is_some());
+        assert!(scalar_program("expr:s0,strlen:text").is_none());
+        assert!(scalar_program("expr:a0,a1:two-values").is_none());
+        assert!(scalar_program("expr:a0,+:underflow").is_none());
+        assert!(scalar_program("expr:a0,tagnum,untagnum:tag").is_none());
+    }
+
     #[cfg(all(target_arch = "x86_64", target_family = "unix"))]
     #[test]
     fn dynamic_argument_requires_two_available_registers() {
