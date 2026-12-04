@@ -946,6 +946,7 @@ fn native_typeof_name(ty: &HirType) -> Option<&'static str> {
         HirType::OverloadedFunction(_, physical) => native_typeof_name(physical),
         HirType::Array(_)
         | HirType::Bytes
+        | HirType::TypedArray(_)
         | HirType::Tuple(_)
         | HirType::Object(_)
         | HirType::Recursive(_)

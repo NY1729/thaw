@@ -312,7 +312,8 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "__thaw_bytes_clone"
                         | "__thaw_bytes_as_u8"
                         | "__thaw_bytes_buffer"
-                        | "__thaw_bytes_from_buffer_like" => {
+                        | "__thaw_bytes_from_buffer_like"
+                        | "__thaw_typed_alloc" => {
                             return Some(HirType::Array(Box::new(HirType::F64)))
                         }
                         "__thaw_bytes_widen_list" | "__thaw_bytes_narrow_list" => {

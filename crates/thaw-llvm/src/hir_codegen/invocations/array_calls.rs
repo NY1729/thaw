@@ -113,6 +113,9 @@ impl<'ctx> HirCompiler<'ctx> {
                 | "__thaw_bytes_index_of"
                 | "__thaw_bytes_byte_length"
                 | "__thaw_bytes_alloc"
+                | "__thaw_typed_alloc"
+                | "__thaw_typed_get"
+                | "__thaw_typed_set"
                 | "__thaw_arraybuffer_alloc"
                 | "__thaw_dataview_new"
                 | "__thaw_arraybuffer_transfer"
@@ -889,6 +892,37 @@ impl<'ctx> HirCompiler<'ctx> {
                     .try_as_basic_value()
                     .basic();
                 return Ok(result.unwrap_or_else(|| self.context.f64_type().const_zero().into()));
+            }
+            "__thaw_typed_alloc" => {
+                let [size, kind] = args else {
+                    return Err("`__thaw_typed_alloc` expects a length and a kind".into());
+                };
+                let size = self.compile_expr(size)?;
+                let kind = self.compile_expr(kind)?;
+                let result = self
+                    .builder
+                    .build_call(self.module.get_function("thaw_typed_alloc").unwrap(), &[size.into(), kind.into()], "typed_alloc")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("typed alloc returned no value")?
+                    .into_pointer_value();
+                return Ok(self.compile_array_wrap(result)?.into());
+            }
+            "__thaw_typed_get" | "__thaw_typed_set" => {
+                let record = self.compile_bytes_record(&args[0])?;
+                let mut call_args = vec![record.into()];
+                for argument in &args[1..] {
+                    call_args.push(self.compile_expr(argument)?.into());
+                }
+                let runtime = if name == "__thaw_typed_get" { "thaw_typed_get" } else { "thaw_typed_set" };
+                return self
+                    .builder
+                    .build_call(self.module.get_function(runtime).unwrap(), &call_args, "typed_access")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| format!("`{name}` returned no value"));
             }
             "__thaw_bytes_alloc" => {
                 let [size] = args else {
