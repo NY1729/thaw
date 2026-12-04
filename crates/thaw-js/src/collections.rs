@@ -680,6 +680,10 @@ impl Interp {
             if let Kind::Symbol { id, .. } = &*o.kind.borrow() {
                 return format!("@@sym:{id}").into();
             }
+            // ToPropertyKey of an object: a ToPrimitive that gives a symbol (a wrapper, `@@toPrimitive`) is that key
+            if let Ok(p) = self.primitive_of(v, crate::extras::Hint::String) {
+                return self.key_of(&p);
+            }
         }
         self.to_str(v).into_rc()
     }
@@ -745,6 +749,9 @@ impl Interp {
         let symbol = self.native({
             let sp = sym_proto.clone();
             move |it, _, args| {
+                if std::mem::take(&mut it.rt.constructing) {
+                    return it.throw_error("TypeError", "Symbol is not a constructor");
+                }
                 let desc = match arg(args, 0) {
                     Value::Undefined => None,
                     v => Some(it.to_str(&v).into_rc()),
@@ -778,22 +785,33 @@ impl Interp {
                 put_hidden(s, name, Value::Object(o));
             }
         }
-        self.set_native(&sym_proto, "toString", |_, this, _| {
-            Ok(Value::Str(match this {
+        self.set_native(&sym_proto, "toString", |it, this, _| {
+            let sym = match this {
                 Value::Object(o) => match &*o.kind.borrow() {
-                    Kind::Symbol { desc, .. } => {
-                        format!("Symbol({})", desc.as_deref().unwrap_or("")).into()
-                    }
-                    _ => "Symbol()".into(),
+                    Kind::Wrapper(w @ Value::Object(_)) => w.clone(),
+                    _ => this.clone(),
                 },
-                _ => "Symbol()".into(),
-            }))
+                _ => this.clone(),
+            };
+            if let Value::Object(o) = &sym {
+                if let Kind::Symbol { desc, .. } = &*o.kind.borrow() {
+                    return Ok(Value::Str(
+                        format!("Symbol({})", desc.as_deref().unwrap_or("")).into(),
+                    ));
+                }
+            }
+            it.throw_error(
+                "TypeError",
+                "Symbol.prototype.toString requires that 'this' be a Symbol",
+            )
         });
         // thisSymbolValue: a symbol, or the TypeError Node gives for any other receiver
         let this_symbol = |it: &mut Interp, this: &Value, what: &str| -> R<Value> {
             if let Value::Object(o) = this {
-                if matches!(&*o.kind.borrow(), Kind::Symbol { .. }) {
-                    return Ok(this.clone());
+                match &*o.kind.borrow() {
+                    Kind::Symbol { .. } => return Ok(this.clone()),
+                    Kind::Wrapper(w @ Value::Object(_)) => return Ok(w.clone()),
+                    _ => {}
                 }
             }
             it.throw_error(

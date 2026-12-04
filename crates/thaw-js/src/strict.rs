@@ -161,6 +161,7 @@ impl Interp {
                 Value::Str(_) => "string",
                 Value::Number(_) => "number",
                 Value::Bool(_) => "boolean",
+                Value::Object(_) => "symbol",
                 _ => "bigint",
             };
             match target {
