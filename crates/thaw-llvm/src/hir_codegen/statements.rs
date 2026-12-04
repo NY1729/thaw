@@ -497,6 +497,23 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(val)
     }
 
+    /// Compiles a `return` operand. A `JsValue` return is an owned (+1) handle: a call result already is,
+    /// but a variable, field or other borrowed read is retained so the receiver (for example a callback
+    /// adapter, which releases the result once it is encoded) may always drop one reference.
+    pub(super) fn compile_owned_return_value(&mut self, expr: &HirExpr) -> Result<BasicValueEnum<'ctx>, String> {
+        let value = self.compile_expr(expr)?;
+        if self.expr_hir_type(expr) == Some(HirType::JsValue) && value.is_int_value() && !jsvalue_expr_is_fresh(expr) {
+            self.builder
+                .build_call(
+                    self.module.get_function("thaw_tjs_retain_handle").unwrap(),
+                    &[value.into()],
+                    "retain_returned_jsvalue",
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(value)
+    }
+
     fn compile_stmt(&mut self, stmt: &HirStmt) -> Result<bool, String> {
         match stmt {
             HirStmt::Expr(expr) => {
@@ -660,7 +677,7 @@ impl<'ctx> HirCompiler<'ctx> {
                                     &HirType::Union(members),
                                 )?
                             }
-                            _ => self.compile_expr(expr)?,
+                            _ => self.compile_owned_return_value(expr)?,
                         };
                         self.emit_stack_promise_cleanup()?;
                         self.builder
@@ -1578,5 +1595,16 @@ impl<'ctx> HirCompiler<'ctx> {
         self.builder.build_unconditional_branch(done).map_err(|e| e.to_string())?;
         self.builder.position_at_end(done);
         Ok(())
+    }
+}
+
+/// Whether a `JsValue`-typed expression yields a fresh (+1) handle nobody else owns.
+fn jsvalue_expr_is_fresh(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::DynamicCall(..) | HirExpr::AwaitPromise(_, HirType::JsValue) => true,
+        HirExpr::Call(callee, _) => matches!(callee.as_ref(), HirExpr::Var(n)
+            if n.starts_with("callDynamic") || n.starts_with("__thaw_call_selected_dynamic")
+                || n == "getDynamicValue" || n == "constructDynamicValue" || n == "resolveDynamicValue"),
+        _ => false,
     }
 }

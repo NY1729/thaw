@@ -2251,7 +2251,7 @@ impl<'ctx> HirCompiler<'ctx> {
                             {
                                 self.compile_native_promise_result_for_return(expr, ret)?
                             }
-                            _ => self.compile_expr(expr)?,
+                            _ => self.compile_owned_return_value(expr)?,
                         };
                         self.emit_stack_promise_cleanup()?;
                         self.builder
