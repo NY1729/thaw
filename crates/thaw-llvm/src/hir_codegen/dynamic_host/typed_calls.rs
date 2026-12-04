@@ -1885,6 +1885,22 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok((pending_promise, pending_end, merge_block))
     }
 
+    /// `__thaw_js_release_local(handle)`: drops the reference a `JsValue` local owned (see thaw-hir `release_locals`).
+    pub(super) fn compile_js_release_local(&mut self, args: &[HirExpr]) -> Result<BasicValueEnum<'ctx>, String> {
+        let [local] = args else {
+            return Err("__thaw_js_release_local expects one handle".into());
+        };
+        let handle = self.compile_expr(local)?;
+        self.builder
+            .build_call(
+                self.module.get_function("thaw_tjs_release_handle").unwrap(),
+                &[handle.into()],
+                "release_scope_local",
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(self.context.f64_type().const_zero().into())
+    }
+
     /// `__thaw_js_await_handle(handle)`: a fresh native promise linked to the value behind `handle`
     /// (`thaw_tjs_watch_handle`), which `await` then suspends on. Settles with a new handle.
     pub(super) fn compile_js_await_handle(&mut self, args: &[HirExpr]) -> Result<BasicValueEnum<'ctx>, String> {
@@ -1922,6 +1938,23 @@ impl<'ctx> HirCompiler<'ctx> {
                 "js_await_watch",
             )
             .map_err(|error| error.to_string())?;
+        // The watch took its own lease on the value, so a fresh dynamic-call result (+1, owned by nobody
+        // else) is dropped here; a variable operand is borrowed and stays.
+        let fresh = match &args[0] {
+            HirExpr::DynamicCall(..) => true,
+            HirExpr::Call(callee, _) => matches!(callee.as_ref(), HirExpr::Var(n)
+                if n.starts_with("callDynamic") || n.starts_with("__thaw_call_selected_dynamic")),
+            _ => false,
+        };
+        if fresh {
+            self.builder
+                .build_call(
+                    self.module.get_function("thaw_tjs_release_handle").unwrap(),
+                    &[handle.into()],
+                    "js_await_release_operand",
+                )
+                .map_err(|error| error.to_string())?;
+        }
         Ok(promise.into())
     }
 

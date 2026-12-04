@@ -734,6 +734,8 @@ impl<'ctx> HirCompiler<'ctx> {
                 ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
                     .ok_or("live JSON conversion returned no value")?;
                 let json = self.compile_check_json_host_error(json, Some("thaw_json_destroy"))?;
+                // the Json holds its own lease: a fresh (+1) operand is dropped once converted
+                self.release_fresh_receiver(inner, handle.into())?;
                 self.mark_fresh_owned_json_result(json)?;
                 Ok(json)
             }
