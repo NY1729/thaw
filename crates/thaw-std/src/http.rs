@@ -697,6 +697,8 @@ struct IncomingMessage {
     aborted: u64,
     /// `request.socket`: the connection's socket object.
     socket: *const NativeSocket,
+    /// `request.resume()` -- returns the request itself.
+    resume: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -811,6 +813,7 @@ struct RequestContext {
     request_body_hex: NativeClosure,
     request_body_bytes: NativeClosure,
     request_get_header: NativeClosure,
+    request_resume: NativeClosure,
     write_bytes: NativeClosure,
     end_bytes: NativeClosure,
     /// The request body received so far, appended to as more arrives
@@ -969,6 +972,7 @@ impl RequestContext {
                 complete: 0,
                 aborted: 0,
                 socket: std::ptr::null(),
+                resume: std::ptr::null(),
             },
             request_on: NativeClosure::new(
                 request_add_listener as *const c_void,
@@ -988,6 +992,10 @@ impl RequestContext {
             ),
             request_get_header: NativeClosure::new(
                 request_get_header as *const c_void,
+                std::ptr::null_mut(),
+            ),
+            request_resume: NativeClosure::new(
+                request_resume as *const c_void,
                 std::ptr::null_mut(),
             ),
             write_bytes: NativeClosure::new(
@@ -1106,6 +1114,7 @@ impl RequestContext {
         context.request_body_hex.context = context_ptr.cast();
         context.request_body_bytes.context = context_ptr.cast();
         context.request_get_header.context = context_ptr.cast();
+        context.request_resume.context = context_ptr.cast();
         context.write_bytes.context = context_ptr.cast();
         context.end_bytes.context = context_ptr.cast();
         context.response.set_header = &context.set_header;
@@ -1119,6 +1128,7 @@ impl RequestContext {
         context.request.body_hex = &context.request_body_hex;
         context.request.body_bytes = &context.request_body_bytes;
         context.request.get_header = &context.request_get_header;
+        context.request.resume = &context.request_resume;
         for closure in [
             &mut context.res_get_header,
             &mut context.res_get_headers,
@@ -1671,6 +1681,10 @@ fn deliver_request_body_listeners(body_complete: bool, context_ptr: *mut Request
             }
         }
     }
+}
+
+unsafe extern "C" fn request_resume(environment: *const c_void) -> *const c_void {
+    std::ptr::from_ref(&request_context(environment).request).cast()
 }
 
 /// Node's `ServerResponse` methods return the response itself: the record this closure belongs to.
@@ -4638,6 +4652,10 @@ struct Server {
     set_timeout_with_callback: *const NativeClosure,
     on_timeout: *const NativeClosure,
     set_number_option: *const NativeClosure,
+    once: *const NativeClosure,
+    emit: *const NativeClosure,
+    remove_listener: *const NativeClosure,
+    listener_count: *const NativeClosure,
     /// Boolean slot is a whole machine word, like `IncomingMessage::complete`.
     listening: u64,
     timeout: f64,
@@ -4998,9 +5016,109 @@ unsafe extern "C" fn server_on(
         "listening" => add_event_listener(&state.listening_listeners, callback, false),
         "close" => add_event_listener(&state.close_listeners, callback, false),
         "timeout" => add_event_listener(&state.timeout_listeners, callback, false),
-        _ => {}
+        other => add_generic_listener(closure.context as usize, other, callback, false),
     }
     server_record(state)
+}
+
+/// `(ServerState address, event, callback, once)`: listeners of events the native server never raises itself
+/// (`checkContinue`, `connection`, user events); `server.emit(event)` runs them.
+static SERVER_EVENTS: Mutex<Vec<(usize, String, usize, bool)>> = Mutex::new(Vec::new());
+
+fn add_generic_listener(state: usize, event: &str, callback: *const c_void, once: bool) {
+    if callback.is_null() {
+        return;
+    }
+    thaw_arena::replace_reference(state, 0, callback as usize);
+    if let Ok(mut table) = SERVER_EVENTS.lock() {
+        table.push((state, event.to_string(), callback as usize, once));
+    }
+}
+
+/// `server.once(event, cb)`.
+unsafe extern "C" fn server_once(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    match string_from_ptr(event).as_str() {
+        "listening" => add_event_listener(&state.listening_listeners, callback, true),
+        "close" => add_event_listener(&state.close_listeners, callback, true),
+        other => add_generic_listener(closure.context as usize, other, callback, true),
+    }
+    server_record(state)
+}
+
+/// `server.emit(event)`: runs the listeners registered for `event` without arguments; true when there were any.
+unsafe extern "C" fn server_emit(environment: *const c_void, event: *const c_char) -> bool {
+    let closure = &*(environment as *const NativeClosure);
+    let event = string_from_ptr(event);
+    let owner = closure.context as usize;
+    let callbacks: Vec<usize> = match SERVER_EVENTS.lock() {
+        Ok(mut table) => {
+            let found: Vec<usize> = table
+                .iter()
+                .filter(|(state, name, _, _)| *state == owner && *name == event)
+                .map(|(_, _, callback, _)| *callback)
+                .collect();
+            table.retain(|(state, name, _, once)| !(*state == owner && *name == event && *once));
+            found
+        }
+        Err(_) => Vec::new(),
+    };
+    let roots: Vec<_> = callbacks
+        .iter()
+        .map(|callback| thaw_arena::ArenaRoot::new(*callback))
+        .collect();
+    for callback in &callbacks {
+        type Callback = unsafe extern "C" fn(*const c_void);
+        let callback = *callback as *const c_void;
+        let code = *(callback as *const *const c_void);
+        let callback_fn: Callback = std::mem::transmute(code);
+        callback_fn(callback);
+        thaw_runtime_callback_exception_check();
+    }
+    drop(roots);
+    !callbacks.is_empty()
+}
+
+/// `server.removeListener(event, cb)`.
+unsafe extern "C" fn server_remove_listener(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    let event = string_from_ptr(event);
+    if let Ok(mut table) = SERVER_EVENTS.lock() {
+        if let Some(at) = table.iter().position(|(owner, name, registered, _)| {
+            *owner == closure.context as usize && *name == event && *registered == callback as usize
+        }) {
+            table.remove(at);
+        }
+    }
+    server_record(state)
+}
+
+/// `server.listenerCount(event)`.
+unsafe extern "C" fn server_listener_count(
+    environment: *const c_void,
+    event: *const c_char,
+) -> f64 {
+    let closure = &*(environment as *const NativeClosure);
+    let event = string_from_ptr(event);
+    SERVER_EVENTS
+        .lock()
+        .map(|table| {
+            table
+                .iter()
+                .filter(|(owner, name, _, _)| *owner == closure.context as usize && *name == event)
+                .count()
+        })
+        .unwrap_or(0) as f64
 }
 
 unsafe extern "C" fn server_on_error(
@@ -5110,6 +5228,10 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     let set_timeout_with_callback = extra(server_set_timeout_with_callback as *const c_void);
     let on_timeout = extra(server_on_timeout as *const c_void);
     let set_number_option = extra(server_set_number_option as *const c_void);
+    let once = extra(server_once as *const c_void);
+    let emit = extra(server_emit as *const c_void);
+    let remove_listener = extra(server_remove_listener as *const c_void);
+    let listener_count = extra(server_listener_count as *const c_void);
     let server = Box::into_raw(Box::new(Server {
         listen,
         listen_with_callback,
@@ -5131,6 +5253,10 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         set_timeout_with_callback,
         on_timeout,
         set_number_option,
+        once,
+        emit,
+        remove_listener,
+        listener_count,
         listening: 0,
         timeout: 0.0,
         headers_timeout: 60000.0,
@@ -5164,6 +5290,10 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         set_timeout_with_callback as *mut NativeClosure,
         on_timeout as *mut NativeClosure,
         set_number_option as *mut NativeClosure,
+        once as *mut NativeClosure,
+        emit as *mut NativeClosure,
+        remove_listener as *mut NativeClosure,
+        listener_count as *mut NativeClosure,
     ] {
         thaw_arena::replace_reference(closure as usize, 0, state_address);
     }

@@ -20,6 +20,7 @@ zstd = ["dep:zstd-safe", "zstd-safe/zstdmt"]
 
 [dependencies]
 thaw-intl = { path = "../thaw-intl", optional = true }
+icu_normalizer = { version = "2.3.0", features = ["compiled_data"] }
 thaw-wasm = { path = "../thaw-wasm", optional = true }
 thaw-sqlite = { path = "../thaw-sqlite", optional = true }
 zstd-safe = { version = "8.3.0", default-features = false, features = ["std"], optional = true }

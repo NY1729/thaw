@@ -742,8 +742,8 @@ impl NapiWireOut {
                 Value::Str(s) => s.to_string(),
                 _ => String::new(),
             };
-            let source = text(own_value(o, "source"));
-            let flags = text(own_value(o, "flags"));
+            let source = text(own_value(o, "@@source"));
+            let flags = text(own_value(o, "@@flags"));
             let last = match own_value(o, "lastIndex") {
                 Value::Number(n) if n.is_finite() => number_to_string(n),
                 _ => "0".into(),
