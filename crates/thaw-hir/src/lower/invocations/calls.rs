@@ -592,7 +592,13 @@ impl<'a> FnLowerer<'a> {
         if let Some(rejected) = self.try_lower_executor_reject(call)? {
             return Ok(rejected);
         }
-        let lowered = self.lower_call_unread(call)?;
+        let event_method = matches!(&call.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Member(member)
+            if matches!(&member.prop, MemberProp::Ident(name)
+                if matches!(name.sym.as_ref(), "on" | "once" | "off" | "emit" | "addListener" | "removeListener" | "listenerCount"))));
+        let outer_symbol_event_names = std::mem::replace(&mut self.symbol_event_names, event_method);
+        let lowered = self.lower_call_unread(call);
+        self.symbol_event_names = outer_symbol_event_names;
+        let lowered = lowered?;
         // `readDynamicValue` reads a `JsValue` handle into data; an operand that is already
         // `Json` (a thaw-js typed result) is that data, so reading it is the identity.
         if let HirExpr::Call(callee, arguments) = &lowered {

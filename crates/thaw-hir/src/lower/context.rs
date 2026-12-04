@@ -84,6 +84,8 @@ struct FnLowerer<'a> {
     /// Set only while a live owner argument (`thaw_js_live_owner_argument`) projects a class:
     /// its live view exposes the decorator token as `constructor`.
     live_owner_constructor_token: bool,
+    /// Set while lowering `x.on/once/emit/...(...)`: a `symbol` event name coerces to its unique string key.
+    symbol_event_names: bool,
     /// Class layouts whose method results are being projected live right now; a method
     /// handing back its own (or an enclosing) class is not projected again.
     projecting_class_methods: Vec<HirType>,
