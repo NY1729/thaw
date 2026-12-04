@@ -1,0 +1,5 @@
+{
+  "name": "symbols keep their behaviour outside event method names",
+  "expect": "matched",
+  "source": "function main() {\n  const sym = Symbol('tag');\n  const holder: any = { [sym]: 1, plain: 2 };\n  console.log(Object.keys(holder).join(','), Object.getOwnPropertySymbols(holder).length);\n  console.log(String(sym), sym.description, typeof sym, sym.toString());\n  try { console.log(`${sym as any}`); } catch (error: any) { console.log(error.name); }\n  try { console.log('' + (sym as any)); } catch (error: any) { console.log(error.name); }\n  console.log(Symbol.for('shared') === Symbol.for('shared'), Symbol.keyFor(Symbol.for('shared')));\n}\n"
+}

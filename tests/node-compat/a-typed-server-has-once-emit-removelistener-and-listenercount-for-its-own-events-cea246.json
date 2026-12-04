@@ -1,0 +1,5 @@
+{
+  "name": "a typed server has once, emit, removeListener and listenerCount for its own events",
+  "expect": "matched",
+  "source": "import http from 'http';\n\nfunction main() {\n  const server = http.createServer((req, res) => { res.end('x'); });\n  const kEvent = Symbol('event');\n  let onceCalls = 0;\n  let customCalls = 0;\n  const custom = () => { customCalls += 10; };\n  server.once('timeout', () => { onceCalls++; });\n  server.on('custom', custom);\n  server.once(kEvent, () => { onceCalls += 100; });\n  console.log(server.emit('timeout'), server.emit('timeout'));\n  console.log(server.emit('custom'), server.listenerCount('custom'));\n  server.removeListener('custom', custom);\n  console.log(server.emit('custom'), server.listenerCount('custom'));\n  console.log(server.emit(kEvent), server.emit(kEvent));\n  console.log(onceCalls, customCalls);\n}\n"
+}
