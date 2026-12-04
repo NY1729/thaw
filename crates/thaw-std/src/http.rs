@@ -697,6 +697,8 @@ struct IncomingMessage {
     aborted: u64,
     /// `request.socket`: the connection's socket object.
     socket: *const NativeSocket,
+    /// `request.resume()` -- returns the request itself.
+    resume: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -811,6 +813,7 @@ struct RequestContext {
     request_body_hex: NativeClosure,
     request_body_bytes: NativeClosure,
     request_get_header: NativeClosure,
+    request_resume: NativeClosure,
     write_bytes: NativeClosure,
     end_bytes: NativeClosure,
     /// The request body received so far, appended to as more arrives
@@ -969,6 +972,7 @@ impl RequestContext {
                 complete: 0,
                 aborted: 0,
                 socket: std::ptr::null(),
+                resume: std::ptr::null(),
             },
             request_on: NativeClosure::new(
                 request_add_listener as *const c_void,
@@ -988,6 +992,10 @@ impl RequestContext {
             ),
             request_get_header: NativeClosure::new(
                 request_get_header as *const c_void,
+                std::ptr::null_mut(),
+            ),
+            request_resume: NativeClosure::new(
+                request_resume as *const c_void,
                 std::ptr::null_mut(),
             ),
             write_bytes: NativeClosure::new(
@@ -1106,6 +1114,7 @@ impl RequestContext {
         context.request_body_hex.context = context_ptr.cast();
         context.request_body_bytes.context = context_ptr.cast();
         context.request_get_header.context = context_ptr.cast();
+        context.request_resume.context = context_ptr.cast();
         context.write_bytes.context = context_ptr.cast();
         context.end_bytes.context = context_ptr.cast();
         context.response.set_header = &context.set_header;
@@ -1119,6 +1128,7 @@ impl RequestContext {
         context.request.body_hex = &context.request_body_hex;
         context.request.body_bytes = &context.request_body_bytes;
         context.request.get_header = &context.request_get_header;
+        context.request.resume = &context.request_resume;
         for closure in [
             &mut context.res_get_header,
             &mut context.res_get_headers,
@@ -1671,6 +1681,10 @@ fn deliver_request_body_listeners(body_complete: bool, context_ptr: *mut Request
             }
         }
     }
+}
+
+unsafe extern "C" fn request_resume(environment: *const c_void) -> *const c_void {
+    std::ptr::from_ref(&request_context(environment).request).cast()
 }
 
 /// Node's `ServerResponse` methods return the response itself: the record this closure belongs to.
