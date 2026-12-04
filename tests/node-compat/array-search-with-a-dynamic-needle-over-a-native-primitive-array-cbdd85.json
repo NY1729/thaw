@@ -1,0 +1,5 @@
+{
+  "name": "array search with a dynamic needle over a native primitive array",
+  "expect": "matched",
+  "source": "function main(): void {\n  const k = ['a', 'b', 'a', 'c'];\n  const j: any = 'a';\n  const n: any = 'z';\n  const num: any = 1;\n  console.log(k.includes(j), k.indexOf(j), k.lastIndexOf(j), k.indexOf(j, 1), k.indexOf(j, -2), k.lastIndexOf(j, 1), k.includes(n), k.indexOf(num));\n  const ns = [1, 2, 3];\n  const two: any = 2;\n  const str2: any = '2';\n  console.log(ns.includes(two), ns.indexOf(two), ns.includes(str2), ns.lastIndexOf(two, -1));\n}\n"
+}

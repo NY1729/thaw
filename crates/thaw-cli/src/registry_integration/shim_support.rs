@@ -1056,7 +1056,7 @@ fn observed_constructor_arities_named(
 /// of values, so every count from the non-spread arguments up to that plus `MAX_SPREAD_ARITY`.
 /// ponytail: wrappers cover at most `MAX_SPREAD_ARITY` spread values; raise it if a real call needs more.
 fn call_arities(call: &thaw_parser::ast::CallExpr) -> std::ops::RangeInclusive<usize> {
-    const MAX_SPREAD_ARITY: usize = 8;
+    const MAX_SPREAD_ARITY: usize = 32;
     let fixed = call.args.iter().filter(|argument| argument.spread.is_none()).count();
     if fixed == call.args.len() {
         fixed..=fixed
