@@ -903,8 +903,8 @@ fn gc_edges_match_rc_clones() {
     holder.raw_props.borrow_mut().push(Prop {
         key: "g".into(),
         slot: Slot::Accessor {
-            get: Some(Value::Object(t.clone())),
-            set: Some(Value::Object(t.clone())),
+            get: Some(Box::new(Value::Object(t.clone()))),
+            set: Some(Box::new(Value::Object(t.clone()))),
         },
         enumerable: false,
         writable: false,
