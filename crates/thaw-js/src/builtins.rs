@@ -74,7 +74,7 @@ pub(crate) const PRELUDE: &str = r#"
   var markError = __thaw_mark_error;
   function mkError(name, Parent) {
     var C = function (message, options) {
-      if (!(this instanceof C)) return new C(message, options);
+      if (new.target === undefined && !(this instanceof C)) return new C(message, options);
       if (message !== undefined) def(this, 'message', String(message));
       if (options !== null && typeof options === 'object' && 'cause' in options) def(this, 'cause', options.cause);
       var hook = usableHook();
@@ -1698,6 +1698,24 @@ impl Interp {
             return Ok(None);
         }
         let mut c = self.get(original, "constructor")?;
+        // another realm's own %Array% is not a species: a fresh array of this realm is made instead
+        if let Value::Object(co) = &c {
+            let (tag, own) = (
+                crate::vm::function_realm(self, &c)?,
+                if self.is_vm {
+                    crate::vm::tag_of(self.realm_id)
+                } else {
+                    0
+                },
+            );
+            if tag != own {
+                if let Some(Value::Object(a)) = crate::vm::realm_global(self, tag, "Array") {
+                    if Rc::ptr_eq(co, &a) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
         let array_ctor = self.lookup(&self.global.clone(), "Array");
         if matches!((&c, &array_ctor), (Value::Object(a), Some(Value::Object(b))) if Rc::ptr_eq(a, b))
         {

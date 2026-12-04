@@ -417,3 +417,102 @@ pub(crate) fn install(it: &mut Interp) {
     });
     g.declare("__thaw_vm_eval", eval, true);
 }
+
+/// Runs the native `inner` of realm `tag` on that realm's Interp when it is idle (a context's `Function`, `Array`...
+/// called from the host or another context makes that context's objects). The calling realm runs it when the realm is
+/// the caller itself, busy further up the stack, or gone.
+pub(crate) fn call_native_in(
+    it: &mut Interp,
+    tag: u16,
+    inner: &crate::NativeFn,
+    this: &Value,
+    args: &[Value],
+) -> R<Value> {
+    if tag_of(it.realm_id) == tag {
+        return inner(it, this, args);
+    }
+    let claimed = CONTEXTS.with(|c| {
+        let mut c = c.borrow_mut();
+        let (id, slot) = c.iter_mut().find(|(_, s)| {
+            !s.busy
+                && s.realm
+                    .as_ref()
+                    .is_some_and(|r| tag_of(r.interp.realm_id) == tag)
+        })?;
+        slot.busy = true;
+        Some((*id, slot.realm.take()?))
+    });
+    let Some((id, mut realm)) = claimed else {
+        return inner(it, this, args);
+    };
+    realm.interp.restore(it.snapshot());
+    realm.interp.rt.constructing = std::mem::take(&mut it.rt.constructing);
+    realm.interp.rt.native_nt = it.rt.native_nt.clone();
+    realm.interp.rt.native_proto = None;
+    let r = inner(&mut realm.interp, this, args);
+    it.rt.native_proto = realm.interp.rt.native_proto.take();
+    realm.interp.rt.native_nt = None;
+    CONTEXTS.with(|c| {
+        if let Some(slot) = c.borrow_mut().get_mut(&id) {
+            slot.realm = Some(realm);
+            slot.busy = false;
+        }
+    });
+    r
+}
+
+/// The `realm_id` of the realm function `f` was made in (GetFunctionRealm): a proxy looks through to its target
+/// (a revoked one throws). 0 is the host realm, or a realm that is not known.
+pub(crate) fn function_realm(it: &mut Interp, f: &Value) -> R<u16> {
+    let f = match f {
+        Value::Object(o) if matches!(&*o.kind.borrow(), crate::Kind::Proxy(_)) => {
+            it.proxy_unwrap(f, "GetFunctionRealm")?
+        }
+        f => f.clone(),
+    };
+    let Value::Object(o) = &f else { return Ok(0) };
+    let root = match &*o.kind.borrow() {
+        crate::Kind::Native(_) => return Ok(o.realm_tag.get()),
+        crate::Kind::Closure { scope, .. } => {
+            let mut s = scope.clone();
+            while let Some(p) = s.parent.clone() {
+                s = p;
+            }
+            s
+        }
+        _ => return Ok(0),
+    };
+    if Rc::ptr_eq(&root, &it.global) {
+        return Ok(if it.is_vm { tag_of(it.realm_id) } else { 0 });
+    }
+    Ok(CONTEXTS.with(|c| {
+        c.borrow()
+            .values()
+            .find_map(|s| {
+                let r = s.realm.as_ref()?;
+                Rc::ptr_eq(&r.interp.global, &root).then_some(tag_of(r.interp.realm_id))
+            })
+            .unwrap_or(0)
+    }))
+}
+
+/// The binding `name` of realm `tag`'s global scope (`tag` 0 is `it`'s own realm unless that is a context).
+pub(crate) fn realm_global(it: &Interp, tag: u16, name: &str) -> Option<Value> {
+    if tag == 0 && !it.is_vm || tag != 0 && tag == tag_of(it.realm_id) {
+        return it.lookup(&it.global, name);
+    }
+    CONTEXTS.with(|c| {
+        c.borrow().values().find_map(|s| {
+            let r = s.realm.as_ref()?;
+            (tag_of(r.interp.realm_id) == tag)
+                .then(|| r.interp.lookup(&r.interp.global, name))
+                .flatten()
+        })
+    })
+}
+
+/// The 16-bit realm tag stored on a context's natives (`ObjData::realm_tag`; 0 is the host). ponytail: ids wrap after
+/// 65535 contexts, where two live realms could share a tag; widen the field if that matters.
+pub(crate) fn tag_of(realm_id: usize) -> u16 {
+    (realm_id % 65535) as u16 + 1
+}

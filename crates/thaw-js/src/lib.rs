@@ -373,6 +373,8 @@ pub struct ObjData {
     /// Bytes this object has charged to the heap limit (`heap_limit`); credited back when it drops.
     // ponytail: u32 (saturating) keeps ObjData one word smaller; an object past 4 GB under-credits. Widen if that matters.
     charged: Cell<u32>,
+    /// `realm_id` of the vm realm that made this native function (0: the host or unknown): see `vm::call_native_in`.
+    realm_tag: Cell<u16>,
     /// Created as a closure (`Kind::Closure`), so `mem_trace` counts it as one (kind may change later).
     closure_counted: bool,
     /// Index in the `gc_registry` object list, or `gc_registry::NONE`.
@@ -1661,6 +1663,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         sparse: OnceCell::new(),
         weak: OnceCell::new(),
         charged: Cell::new(0),
+        realm_tag: Cell::new(0),
         closure_counted,
         reg_idx: Cell::new(gc_registry::NONE),
         watched: Cell::new(false),
@@ -1840,6 +1843,8 @@ pub struct Interp {
     arg_pool: Vec<Vec<Value>>,
     /// Process-unique id of this realm: tags the zlib jobs it starts so only it collects their results.
     pub(crate) realm_id: usize,
+    /// A `node:vm` context realm: its natives run on this realm's Interp whoever calls them.
+    pub(crate) is_vm: bool,
     depth: usize,
     /// Closures being run, innermost last, with whether the call constructs (`call_frames.rs`).
     pub(crate) call_frames: Vec<(Rc<FuncDef>, bool)>,
@@ -2033,6 +2038,7 @@ impl Interp {
             frame_pool: Vec::new(),
             arg_pool: Vec::new(),
             realm_id: next_realm_id(),
+            is_vm: !host,
             depth: 0,
             call_frames: Vec::new(),
             frame_base: 0,
@@ -2286,6 +2292,19 @@ impl Interp {
         &self,
         f: impl Fn(&mut Interp, &Value, &[Value]) -> R<Value> + 'static,
     ) -> Value {
+        if self.is_vm {
+            // a context's native runs on the context's own Interp when another realm calls it
+            let tag = vm::tag_of(self.realm_id);
+            let inner: NativeFn = Rc::new(f);
+            let o = new_obj(
+                Some(self.function_proto.clone()),
+                Kind::Native(Rc::new(move |it, this, args| {
+                    vm::call_native_in(it, tag, &inner, this, args)
+                })),
+            );
+            o.realm_tag.set(tag);
+            return Value::Object(o);
+        }
         Value::Object(new_obj(
             Some(self.function_proto.clone()),
             Kind::Native(Rc::new(f)),
@@ -4163,6 +4182,57 @@ impl Interp {
         Ok(())
     }
 
+    /// OrdinaryCreateFromConstructor's fallback for a closure constructor: a builtin written in JS (`WeakMap`, `Error`)
+    /// takes its own `prototype` (the one of the new target's realm), any other function `%Object.prototype%` of that realm.
+    fn closure_default_proto(&mut self, f: &Value, new_target: &Value) -> R<Obj> {
+        let builtin = matches!(f, Value::Object(o) if matches!(&*o.kind.borrow(),
+            Kind::Closure { def, .. } if self.builtin_runs.contains(&def.src.0)));
+        if builtin {
+            if let Some(p) = self.realm_default_proto(f, new_target)? {
+                return Ok(p);
+            }
+            if let Value::Object(p) = self.get(f, "prototype")? {
+                return Ok(p);
+            }
+            return Ok(self.object_proto.clone());
+        }
+        let realm = vm::function_realm(self, new_target)?;
+        let own = if self.is_vm {
+            vm::tag_of(self.realm_id)
+        } else {
+            0
+        };
+        if realm != own {
+            if let Some(c @ Value::Object(_)) = vm::realm_global(self, realm, "Object") {
+                if let Value::Object(p) = self.get(&c, "prototype")? {
+                    return Ok(p);
+                }
+            }
+        }
+        Ok(self.object_proto.clone())
+    }
+
+    /// The `prototype` of the constructor `f`'s counterpart in the realm of `new_target`, when that realm is another one.
+    fn realm_default_proto(&mut self, f: &Value, new_target: &Value) -> R<Option<Obj>> {
+        let (nt_realm, f_realm) = (
+            vm::function_realm(self, new_target)?,
+            vm::function_realm(self, f)?,
+        );
+        if nt_realm == f_realm {
+            return Ok(None);
+        }
+        let Value::Str(name) = self.get(f, "name")? else {
+            return Ok(None);
+        };
+        match vm::realm_global(self, nt_realm, &name) {
+            Some(c @ Value::Object(_)) => Ok(match self.get(&c, "prototype")? {
+                Value::Object(p) => Some(p),
+                _ => None,
+            }),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn construct_with(
         &mut self,
         f: &Value,
@@ -4206,9 +4276,13 @@ impl Interp {
             };
             let proto = match read {
                 Value::Object(p) if !is_symbol_object(&Value::Object(p.clone())) => p,
-                _ => match self.get(f, "prototype")? {
-                    Value::Object(p) => p,
-                    _ => self.object_proto.clone(),
+                // GetPrototypeFromConstructor: the default is the intrinsic of the new target's realm
+                _ => match self.realm_default_proto(f, new_target)? {
+                    Some(p) => p,
+                    None => match self.get(f, "prototype")? {
+                        Value::Object(p) => p,
+                        _ => self.object_proto.clone(),
+                    },
                 },
             };
             if !matches!(r, Value::Object(_)) && find_own(fo, "@@wrap").is_some() {
@@ -4230,8 +4304,8 @@ impl Interp {
         let late = !matches!(new_target, Value::Object(n) if Rc::ptr_eq(n, fo))
             && find_own(fo, "@@lateproto").is_some();
         let proto = match self.get(if late { f } else { new_target }, "prototype")? {
-            Value::Object(p) => p,
-            _ => self.object_proto.clone(),
+            Value::Object(p) if !is_symbol_object(&Value::Object(p.clone())) => p,
+            _ => self.closure_default_proto(f, new_target)?,
         };
         let this_obj = new_obj(Some(proto), Kind::Plain);
         let ctor_def = match &*fo.kind.borrow() {
