@@ -390,8 +390,10 @@ pub(crate) const EXTRAS: &str = r#"
     if (out === undefined) throw b64error('The string to be decoded is not correctly encoded.');
     return out;
   };
-  // WeakMap / WeakSet / WeakRef / FinalizationRegistry. ponytail: entries are held strongly (no GC is
-  // observable from a short-lived process); only the key checks and the API surface matter.
+  // WeakMap / WeakSet / WeakRef: entries live in the key (`weak.rs`), so they die with it.
+  // `__store` stays an empty Map/Set only as the brand `util.types` reads.
+  var wkNew = __thaw_wk_new, wkGet = __thaw_wk_get, wkHas = __thaw_wk_has, wkSet = __thaw_wk_set, wkDel = __thaw_wk_del;
+  var wrNew = __thaw_wr_new, wrDeref = __thaw_wr_deref;
   function isObject(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
   var brandOf = __thaw_brand;
   var weakBrand = function (o, b) { return o !== null && typeof o === 'object' && brandOf(o) === b; };
@@ -402,6 +404,7 @@ pub(crate) const EXTRAS: &str = r#"
       if (!(this instanceof C)) throw new TypeError("Constructor " + name + " requires 'new'");
       // the store's kind is the brand `util.types.isWeakMap` / `isWeakSet` read (builtins.rs plain_brand)
       def(this, '__store', isMap ? new Map() : new Set());
+      def(this, '__wk', wkNew());
       if (iterable !== undefined && iterable !== null) {
         var adder = this[isMap ? 'set' : 'add'];
         if (typeof adder !== 'function') throw new TypeError("'" + String(adder) + "' returned for property '" + (isMap ? 'set' : 'add') + "' of object '#<" + name + ">' is not a function");
@@ -420,32 +423,32 @@ pub(crate) const EXTRAS: &str = r#"
     def(C, 'name', name);
     def(P, 'constructor', C);
     if (isMap) {
-      def(P, 'set', function set(k, v) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); this.__store.set(k, v); return this; });
-      def(P, 'get', function get(k) { need(this); return this.__store.get(k); });
+      def(P, 'set', function set(k, v) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); wkSet(this.__wk, k, v); return this; });
+      def(P, 'get', function get(k) { need(this); return wkGet(this.__wk, k); });
       var up = {
         getOrInsert(k, v) {
           if (!weakBrand(this, 'WeakMap') || !canBeHeldWeakly(k)) throw new TypeError(weakBrand(this, 'WeakMap') ? bad : 'Method WeakMap.prototype.getOrInsert called on incompatible receiver');
-          if (this.__store.has(k)) return this.__store.get(k);
-          this.__store.set(k, v);
+          if (wkHas(this.__wk, k)) return wkGet(this.__wk, k);
+          wkSet(this.__wk, k, v);
           return v;
         },
         getOrInsertComputed(k, f) {
           if (!weakBrand(this, 'WeakMap')) throw new TypeError('Method WeakMap.prototype.getOrInsertComputed called on incompatible receiver');
           if (!canBeHeldWeakly(k)) throw new TypeError(bad);
           if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function');
-          if (this.__store.has(k)) return this.__store.get(k);
+          if (wkHas(this.__wk, k)) return wkGet(this.__wk, k);
           var v = f(k);
-          this.__store.set(k, v);
+          wkSet(this.__wk, k, v);
           return v;
         },
       };
       def(P, 'getOrInsert', up.getOrInsert);
       def(P, 'getOrInsertComputed', up.getOrInsertComputed);
     } else {
-      def(P, 'add', function add(k) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); this.__store.add(k); return this; });
+      def(P, 'add', function add(k) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); wkSet(this.__wk, k, true); return this; });
     }
-    def(P, 'has', function has(k) { need(this); return this.__store.has(k); });
-    def(P, 'delete', function (k) { need(this); return this.__store['delete'](k); });
+    def(P, 'has', function has(k) { need(this); return wkHas(this.__wk, k); });
+    def(P, 'delete', function (k) { need(this); return wkDel(this.__wk, k); });
     def(P, Symbol.toStringTag, name);
     return C;
   }
@@ -454,36 +457,36 @@ pub(crate) const EXTRAS: &str = r#"
   WeakRef = function WeakRef(target) {
     if (!(this instanceof WeakRef)) throw new TypeError("Constructor WeakRef requires 'new'");
     if (!canBeHeldWeakly(target)) throw new TypeError('WeakRef: invalid target');
-    def(this, '__target', target);
+    def(this, '__target', wrNew(target));
   };
   def(WeakRef.prototype, 'deref', function deref() {
     if (!weakBrand(this, 'WeakRef')) throw new TypeError('Method WeakRef.prototype.deref called on incompatible receiver ' + String(this));
-    return this.__target;
+    return wrDeref(this.__target);
   });
   def(WeakRef.prototype, 'constructor', WeakRef);
   def(WeakRef.prototype, Symbol.toStringTag, 'WeakRef');
   FinalizationRegistry = function FinalizationRegistry(cleanup) {
     if (!(this instanceof FinalizationRegistry)) throw new TypeError("Constructor FinalizationRegistry requires 'new'");
     if (typeof cleanup !== 'function') throw new TypeError('FinalizationRegistry: cleanup must be callable');
-    frCells.set(this, []);
+    wkSet(frTok, this, []);
   };
-  // the cells of each registry (no GC runs, so a cleanup callback is never called)
-  var frCells = new Map();
-  function frNeed(o, m) { if (o === null || typeof o !== 'object' || !frCells.has(o)) throw new TypeError('Method FinalizationRegistry.prototype.' + m + ' called on incompatible receiver ' + String(o)); }
+  // the unregister tokens of each registry (a cleanup callback is never called); kept in the registry's weak table, no own property
+  var frTok = wkNew();
+  function frNeed(o, m) { if (o === null || typeof o !== 'object' || !wkHas(frTok, o)) throw new TypeError('Method FinalizationRegistry.prototype.' + m + ' called on incompatible receiver ' + String(o)); }
   def(FinalizationRegistry.prototype, 'register', function register(target, heldValue, unregisterToken) {
     frNeed(this, 'register');
     if (!canBeHeldWeakly(target)) throw new TypeError('FinalizationRegistry.prototype.register: invalid target');
     if (Object.is(target, heldValue)) throw new TypeError('FinalizationRegistry.prototype.register: target and holdings must not be same');
     if (!canBeHeldWeakly(unregisterToken)) {
       if (unregisterToken !== undefined) throw new TypeError('FinalizationRegistry.prototype.register: invalid unregister token');
-    } else frCells.get(this).push(unregisterToken);
+    } else wkGet(frTok, this).push(unregisterToken);
   });
   def(FinalizationRegistry.prototype, 'unregister', function unregister(unregisterToken) {
     frNeed(this, 'unregister');
     if (!canBeHeldWeakly(unregisterToken)) throw new TypeError('Invalid unregisterToken (' + String(unregisterToken) + ')');
-    var cells = frCells.get(this), n = cells.length;
-    frCells.set(this, cells.filter(function (t) { return t !== unregisterToken; }));
-    return frCells.get(this).length !== n;
+    var cells = wkGet(frTok, this), n = cells.length;
+    for (var i = cells.length - 1; i >= 0; i--) if (cells[i] === unregisterToken) cells.splice(i, 1);
+    return cells.length !== n;
   });
   def(FinalizationRegistry.prototype, 'constructor', FinalizationRegistry);
   def(FinalizationRegistry.prototype, Symbol.toStringTag, 'FinalizationRegistry');
