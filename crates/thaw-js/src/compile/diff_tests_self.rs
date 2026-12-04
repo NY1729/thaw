@@ -38,8 +38,8 @@ fn on_only(src: &str) -> Interp {
 
 #[test]
 fn self_name_shadowed_by_var_matches_off() {
-    // Plan R1: the interpreter keeps the self binding across `var f` (declare_if_absent), so `typeof f` is
-    // "function" under Off. The compiled path must agree.
+    // A function declaration's name is bound in the enclosing scope only, so `var f` inside is a fresh `undefined`
+    // binding (a named function expression is different). The compiled path must agree.
     let out = same(
         r#"
         function f() { var f; return typeof f }
@@ -48,7 +48,7 @@ fn self_name_shadowed_by_var_matches_off() {
         "#,
         1,
     );
-    assert_eq!(out, vec!["function".to_string(), "function".to_string()]);
+    assert_eq!(out, vec!["undefined".to_string(), "undefined".to_string()]);
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn self_name_shadowed_by_var_value_matches_off() {
         "#,
         1,
     );
-    assert_eq!(out, vec!["fn".to_string(), "fn".to_string()]);
+    assert_eq!(out, vec!["undef".to_string(), "undef".to_string()]);
 }
 
 #[test]
@@ -276,7 +276,8 @@ fn self_name_top_level_lexical_stays_on_ast() {
         q(); q();
         "#,
     );
-    assert!(it.cstats.rejected(FallbackReason::SelfBinding) >= 1);
+    // a declaration has no self binding of its own, so a `let` of its name is no conflict
+    assert_eq!(it.cstats.rejected(FallbackReason::SelfBinding), 0);
 }
 
 #[test]

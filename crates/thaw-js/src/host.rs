@@ -1454,6 +1454,13 @@ impl Package {
         Ok(())
     }
 
+    /// Reads of member `name` select the root module of member `key`.
+    fn alias_root(&mut self, name: &str, key: &str) {
+        if let Some(root) = self.roots.get(key).cloned() {
+            self.roots.insert(name.to_string(), root);
+        }
+    }
+
     /// The export root a path addresses and the path under it. A `\u{0}name\u{0}` prefix (see `export_path`)
     /// selects the entry exports of member `name`; the first package's own exports are the fallback.
     fn select_root<'a>(&self, path: &'a str) -> (Value, &'a str) {
@@ -1796,6 +1803,30 @@ pub(crate) fn store_handle(package: usize, value: Value) -> i64 {
         LIVE_BY_OBJECT.with(|m| m.borrow_mut().entry(key).or_default().push(id as u64));
     }
     trace_h("store", id);
+    if trace_wire() {
+        let what = HANDLES.with(|h| {
+            h.borrow().get(id as usize - 1).map(|e| match &e.1 {
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::Promise(_) => "promise".to_string(),
+                    Kind::Closure { .. } | Kind::Native(_) => "function".to_string(),
+                    Kind::Array(_) => "array".to_string(),
+                    _ => format!(
+                        "object{{{}}}",
+                        o.raw_props
+                            .borrow()
+                            .iter()
+                            .take(3)
+                            .map(|p| p.key.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                },
+                Value::Str(s) => format!("string({})", s.len()),
+                v => format!("prim:{}", matches!(v, Value::Number(_))),
+            })
+        });
+        eprintln!("tjs what id={id} {what:?}");
+    }
     id
 }
 
@@ -1862,6 +1893,11 @@ pub extern "C" fn thaw_tjs_retain_handle(handle: i64) -> u8 {
         eprintln!("RETAIN-FAILED id={handle}");
     }
     ok
+}
+
+/// Number of live native handles (each pins a thaw-js value for compiled code).
+pub(crate) fn live_handle_count() -> usize {
+    HANDLE_REFS.with(|r| r.borrow().iter().filter(|n| **n > 0).count())
 }
 
 /// Whether `handle` names a live handle (one with a reference left).
@@ -3009,14 +3045,23 @@ pub extern "C" fn thaw_tjs_get_property_json_key_result(
     key_json: *const c_char,
 ) -> HandleResult {
     handle_result((|| {
-        let key_json = cstr(key_json).ok_or("invalid property key")?;
-        let Native::Str(key) = Native::from_json(&key_json).map_err(|e| e.to_string())? else {
-            return Err("Invalid host property key".to_string());
-        };
+        let (key, symbolic) = json_key_or_symbol(key_json)?;
         if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
             eprintln!("thaw-js get({handle}, {key})");
         }
-        on_handle(handle, |p, owner, v| property(p, owner, &v, &key))
+        on_handle(handle, |p, owner, v| {
+            // An own string property spelled like the sentinel (`o["\u{1f}@@iterator"]`) is a plain string key.
+            let own_string = symbolic
+                && p.interp
+                    .has_own_property(&v, &Value::str(&key))
+                    .map_err(|c| classify(&mut p.interp, c))?;
+            let key = if symbolic && !own_string {
+                dynamic_property_key(&mut p.interp, &key)?
+            } else {
+                key
+            };
+            property(p, owner, &v, &key)
+        })
     })())
 }
 
@@ -3882,6 +3927,21 @@ pub(crate) fn json_key(key_json: *const c_char) -> Result<String, String> {
     }
 }
 
+/// As [`json_key`], also accepting the well-known symbol form `{"symbol":"iterator"}` (the second field says the key
+/// still needs `dynamic_property_key` decoding to its Symbol once the interpreter is at hand).
+fn json_key_or_symbol(key_json: *const c_char) -> Result<(String, bool), String> {
+    if let Ok(Native::Object(fields)) =
+        Native::from_json(&cstr(key_json).ok_or("invalid property key")?)
+    {
+        if let [(field, Native::Str(name))] = fields.as_slice() {
+            if field == "symbol" {
+                return Ok((format!("\u{1f}@@{name}"), true));
+            }
+        }
+    }
+    json_key(key_json).map(|key| (key, false))
+}
+
 /// Host-side `target[key] = value` under strict mode (compiled code is strict): a refused write (a frozen or
 /// non-writable property, a getter-only accessor, a new key on a non-extensible object, a Proxy trap answering
 /// false) throws, where `Interp::set` silently ignores it.
@@ -3897,10 +3957,15 @@ pub extern "C" fn thaw_tjs_set_property_graph_result(
     graph_json: *const c_char,
 ) -> HandleResult {
     handle_result((|| {
-        let key = json_key(key_json)?;
+        let (key, symbolic) = json_key_or_symbol(key_json)?;
         let (_, value) = decode_wire(&cstr(graph_json).ok_or("invalid graph")?)?;
         on_handle(handle, |p, _, target| {
             let it = &mut p.interp;
+            let key = if symbolic {
+                dynamic_property_key(it, &key)?
+            } else {
+                key
+            };
             strict_host_set(it, &target, &key, value).map_err(|c| classify(it, c))?;
             Ok(1)
         })
@@ -3916,8 +3981,13 @@ pub extern "C" fn thaw_tjs_property_predicate_json_key_result(
     operation: u8,
 ) -> HandleResult {
     handle_result((|| {
-        let key = json_key(key_json)?;
+        let (key, symbolic) = json_key_or_symbol(key_json)?;
         on_handle(handle, |p, _, target| {
+            let key = if symbolic {
+                dynamic_property_key(&mut p.interp, &key)?
+            } else {
+                key
+            };
             property_predicate_value(&mut p.interp, &target, &key, operation)
         })
     })())
@@ -6376,15 +6446,26 @@ fn decode_callback_wire(it: &mut Interp, text: &str) -> R<Value> {
 fn native_promise_value(it: &mut Interp, promise: usize, finish: usize) -> R<Value> {
     let p = it.new_promise();
     native_promise_mark_handled(promise);
-    poll_native_promise(it, p.clone(), promise, finish)?;
+    poll_native_promise(it, p.clone(), promise, finish, 0)?;
     Ok(Value::Object(p))
 }
 
-fn poll_native_promise(it: &mut Interp, p: Obj, promise: usize, finish: usize) -> R<()> {
+/// Polls a compiled-side Promise from the JS loop: the first `IMMEDIATE_POLLS` checks ride the immediate queue (the
+/// loop never sleeps before one), later ones a 1 ms timer so a long native wait does not spin a core.
+const IMMEDIATE_POLLS: u32 = 256;
+
+fn poll_native_promise(
+    it: &mut Interp,
+    p: Obj,
+    promise: usize,
+    finish: usize,
+    attempt: u32,
+) -> R<()> {
     let check = it.native(move |it, _, _| {
         let state = native_promise_state(promise);
         if state == 0 {
-            return poll_native_promise(it, p.clone(), promise, finish).map(|()| Value::Undefined);
+            return poll_native_promise(it, p.clone(), promise, finish, attempt + 1)
+                .map(|()| Value::Undefined);
         }
         let finish_fn: Adapter = unsafe { std::mem::transmute(finish) };
         let result = thaw_arena::with_thread_stack_guard(|| unsafe {
@@ -6405,7 +6486,11 @@ fn poll_native_promise(it: &mut Interp, p: Obj, promise: usize, finish: usize) -
         }
         Ok(Value::Undefined)
     });
-    it.defer_tick(check)
+    if attempt < IMMEDIATE_POLLS {
+        it.defer_immediate(check)
+    } else {
+        it.defer_tick(check)
+    }
 }
 
 #[cfg(test)]
@@ -7701,6 +7786,7 @@ struct HostTls {
     heap: crate::heap_limit::State,
     contexts: std::mem::ManuallyDrop<HashMap<u32, crate::vm::VmSlot>>,
     sandboxes: std::mem::ManuallyDrop<HashMap<usize, crate::Obj>>,
+    symbols: HashMap<u64, crate::Obj>,
 }
 
 // SAFETY: the host thread and the coroutine thread strictly alternate (each hands control to the
@@ -7736,6 +7822,7 @@ pub(crate) fn park_host_tls(key: usize) {
         heap: crate::heap_limit::take(),
         contexts: crate::vm::take_contexts(),
         sandboxes: crate::vm::take_sandboxes(),
+        symbols: crate::symbol_table::take_by_id(),
     };
     PARKED.lock().unwrap().push((key, SendHostTls(tls)));
 }
@@ -7775,7 +7862,9 @@ pub(crate) fn adopt_host_tls(key: usize) {
         heap,
         contexts,
         sandboxes,
+        symbols,
     } = tls;
+    crate::symbol_table::restore_by_id(symbols);
     crate::heap_limit::restore(heap);
     // the table it replaces is empty (the other thread parked it), so discarding it runs no code
     crate::vm::restore_contexts(contexts);
@@ -8424,6 +8513,17 @@ fn bundle_group(source: &str) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
+/// When `key` is a member of a group realm, `name` reads the same root module as `key`.
+fn alias_grouped_root(name: &str, key: &str, handle: usize) {
+    if GROUPED.with(|g| g.borrow().contains(key)) {
+        GROUPED.with(|g| g.borrow_mut().insert(name.to_string()));
+        let _ = with_package(handle, |p| {
+            p.alias_root(name, key);
+            Ok(())
+        });
+    }
+}
+
 /// Name `name` as a view of the realm at `handle`, reading `member` of it.
 fn alias_name(name: String, handle: usize, member: &str) {
     BY_NAME.with(|m| m.borrow_mut().insert(name.clone(), handle));
@@ -8522,20 +8622,31 @@ fn register_bundle(name: String, src: &str) -> Result<(), HostError> {
     if declared_and_loaded {
         return Ok(());
     }
-    // a member of a group whose realm is loaded joins that realm: one Interp for the whole group
     let group = bundle_group(src);
-    if let Some(key) = &group {
-        if let Some(handle) = GROUP_REALM.with(|m| m.borrow().get(key).copied()) {
-            with_package(handle, |p| p.join(&name, src))?;
-            GROUPED.with(|g| g.borrow_mut().insert(name.clone()));
-            alias_name(name, handle, "");
+    let realm = bundle_realm(src);
+    // a view of a loaded realm root (`path/posix` of `node:path`) shares that root's module, grouped or not
+    if let Some((key, member)) = &realm {
+        if let Some(handle) = BY_NAME.with(|m| m.borrow().get(key).copied()) {
+            alias_grouped_root(&name, key, handle);
+            alias_name(name, handle, member);
             return Ok(());
         }
     }
-    let realm = bundle_realm(src);
-    if let Some((key, member)) = &realm {
-        if let Some(handle) = BY_NAME.with(|m| m.borrow().get(key).copied()) {
-            alias_name(name, handle, member);
+    // a member of a group whose realm is loaded joins that realm: one Interp for the whole group
+    if let Some(key) = &group {
+        if let Some(handle) = GROUP_REALM.with(|m| m.borrow().get(key).copied()) {
+            let load_name = realm
+                .as_ref()
+                .map_or(name.as_str(), |(key, _)| key.as_str());
+            with_package(handle, |p| p.join(load_name, src))?;
+            GROUPED.with(|g| g.borrow_mut().insert(load_name.to_string()));
+            if let Some((key, member)) = realm {
+                alias_name(key.clone(), handle, "");
+                alias_grouped_root(&name, &key, handle);
+                alias_name(name, handle, &member);
+            } else {
+                alias_name(name, handle, "");
+            }
             return Ok(());
         }
     }
@@ -9409,6 +9520,8 @@ mod live_result_lease_tests {
             Kind::Typed(_) => "Typed",
             Kind::Wrapper(_) => "Wrapper",
             Kind::RawJson(_) => "RawJson",
+            Kind::WeakToken(_) => "WeakToken",
+            Kind::WeakTarget(_) => "WeakTarget",
         }
     }
 

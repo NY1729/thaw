@@ -100,6 +100,7 @@ mod sysio;
 mod temporal;
 mod tls;
 mod typed;
+mod weak;
 pub(crate) use typed::TypedKey;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -367,12 +368,15 @@ pub struct ObjData {
     /// and never cleared (`is_exotic`); an ordinary array keeps `length` = dense slots and the cell empty. One
     /// pointer wide, so an ordinary object's record does not grow past one word for this.
     sparse: OnceCell<Box<RefCell<SparseArr>>>,
+    /// Weak-collection entries keyed by this object (`weak.rs`): value per WeakMap token, owned by the key.
+    weak: weak::WeakTable,
     /// Bytes this object has charged to the heap limit (`heap_limit`); credited back when it drops.
-    charged: Cell<usize>,
+    // ponytail: u32 (saturating) keeps ObjData one word smaller; an object past 4 GB under-credits. Widen if that matters.
+    charged: Cell<u32>,
     /// Created as a closure (`Kind::Closure`), so `mem_trace` counts it as one (kind may change later).
     closure_counted: bool,
     /// Index in the `gc_registry` object list, or `gc_registry::NONE`.
-    reg_idx: Cell<usize>,
+    reg_idx: Cell<u32>,
     /// An object a native addon holds a finalizable reference to (`napi_weak`): its drop queues the release.
     watched: Cell<bool>,
     /// Bit 0 `name`, bit 1 `length`: a closure's synthesized own key that was `delete`d (no real `Prop` to remove).
@@ -389,7 +393,7 @@ impl ObjData {
 
 impl Drop for ObjData {
     fn drop(&mut self) {
-        heap_limit::credit(self.charged.get());
+        heap_limit::credit(self.charged.get() as usize);
         crate::mem_trace::obj_dropped(self.closure_counted);
         gc_registry::unregister_obj(self);
         if self.watched.get() {
@@ -407,11 +411,19 @@ pub(crate) fn grow_slots(o: &ObjData, elem: usize, before: usize, after: usize) 
     }
     if after > before {
         let n = heap_limit::charge(elem * (after - before));
-        o.charged.set(o.charged.get() + n);
+        o.charged.set(
+            o.charged
+                .get()
+                .saturating_add(n.min(u32::MAX as usize) as u32),
+        );
     } else {
         let n = elem * (before - after);
         heap_limit::credit(n);
-        o.charged.set(o.charged.get().saturating_sub(n));
+        o.charged.set(
+            o.charged
+                .get()
+                .saturating_sub(n.min(u32::MAX as usize) as u32),
+        );
     }
 }
 
@@ -436,7 +448,7 @@ pub(crate) fn account(o: &ObjData) {
         return;
     }
     let now = estimate_bytes(o);
-    let before = o.charged.replace(now);
+    let before = o.charged.replace(now.min(u32::MAX as usize) as u32) as usize;
     if now > before {
         heap_limit::charge(now - before);
     } else {
@@ -688,6 +700,10 @@ enum Kind {
     Wrapper(Value),
     /// `JSON.rawJSON(text)`: serializes as `text` verbatim.
     RawJson(Rc<str>),
+    /// Identity of one WeakMap/WeakSet (`weak.rs`).
+    WeakToken(Rc<weak::WkTok>),
+    /// A WeakRef's target (`weak.rs`).
+    WeakTarget(std::rc::Weak<ObjData>),
 }
 
 type NativeFn = Rc<dyn Fn(&mut Interp, &Value, &[Value]) -> R<Value>>;
@@ -1341,7 +1357,7 @@ pub struct Scope {
     /// `SK_*` bits: what kind of frame this scope is, for direct eval.
     kind: Cell<u8>,
     /// Index in the `gc_registry` scope list, or `gc_registry::NONE` (set only once a closure captures it).
-    reg_idx: Cell<usize>,
+    reg_idx: Cell<u32>,
 }
 
 /// A scope that receives the `var`s and functions of sloppy direct eval code: a call frame, the global
@@ -1638,6 +1654,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         len_ro: Cell::new(false),
         ext: Cell::new(0),
         sparse: OnceCell::new(),
+        weak: OnceCell::new(),
         charged: Cell::new(0),
         closure_counted,
         reg_idx: Cell::new(gc_registry::NONE),
@@ -2990,6 +3007,8 @@ impl Interp {
                     | Kind::Generator(_)
                     | Kind::Proxy(_)
                     | Kind::RawJson(_)
+                    | Kind::WeakToken(_)
+                    | Kind::WeakTarget(_)
                     | Kind::Symbol { .. } => K::Plain,
                     Kind::Promise(_) => K::Prom,
                     Kind::Wrapper(p) => K::Bytes(match p {
@@ -5124,7 +5143,7 @@ impl Interp {
                 for s in stmts {
                     if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                         let name = self.intern(&f.ident.sym);
-                        let func = self.function_value(Some(name.clone()), &f.function, sc)?;
+                        let func = self.function_decl_value(name.clone(), &f.function, sc)?;
                         global.declare_rc(name, func, true);
                     }
                 }
@@ -5522,7 +5541,7 @@ impl Interp {
         for s in stmts {
             if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                 let name = self.intern(&f.ident.sym);
-                let func = self.function_value(Some(name.clone()), &f.function, lex)?;
+                let func = self.function_decl_value(name.clone(), &f.function, lex)?;
                 // an existing global binding keeps its attributes: only its value is replaced
                 let mut vars = var_scope.vars.borrow_mut();
                 match vars.get_mut(&name) {
@@ -5627,6 +5646,33 @@ impl Interp {
         self.function_value_ex(name, f, scope, true)
     }
 
+    /// A function declaration's value: its name is a binding of the enclosing scope only, so an assignment to it
+    /// inside the body writes that outer binding (a function expression has its own immutable self binding).
+    fn function_decl_value(
+        &mut self,
+        name: Rc<str>,
+        f: &a::Function,
+        scope: &Rc<Scope>,
+    ) -> R<Value> {
+        if let Some(def) = self.fn_cache.get(&(self.run_id, f.span.lo.0)).cloned() {
+            return Ok(self.closure_from_def(def, scope));
+        }
+        let body = Body::Block(f.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default());
+        Ok(self.make_function(
+            Some(name),
+            fn_pats(&f.params),
+            body,
+            false,
+            f.is_async,
+            f.is_generator,
+            false,
+            false,
+            f.span.lo.0,
+            f.span.hi.0,
+            scope,
+        ))
+    }
+
     fn function_value_ex(
         &mut self,
         name: Option<Rc<str>>,
@@ -5691,7 +5737,7 @@ impl Interp {
         for s in stmts {
             if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                 let name = self.intern(&f.ident.sym);
-                let func = self.function_value(Some(name.clone()), &f.function, scope)?;
+                let func = self.function_decl_value(name.clone(), &f.function, scope)?;
                 // a function declared at the top of a variable scope is var-like, not a lexical binding
                 let origin = if scope.kind.get() & SK_VAR != 0 {
                     Origin::Decl
@@ -6467,10 +6513,14 @@ impl Interp {
                     let mut args = self.eval_args(&c.args, scope)?;
                     // `import.source(spec)`: the loader rejects it (a source text module has no source phase)
                     if let a::Callee::Import(imp) = &c.callee {
-                        if matches!(imp.phase, a::ImportPhase::Source) {
+                        if matches!(imp.phase, a::ImportPhase::Source | a::ImportPhase::Defer) {
                             args.resize(2, Value::Undefined);
                             args.push(Value::Undefined);
-                            args.push(Value::str("source"));
+                            args.push(Value::str(if matches!(imp.phase, a::ImportPhase::Defer) {
+                                "defer"
+                            } else {
+                                "source"
+                            }));
                         }
                     }
                     return self.call(&hook, &Value::Undefined, &args);
@@ -8679,6 +8729,8 @@ mod text_codec_native_tests;
 mod timers_shape_tests;
 #[cfg(test)]
 mod twin_audit_gap_tests;
+#[cfg(test)]
+mod weak_tests;
 #[cfg(test)]
 mod websocket_tests;
 

@@ -1834,6 +1834,9 @@ impl<I: Tokens> Parser<I> {
                     SyntaxError::ImportRequiresOneOrTwoArgs
                 );
             }
+            if args.iter().any(|a| a.spread.is_some()) {
+                syntax_error!(self, self.span(start), SyntaxError::ImportCallSpreadArg);
+            }
             if self.syntax().flow() && args.len() == 2 && !matches!(*args[1].expr, Expr::Object(..))
             {
                 self.emit_err(args[1].span(), SyntaxError::ImportRequiresOneOrTwoArgs);
@@ -1860,6 +1863,11 @@ impl<I: Tokens> Parser<I> {
             self.mark_found_module_item();
 
             let ident = self.parse_ident_name()?;
+
+            // `import.m\u0065ta`: the property names of `import.` are keywords and cannot contain escapes
+            if (ident.span.hi.0 - ident.span.lo.0) as usize != ident.sym.len() {
+                syntax_error!(self, ident.span, SyntaxError::InvalidImport);
+            }
 
             match &*ident.sym {
                 "meta" => {
@@ -1942,6 +1950,25 @@ impl<I: Tokens> Parser<I> {
             // 'NewExpression' allows new call without paren.
             let callee = self.parse_member_expr_or_new_expr(is_new_expr)?;
             return_if_arrow!(self, callee);
+
+            // `new import(..)`, `new import.source(..)` and `new import(..).x`: an ImportCall is a CallExpression
+            {
+                let mut root = &*callee;
+                while let Expr::Member(MemberExpr { obj, .. }) = root {
+                    root = obj;
+                }
+                if let Expr::Call(CallExpr {
+                    callee: Callee::Import(_),
+                    ..
+                }) = root
+                {
+                    syntax_error!(
+                        self,
+                        callee.span(),
+                        SyntaxError::ImportCallIsNotConstructible
+                    );
+                }
+            }
 
             if is_new_expr {
                 match *callee {
