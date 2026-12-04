@@ -243,7 +243,11 @@ fn lib_build(
     let triple = inkwell::targets::TargetMachine::get_default_triple().to_string();
     let key = lib_store_key(&info.bundle_sha, &sha256_hex(info.dts.as_bytes()), &info.version, runtime_fingerprint(), &rt_hash, variant, &triple);
     let final_dir = store.join("store").join(&key);
-    let soname = format!("libthaw_pkg_{ident}.so");
+    let soname = if cfg!(target_vendor = "apple") {
+        format!("libthaw_pkg_{ident}.dylib")
+    } else {
+        format!("libthaw_pkg_{ident}.so")
+    };
     if final_dir.join("thaw.json").is_file() && lib_verify_one(&final_dir).is_ok() {
         return Ok((key, false));
     }
@@ -306,7 +310,10 @@ fn lib_build(
         soname: soname.clone(),
         variant,
         rt_dir,
-        rpath: format!("$ORIGIN/../../rt/{rt_hash}"),
+        rpath: format!(
+            "{}/../../rt/{rt_hash}",
+            if cfg!(target_vendor = "apple") { "@loader_path" } else { "$ORIGIN" }
+        ),
     };
 
     lib_private_dir(store)?;
@@ -393,13 +400,39 @@ fn link_library(obj: &Path, output: &Path, mode: &LibBuildMode) -> Result<(), St
     }
     let map = output.with_extension("map");
     let globals: Vec<&str> = mode.exports.iter().map(|e| e.c_symbol.as_str()).collect();
-    std::fs::write(
-        &map,
-        format!("{{\n  global: {}; __thaw_pkg_metadata;\n  local: *;\n}};\n", globals.join("; ")),
-    )
-    .map_err(|e| format!("failed to write the version script: {e}"))?;
-    let result = Command::new("cc")
-        .env("SOURCE_DATE_EPOCH", "0")
+    std::fs::write(&map, lib_export_file(&globals))
+        .map_err(|e| format!("failed to write the export list: {e}"))?;
+    let mut command = Command::new("cc");
+    command.env("SOURCE_DATE_EPOCH", "0");
+    lib_link_args(&mut command, obj, &map, mode);
+    let result = command
+        .arg("-o")
+        .arg(output)
+        .output()
+        .map_err(|e| format!("failed to invoke `cc`: {e}"))?;
+    let _ = std::fs::remove_file(&map);
+    if !result.status.success() {
+        return Err(format!("linking the library failed:\n{}", String::from_utf8_lossy(&result.stderr)));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn lib_export_file(globals: &[&str]) -> String {
+    format!("{{\n  global: {}; __thaw_pkg_metadata;\n  local: *;\n}};\n", globals.join("; "))
+}
+
+/// Mach-O exported-symbols list: every C name carries a leading underscore.
+#[cfg(target_vendor = "apple")]
+fn lib_export_file(globals: &[&str]) -> String {
+    let mut text: String = globals.iter().map(|name| format!("_{name}\n")).collect();
+    text.push_str("___thaw_pkg_metadata\n");
+    text
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn lib_link_args(command: &mut Command, obj: &Path, map: &Path, mode: &LibBuildMode) {
+    command
         .args(["-shared", "-fPIC"])
         .arg(obj)
         .arg(format!("-L{}", mode.rt_dir.display()))
@@ -414,16 +447,21 @@ fn link_library(obj: &Path, output: &Path, mode: &LibBuildMode) -> Result<(), St
             "-Wl,--build-id=none",
             "-Wl,--gc-sections",
             "-Wl,--strip-all",
-        ])
-        .arg("-o")
-        .arg(output)
-        .output()
-        .map_err(|e| format!("failed to invoke `cc`: {e}"))?;
-    let _ = std::fs::remove_file(&map);
-    if !result.status.success() {
-        return Err(format!("linking the library failed:\n{}", String::from_utf8_lossy(&result.stderr)));
-    }
-    Ok(())
+        ]);
+}
+
+#[cfg(target_vendor = "apple")]
+fn lib_link_args(command: &mut Command, obj: &Path, map: &Path, mode: &LibBuildMode) {
+    command
+        .args(["-dynamiclib", "-fPIC"])
+        .arg(obj)
+        // Full path: there is no `-l:` form, and the runtime's install name is `@rpath/<soname>`.
+        .arg(mode.rt_dir.join(mode.variant.soname()))
+        .arg(format!("-Wl,-rpath,{}", mode.rpath))
+        .args(["-lm", "-ldl", "-lresolv"])
+        .arg(format!("-Wl,-install_name,@rpath/{}", mode.soname))
+        .arg(format!("-Wl,-exported_symbols_list,{}", map.display()))
+        .args(["-Wl,-dead_strip", "-Wl,-S", "-Wl,-x"]);
 }
 
 fn lib_entries(store: &Path) -> Vec<PathBuf> {

@@ -1433,6 +1433,8 @@ fn generate_registry_shims_pass(
                     .bundle_js
                     .as_deref()
                     .filter(|_| pkg.native_addon.is_none())
+                    // thaw-jit only emits x86-64 machine code; elsewhere it returns an error at run time.
+                    .filter(|_| cfg!(all(target_arch = "x86_64", target_family = "unix")))
                     .filter(|_| {
                         !forced_jit_fallbacks.contains(&(pkg.name.clone(), function.name.clone()))
                     })
