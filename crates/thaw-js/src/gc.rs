@@ -646,6 +646,34 @@ impl Interp {
         if !enabled() {
             return 0;
         }
-        collect()
+        let cleared = collect();
+        self.evict_dead_defs();
+        cleared
+    }
+
+    /// Drops cached function definitions no closure holds (code made by `new Function`/`eval` is otherwise kept for
+    /// good: its AST and source text), once the cache is large. A later closure from the same text rebuilds its
+    /// definition.
+    fn evict_dead_defs(&mut self) {
+        const KEEP: usize = 4096;
+        if self.fn_cache.len() <= KEEP {
+            return;
+        }
+        let mut gone = std::collections::HashSet::new();
+        self.fn_cache.retain(|k, d| {
+            let keep = Rc::strong_count(d) > 1;
+            if !keep {
+                gone.insert(k.0);
+            }
+            keep
+        });
+        for (run, _) in self.fn_cache.keys() {
+            gone.remove(run);
+        }
+        for run in gone {
+            if run != self.run_id && !self.builtin_runs.contains(&run) {
+                self.sources.remove(&run);
+            }
+        }
     }
 }
