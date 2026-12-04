@@ -856,6 +856,23 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(array)
     }
 
+    /// A receiver that is itself a fresh call/property-read result (`c.req.param()`'s `c.req`) is a +1 temporary
+    /// nobody else owns: drop it once the call has used it.
+    fn release_fresh_receiver(&mut self, expr: &HirExpr, handle: BasicValueEnum<'ctx>) -> Result<(), String> {
+        let fresh = jsvalue_expr_is_fresh(expr)
+            || matches!(expr, HirExpr::Call(callee, _) if matches!(callee.as_ref(), HirExpr::Var(n) if n == "getDynamicProperty"));
+        if fresh && handle.is_int_value() {
+            self.builder
+                .build_call(
+                    self.module.get_function("thaw_tjs_release_handle").unwrap(),
+                    &[handle.into()],
+                    "release_fresh_receiver",
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     fn compile_call_dynamic_method(
         &mut self,
         args: &[HirExpr],
@@ -941,6 +958,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|error| error.to_string())?;
         self.clear_pending_native_text()?;
         self.mark_pending_native_text(error)?;
+        self.release_fresh_receiver(&args[0], handle)?;
         self.branch_on_pending_exception()?;
         let parsed = self.compile_decode_js_graph(value)?;
 
@@ -1012,6 +1030,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|error| error.to_string())?;
         self.clear_pending_native_text()?;
         self.mark_pending_native_text(error)?;
+        self.release_fresh_receiver(&args[0], handle)?;
         self.branch_on_pending_exception()?;
         let parsed = self.compile_decode_js_graph(value)?;
 
@@ -1108,6 +1127,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|error| error.to_string())?;
         self.clear_pending_native_text()?;
         self.mark_pending_native_text(error)?;
+        self.release_fresh_receiver(&args[0], handle)?;
         self.branch_on_pending_exception()?;
         Ok(value)
     }
@@ -1186,6 +1206,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|error| error.to_string())?;
         self.clear_pending_native_text()?;
         self.mark_pending_native_text(error)?;
+        self.release_fresh_receiver(&args[0], handle)?;
         self.branch_on_pending_exception()?;
         Ok(value)
     }
@@ -1198,6 +1219,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let [handle] = args else {
             return Err("readDynamicValue expects exactly one argument".into());
         };
+        let handle_expr = handle;
         let handle = self.compile_expr(handle)?;
         let result = self
             .builder
@@ -1221,6 +1243,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .builder
             .build_extract_value(result, 1, "read_dynamic_error")
             .map_err(|error| error.to_string())?;
+        self.release_fresh_receiver(handle_expr, handle)?;
         self.builder
             .build_store(self.pending_exception().as_pointer_value(), error)
             .map_err(|error| error.to_string())?;

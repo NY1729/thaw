@@ -1819,6 +1819,18 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map_err(|error| error.to_string())?;
             }
         }
+        // A `JsValue` result is an owned handle (returns retain borrowed reads); the encoder holds its own lease.
+        if *ret == HirType::JsValue {
+            if let Some(result_handle) = call_result.filter(|value| value.is_int_value()) {
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_tjs_release_handle").unwrap(),
+                        &[result_handle.into()],
+                        "release_native_callback_result",
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+        }
         if let Some(method) = projected_method_handle {
             // The graph encoder retained its own output lease before this
             // registration reference is dropped. The JS method wrapper
