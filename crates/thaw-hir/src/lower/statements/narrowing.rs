@@ -807,6 +807,10 @@ impl<'a> FnLowerer<'a> {
                 continue;
             }
             let typed = construction.callee.as_ident().is_some_and(|class| class.sym != "Uint8Array");
+            // An annotated typed array (`const a: Int16Array = ...`) keeps the thaw-js path (the annotation does not name a native type yet).
+            if typed && binding.type_ann.is_some() {
+                continue;
+            }
             let mut uses = OnlyIndexed { name: binding.id.sym.as_ref(), ok: true, allow_tag: !typed };
             for statement in later {
                 statement.visit_with(&mut uses);
