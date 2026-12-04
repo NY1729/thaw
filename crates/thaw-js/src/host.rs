@@ -6383,15 +6383,26 @@ fn decode_callback_wire(it: &mut Interp, text: &str) -> R<Value> {
 fn native_promise_value(it: &mut Interp, promise: usize, finish: usize) -> R<Value> {
     let p = it.new_promise();
     native_promise_mark_handled(promise);
-    poll_native_promise(it, p.clone(), promise, finish)?;
+    poll_native_promise(it, p.clone(), promise, finish, 0)?;
     Ok(Value::Object(p))
 }
 
-fn poll_native_promise(it: &mut Interp, p: Obj, promise: usize, finish: usize) -> R<()> {
+/// Polls a compiled-side Promise from the JS loop: the first `IMMEDIATE_POLLS` checks ride the immediate queue (the
+/// loop never sleeps before one), later ones a 1 ms timer so a long native wait does not spin a core.
+const IMMEDIATE_POLLS: u32 = 256;
+
+fn poll_native_promise(
+    it: &mut Interp,
+    p: Obj,
+    promise: usize,
+    finish: usize,
+    attempt: u32,
+) -> R<()> {
     let check = it.native(move |it, _, _| {
         let state = native_promise_state(promise);
         if state == 0 {
-            return poll_native_promise(it, p.clone(), promise, finish).map(|()| Value::Undefined);
+            return poll_native_promise(it, p.clone(), promise, finish, attempt + 1)
+                .map(|()| Value::Undefined);
         }
         let finish_fn: Adapter = unsafe { std::mem::transmute(finish) };
         let result = thaw_arena::with_thread_stack_guard(|| unsafe {
@@ -6412,7 +6423,11 @@ fn poll_native_promise(it: &mut Interp, p: Obj, promise: usize, finish: usize) -
         }
         Ok(Value::Undefined)
     });
-    it.defer_tick(check)
+    if attempt < IMMEDIATE_POLLS {
+        it.defer_immediate(check)
+    } else {
+        it.defer_tick(check)
+    }
 }
 
 #[cfg(test)]
