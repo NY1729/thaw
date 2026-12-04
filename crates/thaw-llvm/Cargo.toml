@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 inkwell = { version = "0.10", default-features = false, features = ["llvm22-1", "target-x86", "target-aarch64"] }
 thaw-hir = { version = "0.1.0", path = "../thaw-hir" }
+# Compiler side only: `scalar_program` lets the code generator lower numeric programs itself where thaw-jit
+# has no machine-code backend. The runtime archives still reach thaw-jit through `extern "C"` only.
+thaw-jit = { path = "../thaw-jit" }
 
 [dev-dependencies]
 serde_json = "1.0.151"

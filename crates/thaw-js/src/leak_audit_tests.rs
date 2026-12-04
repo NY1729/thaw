@@ -996,6 +996,7 @@ fn gc_edges_match_rc_clones_data_kinds() {
         handler: std::cell::RefCell::new(Value::Object(t.clone())),
         callable: false,
         env_view: false,
+        exotic: false,
     };
     let p = new_obj(None, Kind::Proxy(Rc::new(pd)));
     assert_eq!(Rc::strong_count(&t) - before, 2, "proxy handles");

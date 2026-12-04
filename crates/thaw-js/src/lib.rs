@@ -5143,7 +5143,7 @@ impl Interp {
                 for s in stmts {
                     if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                         let name = self.intern(&f.ident.sym);
-                        let func = self.function_value(Some(name.clone()), &f.function, sc)?;
+                        let func = self.function_decl_value(name.clone(), &f.function, sc)?;
                         global.declare_rc(name, func, true);
                     }
                 }
@@ -5541,7 +5541,7 @@ impl Interp {
         for s in stmts {
             if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                 let name = self.intern(&f.ident.sym);
-                let func = self.function_value(Some(name.clone()), &f.function, lex)?;
+                let func = self.function_decl_value(name.clone(), &f.function, lex)?;
                 // an existing global binding keeps its attributes: only its value is replaced
                 let mut vars = var_scope.vars.borrow_mut();
                 match vars.get_mut(&name) {
@@ -5646,6 +5646,33 @@ impl Interp {
         self.function_value_ex(name, f, scope, true)
     }
 
+    /// A function declaration's value: its name is a binding of the enclosing scope only, so an assignment to it
+    /// inside the body writes that outer binding (a function expression has its own immutable self binding).
+    fn function_decl_value(
+        &mut self,
+        name: Rc<str>,
+        f: &a::Function,
+        scope: &Rc<Scope>,
+    ) -> R<Value> {
+        if let Some(def) = self.fn_cache.get(&(self.run_id, f.span.lo.0)).cloned() {
+            return Ok(self.closure_from_def(def, scope));
+        }
+        let body = Body::Block(f.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default());
+        Ok(self.make_function(
+            Some(name),
+            fn_pats(&f.params),
+            body,
+            false,
+            f.is_async,
+            f.is_generator,
+            false,
+            false,
+            f.span.lo.0,
+            f.span.hi.0,
+            scope,
+        ))
+    }
+
     fn function_value_ex(
         &mut self,
         name: Option<Rc<str>>,
@@ -5710,7 +5737,7 @@ impl Interp {
         for s in stmts {
             if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                 let name = self.intern(&f.ident.sym);
-                let func = self.function_value(Some(name.clone()), &f.function, scope)?;
+                let func = self.function_decl_value(name.clone(), &f.function, scope)?;
                 // a function declared at the top of a variable scope is var-like, not a lexical binding
                 let origin = if scope.kind.get() & SK_VAR != 0 {
                     Origin::Decl
@@ -6486,10 +6513,14 @@ impl Interp {
                     let mut args = self.eval_args(&c.args, scope)?;
                     // `import.source(spec)`: the loader rejects it (a source text module has no source phase)
                     if let a::Callee::Import(imp) = &c.callee {
-                        if matches!(imp.phase, a::ImportPhase::Source) {
+                        if matches!(imp.phase, a::ImportPhase::Source | a::ImportPhase::Defer) {
                             args.resize(2, Value::Undefined);
                             args.push(Value::Undefined);
-                            args.push(Value::str("source"));
+                            args.push(Value::str(if matches!(imp.phase, a::ImportPhase::Defer) {
+                                "defer"
+                            } else {
+                                "source"
+                            }));
                         }
                     }
                     return self.call(&hook, &Value::Undefined, &args);

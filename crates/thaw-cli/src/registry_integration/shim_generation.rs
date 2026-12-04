@@ -1433,6 +1433,11 @@ fn generate_registry_shims_pass(
                     .bundle_js
                     .as_deref()
                     .filter(|_| pkg.native_addon.is_none())
+                    // thaw-jit only emits x86-64 machine code. Elsewhere its scalar programs are lowered by the
+                    // code generator, which a library needs (it has no JS engine); other builds use the engine.
+                    .filter(|_| {
+                        cfg!(all(target_arch = "x86_64", target_family = "unix")) || building_library()
+                    })
                     .filter(|_| {
                         !forced_jit_fallbacks.contains(&(pkg.name.clone(), function.name.clone()))
                     })
