@@ -750,6 +750,8 @@ impl<'a> FnLowerer<'a> {
         struct OnlyIndexed<'a> {
             name: &'a str,
             ok: bool,
+            /// The static `Object.prototype.toString` tag is answered for `Uint8Array` only.
+            allow_tag: bool,
         }
         impl Visit for OnlyIndexed<'_> {
             fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
@@ -757,7 +759,7 @@ impl<'a> FnLowerer<'a> {
             }
             // `Object.prototype.toString.call(u)` reads only the static tag, which the native store answers.
             fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
-                if is_object_tag_read_of(call, self.name) {
+                if self.allow_tag && is_object_tag_read_of(call, self.name) {
                     return;
                 }
                 call.visit_children_with(self);
@@ -797,11 +799,15 @@ impl<'a> FnLowerer<'a> {
             let Expr::New(construction) = init else { continue };
             let Some(arguments) = construction.args.as_deref() else { continue };
             if arguments.len() != 1
-                || construction.callee.as_ident().is_none_or(|class| class.sym != "Uint8Array")
+                || construction
+                    .callee
+                    .as_ident()
+                    .is_none_or(|class| class.sym != "Uint8Array" && TypedKind::from_class(&class.sym).is_none())
             {
                 continue;
             }
-            let mut uses = OnlyIndexed { name: binding.id.sym.as_ref(), ok: true };
+            let typed = construction.callee.as_ident().is_some_and(|class| class.sym != "Uint8Array");
+            let mut uses = OnlyIndexed { name: binding.id.sym.as_ref(), ok: true, allow_tag: !typed };
             for statement in later {
                 statement.visit_with(&mut uses);
             }
