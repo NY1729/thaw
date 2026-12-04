@@ -468,22 +468,23 @@ pub(crate) const EXTRAS: &str = r#"
   FinalizationRegistry = function FinalizationRegistry(cleanup) {
     if (!(this instanceof FinalizationRegistry)) throw new TypeError("Constructor FinalizationRegistry requires 'new'");
     if (typeof cleanup !== 'function') throw new TypeError('FinalizationRegistry: cleanup must be callable');
-    def(this, '__cells', []);
+    wkSet(frTok, this, []);
   };
-  // the unregister tokens of each registry (a cleanup callback is never called)
-  function frNeed(o, m) { if (o === null || typeof o !== 'object' || !Object.prototype.hasOwnProperty.call(o, '__cells')) throw new TypeError('Method FinalizationRegistry.prototype.' + m + ' called on incompatible receiver ' + String(o)); }
+  // the unregister tokens of each registry (a cleanup callback is never called); kept in the registry's weak table, no own property
+  var frTok = wkNew();
+  function frNeed(o, m) { if (o === null || typeof o !== 'object' || !wkHas(frTok, o)) throw new TypeError('Method FinalizationRegistry.prototype.' + m + ' called on incompatible receiver ' + String(o)); }
   def(FinalizationRegistry.prototype, 'register', function register(target, heldValue, unregisterToken) {
     frNeed(this, 'register');
     if (!canBeHeldWeakly(target)) throw new TypeError('FinalizationRegistry.prototype.register: invalid target');
     if (Object.is(target, heldValue)) throw new TypeError('FinalizationRegistry.prototype.register: target and holdings must not be same');
     if (!canBeHeldWeakly(unregisterToken)) {
       if (unregisterToken !== undefined) throw new TypeError('FinalizationRegistry.prototype.register: invalid unregister token');
-    } else this.__cells.push(unregisterToken);
+    } else wkGet(frTok, this).push(unregisterToken);
   });
   def(FinalizationRegistry.prototype, 'unregister', function unregister(unregisterToken) {
     frNeed(this, 'unregister');
     if (!canBeHeldWeakly(unregisterToken)) throw new TypeError('Invalid unregisterToken (' + String(unregisterToken) + ')');
-    var cells = this.__cells, n = cells.length;
+    var cells = wkGet(frTok, this), n = cells.length;
     for (var i = cells.length - 1; i >= 0; i--) if (cells[i] === unregisterToken) cells.splice(i, 1);
     return cells.length !== n;
   });
