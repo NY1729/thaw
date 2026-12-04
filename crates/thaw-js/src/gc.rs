@@ -164,6 +164,7 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
         // A live iterator's collection (`cursor` is a bare `Rc<Cell>`, not a node).
         Kind::CollIter(c) => buf.push(Edge::Obj(&c.src)),
         Kind::Typed(t) => buf.push(Edge::Obj(&t.abuf)),
+        Kind::ArgMap(m) => buf.push(Edge::Scope(&m.frame)),
         Kind::Proxy(p) => {
             // A `ProxyData` with another owner (a trap in flight) is opaque: its target and handler keep their counts.
             if Rc::strong_count(p) != 1 {

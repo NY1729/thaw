@@ -368,6 +368,7 @@ pub(crate) fn install_util_brand(it: &mut Interp) {
             | Kind::WeakToken(_)
             | Kind::WeakTarget(_)
             | Kind::Proxy(_)
+            | Kind::ArgMap(_)
             | Kind::Symbol { .. } => None,
             Kind::Closure { def, .. } => Some(match (def.is_async, def.is_gen) {
                 (true, true) => "AsyncGeneratorFunction",
@@ -1414,7 +1415,38 @@ impl Interp {
         if let Some(sb) = crate::vm::sandbox_of(o) {
             return self.try_define(&sb, key, desc);
         }
-        let d = self.prop_desc_of(desc)?;
+        let mut d = self.prop_desc_of(desc)?;
+        // a mapped arguments index: `{writable: false}` alone freezes the parameter's current value, and a successful
+        // define writes the parameter or cuts the alias
+        let mapped = o.args_is_mapped(key);
+        if mapped
+            && d.get.is_none()
+            && d.set.is_none()
+            && d.value.is_none()
+            && matches!(&d.writable, Some(w) if !w.truthy())
+        {
+            d.value = o.args_param_value(key);
+        }
+        let accessor = d.get.is_some() || d.set.is_some();
+        let read_only = matches!(&d.writable, Some(w) if !w.truthy());
+        let new_value = d.value.clone();
+        let ok = self.try_define_pd(o, key, d)?;
+        if ok && mapped {
+            if accessor {
+                o.args_unmap(key);
+            } else {
+                if let Some(v) = new_value {
+                    o.args_write(key, &v);
+                }
+                if read_only {
+                    o.args_unmap(key);
+                }
+            }
+        }
+        Ok(ok)
+    }
+
+    fn try_define_pd(&mut self, o: &Obj, key: &str, d: PropDesc) -> R<bool> {
         // a typed array's element takes only a plain data descriptor (no accessor, no false attribute)
         if let Some(valid) = crate::typed::typed_own_key(o, key) {
             let refused = |x: &Option<Value>| x.as_ref().is_some_and(|v| !v.truthy());

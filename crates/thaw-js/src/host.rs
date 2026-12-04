@@ -9522,6 +9522,7 @@ mod live_result_lease_tests {
             Kind::RawJson(_) => "RawJson",
             Kind::WeakToken(_) => "WeakToken",
             Kind::WeakTarget(_) => "WeakTarget",
+            Kind::ArgMap(_) => "ArgMap",
         }
     }
 

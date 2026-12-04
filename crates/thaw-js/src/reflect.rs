@@ -288,6 +288,14 @@ pub(crate) fn define(it: &mut Interp, o: &Obj, key: &str, desc: &Value) -> R<boo
 // ponytail: sloppy semantics only; strict-mode code should throw a TypeError on a refused delete, but
 // strictness is not tracked, so it never does.
 pub(crate) fn delete_own(it: &mut Interp, o: &Obj, key: &str) -> R<bool> {
+    let deleted = delete_own_ord(it, o, key)?;
+    if deleted && o.args_mapped.get() {
+        o.args_unmap(key);
+    }
+    Ok(deleted)
+}
+
+fn delete_own_ord(it: &mut Interp, o: &Obj, key: &str) -> R<bool> {
     if is_proxy(o) {
         return Ok(it.proxy_delete(o, key)?.unwrap_or(true));
     }
