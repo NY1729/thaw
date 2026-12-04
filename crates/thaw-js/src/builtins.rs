@@ -3358,6 +3358,9 @@ impl Interp {
         // ----- String -----
         let sp = self.string_proto.clone();
         let string = self.native(|it, _, args| {
+            if it.rt.constructing && args.first().is_some_and(crate::is_symbol_object) {
+                return it.throw_error("TypeError", "Cannot convert a Symbol value to a string");
+            }
             Ok(Value::Str(if args.is_empty() {
                 "".into()
             } else {
