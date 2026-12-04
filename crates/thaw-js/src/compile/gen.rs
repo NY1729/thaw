@@ -219,7 +219,7 @@ pub(crate) fn compile(
     let (body, expr_body) = match &def.body {
         Body::Block(stmts) => {
             // function declarations of the body are bound first (`hoist_functions`), then the statements run
-            for s in stmts {
+            for s in stmts.iter() {
                 if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                     if g.is_scoped(&f.ident.sym) {
                         scoped_vars.push(intern(&f.ident.sym));

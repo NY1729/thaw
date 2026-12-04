@@ -908,7 +908,7 @@ pub(crate) fn analyze(def: &FuncDef) -> FnPlan {
         .filter(|n| def.bind_self && idents.0.contains(*n));
     if let Body::Block(stmts) = &def.body {
         let mut vars = VarNames(Vec::new());
-        for s in stmts {
+        for s in stmts.iter() {
             match s {
                 a::Stmt::Decl(a::Decl::Fn(f)) => w.declare_fn_level(&f.ident.sym, DeclKind::FnDecl),
                 _ => s.visit_with(&mut vars),
@@ -1117,7 +1117,7 @@ fn pattern_param_ok(def: &FuncDef, i: usize) -> bool {
     }
     if let Body::Block(stmts) = &def.body {
         let mut vars = VarNames(Vec::new());
-        for s in stmts {
+        for s in stmts.iter() {
             s.visit_with(&mut vars);
         }
         later.extend(vars.0);

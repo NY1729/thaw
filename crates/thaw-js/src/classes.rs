@@ -150,7 +150,7 @@ impl Interp {
         let def = Rc::new(FuncDef {
             name: name.clone(),
             params,
-            body: Body::Block(body),
+            body: Body::Block(Rc::new(body)),
             arrow: false,
             is_async: false,
             is_gen: false,
