@@ -5015,7 +5015,7 @@ fn add_generic_listener(state: usize, event: &str, callback: *const c_void, once
     if callback.is_null() {
         return;
     }
-    unsafe { thaw_arena::replace_reference(state, 0, callback as usize) };
+    thaw_arena::replace_reference(state, 0, callback as usize);
     if let Ok(mut table) = SERVER_EVENTS.lock() {
         table.push((state, event.to_string(), callback as usize, once));
     }
