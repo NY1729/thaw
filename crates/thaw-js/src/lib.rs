@@ -852,7 +852,7 @@ struct FuncDef {
 }
 
 enum Body {
-    Block(Vec<a::Stmt>),
+    Block(Rc<Vec<a::Stmt>>),
     Expr(Box<a::Expr>),
 }
 
@@ -1935,6 +1935,9 @@ pub struct Interp {
     /// failed writes never throw. `builtin_pending` marks the next run started by `run_builtin`.
     strict_mode: strict::StrictMode,
     builtin_runs: std::collections::HashSet<u32>,
+    /// Run ids of preludes parsed once per thread (`run_shared`): their AST outlives every realm, so a function's body
+    /// can be shared between realms instead of cloned (`shared_body`).
+    shared_runs: std::collections::HashSet<u32>,
     builtin_pending: bool,
     compile_stats: bool,
     /// Set by a prelude install that opts out of compilation (`web/console.rs`): the closures it creates get
@@ -2131,6 +2134,7 @@ impl Interp {
             compile_after: compile::DEFAULT_AFTER,
             strict_mode: strict::StrictMode::parse(std::env::var("THAW_JS_STRICT").ok().as_deref()),
             builtin_runs: Default::default(),
+            shared_runs: Default::default(),
             builtin_pending: false,
             compile_stats: compile::stats_enabled(
                 std::env::var("THAW_JS_COMPILE_STATS").ok().as_deref(),
@@ -4498,6 +4502,24 @@ impl Interp {
         }
     }
 
+    /// A function body's statements. A body of a shared prelude (its AST lives as long as the thread) is shared
+    /// between realms, so creating a context does not deep-clone every prelude function; any other body is cloned.
+    fn shared_body(&self, stmts: &Vec<a::Stmt>) -> Rc<Vec<a::Stmt>> {
+        thread_local! {
+            static BODIES: RefCell<FxMap<(usize, usize), Rc<Vec<a::Stmt>>>> = RefCell::new(FxMap::default());
+        }
+        if !self.shared_runs.contains(&self.run_id) {
+            return Rc::new(stmts.clone());
+        }
+        let key = (stmts.as_ptr() as usize, stmts.len());
+        BODIES.with(|m| {
+            m.borrow_mut()
+                .entry(key)
+                .or_insert_with(|| Rc::new(stmts.clone()))
+                .clone()
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_function(
         &mut self,
@@ -5462,6 +5484,7 @@ impl Interp {
             }
         };
         self.run_id = shared.run_id;
+        self.shared_runs.insert(shared.run_id);
         self.mark_builtin_run();
         self.sources.insert(shared.run_id, shared.source.clone());
         self.run_global(&shared.stmts, true)
@@ -5897,7 +5920,10 @@ impl Interp {
         if let Some(def) = self.fn_cache.get(&(self.run_id, f.span.lo.0)).cloned() {
             return Ok(self.closure_from_def(def, scope));
         }
-        let body = Body::Block(f.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default());
+        let body = Body::Block(match &f.body {
+            Some(b) => self.shared_body(&b.stmts),
+            None => Rc::default(),
+        });
         Ok(self.make_function(
             Some(name),
             fn_pats(&f.params),
@@ -5923,7 +5949,10 @@ impl Interp {
         if let Some(def) = self.fn_cache.get(&(self.run_id, f.span.lo.0)).cloned() {
             return Ok(self.closure_from_def(def, scope));
         }
-        let body = Body::Block(f.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default());
+        let body = Body::Block(match &f.body {
+            Some(b) => self.shared_body(&b.stmts),
+            None => Rc::default(),
+        });
         Ok(self.make_function(
             name,
             fn_pats(&f.params),
@@ -5954,7 +5983,7 @@ impl Interp {
             return Ok(self.closure_from_def(def, scope));
         }
         let body = match &*f.body {
-            a::ArrowFunctionBody::FunctionBody(b) => Body::Block(b.stmts.clone()),
+            a::ArrowFunctionBody::FunctionBody(b) => Body::Block(self.shared_body(&b.stmts)),
             a::ArrowFunctionBody::Expr(e) => Body::Expr(e.clone()),
         };
         Ok(self.make_function(
