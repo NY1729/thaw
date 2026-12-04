@@ -1045,7 +1045,6 @@ extern "C" fn string_compare(left: f64, right: f64) -> f64 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn number_same_value(left: f64, right: f64) -> f64 {
     f64::from(u8::from(
         (left.is_nan() && right.is_nan()) || left.to_bits() == right.to_bits(),

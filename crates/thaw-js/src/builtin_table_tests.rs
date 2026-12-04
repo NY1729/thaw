@@ -18,10 +18,6 @@ fn missing_path() -> std::path::PathBuf {
 /// Intl rows the polyfill does not serve yet under `--features intl` (`owner<TAB>key`). Each row is
 /// removed when it is served; the test fails while a listed row is served but still here.
 const INTL_PENDING: &[&str] = &[
-    "Intl\tsupportedValuesOf",
-    "Intl.supportedValuesOf\tlength",
-    "Intl.supportedValuesOf\tname",
-    "Intl.ListFormat.prototype\tformatToParts",
     "Intl.ListFormat.prototype\tresolvedOptions",
     "Intl.Locale.prototype\tcalendars",
     "Intl.Locale.prototype\tcaseFirst",
