@@ -401,23 +401,52 @@ fn generate_registry_shims_pass(
     let mut thaw_js_refusals: Vec<(String, String)> = Vec::new();
     // Which package names/functions the program mentions is a property of the whole module graph: a function
     // only a non-entry module imports (the entry may import just types from the package) must not be pruned.
-    // The call-arity scans below stay entry-only, as they parse the one source text.
-    let graph_source = match user_source_name {
+    let graph_modules: Vec<String> = match user_source_name {
         thaw_parser::common::FileName::Real(path) => {
-            module_graph::graph_sources(path, user_source)
-                .map(|sources| sources.join("\n"))
-                .unwrap_or_else(|_| user_source.to_string())
+            module_graph::graph_sources(path, user_source).unwrap_or_default()
         }
-        _ => user_source.to_string(),
+        _ => Vec::new(),
+    };
+    let graph_source = if graph_modules.is_empty() {
+        user_source.to_string()
+    } else {
+        graph_modules.join("\n")
     };
     let mention_source = graph_source.as_str();
-    let observed_arities = observed_member_call_arities_named(user_source, user_source_name)?;
-    let observed_constructor_arities =
+    let mut observed_arities = observed_member_call_arities_named(user_source, user_source_name)?;
+    let mut observed_constructor_arities =
         observed_constructor_arities_named(user_source, user_source_name)?;
-    let observed_identifier_arities =
+    let mut observed_identifier_arities =
         observed_identifier_call_arities_named(user_source, user_source_name)?;
-    let observed_bare_member_objects =
+    let mut observed_bare_member_objects =
         observed_bare_member_object_identifiers_named(user_source, user_source_name)?;
+    // A call in a non-entry module needs its arity declared too (a variadic `path.join(a, b)` there
+    // otherwise lowered to the zero-argument shape). Best effort: a module that fails to re-parse adds nothing.
+    for module_source in graph_modules
+        .iter()
+        .filter(|source| source.as_str() != user_source)
+    {
+        let merge = |into: &mut std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
+                     from: std::collections::HashMap<String, std::collections::BTreeSet<usize>>| {
+            for (name, arities) in from {
+                into.entry(name).or_default().extend(arities);
+            }
+        };
+        if let Ok(found) = observed_member_call_arities_named(module_source, user_source_name) {
+            merge(&mut observed_arities, found);
+        }
+        if let Ok(found) = observed_constructor_arities_named(module_source, user_source_name) {
+            merge(&mut observed_constructor_arities, found);
+        }
+        if let Ok(found) = observed_identifier_call_arities_named(module_source, user_source_name) {
+            merge(&mut observed_identifier_arities, found);
+        }
+        if let Ok(found) =
+            observed_bare_member_object_identifiers_named(module_source, user_source_name)
+        {
+            observed_bare_member_objects.extend(found);
+        }
+    }
     let mut observed_function_arities = observed_identifier_arities.clone();
     for (name, arities) in &observed_arities {
         observed_function_arities
@@ -841,8 +870,28 @@ fn generate_registry_shims_pass(
         package_qualifier_identifiers(resolved.iter().map(|package| package.name.as_str()));
     let (constructor_module, _) =
         thaw_parser::parse_typescript_with_source_map_named(user_source, user_source_name.clone())?;
-    let (constructor_named_imports, constructor_namespace_imports, _) =
+    let (mut constructor_named_imports, mut constructor_namespace_imports, _) =
         constructor_imports(&constructor_module, &qualifier_by_package);
+    // A class imported and constructed in a non-entry module counts too (the entry's own binding wins a clash).
+    for module_source in graph_modules
+        .iter()
+        .filter(|source| source.as_str() != user_source)
+    {
+        if let Ok((module, _)) = thaw_parser::parse_typescript_with_source_map_named(
+            module_source,
+            user_source_name.clone(),
+        ) {
+            let (named, namespaces, _) = constructor_imports(&module, &qualifier_by_package);
+            for (local, binding) in named {
+                constructor_named_imports.entry(local).or_insert(binding);
+            }
+            for (local, binding) in namespaces {
+                constructor_namespace_imports
+                    .entry(local)
+                    .or_insert(binding);
+            }
+        }
+    }
 
     // Every Fallback name of every `--use`d package also gets a package-
     // qualified alias -- not just names that actually collide -- so
