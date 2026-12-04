@@ -31,6 +31,6 @@ const SLOT: usize = 48;
 const PROP: usize = 72;
 const KIND: usize = 80;
 const OBJDATA: usize = 216;
-const SCOPE: usize = 136;
+const SCOPE: usize = 128;
 const BINDING: usize = 32;
 const FUNCDEF: usize = 240;
