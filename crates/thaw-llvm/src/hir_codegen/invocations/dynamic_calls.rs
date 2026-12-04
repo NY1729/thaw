@@ -218,6 +218,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 args,
             ),
             "__thaw_js_await_handle" => self.compile_js_await_handle(args),
+            "__thaw_js_defer_release" => self.compile_js_defer_release(args),
             "__thaw_js_release_local" => self.compile_js_release_local(args),
             "callDynamicValueMixed" => self.compile_call_dynamic_value_mixed(args),
             "callDynamicValueMixedExact" => self.compile_call_dynamic_value_mixed_exact(args),
