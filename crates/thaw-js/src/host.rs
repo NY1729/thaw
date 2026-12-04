@@ -3021,7 +3021,12 @@ pub extern "C" fn thaw_tjs_get_property_json_key_result(
             eprintln!("thaw-js get({handle}, {key})");
         }
         on_handle(handle, |p, owner, v| {
-            let key = if symbolic {
+            // An own string property spelled like the sentinel (`o["\u{1f}@@iterator"]`) is a plain string key.
+            let own_string = symbolic
+                && p.interp
+                    .has_own_property(&v, &Value::str(&key))
+                    .map_err(|c| classify(&mut p.interp, c))?;
+            let key = if symbolic && !own_string {
                 dynamic_property_key(&mut p.interp, &key)?
             } else {
                 key
