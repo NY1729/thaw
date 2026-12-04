@@ -1,0 +1,5 @@
+{
+  "name": "weak collections hold entries on frozen keys without any visible trace",
+  "expect": "matched",
+  "source": "function main(): void {\n  const wm = new WeakMap<object, number>();\n  const ws = new WeakSet<object>();\n  const k: any = Object.freeze({ a: 1 });\n  const f = function () { return 1; };\n  const a: any = [1];\n  const p = new Proxy({}, {});\n  const ne = Object.preventExtensions({});\n  const keys: any[] = [k, f, a, p, ne];\n  keys.forEach((x, i) => { wm.set(x, i); ws.add(x); });\n  console.log(keys.every((x, i) => wm.get(x) === i && wm.has(x) && ws.has(x)));\n  console.log(Reflect.ownKeys(k).join(), Object.getOwnPropertyNames(a).join(), JSON.stringify(k));\n  console.log(Object.getOwnPropertySymbols(k).length, Object.keys(Object.getOwnPropertyDescriptors(k)).join());\n  console.log(wm.delete(k), wm.has(k), wm.get(k), wm.delete(k));\n  const cyc: any = {};\n  wm.set(cyc, 5);\n  cyc.self = cyc;\n  console.log(wm.get(cyc), String(wm), String(ws));\n  const wr = new WeakRef(cyc);\n  console.log(wr.deref() === cyc);\n}"
+}

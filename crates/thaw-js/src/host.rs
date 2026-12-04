@@ -1803,6 +1803,30 @@ pub(crate) fn store_handle(package: usize, value: Value) -> i64 {
         LIVE_BY_OBJECT.with(|m| m.borrow_mut().entry(key).or_default().push(id as u64));
     }
     trace_h("store", id);
+    if trace_wire() {
+        let what = HANDLES.with(|h| {
+            h.borrow().get(id as usize - 1).map(|e| match &e.1 {
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::Promise(_) => "promise".to_string(),
+                    Kind::Closure { .. } | Kind::Native(_) => "function".to_string(),
+                    Kind::Array(_) => "array".to_string(),
+                    _ => format!(
+                        "object{{{}}}",
+                        o.raw_props
+                            .borrow()
+                            .iter()
+                            .take(3)
+                            .map(|p| p.key.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                },
+                Value::Str(s) => format!("string({})", s.len()),
+                v => format!("prim:{}", matches!(v, Value::Number(_))),
+            })
+        });
+        eprintln!("tjs what id={id} {what:?}");
+    }
     id
 }
 
@@ -1869,6 +1893,11 @@ pub extern "C" fn thaw_tjs_retain_handle(handle: i64) -> u8 {
         eprintln!("RETAIN-FAILED id={handle}");
     }
     ok
+}
+
+/// Number of live native handles (each pins a thaw-js value for compiled code).
+pub(crate) fn live_handle_count() -> usize {
+    HANDLE_REFS.with(|r| r.borrow().iter().filter(|n| **n > 0).count())
 }
 
 /// Whether `handle` names a live handle (one with a reference left).
@@ -9491,6 +9520,8 @@ mod live_result_lease_tests {
             Kind::Typed(_) => "Typed",
             Kind::Wrapper(_) => "Wrapper",
             Kind::RawJson(_) => "RawJson",
+            Kind::WeakToken(_) => "WeakToken",
+            Kind::WeakTarget(_) => "WeakTarget",
         }
     }
 
