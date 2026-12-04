@@ -54,19 +54,11 @@ var final = message === undefined ? text : message;
 throw new AssertionError({ actual: actual, expected: expected, message: final, operator: operator, stackStartFn: start, generatedMessage: message === undefined && !custom });
 }
 var looseDeep = false;
-// A live `Json` value handed over by compiled code can come from another realm: its Array.prototype is a
-// separate copy of ours. Arrays of either realm are the same kind (the prototype check is for class instances).
-function sameProto(actual, expected) {
-var left = Object.getPrototypeOf(actual), right = Object.getPrototypeOf(expected);
-if (left === right) return true;
-if (Array.isArray(actual) && Array.isArray(expected)) { var a = left && left.constructor, b = right && right.constructor; return typeof a === 'function' && typeof b === 'function' && a.name === 'Array' && b.name === 'Array' && a.prototype === left && b.prototype === right; }
-return false;
-}
 function deep(actual, expected, seen) {
 if (Object.is(actual, expected)) return true;
 if (looseDeep && (actual === null || typeof actual !== 'object')) return (expected === null || typeof expected !== 'object') && (actual == expected || (actual !== actual && expected !== expected));
 if (actual === null || expected === null || typeof actual !== 'object' || typeof expected !== 'object') return false;
-if (!looseDeep && !sameProto(actual, expected)) return false;
+if (!looseDeep && Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) return false;
 seen = seen || new Map(); if (seen.get(actual) === expected) return true; seen.set(actual, expected);
 if (actual instanceof Date) return expected instanceof Date && actual.getTime() === expected.getTime();
 if (actual instanceof RegExp) return expected instanceof RegExp && actual.source === expected.source && actual.flags === expected.flags;
