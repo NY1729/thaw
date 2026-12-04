@@ -3094,7 +3094,7 @@ const PROMISE_PRELUDE: &str = r#"
   }
   var P = Promise;
   var AE = function (errors, message) {
-    if (!(this instanceof AE)) return new AE(errors, message);
+    if (new.target === undefined && !(this instanceof AE)) return new AE(errors, message);
     if (message !== undefined) def(this, 'message', String(message));
     def(this, 'errors', errors);
     def(this, 'stack', 'AggregateError' + (message !== undefined ? ': ' + String(message) : ''));

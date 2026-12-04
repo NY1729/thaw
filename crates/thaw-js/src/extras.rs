@@ -406,7 +406,7 @@ pub(crate) const EXTRAS: &str = r#"
   function canBeHeldWeakly(v) { return isObject(v) || (typeof v === 'symbol' && Symbol.keyFor(v) === undefined); }
   function weakCollection(name, isMap) {
     var C = function (iterable) {
-      if (!(this instanceof C)) throw new TypeError("Constructor " + name + " requires 'new'");
+      if (new.target === undefined && !(this instanceof C)) throw new TypeError("Constructor " + name + " requires 'new'");
       // the store's kind is the brand `util.types.isWeakMap` / `isWeakSet` read (builtins.rs plain_brand)
       def(this, '__store', isMap ? new Map() : new Set());
       def(this, '__wk', wkNew());
@@ -460,7 +460,7 @@ pub(crate) const EXTRAS: &str = r#"
   WeakMap = weakCollection('WeakMap', true);
   WeakSet = weakCollection('WeakSet', false);
   WeakRef = function WeakRef(target) {
-    if (!(this instanceof WeakRef)) throw new TypeError("Constructor WeakRef requires 'new'");
+    if (new.target === undefined && !(this instanceof WeakRef)) throw new TypeError("Constructor WeakRef requires 'new'");
     if (!canBeHeldWeakly(target)) throw new TypeError('WeakRef: invalid target');
     def(this, '__target', wrNew(target));
   };
@@ -471,7 +471,7 @@ pub(crate) const EXTRAS: &str = r#"
   def(WeakRef.prototype, 'constructor', WeakRef);
   def(WeakRef.prototype, Symbol.toStringTag, 'WeakRef');
   FinalizationRegistry = function FinalizationRegistry(cleanup) {
-    if (!(this instanceof FinalizationRegistry)) throw new TypeError("Constructor FinalizationRegistry requires 'new'");
+    if (new.target === undefined && !(this instanceof FinalizationRegistry)) throw new TypeError("Constructor FinalizationRegistry requires 'new'");
     if (typeof cleanup !== 'function') throw new TypeError('FinalizationRegistry: cleanup must be callable');
     wkSet(frTok, this, []);
   };

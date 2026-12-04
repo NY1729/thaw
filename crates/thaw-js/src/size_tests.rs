@@ -33,4 +33,4 @@ const KIND: usize = 80;
 const OBJDATA: usize = 216;
 const SCOPE: usize = 128;
 const BINDING: usize = 32;
-const FUNCDEF: usize = 240;
+const FUNCDEF: usize = 232;

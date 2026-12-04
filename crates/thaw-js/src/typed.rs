@@ -1763,7 +1763,7 @@ impl Interp {
             }
             Ok(out)
         });
-        self.run_builtin(TYPED_PRELUDE)
+        self.run_prelude(TYPED_PRELUDE)
             .unwrap_or_else(|_| panic!("thaw-js typed array prelude must evaluate"));
     }
 }
