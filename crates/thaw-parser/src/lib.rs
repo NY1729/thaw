@@ -6,6 +6,7 @@ use swc_common::errors::Handler;
 use swc_common::sync::Lrc;
 use swc_common::{FileName, SourceMap, Span, Spanned};
 use swc_ecma_ast::{Module, ModuleItem};
+pub mod early;
 pub mod using;
 use swc_ecma_parser::{lexer::Lexer, Context, EsSyntax, Parser, StringInput, Syntax, TsSyntax};
 
@@ -246,6 +247,16 @@ pub fn parse_javascript_with_source_map_named(
         }
         return Err("failed to parse JavaScript source".into());
     }
+    // sources parsed here may be CommonJS packages (sloppy, script-scoped): the top level is checked as a script
+    if let Some((span, msg)) = early::first_error(&module, true) {
+        let (line, col) = cm
+            .try_lookup_char_pos(span.lo)
+            .map(|l| (l.line, l.col.0 + 1))
+            .unwrap_or((1, 1));
+        let _ = Handler::with_emitter_writer(Box::new(std::io::stderr()), Some(cm.clone()));
+        eprintln!("error: {msg}\n --> input.js:{line}:{col}");
+        return Err("failed to parse JavaScript source".into());
+    }
     let mut module = module;
     using::lower_using(source, &mut module);
     Ok((module, cm))
@@ -322,6 +333,9 @@ pub fn parse_javascript_module_located(
     })?;
     match parser.take_errors().first() {
         None => {
+            if let Some((span, msg)) = early::first_error(&module, false) {
+                return Err(failure(&cm, span, msg));
+            }
             let mut module = module;
             using::lower_using(source, &mut module);
             Ok((module, cm))
@@ -396,14 +410,19 @@ pub fn parse_javascript_eval_located(
                     "using declarations are not allowed at the top level of a script".into(),
                 ));
             }
-            if using::has_import_meta(&module) {
+            // one walk: early errors, `import.meta` and `super()`
+            let analysis = early::analyze(&module, true);
+            if let Some((span, msg)) = analysis.error {
+                return Err(failure(&cm, span, msg));
+            }
+            if analysis.import_meta {
                 return Err(failure(
                     &cm,
                     module.span,
                     "Cannot use 'import.meta' outside a module".into(),
                 ));
             }
-            if !cx.super_call && using::has_super_call(&module) {
+            if !cx.super_call && analysis.super_call {
                 return Err(failure(
                     &cm,
                     module.span,
