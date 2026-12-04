@@ -10,6 +10,9 @@ pub(crate) struct ProxyData {
     pub(crate) callable: bool,
     /// `process.env`: inspection renders the live environment (see process_env.rs).
     pub(crate) env_view: bool,
+    /// A module namespace exotic object (esm_loader.rs): its traps are the object's own internal methods, so the
+    /// proxy invariant checks against the (empty) target are skipped.
+    pub(crate) exotic: bool,
 }
 
 /// An object (a Symbol is a heap object here but not a language-level Object).
@@ -281,7 +284,7 @@ impl Interp {
     }
 
     fn proxy_is_view(o: &Obj) -> bool {
-        Self::proxy_data(o).is_some_and(|p| p.env_view)
+        Self::proxy_data(o).is_some_and(|p| p.env_view || p.exotic)
     }
 
     /// `[[Set]]` of a proxy, answering the trap's (or the target's) verdict.
@@ -944,6 +947,15 @@ impl Interp {
     }
 
     fn make_proxy(&mut self, target: &Value, handler: &Value) -> R<Value> {
+        self.make_proxy_with(target, handler, false)
+    }
+
+    pub(crate) fn make_proxy_with(
+        &mut self,
+        target: &Value,
+        handler: &Value,
+        exotic: bool,
+    ) -> R<Value> {
         let (Value::Object(t), true) = (target, is_obj(target) && is_obj(handler)) else {
             return self.throw_error(
                 "TypeError",
@@ -959,6 +971,7 @@ impl Interp {
                 handler: RefCell::new(handler.clone()),
                 callable,
                 env_view: false,
+                exotic,
             })),
         )))
     }

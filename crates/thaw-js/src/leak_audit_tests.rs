@@ -504,11 +504,11 @@ fn gc_flat_set_and_iterator_cycle() {
 
 #[test]
 fn gc_flat_weakmap_cycle() {
-    // WeakMap is JS over a plain `Map` in `__store` (extras.rs:181): its entries are strong Map edges, so this cycle
-    // is collected like any Map cycle.
+    // A WeakMap entry is owned by its key (`weak.rs`): a value that refers back to its key is a key -> table -> key
+    // cycle, collected like any other.
     assert_flat_after_cycles(
         "weakmap",
-        "const N=2000; function mk(){ var o={}; var w=new WeakMap(); w.set(o,w); o.w=w; return 0 }",
+        "const N=2000; function mk(){ var o={}; var w=new WeakMap(); w.set(o,{back:o}); return 0 }",
         PROBE_LOOP,
     );
 }
@@ -996,6 +996,7 @@ fn gc_edges_match_rc_clones_data_kinds() {
         handler: std::cell::RefCell::new(Value::Object(t.clone())),
         callable: false,
         env_view: false,
+        exotic: false,
     };
     let p = new_obj(None, Kind::Proxy(Rc::new(pd)));
     assert_eq!(Rc::strong_count(&t) - before, 2, "proxy handles");

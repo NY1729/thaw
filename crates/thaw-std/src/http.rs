@@ -895,7 +895,12 @@ impl RequestContext {
         raw_headers: &[(String, String)],
         connection: *mut ConnectionState,
     ) -> Box<RequestContext> {
-        let headers = &merge_request_headers(raw_headers);
+        let join_duplicates = !connection.is_null()
+            && server_flag_option(
+                unsafe { (*connection).server } as usize,
+                "joinDuplicateHeaders",
+            );
+        let headers = &merge_request_headers_with(raw_headers, join_duplicates);
         let mut context = Box::new(RequestContext {
             connection,
             resumable: false,
@@ -2613,6 +2618,7 @@ fn run_server_callback(
     body: &[u8],
     headers: &[(String, String)],
     connection: *mut ConnectionState,
+    extra_listeners: &[usize],
 ) -> CallbackOutcome {
     let mut context = RequestContext::new(method, target, body, headers, connection);
     // Buffer whatever body bytes the very first read already turned up
@@ -2648,6 +2654,13 @@ fn run_server_callback(
         let callback_fn: Callback = std::mem::transmute(code);
         callback_fn(callback, request_ptr, response_ptr);
         thaw_runtime_callback_exception_check();
+        for extra in extra_listeners {
+            let extra = *extra as *const c_void;
+            let code = *(extra as *const *const c_void);
+            let extra_fn: Callback = std::mem::transmute(code);
+            extra_fn(extra, request_ptr, response_ptr);
+            thaw_runtime_callback_exception_check();
+        }
     }
     // Deliver whatever's now buffered (from just above, since nothing
     // else could have read more off the socket in between) to any
@@ -2696,7 +2709,15 @@ fn run_server_callback(
 /// loop and so can only ever see a `Ready` outcome. They don't parse a
 /// request body, so it's always empty here.
 fn invoke_server_callback(callback: *const c_void, method: &str, target: &str) -> ResponseSpec {
-    match run_server_callback(callback, method, target, &[], &[], std::ptr::null_mut()) {
+    match run_server_callback(
+        callback,
+        method,
+        target,
+        &[],
+        &[],
+        std::ptr::null_mut(),
+        &[],
+    ) {
         CallbackOutcome::Ready(spec) => spec,
         CallbackOutcome::Pending(context) => {
             deliver_pending_response_events();
@@ -3775,7 +3796,16 @@ fn parse_headers(request: &str) -> Vec<(String, String)> {
 
 /// Node's `request.headers`: lowercased names; a repeated name keeps its first value for the headers Node
 /// documents as discard-duplicates, joins `cookie` with `; `, and joins everything else with `, `.
+#[cfg(test)]
 fn merge_request_headers(raw: &[(String, String)]) -> Vec<(String, String)> {
+    merge_request_headers_with(raw, false)
+}
+
+/// `join_duplicates` is the server's `joinDuplicateHeaders` option: the discard-duplicates headers are joined too.
+fn merge_request_headers_with(
+    raw: &[(String, String)],
+    join_duplicates: bool,
+) -> Vec<(String, String)> {
     const DISCARD_DUPLICATES: &[&str] = &[
         "age",
         "authorization",
@@ -3800,7 +3830,7 @@ fn merge_request_headers(raw: &[(String, String)]) -> Vec<(String, String)> {
     for (name, value) in raw {
         let name = name.to_ascii_lowercase();
         match merged.iter_mut().find(|(key, _)| *key == name) {
-            Some(_) if DISCARD_DUPLICATES.contains(&name.as_str()) => {}
+            Some(_) if !join_duplicates && DISCARD_DUPLICATES.contains(&name.as_str()) => {}
             // `set-cookie` is the one header kept as an array; its entries are joined by `\n` here and split on read.
             Some((_, existing)) if name == "set-cookie" => {
                 existing.push('\n');
@@ -4260,11 +4290,13 @@ fn request_has_leftover(connection: &ConnectionState) -> bool {
 
 fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
     let _ready_lease = unsafe { ConnectionReadyLease::new(connection_ptr) };
+    let extras: Vec<usize>;
     let (method, target, keep_alive, headers, callback) = {
         let connection = unsafe { &mut *connection_ptr };
         let (method, target, keep_alive, _, headers) =
             parse_head(&connection.request[..connection.head_end]);
         let callback = unsafe { &*connection.server }.callback as *const c_void;
+        extras = extra_request_listeners(connection.server as usize);
         if headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("expect") && value.trim().eq_ignore_ascii_case("100-continue")
         }) {
@@ -4290,7 +4322,15 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
     }) {
         return respond_expectation_failed(connection_ptr);
     }
-    let outcome = run_server_callback(callback, &method, &target, &[], &headers, connection_ptr);
+    let outcome = run_server_callback(
+        callback,
+        &method,
+        &target,
+        &[],
+        &headers,
+        connection_ptr,
+        &extras,
+    );
     if unsafe { (*connection_ptr).retired } {
         if let CallbackOutcome::Pending(context) = outcome {
             unsafe {
@@ -4865,6 +4905,20 @@ unsafe extern "C" fn server_ref(environment: *const c_void) -> *const c_void {
 // ponytail: options without behaviour yet (maxHeaderSize, noDelay, ...) are only retained here.
 static SERVER_OPTIONS: Mutex<Vec<(usize, String, f64)>> = Mutex::new(Vec::new());
 
+/// Whether `createServer({ name: true })` was given for the server whose state is at `state`.
+fn server_flag_option(state: usize, name: &str) -> bool {
+    SERVER_OPTIONS
+        .lock()
+        .map(|table| {
+            table
+                .iter()
+                .rev()
+                .find(|(owner, key, _)| *owner == state && key == name)
+                .is_some_and(|(_, _, value)| *value != 0.0)
+        })
+        .unwrap_or(false)
+}
+
 unsafe extern "C" fn server_set_number_option(
     environment: *const c_void,
     name: *const c_char,
@@ -5149,6 +5203,42 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         );
     }
     server.cast()
+}
+
+/// `(ServerState address, callback)` for `server.on('request', cb)`: run after the `createServer` listener for every request.
+static REQUEST_LISTENERS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn extra_request_listeners(state: usize) -> Vec<usize> {
+    REQUEST_LISTENERS
+        .lock()
+        .map(|table| {
+            table
+                .iter()
+                .filter(|(owner, _)| *owner == state)
+                .map(|(_, callback)| *callback)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `server.on('request', (request, response) => ...)` on a typed server lowers to
+/// `__thaw_serverOnRequest(server.__thaw_setNumberOption, cb)`: the record's closures all carry the server's
+/// state, and an FFI argument of record type would be flattened field by field, so one closure stands for it.
+#[no_mangle]
+pub unsafe extern "C" fn __thaw_serverOnRequest(
+    handle: *const c_void,
+    callback: *const c_void,
+) -> *const c_void {
+    if handle.is_null() || callback.is_null() {
+        return std::ptr::null();
+    }
+    let closure = &*(handle as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    thaw_arena::replace_reference(closure.context as usize, 0, callback as usize);
+    if let Ok(mut table) = REQUEST_LISTENERS.lock() {
+        table.push((closure.context as usize, callback as usize));
+    }
+    server_record(state)
 }
 
 /// `shouldUpgradeCallback` of each server created with an options object, keyed by `ServerState` address.
