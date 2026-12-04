@@ -106,3 +106,32 @@ console.log(out.join('|'));
         .join("|")
     );
 }
+
+#[test]
+fn url_members_reject_a_foreign_receiver_with_node_messages() {
+    assert_eq!(
+        one(r#"
+var P = URL.prototype, out = [];
+function t(f) { try { f(); out.push('no throw'); } catch (e) { out.push(e.message); } }
+function d(k) { return Object.getOwnPropertyDescriptor(P, k); }
+t(function () { P.toString.call({}); });
+t(function () { P.toJSON.call(1); });
+t(function () { d('href').get.call({}); });
+t(function () { d('href').set.call({}, 'http://a/'); });
+t(function () { d('pathname').get.call({}); });
+t(function () { d('searchParams').get.call({}); });
+t(function () { P.toString.call(new URL('http://a/')); });
+console.log(out.join('|'));
+"#),
+        [
+            "Receiver must be an instance of class URL",
+            "Receiver must be an instance of class URL",
+            "Receiver must be an instance of class URL",
+            "Cannot read private member #context from an object whose class did not declare it",
+            "Cannot read private member #context from an object whose class did not declare it",
+            "Cannot read private member #searchParams from an object whose class did not declare it",
+            "no throw",
+        ]
+        .join("|")
+    );
+}

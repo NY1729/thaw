@@ -2083,3 +2083,24 @@ fn top_level_uncaught_values_report_like_node() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn variadic_builtin_call_in_a_non_entry_module_keeps_its_arguments() {
+    // `path.join('/x/y', s)` in an imported module used to lower to the zero-argument shape (".").
+    let dir = std::env::temp_dir().join(format!("thaw-cli-nonentry-variadic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("helper.ts"),
+        "import nodePath from 'node:path';\n\
+         export function j(s: string): string { return nodePath.join('/x/y', s); }\n\
+         export function r(s: string): string { return nodePath.resolve('/x/y', s); }\n",
+    )
+    .unwrap();
+    let entry = dir.join("main.ts");
+    std::fs::write(&entry, "import { j, r } from './helper.ts';\nconsole.log(j('f'), r('g'));\n").unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = std::process::Command::new(output).output().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "/x/y/f /x/y/g\n");
+}

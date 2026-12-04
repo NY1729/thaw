@@ -1,0 +1,5 @@
+{
+  "name": "computed-key method calls on a Buffer receiver",
+  "expect": "matched",
+  "source": "function main(): void {\n  const buf = Buffer.from('hello world');\n  const names = ['toString', 'readUInt8', 'slice', 'indexOf', 'writeUInt8'];\n  console.log((buf as any)[names[0]]('hex'));\n  console.log((buf as any)[names[1]](0));\n  console.log((buf as any)[names[2]](0, 5).toString());\n  console.log(buf[names[3] as 'indexOf']('o'));\n  (buf as any)[names[4]](72, 0);\n  console.log(buf.toString());\n  const u8 = new Uint8Array([1, 2, 3]);\n  const join = names.length > 9 ? 'x' : 'join';\n  console.log((u8 as any)[join]('-'));\n}\n"
+}

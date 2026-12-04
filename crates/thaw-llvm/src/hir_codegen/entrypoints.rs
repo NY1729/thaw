@@ -56,6 +56,9 @@ impl<'ctx> HirCompiler<'ctx> {
         // must have the process reporters installed before reaching cleanup.
         self.configure_unhandled_rejection_reporter();
         self.call_module_init_if_present(cleanup);
+        if self.uses_thaw_js && self.host_symbol_table {
+            self.emit_host_symbol_table_registration().unwrap();
+        }
         // A thaw-js build calls the same CLI shim, renamed to `thaw_tjs_run_cli` by the rename table.
         if self.uses_thaw_js {
             let status = self
@@ -1538,6 +1541,26 @@ impl<'ctx> HirCompiler<'ctx> {
                 .try_as_basic_value()
                 .basic()
                 .ok_or("library export returned no value")?;
+            // A failed call (for example thaw-jit refusing this target) leaves a pending exception and a
+            // meaningless 0.0; a C caller can only be told through NaN. The slot is cleared for the next call.
+            let pointer = self.context.ptr_type(AddressSpace::default());
+            let pending_slot = self.pending_exception().as_pointer_value();
+            let pending = self
+                .builder
+                .build_load(pointer, pending_slot, "lib_pending_exception")
+                .map_err(|e| e.to_string())?
+                .into_pointer_value();
+            let failed = self
+                .builder
+                .build_is_not_null(pending, "lib_call_failed")
+                .map_err(|e| e.to_string())?;
+            self.builder
+                .build_store(pending_slot, pointer.const_null())
+                .map_err(|e| e.to_string())?;
+            let result = self
+                .builder
+                .build_select(failed, f64_type.const_float(f64::NAN), result.into_float_value(), "lib_result")
+                .map_err(|e| e.to_string())?;
             self.builder.build_return(Some(&result)).map_err(|e| e.to_string())?;
         }
 
@@ -1556,6 +1579,71 @@ impl<'ctx> HirCompiler<'ctx> {
                 global.set_linkage(Linkage::Internal);
             }
         }
+        Ok(())
+    }
+}
+
+/// Runtime symbols thaw-js looks up by name (`host_symbol`); one that is absent stays null in the table.
+const HOST_SYMBOLS: &[&str] = &[
+    "thaw_error_delete_prop",
+    "thaw_error_set_prop",
+    "thaw_function_label_for",
+    "thaw_http_poll_servers",
+    "thaw_json_borrowed_tracked_handle_id",
+    "thaw_mock_clock_clear",
+    "thaw_mock_clock_set",
+    "thaw_promise_mark_handled",
+    "thaw_promise_state",
+    "thaw_runtime_abort_pending_work",
+    "thaw_runtime_adopt_ready",
+    "thaw_runtime_async_frames_set",
+    "thaw_runtime_async_hooks_set",
+    "thaw_runtime_callback_failed",
+    "thaw_runtime_microtask_checkpoint",
+    "thaw_runtime_park_ready",
+    "thaw_runtime_poll_one",
+    "thaw_runtime_run_until_idle",
+    "thaw_runtime_set_js_job_hooks",
+    "thaw_runtime_set_js_turn_hook",
+];
+
+impl<'ctx> HirCompiler<'ctx> {
+    /// Passes thaw-js a static `{name, address}` table of [`HOST_SYMBOLS`]. Undefined ones are weak
+    /// references (null when this program does not link them), so no link outcome changes.
+    fn emit_host_symbol_table_registration(&mut self) -> Result<(), String> {
+        let pointer = self.context.ptr_type(AddressSpace::default());
+        let no_args = self.context.void_type().fn_type(&[], false);
+        let entry_type = self.context.struct_type(&[pointer.into(), pointer.into()], false);
+        let mut entries = Vec::new();
+        for name in HOST_SYMBOLS {
+            let function = self.module.get_function(name).unwrap_or_else(|| {
+                self.module.add_function(name, no_args, Some(Linkage::ExternalWeak))
+            });
+            let label = self.intern_string(name, "host_symbol_name").map_err(|e| e.to_string())?;
+            entries.push(entry_type.const_named_struct(&[
+                label.as_pointer_value().into(),
+                function.as_global_value().as_pointer_value().into(),
+            ]));
+        }
+        let table = self.module.add_global(entry_type.array_type(entries.len() as u32), None, "thaw_host_symbols");
+        table.set_constant(true);
+        table.set_linkage(Linkage::Internal);
+        table.set_initializer(&entry_type.const_array(&entries));
+        let register = self.module.add_function(
+            "thaw_tjs_register_host_symbols",
+            self.context.void_type().fn_type(&[pointer.into(), self.context.i64_type().into()], false),
+            Some(Linkage::External),
+        );
+        self.builder
+            .build_call(
+                register,
+                &[
+                    table.as_pointer_value().into(),
+                    self.context.i64_type().const_int(entries.len() as u64, false).into(),
+                ],
+                "register_host_symbols",
+            )
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 }
