@@ -354,6 +354,8 @@ pub struct ObjData {
     error_proto: Cell<bool>,
     /// Made by an Error constructor ([[ErrorData]]): stays an error after its prototype changes (`util.types`).
     error_instance: Cell<bool>,
+    /// An `arguments` object (class tag `Arguments`).
+    arguments_obj: Cell<bool>,
     proto: RefCell<Option<Obj>>,
     kind: RefCell<Kind>,
     frozen: Cell<bool>,
@@ -1629,6 +1631,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         raw_this: Cell::new(false),
         error_proto: Cell::new(false),
         error_instance: Cell::new(false),
+        arguments_obj: Cell::new(false),
         proto: RefCell::new(proto),
         kind: RefCell::new(kind),
         frozen: Cell::new(false),
@@ -2286,6 +2289,69 @@ impl Interp {
         Value::Object(new_obj(Some(self.array_proto.clone()), Kind::Array(items)))
     }
 
+    /// An `arguments` object: an ordinary object with indexed copies of the call's arguments (the parameters are not
+    /// aliased), `length`, `Symbol.iterator` (`Array.prototype.values`) and `callee` (the function when sloppy, a
+    /// thrower accessor when strict).
+    pub(crate) fn make_arguments(
+        &mut self,
+        args: &[Value],
+        callee: &Value,
+        strict: bool,
+    ) -> R<Value> {
+        let o = self.plain();
+        o.arguments_obj.set(true);
+        for (i, v) in args.iter().enumerate() {
+            put(&o, &i.to_string(), v.clone());
+        }
+        put_with(
+            &o,
+            "length",
+            Value::Number(args.len() as f64),
+            true,
+            false,
+            true,
+        );
+        if self.rt.args_iter.is_none() {
+            let sym = self
+                .lookup(&self.global.clone(), "Symbol")
+                .unwrap_or(Value::Undefined);
+            let tag = self.get(&sym, "iterator")?;
+            let key = self.key_of(&tag);
+            let values = self.get(&Value::Object(self.array_proto.clone()), "values")?;
+            self.rt.args_iter = Some((key, values));
+        }
+        if let Some((key, values)) = self.rt.args_iter.clone() {
+            put_with(&o, &key, values, true, false, true);
+        }
+        if strict {
+            if self.rt.args_thrower.is_none() {
+                let t = self.native(|it, _, _| {
+                    it.throw_error("TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
+                });
+                self.rt.args_thrower = Some(t);
+            }
+            let t = self.rt.args_thrower.clone();
+            let mut props = o.raw_props.borrow_mut();
+            push_prop(
+                &o,
+                &mut props,
+                Prop {
+                    key: "callee".into(),
+                    slot: Slot::Accessor {
+                        get: t.clone(),
+                        set: t,
+                    },
+                    enumerable: false,
+                    writable: false,
+                    configurable: false,
+                },
+            );
+        } else {
+            put_with(&o, "callee", callee.clone(), true, false, true);
+        }
+        Ok(Value::Object(o))
+    }
+
     pub(crate) fn plain(&self) -> Obj {
         new_obj(Some(self.object_proto.clone()), Kind::Plain)
     }
@@ -2733,7 +2799,29 @@ impl Interp {
             return self.join_items(&items, sep).map(Into::into);
         }
         if !matches!(&*o.kind.borrow(), Kind::Array(_)) {
-            return Ok("".into());
+            // a generic array-like: `length` (ToLength), then each index through [[Get]]
+            if !self.enter_walk(o) {
+                return Ok("".into());
+            }
+            let out = (|| {
+                let length = self.get(this, "length")?;
+                let n = self.tonum(&length)?;
+                let n = if n.is_nan() {
+                    0.0
+                } else {
+                    n.trunc().clamp(0.0, 9007199254740991.0)
+                };
+                if n > 50_000_000.0 {
+                    return self.throw_error("RangeError", "Invalid string length");
+                }
+                let mut items = Vec::with_capacity(n as usize);
+                for k in 0..n as usize {
+                    items.push(self.get_index(this, k)?);
+                }
+                self.join_items(&items, sep)
+            })();
+            self.leave_walk();
+            return out.map(Into::into);
         }
         // ES: an array that reaches itself joins that reference as the empty string
         if !self.enter_walk(o) {
@@ -2846,6 +2934,17 @@ impl Interp {
         match v {
             Value::Str(s) if top => s.to_string(),
             Value::Str(s) => format!("'{s}'"),
+            Value::Object(o) if o.arguments_obj.get() => {
+                let n = match self.get(v, "length") {
+                    Ok(Value::Number(n)) => n as usize,
+                    _ => 0,
+                };
+                let items: Vec<Value> = (0..n)
+                    .map(|i| self.get(v, &i.to_string()).unwrap_or(Value::Undefined))
+                    .collect();
+                let arr = self.array(items);
+                format!("[Arguments] {}", self.inspect(&arr, false))
+            }
             Value::Object(o) => {
                 // inspect cannot throw: past the stack guard a nested value prints as a placeholder
                 if self.too_deep() {
@@ -3535,6 +3634,15 @@ impl Interp {
                 }
             }
         }
+        // ArraySetLength: the new length is `ToNumber`'d first (valueOf runs once, abrupt completions propagate)
+        let value = if key == "length"
+            && !matches!(value, Value::Number(_))
+            && matches!(&*o.kind.borrow(), Kind::Array(_))
+        {
+            Value::Number(self.tonum(&value)?)
+        } else {
+            value
+        };
         // set when a new array length is not a uint32 (a RangeError below)
         let mut bad_len = false;
         let refused = {
@@ -3926,7 +4034,9 @@ impl Interp {
                 frame.declare("%superctor", Value::Bool(true), false);
             }
             if def.uses_arguments {
-                frame.declare("arguments", self.array(args.to_vec()), true);
+                let strict = def.strict || frame.strict.get();
+                let made = self.make_arguments(args, f, strict)?;
+                frame.declare("arguments", made, true);
             }
         }
         // a parameter list with an initializer: every parameter name is in its TDZ until its own turn, so a
@@ -4899,7 +5009,11 @@ impl Interp {
         parsed: Result<a::Module, String>,
         script: bool,
     ) -> R<Value> {
-        let mut module = parsed.map_err(|e| Ctl::Throw(Value::str(&e)))?;
+        // a source that does not parse is a SyntaxError object (the host prints it as `Uncaught SyntaxError: ...`)
+        let mut module = match parsed {
+            Ok(m) => m,
+            Err(e) => return self.throw_error("SyntaxError", &e),
+        };
         hints::annotate(&mut module, &mut self.ident_hints);
         self.run_id = next_run_id();
         self.mark_builtin_run();
@@ -7899,6 +8013,49 @@ fn thread_stack_has_room(sp: usize) -> bool {
     host_thread_stack_has_room(sp)
 }
 
+/// One `(name, address)` pair of the program's host-symbol table (see [`thaw_tjs_register_host_symbols`]).
+#[repr(C)]
+pub struct HostSymbol {
+    name: *const std::ffi::c_char,
+    address: *const std::ffi::c_void,
+}
+
+static HOST_SYMBOLS: std::sync::atomic::AtomicPtr<HostSymbol> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static HOST_SYMBOL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Called once by a compiled program's entry point with a static table of the runtime symbols thaw-js
+/// calls back into (entries whose address is null are absent from this build). `host_symbol` consults it
+/// before `dlsym`, so a platform without an exported dynamic symbol table (Windows) still resolves them.
+///
+/// # Safety
+/// `table` must point to `count` entries that live for the whole process.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_register_host_symbols(table: *const HostSymbol, count: usize) {
+    use std::sync::atomic::Ordering::Release;
+    HOST_SYMBOL_COUNT.store(count, Release);
+    HOST_SYMBOLS.store(table.cast_mut(), Release);
+}
+
+/// The address of the runtime symbol `name` (`thaw_*`), or null when this program does not contain it.
+/// Looks in the registered table first, then falls back to `dlsym(RTLD_DEFAULT)`.
+pub(crate) fn host_symbol(name: &std::ffi::CStr) -> *mut std::ffi::c_void {
+    use std::sync::atomic::Ordering::Acquire;
+    let table = HOST_SYMBOLS.load(Acquire);
+    if !table.is_null() {
+        let count = HOST_SYMBOL_COUNT.load(Acquire);
+        // SAFETY: `thaw_tjs_register_host_symbols` guarantees `count` valid entries with NUL-terminated names.
+        let entries = unsafe { std::slice::from_raw_parts(table, count) };
+        for entry in entries {
+            if !entry.address.is_null() && unsafe { std::ffi::CStr::from_ptr(entry.name) } == name {
+                return entry.address.cast_mut();
+            }
+        }
+    }
+    // SAFETY: plain symbol lookup in the running executable.
+    unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }
+}
+
 #[cfg(target_os = "linux")]
 fn host_thread_stack_has_room(sp: usize) -> bool {
     // SAFETY: plain pthread queries on the current thread with a zeroed attribute object.
@@ -7915,7 +8072,18 @@ fn host_thread_stack_has_room(sp: usize) -> bool {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn host_thread_stack_has_room(sp: usize) -> bool {
+    // SAFETY: plain pthread queries on the current thread; Apple reports the high address.
+    unsafe {
+        let me = libc::pthread_self();
+        let high = libc::pthread_get_stackaddr_np(me) as usize;
+        let size = libc::pthread_get_stacksize_np(me);
+        size != 0 && high >= size && sp >= high - size + (size / 8 + (4 << 20)).min(size / 2)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn host_thread_stack_has_room(_sp: usize) -> bool {
     false
 }
@@ -8725,4 +8893,30 @@ fn literal_proto_entry(obj: &Obj, key: &a::PropName, name: &str, v: &Value) -> b
         _ => {}
     }
     true
+}
+
+#[cfg(test)]
+mod host_symbol_tests {
+    use super::*;
+
+    extern "C" fn marker() {}
+
+    #[test]
+    fn registered_table_wins_and_unknown_names_fall_back_to_dlsym() {
+        let address = marker as extern "C" fn() as *const std::ffi::c_void;
+        let table: &'static [HostSymbol] = Box::leak(Box::new([
+            HostSymbol {
+                name: c"thaw_test_host_symbol".as_ptr(),
+                address,
+            },
+            HostSymbol {
+                name: c"thaw_test_absent_symbol".as_ptr(),
+                address: std::ptr::null(),
+            },
+        ]));
+        unsafe { thaw_tjs_register_host_symbols(table.as_ptr(), table.len()) };
+        assert_eq!(host_symbol(c"thaw_test_host_symbol").cast_const(), address);
+        assert!(host_symbol(c"thaw_test_absent_symbol").is_null());
+        assert!(!host_symbol(c"malloc").is_null());
+    }
 }
