@@ -410,17 +410,19 @@ pub fn parse_javascript_eval_located(
                     "using declarations are not allowed at the top level of a script".into(),
                 ));
             }
-            if let Some((span, msg)) = early::first_error(&module, true) {
+            // one walk: early errors, `import.meta` and `super()`
+            let analysis = early::analyze(&module, true);
+            if let Some((span, msg)) = analysis.error {
                 return Err(failure(&cm, span, msg));
             }
-            if using::has_import_meta(&module) {
+            if analysis.import_meta {
                 return Err(failure(
                     &cm,
                     module.span,
                     "Cannot use 'import.meta' outside a module".into(),
                 ));
             }
-            if !cx.super_call && using::has_super_call(&module) {
+            if !cx.super_call && analysis.super_call {
                 return Err(failure(
                     &cm,
                     module.span,

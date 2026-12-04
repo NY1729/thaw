@@ -8,28 +8,54 @@ use swc_ecma_visit::{Visit, VisitWith};
 
 /// The first early error in `module`, as `(span, message)`.
 pub fn first_error(module: &Module, script: bool) -> Option<(Span, String)> {
+    analyze(module, script).error
+}
+
+/// What one walk over a module finds: the first early error, and the two facts the eval entry also needs.
+pub struct Analysis {
+    pub error: Option<(Span, String)>,
+    /// `super(...)` outside every nested non-arrow function and class
+    pub super_call: bool,
+    /// `import.meta` anywhere
+    pub import_meta: bool,
+}
+
+/// The early-error pass, `super()` and `import.meta` detection in a single walk (each separate walk costs a
+/// fraction of the parse time).
+pub fn analyze(module: &Module, script: bool) -> Analysis {
     let mut v = Early {
         err: None,
         bodies: Default::default(),
+        depth: 0,
+        super_call: false,
+        import_meta: false,
     };
     // the top level: var-scoped functions in a script, lexical ones in a module
-    let stmts: Vec<Stmt> = module
+    let stmts: Vec<&Stmt> = module
         .body
         .iter()
         .filter_map(|i| match i {
-            ModuleItem::Stmt(s) => Some(s.clone()),
+            ModuleItem::Stmt(s) => Some(s),
             ModuleItem::ModuleDecl(_) => None,
         })
         .collect();
-    v.scope(module.span, &stmts, script, &[]);
+    v.scope_refs(module.span, &stmts, script, &[]);
     module.visit_with(&mut v);
-    v.err
+    Analysis {
+        error: v.err,
+        super_call: v.super_call,
+        import_meta: v.import_meta,
+    }
 }
 
 struct Early {
     err: Option<(Span, String)>,
     /// spans of function-like bodies: their `BlockStmt` is a function scope, checked with the parameters
     bodies: std::collections::HashSet<Span>,
+    /// nesting of non-arrow functions and classes (a `super()` there belongs to them)
+    depth: usize,
+    super_call: bool,
+    import_meta: bool,
 }
 
 impl Early {
@@ -172,38 +198,41 @@ impl Visit for Early {
     }
 
     fn visit_switch_stmt(&mut self, s: &SwitchStmt) {
-        let all: Vec<Stmt> = s
-            .cases
-            .iter()
-            .flat_map(|c| c.cons.iter().cloned())
-            .collect();
-        self.scope(s.span, &all, false, &[]);
+        let all: Vec<&Stmt> = s.cases.iter().flat_map(|c| c.cons.iter()).collect();
+        self.scope_refs(s.span, &all, false, &[]);
         s.visit_children_with(self);
     }
 
-    fn visit_function(&mut self, f: &Function) {
-        if let Some(body) = &f.body {
-            self.bodies.insert(body.span);
-            let mut names = Vec::new();
-            f.params.iter().for_each(|p| pat_names(&p.pat, &mut names));
-            self.scope(body.span, &body.stmts, true, &names);
+    fn visit_call_expr(&mut self, c: &CallExpr) {
+        if self.depth == 0 && matches!(c.callee, Callee::Super(_)) {
+            self.super_call = true;
         }
-        let pats: Vec<&Pat> = f.params.iter().map(|p| &p.pat).collect();
-        if pats.iter().any(|p| !simple(p)) && has_duplicate(&pats) {
-            self.fail(
-                f.span,
-                "Duplicate parameter name not allowed in this context",
-            );
+        c.visit_children_with(self);
+    }
+
+    fn visit_meta_prop_expr(&mut self, m: &MetaPropExpr) {
+        if matches!(m.kind, MetaPropKind::ImportMeta) {
+            self.import_meta = true;
         }
-        f.visit_children_with(self);
+    }
+
+    fn visit_class(&mut self, c: &Class) {
+        self.depth += 1;
+        c.visit_children_with(self);
+        self.depth -= 1;
     }
 
     fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
         if let ArrowFunctionBody::FunctionBody(body) = &*a.body {
-            self.bodies.insert(body.span);
-            let mut names = Vec::new();
-            a.params.iter().for_each(|p| pat_names(p, &mut names));
-            self.scope(body.span, &body.stmts, true, &names);
+            if body.stmts.iter().any(|s| matches!(s, Stmt::Decl(_))) {
+                let mut names = Vec::new();
+                a.params.iter().for_each(|p| pat_names(p, &mut names));
+                self.scope(body.span, &body.stmts, true, &names);
+            }
+        }
+        if a.params.len() < 2 && a.params.iter().all(simple) {
+            a.visit_children_with(self);
+            return;
         }
         let pats: Vec<&Pat> = a.params.iter().collect();
         if has_duplicate(&pats) {
@@ -214,11 +243,44 @@ impl Visit for Early {
         }
         a.visit_children_with(self);
     }
+
+    fn visit_function(&mut self, f: &Function) {
+        self.depth += 1;
+        self.function_checks(f);
+        self.depth -= 1;
+    }
+}
+
+impl Early {
+    fn function_checks(&mut self, f: &Function) {
+        if let Some(body) = &f.body {
+            if body.stmts.iter().any(|s| matches!(s, Stmt::Decl(_))) {
+                let mut names = Vec::new();
+                f.params.iter().for_each(|p| pat_names(&p.pat, &mut names));
+                self.scope(body.span, &body.stmts, true, &names);
+            }
+        }
+        if f.params.len() < 2 && f.params.iter().all(|p| simple(&p.pat)) {
+            f.visit_children_with(self);
+            return;
+        }
+        let pats: Vec<&Pat> = f.params.iter().map(|p| &p.pat).collect();
+        if pats.iter().any(|p| !simple(p)) && has_duplicate(&pats) {
+            self.fail(
+                f.span,
+                "Duplicate parameter name not allowed in this context",
+            );
+        }
+        f.visit_children_with(self);
+    }
 }
 
 impl Early {
     /// Methods never allow duplicate parameter names.
     fn method_params(&mut self, params: &[Param], span: Span) {
+        if params.len() < 2 && params.iter().all(|p| simple(&p.pat)) {
+            return;
+        }
         let pats: Vec<&Pat> = params.iter().map(|p| &p.pat).collect();
         if has_duplicate(&pats) {
             self.fail(span, "Duplicate parameter name not allowed in this context");
@@ -257,26 +319,73 @@ fn lexical_of(s: &Stmt, top: bool, out: &mut Vec<(String, Kind)>) {
     }
 }
 
-#[derive(Default)]
-struct VarNames(Vec<String>);
-impl Visit for VarNames {
-    fn visit_var_decl(&mut self, v: &VarDecl) {
+/// Names bound by `var` inside a statement, not entering nested functions or expressions (a `var` cannot hide there):
+/// the walk follows statements only, which keeps the pass cheap on large sources.
+fn collect_vars(s: &Stmt, out: &mut Vec<String>) {
+    let var_decl = |v: &VarDecl, out: &mut Vec<String>| {
         if v.kind == VarDeclKind::Var {
-            v.decls.iter().for_each(|d| pat_names(&d.name, &mut self.0));
+            v.decls.iter().for_each(|d| pat_names(&d.name, out));
         }
-        v.visit_children_with(self);
+    };
+    match s {
+        Stmt::Decl(Decl::Var(v)) => var_decl(v, out),
+        Stmt::Block(b) => b.stmts.iter().for_each(|s| collect_vars(s, out)),
+        Stmt::With(w) => collect_vars(&w.body, out),
+        Stmt::Labeled(l) => collect_vars(&l.body, out),
+        Stmt::If(i) => {
+            collect_vars(&i.cons, out);
+            if let Some(alt) = &i.alt {
+                collect_vars(alt, out);
+            }
+        }
+        Stmt::Switch(sw) => sw
+            .cases
+            .iter()
+            .flat_map(|c| c.cons.iter())
+            .for_each(|s| collect_vars(s, out)),
+        Stmt::Try(t) => {
+            t.block.stmts.iter().for_each(|s| collect_vars(s, out));
+            if let Some(h) = &t.handler {
+                h.body.stmts.iter().for_each(|s| collect_vars(s, out));
+            }
+            if let Some(f) = &t.finalizer {
+                f.stmts.iter().for_each(|s| collect_vars(s, out));
+            }
+        }
+        Stmt::While(w) => collect_vars(&w.body, out),
+        Stmt::DoWhile(w) => collect_vars(&w.body, out),
+        Stmt::For(f) => {
+            if let Some(VarDeclOrExpr::VarDecl(v)) = &f.init {
+                var_decl(v, out);
+            }
+            collect_vars(&f.body, out);
+        }
+        Stmt::ForIn(f) => {
+            if let ForHead::VarDecl(v) = &f.left {
+                var_decl(v, out);
+            }
+            collect_vars(&f.body, out);
+        }
+        Stmt::ForOf(f) => {
+            if let ForHead::VarDecl(v) = &f.left {
+                var_decl(v, out);
+            }
+            collect_vars(&f.body, out);
+        }
+        _ => {}
     }
-    fn visit_function(&mut self, _: &Function) {}
-    fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
-    fn visit_class(&mut self, _: &Class) {}
 }
 
 /// The redeclaration error of a statement list, if any. `top`: a function or script body (functions are var-scoped);
 /// `params`: the names the list's function binds.
-fn redeclaration(stmts: &[Stmt], top: bool, params: &[String]) -> Option<String> {
+fn redeclaration(stmts: &[&Stmt], top: bool, params: &[String]) -> Option<String> {
     let mut lex = Vec::new();
     for s in stmts {
         lexical_of(s, top, &mut lex);
+    }
+    // nothing lexical: no name can clash (the common case, and it skips walking the statements for `var`s)
+    if lex.is_empty() {
+        return None;
     }
     let mut seen: std::collections::HashMap<&str, Kind> = std::collections::HashMap::new();
     for (n, k) in &lex {
@@ -286,17 +395,17 @@ fn redeclaration(stmts: &[Stmt], top: bool, params: &[String]) -> Option<String>
             }
         }
     }
-    let mut vars = VarNames::default();
+    let mut vars: Vec<String> = Vec::new();
     for s in stmts {
-        s.visit_with(&mut vars);
+        collect_vars(s, &mut vars);
         // at a top level a function declaration is a var name
         if top {
             if let Stmt::Decl(Decl::Fn(f)) = s {
-                vars.0.push(f.ident.sym.to_string());
+                vars.push(f.ident.sym.to_string());
             }
         }
     }
-    for v in &vars.0 {
+    for v in &vars {
         if seen.contains_key(v.as_str()) {
             return Some(format!("Identifier '{v}' has already been declared"));
         }
@@ -312,9 +421,17 @@ fn redeclaration(stmts: &[Stmt], top: bool, params: &[String]) -> Option<String>
 }
 
 impl Early {
-    fn scope(&mut self, span: Span, stmts: &[Stmt], top: bool, params: &[String]) {
+    fn scope_refs(&mut self, span: Span, stmts: &[&Stmt], top: bool, params: &[String]) {
         if let Some(msg) = redeclaration(stmts, top, params) {
             self.fail(span, &msg);
+        }
+    }
+
+    /// A statement list with no declaration at all cannot redeclare anything: skip building the scope tables.
+    fn scope(&mut self, span: Span, stmts: &[Stmt], top: bool, params: &[String]) {
+        if stmts.iter().any(|s| matches!(s, Stmt::Decl(_))) {
+            let refs: Vec<&Stmt> = stmts.iter().collect();
+            self.scope_refs(span, &refs, top, params);
         }
     }
 }
