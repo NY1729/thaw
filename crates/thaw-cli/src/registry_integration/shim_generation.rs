@@ -2271,7 +2271,11 @@ fn generate_registry_shims_pass(
     // a peer component of two or more packages shares one realm: its members carry the same group marker
     let keys = {
         let names: Vec<&str> = bundles.iter().map(|bundle| bundle.0.as_str()).collect();
-        thaw_js_peer_group_keys(&names, &deps)
+        let shared: Vec<bool> = names
+            .iter()
+            .map(|name| name.starts_with("node:") || path_builtin_name(name).is_some())
+            .collect();
+        thaw_js_peer_group_keys(&names, &deps, &shared)
     };
     for (bundle, key) in bundles.iter_mut().zip(keys) {
         if let Some(key) = key {

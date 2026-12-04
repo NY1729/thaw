@@ -1,0 +1,5 @@
+{
+  "name": "server.on request listeners run after the createServer handler",
+  "expect": "matched",
+  "source": "import http from 'http';\n\nfunction main() {\n  const server = http.createServer((req, res) => {\n    console.log('handler', req.url);\n  });\n  server.on('request', (req, res) => {\n    console.log('listener one', req.url);\n  });\n  server.on('request', (req, res) => {\n    console.log('listener two', req.url);\n    res.end('done');\n  });\n  server.listen(0, () => {\n    console.log('listening');\n    const addr = server.address();\n    const port = addr ? addr.port : 0;\n    http.get({ port, path: '/ping' }, (res) => {\n      let body = '';\n      res.on('data', (chunk) => { body += chunk; });\n      res.on('end', () => {\n        console.log('body', body);\n        server.close();\n      });\n    });\n  });\n}\n"
+}

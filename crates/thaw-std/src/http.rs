@@ -2601,6 +2601,7 @@ fn run_server_callback(
     body: &[u8],
     headers: &[(String, String)],
     connection: *mut ConnectionState,
+    extra_listeners: &[usize],
 ) -> CallbackOutcome {
     let mut context = RequestContext::new(method, target, body, headers, connection);
     // Buffer whatever body bytes the very first read already turned up
@@ -2636,6 +2637,13 @@ fn run_server_callback(
         let callback_fn: Callback = std::mem::transmute(code);
         callback_fn(callback, request_ptr, response_ptr);
         thaw_runtime_callback_exception_check();
+        for extra in extra_listeners {
+            let extra = *extra as *const c_void;
+            let code = *(extra as *const *const c_void);
+            let extra_fn: Callback = std::mem::transmute(code);
+            extra_fn(extra, request_ptr, response_ptr);
+            thaw_runtime_callback_exception_check();
+        }
     }
     // Deliver whatever's now buffered (from just above, since nothing
     // else could have read more off the socket in between) to any
@@ -2684,7 +2692,15 @@ fn run_server_callback(
 /// loop and so can only ever see a `Ready` outcome. They don't parse a
 /// request body, so it's always empty here.
 fn invoke_server_callback(callback: *const c_void, method: &str, target: &str) -> ResponseSpec {
-    match run_server_callback(callback, method, target, &[], &[], std::ptr::null_mut()) {
+    match run_server_callback(
+        callback,
+        method,
+        target,
+        &[],
+        &[],
+        std::ptr::null_mut(),
+        &[],
+    ) {
         CallbackOutcome::Ready(spec) => spec,
         CallbackOutcome::Pending(context) => {
             deliver_pending_response_events();
@@ -4248,11 +4264,13 @@ fn request_has_leftover(connection: &ConnectionState) -> bool {
 
 fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
     let _ready_lease = unsafe { ConnectionReadyLease::new(connection_ptr) };
+    let extras: Vec<usize>;
     let (method, target, keep_alive, headers, callback) = {
         let connection = unsafe { &mut *connection_ptr };
         let (method, target, keep_alive, _, headers) =
             parse_head(&connection.request[..connection.head_end]);
         let callback = unsafe { &*connection.server }.callback as *const c_void;
+        extras = extra_request_listeners(connection.server as usize);
         if headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("expect") && value.trim().eq_ignore_ascii_case("100-continue")
         }) {
@@ -4278,7 +4296,15 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
     }) {
         return respond_expectation_failed(connection_ptr);
     }
-    let outcome = run_server_callback(callback, &method, &target, &[], &headers, connection_ptr);
+    let outcome = run_server_callback(
+        callback,
+        &method,
+        &target,
+        &[],
+        &headers,
+        connection_ptr,
+        &extras,
+    );
     if unsafe { (*connection_ptr).retired } {
         if let CallbackOutcome::Pending(context) = outcome {
             unsafe {
@@ -5137,6 +5163,42 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         );
     }
     server.cast()
+}
+
+/// `(ServerState address, callback)` for `server.on('request', cb)`: run after the `createServer` listener for every request.
+static REQUEST_LISTENERS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn extra_request_listeners(state: usize) -> Vec<usize> {
+    REQUEST_LISTENERS
+        .lock()
+        .map(|table| {
+            table
+                .iter()
+                .filter(|(owner, _)| *owner == state)
+                .map(|(_, callback)| *callback)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `server.on('request', (request, response) => ...)` on a typed server lowers to
+/// `__thaw_serverOnRequest(server.__thaw_setNumberOption, cb)`: the record's closures all carry the server's
+/// state, and an FFI argument of record type would be flattened field by field, so one closure stands for it.
+#[no_mangle]
+pub unsafe extern "C" fn __thaw_serverOnRequest(
+    handle: *const c_void,
+    callback: *const c_void,
+) -> *const c_void {
+    if handle.is_null() || callback.is_null() {
+        return std::ptr::null();
+    }
+    let closure = &*(handle as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    thaw_arena::replace_reference(closure.context as usize, 0, callback as usize);
+    if let Ok(mut table) = REQUEST_LISTENERS.lock() {
+        table.push((closure.context as usize, callback as usize));
+    }
+    server_record(state)
 }
 
 /// `shouldUpgradeCallback` of each server created with an options object, keyed by `ServerState` address.
