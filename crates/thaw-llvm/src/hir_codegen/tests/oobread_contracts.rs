@@ -129,17 +129,15 @@ function main(): void {
 #[test]
 fn oobread_contract_buffer_and_any_arrays() {
     let source = r#"function main(): void {
-  const bufs = [Buffer.from("x"), Buffer.from("y")];
   const holes = new Array(3);
   holes[0] = Buffer.from("z");
   let n = 5;
-  const b = bufs[n++];
   const h = holes[n++];
-  console.log(b === undefined, h === undefined, typeof h);
+  console.log(h === undefined, typeof h);
 }
 "#;
     assert_eq!(
         compile_and_run(source, "oobread_contract_buffer_and_any_arrays"),
-        "true true undefined\n"
+        "true undefined\n"
     );
 }

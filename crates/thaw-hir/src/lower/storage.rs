@@ -13,6 +13,8 @@ struct StoragePlan {
     /// Spans of member reads in `undefined`-observing positions (see
     /// `ObservedMembers`); they keep the raw `Optional` of an uninit field.
     observed_members: HashSet<(u32, u32)>,
+    /// Computed member reads that are the operand of an `as` cast (`a[i] as number`).
+    cast_members: HashSet<(u32, u32)>,
     /// Property names read in an observing position, and whether the module
     /// prints or serialises whole objects at all (`console.*`, `JSON.*`,
     /// `Object.*`); constructor-less classes with a bare `x: T;` only widen
@@ -161,6 +163,7 @@ impl StoragePlan {
             class_fields: HashMap::new(),
             uninit_fields: HashSet::new(),
             observed_members: observed.members,
+            cast_members: observed.cast_members,
             observed_names: observed.names,
             observes_objects: observed.objects,
             instantiated_classes,
@@ -1747,6 +1750,7 @@ fn storage_source_type(span: Span) -> Option<HirType> {
 #[derive(Default)]
 struct ObservedMembers {
     members: HashSet<(u32, u32)>,
+    cast_members: HashSet<(u32, u32)>,
     names: HashSet<String>,
     objects: bool,
     tables: ValueKinds,
@@ -2018,6 +2022,9 @@ impl Visit for ObservedMembers {
         binary.visit_children_with(self);
     }
     fn visit_ts_as_expr(&mut self, cast: &swc_ecma_ast::TsAsExpr) {
+        if let Expr::Member(member) = cast.expr.as_ref() {
+            self.cast_members.insert(storage_key(member.span));
+        }
         self.observe(&cast.expr);
         cast.visit_children_with(self);
     }
@@ -2048,6 +2055,9 @@ fn bare_field_observed(class: &str, field: &str) -> bool {
         active.instantiated_classes.contains(class)
             && (active.observes_objects || active.observed_names.contains(field))
     })
+}
+fn is_cast_member(span: Span) -> bool {
+    ACTIVE_STORAGE_PLAN.with(|active| active.borrow().cast_members.contains(&storage_key(span)))
 }
 fn is_observed_member(span: Span) -> bool {
     ACTIVE_STORAGE_PLAN.with(|active| active.borrow().observed_members.contains(&storage_key(span)))
