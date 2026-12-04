@@ -1111,7 +1111,7 @@ impl<'a> FnLowerer<'a> {
             return Ok(value);
         }
         // A `symbol` handed to a string-typed event name (`server.emit(kSymbol)`): its unique key is the name.
-        if *declared == HirType::Str && self.infer_expr_type(&value).ok() == Some(HirType::Symbol) {
+        if self.symbol_event_names && *declared == HirType::Str && self.infer_expr_type(&value).ok() == Some(HirType::Symbol) {
             return Ok(HirExpr::Call(Box::new(HirExpr::Var("__thaw_symbol_key".into())), vec![value]));
         }
         // A slot typed through a class back-edge coerces to the layout it names; a value that
