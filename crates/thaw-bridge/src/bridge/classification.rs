@@ -265,6 +265,7 @@ pub(crate) fn render_ts_type(ty: &HirType) -> String {
         }
         HirType::JsValue => "JsValue".to_string(),
         HirType::Bytes => "Uint8Array".to_string(),
+        HirType::TypedArray(_) => "Uint8Array".to_string(),
         HirType::Array(elem) => render_ts_array_of(elem),
         HirType::Tuple(elements) => format!(
             "[{}]",

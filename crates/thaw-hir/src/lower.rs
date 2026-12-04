@@ -21,6 +21,7 @@
 //! a `Let` followed by a `While`), so the statement lowering entry point is
 //! `lower_stmt_seq`, not a single-statement `lower_stmt`.
 
+use crate::hir_types::TypedKind;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;

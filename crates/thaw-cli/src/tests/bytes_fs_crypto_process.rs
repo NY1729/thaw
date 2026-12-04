@@ -463,3 +463,45 @@ fn unhandled_rejection_exits_1_without_waiting_for_timers() {
     assert_eq!(status.code(), Some(1));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_integer_typed_arrays_convert_and_bound_check_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_integer_typed_arrays-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = new Int32Array(4);
+  a[0] = 2147483648; a[1] = -1.9; a[2] = 4294967297; a[3] = NaN;
+  console.log(a[0], a[1], a[2], a[3], a[4], a[-1], a.length);
+  const b = new Uint32Array(3);
+  b[0] = -1; b[1] = 4294967296 + 5; b[2] = 1e20;
+  console.log(b[0], b[1], b[2], b.length);
+  const c = new Int8Array(3);
+  c[0] = 200; c[1] = -129; c[2] = 127.9;
+  console.log(c[0], c[1], c[2]);
+  const d = new Uint8ClampedArray(5);
+  d[0] = 300; d[1] = -5; d[2] = 1.5; d[3] = 2.5; d[4] = NaN;
+  console.log(d[0], d[1], d[2], d[3], d[4]);
+  const e = new Int16Array(2);
+  e[0] = 40000; e[1] = -40000;
+  const f = new Uint16Array(2);
+  f[0] = 70000; f[1] = -1;
+  console.log(e[0], e[1], f[0], f[1]);
+  let sum = 0;
+  const g = new Int32Array(1000);
+  for (let i = 0; i < g.length; i++) g[i] = i * 3000000;
+  for (let i = 0; i < g.length; i++) sum += g[i];
+  console.log(sum);
+  const h = new Int32Array(0);
+  console.log(h.length, h[0]);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "-2147483648 -1 1 0 undefined undefined 4\n4294967295 5 1661992960 3\n-56 127 127\n255 0 2 2 0\n-25536 25536 4464 65535\n278729287936\n0 undefined\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

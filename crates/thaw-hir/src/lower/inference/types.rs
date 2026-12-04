@@ -279,7 +279,7 @@ mod callable_compatibility_tests {
 /// True when a `Bytes` appears anywhere inside `ty`.
 fn type_contains_bytes(ty: &HirType) -> bool {
     match ty {
-        HirType::Bytes => true,
+        HirType::Bytes | HirType::TypedArray(_) => true,
         HirType::Array(t)
         | HirType::Optional(t)
         | HirType::Nullable(t)
@@ -383,7 +383,7 @@ impl<'a> FnLowerer<'a> {
         // `Array(F64)` for them. Method *dispatch* that must tell them
         // apart (`buf.toString`) reads the receiver's type from `scope`.
         Ok(match self.infer_expr_type_inner(expr)? {
-            HirType::Bytes => HirType::Array(Box::new(HirType::F64)),
+            HirType::Bytes | HirType::TypedArray(_) => HirType::Array(Box::new(HirType::F64)),
             other => other,
         })
     }
@@ -1134,6 +1134,15 @@ impl<'a> FnLowerer<'a> {
                     | "__thaw_object_array_to_string"
                     | "__thaw_object_to_string"
                     | "__thaw_bytes_to_string" => return Ok(HirType::Str),
+                    "__thaw_typed_get" | "__thaw_typed_set" => return Ok(HirType::F64),
+                    "__thaw_typed_alloc" => {
+                        return match args.get(1) {
+                            Some(HirExpr::Lit(HirLit::F64(code))) => TypedKind::from_code(*code)
+                                .map(HirType::TypedArray)
+                                .ok_or_else(|| "unknown typed array kind".to_string()),
+                            _ => Err("`__thaw_typed_alloc` expects a literal kind".into()),
+                        };
+                    }
                     "__thaw_bytes_byte_length"
                     | "__thaw_bytes_read"
                     | "__thaw_bytes_write"
