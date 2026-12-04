@@ -7708,6 +7708,7 @@ struct HostTls {
     heap: crate::heap_limit::State,
     contexts: std::mem::ManuallyDrop<HashMap<u32, crate::vm::VmSlot>>,
     sandboxes: std::mem::ManuallyDrop<HashMap<usize, crate::Obj>>,
+    symbols: HashMap<u64, crate::Obj>,
 }
 
 // SAFETY: the host thread and the coroutine thread strictly alternate (each hands control to the
@@ -7743,6 +7744,7 @@ pub(crate) fn park_host_tls(key: usize) {
         heap: crate::heap_limit::take(),
         contexts: crate::vm::take_contexts(),
         sandboxes: crate::vm::take_sandboxes(),
+        symbols: crate::symbol_table::take_by_id(),
     };
     PARKED.lock().unwrap().push((key, SendHostTls(tls)));
 }
@@ -7782,7 +7784,9 @@ pub(crate) fn adopt_host_tls(key: usize) {
         heap,
         contexts,
         sandboxes,
+        symbols,
     } = tls;
+    crate::symbol_table::restore_by_id(symbols);
     crate::heap_limit::restore(heap);
     // the table it replaces is empty (the other thread parked it), so discarding it runs no code
     crate::vm::restore_contexts(contexts);
