@@ -25,24 +25,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static STALE: AtomicUsize = AtomicUsize::new(0);
 
 /// `reg_idx` of a node that is not in the registry.
-pub(crate) const NONE: usize = usize::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 
 /// The first sweep happens at this many entries.
 const SWEEP_MIN: usize = 1024;
 
 /// A node the registry lists; it keeps its own index in the list.
 pub(crate) trait Node {
-    fn reg_idx(&self) -> &Cell<usize>;
+    fn reg_idx(&self) -> &Cell<u32>;
 }
 
 impl Node for ObjData {
-    fn reg_idx(&self) -> &Cell<usize> {
+    fn reg_idx(&self) -> &Cell<u32> {
         &self.reg_idx
     }
 }
 
 impl Node for Scope {
-    fn reg_idx(&self) -> &Cell<usize> {
+    fn reg_idx(&self) -> &Cell<u32> {
         &self.reg_idx
     }
 }
@@ -90,7 +90,7 @@ impl<T: Node> List<T> {
                 }
             }
         };
-        node.reg_idx().set(idx);
+        node.reg_idx().set(idx as u32);
         self.entries[idx] = Some(Rc::downgrade(node));
         if self.live() >= self.gc_at {
             set_due();
@@ -104,7 +104,7 @@ impl<T: Node> List<T> {
         if idx == NONE {
             return;
         }
-        let Some(slot) = self.entries.get_mut(idx) else {
+        let Some(slot) = self.entries.get_mut(idx as usize) else {
             return;
         };
         if slot
@@ -113,7 +113,7 @@ impl<T: Node> List<T> {
         {
             // Dropping the `Weak` here touches only `node`, which is being dropped anyway.
             *slot = None;
-            self.free.push(idx);
+            self.free.push(idx as usize);
         } else {
             // Dropped on another thread: its entry is in the creating thread's list and goes stale there.
             STALE.fetch_add(1, Ordering::Relaxed);
@@ -302,7 +302,7 @@ pub(crate) fn check_invariants() -> Result<(), String> {
         for (i, w) in r.borrow().entries.iter().enumerate() {
             let Some(w) = w else { continue };
             let o = w.upgrade().ok_or(format!("obj entry {i} is dead"))?;
-            if o.reg_idx.get() != i {
+            if o.reg_idx.get() as usize != i {
                 return Err(format!("obj entry {i} has reg_idx {}", o.reg_idx.get()));
             }
         }
@@ -312,7 +312,7 @@ pub(crate) fn check_invariants() -> Result<(), String> {
         for (i, w) in r.borrow().entries.iter().enumerate() {
             let Some(w) = w else { continue };
             let s = w.upgrade().ok_or(format!("scope entry {i} is dead"))?;
-            if s.reg_idx.get() != i {
+            if s.reg_idx.get() as usize != i {
                 return Err(format!("scope entry {i} has reg_idx {}", s.reg_idx.get()));
             }
         }

@@ -83,6 +83,7 @@ fn describe(kind: &Kind) -> (u64, &str) {
         Kind::ArrayBuffer(_) => (T_OBJECT, "ArrayBuffer"),
         Kind::Typed(_) => (T_OBJECT, "TypedArray"),
         Kind::RawJson(_) => (T_OBJECT, "RawJSON"),
+        Kind::WeakToken(_) | Kind::WeakTarget(_) => (T_OBJECT, "Object"),
     }
 }
 

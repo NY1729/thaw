@@ -89,7 +89,7 @@ pub fn mem_trace_line(label: &str) -> String {
     );
     let (reg_obj, reg_scope) = crate::gc_registry::counts();
     format!(
-        "thaw-js mem-trace {label}: obj live={} total={} scope live={} total={} closure live={} total={} rss_kb={} heap_in_use={} reg_obj={reg_obj} reg_scope={reg_scope}",
+        "thaw-js mem-trace {label}: obj live={} total={} scope live={} total={} closure live={} total={} rss_kb={} heap_in_use={} reg_obj={reg_obj} reg_scope={reg_scope} handles={}",
         o.0 as isize,
         o.1,
         s.0 as isize,
@@ -98,13 +98,57 @@ pub fn mem_trace_line(label: &str) -> String {
         c.1,
         crate::eventloop::process_rss_bytes() / 1024,
         heap_in_use(),
+        crate::host::live_handle_count(),
     )
 }
 
 /// Prints `mem_trace_line(label)` to stderr when `THAW_JS_MEM_TRACE` is set; does nothing otherwise.
+/// With `THAW_JS_HEAP_STATS` set too, the `exit` report adds a census of the live objects (`heap_census`).
 pub fn mem_trace_report(label: &str) {
     if std::env::var_os("THAW_JS_MEM_TRACE").is_some() {
         eprintln!("{}", mem_trace_line(label));
+        if label == "exit" && std::env::var_os("THAW_JS_HEAP_STATS").is_some() {
+            heap_census();
+        }
+    }
+}
+
+/// Live objects grouped by kind and by their first own keys (a stand-in for a shape), top 25 by count.
+fn heap_census() {
+    use std::collections::HashMap;
+    let mut by: HashMap<String, (usize, usize)> = HashMap::new();
+    for o in crate::gc_registry::live_objs() {
+        let kind = match &*o.kind.borrow() {
+            Kind::Plain => "plain",
+            Kind::Array(_) => "array",
+            Kind::Closure { .. } => "closure",
+            Kind::Native(_) => "native",
+            Kind::Map(_) => "map",
+            Kind::Set(_) => "set",
+            Kind::Promise(_) => "promise",
+            Kind::Symbol { .. } => "symbol",
+            _ => "other",
+        };
+        let keys: Vec<String> = o
+            .raw_props
+            .borrow()
+            .iter()
+            .take(4)
+            .map(|p| p.key.to_string())
+            .collect();
+        let e = by
+            .entry(format!("{kind} {{{}}}", keys.join(",")))
+            .or_default();
+        e.0 += 1;
+        e.1 += crate::estimate_bytes(&o);
+    }
+    if let Ok(sig) = std::env::var("THAW_JS_HEAP_REFS") {
+        heap_referrers(&sig);
+    }
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+    for (k, (n, b)) in v.into_iter().take(25) {
+        eprintln!("thaw-js heap-census {n:>8} {b:>10} B  {k}");
     }
 }
 
@@ -344,4 +388,192 @@ pub(crate) fn census_snapshot() -> [usize; 5] {
 #[cfg(test)]
 pub(crate) fn closure_total() -> usize {
     CLOSURE.with(|t| t.total.get())
+}
+
+fn describe(o: &Obj) -> String {
+    let kind = match &*o.kind.borrow() {
+        Kind::Plain => "plain",
+        Kind::Array(_) => "array",
+        Kind::Closure { .. } => "closure",
+        Kind::Native(_) => "native",
+        Kind::Map(_) => "map",
+        Kind::Set(_) => "set",
+        Kind::Promise(_) => "promise",
+        _ => "other",
+    };
+    let keys: Vec<String> = o
+        .raw_props
+        .borrow()
+        .iter()
+        .take(4)
+        .map(|p| p.key.to_string())
+        .collect();
+    format!(
+        "{kind}@{:p} {{{}}} rc={}",
+        Rc::as_ptr(o),
+        keys.join(","),
+        Rc::strong_count(o)
+    )
+}
+
+/// Debug aid: the referrer chain (up to 14 levels, objects and captured scopes) of the first live object whose
+/// description contains `sig`. A node whose strong count exceeds its referrer count is held from outside the
+/// registered graph (a Rust value, a native closure, a root).
+fn heap_referrers(sig: &str) {
+    use crate::gc::{obj_edges, scope_edges, Edge};
+    let (objs, scopes) = crate::gc_registry::snapshot();
+    let objs: Vec<Obj> = objs.into_iter().flatten().collect();
+    let scopes: Vec<Rc<Scope>> = scopes.into_iter().flatten().collect();
+    // node = (is_scope, index)
+    let mut refs: HashMap<usize, Vec<(bool, usize)>> = HashMap::new();
+    let mut add = |from: (bool, usize), e: Edge| match e {
+        Edge::Obj(t) => refs
+            .entry(Rc::as_ptr(t) as *const u8 as usize)
+            .or_default()
+            .push(from),
+        Edge::Scope(t) => refs
+            .entry(Rc::as_ptr(t) as *const u8 as usize)
+            .or_default()
+            .push(from),
+    };
+    for (i, o) in objs.iter().enumerate() {
+        obj_edges(o, &mut |e| add((false, i), e));
+    }
+    for (i, s) in scopes.iter().enumerate() {
+        scope_edges(s, &mut |e| add((true, i), e));
+    }
+    let addr = |n: (bool, usize)| {
+        if n.0 {
+            Rc::as_ptr(&scopes[n.1]) as *const u8 as usize
+        } else {
+            Rc::as_ptr(&objs[n.1]) as *const u8 as usize
+        }
+    };
+    let rc = |n: (bool, usize)| {
+        if n.0 {
+            Rc::strong_count(&scopes[n.1])
+        } else {
+            Rc::strong_count(&objs[n.1])
+        }
+    };
+    let show = |n: (bool, usize)| {
+        if n.0 {
+            let names: Vec<String> = scopes[n.1]
+                .vars
+                .borrow()
+                .list
+                .iter()
+                .take(6)
+                .map(|(k, _)| k.to_string())
+                .collect();
+            format!("scope@{:#x} vars[{}]", addr(n), names.join(","))
+        } else {
+            describe(&objs[n.1])
+        }
+    };
+    let Some(start) = objs.iter().position(|o| describe(o).contains(sig)) else {
+        eprintln!("thaw-js heap-refs: no object matches {sig}");
+        return;
+    };
+    // shortest path from a root (a node held from outside the registered graph) to the target, by BFS over
+    // the forward edges; prints each hop with its root marker
+    let all: Vec<(bool, usize)> = (0..objs.len())
+        .map(|i| (false, i))
+        .chain((0..scopes.len()).map(|i| (true, i)))
+        .collect();
+    let ext = |n: (bool, usize)| {
+        rc(n)
+            .saturating_sub(1)
+            .saturating_sub(refs.get(&addr(n)).map_or(0, Vec::len))
+    };
+    let mut fwd: HashMap<(bool, usize), Vec<(bool, usize)>> = HashMap::new();
+    for (&t, froms) in &refs {
+        let _ = t;
+        let _ = froms;
+    }
+    let by_addr: HashMap<usize, (bool, usize)> = all.iter().map(|&n| (addr(n), n)).collect();
+    for (t, froms) in &refs {
+        if let Some(&tn) = by_addr.get(t) {
+            for &f in froms {
+                fwd.entry(f).or_default().push(tn);
+            }
+        }
+    }
+    let mut prev: HashMap<(bool, usize), Option<(bool, usize)>> = HashMap::new();
+    let mut q = std::collections::VecDeque::new();
+    for &n in &all {
+        if ext(n) > 0 {
+            prev.insert(n, None);
+            q.push_back(n);
+        }
+    }
+    while let Some(n) = q.pop_front() {
+        for &m in fwd.get(&n).map(Vec::as_slice).unwrap_or(&[]) {
+            if let std::collections::hash_map::Entry::Vacant(e) = prev.entry(m) {
+                e.insert(Some(n));
+                q.push_back(m);
+            }
+        }
+    }
+    // histogram of the roots that keep the matching objects alive
+    let mut by_root: HashMap<String, usize> = HashMap::new();
+    let mut deepest = (0usize, (false, start));
+    for (i, o) in objs.iter().enumerate() {
+        if !describe(o).contains(sig) {
+            continue;
+        }
+        let mut n = (false, i);
+        let mut hops = 0;
+        while let Some(Some(p)) = prev.get(&n) {
+            n = *p;
+            hops += 1;
+        }
+        if hops > deepest.0 {
+            deepest = (hops, (false, i));
+        }
+        let key = if prev.contains_key(&(false, i)) {
+            format!(
+                "{} hops={}",
+                show(n).split('@').next().unwrap_or(""),
+                hops.min(1)
+            ) + &format!(
+                " root={}",
+                show(n)
+                    .replace('@', "#")
+                    .split(' ')
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        } else {
+            "UNREACHABLE (garbage the collector skipped)".to_string()
+        };
+        *by_root.entry(key).or_default() += 1;
+    }
+    let mut v: Vec<_> = by_root.into_iter().collect();
+    v.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    for (k, n) in v.into_iter().take(12) {
+        eprintln!("thaw-js heap-refs-roots {n:>6}  {k}");
+    }
+    let target = deepest.1;
+    eprintln!(
+        "thaw-js heap-refs: deepest match is {} hops from its root",
+        deepest.0
+    );
+    if !prev.contains_key(&target) {
+        eprintln!("thaw-js heap-refs: the target is not reachable from any root (a garbage cycle the collector skipped)");
+        return;
+    }
+    let mut path = vec![target];
+    while let Some(Some(p)) = prev.get(path.last().unwrap()) {
+        path.push(*p);
+    }
+    path.reverse();
+    for (d, n) in path.iter().enumerate() {
+        eprintln!(
+            "thaw-js heap-refs {d}: {}  external_rc={}",
+            show(*n),
+            ext(*n)
+        );
+    }
 }
