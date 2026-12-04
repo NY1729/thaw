@@ -390,8 +390,10 @@ pub(crate) const EXTRAS: &str = r#"
     if (out === undefined) throw b64error('The string to be decoded is not correctly encoded.');
     return out;
   };
-  // WeakMap / WeakSet / WeakRef / FinalizationRegistry. ponytail: entries are held strongly (no GC is
-  // observable from a short-lived process); only the key checks and the API surface matter.
+  // WeakMap / WeakSet / WeakRef: entries live in the key (`weak.rs`), so they die with it.
+  // `__store` stays an empty Map/Set only as the brand `util.types` reads.
+  var wkNew = __thaw_wk_new, wkGet = __thaw_wk_get, wkHas = __thaw_wk_has, wkSet = __thaw_wk_set, wkDel = __thaw_wk_del;
+  var wrNew = __thaw_wr_new, wrDeref = __thaw_wr_deref;
   function isObject(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
   var brandOf = __thaw_brand;
   var weakBrand = function (o, b) { return o !== null && typeof o === 'object' && brandOf(o) === b; };
@@ -402,6 +404,7 @@ pub(crate) const EXTRAS: &str = r#"
       if (!(this instanceof C)) throw new TypeError("Constructor " + name + " requires 'new'");
       // the store's kind is the brand `util.types.isWeakMap` / `isWeakSet` read (builtins.rs plain_brand)
       def(this, '__store', isMap ? new Map() : new Set());
+      def(this, '__wk', wkNew());
       if (iterable !== undefined && iterable !== null) {
         var adder = this[isMap ? 'set' : 'add'];
         if (typeof adder !== 'function') throw new TypeError("'" + String(adder) + "' returned for property '" + (isMap ? 'set' : 'add') + "' of object '#<" + name + ">' is not a function");
@@ -420,32 +423,32 @@ pub(crate) const EXTRAS: &str = r#"
     def(C, 'name', name);
     def(P, 'constructor', C);
     if (isMap) {
-      def(P, 'set', function set(k, v) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); this.__store.set(k, v); return this; });
-      def(P, 'get', function get(k) { need(this); return this.__store.get(k); });
+      def(P, 'set', function set(k, v) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); wkSet(this.__wk, k, v); return this; });
+      def(P, 'get', function get(k) { need(this); return wkGet(this.__wk, k); });
       var up = {
         getOrInsert(k, v) {
           if (!weakBrand(this, 'WeakMap') || !canBeHeldWeakly(k)) throw new TypeError(weakBrand(this, 'WeakMap') ? bad : 'Method WeakMap.prototype.getOrInsert called on incompatible receiver');
-          if (this.__store.has(k)) return this.__store.get(k);
-          this.__store.set(k, v);
+          if (wkHas(this.__wk, k)) return wkGet(this.__wk, k);
+          wkSet(this.__wk, k, v);
           return v;
         },
         getOrInsertComputed(k, f) {
           if (!weakBrand(this, 'WeakMap')) throw new TypeError('Method WeakMap.prototype.getOrInsertComputed called on incompatible receiver');
           if (!canBeHeldWeakly(k)) throw new TypeError(bad);
           if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function');
-          if (this.__store.has(k)) return this.__store.get(k);
+          if (wkHas(this.__wk, k)) return wkGet(this.__wk, k);
           var v = f(k);
-          this.__store.set(k, v);
+          wkSet(this.__wk, k, v);
           return v;
         },
       };
       def(P, 'getOrInsert', up.getOrInsert);
       def(P, 'getOrInsertComputed', up.getOrInsertComputed);
     } else {
-      def(P, 'add', function add(k) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); this.__store.add(k); return this; });
+      def(P, 'add', function add(k) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); wkSet(this.__wk, k, true); return this; });
     }
-    def(P, 'has', function has(k) { need(this); return this.__store.has(k); });
-    def(P, 'delete', function (k) { need(this); return this.__store['delete'](k); });
+    def(P, 'has', function has(k) { need(this); return wkHas(this.__wk, k); });
+    def(P, 'delete', function (k) { need(this); return wkDel(this.__wk, k); });
     def(P, Symbol.toStringTag, name);
     return C;
   }
@@ -454,36 +457,36 @@ pub(crate) const EXTRAS: &str = r#"
   WeakRef = function WeakRef(target) {
     if (!(this instanceof WeakRef)) throw new TypeError("Constructor WeakRef requires 'new'");
     if (!canBeHeldWeakly(target)) throw new TypeError('WeakRef: invalid target');
-    def(this, '__target', target);
+    def(this, '__target', wrNew(target));
   };
   def(WeakRef.prototype, 'deref', function deref() {
     if (!weakBrand(this, 'WeakRef')) throw new TypeError('Method WeakRef.prototype.deref called on incompatible receiver ' + String(this));
-    return this.__target;
+    return wrDeref(this.__target);
   });
   def(WeakRef.prototype, 'constructor', WeakRef);
   def(WeakRef.prototype, Symbol.toStringTag, 'WeakRef');
   FinalizationRegistry = function FinalizationRegistry(cleanup) {
     if (!(this instanceof FinalizationRegistry)) throw new TypeError("Constructor FinalizationRegistry requires 'new'");
     if (typeof cleanup !== 'function') throw new TypeError('FinalizationRegistry: cleanup must be callable');
-    frCells.set(this, []);
+    wkSet(frTok, this, []);
   };
-  // the cells of each registry (no GC runs, so a cleanup callback is never called)
-  var frCells = new Map();
-  function frNeed(o, m) { if (o === null || typeof o !== 'object' || !frCells.has(o)) throw new TypeError('Method FinalizationRegistry.prototype.' + m + ' called on incompatible receiver ' + String(o)); }
+  // the unregister tokens of each registry (a cleanup callback is never called); kept in the registry's weak table, no own property
+  var frTok = wkNew();
+  function frNeed(o, m) { if (o === null || typeof o !== 'object' || !wkHas(frTok, o)) throw new TypeError('Method FinalizationRegistry.prototype.' + m + ' called on incompatible receiver ' + String(o)); }
   def(FinalizationRegistry.prototype, 'register', function register(target, heldValue, unregisterToken) {
     frNeed(this, 'register');
     if (!canBeHeldWeakly(target)) throw new TypeError('FinalizationRegistry.prototype.register: invalid target');
     if (Object.is(target, heldValue)) throw new TypeError('FinalizationRegistry.prototype.register: target and holdings must not be same');
     if (!canBeHeldWeakly(unregisterToken)) {
       if (unregisterToken !== undefined) throw new TypeError('FinalizationRegistry.prototype.register: invalid unregister token');
-    } else frCells.get(this).push(unregisterToken);
+    } else wkGet(frTok, this).push(unregisterToken);
   });
   def(FinalizationRegistry.prototype, 'unregister', function unregister(unregisterToken) {
     frNeed(this, 'unregister');
     if (!canBeHeldWeakly(unregisterToken)) throw new TypeError('Invalid unregisterToken (' + String(unregisterToken) + ')');
-    var cells = frCells.get(this), n = cells.length;
-    frCells.set(this, cells.filter(function (t) { return t !== unregisterToken; }));
-    return frCells.get(this).length !== n;
+    var cells = wkGet(frTok, this), n = cells.length;
+    for (var i = cells.length - 1; i >= 0; i--) if (cells[i] === unregisterToken) cells.splice(i, 1);
+    return cells.length !== n;
   });
   def(FinalizationRegistry.prototype, 'constructor', FinalizationRegistry);
   def(FinalizationRegistry.prototype, Symbol.toStringTag, 'FinalizationRegistry');
@@ -1792,34 +1795,52 @@ pub(crate) const EXTRAS_LATE: &str = r#"
   };
 
   // ----- Atomics. A SharedArrayBuffer goes to the natives (`__thaw_atomic`, `__thaw_atomics_wait/notify`, atomics.rs):
-  // real atomic ops on the shared block, with waiters parked across threads. Any other buffer is one agent, so the
-  // plain read-modify-write below is already atomic. ponytail: ledgered, not implemented: Atomics on BigInt64Array /
-  // BigUint64Array (intTA refuses them with a TypeError; Node accepts BigInt operands). Upgrade: widen atomics.rs to
-  // 64-bit elements (AtomicU64, 8-byte alignment) and accept BigInt values here. -----
+  // real atomic ops on the shared block (8-, 16-, 32- and 64-bit elements), with waiters parked across threads. Any other
+  // buffer is one agent, so the plain read-modify-write below is already atomic. The argument checks follow the spec's
+  // order: ValidateIntegerTypedArray (the length is read here), ValidateAtomicAccess (ToIndex, RangeError past the length),
+  // the value conversion, then a revalidation (a buffer detached by a conversion is a TypeError) before the memory access. -----
   var Atomics = {};
-  function intTA(ta, op) {
-    if (!(ta instanceof Int8Array || ta instanceof Uint8Array || ta instanceof Int16Array ||
-          ta instanceof Uint16Array || ta instanceof Int32Array || ta instanceof Uint32Array)) {
-      throw new TypeError('Atomics.' + op + ' requires an integer typed array');
-    }
-    return ta;
+  var taTagGet = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), Symbol.toStringTag).get;
+  var taLenGet = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), 'length').get;
+  var taBufGet = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), 'buffer').get;
+  var abDetGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get;
+  var abImmGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'immutable').get;
+  var INT_KINDS = { Int8Array: 1, Uint8Array: 1, Int16Array: 1, Uint16Array: 1, Int32Array: 1, Uint32Array: 1, BigInt64Array: 1, BigUint64Array: 1 };
+  function isShared(ta) { return taBufGet.call(ta) instanceof SharedArrayBuffer; }
+  function isBig(ta) { var k = taTagGet.call(ta); return k === 'BigInt64Array' || k === 'BigUint64Array'; }
+  function taDetached(ta) { var b = taBufGet.call(ta); return !(b instanceof SharedArrayBuffer) && abDetGet.call(b); }
+  // ValidateIntegerTypedArray; `waitable`: Int32Array / BigInt64Array only; `write`: not over an immutable buffer
+  function intTA(ta, op, waitable, write) {
+    var kind = taTagGet.call(ta);
+    if (kind === undefined || INT_KINDS[kind] !== 1) throw new TypeError('Atomics.' + op + ' requires an integer typed array');
+    if (waitable && kind !== 'Int32Array' && kind !== 'BigInt64Array') throw new TypeError('Atomics.' + op + ' requires an Int32Array or BigInt64Array');
+    if (taDetached(ta)) throw new TypeError('Atomics.' + op + ' cannot operate on a detached ArrayBuffer');
+    if (write) { var b = taBufGet.call(ta); if (!(b instanceof SharedArrayBuffer) && abImmGet.call(b)) throw new TypeError('Atomics.' + op + ' cannot write to an immutable ArrayBuffer'); }
+    return taLenGet.call(ta);
   }
-  function isShared(ta) { return ta.buffer instanceof SharedArrayBuffer; }
-  function atomicIndex(ta, i) {
-    var n = Math.trunc(Number(i)) || 0;
-    if (n < 0 || n >= ta.length) throw new RangeError('Invalid atomic access index');
+  function toIntOrInf(v) { var n = +v; return n !== n ? 0 : Math.trunc(n) + 0; }
+  // ValidateAtomicAccess: ToIndex(requestIndex), then a RangeError when it is not an element of the array (`length`
+  // was read before the coercion)
+  function atomicIndex(length, i) {
+    var n = i === undefined ? 0 : toIntOrInf(i);
+    if (n < 0 || n > 9007199254740991) throw new RangeError('Invalid atomic access index');
+    if (n >= length) throw new RangeError('Invalid atomic access index');
     return n;
   }
-  function toInt(v) { return Math.trunc(Number(v)) || 0; }
+  // the converted operand: ToBigInt for a BigInt64Array / BigUint64Array, else ToIntegerOrInfinity
+  function operand(ta, v) { return isBig(ta) ? __thaw_to_bigint(v) : toIntOrInf(v); }
+  function revalidate(ta, op) { if (taDetached(ta)) throw new TypeError('Atomics.' + op + ' cannot operate on a detached ArrayBuffer'); }
   // the element-typed value of `v` (wraps like a store), so compareExchange compares what memory would hold
   function elementOf(ta, v) { var t = new ta.constructor(1); t[0] = v; return t[0]; }
   function rmw(name, combine) {
     def(Atomics, name, function (ta, i, v) {
-      intTA(ta, name);
-      var k = atomicIndex(ta, i);
-      if (isShared(ta)) return __thaw_atomic(name, ta, k, toInt(v), 0);
+      var length = intTA(ta, name, false, true);
+      var k = atomicIndex(length, i);
+      var n = operand(ta, v);
+      revalidate(ta, name);
+      if (isShared(ta)) return __thaw_atomic(name, ta, k, n, 0);
       var old = ta[k];
-      ta[k] = combine(old, toInt(v));
+      ta[k] = combine(old, isBig(ta) ? n : elementOf(ta, n));
       return old;
     });
   }
@@ -1830,35 +1851,41 @@ pub(crate) const EXTRAS_LATE: &str = r#"
   rmw('xor', function (a, b) { return a ^ b; });
   rmw('exchange', function (a, b) { return b; });
   def(Atomics, 'load', function (ta, i) {
-    intTA(ta, 'load');
-    var k = atomicIndex(ta, i);
+    var length = intTA(ta, 'load', false, false);
+    var k = atomicIndex(length, i);
+    revalidate(ta, 'load');
     if (isShared(ta)) return __thaw_atomic('load', ta, k, 0, 0);
     return ta[k];
   });
   def(Atomics, 'store', function (ta, i, v) {
-    intTA(ta, 'store');
-    var k = atomicIndex(ta, i), n = toInt(v);
+    var length = intTA(ta, 'store', false, true);
+    var k = atomicIndex(length, i), n = operand(ta, v);
+    revalidate(ta, 'store');
     if (isShared(ta)) __thaw_atomic('store', ta, k, n, 0);
     else ta[k] = n;
     return n;
   });
   def(Atomics, 'compareExchange', function (ta, i, expected, replacement) {
-    intTA(ta, 'compareExchange');
-    var k = atomicIndex(ta, i);
-    if (isShared(ta)) return __thaw_atomic('compareExchange', ta, k, toInt(expected), toInt(replacement));
+    var length = intTA(ta, 'compareExchange', false, true);
+    var k = atomicIndex(length, i), e = operand(ta, expected), r = operand(ta, replacement);
+    revalidate(ta, 'compareExchange');
+    if (isShared(ta)) return __thaw_atomic('compareExchange', ta, k, e, r);
     var old = ta[k];
-    if (old === elementOf(ta, toInt(expected))) ta[k] = toInt(replacement);
+    if (old === elementOf(ta, e)) ta[k] = r;
     return old;
   });
-  def(Atomics, 'isLockFree', function (n) { n = toInt(n); return n === 1 || n === 2 || n === 4 || n === 8; });
+  def(Atomics, 'isLockFree', function (n) { n = toIntOrInf(n); return n === 1 || n === 2 || n === 4 || n === 8; });
+  // the timeout of wait / waitAsync: ToNumber, NaN is +Infinity, a negative is 0
+  function timeoutMs(timeout) {
+    var ms = timeout === undefined ? Infinity : +timeout;
+    return ms !== ms ? Infinity : Math.max(ms, 0);
+  }
   def(Atomics, 'wait', function (ta, i, v, timeout) {
-    if (!(ta instanceof Int32Array) || !isShared(ta)) {
-      throw new TypeError('Atomics.wait requires a shared Int32Array');
-    }
-    var k = atomicIndex(ta, i);
-    var ms = timeout === undefined ? Infinity : Number(timeout);
-    if (ms !== ms) ms = Infinity;
-    return __thaw_atomics_wait(ta, k, toInt(v), ms);
+    var length = intTA(ta, 'wait', true, false);
+    if (!isShared(ta)) throw new TypeError('Atomics.wait requires a shared typed array');
+    var k = atomicIndex(length, i), n = operand(ta, v);
+    var ms = timeoutMs(timeout);
+    return __thaw_atomics_wait(ta, k, n, ms);
   });
   // Object.assign by the spec steps: ToObject target, [[OwnPropertyKeys]] / [[GetOwnProperty]] of every non-nullish source
   // (proxy traps observed), Get, and a Set that throws when it fails (prelude assignments are silent, so Reflect.set).
@@ -1890,7 +1917,6 @@ pub(crate) const EXTRAS_LATE: &str = r#"
   });
   // waitAsync: a queued waiter's promise settles from the loop (`__thaw_waitasync_dispatch`, fed by atomics.rs
   // poll_async), and a finite timeout is an unref'd timer, so a pending waitAsync alone keeps nothing alive (Node 22).
-  // ponytail: Int32Array only; BigInt64Array waiters (Node accepts them) need 64-bit atomics in atomics.rs. Upgrade: AtomicU64.
   var waitAsyncPending = {};
   globalThis.__thaw_waitasync_dispatch = function (json) {
     var ids = JSON.parse(json);
@@ -1903,12 +1929,10 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     }
   };
   def(Atomics, 'waitAsync', function waitAsync(ta, i, v, timeout) {
-    if (!(ta instanceof Int32Array) || !isShared(ta)) {
-      throw new TypeError('Atomics.waitAsync requires a shared Int32Array');
-    }
-    var k = atomicIndex(ta, i), n = toInt(v);
-    var ms = timeout === undefined ? Infinity : Number(timeout);
-    if (ms !== ms) ms = Infinity;
+    var length = intTA(ta, 'waitAsync', true, false);
+    if (!isShared(ta)) throw new TypeError('Atomics.waitAsync requires a shared typed array');
+    var k = atomicIndex(length, i), n = operand(ta, v);
+    var ms = timeoutMs(timeout);
     var r = __thaw_atomics_wait_async(ta, k, n, ms <= 0);
     if (typeof r === 'string') return { async: false, value: r };
     var entry = { timer: null, resolve: null };
@@ -1927,9 +1951,9 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     return { async: true, value: promise };
   });
   def(Atomics, 'notify', function (ta, i, count) {
-    if (!(ta instanceof Int32Array) && !(typeof BigInt64Array === 'function' && ta instanceof BigInt64Array)) throw new TypeError('Atomics.notify requires an Int32Array or BigInt64Array');
-    var k = atomicIndex(ta, i);
-    var c = count === undefined ? Infinity : toInt(count);
+    var length = intTA(ta, 'notify', true, false);
+    var k = atomicIndex(length, i);
+    var c = count === undefined ? Infinity : Math.max(toIntOrInf(count), 0);
     if (!isShared(ta)) return 0;
     return __thaw_atomics_notify(ta, k, c);
   });

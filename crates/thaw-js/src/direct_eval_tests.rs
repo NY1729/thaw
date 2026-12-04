@@ -65,10 +65,6 @@ const ERRORS_GAPS: &[Gap] = &[
         "SyntaxError: Unexpected end of input",
         "parser message text",
     ),
-    Divergence(
-        "SyntaxError: Identifier 'a' has already been declared",
-        "a duplicate let is not an early error in script code (SWC parse_script)",
-    ),
     Message("SyntaxError: Unexpected number", "parser message text"),
     Message("SyntaxError: Unexpected token '}'", "parser message text"),
     Message(

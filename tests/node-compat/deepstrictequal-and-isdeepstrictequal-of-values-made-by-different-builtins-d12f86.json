@@ -1,0 +1,5 @@
+{
+  "name": "deepStrictEqual and isDeepStrictEqual of values made by different builtins",
+  "expect": "matched",
+  "source": "import * as qs from 'node:querystring'; import * as path from 'node:path'; import * as util from 'node:util'; import assert from 'node:assert'; function main(): void { const a: any = qs.parse('a=1&a=2').a; assert.deepStrictEqual(a, ['1', '2']); assert.deepStrictEqual(path.parse('/a/b.c'), { root: '/', dir: '/a', base: 'b.c', ext: '.c', name: 'b' }); console.log(JSON.stringify([util.isDeepStrictEqual(a, ['1', '2']), util.isDeepStrictEqual(a, qs.parse('a=1&a=2').a), util.isDeepStrictEqual(path.parse('/x.y'), { root: '/', dir: '/', base: 'x.y', ext: '.y', name: 'x' })])); }"
+}

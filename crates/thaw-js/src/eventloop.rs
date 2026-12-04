@@ -176,7 +176,10 @@ pub(crate) struct Rt {
     pub(crate) args_iter: Option<(Rc<str>, Value)>,
     /// Bound function (by address) -> its target, for `instanceof` (OrdinaryHasInstance unwraps a bound function).
     /// Entries whose bound function died are dropped when the map doubles.
-    pub(crate) bound_targets: crate::FxMap<usize, (std::rc::Weak<crate::ObjData>, Value)>,
+    /// Bound function -> the token under which its `[target, this, ...args]` array sits in its `weak` table
+    /// (`weak.rs`); no value is held here, so a bound function stays collectible.
+    pub(crate) bound_targets:
+        crate::FxMap<usize, (std::rc::Weak<crate::ObjData>, Rc<crate::weak::WkTok>)>,
     pub(crate) bound_sweep_at: usize,
     pub(crate) pending_nt: Option<Value>,
     /// Count of `super(...)` calls made so far: a derived constructor that returns without raising it never called super.
@@ -217,18 +220,19 @@ pub(crate) struct Rt {
 }
 
 impl Rt {
-    pub(crate) fn note_bound(&mut self, bound: &Obj, target: Value) {
+    pub(crate) fn note_bound(&mut self, bound: &Obj, tok: Rc<crate::weak::WkTok>) {
         if self.bound_targets.len() >= self.bound_sweep_at.max(256) {
             self.bound_targets.retain(|_, (w, _)| w.strong_count() > 0);
             self.bound_sweep_at = self.bound_targets.len() * 2;
         }
         self.bound_targets
-            .insert(Rc::as_ptr(bound) as usize, (Rc::downgrade(bound), target));
+            .insert(Rc::as_ptr(bound) as usize, (Rc::downgrade(bound), tok));
     }
 
     pub(crate) fn bound_target(&self, f: &Obj) -> Option<Value> {
-        let (w, t) = self.bound_targets.get(&(Rc::as_ptr(f) as usize))?;
-        w.upgrade().filter(|o| Rc::ptr_eq(o, f)).map(|_| t.clone())
+        let (w, tok) = self.bound_targets.get(&(Rc::as_ptr(f) as usize))?;
+        w.upgrade().filter(|o| Rc::ptr_eq(o, f))?;
+        crate::weak::bound_parts(f, tok).map(|mut p| p.swap_remove(0))
     }
 
     /// The intrinsic prototypes and host objects this realm's loop holds (teardown roots, lib.rs).
@@ -1334,6 +1338,41 @@ impl Interp {
         self.add_timer(&[f, Value::Number(0.0)], false).map(|_| ())
     }
 
+    /// `setImmediate(cb, ...args)`.
+    fn add_immediate(&mut self, a: &[Value]) -> R<Value> {
+        let cb = arg(a, 0);
+        self.need_callback(&cb)?;
+        let id = next_timer_id();
+        let obj = new_obj(self.rt.immediate_proto.clone(), Kind::Plain);
+        put_hidden(&obj, "@@tid", Value::Number(id as f64));
+        let argv = if a.len() > 1 {
+            self.array(a[1..].to_vec())
+        } else {
+            Value::Undefined
+        };
+        put(&obj, "_idleNext", Value::Null);
+        put(&obj, "_idlePrev", Value::Null);
+        put(&obj, "_onImmediate", cb.clone());
+        put(&obj, "_argv", argv);
+        put(&obj, "_destroyed", Value::Bool(false));
+        let async_id = self.hook_init("Immediate", &Value::Object(obj.clone()))?;
+        self.rt.immediates.push(Imm {
+            id,
+            cb,
+            args: a.get(1..).unwrap_or(&[]).to_vec(),
+            obj: obj.clone(),
+            refd: true,
+            frame: self.rt.actx.clone(),
+            async_id,
+        });
+        Ok(Value::Object(obj))
+    }
+
+    /// Run `f` in the next immediate round (no timer delay: the loop does not sleep first).
+    pub(crate) fn defer_immediate(&mut self, f: Value) -> R<()> {
+        self.add_immediate(&[f]).map(|_| ())
+    }
+
     fn add_timer(&mut self, args: &[Value], repeat: bool) -> R<Value> {
         self.schedule_timer(args, repeat, true)
     }
@@ -2362,34 +2401,7 @@ impl Interp {
             });
             g.declare(name, f, true);
         }
-        let f = self.native(|it, _, a| {
-            let cb = arg(a, 0);
-            it.need_callback(&cb)?;
-            let id = next_timer_id();
-            let obj = new_obj(it.rt.immediate_proto.clone(), Kind::Plain);
-            put_hidden(&obj, "@@tid", Value::Number(id as f64));
-            let argv = if a.len() > 1 {
-                it.array(a[1..].to_vec())
-            } else {
-                Value::Undefined
-            };
-            put(&obj, "_idleNext", Value::Null);
-            put(&obj, "_idlePrev", Value::Null);
-            put(&obj, "_onImmediate", cb.clone());
-            put(&obj, "_argv", argv);
-            put(&obj, "_destroyed", Value::Bool(false));
-            let async_id = it.hook_init("Immediate", &Value::Object(obj.clone()))?;
-            it.rt.immediates.push(Imm {
-                id,
-                cb,
-                args: a.get(1..).unwrap_or(&[]).to_vec(),
-                obj: obj.clone(),
-                refd: true,
-                frame: it.rt.actx.clone(),
-                async_id,
-            });
-            Ok(Value::Object(obj))
-        });
+        let f = self.native(|it, _, a| it.add_immediate(a));
         g.declare("setImmediate", f, true);
         // Internal timer for async_hooks' deferred destroy: never reported to a hook.
         let f = self.native(|it, _, a| it.schedule_timer(a, false, false));
