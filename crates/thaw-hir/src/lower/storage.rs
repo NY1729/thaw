@@ -124,10 +124,16 @@ impl StoragePlan {
             js_function_sources,
         } = connect(&mut graph);
         let mut pending: Vec<_> = graph.seeds.iter().copied().collect();
+        let native_bindings = std::mem::take(&mut graph.native_bindings);
         let mut dynamic = graph.seeds;
         while let Some(node) = pending.pop() {
             if let Some(neighbors) = graph.edges.get(&node) {
                 for &neighbor in neighbors {
+                    // A closure that turns dynamic does not drag a native-class binding along: the
+                    // closure keeps capturing the one native record instead of a `Json` snapshot of it.
+                    if graph.captures.contains(&(node, neighbor)) && native_bindings.contains(&neighbor) {
+                        continue;
+                    }
                     if dynamic.insert(neighbor) {
                         pending.push(neighbor);
                     }
@@ -296,6 +302,8 @@ struct StorageCall {
     arguments: Vec<(Span, bool)>,
     result: Span,
     source_function: Option<(u32, u32)>,
+    /// A method call on a native record: its result is the record's own, never a stored callback's result.
+    native_receiver: bool,
 }
 type StorageAlias = (Span, Vec<Symbol>, Box<TsType>);
 
@@ -311,6 +319,11 @@ struct StorageGraph {
     source_functions: HashMap<(u32, u32), (u32, u32)>,
     /// Bindings of body-less (ambient/extern) function declarations: their types are fixed by the declaration.
     extern_function_bindings: HashSet<(u32, u32)>,
+    /// Body-less functions declared to return an interface/class type (`createServer(): Server`).
+    extern_object_functions: HashSet<Symbol>,
+    /// Bindings initialised from such a call: they hold a native record, so a capturing closure turning
+    /// dynamic must not turn them into a `Json` snapshot.
+    native_bindings: HashSet<(u32, u32)>,
     source_methods: HashMap<(u32, u32, Symbol, bool), (u32, u32)>,
     source_parents: HashMap<(u32, u32), (u32, u32)>,
     source_constructors: HashMap<(u32, u32), (u32, u32)>,
@@ -410,6 +423,22 @@ impl StorageGraph {
             }
             _ => None,
         }
+    }
+
+    /// `server`, `server.listening`, `server.address().port`: a chain of reads and calls on a native binding.
+    fn rooted_in_native_binding(&self, expression: &Expr) -> bool {
+        match expression {
+            Expr::Member(member) => self.rooted_in_native_binding(&member.obj),
+            Expr::Call(call) => matches!(&call.callee, Callee::Expr(callee) if self.rooted_in_native_binding(callee)),
+            Expr::TsNonNull(inner) => self.rooted_in_native_binding(&inner.expr),
+            Expr::Paren(inner) => self.rooted_in_native_binding(&inner.expr),
+            other => self.is_native_binding(other),
+        }
+    }
+
+    fn is_native_binding(&self, expression: &Expr) -> bool {
+        matches!(expression, Expr::Ident(name)
+            if self.lookup(name.sym.as_ref()).is_some_and(|(binding, _)| self.native_bindings.contains(&storage_key(binding))))
     }
 
     fn source_annotation(&self, expression: &Expr) -> Option<Box<TsType>> {
@@ -657,7 +686,7 @@ impl StorageGraph {
                         if let Some(callable) = self.callables.get(&node) {
                             connected_calls.insert(index);
                             let call = &self.calls[index];
-                            links.push((storage_key(call.result), callable.result));
+                            if !call.native_receiver { links.push((storage_key(call.result), callable.result)); }
                             let mut spread_seen = false;
                             for (position, &(actual, spread)) in call.arguments.iter().enumerate() {
                                 if spread || spread_seen {
@@ -701,7 +730,7 @@ impl StorageGraph {
                     }
                     if let Some(callable) = self.callables.get(&node) {
                         if connected.insert((index, node)) {
-                            links.push((storage_key(call.result), callable.result));
+                            if !call.native_receiver { links.push((storage_key(call.result), callable.result)); }
                             let mut spread_seen = false;
                             for (position, &(actual, spread)) in call.arguments.iter().enumerate() {
                                 if spread || spread_seen {
@@ -930,7 +959,19 @@ impl StorageGraph {
             }
             Decl::Fn(function) => {
                 self.bind(&function.ident);
-                if function.function.body.is_none() { self.extern_function_bindings.insert(storage_key(function.ident.span)); }
+                if function.function.body.is_none() {
+                    self.extern_function_bindings.insert(storage_key(function.ident.span));
+                    let returns_object = function.function.return_type.as_ref().is_some_and(|annotation| {
+                        // An interface return arrives either as a named reference or already expanded.
+                        match self.resolve_annotation(&annotation.type_ann).as_ref() {
+                            TsType::TsTypeLit(_) => true,
+                            TsType::TsTypeRef(reference) => matches!(&reference.type_name, swc_ecma_ast::TsEntityName::Ident(name)
+                                if !matches!(name.sym.as_ref(), "Promise" | "Array" | "ReadonlyArray" | "Record" | "Map" | "Set" | "Json")),
+                            _ => false,
+                        }
+                    });
+                    if returns_object { self.extern_object_functions.insert(function.ident.sym.to_string()); }
+                }
                 if function.function.body.is_some()
                     || ordinary_js_typed_symbol(function.ident.sym.as_ref()).is_some()
                         && function.function.type_params.as_ref().is_none_or(|params| params.params.is_empty())
@@ -1151,6 +1192,16 @@ impl Visit for StorageGraph {
             if let (Pat::Ident(binding), true) = (&declaration.name, self.is_uninit_sink(init)) {
                 self.sink_slots.insert(storage_key(binding.id.span));
                 self.sink_slots.insert(storage_key(binding.span()));
+            }
+            if let (Pat::Ident(binding), Expr::Call(call)) = (&declaration.name, init.as_ref()) {
+                if let Callee::Expr(callee) = &call.callee {
+                    let native = match callee.as_ref() {
+                        Expr::Ident(name) => self.extern_object_functions.contains(name.sym.as_ref())
+                            && self.lookup(name.sym.as_ref()).is_some_and(|(function, _)| self.extern_function_bindings.contains(&storage_key(function))),
+                        _ => false,
+                    };
+                    if native { self.native_bindings.insert(storage_key(binding.id.span)); }
+                }
             }
             if let Expr::Call(call) = init.as_ref() {
                 self.call_result_bindings
@@ -1379,7 +1430,8 @@ impl Visit for StorageGraph {
                     self.calls.push(StorageCall { callee: callee.span(),
                         arguments: call.args.iter().enumerate().filter(|(index, arg)| !self.array_from_length_source(callee.as_ref(), *index, arg))
                             .map(|(_, arg)| (arg.expr.span(), arg.spread.is_some())).collect(), result: span,
-                        source_function: self.source_callable(callee) });
+                        source_function: self.source_callable(callee),
+                        native_receiver: matches!(callee.as_ref(), Expr::Member(member) if self.is_native_binding(&member.obj)) });
                     if let Expr::Ident(name) = callee.as_ref() {
                         // (thaw-js copies plain data at the call, so its arguments need no live dynamic storage.)
                         if dynamic_symbol(name.sym.as_ref()).is_some_and(|(backend, _)| !matches!(backend, DynamicBackend::Jit | DynamicBackend::ThawJs)) {
@@ -1423,6 +1475,10 @@ impl Visit for StorageGraph {
                                 let is_fn = matches!(argument.expr.as_ref(), Expr::Arrow(_) | Expr::Fn(_));
                                 if is_fn && (array_from || (pure_method && callback_only_reads_params(&argument.expr))) { continue; }
                                 if self.array_from_length_source(callee.as_ref(), index, argument) { continue; }
+                                // `console.log(server.listening)` neither stores nor calls its argument: reading a
+                                // native record must not relate it to the callables reachable from it.
+                                if matches!(member.obj.as_ref(), Expr::Ident(object) if object.sym == "console" && self.lookup("console").is_none())
+                                    && self.rooted_in_native_binding(&argument.expr) { continue; }
                                 self.contain(member.obj.span(), argument.expr.span());
                             }
                         }
@@ -1432,7 +1488,7 @@ impl Visit for StorageGraph {
             Expr::New(new) => {
                 self.link(span, new.callee.span());
                 self.calls.push(StorageCall { callee: new.callee.span(),
-                    arguments: new.args.iter().flatten().map(|argument| (argument.expr.span(), argument.spread.is_some())).collect(), result: span, source_function: self.source_constructor(&new.callee) });
+                    arguments: new.args.iter().flatten().map(|argument| (argument.expr.span(), argument.spread.is_some())).collect(), result: span, source_function: self.source_constructor(&new.callee), native_receiver: false });
                 if matches!(new.callee.as_ref(), Expr::Ident(name)
                     if matches!(name.sym.as_ref(), "Proxy" | "Function") && self.lookup(name.sym.as_ref()).is_none()) {
                     self.expose(span);
@@ -1448,7 +1504,7 @@ impl Visit for StorageGraph {
                 swc_ecma_ast::OptChainBase::Member(member) => self.link(span, member.span),
                 swc_ecma_ast::OptChainBase::Call(call) => {
                     self.calls.push(StorageCall { callee: call.callee.span(),
-                        arguments: call.args.iter().map(|argument| (argument.expr.span(), argument.spread.is_some())).collect(), result: span, source_function: None });
+                        arguments: call.args.iter().map(|argument| (argument.expr.span(), argument.spread.is_some())).collect(), result: span, source_function: None, native_receiver: false });
                 }
             },
             Expr::Cond(conditional) => {
