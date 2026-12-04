@@ -100,6 +100,7 @@ mod sysio;
 mod temporal;
 mod tls;
 mod typed;
+mod weak;
 pub(crate) use typed::TypedKey;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -367,6 +368,8 @@ pub struct ObjData {
     /// and never cleared (`is_exotic`); an ordinary array keeps `length` = dense slots and the cell empty. One
     /// pointer wide, so an ordinary object's record does not grow past one word for this.
     sparse: OnceCell<Box<RefCell<SparseArr>>>,
+    /// Weak-collection entries keyed by this object (`weak.rs`): value per WeakMap token, owned by the key.
+    weak: weak::WeakTable,
     /// Bytes this object has charged to the heap limit (`heap_limit`); credited back when it drops.
     charged: Cell<usize>,
     /// Created as a closure (`Kind::Closure`), so `mem_trace` counts it as one (kind may change later).
@@ -688,6 +691,10 @@ enum Kind {
     Wrapper(Value),
     /// `JSON.rawJSON(text)`: serializes as `text` verbatim.
     RawJson(Rc<str>),
+    /// Identity of one WeakMap/WeakSet (`weak.rs`).
+    WeakToken(Rc<weak::WkTok>),
+    /// A WeakRef's target (`weak.rs`).
+    WeakTarget(std::rc::Weak<ObjData>),
 }
 
 type NativeFn = Rc<dyn Fn(&mut Interp, &Value, &[Value]) -> R<Value>>;
@@ -1638,6 +1645,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         len_ro: Cell::new(false),
         ext: Cell::new(0),
         sparse: OnceCell::new(),
+        weak: OnceCell::new(),
         charged: Cell::new(0),
         closure_counted,
         reg_idx: Cell::new(gc_registry::NONE),
@@ -2990,6 +2998,8 @@ impl Interp {
                     | Kind::Generator(_)
                     | Kind::Proxy(_)
                     | Kind::RawJson(_)
+                    | Kind::WeakToken(_)
+                    | Kind::WeakTarget(_)
                     | Kind::Symbol { .. } => K::Plain,
                     Kind::Promise(_) => K::Prom,
                     Kind::Wrapper(p) => K::Bytes(match p {
@@ -8679,6 +8689,8 @@ mod text_codec_native_tests;
 mod timers_shape_tests;
 #[cfg(test)]
 mod twin_audit_gap_tests;
+#[cfg(test)]
+mod weak_tests;
 #[cfg(test)]
 mod websocket_tests;
 

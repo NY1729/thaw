@@ -43,13 +43,14 @@ fn value_edge<'a>(buf: &mut Vec<Edge<'a>>, v: &'a Value) {
 /// is borrowed, a shared proxy, or a kind whose edges are not enumerated yet): then `f` was not called at all.
 pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
     // Read `raw_props`, never `props()`: materialising a lazy `prototype` is a mutation.
-    let (Ok(props), Ok(proto), Ok(kind), Ok(sparse)) = (
+    let (Ok(props), Ok(proto), Ok(kind), Ok(sparse), Ok(weak)) = (
         o.raw_props.try_borrow(),
         o.proto.try_borrow(),
         o.kind.try_borrow(),
         o.sparse
             .get()
             .map_or(Ok(None), |c| c.try_borrow().map(Some)),
+        o.weak.get().map_or(Ok(None), |c| c.try_borrow().map(Some)),
     ) else {
         return false;
     };
@@ -98,6 +99,13 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
     if let Some(p) = proto.as_ref() {
         buf.push(Edge::Obj(p));
     }
+    // Weak-collection values owned by this key (`weak.rs`): one clone each, so a value that refers back to its key
+    // is a plain cycle.
+    if let Some(t) = weak.as_ref() {
+        for (_, v) in t.iter() {
+            value_edge(&mut buf, v);
+        }
+    }
     // Every variant is named (no `_ =>`): a new `Kind` must be classified here.
     match &*kind {
         // Strong captures inside a native closure are not visible here; they count as external.
@@ -106,7 +114,9 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
         | Kind::RegExp(_)
         | Kind::Symbol { .. }
         | Kind::ArrayBuffer(_)
-        | Kind::RawJson(_) => {}
+        | Kind::RawJson(_)
+        | Kind::WeakToken(_)
+        | Kind::WeakTarget(_) => {}
         Kind::Array(items) => {
             for v in items {
                 value_edge(&mut buf, v);
@@ -367,7 +377,14 @@ fn collect_nodes() -> usize {
         }
         match g.node(id) {
             Some(Node::Obj(o)) => {
-                let (Ok(mut props), Ok(mut index), Ok(mut proto), Ok(mut kind), Ok(mut sparse)) = (
+                let (
+                    Ok(mut props),
+                    Ok(mut index),
+                    Ok(mut proto),
+                    Ok(mut kind),
+                    Ok(mut sparse),
+                    Ok(mut weak),
+                ) = (
                     o.raw_props.try_borrow_mut(),
                     o.raw_props.index.try_borrow_mut(),
                     o.proto.try_borrow_mut(),
@@ -375,9 +392,21 @@ fn collect_nodes() -> usize {
                     o.sparse
                         .get()
                         .map_or(Ok(None), |c| c.try_borrow_mut().map(Some)),
-                ) else {
+                    o.weak
+                        .get()
+                        .map_or(Ok(None), |c| c.try_borrow_mut().map(Some)),
+                )
+                else {
                     continue;
                 };
+                if let Some(w) = weak.as_mut() {
+                    taken.push(Taken::Values(
+                        std::mem::take(&mut **w)
+                            .into_iter()
+                            .map(|(_, v)| v)
+                            .collect(),
+                    ));
+                }
                 taken.push(Taken::Props(std::mem::take(&mut *props)));
                 taken.push(Taken::Index(index.take()));
                 if let Some(p) = proto.take() {
@@ -446,6 +475,7 @@ fn collect() -> usize {
     }
     COLLECTIONS.with(|c| c.set(c.get() + 1));
     let _guard = InGc;
+    crate::weak::release_kept();
     let cleared = collect_nodes();
     drop(_guard);
     crate::mem_trace::mem_trace_report("collect");

@@ -89,7 +89,7 @@ pub fn mem_trace_line(label: &str) -> String {
     );
     let (reg_obj, reg_scope) = crate::gc_registry::counts();
     format!(
-        "thaw-js mem-trace {label}: obj live={} total={} scope live={} total={} closure live={} total={} rss_kb={} heap_in_use={} reg_obj={reg_obj} reg_scope={reg_scope}",
+        "thaw-js mem-trace {label}: obj live={} total={} scope live={} total={} closure live={} total={} rss_kb={} heap_in_use={} reg_obj={reg_obj} reg_scope={reg_scope} handles={}",
         o.0 as isize,
         o.1,
         s.0 as isize,
@@ -98,13 +98,57 @@ pub fn mem_trace_line(label: &str) -> String {
         c.1,
         crate::eventloop::process_rss_bytes() / 1024,
         heap_in_use(),
+        crate::host::live_handle_count(),
     )
 }
 
 /// Prints `mem_trace_line(label)` to stderr when `THAW_JS_MEM_TRACE` is set; does nothing otherwise.
+/// With `THAW_JS_HEAP_STATS` set too, the `exit` report adds a census of the live objects (`heap_census`).
 pub fn mem_trace_report(label: &str) {
     if std::env::var_os("THAW_JS_MEM_TRACE").is_some() {
         eprintln!("{}", mem_trace_line(label));
+        if label == "exit" && std::env::var_os("THAW_JS_HEAP_STATS").is_some() {
+            heap_census();
+        }
+    }
+}
+
+/// Live objects grouped by kind and by their first own keys (a stand-in for a shape), top 25 by count.
+fn heap_census() {
+    use std::collections::HashMap;
+    let mut by: HashMap<String, (usize, usize)> = HashMap::new();
+    for o in crate::gc_registry::live_objs() {
+        let kind = match &*o.kind.borrow() {
+            Kind::Plain => "plain",
+            Kind::Array(_) => "array",
+            Kind::Closure { .. } => "closure",
+            Kind::Native(_) => "native",
+            Kind::Map(_) => "map",
+            Kind::Set(_) => "set",
+            Kind::Promise(_) => "promise",
+            Kind::Symbol { .. } => "symbol",
+            _ => "other",
+        };
+        let keys: Vec<String> = o
+            .raw_props
+            .borrow()
+            .iter()
+            .take(4)
+            .map(|p| p.key.to_string())
+            .collect();
+        let e = by
+            .entry(format!("{kind} {{{}}}", keys.join(",")))
+            .or_default();
+        e.0 += 1;
+        e.1 += crate::estimate_bytes(&o);
+    }
+    if let Ok(sig) = std::env::var("THAW_JS_HEAP_REFS") {
+        heap_referrers(&sig);
+    }
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+    for (k, (n, b)) in v.into_iter().take(25) {
+        eprintln!("thaw-js heap-census {n:>8} {b:>10} B  {k}");
     }
 }
 
@@ -344,4 +388,67 @@ pub(crate) fn census_snapshot() -> [usize; 5] {
 #[cfg(test)]
 pub(crate) fn closure_total() -> usize {
     CLOSURE.with(|t| t.total.get())
+}
+
+fn describe(o: &Obj) -> String {
+    let kind = match &*o.kind.borrow() {
+        Kind::Plain => "plain",
+        Kind::Array(_) => "array",
+        Kind::Closure { .. } => "closure",
+        Kind::Native(_) => "native",
+        Kind::Map(_) => "map",
+        Kind::Set(_) => "set",
+        Kind::Promise(_) => "promise",
+        _ => "other",
+    };
+    let keys: Vec<String> = o
+        .raw_props
+        .borrow()
+        .iter()
+        .take(4)
+        .map(|p| p.key.to_string())
+        .collect();
+    format!(
+        "{kind}@{:p} {{{}}} rc={}",
+        Rc::as_ptr(o),
+        keys.join(","),
+        Rc::strong_count(o)
+    )
+}
+
+/// Debug aid: the referrer chain (up to 12 levels) of the first live object whose description starts with `sig`.
+fn heap_referrers(sig: &str) {
+    use crate::gc::{obj_edges, Edge};
+    let objs = crate::gc_registry::live_objs();
+    let mut refs: HashMap<*const ObjData, Vec<usize>> = HashMap::new();
+    for (i, o) in objs.iter().enumerate() {
+        obj_edges(o, &mut |e| {
+            if let Edge::Obj(t) = e {
+                refs.entry(Rc::as_ptr(t)).or_default().push(i);
+            }
+        });
+    }
+    let Some(start) = objs.iter().position(|o| describe(o).contains(sig)) else {
+        eprintln!("thaw-js heap-refs: no object matches {sig}");
+        return;
+    };
+    let mut cur = start;
+    let mut seen = std::collections::HashSet::new();
+    for depth in 0..12 {
+        eprintln!("thaw-js heap-refs {depth}: {}", describe(&objs[cur]));
+        seen.insert(cur);
+        let up = refs
+            .get(&Rc::as_ptr(&objs[cur]))
+            .cloned()
+            .unwrap_or_default();
+        eprintln!(
+            "thaw-js heap-refs    ({} referrers; rc {})",
+            up.len(),
+            Rc::strong_count(&objs[cur]) - 1
+        );
+        match up.into_iter().find(|i| !seen.contains(i)) {
+            Some(n) => cur = n,
+            None => break,
+        }
+    }
 }

@@ -365,6 +365,8 @@ pub(crate) fn install_util_brand(it: &mut Interp) {
             Kind::Plain
             | Kind::Global
             | Kind::RawJson(_)
+            | Kind::WeakToken(_)
+            | Kind::WeakTarget(_)
             | Kind::Proxy(_)
             | Kind::Symbol { .. } => None,
             Kind::Closure { def, .. } => Some(match (def.is_async, def.is_gen) {
@@ -403,6 +405,7 @@ pub(crate) fn install_util_brand(it: &mut Interp) {
         Ok(Value::str(fixed.unwrap_or_else(|| plain_brand(&o))))
     });
     it.global.declare("__thaw_brand", brand, true);
+    crate::weak::install(it);
     let mark = it.native(|_, _, args| {
         if let Value::Object(o) = arg(args, 0) {
             o.error_instance.set(true);
