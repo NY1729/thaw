@@ -2191,10 +2191,6 @@ impl Interp {
         // before the preludes: the Error prelude captures it (a `__thaw_` name is hidden in a vm realm afterwards)
         vm::install_script_file(&mut it);
         it.install_collections();
-        if !host {
-            // a vm realm keeps its own `Symbol.for` registry, as it always has (host realms share the thread's)
-            it.symbol_registry = Some(it.plain());
-        }
         it.install_eventloop();
         it.install_generators();
         it.install_bigint();
@@ -4369,6 +4365,23 @@ impl Interp {
         let Value::Str(name) = self.get(f, "name")? else {
             return Ok(None);
         };
+        // the function-kind constructors are not globals: their prototypes are realm intrinsics
+        let kind = match &*name {
+            "GeneratorFunction" => 1,
+            "AsyncFunction" => 2,
+            "AsyncGeneratorFunction" => 3,
+            _ => 0,
+        };
+        if kind != 0 {
+            let found = vm::with_realm(self, nt_realm, |i| match kind {
+                1 => i.rt.generator_function_proto.clone(),
+                2 => i.rt.async_function_proto.clone(),
+                _ => i.rt.async_generator_function_proto.clone(),
+            });
+            if let Some(Some(p)) = found {
+                return Ok(Some(p));
+            }
+        }
         match vm::realm_global(self, nt_realm, &name) {
             Some(c @ Value::Object(_)) => Ok(match self.get(&c, "prototype")? {
                 Value::Object(p) => Some(p),

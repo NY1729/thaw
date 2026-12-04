@@ -516,3 +516,19 @@ pub(crate) fn realm_global(it: &Interp, tag: u16, name: &str) -> Option<Value> {
 pub(crate) fn tag_of(realm_id: usize) -> u16 {
     (realm_id % 65535) as u16 + 1
 }
+
+/// Runs `f` on the realm whose tag is `tag` (`it` itself when that is its own realm). `None`: no such idle realm.
+pub(crate) fn with_realm<T>(it: &Interp, tag: u16, f: impl FnOnce(&Interp) -> T) -> Option<T> {
+    if tag == 0 && !it.is_vm || tag != 0 && tag == tag_of(it.realm_id) {
+        return Some(f(it));
+    }
+    CONTEXTS.with(|c| {
+        let c = c.borrow();
+        let r = c.values().find_map(|s| {
+            s.realm
+                .as_ref()
+                .filter(|r| tag_of(r.interp.realm_id) == tag)
+        })?;
+        Some(f(&r.interp))
+    })
+}
