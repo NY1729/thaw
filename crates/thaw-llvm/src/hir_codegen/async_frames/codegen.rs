@@ -1005,7 +1005,7 @@ impl<'ctx> HirCompiler<'ctx> {
                             return Ok(AsyncBlockExit::Continue);
                         }
                         Some(expr) if plan.ret != HirType::Void => {
-                            let result = self.compile_expr(expr)?;
+                            let result = self.compile_owned_async_return_value(expr)?;
                             let result_slot =
                                 self.async_frame_field(frame, ASYNC_RESULT_OFFSET, "async_result")?;
                             self.builder
@@ -1132,7 +1132,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 if plan.ret == HirType::Void {
                     return Err("void frame-split async function cannot return a value".to_string());
                 }
-                let value = self.compile_expr(expr)?;
+                let value = self.compile_owned_async_return_value(expr)?;
                 let result_slot =
                     self.async_frame_field(frame, ASYNC_RESULT_OFFSET, "async_result")?;
                 self.builder
