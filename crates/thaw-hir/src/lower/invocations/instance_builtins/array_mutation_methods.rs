@@ -753,6 +753,28 @@ impl<'a> FnLowerer<'a> {
                     let sparse_callback = self.expression_may_be_sparse_array(&member.obj);
                     let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
                     let array_type = self.infer_expr_type(&receiver)?;
+                    // A heterogeneous tuple (`['a', 1].forEach(...)`) has no single element type:
+                    // iterate it as an `any` array instead of reading every slot as the first one.
+                    if let HirType::Tuple(elements) = &array_type {
+                        let mut present = elements.iter().filter(|element| **element != HirType::Undefined);
+                        let first = present.next();
+                        if present.any(|element| Some(element) != first) {
+                            let mut widened = call.clone();
+                            let mut widened_member = member.clone();
+                            widened_member.obj = Box::new(Expr::TsAs(swc_ecma_ast::TsAsExpr {
+                                span: member.span,
+                                expr: member.obj.clone(),
+                                type_ann: Box::new(swc_ecma_ast::TsType::TsKeywordType(
+                                    swc_ecma_ast::TsKeywordType {
+                                        span: member.span,
+                                        kind: swc_ecma_ast::TsKeywordTypeKind::TsAnyKeyword,
+                                    },
+                                )),
+                            }));
+                            widened.callee = Callee::Expr(Box::new(Expr::Member(widened_member)));
+                            return self.lower_expr(&Expr::Call(widened));
+                        }
+                    }
                     // A union whose members are all arrays (`number[] |
                     // string[]`): the member layouts differ, so dispatch on
                     // the runtime tag and run the loop for the selected

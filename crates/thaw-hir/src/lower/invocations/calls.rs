@@ -1306,7 +1306,7 @@ impl<'a> FnLowerer<'a> {
             {
                 match name {
                     "isEncoding" => (
-                        "(e: string): boolean => ['utf8','utf-8','hex','base64','base64url','ascii','latin1','binary','ucs2','ucs-2','utf16le','utf-16le'].includes(String(e).toLowerCase())".to_string(),
+                        "(e: any): boolean => ['utf8','utf-8','hex','base64','base64url','ascii','latin1','binary','ucs2','ucs-2','utf16le','utf-16le'].includes(String(e).toLowerCase())".to_string(),
                         false,
                     ),
                     "compare" => (
