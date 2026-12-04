@@ -78,7 +78,7 @@ fn arguments_reads() {
 }
 
 #[test]
-fn arguments_sloppy_and_strict_unmapped_like_interpreter() {
+fn arguments_sloppy_mapped_and_strict_unmapped_like_interpreter() {
     same(
         r#"
         function f(a) { a = 9; return arguments[0]; }

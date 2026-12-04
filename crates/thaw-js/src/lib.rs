@@ -357,6 +357,8 @@ pub struct ObjData {
     error_instance: Cell<bool>,
     /// An `arguments` object (class tag `Arguments`).
     arguments_obj: Cell<bool>,
+    /// A sloppy `arguments` object whose indices alias parameters: the hidden `@@argmap` property holds a `Kind::ArgMap`.
+    args_mapped: Cell<bool>,
     proto: RefCell<Option<Obj>>,
     kind: RefCell<Kind>,
     frozen: Cell<bool>,
@@ -473,6 +475,7 @@ impl ObjData {
     /// The own property table with a pending lazy `prototype` materialised first.
     pub(crate) fn props(&self) -> &PropVec {
         self.force_lazy();
+        self.sync_mapped(None);
         &self.raw_props
     }
 
@@ -480,6 +483,98 @@ impl ObjData {
     pub(crate) fn force_key(&self, key: &str) {
         if key == "prototype" {
             self.force_lazy();
+        }
+        if self.args_mapped.get() {
+            self.sync_mapped(Some(key));
+        }
+    }
+
+    /// The `ArgMap` holder of a mapped arguments object.
+    fn argmap(&self) -> Option<Obj> {
+        let i = self.position_raw("@@argmap")?;
+        match &self.raw_props.v.try_borrow().ok()?[i].slot {
+            Slot::Data(Value::Object(m)) => Some(m.clone()),
+            _ => None,
+        }
+    }
+
+    /// The parameter name index `key` is mapped to, with the map's frame.
+    fn args_slot(&self, key: &str) -> Option<(Rc<Scope>, Rc<str>)> {
+        if !self.args_mapped.get() {
+            return None;
+        }
+        let i = array_index(key)?;
+        let m = self.argmap()?;
+        let Kind::ArgMap(map) = &*m.kind.borrow() else {
+            return None;
+        };
+        let name = map.names.borrow().get(i)?.clone()?;
+        Some((map.frame.clone(), name))
+    }
+
+    /// Whether index `key` still aliases its parameter.
+    pub(crate) fn args_is_mapped(&self, key: &str) -> bool {
+        self.args_slot(key).is_some()
+    }
+
+    /// The aliased parameter's current value.
+    pub(crate) fn args_param_value(&self, key: &str) -> Option<Value> {
+        let (frame, name) = self.args_slot(key)?;
+        let v = frame.vars.borrow().get(&name).map(|b| b.value.clone());
+        v
+    }
+
+    /// `[[Set]]` on a mapped index writes the parameter too.
+    pub(crate) fn args_write(&self, key: &str, v: &Value) {
+        if let Some((frame, name)) = self.args_slot(key) {
+            if let Some(b) = frame.vars.borrow_mut().get_mut(&name) {
+                b.value = v.clone();
+            }
+        }
+    }
+
+    /// Removes the alias of index `key` (delete, accessor or `writable: false` define).
+    pub(crate) fn args_unmap(&self, key: &str) {
+        let (Some(i), Some(m)) = (array_index(key), self.argmap()) else {
+            return;
+        };
+        let kind = m.kind.borrow();
+        if let Kind::ArgMap(map) = &*kind {
+            if let Some(n) = map.names.borrow_mut().get_mut(i) {
+                *n = None;
+            }
+        }
+    }
+
+    /// A parameter written since the last read shows through the property: copies the binding's current value into the
+    /// own data property of `key` (`None`: every mapped index). A frozen object no longer follows its parameters.
+    fn sync_mapped(&self, key: Option<&str>) {
+        if !self.args_mapped.get() || self.frozen.get() {
+            return;
+        }
+        let keys: Vec<String> = match key {
+            Some(k) => vec![k.to_string()],
+            None => {
+                let Some(m) = self.argmap() else { return };
+                let Kind::ArgMap(map) = &*m.kind.borrow() else {
+                    return;
+                };
+                let n = map.names.borrow().len();
+                (0..n).map(|i| i.to_string()).collect()
+            }
+        };
+        for k in keys {
+            let Some(v) = self.args_param_value(&k) else {
+                continue;
+            };
+            let Some(pos) = self.position_raw(&k) else {
+                continue;
+            };
+            if let Ok(mut props) = self.raw_props.v.try_borrow_mut() {
+                if let Slot::Data(cur) = &mut props[pos].slot {
+                    *cur = v;
+                }
+            }
         }
     }
 
@@ -709,6 +804,14 @@ enum Kind {
     WeakToken(Rc<weak::WkTok>),
     /// A WeakRef's target (`weak.rs`).
     WeakTarget(std::rc::Weak<ObjData>),
+    /// The parameter map of a mapped `arguments` object (see `ObjData::args_mapped`).
+    ArgMap(ArgMap),
+}
+
+/// [[ParameterMap]]: `names[i]` is the parameter binding of `frame` that index `i` aliases, while it is mapped.
+struct ArgMap {
+    frame: Rc<Scope>,
+    names: RefCell<Vec<Option<Rc<str>>>>,
 }
 
 type NativeFn = Rc<dyn Fn(&mut Interp, &Value, &[Value]) -> R<Value>>;
@@ -1653,6 +1756,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         error_proto: Cell::new(false),
         error_instance: Cell::new(false),
         arguments_obj: Cell::new(false),
+        args_mapped: Cell::new(false),
         proto: RefCell::new(proto),
         kind: RefCell::new(kind),
         frozen: Cell::new(false),
@@ -3002,6 +3106,7 @@ impl Interp {
                     | Kind::RawJson(_)
                     | Kind::WeakToken(_)
                     | Kind::WeakTarget(_)
+                    | Kind::ArgMap(_)
                     | Kind::Symbol { .. } => K::Plain,
                     Kind::Promise(_) => K::Prom,
                     Kind::Wrapper(p) => K::Bytes(match p {
@@ -3595,6 +3700,9 @@ impl Interp {
         if self.proxy_set(o, key, &value, target, strict)? {
             return Ok(());
         }
+        if o.args_mapped.get() {
+            o.args_write(key, &value);
+        }
         if matches!(&*o.kind.borrow(), Kind::Global) {
             // a context's global object: the write is a write of its sandbox, which holds the context's vars
             if let Some(sb) = vm::sandbox_of(o) {
@@ -4072,6 +4180,39 @@ impl Interp {
             if def.uses_arguments {
                 let strict = def.strict || frame.strict.get();
                 let made = self.make_arguments(args, f, strict)?;
+                // a sloppy function with a simple parameter list: indices alias the parameters
+                if !strict
+                    && def
+                        .param_names
+                        .iter()
+                        .all(|n| matches!(n, Some(n) if &**n != "arguments"))
+                    && def.params.len() == def.param_names.len()
+                {
+                    if let Value::Object(o) = &made {
+                        let mut names: Vec<Option<Rc<str>>> =
+                            vec![None; def.params.len().min(args.len())];
+                        let mut seen: Vec<&Rc<str>> = Vec::new();
+                        // a duplicated name aliases only its last position
+                        for (i, n) in def.param_names.iter().enumerate().rev() {
+                            let n = n.as_ref().expect("simple parameters");
+                            if !seen.contains(&n) {
+                                seen.push(n);
+                                if i < names.len() {
+                                    names[i] = Some(n.clone());
+                                }
+                            }
+                        }
+                        let holder = new_obj(
+                            None,
+                            Kind::ArgMap(ArgMap {
+                                frame: frame.clone(),
+                                names: RefCell::new(names),
+                            }),
+                        );
+                        put_hidden(o, "@@argmap", Value::Object(holder));
+                        o.args_mapped.set(true);
+                    }
+                }
                 frame.declare("arguments", made, true);
             }
         }
@@ -8716,6 +8857,8 @@ mod prop_array_length_tests;
 mod prop_configurable_tests;
 #[cfg(test)]
 mod prop_get_tests;
+#[cfg(test)]
+mod arguments_mapped_tests;
 #[cfg(test)]
 mod proxy_trap_tests;
 #[cfg(test)]
