@@ -155,7 +155,7 @@ pub fn whole_archive_arg(archive: &Path) -> String {
 
 /// Windows system import libraries the Rust std/runtime staticlibs pull in (`-lm`/`-ldl` do not exist here).
 // ponytail: seeded from `rustc --print native-static-libs`; the first Windows CI link run corrects it.
-pub fn system_libs() -> [&'static str; 11] {
+pub fn system_libs() -> [&'static str; 12] {
     [
         "-lws2_32",
         "-luserenv",
@@ -168,6 +168,7 @@ pub fn system_libs() -> [&'static str; 11] {
         "-lsecur32",
         "-lcrypt32",
         "-lpsapi",
+        "-lsynchronization",
     ]
 }
 
