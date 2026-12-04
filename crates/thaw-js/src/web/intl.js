@@ -43,13 +43,13 @@
   };
   // English unit patterns (`{0}` = the formatted number) for every sanctioned unit plus a few common
   // compounds, generated from real Node (ICU/CLDR en); used when the baked locale data has no unit entry.
-  const INTL_EN_UNIT_PATTERNS = {"acre":{"short":["{0} ac"],"long":["{0} acre","{0} acres"],"narrow":["{0}ac"]},"bit":{"short":["{0} bit"],"long":["{0} bit","{0} bits"],"narrow":["{0}bit"]},"byte":{"short":["{0} byte"],"long":["{0} byte","{0} bytes"],"narrow":["{0}B"]},"celsius":{"short":["{0}°C"],"long":["{0} degree Celsius","{0} degrees Celsius"],"narrow":["{0}°C"]},"centimeter":{"short":["{0} cm"],"long":["{0} centimeter","{0} centimeters"],"narrow":["{0}cm"]},"day":{"short":["{0} day","{0} days"],"long":["{0} day","{0} days"],"narrow":["{0}d"]},"degree":{"short":["{0} deg"],"long":["{0} degree","{0} degrees"],"narrow":["{0}°"]},"fahrenheit":{"short":["{0}°F"],"long":["{0} degree Fahrenheit","{0} degrees Fahrenheit"],"narrow":["{0}°"]},"fluid-ounce":{"short":["{0} fl oz"],"long":["{0} fluid ounce","{0} fluid ounces"],"narrow":["{0}fl oz"]},"foot":{"short":["{0} ft"],"long":["{0} foot","{0} feet"],"narrow":["{0}′"]},"gallon":{"short":["{0} gal"],"long":["{0} gallon","{0} gallons"],"narrow":["{0}gal"]},"gigabit":{"short":["{0} Gb"],"long":["{0} gigabit","{0} gigabits"],"narrow":["{0}Gb"]},"gigabyte":{"short":["{0} GB"],"long":["{0} gigabyte","{0} gigabytes"],"narrow":["{0}GB"]},"gram":{"short":["{0} g"],"long":["{0} gram","{0} grams"],"narrow":["{0}g"]},"hectare":{"short":["{0} ha"],"long":["{0} hectare","{0} hectares"],"narrow":["{0}ha"]},"hour":{"short":["{0} hr"],"long":["{0} hour","{0} hours"],"narrow":["{0}h"]},"inch":{"short":["{0} in"],"long":["{0} inch","{0} inches"],"narrow":["{0}″"]},"kilobit":{"short":["{0} kb"],"long":["{0} kilobit","{0} kilobits"],"narrow":["{0}kb"]},"kilobyte":{"short":["{0} kB"],"long":["{0} kilobyte","{0} kilobytes"],"narrow":["{0}kB"]},"kilogram":{"short":["{0} kg"],"long":["{0} kilogram","{0} kilograms"],"narrow":["{0}kg"]},"kilometer":{"short":["{0} km"],"long":["{0} kilometer","{0} kilometers"],"narrow":["{0}km"]},"liter":{"short":["{0} L"],"long":["{0} liter","{0} liters"],"narrow":["{0}L"]},"megabit":{"short":["{0} Mb"],"long":["{0} megabit","{0} megabits"],"narrow":["{0}Mb"]},"megabyte":{"short":["{0} MB"],"long":["{0} megabyte","{0} megabytes"],"narrow":["{0}MB"]},"meter":{"short":["{0} m"],"long":["{0} meter","{0} meters"],"narrow":["{0}m"]},"microsecond":{"short":["{0} μs"],"long":["{0} microsecond","{0} microseconds"],"narrow":["{0}μs"]},"mile":{"short":["{0} mi"],"long":["{0} mile","{0} miles"],"narrow":["{0}mi"]},"mile-scandinavian":{"short":["{0} smi"],"long":["{0} mile-scandinavian","{0} miles-scandinavian"],"narrow":["{0}smi"]},"milliliter":{"short":["{0} mL"],"long":["{0} milliliter","{0} milliliters"],"narrow":["{0}mL"]},"millimeter":{"short":["{0} mm"],"long":["{0} millimeter","{0} millimeters"],"narrow":["{0}mm"]},"millisecond":{"short":["{0} ms"],"long":["{0} millisecond","{0} milliseconds"],"narrow":["{0}ms"]},"minute":{"short":["{0} min"],"long":["{0} minute","{0} minutes"],"narrow":["{0}m"]},"month":{"short":["{0} mth","{0} mths"],"long":["{0} month","{0} months"],"narrow":["{0}m"]},"ounce":{"short":["{0} oz"],"long":["{0} ounce","{0} ounces"],"narrow":["{0}oz"]},"percent":{"short":["{0}%"],"long":["{0} percent"],"narrow":["{0}%"]},"petabyte":{"short":["{0} PB"],"long":["{0} petabyte","{0} petabytes"],"narrow":["{0}PB"]},"pound":{"short":["{0} lb"],"long":["{0} pound","{0} pounds"],"narrow":["{0}#"]},"second":{"short":["{0} sec"],"long":["{0} second","{0} seconds"],"narrow":["{0}s"]},"stone":{"short":["{0} st"],"long":["{0} stone","{0} stones"],"narrow":["{0}st"]},"terabit":{"short":["{0} Tb"],"long":["{0} terabit","{0} terabits"],"narrow":["{0}Tb"]},"terabyte":{"short":["{0} TB"],"long":["{0} terabyte","{0} terabytes"],"narrow":["{0}TB"]},"week":{"short":["{0} wk","{0} wks"],"long":["{0} week","{0} weeks"],"narrow":["{0}w"]},"yard":{"short":["{0} yd"],"long":["{0} yard","{0} yards"],"narrow":["{0}yd"]},"year":{"short":["{0} yr","{0} yrs"],"long":["{0} year","{0} years"],"narrow":["{0}y"]},"kilometer-per-hour":{"short":["{0} km/h"],"long":["{0} kilometer per hour","{0} kilometers per hour"],"narrow":["{0}km/h"]},"mile-per-hour":{"short":["{0} mph"],"long":["{0} mile per hour","{0} miles per hour"],"narrow":["{0}mph"]},"meter-per-second":{"short":["{0} m/s"],"long":["{0} meter per second","{0} meters per second"],"narrow":["{0}m/s"]},"mile-per-gallon":{"short":["{0} mpg"],"long":["{0} mile per gallon","{0} miles per gallon"],"narrow":["{0}mpg"]},"liter-per-kilometer":{"short":["{0} L/km"],"long":["{0} liter per kilometer","{0} liters per kilometer"],"narrow":["{0}L/km"]},"kilobyte-per-second":{"short":["{0} kB/s"],"long":["{0} kilobyte per second","{0} kilobytes per second"],"narrow":["{0}kB/s"]},"megabyte-per-second":{"short":["{0} MB/s"],"long":["{0} megabyte per second","{0} megabytes per second"],"narrow":["{0}MB/s"]},"gigabyte-per-second":{"short":["{0} GB/s"],"long":["{0} gigabyte per second","{0} gigabytes per second"],"narrow":["{0}GB/s"]},"megabit-per-second":{"short":["{0} Mb/s"],"long":["{0} megabit per second","{0} megabits per second"],"narrow":["{0}Mb/s"]}};
+  const INTL_EN_UNIT_PATTERNS = {"nanosecond":{"short":["{0} ns"],"long":["{0} nanosecond","{0} nanoseconds"],"narrow":["{0}ns"]},"acre":{"short":["{0} ac"],"long":["{0} acre","{0} acres"],"narrow":["{0}ac"]},"bit":{"short":["{0} bit"],"long":["{0} bit","{0} bits"],"narrow":["{0}bit"]},"byte":{"short":["{0} byte"],"long":["{0} byte","{0} bytes"],"narrow":["{0}B"]},"celsius":{"short":["{0}°C"],"long":["{0} degree Celsius","{0} degrees Celsius"],"narrow":["{0}°C"]},"centimeter":{"short":["{0} cm"],"long":["{0} centimeter","{0} centimeters"],"narrow":["{0}cm"]},"day":{"short":["{0} day","{0} days"],"long":["{0} day","{0} days"],"narrow":["{0}d"]},"degree":{"short":["{0} deg"],"long":["{0} degree","{0} degrees"],"narrow":["{0}°"]},"fahrenheit":{"short":["{0}°F"],"long":["{0} degree Fahrenheit","{0} degrees Fahrenheit"],"narrow":["{0}°"]},"fluid-ounce":{"short":["{0} fl oz"],"long":["{0} fluid ounce","{0} fluid ounces"],"narrow":["{0}fl oz"]},"foot":{"short":["{0} ft"],"long":["{0} foot","{0} feet"],"narrow":["{0}′"]},"gallon":{"short":["{0} gal"],"long":["{0} gallon","{0} gallons"],"narrow":["{0}gal"]},"gigabit":{"short":["{0} Gb"],"long":["{0} gigabit","{0} gigabits"],"narrow":["{0}Gb"]},"gigabyte":{"short":["{0} GB"],"long":["{0} gigabyte","{0} gigabytes"],"narrow":["{0}GB"]},"gram":{"short":["{0} g"],"long":["{0} gram","{0} grams"],"narrow":["{0}g"]},"hectare":{"short":["{0} ha"],"long":["{0} hectare","{0} hectares"],"narrow":["{0}ha"]},"hour":{"short":["{0} hr"],"long":["{0} hour","{0} hours"],"narrow":["{0}h"]},"inch":{"short":["{0} in"],"long":["{0} inch","{0} inches"],"narrow":["{0}″"]},"kilobit":{"short":["{0} kb"],"long":["{0} kilobit","{0} kilobits"],"narrow":["{0}kb"]},"kilobyte":{"short":["{0} kB"],"long":["{0} kilobyte","{0} kilobytes"],"narrow":["{0}kB"]},"kilogram":{"short":["{0} kg"],"long":["{0} kilogram","{0} kilograms"],"narrow":["{0}kg"]},"kilometer":{"short":["{0} km"],"long":["{0} kilometer","{0} kilometers"],"narrow":["{0}km"]},"liter":{"short":["{0} L"],"long":["{0} liter","{0} liters"],"narrow":["{0}L"]},"megabit":{"short":["{0} Mb"],"long":["{0} megabit","{0} megabits"],"narrow":["{0}Mb"]},"megabyte":{"short":["{0} MB"],"long":["{0} megabyte","{0} megabytes"],"narrow":["{0}MB"]},"meter":{"short":["{0} m"],"long":["{0} meter","{0} meters"],"narrow":["{0}m"]},"microsecond":{"short":["{0} μs"],"long":["{0} microsecond","{0} microseconds"],"narrow":["{0}μs"]},"mile":{"short":["{0} mi"],"long":["{0} mile","{0} miles"],"narrow":["{0}mi"]},"mile-scandinavian":{"short":["{0} smi"],"long":["{0} mile-scandinavian","{0} miles-scandinavian"],"narrow":["{0}smi"]},"milliliter":{"short":["{0} mL"],"long":["{0} milliliter","{0} milliliters"],"narrow":["{0}mL"]},"millimeter":{"short":["{0} mm"],"long":["{0} millimeter","{0} millimeters"],"narrow":["{0}mm"]},"millisecond":{"short":["{0} ms"],"long":["{0} millisecond","{0} milliseconds"],"narrow":["{0}ms"]},"minute":{"short":["{0} min"],"long":["{0} minute","{0} minutes"],"narrow":["{0}m"]},"month":{"short":["{0} mth","{0} mths"],"long":["{0} month","{0} months"],"narrow":["{0}m"]},"ounce":{"short":["{0} oz"],"long":["{0} ounce","{0} ounces"],"narrow":["{0}oz"]},"percent":{"short":["{0}%"],"long":["{0} percent"],"narrow":["{0}%"]},"petabyte":{"short":["{0} PB"],"long":["{0} petabyte","{0} petabytes"],"narrow":["{0}PB"]},"pound":{"short":["{0} lb"],"long":["{0} pound","{0} pounds"],"narrow":["{0}#"]},"second":{"short":["{0} sec"],"long":["{0} second","{0} seconds"],"narrow":["{0}s"]},"stone":{"short":["{0} st"],"long":["{0} stone","{0} stones"],"narrow":["{0}st"]},"terabit":{"short":["{0} Tb"],"long":["{0} terabit","{0} terabits"],"narrow":["{0}Tb"]},"terabyte":{"short":["{0} TB"],"long":["{0} terabyte","{0} terabytes"],"narrow":["{0}TB"]},"week":{"short":["{0} wk","{0} wks"],"long":["{0} week","{0} weeks"],"narrow":["{0}w"]},"yard":{"short":["{0} yd"],"long":["{0} yard","{0} yards"],"narrow":["{0}yd"]},"year":{"short":["{0} yr","{0} yrs"],"long":["{0} year","{0} years"],"narrow":["{0}y"]},"kilometer-per-hour":{"short":["{0} km/h"],"long":["{0} kilometer per hour","{0} kilometers per hour"],"narrow":["{0}km/h"]},"mile-per-hour":{"short":["{0} mph"],"long":["{0} mile per hour","{0} miles per hour"],"narrow":["{0}mph"]},"meter-per-second":{"short":["{0} m/s"],"long":["{0} meter per second","{0} meters per second"],"narrow":["{0}m/s"]},"mile-per-gallon":{"short":["{0} mpg"],"long":["{0} mile per gallon","{0} miles per gallon"],"narrow":["{0}mpg"]},"liter-per-kilometer":{"short":["{0} L/km"],"long":["{0} liter per kilometer","{0} liters per kilometer"],"narrow":["{0}L/km"]},"kilobyte-per-second":{"short":["{0} kB/s"],"long":["{0} kilobyte per second","{0} kilobytes per second"],"narrow":["{0}kB/s"]},"megabyte-per-second":{"short":["{0} MB/s"],"long":["{0} megabyte per second","{0} megabytes per second"],"narrow":["{0}MB/s"]},"gigabyte-per-second":{"short":["{0} GB/s"],"long":["{0} gigabyte per second","{0} gigabytes per second"],"narrow":["{0}GB/s"]},"megabit-per-second":{"short":["{0} Mb/s"],"long":["{0} megabit per second","{0} megabits per second"],"narrow":["{0}Mb/s"]}};
   const INTL_SANCTIONED_UNITS = new Set([
     'acre', 'bit', 'byte', 'celsius', 'centimeter', 'day', 'degree', 'fahrenheit',
     'fluid-ounce', 'foot', 'gallon', 'gigabit', 'gigabyte', 'gram', 'hectare', 'hour',
     'inch', 'kilobit', 'kilobyte', 'kilogram', 'kilometer', 'liter', 'megabit',
     'megabyte', 'meter', 'microsecond', 'mile', 'mile-scandinavian', 'milliliter',
-    'millimeter', 'millisecond', 'minute', 'month', 'ounce', 'percent', 'petabyte',
+    'millimeter', 'millisecond', 'minute', 'month', 'nanosecond', 'ounce', 'percent', 'petabyte',
     'pound', 'second', 'stone', 'terabit', 'terabyte', 'week', 'yard', 'year',
   ]);
 
@@ -1336,7 +1336,8 @@
       const text = typeof value === 'bigint' ? value.toString()
         : typeof value === 'string' ? value.trim()
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
-            !Number.isFinite(value * 100) ? String(value) : null;
+            !Number.isFinite(value * 100) ? String(value)
+        : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
       if (!match) return null;
@@ -1423,7 +1424,10 @@
       const text = typeof value === 'bigint' ? value.toString()
         : typeof value === 'string' ? value.trim()
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
-            !Number.isFinite(value * 100) ? String(value) : null;
+            !Number.isFinite(value * 100) ? String(value)
+        // a non-default rounding mode must round the shortest decimal form, not the binary float (1 / 1e-9 is not exact)
+        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && this._roundingMode !== 'halfExpand'
+          ? intlExpandExponential(String(value)) : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
       if (!match) return null;
@@ -2136,6 +2140,24 @@
       if (items.length === 2) return `${items[0]} ${conjunction} ${items[1]}`;
       return `${items.slice(0, -1).join(', ')}, ${conjunction} ${items[items.length - 1]}`;
     }
+
+    // ECMA-402 `formatToParts`: format unique placeholders, then split the result around them.
+    formatToParts(list) {
+      const items = Array.from(list);
+      if (items.some(item => typeof item !== 'string')) throw new TypeError('ListFormat items must be strings');
+      const marks = items.map((_, i) => `\uFDD0${i}\uFDD1`);
+      const text = this.format(marks);
+      const parts = [];
+      let at = 0;
+      for (let i = 0; i < items.length; i++) {
+        const pos = text.indexOf(marks[i], at);
+        if (pos > at) parts.push({ type: 'literal', value: text.slice(at, pos) });
+        parts.push({ type: 'element', value: items[i] });
+        at = pos + marks[i].length;
+      }
+      if (at < text.length) parts.push({ type: 'literal', value: text.slice(at) });
+      return parts;
+    }
   }
 
   // `Intl.Locale` -- real BCP-47 identity backed by `icu4x`
@@ -2600,120 +2622,260 @@
     }
   }
 
+  // `Intl.DurationFormat` (ECMA-402): options resolution per GetDurationUnitOptions; formatting follows the spec's
+  // PartitionDurationFormatPattern over NumberFormat (unit and numeric forms) and ListFormat (unit list).
+  // Hidden unless THAW_JS_EXPOSE contains `durationformat` (Node 22 has no Intl.DurationFormat; see intl.rs).
   const DURATION_UNITS = [
     'years', 'months', 'weeks', 'days', 'hours',
     'minutes', 'seconds', 'milliseconds', 'microseconds', 'nanoseconds',
   ];
-  const DURATION_TABLES = {
-    en: {
-      long: {
-        years: 'year', months: 'month', weeks: 'week', days: 'day',
-        hours: 'hour', minutes: 'minute', seconds: 'second',
-        milliseconds: 'millisecond', microseconds: 'microsecond',
-        nanoseconds: 'nanosecond',
-      },
-      short: {
-        years: 'yr', months: 'mth', weeks: 'wk', days: 'day',
-        hours: 'hr', minutes: 'min', seconds: 'sec',
-        milliseconds: 'ms', microseconds: 'μs', nanoseconds: 'ns',
-      },
-      narrow: {
-        years: 'y', months: 'm', weeks: 'w', days: 'd',
-        hours: 'h', minutes: 'm', seconds: 's',
-        milliseconds: 'ms', microseconds: 'μs', nanoseconds: 'ns',
-      },
-      separator: ', ',
-      unit: ' ',
-    },
-    ja: {
-      long: {
-        years: '年', months: 'か月', weeks: '週間', days: '日',
-        hours: '時間', minutes: '分', seconds: '秒',
-        milliseconds: 'ミリ秒', microseconds: 'マイクロ秒', nanoseconds: 'ナノ秒',
-      },
-      short: {
-        years: '年', months: 'か月', weeks: '週', days: '日',
-        hours: '時間', minutes: '分', seconds: '秒',
-        milliseconds: 'ミリ秒', microseconds: 'マイクロ秒', nanoseconds: 'ナノ秒',
-      },
-      narrow: {
-        years: '年', months: 'か月', weeks: '週', days: '日',
-        hours: '時間', minutes: '分', seconds: '秒',
-        milliseconds: 'ミリ秒', microseconds: 'マイクロ秒', nanoseconds: 'ナノ秒',
-      },
-      separator: ' ',
-      unit: ' ',
-    },
-  };
-
-  class DurationFormat {
-    constructor(locales, options) {
-      const opts = options || {};
-      this.locale = intlRequestedLocale(locales, 'en');
-      this._language = primarylanguage(this.locale);
-      this._style = opts.style === undefined ? 'short' : String(opts.style);
-      if (!['long', 'short', 'narrow', 'digital'].includes(this._style)) {
-        throw new RangeError(`Invalid style: ${this._style}`);
+  const DURATION_SLOTS = new WeakMap();
+  const DURATION_DATE_STYLES = ['long', 'short', 'narrow'];
+  const DURATION_TIME_STYLES = ['long', 'short', 'narrow', 'numeric', '2-digit'];
+  const DURATION_SUB_STYLES = ['long', 'short', 'narrow', 'numeric'];
+  const durationIsTimeUnit = unit => unit === 'hours' || unit === 'minutes' || unit === 'seconds';
+  const durationIsSubSecond = unit => unit === 'milliseconds' || unit === 'microseconds' || unit === 'nanoseconds';
+  function durationGetOption(options, key, allowed, fallback) {
+    const value = options[key];
+    if (value === undefined) return fallback;
+    const text = typeof value === 'symbol' ? (() => { throw new TypeError('Cannot convert a Symbol value to a string'); })() : String(value);
+    if (allowed && !allowed.includes(text)) throw new RangeError(`Invalid ${key}: ${text}`);
+    return text;
+  }
+  function durationUnitOptions(unit, options, baseStyle, styles, digitalBase, prevStyle) {
+    let style = durationGetOption(options, unit, styles, undefined);
+    let displayDefault = 'always';
+    if (style === undefined) {
+      if (baseStyle === 'digital') {
+        if (!durationIsTimeUnit(unit)) displayDefault = 'auto';
+        style = digitalBase;
+      } else if (prevStyle === 'numeric' || prevStyle === '2-digit') {
+        if (!durationIsTimeUnit(unit)) displayDefault = 'auto';
+        style = 'numeric';
+      } else {
+        displayDefault = 'auto';
+        style = baseStyle;
       }
     }
-
-    format(duration) {
-      const table = DURATION_TABLES[this._language];
-      const style = this._style === 'digital' ? 'short' : this._style;
-      if (duration === null || (typeof duration !== 'object' && typeof duration !== 'function')) {
-        if (typeof duration === 'string') throw new RangeError('Invalid duration');
-        throw new TypeError('Duration must be an object');
+    if (style === 'numeric' && durationIsSubSecond(unit)) displayDefault = 'auto';
+    const display = durationGetOption(options, unit + 'Display', ['auto', 'always'], displayDefault);
+    if (display === 'always' && durationIsSubSecond(unit) && style === 'numeric') {
+      throw new RangeError(`${unit}Display "always" is not allowed with the numeric style`);
+    }
+    if (prevStyle === 'numeric' || prevStyle === '2-digit') {
+      if (style !== 'numeric' && style !== '2-digit') throw new RangeError(`${unit} style must be numeric after a numeric unit`);
+      if (unit === 'minutes' || unit === 'seconds') style = '2-digit';
+    }
+    return { style, display };
+  }
+  function durationSlot(self, name) {
+    const slot = (typeof self === 'object' || typeof self === 'function') && self !== null ? DURATION_SLOTS.get(self) : undefined;
+    if (!slot) throw new TypeError(`Intl.DurationFormat.prototype.${name} called on incompatible receiver`);
+    return slot;
+  }
+  // ISO 8601 duration string (the Temporal.Duration string form), without touching Temporal's prototype
+  function durationFromString(text) {
+    const m = /^([+\-−])?P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)(?:[.,](\d{1,9}))?H)?(?:(\d+)(?:[.,](\d{1,9}))?M)?(?:(\d+)(?:[.,](\d{1,9}))?S)?)?$/i.exec(text);
+    if (!m || (m[2] === undefined && m[3] === undefined && m[4] === undefined && m[5] === undefined && m[6] === undefined &&
+        m[8] === undefined && m[10] === undefined) || /T$/i.test(text)) throw new RangeError('Invalid duration string');
+    const sign = m[1] === '-' || m[1] === '−' ? -1n : 1n;
+    // fractions are only allowed on the last unit present
+    if ((m[7] !== undefined && (m[8] !== undefined || m[10] !== undefined)) || (m[9] !== undefined && m[10] !== undefined)) throw new RangeError('Invalid duration string');
+    const frac = f => (f === undefined ? 0n : BigInt(f.padEnd(9, '0')));
+    let ns = BigInt(m[10] || 0) * 1000000000n + frac(m[11]);
+    ns += BigInt(m[8] || 0) * 60000000000n + frac(m[9]) * 60n;
+    ns += BigInt(m[6] || 0) * 3600000000000n + frac(m[7]) * 3600n;
+    const hours = ns / 3600000000000n; ns %= 3600000000000n;
+    const minutes = ns / 60000000000n; ns %= 60000000000n;
+    const seconds = ns / 1000000000n; ns %= 1000000000n;
+    const ms = ns / 1000000n; ns %= 1000000n;
+    const us = ns / 1000n; ns %= 1000n;
+    const n = v => Number(sign * BigInt(v));
+    const out = [n(m[2] || 0), n(m[3] || 0), n(m[4] || 0), n(m[5] || 0), n(hours), n(minutes), n(seconds), n(ms), n(us), n(ns)].map(v => (v === 0 ? 0 : v));
+    return durationCheck(out);
+  }
+  function durationCheck(values) {
+    let sign = 0;
+    for (const n of values) {
+      if (n !== 0) {
+        const s = n < 0 ? -1 : 1;
+        if (sign !== 0 && s !== sign) throw new RangeError('Duration fields have mixed signs');
+        sign = s;
       }
-      const value = duration;
-      const numbers = {};
-      let supplied = false;
-      let sign = 0;
+    }
+    if (Math.abs(values[0]) >= 2 ** 32 || Math.abs(values[1]) >= 2 ** 32 || Math.abs(values[2]) >= 2 ** 32) throw new RangeError('Duration out of range');
+    const ns = BigInt(values[3]) * 86400000000000n + BigInt(values[4]) * 3600000000000n + BigInt(values[5]) * 60000000000n +
+      BigInt(values[6]) * 1000000000n + BigInt(values[7]) * 1000000n + BigInt(values[8]) * 1000n + BigInt(values[9]);
+    const limit = (2n ** 53n) * 1000000000n;
+    if (ns >= limit || ns <= -limit) throw new RangeError('Duration out of range');
+    return values;
+  }
+  function durationRecord(input) {
+    if (typeof input === 'string') return durationFromString(input);
+    if (input === null || (typeof input !== 'object' && typeof input !== 'function')) throw new TypeError('Duration must be an object');
+    // a Temporal.Duration is read from its internal slots (no observable getter calls)
+    const internal = typeof __thaw_temporal_duration === 'function' ? __thaw_temporal_duration(input) : undefined;
+    if (internal !== undefined) return durationCheck(internal);
+    const values = [];
+    let any = false;
+    for (const unit of DURATION_UNITS) {
+      const raw = input[unit];
+      if (raw === undefined) { values.push(0); continue; }
+      any = true;
+      const n = +raw;
+      if (!Number.isFinite(n) || Math.trunc(n) !== n) throw new RangeError(`Invalid duration ${unit}`);
+      values.push(n === 0 ? 0 : n);
+    }
+    if (!any) throw new TypeError('Duration has no fields');
+    return durationCheck(values);
+  }
+  // seconds..nanoseconds folded into one decimal string (exponent = digits below the unit)
+  function durationFraction(record, exponent) {
+    const [, , , , , , seconds, ms, us, nsv] = record;
+    if (exponent === 9 && ms === 0 && us === 0 && nsv === 0) return String(seconds);
+    if (exponent === 6 && us === 0 && nsv === 0) return String(ms);
+    if (exponent === 3 && nsv === 0) return String(us);
+    let ns = BigInt(nsv);
+    if (exponent >= 3) ns += BigInt(us) * 1000n;
+    if (exponent >= 6) ns += BigInt(ms) * 1000000n;
+    if (exponent >= 9) ns += BigInt(seconds) * 1000000000n;
+    const e = 10n ** BigInt(exponent);
+    const q = ns / e;
+    let r = ns % e;
+    if (r < 0n) r = -r;
+    const frac = String(r).padStart(exponent, '0').replace(/0+$/, '');
+    const sign = ns < 0n && q === 0n ? '-' : '';
+    return frac === '' ? `${sign}${q}` : `${sign}${q}.${frac}`;
+  }
+  class DurationFormat {
+    constructor(locales = undefined, options = undefined) {
+      if (new.target === undefined) throw new TypeError("Constructor Intl.DurationFormat requires 'new'");
+      const requested = intlRequestedLocale(locales, 'en');
+      if (options === undefined) options = Object.create(null);
+      else if (options === null || (typeof options !== 'object' && typeof options !== 'function')) throw new TypeError('options must be an object');
+      durationGetOption(options, 'localeMatcher', ['lookup', 'best fit'], 'best fit');
+      let numberingSystem = options.numberingSystem;
+      if (numberingSystem !== undefined) {
+        numberingSystem = String(numberingSystem);
+        if (!/^[a-zA-Z0-9]{3,8}(-[a-zA-Z0-9]{3,8})*$/.test(numberingSystem)) throw new RangeError(`Invalid numberingSystem: ${numberingSystem}`);
+        numberingSystem = numberingSystem.toLowerCase();
+      }
+      const supported = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('numberingSystem') : ['latn'];
+      const ext = /-u(?:-[a-z0-9]{2,8})*?-nu-([a-z0-9]{3,8})/i.exec(requested);
+      let resolvedNu = 'latn';
+      if (numberingSystem !== undefined && supported.includes(numberingSystem)) resolvedNu = numberingSystem;
+      else if (ext && supported.includes(ext[1].toLowerCase())) resolvedNu = ext[1].toLowerCase();
+      const extOk = ext && supported.includes(ext[1].toLowerCase());
+      const optionOverrides = numberingSystem !== undefined && supported.includes(numberingSystem) && ext && numberingSystem !== ext[1].toLowerCase();
+      const locale = ext && (!extOk || optionOverrides) ? requested.replace(/-nu-[a-z0-9]{3,8}/i, '').replace(/-u$/, '') : requested;
+      const style = durationGetOption(options, 'style', ['long', 'short', 'narrow', 'digital'], 'short');
+      const slot = { locale, numberingSystem: resolvedNu, style, units: {} };
+      let prev = '';
       for (const unit of DURATION_UNITS) {
-        const raw = value[unit];
-        if (raw === undefined) continue;
-        supplied = true;
-        const number = Number(raw);
-        if (!Number.isFinite(number) || !Number.isInteger(number)) throw new RangeError(`Invalid duration ${unit}`);
-        if (number !== 0) {
-          if (sign && Math.sign(number) !== sign) throw new RangeError('Duration fields have mixed signs');
-          sign = Math.sign(number);
-        }
-        numbers[unit] = number;
+        const styles = durationIsSubSecond(unit) ? DURATION_SUB_STYLES : durationIsTimeUnit(unit) ? DURATION_TIME_STYLES : DURATION_DATE_STYLES;
+        const digitalBase = durationIsTimeUnit(unit) || durationIsSubSecond(unit) ? 'numeric' : 'short';
+        const r = durationUnitOptions(unit, options, style, styles, digitalBase, prev);
+        slot.units[unit] = r;
+        prev = r.style;
       }
-      if (!supplied) throw new TypeError('Duration has no fields');
-      const parts = [];
-      for (const unit of DURATION_UNITS) {
-        const number = numbers[unit];
-        if (number === undefined) continue;
-        if (number === 0) continue;
-        if (this._style === 'digital' && ['hours', 'minutes', 'seconds'].includes(unit)) continue;
-        let name = table[style][unit];
-        // English long form pluralizes a non-unit count ("30 minutes").
-        if (this._language === 'en' && style === 'long' && number !== 1) {
-          name += 's';
-        }
-        parts.push(`${number}${table.unit}${name}`);
+      let fd = options.fractionalDigits;
+      if (fd !== undefined) {
+        fd = +fd;
+        if (Number.isNaN(fd) || fd < 0 || fd > 9) throw new RangeError('fractionalDigits must be between 0 and 9');
+        fd = Math.floor(fd);
       }
-      if (this._style === 'digital') {
-        const hours = Math.abs(numbers.hours || 0);
-        const minutes = Math.abs(numbers.minutes || 0);
-        const seconds = Math.abs(numbers.seconds || 0);
-        if (numbers.hours !== undefined || numbers.minutes !== undefined || numbers.seconds !== undefined) {
-          const fields = numbers.hours !== undefined
-            ? [String(hours), String(minutes).padStart(2, '0'), String(seconds).padStart(2, '0')]
-            : numbers.minutes !== undefined
-              ? [String(minutes), String(seconds).padStart(2, '0')]
-              : [String(seconds)];
-          parts.push(`${sign < 0 ? '-' : ''}${fields.join(':')}`);
-        }
-      }
-      return parts.join(table.separator);
+      slot.fractionalDigits = fd;
+      DURATION_SLOTS.set(this, slot);
     }
 
     resolvedOptions() {
-      return { locale: this.locale, style: this._style, numberingSystem: 'latn' };
+      const slot = durationSlot(this, 'resolvedOptions');
+      const result = { locale: slot.locale, numberingSystem: slot.numberingSystem, style: slot.style };
+      for (const unit of DURATION_UNITS) {
+        result[unit] = slot.units[unit].style;
+        result[unit + 'Display'] = slot.units[unit].display;
+      }
+      if (slot.fractionalDigits !== undefined) result.fractionalDigits = slot.fractionalDigits;
+      return result;
+    }
+
+    formatToParts(duration) {
+      const slot = durationSlot(this, 'formatToParts');
+      const record = durationRecord(duration);
+      const groups = [];
+      let needSeparator = false;
+      let displayNegativeSign = true;
+      for (let i = 0; i < DURATION_UNITS.length; i++) {
+        const unit = DURATION_UNITS[i];
+        let value = record[i];
+        let valueText = String(value);
+        const { style, display } = slot.units[unit];
+        const nfOpts = Object.create(null);
+        let done = false;
+        if (unit === 'seconds' || unit === 'milliseconds' || unit === 'microseconds') {
+          if (slot.units[DURATION_UNITS[i + 1]].style === 'numeric') {
+            valueText = durationFraction(record, unit === 'seconds' ? 9 : unit === 'milliseconds' ? 6 : 3);
+            nfOpts.maximumFractionDigits = slot.fractionalDigits === undefined ? 9 : slot.fractionalDigits;
+            nfOpts.minimumFractionDigits = slot.fractionalDigits === undefined ? 0 : slot.fractionalDigits;
+            nfOpts.roundingMode = 'trunc';
+            done = true;
+          }
+        }
+        let displayRequired = false;
+        if (unit === 'minutes' && needSeparator) {
+          displayRequired = slot.units.seconds.display === 'always' || record[6] !== 0 || record[7] !== 0 || record[8] !== 0 || record[9] !== 0;
+        }
+        const isZero = done ? /^-?0(\.0*)?$/.test(valueText) : value === 0;
+        if (!isZero || display !== 'auto' || displayRequired) {
+          let negZero = false;
+          if (displayNegativeSign) {
+            displayNegativeSign = false;
+            if (isZero && record.some(n => n < 0)) { negZero = true; }
+          } else {
+            nfOpts.signDisplay = 'never';
+          }
+          nfOpts.numberingSystem = slot.numberingSystem;
+          if (style === '2-digit') nfOpts.minimumIntegerDigits = 2;
+          if (style !== 'numeric' && style !== '2-digit') {
+            nfOpts.style = 'unit';
+            nfOpts.unit = unit.slice(0, -1);
+            nfOpts.unitDisplay = style;
+          } else {
+            nfOpts.useGrouping = false;
+          }
+          const nf = new Intl.NumberFormat(slot.locale, nfOpts);
+          let group;
+          if (!needSeparator) group = [];
+          else {
+            group = groups[groups.length - 1];
+            group.push({ type: 'literal', value: ':' });
+          }
+          const input = negZero ? -0 : (done || Math.abs(value) > Number.MAX_SAFE_INTEGER ? valueText : value);
+          for (const part of nf.formatToParts(input)) group.push({ type: part.type, value: part.value, unit: unit.slice(0, -1) });
+          if (!needSeparator) {
+            if (style === '2-digit' || style === 'numeric') needSeparator = true;
+            groups.push(group);
+          }
+        }
+        if (done) break;
+      }
+      const listStyle = slot.style === 'digital' ? 'short' : slot.style;
+      const lf = new Intl.ListFormat(slot.locale, { type: 'unit', style: listStyle });
+      const strings = groups.map(group => group.map(part => part.value).join(''));
+      const out = [];
+      let next = 0;
+      for (const part of lf.formatToParts(strings)) {
+        if (part.type === 'element') for (const p of groups[next++]) out.push(p);
+        else out.push({ type: part.type, value: part.value });
+      }
+      return out;
+    }
+
+    format(duration) {
+      return this.formatToParts(duration).map(part => part.value).join('');
     }
   }
+  Object.defineProperty(DurationFormat.prototype, Symbol.toStringTag, { value: 'Intl.DurationFormat', configurable: true });
 
   globalThis.Intl = Object.assign(
     { DateTimeFormat, NumberFormat, ListFormat, DisplayNames, DurationFormat },
@@ -2750,6 +2912,14 @@
     return resolved.valid && resolved.language === tag.split('-')[0];
   });
   Object.defineProperty(globalThis.Intl, 'getCanonicalLocales', { value: intlLocaleList, writable: true, configurable: true });
+  // `Intl.supportedValuesOf` (ECMA-402): the lists Node 22 reports, one array per key (generated from `Intl.supportedValuesOf`).
+  const INTL_SUPPORTED_VALUES = {"calendar":["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","gregory","hebrew","indian","islamic","islamic-civil","islamic-rgsa","islamic-tbla","islamic-umalqura","iso8601","japanese","persian","roc"],"collation":["compat","dict","emoji","eor","phonebk","phonetic","pinyin","searchjl","stroke","trad","unihan","zhuyin"],"currency":["AED","AFN","ALL","AMD","ANG","AOA","ARS","AUD","AWG","AZN","BAM","BBD","BDT","BGN","BHD","BIF","BMD","BND","BOB","BRL","BSD","BTN","BWP","BYN","BZD","CAD","CDF","CHF","CLP","CNY","COP","CRC","CUC","CUP","CVE","CZK","DJF","DKK","DOP","DZD","EGP","ERN","ETB","EUR","FJD","FKP","GBP","GEL","GHS","GIP","GMD","GNF","GTQ","GYD","HKD","HNL","HRK","HTG","HUF","IDR","ILS","INR","IQD","IRR","ISK","JMD","JOD","JPY","KES","KGS","KHR","KMF","KPW","KRW","KWD","KYD","KZT","LAK","LBP","LKR","LRD","LSL","LYD","MAD","MDL","MGA","MKD","MMK","MNT","MOP","MRU","MUR","MVR","MWK","MXN","MYR","MZN","NAD","NGN","NIO","NOK","NPR","NZD","OMR","PAB","PEN","PGK","PHP","PKR","PLN","PYG","QAR","RON","RSD","RUB","RWF","SAR","SBD","SCR","SDG","SEK","SGD","SHP","SLE","SLL","SOS","SRD","SSP","STN","SVC","SYP","SZL","THB","TJS","TMT","TND","TOP","TRY","TTD","TWD","TZS","UAH","UGX","USD","UYU","UZS","VES","VND","VUV","WST","XAF","XCD","XCG","XDR","XOF","XPF","XSU","YER","ZAR","ZMW","ZWG","ZWL"],"numberingSystem":["adlm","ahom","arab","arabext","bali","beng","bhks","brah","cakm","cham","deva","diak","fullwide","gara","gong","gonm","gujr","gukh","guru","hanidec","hmng","hmnp","java","kali","kawi","khmr","knda","krai","lana","lanatham","laoo","latn","lepc","limb","mathbold","mathdbl","mathmono","mathsanb","mathsans","mlym","modi","mong","mroo","mtei","mymr","mymrepka","mymrpao","mymrshan","mymrtlng","nagm","newa","nkoo","olck","onao","orya","osma","outlined","rohg","saur","segment","shrd","sind","sinh","sora","sund","sunu","takr","talu","tamldec","telu","thai","tibt","tirh","tnsa","tols","vaii","wara","wcho"],"timeZone":["Africa/Abidjan","Africa/Accra","Africa/Addis_Ababa","Africa/Algiers","Africa/Asmera","Africa/Bamako","Africa/Bangui","Africa/Banjul","Africa/Bissau","Africa/Blantyre","Africa/Brazzaville","Africa/Bujumbura","Africa/Cairo","Africa/Casablanca","Africa/Ceuta","Africa/Conakry","Africa/Dakar","Africa/Dar_es_Salaam","Africa/Djibouti","Africa/Douala","Africa/El_Aaiun","Africa/Freetown","Africa/Gaborone","Africa/Harare","Africa/Johannesburg","Africa/Juba","Africa/Kampala","Africa/Khartoum","Africa/Kigali","Africa/Kinshasa","Africa/Lagos","Africa/Libreville","Africa/Lome","Africa/Luanda","Africa/Lubumbashi","Africa/Lusaka","Africa/Malabo","Africa/Maputo","Africa/Maseru","Africa/Mbabane","Africa/Mogadishu","Africa/Monrovia","Africa/Nairobi","Africa/Ndjamena","Africa/Niamey","Africa/Nouakchott","Africa/Ouagadougou","Africa/Porto-Novo","Africa/Sao_Tome","Africa/Tripoli","Africa/Tunis","Africa/Windhoek","America/Adak","America/Anchorage","America/Anguilla","America/Antigua","America/Araguaina","America/Argentina/La_Rioja","America/Argentina/Rio_Gallegos","America/Argentina/Salta","America/Argentina/San_Juan","America/Argentina/San_Luis","America/Argentina/Tucuman","America/Argentina/Ushuaia","America/Aruba","America/Asuncion","America/Bahia","America/Bahia_Banderas","America/Barbados","America/Belem","America/Belize","America/Blanc-Sablon","America/Boa_Vista","America/Bogota","America/Boise","America/Buenos_Aires","America/Cambridge_Bay","America/Campo_Grande","America/Cancun","America/Caracas","America/Catamarca","America/Cayenne","America/Cayman","America/Chicago","America/Chihuahua","America/Ciudad_Juarez","America/Coral_Harbour","America/Cordoba","America/Costa_Rica","America/Coyhaique","America/Creston","America/Cuiaba","America/Curacao","America/Danmarkshavn","America/Dawson","America/Dawson_Creek","America/Denver","America/Detroit","America/Dominica","America/Edmonton","America/Eirunepe","America/El_Salvador","America/Fort_Nelson","America/Fortaleza","America/Glace_Bay","America/Godthab","America/Goose_Bay","America/Grand_Turk","America/Grenada","America/Guadeloupe","America/Guatemala","America/Guayaquil","America/Guyana","America/Halifax","America/Havana","America/Hermosillo","America/Indiana/Knox","America/Indiana/Marengo","America/Indiana/Petersburg","America/Indiana/Tell_City","America/Indiana/Vevay","America/Indiana/Vincennes","America/Indiana/Winamac","America/Indianapolis","America/Inuvik","America/Iqaluit","America/Jamaica","America/Jujuy","America/Juneau","America/Kentucky/Monticello","America/Kralendijk","America/La_Paz","America/Lima","America/Los_Angeles","America/Louisville","America/Lower_Princes","America/Maceio","America/Managua","America/Manaus","America/Marigot","America/Martinique","America/Matamoros","America/Mazatlan","America/Mendoza","America/Menominee","America/Merida","America/Metlakatla","America/Mexico_City","America/Miquelon","America/Moncton","America/Monterrey","America/Montevideo","America/Montserrat","America/Nassau","America/New_York","America/Nome","America/Noronha","America/North_Dakota/Beulah","America/North_Dakota/Center","America/North_Dakota/New_Salem","America/Ojinaga","America/Panama","America/Paramaribo","America/Phoenix","America/Port-au-Prince","America/Port_of_Spain","America/Porto_Velho","America/Puerto_Rico","America/Punta_Arenas","America/Rankin_Inlet","America/Recife","America/Regina","America/Resolute","America/Rio_Branco","America/Santarem","America/Santiago","America/Santo_Domingo","America/Sao_Paulo","America/Scoresbysund","America/Sitka","America/St_Barthelemy","America/St_Johns","America/St_Kitts","America/St_Lucia","America/St_Thomas","America/St_Vincent","America/Swift_Current","America/Tegucigalpa","America/Thule","America/Tijuana","America/Toronto","America/Tortola","America/Vancouver","America/Whitehorse","America/Winnipeg","America/Yakutat","Antarctica/Casey","Antarctica/Davis","Antarctica/DumontDUrville","Antarctica/Macquarie","Antarctica/Mawson","Antarctica/McMurdo","Antarctica/Palmer","Antarctica/Rothera","Antarctica/Syowa","Antarctica/Troll","Antarctica/Vostok","Arctic/Longyearbyen","Asia/Aden","Asia/Almaty","Asia/Amman","Asia/Anadyr","Asia/Aqtau","Asia/Aqtobe","Asia/Ashgabat","Asia/Atyrau","Asia/Baghdad","Asia/Bahrain","Asia/Baku","Asia/Bangkok","Asia/Barnaul","Asia/Beirut","Asia/Bishkek","Asia/Brunei","Asia/Calcutta","Asia/Chita","Asia/Colombo","Asia/Damascus","Asia/Dhaka","Asia/Dili","Asia/Dubai","Asia/Dushanbe","Asia/Famagusta","Asia/Gaza","Asia/Hebron","Asia/Hong_Kong","Asia/Hovd","Asia/Irkutsk","Asia/Jakarta","Asia/Jayapura","Asia/Jerusalem","Asia/Kabul","Asia/Kamchatka","Asia/Karachi","Asia/Katmandu","Asia/Khandyga","Asia/Krasnoyarsk","Asia/Kuala_Lumpur","Asia/Kuching","Asia/Kuwait","Asia/Macau","Asia/Magadan","Asia/Makassar","Asia/Manila","Asia/Muscat","Asia/Nicosia","Asia/Novokuznetsk","Asia/Novosibirsk","Asia/Omsk","Asia/Oral","Asia/Phnom_Penh","Asia/Pontianak","Asia/Pyongyang","Asia/Qatar","Asia/Qostanay","Asia/Qyzylorda","Asia/Rangoon","Asia/Riyadh","Asia/Saigon","Asia/Sakhalin","Asia/Samarkand","Asia/Seoul","Asia/Shanghai","Asia/Singapore","Asia/Srednekolymsk","Asia/Taipei","Asia/Tashkent","Asia/Tbilisi","Asia/Tehran","Asia/Thimphu","Asia/Tokyo","Asia/Tomsk","Asia/Ulaanbaatar","Asia/Urumqi","Asia/Ust-Nera","Asia/Vientiane","Asia/Vladivostok","Asia/Yakutsk","Asia/Yekaterinburg","Asia/Yerevan","Atlantic/Azores","Atlantic/Bermuda","Atlantic/Canary","Atlantic/Cape_Verde","Atlantic/Faeroe","Atlantic/Madeira","Atlantic/Reykjavik","Atlantic/South_Georgia","Atlantic/St_Helena","Atlantic/Stanley","Australia/Adelaide","Australia/Brisbane","Australia/Broken_Hill","Australia/Darwin","Australia/Eucla","Australia/Hobart","Australia/Lindeman","Australia/Lord_Howe","Australia/Melbourne","Australia/Perth","Australia/Sydney","Europe/Amsterdam","Europe/Andorra","Europe/Astrakhan","Europe/Athens","Europe/Belgrade","Europe/Berlin","Europe/Bratislava","Europe/Brussels","Europe/Bucharest","Europe/Budapest","Europe/Busingen","Europe/Chisinau","Europe/Copenhagen","Europe/Dublin","Europe/Gibraltar","Europe/Guernsey","Europe/Helsinki","Europe/Isle_of_Man","Europe/Istanbul","Europe/Jersey","Europe/Kaliningrad","Europe/Kiev","Europe/Kirov","Europe/Lisbon","Europe/Ljubljana","Europe/London","Europe/Luxembourg","Europe/Madrid","Europe/Malta","Europe/Mariehamn","Europe/Minsk","Europe/Monaco","Europe/Moscow","Europe/Oslo","Europe/Paris","Europe/Podgorica","Europe/Prague","Europe/Riga","Europe/Rome","Europe/Samara","Europe/San_Marino","Europe/Sarajevo","Europe/Saratov","Europe/Simferopol","Europe/Skopje","Europe/Sofia","Europe/Stockholm","Europe/Tallinn","Europe/Tirane","Europe/Ulyanovsk","Europe/Vaduz","Europe/Vatican","Europe/Vienna","Europe/Vilnius","Europe/Volgograd","Europe/Warsaw","Europe/Zagreb","Europe/Zurich","Indian/Antananarivo","Indian/Chagos","Indian/Christmas","Indian/Cocos","Indian/Comoro","Indian/Kerguelen","Indian/Mahe","Indian/Maldives","Indian/Mauritius","Indian/Mayotte","Indian/Reunion","Pacific/Apia","Pacific/Auckland","Pacific/Bougainville","Pacific/Chatham","Pacific/Easter","Pacific/Efate","Pacific/Enderbury","Pacific/Fakaofo","Pacific/Fiji","Pacific/Funafuti","Pacific/Galapagos","Pacific/Gambier","Pacific/Guadalcanal","Pacific/Guam","Pacific/Honolulu","Pacific/Kiritimati","Pacific/Kosrae","Pacific/Kwajalein","Pacific/Majuro","Pacific/Marquesas","Pacific/Midway","Pacific/Nauru","Pacific/Niue","Pacific/Norfolk","Pacific/Noumea","Pacific/Pago_Pago","Pacific/Palau","Pacific/Pitcairn","Pacific/Ponape","Pacific/Port_Moresby","Pacific/Rarotonga","Pacific/Saipan","Pacific/Tahiti","Pacific/Tarawa","Pacific/Tongatapu","Pacific/Truk","Pacific/Wake","Pacific/Wallis"],"unit":["acre","bit","byte","celsius","centimeter","day","degree","fahrenheit","fluid-ounce","foot","gallon","gigabit","gigabyte","gram","hectare","hour","inch","kilobit","kilobyte","kilogram","kilometer","liter","megabit","megabyte","meter","microsecond","mile","mile-scandinavian","milliliter","millimeter","millisecond","minute","month","nanosecond","ounce","percent","petabyte","pound","second","stone","terabit","terabyte","week","yard","year"]};
+  const intlSupportedValuesOf = { supportedValuesOf(key) {
+    const k = typeof key === 'symbol' ? (() => { throw new TypeError('Cannot convert a Symbol value to a string'); })() : String(key);
+    if (!Object.prototype.hasOwnProperty.call(INTL_SUPPORTED_VALUES, k)) throw new RangeError('Invalid key : ' + k);
+    return INTL_SUPPORTED_VALUES[k].slice();
+  } }.supportedValuesOf;
+  Object.defineProperty(globalThis.Intl, 'supportedValuesOf', { value: intlSupportedValuesOf, writable: true, configurable: true });
   for (const name of ['Collator', 'DateTimeFormat', 'DisplayNames', 'DurationFormat', 'ListFormat', 'NumberFormat', 'PluralRules', 'RelativeTimeFormat', 'Segmenter']) {
     const ctor = globalThis.Intl[name];
     if (typeof ctor === 'function' && !ctor.supportedLocalesOf) {

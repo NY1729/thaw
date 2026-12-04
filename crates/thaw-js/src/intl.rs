@@ -29,10 +29,15 @@ impl Interp {
         }
         self.run_builtin(&format!("(function () {{\n{POLYFILL}"))
             .unwrap_or_else(|_| panic!("thaw-js Intl polyfill must evaluate"));
-        // thaw-js has no `Intl.DurationFormat` (Node 22 lacks it, so feature detection must see
+        // thaw-js has no `Intl.DurationFormat` by default (Node 22 lacks it, so feature detection must see
         // `undefined`). The polyfill keeps it for the HIR lowering.
-        self.run_builtin("delete globalThis.Intl.DurationFormat")
-            .unwrap_or_else(|_| panic!("thaw-js must drop Intl.DurationFormat"));
+        // `THAW_JS_EXPOSE=durationformat` (the test262 runner sets it) keeps it for the conformance run.
+        if !std::env::var("THAW_JS_EXPOSE")
+            .is_ok_and(|v| v.split(',').any(|f| f == "durationformat"))
+        {
+            self.run_builtin("delete globalThis.Intl.DurationFormat")
+                .unwrap_or_else(|_| panic!("thaw-js must drop Intl.DurationFormat"));
+        }
         self.run(TO_LOCALE)
             .unwrap_or_else(|_| panic!("thaw-js toLocale* delegation must evaluate"));
     }
