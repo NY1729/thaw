@@ -903,6 +903,13 @@ impl<'a> FnLowerer<'a> {
                         let Expr::Ident(callee) = callee.as_ref() else {
                             return None;
                         };
+                        // `http.get(..)` is rewritten to a call of the `JsValue` module value `__thaw_value_node_http_get`:
+                        // a dynamic call, so the result is a `JsValue`.
+                        if callee.sym.starts_with("__thaw_value_")
+                            && self.scope.get(&self.resolve_binding(callee.sym.as_ref())) == Some(&HirType::JsValue)
+                        {
+                            return Some(HirType::JsValue);
+                        }
                         self.signatures
                             .get(&self.resolve_binding(callee.sym.as_ref()))
                             .map(|signature| signature.ret.clone())

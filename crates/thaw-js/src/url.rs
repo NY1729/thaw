@@ -398,9 +398,16 @@ const URL_PRELUDE: &str = r#"
   }
   var U = URLImpl.prototype;
   Object.defineProperty(U, Symbol.toStringTag, { value: 'URL', configurable: true });
-  function R(u) { return u['@@rec']; }
+  // Node's URL keeps its state in private members: kind 'm' (a private method) throws "Receiver must be ...", the
+  // others the private-field read. (A sloppy-mode nullish receiver arrives as globalThis and takes the same path.)
+  function R(u, kind) {
+    if ((typeof u !== 'object' && typeof u !== 'function') || u === null || !Object.prototype.hasOwnProperty.call(u, '@@rec')) {
+      throw new TypeError(kind === 'm' ? 'Receiver must be an instance of class URL' : 'Cannot read private member ' + (kind === 's' ? '#searchParams' : '#context') + ' from an object whose class did not declare it');
+    }
+    return u['@@rec'];
+  }
   function resync(u) { var sp = u['@@sp']; sp['@@list'] = []; parseQuery(sp['@@list'], R(u).query || ''); }
-  getter(U, 'href', function () { return serialize(R(this)); }, function (v) { var r = parseInto(new Rec(), String(v), null); this['@@rec'] = r; resync(this); });
+  getter(U, 'href', function () { return serialize(R(this, 'm')); }, function (v) { R(this); var r = parseInto(new Rec(), String(v), null); this['@@rec'] = r; resync(this); });
   getter(U, 'origin', function () {
     var r = R(this);
     if (r.scheme === 'blob') { try { return new URLImpl(r.opaque !== null ? r.opaque : r.path.join('/')).origin; } catch (e) { return 'null'; } }
@@ -437,7 +444,7 @@ const URL_PRELUDE: &str = r#"
     var r = R(this); if (r.opaque !== null) return;
     var s = String(v); setPath(r, s.charAt(0) === '/' || (isSpecial(r) && s.charAt(0) === '\\') ? s : '/' + s, isSpecial(r));
   });
-  getter(U, 'search', function () { var q = R(this).query; return q === null || q === '' ? '' : '?' + q; }, function (v) {
+  getter(U, 'search', function () { var q = R(this, 'm').query; return q === null || q === '' ? '' : '?' + q; }, function (v) {
     v = String(v); var r = R(this);
     if (v === '') r.query = null; else r.query = pct(v.charAt(0) === '?' ? v.slice(1) : v, isSpecial(r) ? SQUERY : QUERY);
     resync(this);
@@ -445,9 +452,9 @@ const URL_PRELUDE: &str = r#"
   getter(U, 'hash', function () { var f = R(this).fragment; return f === null || f === '' ? '' : '#' + f; }, function (v) {
     v = String(v); R(this).fragment = v === '' ? null : pct(v.charAt(0) === '#' ? v.slice(1) : v, FRAG);
   });
-  Object.defineProperty(U, 'searchParams', { get: function () { return this['@@sp']; }, enumerable: true, configurable: true });
-  def(U, 'toString', function () { return this.href; });
-  def(U, 'toJSON', function () { return this.href; });
+  Object.defineProperty(U, 'searchParams', { get: function () { R(this, 's'); return this['@@sp']; }, enumerable: true, configurable: true });
+  def(U, 'toString', function () { return serialize(R(this, 'm')); });
+  def(U, 'toJSON', function () { return serialize(R(this, 'm')); });
   var urlInspect = { [inspectSym](depth, options) {
     if (typeof depth === 'number' && depth < 0) return this;
     var keys = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'searchParams', 'hash'];
