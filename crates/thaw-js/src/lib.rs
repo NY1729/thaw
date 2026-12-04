@@ -2681,10 +2681,7 @@ impl Interp {
             Value::Number(n) => number_to_string(*n).into(),
             Value::Str(s) => s.clone(),
             Value::BigInt(b) => b.to_string().into(),
-            Value::Object(o) => {
-                if matches!(&*o.kind.borrow(), Kind::Array(_)) {
-                    return self.join(v, ",");
-                }
+            Value::Object(_) => {
                 if let Ok(p) = self.primitive_of(v, extras::Hint::String) {
                     return self.to_str(&p);
                 }
@@ -2792,10 +2789,7 @@ impl Interp {
     /// `to_str`, fallible: a nested array recurses through `try_join`, and an exception thrown by a
     /// user `toString` / `valueOf` / `@@toPrimitive` propagates (ToString(object) in Node).
     pub(crate) fn try_to_str(&mut self, v: &Value) -> R<JsStr> {
-        if let Value::Object(o) = v {
-            if matches!(&*o.kind.borrow(), Kind::Array(_)) {
-                return self.try_join(v, ",");
-            }
+        if let Value::Object(_) = v {
             let p = self.primitive_of(v, extras::Hint::String)?;
             // ToString of a boxed Symbol whose ToPrimitive gives the symbol itself throws (a bare symbol is
             // stringified by the caller, as `String(sym)` does)
@@ -2917,12 +2911,6 @@ impl Interp {
             }
         }
         Ok(out)
-    }
-
-    /// Infallible `join` for the `to_str` callers. ponytail: an array nested past the stack guard
-    /// joins as "" here (Node throws a RangeError); the paths that can throw use `try_join`.
-    pub(crate) fn join(&mut self, this: &Value, sep: &str) -> JsStr {
-        self.try_join(this, sep).unwrap_or_else(|_| "".into())
     }
 
     /// The string `Symbol.toStringTag` of a plain object on `Object.prototype` (Node prints it as
@@ -3596,6 +3584,9 @@ impl Interp {
             }
             return self.refuse_primitive_write(strict, target, key);
         };
+        if is_symbol_object(target) {
+            return self.refuse_primitive_write(strict, target, key);
+        }
         if self.proxy_set(o, key, &value, target, strict)? {
             return Ok(());
         }
@@ -4040,6 +4031,9 @@ impl Interp {
                     {
                         Value::Object(self.box_primitive(this.clone()))
                     }
+                    Value::Object(_) if def.uses_this && is_symbol_object(this) => {
+                        Value::Object(self.box_primitive(this.clone()))
+                    }
                     _ => this.clone(),
                 }
             };
@@ -4414,6 +4408,14 @@ impl Interp {
                 .rt
                 .bigint_proto
                 .clone()
+                .unwrap_or_else(|| self.object_proto.clone()),
+            Value::Object(_) => self
+                .symbol_ctor
+                .as_ref()
+                .and_then(|c| match find_in_chain(c, "prototype") {
+                    Some(Slot::Data(Value::Object(p))) => Some(p),
+                    _ => None,
+                })
                 .unwrap_or_else(|| self.object_proto.clone()),
             _ => self.bool_proto.clone(),
         };
@@ -7721,7 +7723,9 @@ impl Interp {
         match (l, r) {
             (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
             (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => false,
-            (Value::Object(_), Value::Object(_)) => strict_equals(l, r),
+            (Value::Object(_), Value::Object(_)) if is_symbol_object(l) == is_symbol_object(r) => {
+                strict_equals(l, r)
+            }
             (Value::Str(_), Value::Str(_)) => strict_equals(l, r),
             (Value::BigInt(x), Value::BigInt(y)) => x == y,
             (Value::BigInt(x), Value::Str(s)) | (Value::Str(s), Value::BigInt(x)) => {
