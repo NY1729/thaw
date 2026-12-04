@@ -1926,7 +1926,7 @@ fn libm_and_dl_args() -> [&'static str; 2] {
 }
 
 #[cfg(windows)]
-fn libm_and_dl_args() -> [&'static str; 11] {
+fn libm_and_dl_args() -> [&'static str; 12] {
     crate::msvc::system_libs()
 }
 
@@ -2514,7 +2514,11 @@ fn staticlib_artifact_path(stdout: &str, pkg: &str) -> Option<PathBuf> {
             .flatten()
             .filter_map(serde_json::Value::as_str)
             .map(PathBuf::from)
-            .find(|path| path.extension().is_some_and(|extension| extension == "a"))
+            // MSVC names a staticlib `<crate>.lib`; everything else `lib<crate>.a`.
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "a" || (cfg!(windows) && extension == "lib"))
+            })
         {
             return Some(path);
         }

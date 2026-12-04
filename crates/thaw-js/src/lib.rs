@@ -8396,7 +8396,11 @@ pub(crate) fn host_symbol(name: &std::ffi::CStr) -> *mut std::ffi::c_void {
         }
     }
     // SAFETY: plain symbol lookup in the running executable.
-    unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }
+    #[cfg(unix)]
+    return unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    // Windows has no RTLD_DEFAULT; only the registered table resolves symbols there.
+    #[cfg(not(unix))]
+    std::ptr::null_mut()
 }
 
 #[cfg(target_os = "linux")]
