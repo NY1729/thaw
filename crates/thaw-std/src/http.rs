@@ -3784,6 +3784,7 @@ fn parse_headers(request: &str) -> Vec<(String, String)> {
 
 /// Node's `request.headers`: lowercased names; a repeated name keeps its first value for the headers Node
 /// documents as discard-duplicates, joins `cookie` with `; `, and joins everything else with `, `.
+#[cfg(test)]
 fn merge_request_headers(raw: &[(String, String)]) -> Vec<(String, String)> {
     merge_request_headers_with(raw, false)
 }
