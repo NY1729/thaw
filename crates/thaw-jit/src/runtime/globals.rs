@@ -470,13 +470,11 @@ extern "C" fn set_like_dictionary(handle: f64) -> f64 {
 
 static STRING_CONSTANTS: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 #[link(name = "m")]
 extern "C" {
     fn fmod(left: f64, right: f64) -> f64;
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn minimum(left: f64, right: f64) -> f64 {
     if left.is_nan() || right.is_nan() {
         return f64::NAN;
@@ -495,7 +493,6 @@ extern "C" fn minimum(left: f64, right: f64) -> f64 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_family = "unix"))]
 extern "C" fn maximum(left: f64, right: f64) -> f64 {
     if left.is_nan() || right.is_nan() {
         return f64::NAN;

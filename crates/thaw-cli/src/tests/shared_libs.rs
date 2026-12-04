@@ -207,7 +207,7 @@ fn lib_built_clamp(dir: &Path, store_name: &str) -> (PathBuf, String, PathBuf) {
     let store = dir.join(store_name);
     let (key, built) = lib_build("clamp-fixture", &registry, &store, false, RtVariant::Base).unwrap();
     assert!(built);
-    let so = store.join("store").join(&key).join("libthaw_pkg_clamp_fixture.so");
+    let so = store.join("store").join(&key).join(if cfg!(target_vendor = "apple") { "libthaw_pkg_clamp_fixture.dylib" } else { "libthaw_pkg_clamp_fixture.so" });
     (store, key, so)
 }
 
@@ -220,18 +220,31 @@ fn lib_build_clamp_fixture_exports_scalar_symbol() {
     let header = std::fs::read_to_string(entry.join("clamp_fixture.h")).unwrap();
     assert!(header.contains("double thaw_pkg_clamp_fixture_clamp(double, double, double);"), "{header}");
 
-    let nm = lib_command_stdout(Command::new("nm").arg("-D").arg("--defined-only").arg(&so));
+    // GNU nm lists the dynamic table; Apple nm lists global defined symbols with a leading `_`.
+    let nm = if cfg!(target_vendor = "apple") {
+        lib_command_stdout(Command::new("nm").args(["-g", "-U"]).arg(&so))
+            .lines()
+            .map(|line| line.replacen(" _", " ", 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        lib_command_stdout(Command::new("nm").arg("-D").arg("--defined-only").arg(&so))
+    };
     let defined: Vec<&str> = nm.lines().filter_map(|line| line.split_whitespace().nth(2)).collect();
     assert!(defined.contains(&"thaw_pkg_clamp_fixture_clamp"), "{nm}");
     assert!(!defined.contains(&"greet"), "{nm}");
     assert!(defined.iter().all(|name| name.starts_with("thaw_pkg_") || name.starts_with("__thaw_pkg_")), "{nm}");
 
-    let dynamic = lib_command_stdout(Command::new("readelf").arg("-d").arg(&so));
-    assert!(dynamic.contains("libthaw_rt.so.1"), "{dynamic}");
-
-    // `.thaw.pkg` is the manifest without its sha256.
-    let section = lib_command_stdout(Command::new("readelf").args(["-p", ".thaw.pkg"]).arg(&so));
-    assert!(section.contains("\"name\": \"clamp-fixture\""), "{section}");
+    if cfg!(target_vendor = "apple") {
+        let dynamic = lib_command_stdout(Command::new("otool").arg("-L").arg(&so));
+        assert!(dynamic.contains("libthaw_rt.1.dylib"), "{dynamic}");
+    } else {
+        let dynamic = lib_command_stdout(Command::new("readelf").arg("-d").arg(&so));
+        assert!(dynamic.contains("libthaw_rt.so.1"), "{dynamic}");
+        // `.thaw.pkg` is the manifest without its sha256.
+        let section = lib_command_stdout(Command::new("readelf").args(["-p", ".thaw.pkg"]).arg(&so));
+        assert!(section.contains("\"name\": \"clamp-fixture\""), "{section}");
+    }
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(entry.join("thaw.json")).unwrap()).unwrap();
     assert_eq!(manifest["not_exported"][0]["name"], "greet");
@@ -270,6 +283,44 @@ fn lib_called_from_c() {
             .arg("-o")
             .arg(&exe),
     );
+    let out = lib_command_stdout(Command::new(&exe).env_remove("LD_LIBRARY_PATH"));
+    assert_eq!(out, "3\n1\n2\nnan\n1.5\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// The library compiled with the ahead-of-time scalar lowering (the only path on arm64) gives the C caller the
+// same answers as the thaw-jit one. Both modes are correct, so another test building a library at the same
+// moment cannot be disturbed by the variable.
+#[test]
+fn lib_called_from_c_with_ahead_of_time_scalar_programs() {
+    let dir = lib_test_dir("c-aot");
+    std::env::set_var("THAW_JIT_AOT", "1");
+    let (_store, _key, so) = lib_built_clamp(&dir, "store");
+    std::env::remove_var("THAW_JIT_AOT");
+    std::fs::write(
+        dir.join("main.c"),
+        "#include <stdio.h>\n#include <math.h>\ndouble thaw_pkg_clamp_fixture_clamp(double, double, double);\n\
+         int main(void) {\n  double c[5][3] = {{5,1,3},{0,1,3},{2,1,3},{NAN,1,3},{9,8.5,1.5}};\n\
+         for (int i = 0; i < 5; i++) printf(\"%g\\n\", thaw_pkg_clamp_fixture_clamp(c[i][0], c[i][1], c[i][2]));\n  return 0;\n}\n",
+    )
+    .unwrap();
+    let exe = dir.join("c_client");
+    lib_command_stdout(
+        Command::new("cc")
+            .arg(dir.join("main.c"))
+            .arg(&so)
+            .arg(format!("-Wl,-rpath,{}", so.parent().unwrap().display()))
+            .arg("-lm")
+            .arg("-o")
+            .arg(&exe),
+    );
+    // No call into the JIT remains: every program was lowered by the code generator.
+    let undefined = if cfg!(target_vendor = "apple") {
+        lib_command_stdout(Command::new("nm").arg("-u").arg(&so))
+    } else {
+        lib_command_stdout(Command::new("nm").arg("-D").arg("--undefined-only").arg(&so))
+    };
+    assert!(!undefined.contains("thaw_jit_call_f64"), "{undefined}");
     let out = lib_command_stdout(Command::new(&exe).env_remove("LD_LIBRARY_PATH"));
     assert_eq!(out, "3\n1\n2\nnan\n1.5\n");
     let _ = std::fs::remove_dir_all(dir);
