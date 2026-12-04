@@ -1,5 +1,5 @@
 {
   "name": "dynamic value compared strictly with an optional string element",
   "expect": "matched",
-  "source": "import path from 'node:path';\n\nfunction main(): void {\n  const ex: string[] = ['/a/b.js', '.js'];\n  const e = ex[1];\n  const a = path.posix.extname('/a/b.js');\n  console.log(a === e, a !== e, e === a);\n  const none: string | undefined = undefined as string | undefined;\n  console.log(a === none, a !== none);\n}\n"
+  "source": "import path from 'node:path';\n\nfunction main(): void {\n  const ex: string[] = ['/a/b.js', '.js'];\n  const e = ex[1];\n  const a = path.posix.extname('/a/b.js');\n  console.log(a === e, a !== e, e === a);\n  const extname = path.posix.extname;\n  const b = extname('/a/b.js');\n  console.log(b === e, b !== e, e === b, b === ex[1]);\n  const none: string | undefined = undefined as string | undefined;\n  console.log(a === none, a !== none, b === none, b !== none);\n}\n"
 }
