@@ -8752,6 +8752,8 @@ fn declare_hoisted(names: &[Rc<str>], scope: &Rc<Scope>) {
 }
 
 #[cfg(test)]
+mod arguments_mapped_tests;
+#[cfg(test)]
 mod array_exotic_tests;
 #[cfg(test)]
 mod array_proto_tests;
@@ -8857,8 +8859,6 @@ mod prop_array_length_tests;
 mod prop_configurable_tests;
 #[cfg(test)]
 mod prop_get_tests;
-#[cfg(test)]
-mod arguments_mapped_tests;
 #[cfg(test)]
 mod proxy_trap_tests;
 #[cfg(test)]
