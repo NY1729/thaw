@@ -507,11 +507,10 @@ fn heap_referrers(sig: &str) {
             q.push_back(n);
         }
     }
-    let target = (false, start);
     while let Some(n) = q.pop_front() {
         for &m in fwd.get(&n).map(Vec::as_slice).unwrap_or(&[]) {
-            if !prev.contains_key(&m) {
-                prev.insert(m, Some(n));
+            if let std::collections::hash_map::Entry::Vacant(e) = prev.entry(m) {
+                e.insert(Some(n));
                 q.push_back(m);
             }
         }
@@ -540,7 +539,7 @@ fn heap_referrers(sig: &str) {
             ) + &format!(
                 " root={}",
                 show(n)
-                    .replace(|c: char| c == '@', "#")
+                    .replace('@', "#")
                     .split(' ')
                     .skip(1)
                     .collect::<Vec<_>>()

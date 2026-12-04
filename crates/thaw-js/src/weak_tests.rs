@@ -45,6 +45,8 @@ fn weak_frozen_and_exotic_keys_and_invisibility() {
 #[test]
 fn weak_ephemeron_cycle_and_weakref_are_collected() {
     force_enabled();
+    // an automatic (stress) collection between the steps would legitimately free the targets early
+    crate::gc::no_auto();
     let mut it = Interp::new();
     run(
         &mut it,
@@ -81,6 +83,7 @@ fn weak_entries_of_a_dropped_map_are_pruned() {
 #[test]
 fn bound_function_cycles_are_collected() {
     force_enabled();
+    crate::gc::no_auto();
     let mut it = Interp::new();
     run(
         &mut it,
