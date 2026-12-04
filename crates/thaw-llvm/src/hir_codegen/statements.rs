@@ -502,7 +502,18 @@ impl<'ctx> HirCompiler<'ctx> {
     /// adapter, which releases the result once it is encoded) may always drop one reference.
     pub(super) fn compile_owned_return_value(&mut self, expr: &HirExpr) -> Result<BasicValueEnum<'ctx>, String> {
         let value = self.compile_expr(expr)?;
-        if self.expr_hir_type(expr) == Some(HirType::JsValue) && value.is_int_value() && !jsvalue_expr_is_fresh(expr) {
+        // only lambdas (the callbacks whose adapters release their result) return owned handles; a named
+        // function keeps returning its borrowed argument as is, and its callers do not release the result
+        let in_lambda = self
+            .current_function()
+            .get_name()
+            .to_str()
+            .is_ok_and(|name| name.starts_with("__thaw_lambda"));
+        if in_lambda
+            && self.expr_hir_type(expr) == Some(HirType::JsValue)
+            && value.is_int_value()
+            && !jsvalue_expr_is_fresh(expr)
+        {
             self.builder
                 .build_call(
                     self.module.get_function("thaw_tjs_retain_handle").unwrap(),
