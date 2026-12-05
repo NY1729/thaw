@@ -299,7 +299,8 @@ const URL_PRELUDE: &str = r#"
     });
   }
     // WebIDL USVString conversion: ToString (a Symbol throws TypeError), unlike String(x).
-  function tostr(x) { return `${x}`; }
+  // A Symbol argument from compiled code arrives as its wire text (`\u0003[R]<id>[:description]`).
+  function tostr(x) { if (typeof x === 'string' && /^\u0003R?\d+(:|$)/.test(x)) throw new TypeError('Cannot convert a Symbol value to a string'); return `${x}`; }
   def(P, 'append', function (k, v) { need(2, arguments); this['@@list'].push([tostr(k), tostr(v)]); update(this); });
   def(P, 'delete', function (k, v) {
     need(1, arguments);
