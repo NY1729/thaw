@@ -107,7 +107,9 @@ pub fn mem_trace_line(label: &str) -> String {
 pub fn mem_trace_report(label: &str) {
     if std::env::var_os("THAW_JS_MEM_TRACE").is_some() {
         eprintln!("{}", mem_trace_line(label));
-        if label == "exit" && std::env::var_os("THAW_JS_HEAP_STATS").is_some() {
+        if (label == "exit" || label == "teardown-before")
+            && std::env::var_os("THAW_JS_HEAP_STATS").is_some()
+        {
             heap_census();
         }
     }
