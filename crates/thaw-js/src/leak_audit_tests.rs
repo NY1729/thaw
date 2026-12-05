@@ -954,7 +954,7 @@ fn gc_edges_match_rc_clones() {
     );
 
     // The registry snapshot holds every live node, once.
-    let (objs, scopes) = snapshot();
+    let (objs, scopes) = snapshot(false);
     let (n_objs, n_scopes) = counts();
     assert_eq!(objs.iter().flatten().count(), n_objs);
     assert_eq!(scopes.iter().flatten().count(), n_scopes);
