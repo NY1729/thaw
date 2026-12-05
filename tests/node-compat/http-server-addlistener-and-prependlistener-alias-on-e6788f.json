@@ -1,0 +1,5 @@
+{
+  "name": "http server addListener and prependListener alias on",
+  "expect": "matched",
+  "source": "import http from 'node:http';\nasync function main(): Promise<void> {\n  const server = http.createServer((req, res) => { res.end('ok'); });\n  server.listen(0, '127.0.0.1');\n  server.addListener('listening', () => {\n    console.log('addListener listening');\n    server.close();\n  });\n  server.prependListener('close', () => console.log('prependListener close'));\n}\n"
+}
