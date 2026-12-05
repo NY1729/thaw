@@ -142,6 +142,7 @@ enum WaitOutcome {
     Stopped,
 }
 
+#[allow(dead_code)] // Async is constructed once waitAsync is wired to the compiler
 enum WaiterKind {
     Sync,
     /// `waitAsync`: a wake posts the token to the owning thread's mailbox, whose loop resolves the promise.
@@ -164,7 +165,7 @@ fn futex_table() -> &'static Mutex<HashMap<FutexKey, VecDeque<Arc<Waiter>>>> {
 /// The element at `offset` (4 or 8 bytes wide, aligned) read atomically; `None` when it is out of range or misaligned.
 fn load_shared_element(block: &SharedBlock, offset: usize, width: usize) -> Option<i64> {
     let len = block.len.load(Ordering::Acquire);
-    if offset % width != 0 || offset + width > len {
+    if !offset.is_multiple_of(width) || offset + width > len {
         return None;
     }
     // SAFETY: in range of the live allocation and naturally aligned (the allocation is 16-byte aligned).
@@ -275,6 +276,7 @@ fn futex_notify(id: u64, offset: usize, count: usize) -> usize {
 
 /// `Atomics.waitAsync`: `NotEqual` when the element already differs, otherwise the waiter is queued and a wake posts
 /// `token` (as a message) to `mailbox`. A timeout is the caller's business (`futex_cancel_async`).
+#[allow(dead_code)]
 fn futex_wait_async(id: u64, offset: usize, width: usize, expected: i64, mailbox: Arc<Mailbox>, token: u64) -> WaitOutcome {
     let Some(block) = shared_block(id) else {
         return WaitOutcome::NotEqual;
@@ -291,6 +293,7 @@ fn futex_wait_async(id: u64, offset: usize, width: usize, expected: i64, mailbox
 }
 
 /// A `waitAsync` timeout: true when the token was still queued (and is now gone), false when a wake already took it.
+#[allow(dead_code)]
 fn futex_cancel_async(id: u64, offset: usize, token: u64) -> bool {
     let mut table = futex_table().lock().expect("futex lock");
     let Some(queue) = table.get_mut(&(id, offset)) else {
