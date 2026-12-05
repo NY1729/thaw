@@ -47,14 +47,14 @@ impl Interp {
             if let Some(c) = &cut {
                 end = frames[..end]
                     .iter()
-                    .rposition(|(d, _)| Rc::ptr_eq(d, c))
+                    .rposition(|(d, _, _)| Rc::ptr_eq(d, c))
                     .unwrap_or(0);
             }
             let picked: Vec<(Option<Rc<str>>, bool)> = frames[..end]
                 .iter()
                 .rev()
                 .take(limit)
-                .map(|(d, ctor)| (d.name.clone(), *ctor))
+                .map(|(d, ctor, _)| (d.name.clone(), *ctor))
                 .collect();
             let items = picked
                 .into_iter()
