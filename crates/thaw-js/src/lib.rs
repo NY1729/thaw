@@ -9194,6 +9194,8 @@ mod array_proto_tests;
 #[cfg(test)]
 mod arraybuffer_detach_tests;
 #[cfg(test)]
+mod buffer_fast_tests;
+#[cfg(test)]
 mod buffer_members_tests;
 #[cfg(test)]
 mod builtin_integrity_tests;

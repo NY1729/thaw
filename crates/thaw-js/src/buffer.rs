@@ -1,5 +1,6 @@
 //! `Buffer`, `TextEncoder`, `TextDecoder` on top of the typed arrays (UTF-8 conversion is native, the rest JS).
 
+use crate::typed::{is_immutable, Ty, TypedArr};
 use crate::*;
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -16,9 +17,38 @@ fn byte_window(it: &mut Interp, a: &[Value]) -> R<Vec<u8>> {
     Ok(bytes[start..end.max(start)].to_vec())
 }
 
+/// A live `Uint8Array`-backed view (a `Buffer`) and its current length in bytes.
+fn u8_view(v: &Value) -> Option<(TypedArr, usize)> {
+    let t = Interp::typed_of(v)?;
+    if t.ty != Ty::U8 {
+        return None;
+    }
+    let n = t.view_len()?;
+    Some((t, n))
+}
+
+/// A whole non-negative number argument as an index (`None` for a fraction, NaN, a negative or a non-number).
+fn index_arg(v: &Value) -> Option<usize> {
+    match v {
+        Value::Number(n) if *n >= 0.0 && n.fract() == 0.0 && *n < 9_007_199_254_740_992.0 => {
+            Some(*n as usize)
+        }
+        _ => None,
+    }
+}
+
+/// `undefined` (the caller's slow path, which owns every error and odd-argument case) or the index.
+fn index_or_default(v: &Value, default: usize) -> Option<usize> {
+    match v {
+        Value::Undefined => Some(default),
+        v => index_arg(v),
+    }
+}
+
 impl Interp {
     pub(crate) fn install_buffer(&mut self) {
         let g = self.global.clone();
+        self.install_buffer_fast();
         let f = self.native(|it, _, a| {
             let s = it.to_str(&arg(a, 0));
             // a lone surrogate is U+FFFD in UTF-8 (the string layer keeps it as a private-use char)
@@ -214,13 +244,332 @@ impl Interp {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test switch: every fast native answers `undefined`, so the JS beside it does the work (`buffer_fast_tests`).
+    pub(crate) static FAST_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Interp {
+    /// Declares one fast-path native `name` (see `install_buffer_fast`).
+    fn fast_native(&mut self, name: &str, f: impl Fn(&mut Interp, &[Value]) -> R<Value> + 'static) {
+        let g = self.global.clone();
+        let native = self.native(move |it, _, a| {
+            #[cfg(test)]
+            if FAST_OFF.with(std::cell::Cell::get) {
+                return Ok(Value::Undefined);
+            }
+            f(it, a)
+        });
+        g.declare(name, native, true);
+    }
+
+    /// Fast paths of the hot `Buffer` methods. Each native handles only the plain case (a live Uint8Array receiver, whole
+    /// in-range numbers) and answers `undefined` for anything else, so the JS beside it keeps every error message and
+    /// every odd-argument behavior.
+    fn install_buffer_fast(&mut self) {
+        // (buf, offset, code): code = size | signed 16 | little-endian 32 | float 64 -> the number, or undefined
+        self.fast_native("__thaw_buf_read", |_, a| {
+            let Some((t, n)) = u8_view(&arg(a, 0)) else {
+                return Ok(Value::Undefined);
+            };
+            let (Some(off), Value::Number(code)) = (index_or_default(&arg(a, 1), 0), arg(a, 2))
+            else {
+                return Ok(Value::Undefined);
+            };
+            let code = code as u32;
+            let size = (code & 15) as usize;
+            if off + size > n {
+                return Ok(Value::Undefined);
+            }
+            let d = t.data.borrow();
+            let b = &d[t.off + off..t.off + off + size];
+            let little = code & 32 != 0;
+            let mut raw = [0u8; 8];
+            raw[..size].copy_from_slice(b);
+            if !little {
+                raw[..size].reverse();
+            }
+            let u = u64::from_le_bytes(raw);
+            Ok(Value::Number(if code & 64 != 0 {
+                if size == 4 {
+                    f64::from(f32::from_bits(u as u32))
+                } else {
+                    f64::from_bits(u)
+                }
+            } else if code & 16 != 0 {
+                let shift = 64 - 8 * size as u32;
+                (((u << shift) as i64) >> shift) as f64
+            } else {
+                u as f64
+            }))
+        });
+        // (buf, value, offset, code) -> offset + size, or undefined
+        self.fast_native("__thaw_buf_write", |_, a| {
+            let Some((t, n)) = u8_view(&arg(a, 0)) else {
+                return Ok(Value::Undefined);
+            };
+            let (Value::Number(x), Some(off), Value::Number(code)) =
+                (arg(a, 1), index_or_default(&arg(a, 2), 0), arg(a, 3))
+            else {
+                return Ok(Value::Undefined);
+            };
+            let code = code as u32;
+            let size = (code & 15) as usize;
+            if off + size > n || is_immutable(&t.data) {
+                return Ok(Value::Undefined);
+            }
+            let u: u64 = if code & 64 != 0 {
+                if size == 4 {
+                    u64::from((x as f32).to_bits())
+                } else {
+                    x.to_bits()
+                }
+            } else {
+                let bits = 8 * size as u32;
+                let (lo, hi) = if code & 16 != 0 {
+                    (
+                        -(2f64.powi(bits as i32 - 1)),
+                        2f64.powi(bits as i32 - 1) - 1.0,
+                    )
+                } else {
+                    (0.0, 2f64.powi(bits as i32) - 1.0)
+                };
+                if x.fract() != 0.0 || !x.is_finite() || x < lo || x > hi {
+                    return Ok(Value::Undefined);
+                }
+                x as i64 as u64
+            };
+            let mut raw = u.to_le_bytes();
+            if code & 32 == 0 {
+                raw[..size].reverse();
+            }
+            let mut d = t.data.borrow_mut();
+            d[t.off + off..t.off + off + size].copy_from_slice(&raw[..size]);
+            Ok(Value::Number((off + size) as f64))
+        });
+        // (buf, value, start, end, encoding) -> true when filled; a number, a utf8 string or a Uint8Array pattern
+        self.fast_native("__thaw_buf_fill", |_, a| {
+            let Some((t, n)) = u8_view(&arg(a, 0)) else {
+                return Ok(Value::Undefined);
+            };
+            let (Some(start), Some(end)) = (
+                index_or_default(&arg(a, 2), 0),
+                index_or_default(&arg(a, 3), n),
+            ) else {
+                return Ok(Value::Undefined);
+            };
+            let mut pat: Vec<u8> = match arg(a, 1) {
+                Value::Number(x) => {
+                    // `v & 255`: ToInt32 wraps, so a whole number is its low byte
+                    vec![
+                        (if x.is_finite() {
+                            x.trunc().rem_euclid(256.0)
+                        } else {
+                            0.0
+                        }) as u8,
+                    ]
+                }
+                Value::Str(s) => {
+                    let utf8 = match arg(a, 4) {
+                        Value::Undefined => true,
+                        Value::Str(e) => matches!(&*e.to_string().to_lowercase(), "utf8" | "utf-8"),
+                        _ => false,
+                    };
+                    if !utf8 {
+                        return Ok(Value::Undefined);
+                    }
+                    crate::builtins::lossy_out(&s).as_bytes().to_vec()
+                }
+                v => match u8_view(&v) {
+                    Some((p, pn)) => p.data.borrow()[p.off..p.off + pn].to_vec(),
+                    None => return Ok(Value::Undefined),
+                },
+            };
+            if is_immutable(&t.data) {
+                return Ok(Value::Undefined);
+            }
+            if pat.is_empty() {
+                pat.push(0);
+            }
+            let end = end.min(n);
+            if start < end {
+                let mut d = t.data.borrow_mut();
+                let w = &mut d[t.off + start..t.off + end];
+                if let [b] = pat[..] {
+                    w.fill(b);
+                } else {
+                    for (i, x) in w.iter_mut().enumerate() {
+                        *x = pat[i % pat.len()];
+                    }
+                }
+            }
+            Ok(Value::Bool(true))
+        });
+        // (a, b) -> -1 | 0 | 1 over two Uint8Arrays
+        self.fast_native("__thaw_buf_compare", |_, a| {
+            let (Some((x, xn)), Some((y, yn))) = (u8_view(&arg(a, 0)), u8_view(&arg(a, 1))) else {
+                return Ok(Value::Undefined);
+            };
+            let (dx, dy) = (x.data.borrow(), y.data.borrow());
+            let ord = dx[x.off..x.off + xn].cmp(&dy[y.off..y.off + yn]);
+            Ok(Value::Number(ord as i8 as f64))
+        });
+        // (src, target, targetStart, sourceStart, sourceEnd) -> bytes copied, or undefined
+        self.fast_native("__thaw_buf_copy", |_, a| {
+            let (Some((s, sn)), Some((d, dn))) = (u8_view(&arg(a, 0)), u8_view(&arg(a, 1))) else {
+                return Ok(Value::Undefined);
+            };
+            let (Some(ts), Some(ss), Some(se)) = (
+                index_or_default(&arg(a, 2), 0),
+                index_or_default(&arg(a, 3), 0),
+                index_or_default(&arg(a, 4), sn),
+            ) else {
+                return Ok(Value::Undefined);
+            };
+            // a source range past the end is the JS path's (it writes `undefined` -> 0 for the missing bytes)
+            if se > sn || ss > sn || is_immutable(&d.data) {
+                return Ok(Value::Undefined);
+            }
+            let n = (se as i64 - ss as i64).min(dn as i64 - ts as i64);
+            if n <= 0 {
+                return Ok(Value::Number(0.0));
+            }
+            let n = n as usize;
+            if Rc::ptr_eq(&s.data, &d.data) {
+                d.data
+                    .borrow_mut()
+                    .copy_within(s.off + ss..s.off + ss + n, d.off + ts);
+            } else {
+                let src = s.data.borrow();
+                d.data.borrow_mut()[d.off + ts..d.off + ts + n]
+                    .copy_from_slice(&src[s.off + ss..s.off + ss + n]);
+            }
+            Ok(Value::Number(n as f64))
+        });
+        // (out, pos, item, limit) -> bytes copied from the front of `item` into `out` at `pos`, at most `limit`
+        self.fast_native("__thaw_buf_copy_into", |_, a| {
+            let (Some((o, on)), Some((s, sn))) = (u8_view(&arg(a, 0)), u8_view(&arg(a, 2))) else {
+                return Ok(Value::Undefined);
+            };
+            let (Some(pos), Some(limit)) = (index_arg(&arg(a, 1)), index_arg(&arg(a, 3))) else {
+                return Ok(Value::Undefined);
+            };
+            if pos > on || is_immutable(&o.data) {
+                return Ok(Value::Undefined);
+            }
+            let n = sn.min(limit).min(on - pos);
+            if Rc::ptr_eq(&s.data, &o.data) {
+                o.data
+                    .borrow_mut()
+                    .copy_within(s.off..s.off + n, o.off + pos);
+            } else {
+                let src = s.data.borrow();
+                o.data.borrow_mut()[o.off + pos..o.off + pos + n]
+                    .copy_from_slice(&src[s.off..s.off + n]);
+            }
+            Ok(Value::Number(n as f64))
+        });
+        // (buf, needle byte | Uint8Array, from, last) -> index or -1; `from` is the first (or, last, the highest) start
+        self.fast_native("__thaw_buf_search", |_, a| {
+            let Some((t, n)) = u8_view(&arg(a, 0)) else {
+                return Ok(Value::Undefined);
+            };
+            let needle: Vec<u8> = match arg(a, 1) {
+                Value::Number(x) if x.fract() == 0.0 && (0.0..256.0).contains(&x) => vec![x as u8],
+                v => match u8_view(&v) {
+                    Some((p, pn)) => p.data.borrow()[p.off..p.off + pn].to_vec(),
+                    None => return Ok(Value::Undefined),
+                },
+            };
+            let Value::Number(lo) = arg(a, 2) else {
+                return Ok(Value::Undefined);
+            };
+            if lo.fract() != 0.0 || !lo.is_finite() || needle.is_empty() {
+                return Ok(Value::Undefined);
+            }
+            let d = t.data.borrow();
+            let hay = &d[t.off..t.off + n];
+            let last_start = n as i64 - needle.len() as i64;
+            let found = if arg(a, 3).truthy() {
+                let mut i = (lo.min(last_start as f64)) as i64;
+                loop {
+                    if i < 0 {
+                        break None;
+                    }
+                    let at = i as usize;
+                    if hay[at..at + needle.len()] == needle[..] {
+                        break Some(at);
+                    }
+                    i -= 1;
+                }
+            } else {
+                let from = lo.max(0.0) as usize;
+                if (from as i64) > last_start {
+                    None
+                } else {
+                    hay[from..]
+                        .windows(needle.len())
+                        .position(|w| w == &needle[..])
+                        .map(|p| p + from)
+                }
+            };
+            Ok(Value::Number(found.map_or(-1.0, |p| p as f64)))
+        });
+        // (buf, start, end) -> the UTF-16LE text of the pairs in [start, end), or undefined
+        self.fast_native("__thaw_utf16le_decode", |_, a| {
+            let Some((t, n)) = u8_view(&arg(a, 0)) else {
+                return Ok(Value::Undefined);
+            };
+            let (Some(start), Some(end)) = (index_arg(&arg(a, 1)), index_arg(&arg(a, 2))) else {
+                return Ok(Value::Undefined);
+            };
+            let end = end.min(n);
+            let d = t.data.borrow();
+            let units: Vec<u16> = if start + 1 < end {
+                d[t.off + start..t.off + end]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(Value::str(&crate::builtins::units_str(&units)))
+        });
+        // (string) -> bytes: UTF-16LE, or (latin1) the low byte of each UTF-16 unit
+        // not fast paths (no JS beside them): the whole conversion
+        let g = self.global.clone();
+        let f = self.native(|it, _, a| {
+            let s = it.to_str(&arg(a, 0));
+            let bytes: Vec<u8> = crate::builtins::str_units(&s)
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            Ok(it.u8_from_vec(bytes))
+        });
+        g.declare("__thaw_utf16le_encode", f, true);
+        let f = self.native(|it, _, a| {
+            let s = it.to_str(&arg(a, 0));
+            let bytes: Vec<u8> = crate::builtins::str_units(&s)
+                .iter()
+                .map(|u| (*u & 255) as u8)
+                .collect();
+            Ok(it.u8_from_vec(bytes))
+        });
+        g.declare("__thaw_latin1_encode", f, true);
+    }
+}
+
 const BUFFER_PRELUDE: &str = r#"
 (function () {
   function def(o, name, f) {
     Object.defineProperty(o, name, { value: f, writable: true, enumerable: false, configurable: true });
   }
   var enc8 = __thaw_utf8_encode, dec8 = __thaw_utf8_decode, hexDec = __thaw_hex_decode,
-    b64Dec = __thaw_b64_decode, b64Enc = __thaw_b64_encode, hexEnc = __thaw_hex_encode, latin1Dec = __thaw_latin1_decode;
+    b64Dec = __thaw_b64_decode, b64Enc = __thaw_b64_encode, hexEnc = __thaw_hex_encode, latin1Dec = __thaw_latin1_decode,
+    bufRead = __thaw_buf_read, bufWrite = __thaw_buf_write, bufFill = __thaw_buf_fill, bufCompare = __thaw_buf_compare,
+    bufCopy = __thaw_buf_copy, bufCopyInto = __thaw_buf_copy_into, bufSearch = __thaw_buf_search,
+    utf16Dec = __thaw_utf16le_decode, utf16Enc = __thaw_utf16le_encode, latin1Enc = __thaw_latin1_encode;
   var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   var B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 
@@ -232,7 +581,7 @@ const BUFFER_PRELUDE: &str = r#"
     var bytes = enc8(String(s)), n = Math.min(bytes.length, dest.length);
     // never split a code point: back off to a character boundary
     while (n > 0 && n < bytes.length && (bytes[n] & 0xc0) === 0x80) n--;
-    for (var i = 0; i < n; i++) dest[i] = bytes[i];
+    if (bufCopyInto(dest, 0, bytes, n) === undefined) for (var i = 0; i < n; i++) dest[i] = bytes[i];
     return { read: dec8(bytes, 0, n).length, written: n };
   });
   globalThis.TextEncoder = TextEncoder;
@@ -254,12 +603,11 @@ const BUFFER_PRELUDE: &str = r#"
       if (s === undefined) { var e = new TypeError('The encoded data was not valid for encoding utf-8'); e.code = 'ERR_ENCODING_INVALID_ENCODED_DATA'; throw e; }
       if (!this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
     } else if (this.encoding === 'utf-16le') {
-      s = '';
-      for (var i = 0; i + 1 < bytes.length; i += 2) s += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+      s = utf16Dec(bytes, 0, bytes.length);
+      if (s === undefined) { s = ''; for (var i = 0; i + 1 < bytes.length; i += 2) s += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8)); }
       if (!this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
     } else {
-      s = '';
-      for (var j = 0; j < bytes.length; j++) s += String.fromCharCode(bytes[j]);
+      s = latin1Dec(bytes, 0, bytes.length, false);
     }
     return s;
   });
@@ -296,14 +644,8 @@ const BUFFER_PRELUDE: &str = r#"
     if (enc === 'utf8') return enc8(s);
     if (enc === 'hex') return hexDec(s);
     if (enc === 'base64' || enc === 'base64url') return b64Dec(s);
-    if (enc === 'utf16le') {
-      out = [];
-      for (i = 0; i < s.length; i++) { var u = s.charCodeAt(i); out.push(u & 255, u >> 8); }
-      return new U8(out);
-    }
-    out = [];
-    for (i = 0; i < s.length; i++) out.push(s.charCodeAt(i) & 255);
-    return new U8(out);
+    if (enc === 'utf16le') return utf16Enc(s);
+    return latin1Enc(s);
   }
   def(Buffer, 'from', function (v, a, b) {
     if (typeof v === 'string') return wrap(fromString(v, a));
@@ -367,12 +709,15 @@ const BUFFER_PRELUDE: &str = r#"
     if (total === undefined || total !== total) { total = 0; for (var n = 0; n < items.length; n++) total += items[n].length; }
     var out = Buffer.alloc(total), pos = 0;
     for (var j = 0; j < items.length && pos < total; j++) {
-      var item = items[j];
+      var item = items[j], c = bufCopyInto(out, pos, item, total - pos);
+      if (c !== undefined) { pos += c; continue; }
       for (var k = 0; k < item.length && pos < total; k++) out[pos++] = item[k];
     }
     return out;
   });
   def(Buffer, 'compare', function (a, b) {
+    var r = bufCompare(a, b);
+    if (r !== undefined) return r;
     var n = Math.min(a.length, b.length);
     for (var i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
     return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
@@ -389,7 +734,13 @@ const BUFFER_PRELUDE: &str = r#"
     if (enc === 'utf8') return dec8(this, start, end);
     if (enc === 'hex') return hexEnc(this, start, end);
     if (enc === 'base64' || enc === 'base64url') return b64Enc(this, start, end, enc === 'base64url');
-    if (enc === 'utf16le') { for (i = start; i + 1 < end; i += 2) s += String.fromCharCode(this[i] | (this[i + 1] << 8)); return s; }
+    if (enc === 'utf16le') {
+      s = utf16Dec(this, start, end);
+      if (s !== undefined) return s;
+      s = '';
+      for (i = start; i + 1 < end; i += 2) s += String.fromCharCode(this[i] | (this[i + 1] << 8));
+      return s;
+    }
     return latin1Dec(this, start, end, enc === 'ascii');
   });
   def(P, 'toJSON', function () { return { type: 'Buffer', data: Array.from(this) }; });
@@ -397,6 +748,7 @@ const BUFFER_PRELUDE: &str = r#"
   def(P, 'compare', function (o) { return Buffer.compare(this, o); });
   def(P, 'fill', function (v, start, end, enc) {
     if (typeof start === 'string') { enc = start; start = 0; end = this.length; }
+    if (bufFill(this, v, start, end, enc) === true) return this;
     start = start === undefined ? 0 : start; end = end === undefined ? this.length : end;
     var pat = typeof v === 'string' ? fromString(v, enc) : (typeof v === 'number' ? [v & 255] : v);
     if (pat.length === 0) pat = [0];
@@ -404,6 +756,8 @@ const BUFFER_PRELUDE: &str = r#"
     return this;
   });
   def(P, 'copy', function (target, ts, ss, se) {
+    var fast = bufCopy(this, target, ts, ss, se);
+    if (fast !== undefined) return fast;
     ts = ts || 0; ss = ss || 0; se = se === undefined ? this.length : se;
     var n = Math.min(se - ss, target.length - ts);
     if (n <= 0) return 0;
@@ -437,6 +791,8 @@ const BUFFER_PRELUDE: &str = r#"
     from = from === undefined ? (last ? buf.length : 0) : (from < 0 ? Math.max(buf.length + from, 0) : from);
     if (needle.length === 0) return Math.min(from, buf.length);
     var lo = last ? Math.min(from, buf.length - needle.length) : from, i, j;
+    var hit = bufSearch(buf, typeof v === 'number' ? (v & 255) : needle, lo, last);
+    if (hit !== undefined) return hit;
     if (last) {
       for (i = lo; i >= 0; i--) { for (j = 0; j < needle.length && buf[i + j] === needle[j]; j++); if (j === needle.length) return i; }
     } else {
@@ -458,7 +814,10 @@ const BUFFER_PRELUDE: &str = r#"
     return e;
   }
   function defRW(name, size, signed, little, isFloat) {
+    var code = size | (signed ? 16 : 0) | (little ? 32 : 0) | (isFloat ? 64 : 0);
     def(P, 'read' + name, function (off) {
+      var fast = bufRead(this, off, code);
+      if (fast !== undefined) return fast;
       off = off === undefined ? 0 : off;
       if (typeof off !== 'number' || off < 0 || off + size > this.length || off !== Math.floor(off)) throw rangeErr(off, size, this);
       var i;
@@ -472,6 +831,8 @@ const BUFFER_PRELUDE: &str = r#"
       return v;
     });
     def(P, 'write' + name, function (v, off) {
+      var fast = bufWrite(this, v, off, code);
+      if (fast !== undefined) return fast;
       off = off === undefined ? 0 : off;
       if (typeof off !== 'number' || off < 0 || off + size > this.length || off !== Math.floor(off)) throw rangeErr(off, size, this);
       var i;
