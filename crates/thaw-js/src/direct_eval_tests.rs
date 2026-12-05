@@ -92,10 +92,6 @@ const ERRORS_GAPS: &[Gap] = &[
         "SyntaxError: Illegal break statement",
         "parser message text",
     ),
-    Divergence(
-        "SyntaxError: Duplicate __proto__ fields are not allowed in object literals",
-        "a duplicate __proto__ is not an early error in script code (SWC parse_script)",
-    ),
     Message(
         "SyntaxError: Strict mode code may not include a with statement",
         "parser message text",

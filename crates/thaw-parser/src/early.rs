@@ -98,6 +98,46 @@ fn stmts_strict<'a>(stmts: impl Iterator<Item = &'a Stmt>) -> bool {
     false
 }
 
+/// Words that are never identifiers.
+const RESERVED_WORDS: &[&str] = &[
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "null",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+];
+
 /// Words that are identifiers in sloppy code only.
 const STRICT_RESERVED: &[&str] = &[
     "implements",
@@ -659,6 +699,10 @@ impl Visit for Early {
     fn visit_module_export_name(&mut self, _: &ModuleExportName) {}
 
     fn visit_ident(&mut self, i: &Ident) {
+        // a reserved word can never be an identifier, however it is spelled (`({ \u0062reak } = {})`)
+        if RESERVED_WORDS.contains(&&*i.sym) {
+            self.fail(i.span, "Unexpected reserved word");
+        }
         if self.strict && STRICT_RESERVED.contains(&&*i.sym) {
             self.fail(i.span, "Unexpected strict mode reserved word");
         }
