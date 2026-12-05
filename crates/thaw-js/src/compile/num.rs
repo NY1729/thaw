@@ -347,14 +347,35 @@ fn fast_bl<F>(op: B, l: Leaf, r: Leaf, fast: F) -> Bl
 where
     F: Fn(f64, f64) -> bool + 'static,
 {
-    Box::new(move |it: &mut Interp, f: &mut Frame| {
-        let lv = l.eval_n(it, f)?;
-        let rv = r.eval_n(it, f)?;
-        if let (Num2::N(x), Num2::N(y)) = (&lv, &rv) {
-            return Ok(fast(*x, *y));
+    // the common loop/branch tests read slots and literals: no operand call, no `Num2` round trip
+    match (l, r) {
+        (Leaf::Slot(a), Leaf::Const(Value::Number(c))) => {
+            Box::new(move |it: &mut Interp, f: &mut Frame| {
+                if let Value::Number(x) = &f.slots[a as usize] {
+                    return Ok(fast(*x, c));
+                }
+                let lv = f.slots[a as usize].clone();
+                Ok(bx(combine(it, op, &lv, &Value::Number(c)))?.truthy())
+            })
         }
-        Ok(bx(combine(it, op, &num2_val(lv), &num2_val(rv)))?.truthy())
-    })
+        (Leaf::Slot(a), Leaf::Slot(b)) => Box::new(move |it: &mut Interp, f: &mut Frame| {
+            if let (Value::Number(x), Value::Number(y)) =
+                (&f.slots[a as usize], &f.slots[b as usize])
+            {
+                return Ok(fast(*x, *y));
+            }
+            let (lv, rv) = (f.slots[a as usize].clone(), f.slots[b as usize].clone());
+            Ok(bx(combine(it, op, &lv, &rv))?.truthy())
+        }),
+        (l, r) => Box::new(move |it: &mut Interp, f: &mut Frame| {
+            let lv = l.eval_n(it, f)?;
+            let rv = r.eval_n(it, f)?;
+            if let (Num2::N(x), Num2::N(y)) = (&lv, &rv) {
+                return Ok(fast(*x, *y));
+            }
+            Ok(bx(combine(it, op, &num2_val(lv), &num2_val(rv)))?.truthy())
+        }),
+    }
 }
 
 fn cmp_bl(op: B, l: Leaf, r: Leaf) -> Bl {
@@ -472,8 +493,29 @@ where
     F: Fn(f64, f64) -> f64 + 'static,
 {
     let p = Place::Slot { k, mutable: true };
+    // a slot or Number literal right-hand side needs no operand call
+    let direct = match &rhs {
+        Side::L(Leaf::Slot(b)) => Some((Some(*b as usize), 0.0)),
+        Side::L(Leaf::Const(Value::Number(c))) => Some((None, *c)),
+        _ => None,
+    };
     mk_ex(move |it, f| {
         if let Value::Number(x) = f.slots[k as usize] {
+            if let Some((b, c)) = direct {
+                let y = match b {
+                    Some(b) => match f.slots[b] {
+                        Value::Number(y) => Some(y),
+                        _ => None,
+                    },
+                    None => Some(c),
+                };
+                if let Some(y) = y {
+                    it.cstats.note_nm_fast();
+                    let v = fast(x, y);
+                    set_num(&mut f.slots[k as usize], v);
+                    return Ok(Value::Number(v));
+                }
+            }
             let r = rhs.eval_n(it, f)?;
             if let Num2::N(y) = r {
                 it.cstats.note_nm_fast();
