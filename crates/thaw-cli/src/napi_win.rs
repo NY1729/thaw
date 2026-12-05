@@ -30,38 +30,50 @@ pub(crate) fn napi_def(names: &[String]) -> String {
     crate::rt_dll::def_file(NAPI_DLL, names)
 }
 
-/// `(dll, symbol)` pairs from `llvm-readobj --coff-imports` output.
-pub(crate) fn coff_imports(readobj: &str) -> Vec<(String, String)> {
-    let (mut dll, mut out) = (String::new(), Vec::new());
-    for line in readobj.lines().map(str::trim) {
-        if let Some(name) = line.strip_prefix("Name: ") {
+/// One import of a PE image: `(dll, symbol, delay_loaded)`.
+pub(crate) type CoffImport = (String, String, bool);
+
+/// Imports from `llvm-readobj --coff-imports` output (normal `Import {` blocks and `DelayImport {` blocks).
+pub(crate) fn coff_imports(readobj: &str) -> Vec<CoffImport> {
+    let (mut dll, mut delay, mut out) = (String::new(), false, Vec::new());
+    for raw in readobj.lines() {
+        let line = raw.trim();
+        // Top-level blocks start at column 0; the symbols inside a delay block are nested `  Import {`.
+        if raw.starts_with("DelayImport {") {
+            delay = true;
+        } else if raw.starts_with("Import {") {
+            delay = false;
+        } else if let Some(name) = line.strip_prefix("Name: ") {
             dll = name.trim().to_string();
         } else if let Some(symbol) = line.strip_prefix("Symbol: ") {
             let symbol = symbol.rsplit_once(" (").map_or(symbol, |(name, _)| name);
-            out.push((dll.clone(), symbol.to_string()));
+            out.push((dll.clone(), symbol.to_string(), delay));
         }
     }
     out
 }
 
-/// Names imported from `thaw_napi.dll`; an addon importing the Node-API from `node.exe` was built for Node,
-/// not against `thaw_napi.lib`, and is refused with a rebuild hint.
+/// The Node-API names an addon imports. Accepted: imports from `thaw_napi.dll`, and *delay-loaded* imports from
+/// `node.exe` (node-gyp's `win_delay_load_hook` resolves that name to the host executable, which exports every
+/// `napi_*`). A non-delay-loaded `node.exe` import is resolved by the Windows loader before any hook can run, so it
+/// is refused with a rebuild hint.
 pub(crate) fn addon_napi_imports(
     addon: &str,
-    imports: &[(String, String)],
+    imports: &[CoffImport],
 ) -> Result<Vec<String>, String> {
+    let is_node = |dll: &str| dll.eq_ignore_ascii_case("node.exe");
     if imports
         .iter()
-        .any(|(dll, symbol)| dll.eq_ignore_ascii_case("node.exe") && symbol.starts_with("napi_"))
+        .any(|(dll, symbol, delay)| is_node(dll) && !delay && symbol.starts_with("napi_"))
     {
         return Err(format!(
-            "native addon `{addon}` imports the Node-API from node.exe; rebuild it against thaw_napi.lib (`thaw napi-lib` prints its path)"
+            "native addon `{addon}` imports the Node-API from node.exe without delay loading; rebuild it against thaw_napi.lib (`thaw napi-lib` prints its path)"
         ));
     }
     Ok(imports
         .iter()
-        .filter(|(dll, _)| dll.eq_ignore_ascii_case(NAPI_DLL))
-        .map(|(_, symbol)| symbol.clone())
+        .filter(|(dll, _, _)| dll.eq_ignore_ascii_case(NAPI_DLL) || is_node(dll))
+        .map(|(_, symbol, _)| symbol.clone())
         .collect())
 }
 
@@ -172,6 +184,7 @@ mod tests {
     use super::*;
 
     const READOBJ: &str = "Import {\n  Name: KERNEL32.dll\n  Symbol: LoadLibraryW (12)\n}\nImport {\n  Name: thaw_napi.dll\n  Symbol: napi_create_object (0)\n  Symbol: napi_get_undefined (1)\n}\n";
+    const DELAY: &str = "Import {\n  Name: KERNEL32.dll\n}\nDelayImport {\n  Name: node.exe\n  Attributes: 0x1\n  Import {\n    Symbol: napi_remove_wrap (0)\n    Address: 0x1\n  }\n}\n";
 
     #[test]
     fn names_and_def() {
@@ -204,7 +217,8 @@ mod tests {
             imports,
             [(
                 "thaw_napi.dll".to_string(),
-                "napi_create_object".to_string()
+                "napi_create_object".to_string(),
+                false
             )]
         );
         assert_eq!(
@@ -218,7 +232,11 @@ mod tests {
         let imports = coff_imports(READOBJ);
         assert_eq!(
             imports[0],
-            ("KERNEL32.dll".to_string(), "LoadLibraryW".to_string())
+            (
+                "KERNEL32.dll".to_string(),
+                "LoadLibraryW".to_string(),
+                false
+            )
         );
         assert_eq!(
             addon_napi_imports("a.node", &imports).unwrap(),

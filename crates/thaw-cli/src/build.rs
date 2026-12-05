@@ -1849,6 +1849,8 @@ fn native_addon_compatibility_error(
         .iter()
         .filter(|name| {
             name.as_str() == "node_module_register"
+                || name.contains("@v8@@")
+                || name.contains("@node@@")
                 || name.starts_with("_ZN2v8")
                 || name.starts_with("_ZN4node")
                 || name.starts_with("_ZNK2v8")
