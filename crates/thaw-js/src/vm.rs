@@ -60,6 +60,8 @@ fn new_realm(host: &Interp) -> Box<Interp> {
         .chain(HOST_ONLY.iter().copied())
     {
         sub.global.declare(name, Value::Undefined, true);
+        // configurable, like every global of a fresh realm (a ShadowRealm's globalThis has no fixed property but NaN & co.)
+        sub.global.set_origin(name, crate::Origin::Defined);
     }
     for name in SHARED {
         if let Some(v) = host.lookup(&host.global, name) {
@@ -67,6 +69,7 @@ fn new_realm(host: &Interp) -> Box<Interp> {
                 sub.vm_shared.push(o.clone());
             }
             sub.global.declare(name, v, true);
+            sub.global.set_origin(name, crate::Origin::Defined);
         }
     }
     let global = Value::Object(sub.global_object.clone());
@@ -98,6 +101,9 @@ impl Drop for VmRealm {
 pub(crate) struct VmSlot {
     realm: Option<Box<VmRealm>>,
     busy: bool,
+    /// The Interp while the realm is out running (a run, or a call made on it): a call into the busy realm from a
+    /// context it called into re-enters it through this pointer, as any nested call into an Interp does.
+    running: Option<*mut Interp>,
     /// `realm_id` of the Interp that created the context; dropping that Interp drops the slot.
     owner: usize,
 }
@@ -322,6 +328,7 @@ pub(crate) fn install(it: &mut Interp) {
                 VmSlot {
                     realm: None,
                     busy: false,
+                    running: None,
                     owner,
                 },
             )
@@ -386,6 +393,7 @@ pub(crate) fn install(it: &mut Interp) {
         };
         // stack limits and depth follow the calling thread
         realm.interp.restore(it.snapshot());
+        set_running(id, Some(&mut *realm.interp as *mut Interp));
         let prev = std::mem::replace(&mut realm.interp.script_filename, file);
         arm(&mut realm.interp, ms);
         let r = match &sandbox {
@@ -399,11 +407,33 @@ pub(crate) fn install(it: &mut Interp) {
             if let Some(slot) = c.borrow_mut().get_mut(&id) {
                 slot.realm = Some(realm);
                 slot.busy = false;
+                slot.running = None;
             }
         });
         r
     });
     g.declare("__thaw_vm_run", run, true);
+    // (id): installs the module loader on the context realm (its modules evaluate on that realm) and returns its
+    // `import()` hook, for `ShadowRealm.prototype.importValue`
+    let loader = it.native(|it, _, a| {
+        let id = it.num(&arg(a, 0)) as u32;
+        let tag = CONTEXTS.with(|c| {
+            c.borrow()
+                .get(&id)
+                .and_then(|s| s.realm.as_ref().map(|r| tag_of(r.interp.realm_id)))
+        });
+        let Some(tag) = tag else {
+            return Ok(Value::Undefined);
+        };
+        let hook = on_realm(it, tag, |sub| {
+            sub.install_esm_convert();
+            sub.install_module_loader();
+            let global = sub.global.clone();
+            sub.lookup(&global, "__thaw_esm_import")
+        });
+        Ok(hook.flatten().unwrap_or(Value::Undefined))
+    });
+    g.declare("__thaw_vm_loader", loader, true);
     // (source, filename, syntaxOnly): `new vm.Script` checks the syntax with `syntaxOnly`, and a SyntaxError names
     // the filename
     let eval = it.native(|it, _, a| {
@@ -444,9 +474,23 @@ pub(crate) fn call_native_in(
         Some((*id, slot.realm.take()?))
     });
     let Some((id, mut realm)) = claimed else {
+        // busy further up the stack: re-enter it
+        if let Some(ptr) = running_ptr(tag) {
+            // SAFETY: the pointer is the Box<Interp> of a realm that is out running on this thread; every frame
+            // above holds the Interp only through calls that may re-enter it (see `VmSlot::running`)
+            let sub = unsafe { &mut *ptr };
+            sub.rt.constructing = std::mem::take(&mut it.rt.constructing);
+            sub.rt.native_nt = it.rt.native_nt.clone();
+            sub.rt.native_proto = None;
+            let r = inner(sub, this, args);
+            it.rt.native_proto = sub.rt.native_proto.take();
+            sub.rt.native_nt = None;
+            return r;
+        }
         return inner(it, this, args);
     };
     realm.interp.restore(it.snapshot());
+    set_running(id, Some(&mut *realm.interp as *mut Interp));
     realm.interp.rt.constructing = std::mem::take(&mut it.rt.constructing);
     realm.interp.rt.native_nt = it.rt.native_nt.clone();
     realm.interp.rt.native_proto = None;
@@ -457,6 +501,7 @@ pub(crate) fn call_native_in(
         if let Some(slot) = c.borrow_mut().get_mut(&id) {
             slot.realm = Some(realm);
             slot.busy = false;
+            slot.running = None;
         }
     });
     r
@@ -561,15 +606,43 @@ pub(crate) fn on_realm<T>(
         slot.busy = true;
         Some((*id, slot.realm.take()?))
     });
-    let (id, mut realm) = claimed?;
+    let Some((id, mut realm)) = claimed else {
+        // busy further up the stack: re-enter it
+        let ptr = running_ptr(tag)?;
+        // SAFETY: as in `call_native_in`
+        let sub = unsafe { &mut *ptr };
+        sub.rt.pending_nt = it.rt.pending_nt.take();
+        return Some(body(sub));
+    };
     realm.interp.restore(it.snapshot());
+    set_running(id, Some(&mut *realm.interp as *mut Interp));
     realm.interp.rt.pending_nt = it.rt.pending_nt.take();
     let r = body(&mut realm.interp);
     CONTEXTS.with(|c| {
         if let Some(slot) = c.borrow_mut().get_mut(&id) {
             slot.realm = Some(realm);
             slot.busy = false;
+            slot.running = None;
         }
     });
     Some(r)
+}
+
+fn set_running(id: u32, ptr: Option<*mut Interp>) {
+    CONTEXTS.with(|c| {
+        if let Some(slot) = c.borrow_mut().get_mut(&id) {
+            slot.running = ptr;
+        }
+    });
+}
+
+/// The Interp of busy realm `tag`, when it is out running.
+fn running_ptr(tag: u16) -> Option<*mut Interp> {
+    CONTEXTS.with(|c| {
+        c.borrow().values().find_map(|s| {
+            let p = s.running?;
+            // SAFETY: only the realm id is read, from the Interp the slot points at
+            (tag_of(unsafe { (*p).realm_id }) == tag).then_some(p)
+        })
+    })
 }
