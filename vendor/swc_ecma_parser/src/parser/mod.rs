@@ -1002,7 +1002,8 @@ impl<I: Tokens> Parser<I> {
             while let Expr::Paren(p) = e {
                 e = &p.expr;
             }
-            if matches!(e, Expr::Call(..)) {
+            // (`import(x)` is a call node too, but never a valid target)
+            if matches!(e, Expr::Call(CallExpr { callee, .. }) if !matches!(callee, Callee::Import(..))) {
                 return;
             }
         }

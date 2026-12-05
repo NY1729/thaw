@@ -197,3 +197,21 @@ fn call_assignment_targets_and_eval_tdz() {
         .expect("runs");
     assert_eq!(it.to_str(&v).to_string(), "ReferenceError,ReferenceError,ReferenceError,ReferenceError,SyntaxError,ReferenceError|f,f,f,f");
 }
+
+// `with` environment records ask HasProperty again for GetBindingValue / SetMutableBinding (observable through a
+// Proxy), and `==` propagates errors from an object operand's ToPrimitive.
+#[test]
+fn with_proxy_environment_trap_order_and_loose_equals_errors() {
+    let mut it = Interp::new();
+    let v = it
+        .run_sloppy(
+            "var log = []; var proxy = new Proxy({ p: 0 }, { has(t, k) { log.push('has:' + String(k)); return Reflect.has(t, k); },\
+               get(t, k, r) { log.push('get:' + String(k)); return Reflect.get(t, k, r); },\
+               set(t, k, v, r) { log.push('set:' + String(k)); return Reflect.set(t, k, v, r); } });\
+             with (proxy) { p = 1; }\
+             var y = {}; y[Symbol.toPrimitive] = function () { throw new RangeError('x'); };\
+             var out = log.join(); try { 0 == y; } catch (e) { out += '|' + e.constructor.name; } out",
+        )
+        .expect("runs");
+    assert_eq!(it.to_str(&v).to_string(), "has:p,get:Symbol(Symbol.unscopables),has:p,set:p|RangeError");
+}
