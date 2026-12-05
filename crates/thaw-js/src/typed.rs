@@ -308,6 +308,21 @@ pub(crate) unsafe fn new_external_bytes(
     })
 }
 
+thread_local! {
+    /// The address of the program's `thaw_sab_share_ptr` once an aliased shared store was decoded (0 before).
+    pub(crate) static SAB_SHARE: Cell<usize> = const { Cell::new(0) };
+}
+
+impl Store {
+    /// The first byte of a store aliasing memory another owner holds.
+    pub(crate) fn external_ptr(&self) -> Option<*const u8> {
+        self.external
+            .borrow()
+            .is_some()
+            .then(|| self.cell.borrow().as_ptr())
+    }
+}
+
 /// An ArrayBuffer's storage. `detached` is set by `detach_bytes` (ArrayBuffer.prototype.transfer and
 /// the wasm memory grow path); a detached store is empty and its views clamp to length 0.
 #[derive(Default)]

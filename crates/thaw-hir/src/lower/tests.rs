@@ -80,3 +80,27 @@ include!("tests/thaw_js_live_args.rs");
 include!("tests/thaw_js_live_owner_args.rs");
 
 include!("tests/dynamic_callee_chain.rs");
+
+#[test]
+fn shared_array_buffer_posted_to_a_worker_stays_native() {
+    let program = lower(
+        r#"class Worker { constructor(a: any, b: any) {} on(n: string, f: any): void {} }
+function main(): void {
+  const sab = new SharedArrayBuffer(8);
+  const view = new Int32Array(sab);
+  console.log("not-equal", Atomics.wait(view, 0, 5, 10));
+  console.log("timed-out", Atomics.wait(view, 1, 0, 10));
+  const worker = new Worker(1, { workerData: { sab } });
+  worker.on("message", (message: string) => {
+    console.log(message, Atomics.load(view, 0), Atomics.load(view, 1));
+  });
+  worker.on("exit", (code: number) => { console.log("exit", code); });
+}
+"#,
+    );
+    let text = format!("{program:?}");
+    assert!(
+        text.contains("__thaw_arraybuffer_alloc"),
+        "the buffer stays native"
+    );
+}
