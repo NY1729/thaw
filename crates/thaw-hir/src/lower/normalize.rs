@@ -744,6 +744,77 @@ pub fn normalize_stream_option_this(module: &Module) -> Module {
     module
 }
 
+/// `server.listen(0, common.mustCall(runTest))` with a hoisted `function runTest() { this.address() }`: Node calls the listener
+/// with the emitter as `this`. The listener-receiver binding (`bind_listener_receiver`) only rewrites function *expressions*, so a
+/// listener named by a top-level function declaration that reads `this` is inlined as a function expression at the call.
+pub fn normalize_listener_function_references(module: &Module) -> Module {
+    use swc_ecma_ast::*;
+    use swc_ecma_visit::{Visit, VisitMutWith, VisitWith};
+    struct UsesThis(bool);
+    impl Visit for UsesThis {
+        fn visit_this_expr(&mut self, _: &ThisExpr) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &Function) {}
+        fn visit_class(&mut self, _: &Class) {}
+    }
+    let mut this_functions: HashMap<String, Box<Function>> = HashMap::new();
+    for item in &module.body {
+        let ModuleItem::Stmt(Stmt::Decl(Decl::Fn(declaration))) = item else { continue };
+        let function = &declaration.function;
+        if function.is_async || function.is_generator || function.this_param.is_some() {
+            continue;
+        }
+        let mut finder = UsesThis(false);
+        function.body.visit_with(&mut finder);
+        if finder.0 {
+            this_functions.insert(declaration.ident.sym.to_string(), function.clone());
+        }
+    }
+    if this_functions.is_empty() {
+        return module.clone();
+    }
+    struct Rewriter(HashMap<String, Box<Function>>);
+    impl Rewriter {
+        fn inline(&self, expr: &mut Expr) {
+            if let Expr::Ident(id) = expr {
+                if let Some(function) = self.0.get(id.sym.as_ref()) {
+                    *expr = Expr::Fn(FnExpr { ident: None, function: function.clone() });
+                }
+            }
+        }
+    }
+    impl swc_ecma_visit::VisitMut for Rewriter {
+        fn visit_mut_call_expr(&mut self, call: &mut CallExpr) {
+            call.visit_mut_children_with(self);
+            let Callee::Expr(callee) = &call.callee else { return };
+            let Expr::Member(member) = callee.as_ref() else { return };
+            let MemberProp::Ident(method) = &member.prop else { return };
+            if !matches!(
+                method.sym.as_ref(),
+                "on" | "once" | "addListener" | "prependListener" | "prependOnceListener" | "listen"
+            ) {
+                return;
+            }
+            for argument in &mut call.args {
+                match argument.expr.as_mut() {
+                    Expr::Ident(_) => self.inline(&mut argument.expr),
+                    // `common.mustCall(runTest)`: a forwarding wrapper keeps the callback's `this`.
+                    Expr::Call(wrapper) => {
+                        for inner in &mut wrapper.args {
+                            self.inline(&mut inner.expr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut module = module.clone();
+    module.visit_mut_with(&mut Rewriter(this_functions));
+    module
+}
+
 /// `new Promise((resolve) => setTimeout(resolve, ms))`: the timer calls `resolve` with no argument, but the executor's
 /// untyped `resolve` is a native closure that reads one dynamic parameter, so the bare call read garbage and crashed
 /// (an `await` of it segfaulted). Pass `() => resolve()` instead; the observable behaviour is the same.
