@@ -3556,12 +3556,21 @@ impl<'a> FnLowerer<'a> {
         if let Expr::Member(member) = callee_expr.as_ref() {
             if let MemberProp::Computed(computed) = &member.prop {
                 // A `Json` key is only taken for a non-identifier receiver (`this[k]()`); `arr[i]()` stays an element call.
-                let bytes_receiver = self.peek_type_without_lowering(&member.obj).is_some_and(|ty| ty.is_bytes());
+                let bytes_receiver = match self.peek_type_without_lowering(&member.obj) {
+                    Some(ty) => ty.is_bytes(),
+                    // `Buffer.alloc(1)[name](..)`, or a module-level `buffer` in a multi-module program: no peeked type; lower it to see.
+                    None if matches!(member.obj.as_ref(), Expr::Call(_) | Expr::New(_) | Expr::Ident(_)) => self
+                        .lower_expr(&member.obj)
+                        .ok()
+                        .and_then(|value| self.infer_expr_type_inner(&value).ok())
+                        .is_some_and(|ty| ty.is_bytes()),
+                    None => false,
+                };
                 let named = (self.json_receiver_candidate(&member.obj) || bytes_receiver)
-                    && match self.computed_key_type(&computed.expr) {
-                        Some(HirType::Str) => true,
+                    && match if matches!(computed.expr.as_ref(), Expr::Tpl(_)) { Some(HirType::Str) } else { self.computed_key_type(&computed.expr) } {
+                        Some(HirType::Str | HirType::StrLiteral(_)) => true,
                         Some(HirType::Optional(inner)) => bytes_receiver && *inner == HirType::Str,
-                        Some(HirType::Json) => bytes_receiver || !matches!(member.obj.as_ref(), Expr::Ident(_)),
+                        Some(HirType::Json | HirType::JsValue) => bytes_receiver || !matches!(member.obj.as_ref(), Expr::Ident(_)),
                         _ => false,
                     };
                 if named {
@@ -3594,8 +3603,30 @@ impl<'a> FnLowerer<'a> {
                         member.span.lo.0, member.span.hi.0
                     ));
                 };
-                let MemberProp::Ident(prop) = &member.prop else {
-                    return Err("unsupported member call property".into());
+                let prop = match &member.prop {
+                    MemberProp::Ident(prop) => prop,
+                    // `console[method](..)` / `fs[name](..)` / `Ns[`x${k}`](..)`: a runtime key on a namespace or
+                    // global object dispatches by name on its live value.
+                    MemberProp::Computed(computed) => {
+                        let key_ty = if matches!(computed.expr.as_ref(), Expr::Tpl(_)) {
+                            Some(HirType::Str)
+                        } else {
+                            self.computed_key_type(&computed.expr)
+                        };
+                        if matches!(key_ty, Some(HirType::Str | HirType::StrLiteral(_) | HirType::Json | HirType::JsValue)) {
+                            let key = self.lower_expr(&computed.expr)?;
+                            let key = self.coerce_to_declared(&HirType::Str, key)?;
+                            return self.lower_dynamic_value_method_call_named(
+                                &member.obj,
+                                "<computed>",
+                                Some(key),
+                                &call.args,
+                                expected_return_hint.as_ref(),
+                            );
+                        }
+                        return Err("unsupported member call property".into());
+                    }
+                    _ => return Err("unsupported member call property".into()),
                 };
                 format!("{}.{}", obj.sym, prop.sym)
             }
@@ -5798,7 +5829,12 @@ impl<'a> FnLowerer<'a> {
                     .push(CallConstraint::Generic(callee_name.clone(), types.clone()));
             } else {
                 for (index, (declared, value)) in signature.params.iter().zip(&args).enumerate() {
-                    let actual = self.infer_expr_type(value)?;
+                    // A byte buffer argument keeps its `Bytes` identity (`infer_expr_type` would normalise it to `number[]`),
+                    // so an untyped parameter that receives a Buffer is a Buffer: `buf.readUInt8(0)`, `buf[name](0)`.
+                    let actual = match self.infer_expr_type_inner(value) {
+                        Ok(HirType::Bytes) if *declared == HirType::Dynamic => HirType::Bytes,
+                        _ => self.infer_expr_type(value)?,
+                    };
                     if *declared == HirType::Dynamic
                         || (*declared == HirType::Json && actual == HirType::JsValue)
                     {

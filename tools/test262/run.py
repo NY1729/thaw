@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOTS = ['test/built-ins', 'test/language', 'test/annexB']  # staging and intl402 are out of scope
 TIMEOUT = 20            # seconds per engine run
 RLIMIT_AS = 2 << 30     # address-space cap per engine run
-SKIP = {'Temporal', 'ShadowRealm', 'Intl', 'IsHTMLDDA', 'tail-call-optimization',
+SKIP = {'Temporal', 'Intl', 'IsHTMLDDA', 'tail-call-optimization',
         'async-iteration-x', 'host-gc-required', 'error-stack-accessor',
         'Intl.DurationFormat'}
 # Temporal runs for test/built-ins/Temporal (every type is implemented); paths listed in SKIP_TEMPORAL are skipped

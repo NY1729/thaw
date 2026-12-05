@@ -1,0 +1,5 @@
+{
+  "name": "await new Promise((resolve) => setTimeout(resolve, ms)) resolves",
+  "expect": "matched",
+  "source": "async function sleep(ms: number): Promise<void> { await new Promise((resolve) => setTimeout(resolve, ms)); }\nasync function main(): Promise<void> {\n  const started = Date.now();\n  await sleep(10);\n  const pending = new Promise((resolve) => setTimeout(resolve, 5));\n  await pending;\n  console.log('done', Date.now() - started >= 10);\n}\n"
+}
