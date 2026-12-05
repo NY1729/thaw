@@ -2149,7 +2149,7 @@ pub(crate) const EXTRAS_LATE: &str = r#"
 
   // ----- ShadowRealm (an inner node:vm realm; values cross as primitives or wrapped callables) -----
   if (typeof __thaw_vm_create === 'function') {
-    var vmCreate = __thaw_vm_create, vmRun = __thaw_vm_run, vmSyntax = __thaw_vm_eval;
+    var vmCreate = __thaw_vm_create, vmRun = __thaw_vm_run, vmSyntax = __thaw_vm_eval, vmLoader = __thaw_vm_loader;
     var HostTypeError = TypeError, HostSyntaxError = SyntaxError, HostPromise = Promise;
     // a realm record: `evalIn(src)` runs indirect-eval code in it, `mk(invoke)` makes a wrapper function in it
     var MAKER = '(function (invoke) { return ({ w() { \'use strict\'; return invoke(this, [].slice.call(arguments)); } }).w; })';
@@ -2227,12 +2227,18 @@ pub(crate) const EXTRAS_LATE: &str = r#"
         var spec = String(specifier);
         if (typeof exportName !== 'string') throw new TypeError('exportName must be a string');
         return new HostPromise(function (resolve, reject) {
+          var fail = function (e) { reject(new HostTypeError('Cannot import the module into the ShadowRealm')); };
           var p;
-          try { p = rec.run('(function (s) { return import(s); })')(spec); } catch (e) { reject(new HostTypeError('import failed')); return; }
+          try {
+            if (rec.importer === undefined) rec.importer = rec.run('(function (__thaw_esm_import) { return function (s) { return import(s); }; })')(vmLoader(rec.id));
+            p = rec.importer(spec);
+          } catch (e) { fail(e); return; }
           p.then(function (ns) {
-            if (!Object.prototype.hasOwnProperty.call(ns, exportName)) throw 0;
-            resolve(wrapValue(ns[exportName], rec, HOST));
-          }).then(undefined, function () { reject(new HostTypeError('import failed')); });
+            try {
+              if (!Object.prototype.hasOwnProperty.call(ns, exportName)) throw 0;
+              resolve(wrapValue(ns[exportName], rec, HOST));
+            } catch (e) { fail(e); }
+          }, fail);
         });
       }
     };

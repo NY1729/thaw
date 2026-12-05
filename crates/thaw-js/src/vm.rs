@@ -407,6 +407,27 @@ pub(crate) fn install(it: &mut Interp) {
         r
     });
     g.declare("__thaw_vm_run", run, true);
+    // (id): installs the module loader on the context realm (its modules evaluate on that realm) and returns its
+    // `import()` hook, for `ShadowRealm.prototype.importValue`
+    let loader = it.native(|it, _, a| {
+        let id = it.num(&arg(a, 0)) as u32;
+        let tag = CONTEXTS.with(|c| {
+            c.borrow()
+                .get(&id)
+                .and_then(|s| s.realm.as_ref().map(|r| tag_of(r.interp.realm_id)))
+        });
+        let Some(tag) = tag else {
+            return Ok(Value::Undefined);
+        };
+        let hook = on_realm(it, tag, |sub| {
+            sub.install_esm_convert();
+            sub.install_module_loader();
+            let global = sub.global.clone();
+            sub.lookup(&global, "__thaw_esm_import")
+        });
+        Ok(hook.flatten().unwrap_or(Value::Undefined))
+    });
+    g.declare("__thaw_vm_loader", loader, true);
     // (source, filename, syntaxOnly): `new vm.Script` checks the syntax with `syntaxOnly`, and a SyntaxError names
     // the filename
     let eval = it.native(|it, _, a| {
