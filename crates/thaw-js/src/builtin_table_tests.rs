@@ -135,7 +135,7 @@ fn builtin_table_descriptors_match_node_and_missing_list_is_exact() {
             if let Slot::Accessor { get, set } = &p.slot {
                 let (g, s) = row.name.split_once('|').unwrap_or((row.name, "-"));
                 for (half, name, len) in [(get, g, 0.0), (set, s, 1.0)] {
-                    let (Some(Value::Object(f)), true) = (half, name != "-") else {
+                    let (Some(Value::Object(f)), true) = (half.as_deref(), name != "-") else {
                         continue;
                     };
                     let got_name = own_or_synth(f, "name").as_ref().and_then(text);

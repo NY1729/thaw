@@ -13,6 +13,8 @@ struct StoragePlan {
     /// Spans of member reads in `undefined`-observing positions (see
     /// `ObservedMembers`); they keep the raw `Optional` of an uninit field.
     observed_members: HashSet<(u32, u32)>,
+    /// Names declared as `new Array(...)` / `Array(...)` (arrays that may have holes).
+    holey_arrays: HashSet<String>,
     /// Property names read in an observing position, and whether the module
     /// prints or serialises whole objects at all (`console.*`, `JSON.*`,
     /// `Object.*`); constructor-less classes with a bare `x: T;` only widen
@@ -161,6 +163,7 @@ impl StoragePlan {
             class_fields: HashMap::new(),
             uninit_fields: HashSet::new(),
             observed_members: observed.members,
+            holey_arrays: observed.holey_arrays,
             observed_names: observed.names,
             observes_objects: observed.objects,
             instantiated_classes,
@@ -1747,6 +1750,7 @@ fn storage_source_type(span: Span) -> Option<HirType> {
 #[derive(Default)]
 struct ObservedMembers {
     members: HashSet<(u32, u32)>,
+    holey_arrays: HashSet<String>,
     names: HashSet<String>,
     objects: bool,
     tables: ValueKinds,
@@ -2027,6 +2031,14 @@ impl Visit for ObservedMembers {
             self.observe(init);
         }
         if let (swc_ecma_ast::Pat::Ident(name), Some(init)) = (&declarator.name, &declarator.init) {
+            let constructor = match init.as_ref() {
+                Expr::New(new_expr) => Some(new_expr.callee.as_ref()),
+                Expr::Call(call) => call.callee.as_expr().map(|callee| callee.as_ref()),
+                _ => None,
+            };
+            if matches!(constructor, Some(Expr::Ident(callee)) if callee.sym == *"Array") {
+                self.holey_arrays.insert(name.id.sym.to_string());
+            }
             self.flow(name.id.sym.as_ref(), init);
             self.sink(init);
         }
@@ -2048,6 +2060,9 @@ fn bare_field_observed(class: &str, field: &str) -> bool {
         active.instantiated_classes.contains(class)
             && (active.observes_objects || active.observed_names.contains(field))
     })
+}
+fn is_holey_array(name: &str) -> bool {
+    ACTIVE_STORAGE_PLAN.with(|active| active.borrow().holey_arrays.contains(name))
 }
 fn is_observed_member(span: Span) -> bool {
     ACTIVE_STORAGE_PLAN.with(|active| active.borrow().observed_members.contains(&storage_key(span)))
