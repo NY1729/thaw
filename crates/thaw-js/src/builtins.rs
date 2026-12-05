@@ -4116,6 +4116,13 @@ impl Interp {
                     "Method RegExp.prototype.compile called on a RegExp of another realm",
                 );
             }
+            // a subclass instance has no legacy features: only the realm's own RegExp.prototype counts
+            if !matches!(&*ro.proto.borrow(), Some(p) if Rc::ptr_eq(p, &it.regexp_proto)) {
+                return it.throw_error(
+                    "TypeError",
+                    "Method RegExp.prototype.compile called on a RegExp subclass instance",
+                );
+            }
             let pattern = arg(args, 0);
             let (src, flags) = match it.regexp_of(&pattern) {
                 Some((po, _)) => {
