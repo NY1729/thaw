@@ -2964,6 +2964,14 @@ impl<'ctx> HirCompiler<'ctx> {
         self.module.set_triple(&triple);
         self.module
             .set_data_layout(&target_machine.get_target_data().get_data_layout());
+        // Win64 returns structs over 8 bytes through a hidden pointer, which is how the runtime archives are compiled.
+        if triple.as_str().to_string_lossy().contains("windows") {
+            win_abi::lower_aggregate_returns(
+                self.context,
+                &self.module,
+                &target_machine.get_target_data(),
+            )?;
+        }
         let started = std::time::Instant::now();
         self.module
             .run_passes(pipeline, &target_machine, PassBuilderOptions::create())
@@ -2983,3 +2991,4 @@ impl<'ctx> HirCompiler<'ctx> {
 
 #[cfg(test)]
 mod tests;
+mod win_abi;

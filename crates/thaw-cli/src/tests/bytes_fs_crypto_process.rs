@@ -641,6 +641,49 @@ fn native_typed_array_from_and_of_match_node() {
 }
 
 #[test]
+fn native_float_typed_arrays_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_float_typed_arrays-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = new Float32Array(4);
+  a[0] = 1.1; a[1] = -0; a[2] = 16777217; a[3] = NaN;
+  console.log(a[0], 1 / a[1], a[2], a[3], a[4], a.length, a.byteLength);
+  const b = new Float64Array(3);
+  b[0] = Math.PI; b[1] = Infinity; b[2] = -2.5e-300;
+  console.log(b[0], b[1], b[2], b.byteLength);
+  const c = Float64Array.from([3, NaN, -1, 0.5, -0, 0]);
+  c.sort();
+  console.log(c.join(","), 1 / c[0], 1 / c[1]);
+  const d = Float32Array.of(1.5, 2.25, 1e40);
+  const d2 = d.map((x: number) => x * 2);
+  console.log(d.join(","), d2.join(","));
+  const ab = new ArrayBuffer(16);
+  const f = new Float64Array(ab);
+  const i = new Int32Array(ab);
+  f[0] = 1;
+  console.log(i[0], i[1], f.length);
+  const s = c.subarray(1, 4);
+  console.log(s.length, s[0], s.byteOffset);
+  let t = 0;
+  for (const x of c) t += x;
+  console.log(t);
+  const e = new Float32Array(2);
+  e.fill(0.1);
+  console.log(e[0], e[1], e.slice(1).length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "1.100000023841858 -Infinity 16777216 NaN undefined 4 16\n3.141592653589793 Infinity -2.5e-300 24\n-1,0,0,0.5,3,NaN -1 -Infinity\n1.5,2.25,Infinity 3,4.5,Infinity\n0 1072693248 2\n3 -0 8\nNaN\n0.10000000149011612 0.10000000149011612 1\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn native_worker_threads_run_a_program_that_spawns_itself_like_node() {
     let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_self-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
