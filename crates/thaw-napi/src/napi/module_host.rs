@@ -148,6 +148,10 @@ unsafe fn load_impl(path: &str, root_name: Option<&str>, package_name: Option<&s
         );
     };
 
+    let trace = std::env::var_os("THAW_NAPI_TRACE").is_some();
+    if trace {
+        eprintln!("thaw-napi: init function {:?} found, creating the environment", init as usize as *const ());
+    }
     let mut env = Box::new(Env::new());
     env.graph_owner_id = next_graph_owner_id()?;
     // Both success and failed-init paths publish this Box into Host before
@@ -159,10 +163,16 @@ unsafe fn load_impl(path: &str, root_name: Option<&str>, package_name: Option<&s
         .unwrap_or_else(|_| CString::new("").unwrap());
     let env_ptr = &mut *env as NapiEnv;
     let exports = env.alloc(Value::Object(HashMap::new()));
+    if trace {
+        eprintln!("thaw-napi: calling the addon init");
+    }
     let returned = {
         let _dispatch = ForeignCallbackGuard::new();
         init(env_ptr, exports)
     };
+    if trace {
+        eprintln!("thaw-napi: addon init returned");
+    }
     let exports = if returned.is_null() {
         exports
     } else {

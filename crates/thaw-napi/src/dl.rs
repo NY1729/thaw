@@ -26,6 +26,45 @@ mod stub {
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
         fn GetLastError() -> u32;
+        fn SetUnhandledExceptionFilter(
+            filter: Option<unsafe extern "system" fn(*const ExceptionPointers) -> i32>,
+        ) -> *mut c_void;
+        fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut *mut c_void) -> i32;
+        fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, size: u32) -> u32;
+    }
+
+    #[repr(C)]
+    struct ExceptionRecord {
+        code: u32,
+        flags: u32,
+        record: *mut ExceptionRecord,
+        address: *mut c_void,
+        parameters: u32,
+        information: [usize; 15],
+    }
+    #[repr(C)]
+    struct ExceptionPointers {
+        record: *const ExceptionRecord,
+        context: *const c_void,
+    }
+
+    /// `THAW_NAPI_TRACE`: report where a crash happened (code, faulting address and the module that contains it).
+    unsafe extern "system" fn trace_crash(info: *const ExceptionPointers) -> i32 {
+        let record = &*(*info).record;
+        let mut module = std::ptr::null_mut();
+        let mut name = [0u16; 260];
+        // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | UNCHANGED_REFCOUNT
+        GetModuleHandleExW(0x4 | 0x2, record.address, &mut module);
+        let length = GetModuleFileNameW(module, name.as_mut_ptr(), 260) as usize;
+        eprintln!(
+            "thaw-napi: crash code {:#x} at {:?} in {} (access {:?} {:#x})",
+            record.code,
+            record.address,
+            String::from_utf16_lossy(&name[..length]),
+            record.information[0],
+            record.information[1]
+        );
+        0
     }
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
 
@@ -50,6 +89,10 @@ mod stub {
 
     fn ensure_napi_dll() {
         NAPI_DLL.call_once(|| {
+            if std::env::var_os("THAW_NAPI_TRACE").is_some() {
+                // SAFETY: installs a process-wide filter that only prints.
+                unsafe { SetUnhandledExceptionFilter(Some(trace_crash)) };
+            }
             let mut dirs = Vec::new();
             if let Ok(dir) = std::env::var("THAW_RT_DIR") {
                 dirs.push(std::path::PathBuf::from(dir).join("napi"));
