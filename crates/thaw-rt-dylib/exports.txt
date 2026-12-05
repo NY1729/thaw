@@ -608,6 +608,7 @@ thaw_promise_forward_rejection
 thaw_promise_fulfilled_provenance
 thaw_promise_mark_handled
 thaw_promise_new
+thaw_promise_on_settle
 thaw_promise_race
 thaw_promise_reject
 thaw_promise_reject_native_text

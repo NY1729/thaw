@@ -1455,7 +1455,7 @@ impl<'ctx> HirCompiler<'ctx> {
 
     fn compile_promise_new(
         &mut self,
-        executor: &HirExpr,
+        executor_expr: &HirExpr,
         resolved: &HirType,
         assimilates: bool,
         typed_rejection: bool,
@@ -1464,7 +1464,17 @@ impl<'ctx> HirCompiler<'ctx> {
         // `new Promise(nonCallable)` throws synchronously. Evaluate the
         // executor expression once before allocating the Promise, and do not
         // dereference an absent Function closure.
-        let executor = self.compile_expr(executor)?.into_pointer_value();
+        let retains_start = self.captured_js_retains.len();
+        let async_arrow = async_arrow_executor(executor_expr);
+        let executor = self.compile_expr(executor_expr)?.into_pointer_value();
+        let current = self.current_function();
+        let retained: Vec<BasicMetadataValueEnum<'ctx>> = self
+            .captured_js_retains
+            .split_off(retains_start)
+            .into_iter()
+            .filter(|(function, _)| *function == current && async_arrow)
+            .map(|(_, handle)| handle.into())
+            .collect();
         self.guard_callable_closure(executor, "Promise executor is not a function")?;
         let promise = self
             .builder
@@ -1601,6 +1611,45 @@ impl<'ctx> HirCompiler<'ctx> {
                 "invoke_promise_executor",
             )
             .map_err(|error| error.to_string())?;
+        // The executor closure is not kept (no inner closure captures its JsValue variables), so the handles it
+        // retained at creation are released once the executor has finished.
+        if !retained.is_empty() {
+            // The executor may have suspended: then its JsValue captures go when the Promise settles, else now.
+            let state = self
+                .builder
+                .build_call(self.module.get_function("thaw_promise_state").unwrap(), &[promise.into()], "executor_promise_state")
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("thaw_promise_state returned no value")?
+                .into_int_value();
+            let still_pending = self
+                .builder
+                .build_int_compare(IntPredicate::EQ, state, state.get_type().const_zero(), "executor_promise_pending")
+                .map_err(|error| error.to_string())?;
+            let function = self.current_function();
+            let on_settle = self.context.append_basic_block(function, "executor_release_on_settle");
+            let now = self.context.append_basic_block(function, "executor_release_now");
+            let joined = self.context.append_basic_block(function, "executor_release_done");
+            self.builder
+                .build_conditional_branch(still_pending, on_settle, now)
+                .map_err(|error| error.to_string())?;
+            self.builder.position_at_end(on_settle);
+            self.compile_release_handles_on_settle(promise, &retained, false)?;
+            self.builder.build_unconditional_branch(joined).map_err(|error| error.to_string())?;
+            self.builder.position_at_end(now);
+            for handle in &retained {
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_tjs_release_handle").unwrap(),
+                        &[*handle],
+                        "release_executor_captured_js_handle",
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            self.builder.build_unconditional_branch(joined).map_err(|error| error.to_string())?;
+            self.builder.position_at_end(joined);
+        }
         let pending_slot = self.pending_exception().as_pointer_value();
         let pending = self
             .builder
@@ -3058,4 +3107,14 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|error| error.to_string())?;
         self.branch_on_pending_exception()
     }
+}
+
+/// Whether `executor` is the `new Promise` executor an `async` arrow lowers to, and no closure inside it captures one
+/// of its JsValue variables (such a closure could keep the executor's captured handles alive past the Promise).
+fn async_arrow_executor(executor: &HirExpr) -> bool {
+    let HirExpr::Lambda(captures, params, _, body) = executor else { return false };
+    let [param] = params.as_slice() else { return false };
+    let inner = thaw_hir::closure_captured_names_in_while(body, &[]);
+    param.name.starts_with("__thaw_async_arrow_resolve_")
+        && !captures.iter().any(|capture| capture.ty == HirType::JsValue && inner.contains(&capture.name))
 }
