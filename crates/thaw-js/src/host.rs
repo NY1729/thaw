@@ -3541,6 +3541,10 @@ pub extern "C" fn thaw_tjs_call_selected_method_graph_result(
             let args = it.array_items(&args);
             let method =
                 native_server_overload(it, &this, &name, &args).unwrap_or_else(|| method.clone());
+            if !method.is_callable() {
+                // Node names the property (`obj.name is not a function`); the receiver's own name is not known here.
+                return Err(not_callable(it, format!("{name} is not a function")));
+            }
             let result = it
                 .call(&method, &this, &args)
                 .map_err(|c| classify(it, c))?;
@@ -4074,6 +4078,10 @@ pub extern "C" fn thaw_tjs_call_method_graph_result(
             let method = it.get(&this, &name).map_err(|c| classify(it, c))?;
             let args = it.array_items(&args);
             let method = native_server_overload(it, &this, &name, &args).unwrap_or(method);
+            if !method.is_callable() {
+                // Node names the property (`obj.name is not a function`); the receiver's own name is not known here.
+                return Err(not_callable(it, format!("{name} is not a function")));
+            }
             let result = it
                 .call(&method, &this, &args)
                 .map_err(|c| classify(it, c))?;
@@ -4597,6 +4605,10 @@ pub extern "C" fn thaw_tjs_call_selected_method_handle_graph_args_result(
             let args = it.array_items(&args);
             let method =
                 native_server_overload(it, &this, &name, &args).unwrap_or_else(|| method.clone());
+            if !method.is_callable() {
+                // Node names the property (`obj.name is not a function`); the receiver's own name is not known here.
+                return Err(not_callable(it, format!("{name} is not a function")));
+            }
             let result = it
                 .call(&method, &this, &args)
                 .map_err(|c| classify(it, c))?;
@@ -5049,6 +5061,10 @@ pub extern "C" fn thaw_tjs_call_method_handle_graph_args_result(
             let method = it.get(&this, &name).map_err(|c| classify(it, c))?;
             let args = it.array_items(&args);
             let method = native_server_overload(it, &this, &name, &args).unwrap_or(method);
+            if !method.is_callable() {
+                // Node names the property (`obj.name is not a function`); the receiver's own name is not known here.
+                return Err(not_callable(it, format!("{name} is not a function")));
+            }
             let result = it
                 .call(&method, &this, &args)
                 .map_err(|c| classify(it, c))?;
