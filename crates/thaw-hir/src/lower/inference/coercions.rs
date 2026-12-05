@@ -1102,6 +1102,13 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn coerce_to_declared(&mut self, declared: &HirType, value: HirExpr) -> Result<HirExpr, String> {
+        // A thaw-js value cannot become a native typed array parameter without a copy (which would break aliasing), so a
+        // program that passes one stays entirely on thaw-js.
+        if let HirType::TypedArray(_) = declared {
+            if matches!(self.infer_expr_type(&value)?, HirType::Json | HirType::JsValue) {
+                return Err("a thaw-js typed array cannot be passed as a native typed array without a copy".into());
+            }
+        }
         // A live owner marker (`thaw_js_live_owner_argument`) is already the final thaw-js argument
         // and is typed as its owner's Object; re-coercing it here would wrap it in a decorator snapshot
         // (or a copy) and hide the top-level marker that the call lowering keys on.
@@ -1454,7 +1461,7 @@ impl<'a> FnLowerer<'a> {
         }
         if matches!(
             declared,
-            HirType::Array(_) | HirType::Tuple(_) | HirType::Object(_) | HirType::Bytes | HirType::TypedArray(_)
+            HirType::Array(_) | HirType::Tuple(_) | HirType::Object(_) | HirType::Bytes
         ) {
             let actual = self.infer_expr_type(&value)?;
             // Object.values/entries expose every runtime own value through

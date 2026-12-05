@@ -178,6 +178,43 @@ fn call_is_user_code(call: &swc_ecma_ast::CallExpr) -> bool {
     }
 }
 
+/// The marker class-name prefix `native_typed_parameters` puts on a parameter annotation.
+const NATIVE_TYPED_PARAMETER_PREFIX: &str = "__thaw_native_typed_";
+
+/// `function f(a: Int32Array)`: when the body only uses `a` the way native typed arrays support, the parameter is a
+/// native typed array (callers pass their native array, or the view of a thaw-js one over the same store); otherwise it
+/// stays an opaque thaw-js value.
+fn native_typed_parameters(module: &mut Module) {
+    fn rewrite(function: &mut swc_ecma_ast::Function) {
+        let Some(body) = function.body.as_ref() else { return };
+        for parameter in &mut function.params {
+            let Pat::Ident(binding) = &mut parameter.pat else { continue };
+            let Some(annotation) = binding.type_ann.as_mut() else { continue };
+            let swc_ecma_ast::TsType::TsTypeRef(reference) = annotation.type_ann.as_mut() else { continue };
+            let Some(name) = reference.type_name.as_ident() else { continue };
+            let Some(kind) = TypedKind::from_class(&name.sym) else { continue };
+            if reference.type_params.is_some()
+                || !native_uses_ok_with(binding.id.sym.as_ref(), &body.stmts, true, true, kind.supports_atomics(), true)
+            {
+                continue;
+            }
+            let marked = format!("{NATIVE_TYPED_PARAMETER_PREFIX}{}", name.sym);
+            reference.type_name = swc_ecma_ast::TsEntityName::Ident(swc_ecma_ast::Ident::new_no_ctxt(marked.into(), name.span));
+        }
+    }
+    for item in &mut module.body {
+        match item {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Fn(declaration))) => rewrite(&mut declaration.function),
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => {
+                if let Decl::Fn(declaration) = &mut export.decl {
+                    rewrite(&mut declaration.function);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 const ATOMICS_OPERATIONS: &[&str] = &["load", "store", "add", "sub", "and", "or", "xor", "exchange", "compareExchange"];
 const SELF_RETURNING_TYPED_METHODS: &[&str] = &["fill", "reverse", "sort", "copyWithin"];
 const PRODUCING_TYPED_METHODS: &[&str] = &["subarray", "slice", "map", "filter", "toSorted", "toReversed", "with"];
