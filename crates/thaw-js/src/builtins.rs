@@ -801,6 +801,70 @@ pub(crate) fn lossy_out(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// RequireObjectCoercible, then ToString, for `String.prototype.<name>` (V8's message names the method).
+impl Interp {
+    /// IsRegExp(v): an object whose `Symbol.match` is truthy, or without one a RegExp.
+    pub(crate) fn is_regexp_value(&mut self, v: &Value) -> R<bool> {
+        if !matches!(v, Value::Object(_)) || is_symbol_object(v) {
+            return Ok(false);
+        }
+        let key = self.well_known_key("match");
+        match self.get(v, &key)? {
+            Value::Undefined => Ok(self.regexp_of(v).is_some()),
+            m => Ok(m.truthy()),
+        }
+    }
+
+    /// The String.prototype.{match, replace, replaceAll, search, split} step 2: an object argument with a callable
+    /// `Symbol.<sym>` method takes over (a real RegExp keeps the native path). `extra` follows the receiver in the call.
+    pub(crate) fn string_symbol_dispatch(
+        &mut self,
+        name: &str,
+        this: &Value,
+        sym: &str,
+        pat: &Value,
+        extra: &[Value],
+    ) -> R<Option<Value>> {
+        if matches!(this, Value::Undefined | Value::Null) {
+            return self.throw_error(
+                "TypeError",
+                &format!("String.prototype.{name} called on null or undefined"),
+            );
+        }
+        if !matches!(pat, Value::Object(_)) || is_symbol_object(pat) {
+            return Ok(None);
+        }
+        if name == "replaceAll" && self.is_regexp_value(pat)? {
+            let flags = self.get(pat, "flags")?;
+            if matches!(flags, Value::Undefined | Value::Null) {
+                return self.throw_error(
+                    "TypeError",
+                    "String.prototype.replaceAll called with a RegExp without flags",
+                );
+            }
+            if !self.tostr(&flags)?.contains('g') {
+                return self.throw_error(
+                    "TypeError",
+                    "String.prototype.replaceAll called with a non-global RegExp argument",
+                );
+            }
+        }
+        if self.regexp_of(pat).is_some() {
+            return Ok(None);
+        }
+        let key = self.well_known_key(sym);
+        let m = self.get(pat, &key)?;
+        if matches!(m, Value::Undefined | Value::Null) {
+            return Ok(None);
+        }
+        if !m.is_callable() {
+            return self.throw_error("TypeError", &format!("Symbol.{sym} is not a function"));
+        }
+        let mut call_args = vec![this.clone()];
+        call_args.extend_from_slice(extra);
+        Ok(Some(self.call(&m, pat, &call_args)?))
+    }
+}
+
 fn this_str(it: &mut Interp, this: &Value, name: &str) -> R<JsStr> {
     if matches!(this, Value::Undefined | Value::Null) {
         return it.throw_error(
@@ -958,6 +1022,12 @@ fn regex_shape(src: &str) -> (usize, usize) {
 impl Interp {
     /// Compile through the realm's cache; the caller stores the result in a RegExp object.
     pub(crate) fn compile_regex(&mut self, source: &str, flags: &str) -> R<Rc<regress::Regex>> {
+        if !thaw_parser::early::valid_regex_flags(flags) {
+            return self.throw_error(
+                "SyntaxError",
+                &format!("Invalid flags supplied to RegExp constructor '{flags}'"),
+            );
+        }
         let engine_flags: String = flags.chars().filter(|c| "imsuv".contains(*c)).collect();
         let key = (source.to_string(), engine_flags.clone());
         match self.regex_cache.get(&key) {
@@ -3554,7 +3624,7 @@ impl Interp {
         });
         self.set_native(&sp, "includes", |it, this, args| {
             let s = this_str(it, this, "includes")?;
-            if it.regexp_of(&arg(args, 0)).is_some() {
+            if it.is_regexp_value(&arg(args, 0))? {
                 return it.throw_error(
                     "TypeError",
                     "First argument to String.prototype.includes must not be a regular expression",
@@ -3568,7 +3638,7 @@ impl Interp {
         });
         self.set_native(&sp, "startsWith", |it, this, args| {
             let s = this_str(it, this, "startsWith")?;
-            if it.regexp_of(&arg(args, 0)).is_some() {
+            if it.is_regexp_value(&arg(args, 0))? {
                 return it.throw_error(
                     "TypeError",
                     "First argument to String.prototype.startsWith must not be a regular expression",
@@ -3580,7 +3650,7 @@ impl Interp {
         });
         self.set_native(&sp, "endsWith", |it, this, args| {
             let s = this_str(it, this, "endsWith")?;
-            if it.regexp_of(&arg(args, 0)).is_some() {
+            if it.is_regexp_value(&arg(args, 0))? {
                 return it.throw_error(
                     "TypeError",
                     "First argument to String.prototype.endsWith must not be a regular expression",
@@ -3742,12 +3812,27 @@ impl Interp {
             }))
         });
         self.set_native(&sp, "replace", |it, this, args| {
+            let (pat, rep) = (arg(args, 0), arg(args, 1));
+            if let Some(r) = it.string_symbol_dispatch("replace", this, "replace", &pat, &[rep])? {
+                return Ok(r);
+            }
             it.string_replace(this, args, false)
         });
         self.set_native(&sp, "replaceAll", |it, this, args| {
+            let (pat, rep) = (arg(args, 0), arg(args, 1));
+            if let Some(r) =
+                it.string_symbol_dispatch("replaceAll", this, "replace", &pat, &[rep])?
+            {
+                return Ok(r);
+            }
             it.string_replace(this, args, true)
         });
         self.set_native(&sp, "match", |it, this, args| {
+            if let Some(r) =
+                it.string_symbol_dispatch("match", this, "match", &arg(args, 0), &[])?
+            {
+                return Ok(r);
+            }
             let s = this_str(it, this, "match")?;
             let pat = arg(args, 0);
             let (ro, re) = match it.regexp_of(&pat) {
@@ -3776,6 +3861,11 @@ impl Interp {
             it.regexp_exec(&ro, &re, &s)
         });
         self.set_native(&sp, "search", |it, this, args| {
+            if let Some(r) =
+                it.string_symbol_dispatch("search", this, "search", &arg(args, 0), &[])?
+            {
+                return Ok(r);
+            }
             let s = this_str(it, this, "search")?;
             let pat = arg(args, 0);
             let (_, re) = match it.regexp_of(&pat) {
@@ -3799,6 +3889,10 @@ impl Interp {
             ))
         });
         self.set_native(&sp, "split", |it, this, args| {
+            let (sep0, lim0) = (arg(args, 0), arg(args, 1));
+            if let Some(r) = it.string_symbol_dispatch("split", this, "split", &sep0, &[lim0])? {
+                return Ok(r);
+            }
             let s = this_str(it, this, "split")?;
             // ToUint32(limit), converted before the separator (V8 order)
             let limit = match arg(args, 1) {
