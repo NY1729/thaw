@@ -1382,7 +1382,7 @@ fn typed_width(kind: f64) -> Option<usize> {
         1 | 2 => Some(1),
         3 | 4 => Some(2),
         5..=7 => Some(4),
-        8 => Some(8),
+        8..=10 => Some(8),
         _ => None,
     }
 }
@@ -1504,6 +1504,44 @@ pub unsafe extern "C" fn thaw_typed_set(buffer: *mut u8, index: f64, value: f64,
         return value;
     }
     unsafe { typed_write(view.base.add(index as usize * width), kind as u8, value) };
+    value
+}
+
+#[no_mangle]
+/// `bigIntTyped[i]`: the element as a bigint handle (0n for an out-of-range index; the lowering checks bounds first).
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record of a BigInt kind.
+pub unsafe extern "C" fn thaw_typed_get_big(buffer: *const u8, index: f64, kind: f64) -> i64 {
+    let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else {
+        return thaw_bigint_from_i64(0);
+    };
+    if !(index >= 0.0 && index.fract() == 0.0 && index < view.len as f64) {
+        return thaw_bigint_from_i64(0);
+    }
+    let raw = unsafe { view.base.add(index as usize * 8).cast::<u64>().read_unaligned() };
+    if kind as u8 == 10 {
+        thaw_bigint_from_u64(raw)
+    } else {
+        thaw_bigint_from_i64(raw as i64)
+    }
+}
+
+#[no_mangle]
+/// `bigIntTyped[i] = v`: wraps modulo 2^64; an out-of-range index is ignored. Returns `v`.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record of a BigInt kind.
+pub unsafe extern "C" fn thaw_typed_set_big(buffer: *mut u8, index: f64, value: i64, _kind: f64) -> i64 {
+    let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else {
+        return value;
+    };
+    if index >= 0.0 && index.fract() == 0.0 && index < view.len as f64 {
+        let wrapped = thaw_bigint_to_i64_wrapping(value);
+        unsafe { view.base.add(index as usize * 8).cast::<i64>().write_unaligned(wrapped) };
+    }
     value
 }
 

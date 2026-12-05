@@ -383,6 +383,7 @@ impl<'a> FnLowerer<'a> {
         // `Array(F64)` for them. Method *dispatch* that must tell them
         // apart (`buf.toString`) reads the receiver's type from `scope`.
         Ok(match self.infer_expr_type_inner(expr)? {
+            HirType::TypedArray(kind) if kind.is_big() => HirType::Array(Box::new(HirType::BigInt)),
             HirType::Bytes | HirType::TypedArray(_) => HirType::Array(Box::new(HirType::F64)),
             other => other,
         })
@@ -1134,6 +1135,7 @@ impl<'a> FnLowerer<'a> {
                     | "__thaw_object_array_to_string"
                     | "__thaw_object_to_string"
                     | "__thaw_bytes_to_string" => return Ok(HirType::Str),
+                    "__thaw_typed_get_big" | "__thaw_typed_set_big" => return Ok(HirType::BigInt),
                     "__thaw_typed_get" | "__thaw_typed_set" | "__thaw_typed_store_array" | "__thaw_typed_reorder" => return Ok(HirType::F64),
                     "__thaw_typed_to_array" => return Ok(HirType::Array(Box::new(HirType::F64))),
                     "__thaw_typed_alloc" | "__thaw_typed_view" | "__thaw_typed_from_array" | "__thaw_typed_subarray"

@@ -123,6 +123,8 @@ impl<'ctx> HirCompiler<'ctx> {
                 | "__thaw_typed_reorder"
                 | "__thaw_typed_get"
                 | "__thaw_typed_set"
+                | "__thaw_typed_get_big"
+                | "__thaw_typed_set_big"
                 | "__thaw_arraybuffer_alloc"
                 | "__thaw_dataview_new"
                 | "__thaw_arraybuffer_transfer"
@@ -1115,6 +1117,21 @@ impl<'ctx> HirCompiler<'ctx> {
                 return self
                     .builder
                     .build_call(self.module.get_function(runtime).unwrap(), &call_args, "typed_access")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| format!("`{name}` returned no value"));
+            }
+            "__thaw_typed_get_big" | "__thaw_typed_set_big" => {
+                let record = self.compile_bytes_record(&args[0])?;
+                let mut call_args = vec![record.into()];
+                for argument in &args[1..] {
+                    call_args.push(self.compile_expr(argument)?.into());
+                }
+                let runtime = if name == "__thaw_typed_get_big" { "thaw_typed_get_big" } else { "thaw_typed_set_big" };
+                return self
+                    .builder
+                    .build_call(self.module.get_function(runtime).unwrap(), &call_args, "typed_big_access")
                     .map_err(|error| error.to_string())?
                     .try_as_basic_value()
                     .basic()

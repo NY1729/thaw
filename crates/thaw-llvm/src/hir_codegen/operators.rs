@@ -400,6 +400,8 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "__thaw_i64_from_string"
                         | "__thaw_i64_as_int_n"
                         | "__thaw_i64_as_uint_n"
+                        | "__thaw_typed_get_big"
+                        | "__thaw_typed_set_big"
                         | "__thaw_bytes_read_i64" => return Some(HirType::BigInt),
                         "__thaw_any_array_flat" => {
                             return Some(HirType::Array(Box::new(HirType::Json)))
