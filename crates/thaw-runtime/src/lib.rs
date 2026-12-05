@@ -109,6 +109,11 @@ pub unsafe extern "C" fn thaw_runtime_report_uncaught(error: *const c_char) {
         } else {
             unsafe { CStr::from_ptr(rendered) }.to_string_lossy()
         };
+        // A worker thread hands its uncaught error to the parent's `error` event instead of printing it.
+        #[cfg(unix)]
+        if worker_forward_uncaught(&text) {
+            return;
+        }
         eprint_line(&text);
     }
 }
@@ -357,6 +362,8 @@ struct FdWatcher {
     interests: u8,
     callback: FdWatcherFn,
     context: *mut u8,
+    /// An unref'd watcher is still polled and dispatched but does not keep the event loop alive.
+    unref: bool,
     _root: thaw_arena::ArenaRoot,
 }
 
@@ -488,7 +495,7 @@ fn poll_fd_waits(timeout: Option<Duration>) -> usize {
 
 fn has_fd_waits() -> bool {
     FD_WAITS.with(|waits| !waits.borrow().is_empty())
-        || FD_WATCHERS.with(|watchers| !watchers.borrow().is_empty())
+        || FD_WATCHERS.with(|watchers| watchers.borrow().iter().any(|watcher| !watcher.unref))
 }
 
 fn poll_events(interests: u8) -> i16 {
@@ -510,6 +517,27 @@ pub extern "C" fn thaw_runtime_watch_fd(
     callback: FdWatcherFn,
     context: *mut u8,
 ) -> u64 {
+    watch_fd(fd, interests, callback, context, false)
+}
+
+/// Like `thaw_runtime_watch_fd`, but the watcher does not keep the event loop alive (Node's `unref`).
+#[no_mangle]
+pub extern "C" fn thaw_runtime_watch_fd_unref(
+    fd: libc::c_int,
+    interests: u8,
+    callback: FdWatcherFn,
+    context: *mut u8,
+) -> u64 {
+    watch_fd(fd, interests, callback, context, true)
+}
+
+fn watch_fd(
+    fd: libc::c_int,
+    interests: u8,
+    callback: FdWatcherFn,
+    context: *mut u8,
+    unref: bool,
+) -> u64 {
     if fd < 0 || interests == 0 || interests & !(THAW_FD_READABLE | THAW_FD_WRITABLE) != 0 {
         return 0;
     }
@@ -525,6 +553,7 @@ pub extern "C" fn thaw_runtime_watch_fd(
             interests,
             callback,
             context,
+            unref,
             _root: thaw_arena::ArenaRoot::new(context as usize),
         });
     });

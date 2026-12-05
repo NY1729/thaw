@@ -133,7 +133,10 @@ class Worker {
         const value = JSON.parse(thaw_worker_event_text());
         for (const listener of this.messageListeners) listener(value);
       } else if (kind === 3) {
-        const failure = new Error(thaw_worker_event_text());
+        const text = thaw_worker_event_text();
+        const colon = text.indexOf(": ");
+        const failure = new Error(colon > 0 ? text.slice(colon + 2) : text);
+        if (this.errorListeners.length === 0) throw failure;
         for (const listener of this.errorListeners) listener(failure);
       } else if (kind === 4) {
         this.finished = true;

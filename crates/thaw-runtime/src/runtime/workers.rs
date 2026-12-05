@@ -73,6 +73,27 @@ struct WorkerHandle {
     pending: VecDeque<WorkerEvent>,
 }
 
+/// The worker's unref'd mailbox watcher: clears the wake counter (the queue keeps its events for the poller or the port
+/// listener) and, when a terminate request is queued, stops the worker's loop with exit code 1.
+extern "C" fn worker_terminate_watch(_context: *mut u8, _events: i16) {
+    let Some(inbox) = WORKER_SELF.with(|state| state.borrow().as_ref().map(|worker| Arc::clone(&worker.inbox))) else {
+        return;
+    };
+    let mut counter = [0u8; 8];
+    // SAFETY: reads 8 bytes from the eventfd the mailbox owns (non-blocking).
+    unsafe { libc::read(inbox.wake, counter.as_mut_ptr().cast(), 8) };
+    let terminate = inbox.queue.lock().expect("mailbox lock").iter().any(|event| matches!(event, WorkerEvent::Terminate));
+    if terminate {
+        WORKER_SELF.with(|state| {
+            if let Some(worker) = state.borrow_mut().as_mut() {
+                worker.exit_code = 1;
+                worker.terminated = true;
+            }
+        });
+        thaw_runtime_abort_pending_work();
+    }
+}
+
 /// Passed (leaked, then reclaimed) as the fd watcher context.
 struct WatchContext {
     handle: u64,
@@ -207,6 +228,7 @@ fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Op
     let thread_id = NEXT_THREAD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (worker_to_parent, worker_inbox) = (Arc::clone(&inbox), Arc::clone(&outbox));
     let spawned = thread::Builder::new().name(format!("thaw-worker-{thread_id}")).stack_size(64 << 20).spawn(move || {
+        let wake = worker_inbox.wake;
         WORKER_SELF.with(|state| {
             *state.borrow_mut() = Some(WorkerSelf {
                 thread_id,
@@ -219,6 +241,8 @@ fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Op
                 terminated: false,
             });
         });
+        // A `terminate()` request ends the worker's loop even when nothing polls its port (it does not keep the loop alive).
+        thaw_runtime_watch_fd_unref(wake, THAW_FD_READABLE, worker_terminate_watch, std::ptr::null_mut());
         worker_to_parent.push(WorkerEvent::Online);
         let status = entry();
         // The entry's own event loop has run to idle: report how it ended (an explicit `process.exit` code wins).
@@ -271,6 +295,19 @@ fn post_to_worker(handle: u64, message: *const c_char) -> u8 {
             1
         }
         None => 0,
+    })
+}
+
+/// On a worker thread: forwards an uncaught error's text to the parent as an `error` event and marks the worker's exit
+/// code 1. False on the main thread (the caller prints it).
+fn worker_forward_uncaught(text: &str) -> bool {
+    WORKER_SELF.with(|state| match state.borrow_mut().as_mut() {
+        Some(worker) => {
+            worker.to_parent.push(WorkerEvent::Error(text.to_string()));
+            worker.exit_code = 1;
+            true
+        }
+        None => false,
     })
 }
 
@@ -462,6 +499,15 @@ pub extern "C" fn thaw_worker_poll(handle: f64) -> f64 {
     };
     if kind == WORKER_EVENT_EXIT + 1 {
         finish_worker_handle(handle);
+    }
+    if kind == WORKER_POLL_TERMINATE {
+        // `worker.terminate()` ends the worker with exit code 1 once its loop winds down.
+        WORKER_SELF.with(|state| {
+            if let Some(worker) = state.borrow_mut().as_mut() {
+                worker.exit_code = 1;
+                worker.terminated = true;
+            }
+        });
     }
     POLLED_EVENT.with(|slot| *slot.borrow_mut() = (CString::new(text).unwrap_or_default(), code));
     f64::from(kind)
