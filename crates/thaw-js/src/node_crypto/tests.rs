@@ -1422,3 +1422,32 @@ fn rsa_md5_and_sha224_signatures_verify() {
         "true hello"
     );
 }
+
+#[test]
+fn the_js_half_loads_on_first_read_by_every_path_and_only_once() {
+    // the names are accessors until a value read (a descriptor or `typeof` probe does not force them: hidden names)
+    let mut it = Interp::new();
+    for (path, expect) in [
+        ("typeof __thaw_crypto_module.createHash", "function"),
+        (
+            "typeof globalThis.__thaw_crypto_module.createHash",
+            "function",
+        ),
+        ("typeof Reflect.get(globalThis, '__thaw_Hmac')", "function"),
+        ("typeof globalThis['__thaw_Cipheriv']", "function"),
+    ] {
+        let mut it = Interp::new();
+        let v = it.run(path).unwrap_or_else(|_| panic!("{path} threw"));
+        assert_eq!(&*it.to_str(&v), expect, "{path}");
+    }
+    // the same object every time, redefined as data after the load
+    let v = it
+        .run("var a = globalThis.__thaw_crypto_module; var d = Object.getOwnPropertyDescriptor(globalThis, '__thaw_crypto_module'); a === __thaw_crypto_module && 'value' in d && d.value === a")
+        .unwrap_or_else(|_| panic!("read"));
+    assert!(v.truthy());
+    // the builtin module request (host.rs) loads it too
+    assert_eq!(
+        run("console.log(typeof globalThis.__thaw_crypto_module.createHash('sha1').update('abc').digest('hex'))"),
+        "string"
+    );
+}
