@@ -307,33 +307,37 @@ impl Graph {
 
 /// One collection over the registry. Returns the number of nodes cleared, or 0 if the registry was busy or a count
 /// went negative (the collection then frees nothing).
-fn collect_nodes() -> usize {
-    let (objs, scopes) = gc_registry::snapshot();
+fn collect_nodes(young: bool) -> usize {
+    let (objs, scopes) = gc_registry::snapshot(young);
     let g = Graph { objs, scopes };
     let n = g.len();
+    // The snapshot's nodes (a young snapshot is sparse: only its own slots are `Some`).
+    let ids: Vec<usize> = (0..n).filter(|&id| g.node(id).is_some()).collect();
 
     // External count per node: strong count, minus the snapshot's own clone.
-    let mut ext: Vec<isize> = (0..n)
-        .map(|id| match g.node(id) {
+    let mut ext: Vec<isize> = vec![0; n];
+    for &id in &ids {
+        ext[id] = match g.node(id) {
             Some(Node::Obj(o)) => Rc::strong_count(o) as isize - 1,
             Some(Node::Scope(s)) => Rc::strong_count(s) as isize - 1,
             None => 0,
-        })
-        .collect();
+        };
+    }
 
-    // Subtract every edge whose target is registered in this snapshot.
+    // Subtract every edge whose target is in this snapshot (for a young collection, an edge from or to an older
+    // node is not: it stays an external reference, which keeps its young target alive).
     let mut opaque = vec![false; n];
-    for (id, op) in opaque.iter_mut().enumerate() {
+    for &id in &ids {
         let Some(node) = g.node(id) else { continue };
         let ok = node_edges(node, &mut |e| {
             if let Some(t) = g.id_of(e) {
                 ext[t] -= 1;
             }
         });
-        *op = !ok;
+        opaque[id] = !ok;
     }
 
-    let bad = (0..n).find(|&id| ext[id] < 0);
+    let bad = ids.iter().copied().find(|&id| ext[id] < 0);
     #[cfg(test)]
     assert!(
         bad.is_none(),
@@ -348,8 +352,8 @@ fn collect_nodes() -> usize {
     // overflow the stack).
     let mut marked = vec![false; n];
     let mut work = Vec::new();
-    for id in 0..n {
-        if g.node(id).is_some() && (ext[id] > 0 || opaque[id]) {
+    for &id in &ids {
+        if ext[id] > 0 || opaque[id] {
             marked[id] = true;
             work.push(id);
         }
@@ -372,8 +376,8 @@ fn collect_nodes() -> usize {
     let mut taken: Vec<Taken> = Vec::new();
     let mut cleared_objs = Vec::new();
     let mut cleared = 0;
-    for (id, &is_marked) in marked.iter().enumerate() {
-        if is_marked {
+    for &id in &ids {
+        if marked[id] {
             continue;
         }
         match g.node(id) {
@@ -470,14 +474,18 @@ impl Drop for InGc {
     }
 }
 
-fn collect() -> usize {
+fn collect(young: bool) -> usize {
     if IN_GC.try_with(|c| c.replace(true)).unwrap_or(true) {
         return 0;
     }
-    COLLECTIONS.with(|c| c.set(c.get() + 1));
+    if young {
+        YOUNG_COLLECTIONS.with(|c| c.set(c.get() + 1));
+    } else {
+        COLLECTIONS.with(|c| c.set(c.get() + 1));
+    }
     let _guard = InGc;
     crate::weak::release_kept();
-    let cleared = collect_nodes();
+    let cleared = collect_nodes(young);
     drop(_guard);
     crate::mem_trace::mem_trace_report("collect");
     cleared
@@ -567,8 +575,10 @@ thread_local! {
     static NO_AUTO: Cell<bool> = const { Cell::new(false) };
     /// Safe points reached since the last stress collection.
     static STRESS_TICK: Cell<u32> = const { Cell::new(0) };
-    /// Collections that ran on this thread.
+    /// Full collections that ran on this thread.
     static COLLECTIONS: Cell<usize> = const { Cell::new(0) };
+    /// Young collections that ran on this thread.
+    static YOUNG_COLLECTIONS: Cell<usize> = const { Cell::new(0) };
     /// Largest registry live count (objects + scopes) seen at a safe point on this thread.
     static PEAK_LIVE: Cell<usize> = const { Cell::new(0) };
 }
@@ -594,10 +604,16 @@ pub(crate) fn stress_for_test(every: Option<u32>) {
     crate::gc_registry::arm(if every.is_some() { 0 } else { AUTO_FLOOR });
 }
 
-/// Collections that ran on this thread.
+/// Full collections that ran on this thread.
 #[cfg(test)]
 pub(crate) fn collections() -> usize {
     COLLECTIONS.with(Cell::get)
+}
+
+/// Young collections that ran on this thread.
+#[cfg(test)]
+pub(crate) fn young_collections() -> usize {
+    YOUNG_COLLECTIONS.with(Cell::get)
 }
 
 /// The largest registry live count seen at a safe point on this thread.
@@ -614,6 +630,10 @@ impl Interp {
     #[cold]
     #[inline(never)]
     pub(crate) fn gc_safe_point(&mut self) {
+        // an unprompted call (no due mark) is a full collection, as is the stress mode
+        let full = crate::gc_registry::take_due_full()
+            || !crate::gc_registry::due()
+            || stress_every().is_some();
         crate::gc_registry::clear_due();
         let (objs, scopes) = crate::gc_registry::counts();
         PEAK_LIVE.with(|p| p.set(p.get().max(objs + scopes)));
@@ -626,9 +646,13 @@ impl Interp {
             None => true,
         };
         if collect && !NO_AUTO.with(Cell::get) {
-            self.collect_cycles();
+            if full {
+                self.collect_cycles();
+            } else {
+                self.collect_young();
+            }
         }
-        crate::gc_registry::rearm();
+        crate::gc_registry::rearm(full);
     }
 }
 
@@ -647,9 +671,17 @@ impl Interp {
         if !enabled() {
             return 0;
         }
-        let cleared = collect();
+        let cleared = collect(false);
         self.evict_dead_defs();
         cleared
+    }
+
+    /// `collect_cycles` over the nodes registered since the last attempt only (the cost follows the survivors of the
+    /// young generation, not the whole heap). Garbage that reaches an older node waits for a full collection.
+    pub(crate) fn collect_young(&mut self) {
+        if enabled() {
+            collect(true);
+        }
     }
 
     /// Drops cached function definitions no closure holds (code made by `new Function`/`eval` is otherwise kept for

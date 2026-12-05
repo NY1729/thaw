@@ -27,6 +27,9 @@ static STALE: AtomicUsize = AtomicUsize::new(0);
 /// `reg_idx` of a node that is not in the registry.
 pub(crate) const NONE: u32 = u32::MAX;
 
+/// Registrations since the last collection attempt at which a young collection is due.
+const YOUNG_MAX: usize = 8192;
+
 /// The first sweep happens at this many entries.
 const SWEEP_MIN: usize = 1024;
 
@@ -56,6 +59,9 @@ struct List<T: Node> {
     sweep_at: usize,
     /// The live count at which a collection is due (`usize::MAX` = the trigger is off).
     gc_at: usize,
+    /// Slots registered since the last collection attempt (young generation); recorded only while the trigger is
+    /// armed. A slot may since have been freed or reused: readers re-check the entry.
+    young: Vec<u32>,
 }
 
 impl<T: Node> List<T> {
@@ -65,6 +71,7 @@ impl<T: Node> List<T> {
             free: Vec::new(),
             sweep_at: SWEEP_MIN,
             gc_at: usize::MAX,
+            young: Vec::new(),
         }
     }
 
@@ -92,8 +99,13 @@ impl<T: Node> List<T> {
         };
         node.reg_idx().set(idx as u32);
         self.entries[idx] = Some(Rc::downgrade(node));
+        if self.gc_at != usize::MAX {
+            self.young.push(idx as u32);
+        }
         if self.live() >= self.gc_at {
-            set_due();
+            set_due(true);
+        } else if self.young.len() >= YOUNG_MAX {
+            set_due(false);
         }
     }
 
@@ -137,13 +149,23 @@ thread_local! {
     static SCOPES: RefCell<List<Scope>> = const { RefCell::new(List::new()) };
     /// Set by `add` when a list reaches its `gc_at`; read at the interpreter's safe points (`due`).
     static DUE: Cell<bool> = const { Cell::new(false) };
+    /// Set with `DUE` when the due collection is a full one (a live count reached its `gc_at`).
+    static DUE_FULL: Cell<bool> = const { Cell::new(false) };
     /// The trigger's floor on this thread (`usize::MAX` = never armed). See `threshold`.
     static FLOOR: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 #[cold]
-fn set_due() {
+fn set_due(full: bool) {
     DUE.with(|d| d.set(true));
+    if full {
+        DUE_FULL.with(|d| d.set(true));
+    }
+}
+
+/// Whether the collection that is due is a full one; reading it clears the mark.
+pub(crate) fn take_due_full() -> bool {
+    DUE_FULL.with(|d| d.replace(false))
 }
 
 /// Whether a collection is due on this thread: one thread-local load, read at each safe point.
@@ -182,10 +204,29 @@ pub(crate) fn arm_default(floor: usize) {
 
 /// Re-sets the thresholds from the live counts after a collection attempt (also a skipped one, so a busy or
 /// disabled collector does not re-trigger at every safe point). A no-op when the trigger is off.
-pub(crate) fn rearm() {
+/// A young attempt (`full` false) leaves the full thresholds alone: they follow the live counts of the last full one,
+/// or they would run away from a growing heap at every young attempt.
+pub(crate) fn rearm(full: bool) {
     if FLOOR.with(Cell::get) != usize::MAX {
-        set_thresholds();
+        clear_young();
+        if full {
+            set_thresholds();
+        }
     }
+}
+
+/// Starts a new young generation: every node registered so far counts as old.
+pub(crate) fn clear_young() {
+    let _ = OBJS.try_with(|r| {
+        if let Ok(mut l) = r.try_borrow_mut() {
+            l.young.clear();
+        }
+    });
+    let _ = SCOPES.try_with(|r| {
+        if let Ok(mut l) = r.try_borrow_mut() {
+            l.young.clear();
+        }
+    });
 }
 
 fn set_thresholds() {
@@ -264,34 +305,35 @@ pub(crate) fn live_objs() -> Vec<Obj> {
     .unwrap_or_default()
 }
 
-/// Strong handles to every registered node, by slot (`reg_idx` is the index): `None` for a free slot or a node that
-/// died on another thread. The list is borrowed only while the handles are cloned, so the caller may drop them.
-/// Empty if the list is busy (`try_borrow`), which makes a collection a no-op.
-pub(crate) fn snapshot() -> (Vec<Option<Obj>>, Vec<Option<Rc<Scope>>>) {
-    let objs = OBJS
-        .try_with(|r| {
-            r.try_borrow()
-                .map(|l| {
-                    l.entries
-                        .iter()
-                        .map(|w| w.as_ref().and_then(Weak::upgrade))
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-    let scopes = SCOPES
-        .try_with(|r| {
-            r.try_borrow()
-                .map(|l| {
-                    l.entries
-                        .iter()
-                        .map(|w| w.as_ref().and_then(Weak::upgrade))
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
+/// Strong handles to the registered nodes, by slot (`reg_idx` is the index): `None` for a free slot or a node that
+/// died on another thread. `young` limits the handles to the slots registered since the last collection attempt (the
+/// other slots are `None` too, so they are outside the collection: references from them count as external). The
+/// list is borrowed only while the handles are cloned, so the caller may drop them. Empty if the list is busy
+/// (`try_borrow`), which makes a collection a no-op.
+pub(crate) fn snapshot(young: bool) -> (Vec<Option<Obj>>, Vec<Option<Rc<Scope>>>) {
+    fn take<T: Node>(r: &RefCell<List<T>>, young: bool) -> Vec<Option<Rc<T>>> {
+        let Ok(l) = r.try_borrow() else {
+            return Vec::new();
+        };
+        if !young {
+            return l
+                .entries
+                .iter()
+                .map(|w| w.as_ref().and_then(Weak::upgrade))
+                .collect();
+        }
+        let mut v: Vec<Option<Rc<T>>> = std::iter::repeat_with(|| None)
+            .take(l.entries.len())
+            .collect();
+        for &i in &l.young {
+            if let Some(Some(w)) = l.entries.get(i as usize) {
+                v[i as usize] = w.upgrade();
+            }
+        }
+        v
+    }
+    let objs = OBJS.try_with(|r| take(r, young)).unwrap_or_default();
+    let scopes = SCOPES.try_with(|r| take(r, young)).unwrap_or_default();
     (objs, scopes)
 }
 
