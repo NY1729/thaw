@@ -650,12 +650,14 @@ impl ObjData {
         let mut idx = self.raw_props.index.borrow_mut();
         let tomb = tomb();
         let map = idx.get_or_insert_with(|| {
-            props
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| !Rc::ptr_eq(&p.key, &tomb))
-                .map(|(i, p)| (p.key.clone(), i))
-                .collect()
+            Box::new(
+                props
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| !Rc::ptr_eq(&p.key, &tomb))
+                    .map(|(i, p)| (p.key.clone(), i))
+                    .collect(),
+            )
         });
         map.get(key).copied()
     }
@@ -711,12 +713,16 @@ fn tomb() -> Rc<str> {
         .unwrap_or_else(|_| Rc::from("\u{0}<gone>"))
 }
 
+/// Key -> position in an object's property vector (`PropVec::index`).
+pub(crate) type KeyIndex = FxMap<Rc<str>, usize>;
+
 /// An object's own properties plus their key index. `delete` on a large object leaves a tombstone (see `compact`);
 /// every `borrow*` compacts first, so readers never see one.
 pub(crate) struct PropVec {
     v: RefCell<Vec<Prop>>,
-    /// Key -> position in the vector, built lazily for objects with many properties (`None` = stale).
-    index: RefCell<Option<FxMap<Rc<str>, usize>>>,
+    /// Key -> position in the vector, built lazily for objects with many properties (`None` = stale). Boxed: an
+    /// object without one (nearly all) pays a pointer, not the table header.
+    index: RefCell<Option<Box<KeyIndex>>>,
 }
 
 impl PropVec {
@@ -795,6 +801,46 @@ enum Slot {
     },
 }
 
+// Pins: every object record carries one `Kind` and one `ObjData`; a payload inlined into `Kind` grows all of them
+// (`Kind` was 80 bytes and `ObjData` 216 before `Map`/`Set`/`Promise`/`Typed`/`ArgMap` were boxed).
+const _: () = assert!(std::mem::size_of::<Kind>() <= 32);
+const _: () = assert!(std::mem::size_of::<ObjData>() <= 144);
+
+/// A `Kind` payload kept out of line: the variants it wraps are rare and large, and an inline one sets the size of every
+/// object record (`Kind` was 80 bytes for `Map`/`Set`). Derefs to the payload, so patterns and calls read the same.
+pub(crate) struct Boxed<T>(Box<T>);
+
+impl<T> Boxed<T> {
+    pub(crate) fn new(v: T) -> Self {
+        Boxed(Box::new(v))
+    }
+}
+
+impl<T> From<T> for Boxed<T> {
+    fn from(v: T) -> Self {
+        Boxed::new(v)
+    }
+}
+
+impl<T: Default> Default for Boxed<T> {
+    fn default() -> Self {
+        Boxed::new(T::default())
+    }
+}
+
+impl<T> std::ops::Deref for Boxed<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for Boxed<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
 enum Kind {
     Plain,
     Array(Vec<Value>),
@@ -806,19 +852,19 @@ enum Kind {
     RegExp(Rc<regress::Regex>),
     /// The global object: property access is routed to the global scope's bindings.
     Global,
-    Map(collections::MapData),
-    Set(collections::SetData),
+    Map(Boxed<collections::MapData>),
+    Set(Boxed<collections::SetData>),
     /// A `Map`/`Set` iterator (`keys()`, `values()`, `entries()`), live over its collection.
     CollIter(collections::CollIterData),
     Symbol {
         id: u64,
         desc: Option<Rc<str>>,
     },
-    Promise(eventloop::PromiseData),
+    Promise(Boxed<eventloop::PromiseData>),
     Generator(Rc<generators::GenData>),
     Proxy(Rc<proxy::ProxyData>),
     ArrayBuffer(typed::Bytes),
-    Typed(typed::TypedArr),
+    Typed(Boxed<typed::TypedArr>),
     /// `new Number(1)` / `new String('a')` / `new Boolean(true)`.
     Wrapper(Value),
     /// `JSON.rawJSON(text)`: serializes as `text` verbatim.
@@ -828,7 +874,7 @@ enum Kind {
     /// A WeakRef's target (`weak.rs`).
     WeakTarget(std::rc::Weak<ObjData>),
     /// The parameter map of a mapped `arguments` object (see `ObjData::args_mapped`).
-    ArgMap(ArgMap),
+    ArgMap(Boxed<ArgMap>),
 }
 
 /// [[ParameterMap]]: `names[i]` is the parameter binding of `frame` that index `i` aliases, while it is mapped.
@@ -4001,7 +4047,7 @@ impl Interp {
             return self.throw_error("RangeError", "Invalid array length");
         }
         let typed = match &*o.kind.borrow() {
-            Kind::Typed(t) => Some(t.clone()),
+            Kind::Typed(t) => Some(typed::TypedArr::clone(t)),
             _ => None,
         };
         if let Some(t) = typed {
@@ -4337,10 +4383,13 @@ impl Interp {
                         }
                         let holder = new_obj(
                             None,
-                            Kind::ArgMap(ArgMap {
-                                frame: frame.clone(),
-                                names: RefCell::new(names),
-                            }),
+                            Kind::ArgMap(
+                                ArgMap {
+                                    frame: frame.clone(),
+                                    names: RefCell::new(names),
+                                }
+                                .into(),
+                            ),
                         );
                         put_hidden(o, "@@argmap", Value::Object(holder));
                         o.args_mapped.set(true);

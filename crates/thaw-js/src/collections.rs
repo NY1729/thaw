@@ -841,7 +841,10 @@ impl Interp {
         let map = self.native({
             let mp = mp.clone();
             move |it, _, args| {
-                let obj = Value::Object(new_obj(Some(mp.clone()), Kind::Map(MapData::default())));
+                let obj = Value::Object(new_obj(
+                    Some(mp.clone()),
+                    Kind::Map(MapData::default().into()),
+                ));
                 it.fill_collection(&obj, &arg(args, 0), "set", true)?;
                 Ok(obj)
             }
@@ -964,7 +967,10 @@ impl Interp {
         let set = self.native({
             let sp = sp.clone();
             move |it, _, args| {
-                let obj = Value::Object(new_obj(Some(sp.clone()), Kind::Set(SetData::default())));
+                let obj = Value::Object(new_obj(
+                    Some(sp.clone()),
+                    Kind::Set(SetData::default().into()),
+                ));
                 it.fill_collection(&obj, &arg(args, 0), "add", false)?;
                 Ok(obj)
             }

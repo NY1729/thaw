@@ -80,6 +80,22 @@ fn heap_in_use() -> usize {
     0
 }
 
+/// CPU time of this process so far, in milliseconds (0 off Unix): the per-stage cost column of the trace.
+fn cpu_ms() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime only writes `ts`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
+            return ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000;
+        }
+    }
+    0
+}
+
 /// The report line for `label`, without printing it.
 pub fn mem_trace_line(label: &str) -> String {
     let (o, s, c) = (
@@ -89,7 +105,7 @@ pub fn mem_trace_line(label: &str) -> String {
     );
     let (reg_obj, reg_scope) = crate::gc_registry::counts();
     format!(
-        "thaw-js mem-trace {label}: obj live={} total={} scope live={} total={} closure live={} total={} rss_kb={} heap_in_use={} reg_obj={reg_obj} reg_scope={reg_scope} handles={}",
+        "thaw-js mem-trace {label}: obj live={} total={} scope live={} total={} closure live={} total={} rss_kb={} heap_in_use={} cpu_ms={} reg_obj={reg_obj} reg_scope={reg_scope} handles={}",
         o.0 as isize,
         o.1,
         s.0 as isize,
@@ -98,6 +114,7 @@ pub fn mem_trace_line(label: &str) -> String {
         c.1,
         crate::eventloop::process_rss_bytes() / 1024,
         heap_in_use(),
+        cpu_ms(),
         crate::host::live_handle_count(),
     )
 }
@@ -147,6 +164,27 @@ fn heap_census() {
     if let Ok(sig) = std::env::var("THAW_JS_HEAP_REFS") {
         heap_referrers(&sig);
     }
+    eprintln!(
+        "thaw-js sizeof ObjData={} Kind={} Prop={} Slot={} Value={} Scope={} FuncDef={} PropVec={}",
+        std::mem::size_of::<crate::ObjData>(),
+        std::mem::size_of::<Kind>(),
+        std::mem::size_of::<crate::Prop>(),
+        std::mem::size_of::<crate::Slot>(),
+        std::mem::size_of::<crate::Value>(),
+        std::mem::size_of::<crate::Scope>(),
+        std::mem::size_of::<crate::FuncDef>(),
+        std::mem::size_of::<crate::PropVec>(),
+    );
+    eprintln!(
+        "thaw-js sizeof MapData={} SetData={} CollIterData={} PromiseData={} Bytes={} TypedArr={} ArgMap={}",
+        std::mem::size_of::<crate::collections::MapData>(),
+        std::mem::size_of::<crate::collections::SetData>(),
+        std::mem::size_of::<crate::collections::CollIterData>(),
+        std::mem::size_of::<crate::eventloop::PromiseData>(),
+        std::mem::size_of::<crate::typed::Bytes>(),
+        std::mem::size_of::<crate::typed::TypedArr>(),
+        std::mem::size_of::<crate::ArgMap>(),
+    );
     let mut v: Vec<_> = by.into_iter().collect();
     v.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
     for (k, (n, b)) in v.into_iter().take(25) {

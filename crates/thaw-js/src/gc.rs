@@ -18,7 +18,7 @@
 
 use crate::eventloop::PState;
 use crate::gc_registry;
-use crate::{account, FxMap, Interp, Kind, Obj, ObjData, Prop, Scope, Slot, Value, Vars};
+use crate::{account, Interp, Kind, Obj, ObjData, Prop, Scope, Slot, Value, Vars};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -261,7 +261,7 @@ fn node_edges(n: Node, f: &mut dyn FnMut(Edge)) -> bool {
 #[allow(dead_code)] // the fields are never read: they are only dropped, after every borrow is released
 enum Taken {
     Props(Vec<Prop>),
-    Index(Option<FxMap<Rc<str>, usize>>),
+    Index(Option<Box<crate::KeyIndex>>),
     Obj(Obj),
     Kind(Kind),
     Values(Vec<Value>),
