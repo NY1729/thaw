@@ -1294,7 +1294,8 @@ pub(crate) type FxMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHash
 #[derive(Default)]
 struct Vars {
     list: Vec<(Rc<str>, Binding)>,
-    index: Option<FxMap<Rc<str>, usize>>,
+    /// Boxed: only a scope with `VARS_INDEX_MIN` variables has one, and a bare table header is 32 bytes of every scope.
+    index: Option<Box<KeyIndex>>,
 }
 
 const SHADOW_PREFIX: &str = "@@shadow:";
@@ -1339,13 +1340,13 @@ impl Vars {
         let Some(i) = self.position(key) else { return };
         self.list.remove(i);
         if self.index.is_some() {
-            self.index = Some(
+            self.index = Some(Box::new(
                 self.list
                     .iter()
                     .enumerate()
                     .map(|(i, (k, _))| (k.clone(), i))
                     .collect(),
-            );
+            ));
         }
     }
     /// Append a key known to be absent.
@@ -1356,13 +1357,13 @@ impl Vars {
         }
         self.list.push((key, binding));
         if self.index.is_none() && self.list.len() >= VARS_INDEX_MIN {
-            self.index = Some(
+            self.index = Some(Box::new(
                 self.list
                     .iter()
                     .enumerate()
                     .map(|(i, (name, _))| (name.clone(), i))
                     .collect(),
-            );
+            ));
         }
     }
     fn keys(&self) -> impl Iterator<Item = &Rc<str>> {
