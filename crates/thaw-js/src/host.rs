@@ -1895,6 +1895,25 @@ pub extern "C" fn thaw_tjs_retain_handle(handle: i64) -> u8 {
     ok
 }
 
+thread_local! {
+    /// Handles whose reference the compiled side hands over with a callback result wire; released once JS decoded it.
+    static RESULT_RELEASES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The compiled side owns one reference on `handle` that rides in the wire it is about to return:
+/// drop it once the host has decoded that wire (the marker is not a lease, so releasing earlier kills it).
+#[no_mangle]
+pub extern "C" fn thaw_tjs_release_after_decode(handle: i64) {
+    RESULT_RELEASES.with(|r| r.borrow_mut().push(handle));
+}
+
+fn drain_result_releases() {
+    let pending = RESULT_RELEASES.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    for handle in pending {
+        thaw_tjs_release_handle(handle);
+    }
+}
+
 /// Number of live native handles (each pins a thaw-js value for compiled code).
 pub(crate) fn live_handle_count() -> usize {
     HANDLE_REFS.with(|r| r.borrow().iter().filter(|n| **n > 0).count())
@@ -6484,6 +6503,7 @@ fn poll_native_promise(
                 Err(other) => return Err(other),
             },
         }
+        drain_result_releases();
         Ok(Value::Undefined)
     });
     if attempt < IMMEDIATE_POLLS {

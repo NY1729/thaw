@@ -1102,7 +1102,10 @@ impl<'a> FnLowerer<'a> {
             // `const u = new Uint8Array(length)`: a native
             // byte store (O(1) element access) instead of a JS-realm typed array whose every
             // element access would cross the bridge.
-            ("Uint8Array", 1) if self.native_u8_args.contains(&(args.as_ptr() as usize)) => {
+            (_, 1)
+                if (class == "Uint8Array" || TypedKind::from_class(class).is_some())
+                    && self.native_u8_args.contains(&(args.as_ptr() as usize)) =>
+            {
                 let as_u8 = |buffer: HirExpr| {
                     HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_as_u8".into())), vec![buffer])
                 };
@@ -1123,7 +1126,14 @@ impl<'a> FnLowerer<'a> {
                                 number(0.0),
                             ),
                         );
-                        as_u8(alloc(HirExpr::EvalThen(Box::new(check), Box::new(size))))
+                        let size = HirExpr::EvalThen(Box::new(check), Box::new(size));
+                        match TypedKind::from_class(class) {
+                            Some(kind) => HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_typed_alloc".into())),
+                                vec![size, number(kind.code())],
+                            ),
+                            None => as_u8(alloc(size)),
+                        }
                     }
                     _ => return Ok(None),
                 }
