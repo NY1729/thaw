@@ -793,6 +793,12 @@ fn build_with_native_mode_routed(
     phase_mark("start");
     let user_source = std::fs::read_to_string(input)
         .map_err(|e| format!("failed to read `{}`: {e}", input.display()))?;
+    // A program that spawns itself as a worker thread runs `node:worker_threads` natively.
+    let user_source = if cfg!(target_os = "linux") {
+        crate::native_workers::native_worker_source(&user_source)
+    } else {
+        user_source
+    };
     let scratch = BuildScratch::new(output)?;
     let external_native_dirs = (!embed_native_addons)
         .then(|| external_native_directories(output, &scratch))
