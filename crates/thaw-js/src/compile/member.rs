@@ -126,6 +126,14 @@ pub(crate) fn read(g: &mut Gen, m: &a::MemberExpr) -> CG<Ex> {
     }
     let obj = expr::compile(g, &m.obj)?;
     let key = prop_key(g, &m.prop)?;
+    if let PropKey::Name(name) = &key {
+        let name = name.clone();
+        let hint = crate::propic::Hint::default();
+        return Ok(mk_ex(move |it, f| {
+            let o = obj(it, f)?;
+            bx(it.get_named(&o, &name, &hint))
+        }));
+    }
     Ok(mk_ex(move |it, f| {
         let o = obj(it, f)?;
         let loc = locate(it, f, o, &key)?;
@@ -160,6 +168,17 @@ pub(crate) fn assign(g: &mut Gen, m: &a::MemberExpr, asg: &a::AssignExpr) -> CG<
     let key = prop_key(g, &m.prop)?;
     let rhs = expr::compile(g, &asg.right)?;
     let st = g.strict;
+    if let (PropKey::Name(name), Rmw::Set) = (&key, rmw) {
+        let name = name.clone();
+        let hint = crate::propic::Hint::default();
+        return Ok(mk_ex(move |it, f| {
+            let strict = super::write_strict(st, f);
+            let o = obj(it, f)?;
+            let v = rhs(it, f)?;
+            bx(it.set_named(&o, &name, v.clone(), strict, &hint))?;
+            Ok(v)
+        }));
+    }
     Ok(mk_ex(move |it, f| {
         let strict = super::write_strict(st, f);
         let o = obj(it, f)?;

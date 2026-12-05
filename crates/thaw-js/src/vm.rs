@@ -606,6 +606,7 @@ pub(crate) fn on_realm<T>(
         slot.busy = true;
         Some((*id, slot.realm.take()?))
     });
+<<<<<<< HEAD
     let Some((id, mut realm)) = claimed else {
         // busy further up the stack: re-enter it
         let ptr = running_ptr(tag)?;
@@ -616,17 +617,25 @@ pub(crate) fn on_realm<T>(
     };
     realm.interp.restore(it.snapshot());
     set_running(id, Some(&mut *realm.interp as *mut Interp));
+=======
+    let (id, mut realm) = claimed?;
+    realm.interp.restore(it.snapshot());
+>>>>>>> origin/main
     realm.interp.rt.pending_nt = it.rt.pending_nt.take();
     let r = body(&mut realm.interp);
     CONTEXTS.with(|c| {
         if let Some(slot) = c.borrow_mut().get_mut(&id) {
             slot.realm = Some(realm);
             slot.busy = false;
+<<<<<<< HEAD
             slot.running = None;
+=======
+>>>>>>> origin/main
         }
     });
     Some(r)
 }
+<<<<<<< HEAD
 
 fn set_running(id: u32, ptr: Option<*mut Interp>) {
     CONTEXTS.with(|c| {
@@ -646,3 +655,5 @@ fn running_ptr(tag: u16) -> Option<*mut Interp> {
         })
     })
 }
+=======
+>>>>>>> origin/main
