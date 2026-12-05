@@ -5797,3 +5797,140 @@ fn promise_all_settled_releases_each_duplicate_occurrence_once() {
         thaw_promise_destroy(out);
     }
 }
+
+#[cfg(all(test, unix))]
+mod worker_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    type Log = Mutex<Vec<(u32, String, i32)>>;
+
+    extern "C" fn record(context: *mut u8, kind: u32, text: *const c_char, code: i32) {
+        // SAFETY: `context` is a leaked `Log` for the test's lifetime; `text` is valid during the call.
+        let log = unsafe { &*context.cast::<Log>() };
+        let text = if text.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        log.lock().unwrap().push((kind, text, code));
+    }
+
+    fn new_log() -> *mut u8 {
+        Box::into_raw(Box::new(Log::new(Vec::new()))).cast()
+    }
+
+    fn drive_until_idle() {
+        while thaw_runtime_run_one_event() {}
+    }
+
+    extern "C" fn posts_hello() {
+        assert_eq!(thaw_worker_is_main(), 0);
+        thaw_worker_post(0, c"hello".as_ptr());
+        thaw_worker_post(0, c"again".as_ptr());
+    }
+
+    #[test]
+    fn a_worker_reports_online_its_messages_then_exit_in_order() {
+        assert_eq!(thaw_worker_is_main(), 1);
+        let log = new_log();
+        let handle = thaw_worker_spawn(posts_hello, c"{}".as_ptr(), record, log);
+        assert_ne!(handle, 0);
+        drive_until_idle();
+        let seen = unsafe { &*log.cast::<Log>() }.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                (WORKER_EVENT_ONLINE, String::new(), 0),
+                (WORKER_EVENT_MESSAGE, "hello".into(), 0),
+                (WORKER_EVENT_MESSAGE, "again".into(), 0),
+                (WORKER_EVENT_EXIT, String::new(), 0),
+            ]
+        );
+    }
+
+    extern "C" fn shout(context: *mut u8, kind: u32, text: *const c_char, _code: i32) {
+        let _ = context;
+        if kind != WORKER_EVENT_MESSAGE {
+            return;
+        }
+        let text = unsafe { std::ffi::CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned();
+        if text == "bye" {
+            thaw_worker_parent_set_ref(0);
+            return;
+        }
+        let reply = CString::new(text.to_uppercase()).unwrap();
+        thaw_worker_post(0, reply.as_ptr());
+    }
+
+    extern "C" fn echo_until_bye() {
+        thaw_worker_listen_parent(shout, std::ptr::null_mut());
+        drive_until_idle();
+    }
+
+    #[test]
+    fn messages_flow_both_ways_and_the_worker_lives_while_its_port_is_referenced() {
+        let log = new_log();
+        let handle = thaw_worker_spawn(echo_until_bye, c"".as_ptr(), record, log);
+        thaw_worker_post(handle, c"abc".as_ptr());
+        thaw_worker_post(handle, c"xyz".as_ptr());
+        thaw_worker_post(handle, c"bye".as_ptr());
+        drive_until_idle();
+        let seen = unsafe { &*log.cast::<Log>() }.lock().unwrap().clone();
+        let messages: Vec<_> = seen
+            .iter()
+            .filter(|e| e.0 == WORKER_EVENT_MESSAGE)
+            .map(|e| e.1.clone())
+            .collect();
+        assert_eq!(messages, ["ABC", "XYZ"]);
+        assert_eq!(seen.first().map(|e| e.0), Some(WORKER_EVENT_ONLINE));
+        assert_eq!(seen.last(), Some(&(WORKER_EVENT_EXIT, String::new(), 0)));
+    }
+
+    extern "C" fn waits_forever() {
+        thaw_worker_listen_parent(shout, std::ptr::null_mut());
+        drive_until_idle();
+    }
+
+    #[test]
+    fn terminate_stops_a_worker_waiting_on_its_port_with_exit_code_1() {
+        let log = new_log();
+        let handle = thaw_worker_spawn(waits_forever, c"".as_ptr(), record, log);
+        thaw_worker_terminate(handle);
+        drive_until_idle();
+        let seen = unsafe { &*log.cast::<Log>() }.lock().unwrap().clone();
+        assert_eq!(seen.last(), Some(&(WORKER_EVENT_EXIT, String::new(), 1)));
+    }
+
+    extern "C" fn reads_its_data() {
+        // SAFETY: `thaw_worker_data` is valid for the worker thread's lifetime.
+        let data = unsafe { std::ffi::CStr::from_ptr(thaw_worker_data()) }.to_owned();
+        assert_eq!(thaw_worker_thread_id() > 0, true);
+        thaw_worker_post(0, data.as_ptr());
+    }
+
+    #[test]
+    fn worker_data_reaches_the_worker_and_an_unref_worker_does_not_hold_the_loop() {
+        let log = new_log();
+        let handle = thaw_worker_spawn(reads_its_data, c"{\"n\":21}".as_ptr(), record, log);
+        drive_until_idle();
+        let seen = unsafe { &*log.cast::<Log>() }.lock().unwrap().clone();
+        assert!(seen
+            .iter()
+            .any(|e| e.0 == WORKER_EVENT_MESSAGE && e.1 == "{\"n\":21}"));
+        let log = new_log();
+        let handle2 = thaw_worker_spawn(waits_forever, c"".as_ptr(), record, log);
+        thaw_worker_set_ref(handle2, 0);
+        drive_until_idle(); // returns at once: the unref'd worker does not keep the loop alive
+        thaw_worker_terminate(handle2);
+        thaw_worker_set_ref(handle2, 1);
+        drive_until_idle();
+        let seen = unsafe { &*log.cast::<Log>() }.lock().unwrap().clone();
+        assert_eq!(seen.last().map(|e| e.0), Some(WORKER_EVENT_EXIT));
+        let _ = handle;
+    }
+}

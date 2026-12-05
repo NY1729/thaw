@@ -1,0 +1,378 @@
+// Native worker threads: the thread, mailbox and event primitives under `node:worker_threads` for compiled programs.
+//
+// A worker is an OS thread that runs a compiled entry function with its own thread-local runtime (arena, promises,
+// timers) and, when the program was built with thread-local globals, its own module state. Threads talk through
+// mailboxes: a mutex-guarded queue plus an eventfd that is registered as an fd watcher on the receiving thread's
+// event loop, so a message is a macrotask and a registered (ref'd) mailbox keeps that loop alive until it is
+// unref'd or closed. Messages are opaque text (the Json graph codec on the compiled side).
+
+/// Event kinds delivered to a `WorkerEventFn`.
+const WORKER_EVENT_ONLINE: u32 = 0;
+const WORKER_EVENT_MESSAGE: u32 = 1;
+const WORKER_EVENT_ERROR: u32 = 2;
+const WORKER_EVENT_EXIT: u32 = 3;
+
+/// `(context, kind, text, exit code)`; `text` is null for online/exit and valid only during the call.
+type WorkerEventFn = extern "C" fn(*mut u8, u32, *const c_char, i32);
+
+enum WorkerEvent {
+    Online,
+    Message(String),
+    Error(String),
+    Exit(i32),
+    /// Worker side only: stop at the next loop turn (`worker.terminate()`).
+    Terminate,
+}
+
+/// A queue another thread can push to, with an eventfd the owner's event loop watches.
+struct Mailbox {
+    queue: Mutex<VecDeque<WorkerEvent>>,
+    wake: libc::c_int,
+}
+
+impl Mailbox {
+    fn new() -> Option<Arc<Mailbox>> {
+        // SAFETY: plain eventfd creation; closed in `Drop`.
+        let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        (wake >= 0).then(|| Arc::new(Mailbox { queue: Mutex::new(VecDeque::new()), wake }))
+    }
+
+    fn push(&self, event: WorkerEvent) {
+        self.queue.lock().expect("mailbox lock").push_back(event);
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: writes 8 bytes to the eventfd this mailbox owns.
+        unsafe { libc::write(self.wake, one.as_ptr().cast(), 8) };
+    }
+
+    /// Every queued event, after clearing the wake counter.
+    fn drain(&self) -> Vec<WorkerEvent> {
+        let mut counter = [0u8; 8];
+        // SAFETY: reads 8 bytes from the eventfd this mailbox owns (non-blocking).
+        unsafe { libc::read(self.wake, counter.as_mut_ptr().cast(), 8) };
+        self.queue.lock().expect("mailbox lock").drain(..).collect()
+    }
+}
+
+impl Drop for Mailbox {
+    fn drop(&mut self) {
+        // SAFETY: the eventfd was created by `Mailbox::new` and is closed exactly once.
+        unsafe { libc::close(self.wake) };
+    }
+}
+
+/// What the spawning thread keeps per worker.
+struct WorkerHandle {
+    inbox: Arc<Mailbox>,
+    outbox: Arc<Mailbox>,
+    join: Option<thread::JoinHandle<()>>,
+    callback: WorkerEventFn,
+    context: *mut u8,
+    watcher: Option<u64>,
+}
+
+/// Passed (leaked, then reclaimed) as the fd watcher context.
+struct WatchContext {
+    handle: u64,
+}
+
+/// The state of the thread that is itself a worker.
+struct WorkerSelf {
+    thread_id: u64,
+    data: CString,
+    to_parent: Arc<Mailbox>,
+    inbox: Arc<Mailbox>,
+    callback: Option<(WorkerEventFn, *mut u8)>,
+    watcher: Option<u64>,
+    exit_code: i32,
+    terminated: bool,
+}
+
+thread_local! {
+    static WORKER_HANDLES: RefCell<HashMap<u64, WorkerHandle>> = RefCell::new(HashMap::new());
+    static WORKER_SELF: RefCell<Option<WorkerSelf>> = const { RefCell::new(None) };
+}
+
+static NEXT_WORKER_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Thread ids: 0 is the main thread, workers count up from 1 (Node's `threadId`).
+static NEXT_THREAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// An entry that is a worker has `isMainThread === false`.
+#[no_mangle]
+pub extern "C" fn thaw_worker_is_main() -> u8 {
+    u8::from(WORKER_SELF.with(|state| state.borrow().is_none()))
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_worker_thread_id() -> u64 {
+    WORKER_SELF.with(|state| state.borrow().as_ref().map_or(0, |worker| worker.thread_id))
+}
+
+/// The `workerData` graph text of this worker (empty on the main thread); valid for the thread's lifetime.
+#[no_mangle]
+pub extern "C" fn thaw_worker_data() -> *const c_char {
+    WORKER_SELF.with(|state| {
+        state.borrow().as_ref().map_or(c"".as_ptr(), |worker| worker.data.as_ptr())
+    })
+}
+
+fn deliver_worker_event(callback: WorkerEventFn, context: *mut u8, event: &WorkerEvent) {
+    match event {
+        WorkerEvent::Online => callback(context, WORKER_EVENT_ONLINE, std::ptr::null(), 0),
+        WorkerEvent::Message(text) | WorkerEvent::Error(text) => {
+            let kind = if matches!(event, WorkerEvent::Message(_)) { WORKER_EVENT_MESSAGE } else { WORKER_EVENT_ERROR };
+            if let Ok(text) = CString::new(text.as_str()) {
+                callback(context, kind, text.as_ptr(), 0);
+            }
+        }
+        WorkerEvent::Exit(code) => callback(context, WORKER_EVENT_EXIT, std::ptr::null(), *code),
+        WorkerEvent::Terminate => {}
+    }
+}
+
+/// The parent's watcher callback: a worker's mailbox became readable.
+extern "C" fn parent_mailbox_ready(context: *mut u8, _events: i16) {
+    // SAFETY: `context` is the leaked `WatchContext` of `thaw_worker_spawn`, alive while the watcher is registered.
+    let handle = unsafe { (*context.cast::<WatchContext>()).handle };
+    let Some((inbox, callback, user)) = WORKER_HANDLES.with(|handles| {
+        handles.borrow().get(&handle).map(|worker| (Arc::clone(&worker.inbox), worker.callback, worker.context))
+    }) else {
+        return;
+    };
+    for event in inbox.drain() {
+        let exited = matches!(event, WorkerEvent::Exit(_));
+        deliver_worker_event(callback, user, &event);
+        if exited {
+            finish_worker_handle(handle);
+            return;
+        }
+    }
+}
+
+/// The worker has exited and its `exit` event was delivered: stop watching, join the thread, forget the handle.
+fn finish_worker_handle(handle: u64) {
+    let removed = WORKER_HANDLES.with(|handles| handles.borrow_mut().remove(&handle));
+    if let Some(mut worker) = removed {
+        if let Some(watcher) = worker.watcher.take() {
+            thaw_runtime_unwatch_fd(watcher);
+        }
+        if let Some(join) = worker.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Starts a worker thread running `entry` and returns its handle (0 when the thread could not start). `data` is the
+/// `workerData` graph text. `callback(context, kind, text, code)` runs on the calling thread's event loop for the
+/// worker's online / message / error / exit events, in that order; the registered mailbox keeps the loop alive
+/// until `exit` (or `thaw_worker_set_ref(handle, 0)`).
+#[no_mangle]
+pub extern "C" fn thaw_worker_spawn(entry: extern "C" fn(), data: *const c_char, callback: WorkerEventFn, context: *mut u8) -> u64 {
+    let (Some(inbox), Some(outbox)) = (Mailbox::new(), Mailbox::new()) else {
+        return 0;
+    };
+    let data = if data.is_null() {
+        CString::default()
+    } else {
+        // SAFETY: the caller passes a NUL-terminated graph text.
+        unsafe { std::ffi::CStr::from_ptr(data) }.to_owned()
+    };
+    let thread_id = NEXT_THREAD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (worker_to_parent, worker_inbox) = (Arc::clone(&inbox), Arc::clone(&outbox));
+    let spawned = thread::Builder::new().name(format!("thaw-worker-{thread_id}")).stack_size(64 << 20).spawn(move || {
+        WORKER_SELF.with(|state| {
+            *state.borrow_mut() = Some(WorkerSelf {
+                thread_id,
+                data,
+                to_parent: Arc::clone(&worker_to_parent),
+                inbox: worker_inbox,
+                callback: None,
+                watcher: None,
+                exit_code: 0,
+                terminated: false,
+            });
+        });
+        worker_to_parent.push(WorkerEvent::Online);
+        entry();
+        // The entry's own event loop has run to idle: report how it ended.
+        let code = WORKER_SELF.with(|state| state.borrow().as_ref().map_or(0, |worker| worker.exit_code));
+        worker_to_parent.push(WorkerEvent::Exit(code));
+    });
+    let Ok(join) = spawned else {
+        return 0;
+    };
+    let handle = NEXT_WORKER_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let watch = Box::into_raw(Box::new(WatchContext { handle })).cast::<u8>();
+    let watcher = thaw_runtime_watch_fd(inbox.wake, THAW_FD_READABLE, parent_mailbox_ready, watch);
+    WORKER_HANDLES.with(|handles| {
+        handles.borrow_mut().insert(
+            handle,
+            WorkerHandle { inbox, outbox, join: Some(join), callback, context, watcher: (watcher != 0).then_some(watcher) },
+        );
+    });
+    handle
+}
+
+/// Posts a message to worker `handle`; handle 0 posts from a worker to its parent. 1 when queued.
+#[no_mangle]
+pub extern "C" fn thaw_worker_post(handle: u64, message: *const c_char) -> u8 {
+    if message.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller passes a NUL-terminated graph text.
+    let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy().into_owned();
+    if handle == 0 {
+        return WORKER_SELF.with(|state| match state.borrow().as_ref() {
+            Some(worker) => {
+                worker.to_parent.push(WorkerEvent::Message(text));
+                1
+            }
+            None => 0,
+        });
+    }
+    WORKER_HANDLES.with(|handles| match handles.borrow().get(&handle) {
+        Some(worker) => {
+            worker.outbox.push(WorkerEvent::Message(text));
+            1
+        }
+        None => 0,
+    })
+}
+
+/// Reports an uncaught error of this worker to its parent (`worker.on('error')`).
+#[no_mangle]
+pub extern "C" fn thaw_worker_report_error(text: *const c_char) {
+    if text.is_null() {
+        return;
+    }
+    // SAFETY: the caller passes a NUL-terminated text.
+    let text = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy().into_owned();
+    WORKER_SELF.with(|state| {
+        if let Some(worker) = state.borrow().as_ref() {
+            worker.to_parent.push(WorkerEvent::Error(text));
+        }
+    });
+}
+
+/// `worker.terminate()`: asks the worker to stop at its next loop turn. The `exit` event follows (code 1).
+#[no_mangle]
+pub extern "C" fn thaw_worker_terminate(handle: u64) {
+    WORKER_HANDLES.with(|handles| {
+        if let Some(worker) = handles.borrow().get(&handle) {
+            worker.outbox.push(WorkerEvent::Terminate);
+        }
+    });
+}
+
+/// `worker.ref()` / `worker.unref()`: whether the worker keeps the parent's loop alive.
+#[no_mangle]
+pub extern "C" fn thaw_worker_set_ref(handle: u64, referenced: u8) {
+    let reregister = WORKER_HANDLES.with(|handles| {
+        let mut handles = handles.borrow_mut();
+        let worker = handles.get_mut(&handle)?;
+        if referenced == 0 {
+            if let Some(watcher) = worker.watcher.take() {
+                thaw_runtime_unwatch_fd(watcher);
+            }
+            None
+        } else if worker.watcher.is_none() {
+            Some(worker.inbox.wake)
+        } else {
+            None
+        }
+    });
+    if let Some(wake) = reregister {
+        let watch = Box::into_raw(Box::new(WatchContext { handle })).cast::<u8>();
+        let watcher = thaw_runtime_watch_fd(wake, THAW_FD_READABLE, parent_mailbox_ready, watch);
+        WORKER_HANDLES.with(|handles| {
+            if let Some(worker) = handles.borrow_mut().get_mut(&handle) {
+                worker.watcher = (watcher != 0).then_some(watcher);
+            }
+        });
+    }
+}
+
+/// The worker's own mailbox became readable: messages go to the registered `parentPort` listener; a terminate request
+/// ends the loop.
+extern "C" fn worker_mailbox_ready(_context: *mut u8, _events: i16) {
+    let Some((inbox, listener)) = WORKER_SELF.with(|state| {
+        state.borrow().as_ref().map(|worker| (Arc::clone(&worker.inbox), worker.callback))
+    }) else {
+        return;
+    };
+    for event in inbox.drain() {
+        match event {
+            WorkerEvent::Terminate => {
+                WORKER_SELF.with(|state| {
+                    if let Some(worker) = state.borrow_mut().as_mut() {
+                        worker.exit_code = 1;
+                        worker.terminated = true;
+                        if let Some(watcher) = worker.watcher.take() {
+                            thaw_runtime_unwatch_fd(watcher);
+                        }
+                    }
+                });
+                thaw_runtime_abort_pending_work();
+                return;
+            }
+            other => {
+                if let Some((callback, context)) = listener {
+                    deliver_worker_event(callback, context, &other);
+                }
+            }
+        }
+    }
+}
+
+/// Worker side: `parentPort.on('message', ...)`. Registers the listener and ref's the worker's loop until
+/// `thaw_worker_parent_set_ref(0)` or `thaw_worker_exit`. 1 when registered.
+#[no_mangle]
+pub extern "C" fn thaw_worker_listen_parent(callback: WorkerEventFn, context: *mut u8) -> u8 {
+    let wake = WORKER_SELF.with(|state| {
+        let mut state = state.borrow_mut();
+        let worker = state.as_mut()?;
+        worker.callback = Some((callback, context));
+        worker.watcher.is_none().then(|| worker.inbox.wake)
+    });
+    if let Some(wake) = wake {
+        let watcher = thaw_runtime_watch_fd(wake, THAW_FD_READABLE, worker_mailbox_ready, std::ptr::null_mut());
+        WORKER_SELF.with(|state| {
+            if let Some(worker) = state.borrow_mut().as_mut() {
+                worker.watcher = (watcher != 0).then_some(watcher);
+            }
+        });
+    }
+    1
+}
+
+/// Worker side: `parentPort.unref()` / `ref()`; closing the port is `unref` plus dropping the listener.
+#[no_mangle]
+pub extern "C" fn thaw_worker_parent_set_ref(referenced: u8) {
+    if referenced == 0 {
+        WORKER_SELF.with(|state| {
+            if let Some(worker) = state.borrow_mut().as_mut() {
+                if let Some(watcher) = worker.watcher.take() {
+                    thaw_runtime_unwatch_fd(watcher);
+                }
+            }
+        });
+    } else {
+        let callback = WORKER_SELF.with(|state| state.borrow().as_ref().and_then(|worker| worker.callback));
+        if let Some((callback, context)) = callback {
+            thaw_worker_listen_parent(callback, context);
+        }
+    }
+}
+
+/// `process.exit(code)` inside a worker: the loop ends and the worker's exit code is `code`.
+#[no_mangle]
+pub extern "C" fn thaw_worker_exit(code: i32) {
+    WORKER_SELF.with(|state| {
+        if let Some(worker) = state.borrow_mut().as_mut() {
+            worker.exit_code = code;
+            if let Some(watcher) = worker.watcher.take() {
+                thaw_runtime_unwatch_fd(watcher);
+            }
+        }
+    });
+    thaw_runtime_abort_pending_work();
+}
