@@ -4420,8 +4420,20 @@ impl Interp {
         // a constructor of another context realm constructs on that realm's Interp
         let tag = fo.realm_tag.get();
         if tag != 0 && tag != self.own_tag() && matches!(&*fo.kind.borrow(), Kind::Closure { .. }) {
-            if let Some(r) = vm::on_realm(self, tag, |sub| sub.construct_with(f, args, new_target))
-            {
+            // the checks after the body (a derived constructor's return value, an uninitialised `this`) throw
+            // errors of the realm that called `new`: the constructor's own context is gone by then
+            let global = self.global.clone();
+            let origin = (
+                self.lookup(&global, "TypeError"),
+                self.lookup(&global, "ReferenceError"),
+            );
+            let r = vm::on_realm(self, tag, |sub| {
+                sub.rt.origin_errors = Some(origin);
+                let r = sub.construct_with(f, args, new_target);
+                sub.rt.origin_errors = None;
+                r
+            });
+            if let Some(r) = r {
                 return r;
             }
         }
@@ -4515,7 +4527,7 @@ impl Interp {
                 && matches!(&r, Ok(v) if !matches!(v, Value::Object(_) | Value::Undefined))
             {
                 self.rt.pending_nt = None;
-                return self.throw_error(
+                return self.throw_origin(
                     "TypeError",
                     "Derived constructors may only return object or undefined",
                 );
@@ -4525,7 +4537,7 @@ impl Interp {
                 && self.rt.super_calls == super_calls
             {
                 self.rt.pending_nt = None;
-                return self.throw_error(
+                return self.throw_origin(
                     "ReferenceError",
                     "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
                 );
@@ -4556,6 +4568,23 @@ impl Interp {
             vm::tag_of(self.realm_id)
         } else {
             0
+        }
+    }
+
+    /// Throws `name` ("TypeError" or "ReferenceError") from the realm that started the running cross-realm
+    /// construction, else from this one.
+    fn throw_origin<T>(&mut self, name: &str, msg: &str) -> R<T> {
+        let ctor = match (&self.rt.origin_errors, name) {
+            (Some((Some(t), _)), "TypeError") => Some(t.clone()),
+            (Some((_, Some(r))), "ReferenceError") => Some(r.clone()),
+            _ => None,
+        };
+        match ctor {
+            Some(c) => {
+                let e = self.construct(&c, &[Value::str(msg)])?;
+                Err(Ctl::Throw(e))
+            }
+            None => self.throw_error(name, msg),
         }
     }
 
