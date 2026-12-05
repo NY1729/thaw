@@ -125,3 +125,19 @@ function main(): void {
         "undefined a undefined true dflt undefined undefinedx undefined\nundefined true undefined true false\nundefined undefined true undefined 3\nTypeError\nundefined undefined undefined true undefined\nundefined undefined 1 true true 0 0\nundefined true undefined true\nundefined true 7\nundefined true 5\nundefined 2 undefined true 9 2\nundefined 97 8\nU\nU\nU\nnone z none false\n1 a\n1 undefined true false\n6\n"
     );
 }
+
+#[test]
+fn oobread_contract_buffer_and_any_arrays() {
+    let source = r#"function main(): void {
+  const holes = new Array(3);
+  holes[0] = Buffer.from("z");
+  let n = 5;
+  const h = holes[n++];
+  console.log(h === undefined, typeof h);
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "oobread_contract_buffer_and_any_arrays"),
+        "true undefined\n"
+    );
+}

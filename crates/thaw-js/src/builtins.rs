@@ -2293,7 +2293,8 @@ impl Interp {
                         .raw_props
                         .borrow()
                         .iter()
-                        .filter(|p| !p.key.starts_with("@@"))
+                        // `\0`-prefixed keys are the interpreter's own bookkeeping (`\0id`, `\0pkt`), never user-visible
+                        .filter(|p| !p.key.starts_with("@@") && !p.key.starts_with('\u{0}'))
                         .map(|p| p.key.clone())
                         .collect(),
                     _ => Vec::new(),
