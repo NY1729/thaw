@@ -3,7 +3,9 @@
 //! `collect_cycles` call. The stress interval is set in-process (`stress_for_test`), so these run in the default
 //! `cargo test` without any environment variable.
 use super::*;
-use crate::gc::{collections, force_enabled, no_auto, parse_env, stress_for_test};
+use crate::gc::{
+    collections, force_enabled, no_auto, parse_env, stress_for_test, young_collections,
+};
 use crate::gc_registry::{arm, check_invariants, counts, gc_at_for_test, threshold};
 use crate::mem_trace::live_counts;
 
@@ -383,13 +385,16 @@ fn gc_trigger_default_floor_collects_cycles_and_keeps_live_data() {
     stress_for_test(None);
     // Re-arm at the production floor so a lower floor is exercised, not a test-set threshold.
     arm(15_000);
-    let c0 = collections();
+    let c0 = collections() + young_collections();
     run(
         &mut it,
         "var keep=[]; for(let i=0;i<20;i++) keep.push({i, self:null}); keep.forEach(o=>o.self=o);
          function mk(){ var o={}; o.f=()=>o; return o } for(let i=0;i<100000;i++) mk();",
     );
-    assert!(collections() > c0, "the lowered floor never collected");
+    assert!(
+        collections() + young_collections() > c0,
+        "the lowered floor never collected"
+    );
     let (objs, _) = counts();
     assert!(objs < 60_000, "cycles were not freed: {objs} live objects");
     assert_eq!(num(&run(&mut it, "keep.length")), 20.0);
@@ -397,5 +402,50 @@ fn gc_trigger_default_floor_collects_cycles_and_keeps_live_data() {
         num(&run(&mut it, "keep.every((o,i)=>o.i===i&&o.self===o)?1:0")),
         1.0
     );
+    check_invariants().unwrap();
+}
+
+/// A young collection frees a cycle made since the last attempt, leaves a young object that an older one holds, and a
+/// full collection still frees an older cycle.
+#[test]
+fn gc_young_collection_scope() {
+    force_enabled();
+    let mut it = Interp::new();
+    stress_for_test(None);
+    no_auto();
+    it.collect_cycles();
+    run(
+        &mut it,
+        "globalThis.old = {}; old.self = old; globalThis.holder = {};",
+    );
+    // the objects above are now old
+    crate::gc_registry::clear_young();
+    let base = counts().0;
+    run(
+        &mut it,
+        "for (let i = 0; i < 100; i++) { var c = {}; c.me = c; } holder.kept = {}; holder.kept.me = holder.kept;",
+    );
+    assert!(counts().0 >= base + 100);
+    it.collect_young();
+    let after = counts().0;
+    assert!(
+        after <= base + 3,
+        "young cycles freed: {after} vs base {base}"
+    );
+    assert_eq!(
+        num(&run(&mut it, "holder.kept.me === holder.kept ? 1 : 0")),
+        1.0
+    );
+    // an old cycle is untouched by a young collection and gone after a full one
+    run(&mut it, "old = null;");
+    let before = counts().0;
+    it.collect_young();
+    assert_eq!(
+        counts().0,
+        before,
+        "old garbage waits for a full collection"
+    );
+    it.collect_cycles();
+    assert!(counts().0 < before);
     check_invariants().unwrap();
 }
