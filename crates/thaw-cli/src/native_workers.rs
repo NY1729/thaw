@@ -40,8 +40,10 @@ const isMainThread: boolean = thaw_worker_is_main() === 1;
 const threadId: number = thaw_worker_thread_id();
 const workerData: any = isMainThread ? undefined : JSON.parse(thaw_worker_data());
 
+// The port's listeners live outside the class: a nullable class instance with a callback-array field is not lowered natively.
+const __thawPortListeners: Array<(value: any) => void> = [];
+
 class __ThawParentPort {
-  private messageListeners: Array<(value: any) => void> = [];
   private closed: boolean = false;
   private polling: boolean = false;
   postMessage(value: any): void {
@@ -49,7 +51,7 @@ class __ThawParentPort {
   }
   on(event: string, listener: (value: any) => void): __ThawParentPort {
     if (event === "message") {
-      this.messageListeners.push(listener);
+      __thawPortListeners.push(listener);
       this.start();
     }
     return this;
@@ -71,7 +73,7 @@ class __ThawParentPort {
     while (kind !== 0) {
       if (kind === 2) {
         const value = JSON.parse(thaw_worker_event_text());
-        for (const listener of this.messageListeners) listener(value);
+        for (const listener of __thawPortListeners) listener(value);
       } else if (kind === 5) {
         this.closed = true;
         return;
@@ -82,6 +84,7 @@ class __ThawParentPort {
   }
 }
 
+// Always an object: the null tests of the source were rewritten to `isMainThread` tests (see `UseScan`).
 const parentPort: __ThawParentPort = new __ThawParentPort();
 
 class Worker {
@@ -171,24 +174,39 @@ pub(crate) fn native_worker_source(source: &str) -> String {
         total: 0,
         allowed: 0,
         valid: true,
+        port_total: 0,
+        port_allowed: 0,
+        edits: Vec::new(),
     };
     for (position, item) in module.body.iter().enumerate() {
         if position != index {
             item.visit_with(&mut scan);
         }
     }
-    if !scan.valid || scan.total != scan.allowed {
+    if !scan.valid || scan.total != scan.allowed || scan.port_total != scan.port_allowed {
         return source.to_string();
     }
     let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = &module.body[index] else {
         return source.to_string();
     };
-    let start = map.lookup_byte_offset(import.span.lo).pos.0 as usize;
-    let end = map.lookup_byte_offset(import.span.hi).pos.0 as usize;
-    if start >= end || end > source.len() {
-        return source.to_string();
+    let offset = |position| map.lookup_byte_offset(position).pos.0 as usize;
+    let mut edits: Vec<(usize, usize, &str)> = scan
+        .edits
+        .iter()
+        .map(|(lo, hi, text)| (offset(*lo), offset(*hi), *text))
+        .collect();
+    edits.push((offset(import.span.lo), offset(import.span.hi), PRELUDE));
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    let mut result = source.to_string();
+    let mut limit = usize::MAX;
+    for (start, end, text) in edits {
+        if start >= end || end > result.len() || end > limit {
+            return source.to_string();
+        }
+        result.replace_range(start..end, text);
+        limit = start;
     }
-    format!("{}{}{}", &source[..start], PRELUDE, &source[end..])
+    result
 }
 
 /// The index of the entry's `node:worker_threads` import and the local name of `Worker`, when the import only names
@@ -239,6 +257,25 @@ struct UseScan<'a> {
     total: usize,
     allowed: usize,
     valid: bool,
+    /// Every `parentPort` identifier, and those used as a method/property receiver or in a null test.
+    port_total: usize,
+    port_allowed: usize,
+    /// Null tests of `parentPort` (`parentPort === null`, `!parentPort`, `if (parentPort)`) become `isMainThread` tests:
+    /// the prelude's port always exists, so these are rewritten in the source.
+    edits: Vec<(
+        thaw_parser::common::BytePos,
+        thaw_parser::common::BytePos,
+        &'static str,
+    )>,
+}
+
+fn is_port(expr: &Expr) -> bool {
+    matches!(expr, Expr::Ident(name) if name.sym == *"parentPort")
+}
+
+fn is_nothing(expr: &Expr) -> bool {
+    matches!(expr, Expr::Lit(thaw_parser::ast::Lit::Null(_)))
+        || matches!(expr, Expr::Ident(name) if name.sym == *"undefined")
 }
 
 impl Visit for UseScan<'_> {
@@ -246,6 +283,75 @@ impl Visit for UseScan<'_> {
         if self.worker.is_some_and(|name| ident.sym == *name) {
             self.total += 1;
         }
+        if ident.sym == *"parentPort" {
+            self.port_total += 1;
+        }
+    }
+
+    fn visit_member_expr(&mut self, member: &thaw_parser::ast::MemberExpr) {
+        let receiver = match member.obj.as_ref() {
+            Expr::TsNonNull(assertion) => assertion.expr.as_ref(),
+            other => other,
+        };
+        if is_port(receiver) {
+            self.port_allowed += 1;
+        }
+        member.visit_children_with(self);
+    }
+
+    fn visit_bin_expr(&mut self, binary: &thaw_parser::ast::BinExpr) {
+        use thaw_parser::ast::BinaryOp::{EqEq, EqEqEq, NotEq, NotEqEq};
+        let (other_is_port, other) = if is_port(&binary.left) {
+            (true, &binary.right)
+        } else if is_port(&binary.right) {
+            (true, &binary.left)
+        } else {
+            (false, &binary.left)
+        };
+        if other_is_port && is_nothing(other) {
+            match binary.op {
+                EqEq | EqEqEq => self
+                    .edits
+                    .push((binary.span.lo, binary.span.hi, "isMainThread")),
+                NotEq | NotEqEq => {
+                    self.edits
+                        .push((binary.span.lo, binary.span.hi, "(!isMainThread)"))
+                }
+                _ => return binary.visit_children_with(self),
+            }
+            self.port_total += 1;
+            self.port_allowed += 1;
+            return;
+        }
+        binary.visit_children_with(self);
+    }
+
+    fn visit_unary_expr(&mut self, unary: &thaw_parser::ast::UnaryExpr) {
+        if unary.op == thaw_parser::ast::UnaryOp::Bang && is_port(&unary.arg) {
+            self.edits
+                .push((unary.span.lo, unary.span.hi, "isMainThread"));
+            self.port_total += 1;
+            self.port_allowed += 1;
+            return;
+        }
+        unary.visit_children_with(self);
+    }
+
+    fn visit_if_stmt(&mut self, statement: &thaw_parser::ast::IfStmt) {
+        if is_port(&statement.test) {
+            if let Expr::Ident(test) = statement.test.as_ref() {
+                self.edits
+                    .push((test.span.lo, test.span.hi, "(!isMainThread)"));
+            }
+            self.port_total += 1;
+            self.port_allowed += 1;
+            statement.cons.visit_with(self);
+            if let Some(alternative) = &statement.alt {
+                alternative.visit_with(self);
+            }
+            return;
+        }
+        statement.visit_children_with(self);
     }
 
     fn visit_new_expr(&mut self, construction: &NewExpr) {

@@ -649,6 +649,7 @@ fn native_worker_threads_run_a_program_that_spawns_itself_like_node() {
 import { fileURLToPath } from "node:url";
 
 if (isMainThread) {
+  console.log("port is null", parentPort === null);
   const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { base: 100 } });
   worker.on("message", (message: { sum: number; label: string }) => {
     console.log("main got", message.sum, message.label);
@@ -677,6 +678,6 @@ if (isMainThread) {
     let result = Command::new(&output).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
-    assert_eq!(String::from_utf8_lossy(&result.stdout), "main got 106 from worker\nworker exit 0\n");
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "port is null true\nmain got 106 from worker\nworker exit 0\n");
     let _ = std::fs::remove_dir_all(dir);
 }
