@@ -3373,6 +3373,21 @@ impl<'ctx> HirCompiler<'ctx> {
             self.context.i64_type().fn_type(&[i8_ptr.into()], false),
             Some(Linkage::External),
         );
+        for name in ["thaw_tjs_handle_is_number", "thaw_tjs_handle_number_value", "thaw_tjs_typed_length"] {
+            self.module.add_function(name, self.context.f64_type().fn_type(&[self.context.i64_type().into()], false), Some(Linkage::External));
+        }
+        for name in ["thaw_tjs_typed_element_is_number", "thaw_tjs_typed_element_number"] {
+            self.module.add_function(
+                name,
+                self.context.f64_type().fn_type(&[self.context.i64_type().into(), self.context.f64_type().into()], false),
+                Some(Linkage::External),
+            );
+        }
+        self.module.add_function(
+            "thaw_tjs_typed_element_set_number",
+            self.context.f64_type().fn_type(&[self.context.i64_type().into(), self.context.f64_type().into(), self.context.f64_type().into()], false),
+            Some(Linkage::External),
+        );
         self.module.add_function(
             "thaw_tjs_handle_to_string",
             i8_ptr.fn_type(&[self.context.i64_type().into()], false),

@@ -1370,6 +1370,20 @@ impl<'a> FnLowerer<'a> {
             self.next_binding += 1;
             self.scope.insert(object_name.clone(), HirType::JsValue);
             let key_type = self.infer_expr_type(key)?;
+            // `u[i] = x`: the target stringified a numeric `i`; keep `i` in its own binding for the typed-array store.
+            let numeric_index = match key.as_ref() {
+                HirExpr::Call(callee, operands)
+                    if matches!(callee.as_ref(), HirExpr::Var(name) if name == "__thaw_number_to_string")
+                        && operands.len() == 1
+                        && self.infer_expr_type(&operands[0])? == HirType::F64 =>
+                {
+                    let index_name = format!("__thaw_dynamic_assign_index_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(index_name.clone(), HirType::F64);
+                    Some((index_name, operands[0].clone()))
+                }
+                _ => None,
+            };
             self.scope.insert(key_name.clone(), key_type.clone());
             self.scope.insert(value_name.clone(), rhs_type.clone());
             let encoded = self.coerce_to_declared(
@@ -1388,17 +1402,31 @@ impl<'a> FnLowerer<'a> {
                     object.clone().with_non_arrow_this_access(NonArrowThisAccess::TypedValue),
                 ));
             }
-            statements.extend([
-                HirStmt::Expr(HirExpr::Call(
-                    Box::new(HirExpr::Var("setDynamicPropertyJson".into())),
+            let generic_write = HirStmt::Expr(HirExpr::Call(
+                Box::new(HirExpr::Var("setDynamicPropertyJson".into())),
+                vec![
+                    HirExpr::Var(object_name.clone()),
+                    HirExpr::Var(key_name.clone()),
+                    encoded,
+                ],
+            ));
+            // `u[i] = x` with numeric `i` and `x`: a typed array stores the number in place (one host call, no
+            // graph wire); anything else (or an out-of-range index) takes the generic write.
+            if let Some((index_name, _)) = numeric_index.as_ref().filter(|_| rhs_type == HirType::F64 && !private_jsvalue) {
+                let stored = HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_js_typed_element_set_number".into())),
                     vec![
                         HirExpr::Var(object_name.clone()),
-                        HirExpr::Var(key_name.clone()),
-                        encoded,
+                        HirExpr::Var(index_name.clone()),
+                        HirExpr::Var(value_name.clone()),
                     ],
-                )),
-                HirStmt::Return(Some(HirExpr::Var(value_name.clone()))),
-            ]);
+                );
+                let not_stored = HirExpr::BinOp(BinOp::EqEqEq, Box::new(stored), Box::new(HirExpr::Lit(HirLit::F64(0.0))));
+                statements.push(HirStmt::If(not_stored, vec![generic_write], Vec::new()));
+            } else {
+                statements.push(generic_write);
+            }
+            statements.push(HirStmt::Return(Some(HirExpr::Var(value_name.clone()))));
             let result = HirExpr::Block(statements);
             let result = if private_jsvalue {
                 self.guard_private_json_receiver_access(
@@ -1420,11 +1448,19 @@ impl<'a> FnLowerer<'a> {
                     dynamic_bindings.push((object_name, HirType::JsValue, object.clone()));
                 }
             } else {
-                dynamic_bindings.extend([
-                    (object_name, HirType::JsValue, object.clone()),
-                    (key_name, key_type, key.as_ref().clone()),
-                    (value_name, rhs_type, rhs),
-                ]);
+                dynamic_bindings.push((object_name, HirType::JsValue, object.clone()));
+                match numeric_index.filter(|_| rhs_type == HirType::F64 && !private_jsvalue) {
+                    Some((index_name, index)) => {
+                        let key_text = HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_number_to_string".into())),
+                            vec![HirExpr::Var(index_name.clone())],
+                        );
+                        dynamic_bindings.push((index_name, HirType::F64, index));
+                        dynamic_bindings.push((key_name, key_type, key_text));
+                    }
+                    None => dynamic_bindings.push((key_name, key_type, key.as_ref().clone())),
+                }
+                dynamic_bindings.push((value_name, rhs_type, rhs));
             }
             return self.wrap_call_argument_bindings(result, &dynamic_bindings);
         }

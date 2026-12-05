@@ -682,3 +682,36 @@ fn native_float_typed_arrays_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1.100000023841858 -Infinity 16777216 NaN undefined 4 16\n3.141592653589793 Infinity -2.5e-300 24\n-1,0,0,0.5,3,NaN -1 -Infinity\n1.5,2.25,Infinity 3,4.5,Infinity\n0 1072693248 2\n3 -0 8\nNaN\n0.10000000149011612 0.10000000149011612 1\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn jsvalue_number_fast_paths_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-jsvalue_number_fast-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    // `show(x)` hands each array to a live value, so `+x[i]`, `x[i] = n` and `+x.length` run on JsValue handles.
+    let source = r#"function show(x: any): void { console.log(x.length); }
+function main(): void {
+  const f = new Float64Array(4);
+  f[0] = NaN; f[1] = -0; f[2] = Infinity; f[3] = 1.5;
+  const u8 = new Uint8Array(3);
+  u8[0] = 300; u8[1] = -1; u8[2] = 7;
+  const c = new Uint8ClampedArray(2);
+  c[0] = 300; c[1] = -5;
+  const b = new BigInt64Array(1);
+  show(f); show(u8); show(c); show(b);
+  console.log(+f[0], 1 / +f[1], +f[2], +f[3], +f[9]);
+  console.log(+u8[0], +u8[1], +u8[2], +u8.length, +c[0], +c[1]);
+  try { console.log(+b[0]); } catch (e) { console.log((e as Error).name); }
+  u8[5] = 9;
+  console.log(+u8[5], +u8.length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "4\n3\n2\n1\nNaN -Infinity Infinity 1.5 NaN\n44 255 7 3 255 0\nTypeError\nNaN 3\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
