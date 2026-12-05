@@ -1370,7 +1370,7 @@ fn typed_width(kind: f64) -> Option<usize> {
     match kind as u8 {
         1 | 2 => Some(1),
         3 | 4 => Some(2),
-        5 | 6 | 7 => Some(4),
+        5..=7 => Some(4),
         8 => Some(8),
         _ => None,
     }
