@@ -599,4 +599,33 @@ mod tests {
         assert!(parse_declarations("export const x: number;").is_ok());
         assert!(parse_declarations("export const x: ;").is_err());
     }
+
+    #[test]
+    fn strict_mode_early_errors_follow_the_directive() {
+        let bad = [
+            "function f(a, a) { 'use strict'; }",
+            "function eval() { 'use strict'; }",
+            "function f(arguments) { 'use strict'; }",
+            "function f() { 'use strict'; delete ((x)); }",
+            "function f() { 'use strict'; var implements; }",
+            "'use strict'; var o = { let };",
+            "function f() { 'use strict'; return '\\1'; }",
+            "function f() { 'use strict'; return 010; }",
+            "class C { m() { var static; } }",
+            "var o = { set x(eval) { 'use strict'; } };",
+        ];
+        for src in bad {
+            assert!(parse_javascript_script(src).is_err(), "{src}");
+        }
+        let good = [
+            "function f(a, a) { return a; }",
+            "function eval() { return 1; }",
+            "var implements = 1; var o = { let }; delete x; 010; '\\1';",
+            "function f() { 'use strict'; return {static: 1}.static; }",
+            "function f() { 'not use strict'; var public; }",
+        ];
+        for src in good {
+            assert!(parse_javascript_script(src).is_ok(), "{src}");
+        }
+    }
 }

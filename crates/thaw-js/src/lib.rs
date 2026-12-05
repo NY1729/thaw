@@ -1803,7 +1803,7 @@ pub(crate) fn number_to_string(n: f64) -> String {
             _ => s,
         }
     } else if n.fract() == 0.0 && n.abs() < 9007199254740992.0 {
-        format!("{n:.0}")
+        (n as i64).to_string()
     } else if n.fract() == 0.0 {
         // large integers: the shortest round-trip digits, zero padded (not the exact binary value)
         let s = format!("{:e}", n.abs());
