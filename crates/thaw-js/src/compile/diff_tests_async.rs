@@ -71,3 +71,19 @@ fn rejections_try_catch_finally() {
         2,
     );
 }
+
+#[test]
+fn sloppy_this_is_boxed_for_every_primitive_including_symbols() {
+    same(
+        r#"
+        function who() { return typeof this + ':' + (this === globalThis); }
+        function sym() { return typeof this + ':' + this.constructor.name; }
+        for (var i = 0; i < 3; i++) {
+          console.log(who.call('s'), who.call(1), who.call(true), who.call(1n), who.call(undefined), who.call(null));
+          console.log(sym.call(Symbol('q')));
+        }
+        (async function () { console.log(sym.call(Symbol('a')), await 1); }).call(Symbol('b'));
+        "#,
+        1,
+    );
+}

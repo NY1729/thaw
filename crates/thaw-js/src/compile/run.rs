@@ -59,6 +59,10 @@ impl CompiledFn {
                 Value::Str(_) | Value::Number(_) | Value::Bool(_) | Value::BigInt(_) => {
                     Value::Object(it.box_primitive(this.clone()))
                 }
+                // a Symbol primitive is an object here: boxed like the others
+                Value::Object(_) if crate::is_symbol_object(this) => {
+                    Value::Object(it.box_primitive(this.clone()))
+                }
                 _ => this.clone(),
             }
         };
