@@ -1,0 +1,5 @@
+{
+  "name": "stream constructors accept the full Node option set",
+  "expect": "matched",
+  "source": "import { Duplex, Transform, Writable } from 'node:stream';\nasync function main(): Promise<void> {\n  const t = new Transform({ readableObjectMode: true, writableObjectMode: false, highWaterMark: 4, transform(chunk, enc, cb) { cb(null, String(chunk)); } });\n  t.on('data', (d: any) => console.log('data', d));\n  t.write('a');\n  const w = new Writable({ highWaterMark: 2, decodeStrings: false, final(cb: any) { console.log('final'); cb(); }, write(c, e, cb) { cb(); } });\n  w.end('x');\n  const d = new Duplex({ allowHalfOpen: false, readableHighWaterMark: 1, writableHighWaterMark: 1, read() {}, write(c, e, cb) { cb(); } });\n  console.log(typeof d.write);\n}\n"
+}
