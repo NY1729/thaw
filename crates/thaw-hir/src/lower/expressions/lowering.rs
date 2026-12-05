@@ -1222,6 +1222,23 @@ impl<'a> FnLowerer<'a> {
                 if let Some(cast) = self.lower_interface_view_class_cast(assertion)? {
                     return Ok(cast);
                 }
+                // `workerData.sab as SharedArrayBuffer`: a buffer another thread shared by store id arrives as a native
+                // byte view inside the message, so the cast reads it as one (typed arrays over it stay native).
+                if matches!(assertion.type_ann.as_ref(), TsType::TsTypeRef(reference)
+                    if matches!(&reference.type_name, swc_ecma_ast::TsEntityName::Ident(name) if name.sym == "SharedArrayBuffer"))
+                {
+                    let mut root = assertion.expr.as_ref();
+                    while let Expr::Member(member) = root {
+                        root = member.obj.as_ref();
+                    }
+                    if matches!(root, Expr::Ident(name) if name.sym == "workerData" || name.sym.ends_with("_workerData")) && !matches!(assertion.expr.as_ref(), Expr::Ident(_)) {
+                        let inner = self.lower_expr(&assertion.expr)?;
+                        if matches!(self.infer_expr_type_inner(&inner)?, HirType::Json) {
+                            return self.coerce_to_declared(&HirType::Bytes, inner);
+                        }
+                        return Ok(inner);
+                    }
+                }
                 // `(e as T)` on a caught exception (`e`, always
                 // `HirType::Str` -- see `statements/lowering.rs`) reads the
                 // parallel object channel an object `throw`

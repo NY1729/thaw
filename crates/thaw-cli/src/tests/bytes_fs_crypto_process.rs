@@ -1718,11 +1718,14 @@ function main(): void {
 #[test]
 fn native_worker_threads_share_a_shared_array_buffer_with_atomics_wait_and_notify() {
     let worker = r#"import { parentPort, workerData } from "node:worker_threads";
-const view = new Int32Array(workerData.sab as SharedArrayBuffer);
-for (let i = 0; i < 1000; i++) Atomics.add(view, 0, 1);
-Atomics.store(view, 1, 1);
-console.log("woke", Atomics.notify(view, 1, 1));
-parentPort!.postMessage("done");
+function run(): void {
+  const view = new Int32Array(workerData.sab as SharedArrayBuffer);
+  for (let i = 0; i < 1000; i++) Atomics.add(view, 0, 1);
+  Atomics.store(view, 1, 1);
+  console.log("woke", Atomics.notify(view, 1, 1));
+  parentPort!.postMessage("done");
+}
+run();
 "#;
     let main = r#"import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
@@ -1742,4 +1745,33 @@ function main(): void {
     // The notify may land before or after the main thread parks; both orders print the same lines.
     assert!(output.ends_with("done 1000 1\nexit 0\n"), "{output}");
     assert!(output.starts_with("not-equal not-equal\ntimed-out timed-out\n"), "{output}");
+}
+
+#[test]
+fn native_worker_threads_sixty_four_threads_add_to_one_shared_array_buffer() {
+    let worker = r#"import { parentPort, workerData } from "node:worker_threads";
+function run(): void {
+  const view = new Int32Array(workerData.sab as SharedArrayBuffer);
+  for (let i = 0; i < 100000; i++) Atomics.add(view, 0, 1);
+  parentPort!.postMessage("done");
+}
+run();
+"#;
+    let main = r#"import { Worker } from "node:worker_threads";
+function main(): void {
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  let finished = 0;
+  for (let t = 0; t < 64; t++) {
+    const worker = new Worker(new URL("./w.ts", import.meta.url), { workerData: { sab } });
+    worker.on("message", () => {
+      finished++;
+      if (finished === 64) console.log("total", Atomics.load(view, 0));
+    });
+  }
+}
+"#;
+    let output = native_worker_program_output("native_worker_sab_stress", &[("main.ts", main), ("w.ts", worker)]);
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(output, "total 6400000\n");
 }

@@ -104,3 +104,19 @@ function main(): void {
         "the buffer stays native"
     );
 }
+
+#[test]
+fn worker_data_cast_to_shared_array_buffer_views_natively() {
+    let program = lower(
+        r#"function main(workerData: any): void {
+  const view = new Int32Array(workerData.sab as SharedArrayBuffer);
+  console.log(Atomics.add(view, 0, 1));
+}
+"#,
+    );
+    let text = format!("{program:?}");
+    assert!(
+        text.contains("__thaw_atomics"),
+        "Atomics.add stays native over the cast buffer"
+    );
+}
