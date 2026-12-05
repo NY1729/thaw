@@ -1,0 +1,5 @@
+{
+  "name": "http.Server, http.Agent, net.Server and net.Socket are callable without new",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nimport * as net from 'node:net';\nfunction main(): void {\n  const H: any = http;\n  const N: any = net;\n  const tries: [string, () => any][] = [\n    ['http.Server', () => H.Server((): void => {})],\n    ['http.Agent', () => H.Agent()],\n    ['net.Server', () => N.Server()],\n    ['net.Socket', () => N.Socket()],\n  ];\n  for (const [n, f] of tries) {\n    const r = f();\n    console.log(n, r.constructor.name, r instanceof (n.endsWith('Server') ? (n.startsWith('http') ? H.Server : N.Server) : (n.endsWith('Agent') ? H.Agent : N.Socket)));\n  }\n}"
+}
