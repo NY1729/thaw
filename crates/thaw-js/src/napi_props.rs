@@ -648,7 +648,10 @@ pub extern "C" fn thaw_tjs_define_callback_property_key_handle_result(
                     it,
                     &target,
                     &key,
-                    Slot::Accessor { get, set },
+                    Slot::Accessor {
+                        get: get.map(Box::new),
+                        set: set.map(Box::new),
+                    },
                     enumerable,
                     false,
                     attributes & 4 != 0,
@@ -690,8 +693,16 @@ pub(crate) fn define_slot(
                     crate::put(&desc, "writable", Value::Bool(writable));
                 }
                 Slot::Accessor { get, set } => {
-                    crate::put(&desc, "get", get.clone().unwrap_or(Value::Undefined));
-                    crate::put(&desc, "set", set.clone().unwrap_or(Value::Undefined));
+                    crate::put(
+                        &desc,
+                        "get",
+                        get.as_deref().cloned().unwrap_or(Value::Undefined),
+                    );
+                    crate::put(
+                        &desc,
+                        "set",
+                        set.as_deref().cloned().unwrap_or(Value::Undefined),
+                    );
                 }
                 Slot::LazyProto { .. } => unreachable!("callers pass a Data or Accessor slot"),
             }
