@@ -3955,7 +3955,7 @@ fn is_token_byte(byte: u8) -> bool {
 
 /// Scans the buffered request head. `Ok(Some(end))` is a complete, acceptable head ending at `end`; `Ok(None)` needs
 /// more bytes; `Err` is a reason to answer with an error and close, found as early as the bytes allow.
-fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
+fn scan_head(buffer: &[u8], require_host: bool) -> Result<Option<usize>, Reject> {
     let mut start = 0;
     let mut first = true;
     let mut content_lengths = 0;
@@ -4005,7 +4005,7 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
             if content_lengths > 1 || (has_te && (content_lengths > 0 || !te_chunked_last)) {
                 return Err(Reject::BadRequest);
             }
-            if http11 && !has_host {
+            if http11 && require_host && !has_host {
                 return Err(Reject::MissingHost);
             }
             if connect {
@@ -4092,7 +4092,10 @@ fn try_buffered_request(connection_ptr: *mut ConnectionState) -> Option<bool> {
                 .count()
                 * 2;
             connection.request.drain(..blank);
-            match scan_head(&connection.request) {
+            // `createServer({ requireHostHeader: false })` accepts an HTTP/1.1 request without `Host`.
+            let require_host = connection.server.is_null()
+                || !server_option_is_off(connection.server as usize, "requireHostHeader");
+            match scan_head(&connection.request, require_host) {
                 Ok(Some(end)) => connection.head_end = end,
                 Ok(None) => return None,
                 Err(reject) => return reject_request(connection, &reject),
@@ -4949,6 +4952,20 @@ unsafe extern "C" fn server_unref(environment: *const c_void) -> *const c_void {
 /// The timeouts take effect now; every option is kept in `SERVER_OPTIONS` (keyed by `ServerState` address).
 // ponytail: options without behaviour yet (maxHeaderSize, noDelay, ...) are only retained here.
 static SERVER_OPTIONS: Mutex<Vec<(usize, String, f64)>> = Mutex::new(Vec::new());
+
+/// Whether `createServer({ name: false })` was given explicitly for the server whose state is at `state`.
+fn server_option_is_off(state: usize, name: &str) -> bool {
+    SERVER_OPTIONS
+        .lock()
+        .map(|table| {
+            table
+                .iter()
+                .rev()
+                .find(|(owner, key, _)| *owner == state && key == name)
+                .is_some_and(|(_, _, value)| *value == 0.0)
+        })
+        .unwrap_or(false)
+}
 
 /// Whether `createServer({ name: true })` was given for the server whose state is at `state`.
 fn server_flag_option(state: usize, name: &str) -> bool {
@@ -6713,9 +6730,12 @@ mod tests {
 
     #[test]
     fn scan_head_refuses_what_llhttp_refuses() {
-        let ok = |head: &str| scan_head(head.as_bytes());
+        let ok = |head: &str| scan_head(head.as_bytes(), true);
         assert_eq!(ok("GET / HTTP/1.1\r\nHost: x\r\n\r\n"), Ok(Some(27)));
         assert_eq!(ok("GET / HTTP/1.1\r\nHost: x\r\n"), Ok(None));
+        // `requireHostHeader: false` lets an HTTP/1.1 request without Host through.
+        assert_eq!(scan_head(b"GET / HTTP/1.1\r\n\r\n", false), Ok(Some(18)));
+        assert_eq!(scan_head(b"GET / HTTP/1.1\r\n\r\n", true), Err(Reject::MissingHost));
         for bad in [
             "GET\r\n\r\n",
             "GET / HTTP/9.9\r\nHost: x\r\n\r\n",
@@ -6738,7 +6758,7 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: x\r\nX: {}\r\n\r\n",
             "a".repeat(20000)
         );
-        assert_eq!(scan_head(big.as_bytes()), Err(Reject::HeaderTooLarge));
+        assert_eq!(scan_head(big.as_bytes(), true), Err(Reject::HeaderTooLarge));
         assert!(ok("POST / HTTP/1.1\r\nHost: x\r\nExpect: foo\r\n\r\n").is_ok());
     }
 
