@@ -127,3 +127,12 @@ pub(crate) fn key_in_registry(registry: &Obj, sym: &Obj) -> Option<Rc<str>> {
             _ => None,
         })
 }
+
+#[cfg(test)]
+mod size_tests {
+    /// `Value::Symbol` is a thin pointer like `Object`/`BigInt`: adding it must not grow `Value`.
+    #[test]
+    fn value_size_is_unchanged_by_the_symbol_variant() {
+        assert_eq!(std::mem::size_of::<crate::Value>(), 24);
+    }
+}

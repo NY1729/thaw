@@ -101,7 +101,7 @@ fn valid_owner(owner: u64) -> bool {
 
 /// The thaw-js Symbol id of `value`, `None` for anything but a Symbol.
 fn symbol_identity(value: &Value) -> Option<(u64, Obj)> {
-    let Value::Object(o) = value else {
+    let Value::Symbol(o) = value else {
         return None;
     };
     let id = symbol_id(o)?;
@@ -183,7 +183,7 @@ pub(crate) fn symbol_of(owner: u64, id: u64) -> Option<Value> {
         let r = r.borrow();
         let entry = r.by_native.get(&(owner, id))?;
         let symbol = entry.pinned.clone().or_else(|| entry.weak.upgrade())?;
-        Some(Value::Object(symbol))
+        Some(Value::Symbol(symbol))
     })
 }
 
@@ -380,7 +380,7 @@ fn standalone_native_symbol(native_handle: u64) -> Result<i64, String> {
             .interp
             .new_symbol(None)
             .map_err(|c| classify(&mut p.interp, c))?;
-        if let Value::Object(o) = &symbol {
+        if let Value::Symbol(o) = &symbol {
             bind(owner as u64, native_handle, o);
         }
         Ok(store_handle(owner, symbol))

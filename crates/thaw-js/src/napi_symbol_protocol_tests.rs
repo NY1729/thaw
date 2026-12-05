@@ -294,7 +294,7 @@ fn js_origin_native_handle_is_the_bound_original() {
     let _guard = setup();
     load("globalThis.origSym = Symbol('o');");
     let original = handle_value(global("origSym")).unwrap();
-    let Value::Object(object) = &original else {
+    let Value::Symbol(object) = &original else {
         panic!("origSym is not a Symbol object")
     };
     bind(OWNER, 77, object);

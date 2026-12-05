@@ -283,7 +283,7 @@ fn native_pair_matches_proves_tagged_functions_and_bridge_confirmed_symbols() {
     assert!(!native_pair_matches(None, &function, "9", 2));
 
     let symbol = global_value(owner, "named");
-    let Value::Object(symbol_object) = &symbol else {
+    let Value::Symbol(symbol_object) = &symbol else {
         panic!("named is not an object")
     };
     crate::napi_symbols::bind(owner as u64, 5, symbol_object);
@@ -369,7 +369,7 @@ fn napi_symbol_tokens_create_pin_and_prove_their_native_id() {
     let pair =
         format!(r#"{{"root":{{"nsy":"5","hdl":{h}}},"nodes":[],"leases":[{h}],"napiLeases":[]}}"#);
     let (_, again) = decode_napi_wire(&pair).unwrap();
-    let (Value::Object(a), Value::Object(b)) = (&first, &again) else {
+    let (Value::Symbol(a), Value::Symbol(b)) = (&first, &again) else {
         panic!("symbols expected")
     };
     assert!(std::rc::Rc::ptr_eq(a, b));
@@ -483,7 +483,7 @@ fn napi_graph_encode_native_symbol_key_is_nsy_with_handle_and_napi_lease() {
     let _bridge = fake_bridge();
     load("globalThis.hi = Symbol('hi'); globalThis.keyed = { [hi]: 1 };");
     let symbol = global_value(default_realm(), "hi");
-    let Value::Object(object) = &symbol else {
+    let Value::Symbol(object) = &symbol else {
         panic!("hi is not an object")
     };
     crate::napi_symbols::bind(default_realm() as u64, 5, object);

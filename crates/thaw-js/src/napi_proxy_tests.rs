@@ -204,7 +204,7 @@ fn native_pair_global_proves_tagged_functions_and_bridge_confirmed_symbols() {
         panic!("tagged is not an object")
     };
     tag(&function, Tag::Function, "9");
-    let Value::Object(symbol) = global_value("named") else {
+    let Value::Symbol(symbol) = global_value("named") else {
         panic!("named is not an object")
     };
     crate::napi_symbols::bind(owner as u64, 5, &symbol);

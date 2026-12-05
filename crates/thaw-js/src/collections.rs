@@ -1197,8 +1197,8 @@ mod symbol_helper_tests {
 
     fn obj(v: Value) -> Obj {
         match v {
-            Value::Object(o) => o,
-            _ => panic!("expected a symbol object"),
+            Value::Symbol(o) => o,
+            _ => panic!("expected a symbol"),
         }
     }
 

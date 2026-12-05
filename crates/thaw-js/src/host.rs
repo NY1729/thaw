@@ -1835,7 +1835,7 @@ pub(crate) fn store_handle(package: usize, value: Value) -> i64 {
 /// The identity of an object value (its `Rc` address), if it is one.
 fn object_key(v: &Value) -> Option<usize> {
     match v {
-        Value::Object(o) => Some(Rc::as_ptr(o) as usize),
+        Value::Object(o) | Value::Symbol(o) => Some(Rc::as_ptr(o) as usize),
         _ => None,
     }
 }
@@ -9566,6 +9566,9 @@ mod live_result_lease_tests {
     }
 
     fn kind_label(v: &Value) -> &'static str {
+        if matches!(v, Value::Symbol(_)) {
+            return "Symbol";
+        }
         let Value::Object(o) = v else {
             return "Primitive";
         };

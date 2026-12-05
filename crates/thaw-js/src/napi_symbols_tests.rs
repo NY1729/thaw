@@ -207,7 +207,7 @@ fn pins_of_a_dropped_realm_are_forgotten() {
     use crate::napi_symbols::{is_registered_for_test, pin_for_test};
     let mut it = crate::Interp::new();
     it.run("globalThis.s = Symbol('x');").expect("script runs");
-    let Some(crate::Value::Object(s)) = it.lookup(&it.global.clone(), "s") else {
+    let Some(crate::Value::Symbol(s)) = it.lookup(&it.global.clone(), "s") else {
         panic!("symbol global");
     };
     pin_for_test(9, 3, &s);

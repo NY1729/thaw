@@ -2481,7 +2481,7 @@ impl Interp {
                 if let Some(keys) = it.proxy_own_keys(&o, false)? {
                     let syms = keys
                         .into_iter()
-                        .filter(|k| matches!(k, Value::Object(_)))
+                        .filter(|k| matches!(k, Value::Symbol(_)))
                         .collect();
                     return Ok(it.array(syms));
                 }

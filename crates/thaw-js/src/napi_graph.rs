@@ -323,7 +323,7 @@ pub(crate) fn symbol_from_metadata(
                 it.new_symbol(Some(description.into()))
             };
             let symbol = created.map_err(|c| classify(it, c).to_string())?;
-            let Value::Object(object) = &symbol else {
+            let Value::Symbol(object) = &symbol else {
                 return Err("native Symbol did not create a Symbol".into());
             };
             crate::napi_symbols::bind(owner, id, object);
@@ -456,7 +456,7 @@ fn symbol_of_key(key: &str) -> Result<Value, HostError> {
     key.strip_prefix("@@sym:")
         .and_then(|id| id.parse::<u64>().ok())
         .and_then(crate::symbol_table::by_id)
-        .map(Value::Object)
+        .map(Value::Symbol)
         .ok_or_else(unsupported_value)
 }
 
@@ -492,7 +492,7 @@ impl NapiWireOut {
 
     /// The one host lease of Symbol `v` (runtime.js `retainSymbol`): every token and node shares it.
     fn retain_symbol(&mut self, v: &Value) -> u64 {
-        let Value::Object(o) = v else {
+        let Value::Symbol(o) = v else {
             return self.lease(v);
         };
         let key = Rc::as_ptr(o);
@@ -666,12 +666,12 @@ impl NapiWireOut {
             Source::Carrier(handle) => return Ok(format!("{{\"hdl\":{handle}}}")),
             Source::Value(v) => v.clone(),
         };
-        let Value::Object(o) = &value else {
-            return Err(unsupported_value());
-        };
         if is_symbol(&value) {
             return Ok(format!("{{\"hdl\":{}}}", self.retain_symbol(&value)));
         }
+        let Value::Object(o) = &value else {
+            return Err(unsupported_value());
+        };
         // A native-proxy object is named by its native handle, before the copy/handle decision below.
         if let Some((kind, native)) = tagged(o) {
             return match kind {
