@@ -682,3 +682,42 @@ fn native_float_typed_arrays_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1.100000023841858 -Infinity 16777216 NaN undefined 4 16\n3.141592653589793 Infinity -2.5e-300 24\n-1,0,0,0.5,3,NaN -1 -Infinity\n1.5,2.25,Infinity 3,4.5,Infinity\n0 1072693248 2\n3 -0 8\nNaN\n0.10000000149011612 0.10000000149011612 1\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn patched_node_fs_member_reads_see_the_current_function_but_direct_calls_stay_live() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-patched_fs_member_reads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import fs from "fs";
+let opens = 0;
+const orig = fs.openSync; // alias
+fs._closeSync = fs.closeSync; // assignment right-hand side
+function keep(f: any): any { return f; }
+const viaArgument = keep(fs.fstatSync); // argument
+function patchedOpen(): number {
+  opens++;
+  return orig.apply(fs, arguments);
+}
+function patchedClose(fd: number): void {
+  opens--;
+  fs._closeSync(fd);
+}
+fs.openSync = patchedOpen;
+fs.closeSync = patchedClose;
+function main(): void {
+  console.log(orig === fs.openSync, typeof viaArgument);
+  const fd = fs.openSync("/etc/hostname", "r");
+  console.log(opens, typeof fd);
+  fs.closeSync(fd);
+  console.log(opens);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "false function\n1 number\n0\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
