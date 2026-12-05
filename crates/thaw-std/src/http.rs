@@ -42,6 +42,7 @@ unsafe extern "C" {
         context: *mut u8,
     ) -> u64;
     fn thaw_runtime_unwatch_fd(id: u64) -> bool;
+    fn thaw_runtime_fd_watcher_set_ref(id: u64, referenced: bool) -> bool;
     /// Non-zero (and all queued async work dropped) when the user callback that just returned left a pending exception.
     fn thaw_runtime_callback_exception_check() -> u8;
     fn thaw_runtime_callback_failed() -> u8;
@@ -3353,7 +3354,11 @@ fn dispatch_server_events(servers: &Mutex<Vec<usize>>) -> (bool, bool) {
     let pending_event =
         pending_event || PENDING_RESPONSE_EVENTS.with(|queue| !queue.borrow().is_empty());
     let active = current.iter().copied().collect::<HashSet<_>>();
-    let empty = current.is_empty();
+    // An `unref()`'d server does not keep the process alive on its own.
+    let empty = {
+        let unrefed = UNREFED_SERVERS.lock().unwrap();
+        current.iter().all(|address| unrefed.contains(address))
+    };
     drop(current);
     release_inactive_server_roots(registry, &active);
     (empty, pending_event)
@@ -4656,6 +4661,10 @@ struct Server {
     emit: *const NativeClosure,
     remove_listener: *const NativeClosure,
     listener_count: *const NativeClosure,
+    add_listener: *const NativeClosure,
+    off: *const NativeClosure,
+    prepend_listener: *const NativeClosure,
+    prepend_once_listener: *const NativeClosure,
     /// Boolean slot is a whole machine word, like `IncomingMessage::complete`.
     listening: u64,
     timeout: f64,
@@ -4786,6 +4795,13 @@ unsafe fn listen_on(environment: *const c_void, host: &str, port: f64) -> *const
         return server_record(state);
     }
     state.watcher.store(watcher, Ordering::Release);
+    if UNREFED_SERVERS
+        .lock()
+        .unwrap()
+        .contains(&(state as *const ServerState as usize))
+    {
+        thaw_runtime_fd_watcher_set_ref(watcher, false);
+    }
     state.pending_listening.store(true, Ordering::Release);
     register_server(state);
     server_record(state)
@@ -4900,10 +4916,33 @@ unsafe extern "C" fn server_get_connections(
     true
 }
 
-// ponytail: ref/unref are accepted; an unref'd server still keeps the event loop alive.
-unsafe extern "C" fn server_ref(environment: *const c_void) -> *const c_void {
+/// Servers on which `unref()` was called (keyed by `ServerState` address): their listener does not keep the loop alive.
+static UNREFED_SERVERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+unsafe fn server_set_ref(environment: *const c_void, referenced: bool) -> *const c_void {
     let closure = &*(environment as *const NativeClosure);
-    server_record(&*(closure.context as *const ServerState))
+    let state = &*(closure.context as *const ServerState);
+    let key = state as *const ServerState as usize;
+    {
+        let mut unrefed = UNREFED_SERVERS.lock().unwrap();
+        unrefed.retain(|entry| *entry != key);
+        if !referenced {
+            unrefed.push(key);
+        }
+    }
+    let watcher = state.watcher.load(Ordering::Acquire);
+    if watcher != 0 {
+        thaw_runtime_fd_watcher_set_ref(watcher, referenced);
+    }
+    server_record(state)
+}
+
+unsafe extern "C" fn server_ref(environment: *const c_void) -> *const c_void {
+    server_set_ref(environment, true)
+}
+
+unsafe extern "C" fn server_unref(environment: *const c_void) -> *const c_void {
+    server_set_ref(environment, false)
 }
 
 /// `http.createServer({ keepAliveTimeout, headersTimeout, ... })`: a numeric (or 0/1 boolean) option.
@@ -5223,7 +5262,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     let close_idle_connections = extra(server_close_idle_connections as *const c_void);
     let get_connections = extra(server_get_connections as *const c_void);
     let ref_ = extra(server_ref as *const c_void);
-    let unref = extra(server_ref as *const c_void);
+    let unref = extra(server_unref as *const c_void);
     let set_timeout = extra(server_set_timeout as *const c_void);
     let set_timeout_with_callback = extra(server_set_timeout_with_callback as *const c_void);
     let on_timeout = extra(server_on_timeout as *const c_void);
@@ -5232,6 +5271,10 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     let emit = extra(server_emit as *const c_void);
     let remove_listener = extra(server_remove_listener as *const c_void);
     let listener_count = extra(server_listener_count as *const c_void);
+    let add_listener = extra(server_on as *const c_void);
+    let off = extra(server_remove_listener as *const c_void);
+    let prepend_listener = extra(server_on as *const c_void);
+    let prepend_once_listener = extra(server_once as *const c_void);
     let server = Box::into_raw(Box::new(Server {
         listen,
         listen_with_callback,
@@ -5257,6 +5300,10 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         emit,
         remove_listener,
         listener_count,
+        add_listener,
+        off,
+        prepend_listener,
+        prepend_once_listener,
         listening: 0,
         timeout: 0.0,
         headers_timeout: 60000.0,
@@ -5294,6 +5341,10 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         emit as *mut NativeClosure,
         remove_listener as *mut NativeClosure,
         listener_count as *mut NativeClosure,
+        add_listener as *mut NativeClosure,
+        off as *mut NativeClosure,
+        prepend_listener as *mut NativeClosure,
+        prepend_once_listener as *mut NativeClosure,
     ] {
         thaw_arena::replace_reference(closure as usize, 0, state_address);
     }
