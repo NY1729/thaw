@@ -3439,7 +3439,9 @@ impl<'a> FnLowerer<'a> {
                         // The read is observed as possibly `undefined`: check bounds and holes.
                         if !tagged
                             && is_observed_member(member.span)
-                            && matches!(element.as_ref(), HirType::F64 | HirType::Str | HirType::Bool | HirType::Object(_) | HirType::Array(_) | HirType::Tuple(_))
+                            && (matches!(element.as_ref(), HirType::F64 | HirType::Str | HirType::Bool | HirType::Object(_) | HirType::Array(_) | HirType::Tuple(_))
+                                || (matches!(element.as_ref(), HirType::Json)
+                                    && matches!(member.obj.as_ref(), Expr::Ident(array) if is_holey_array(array.sym.as_ref()))))
                         {
                             let array_type = HirType::Array(element.clone());
                             return self.lower_array_index(obj, array_type, *element, index);

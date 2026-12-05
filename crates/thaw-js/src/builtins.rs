@@ -1662,10 +1662,10 @@ impl Interp {
                 _ => (None, None),
             };
             if let Some(v) = &d.get {
-                g = v.is_callable().then(|| v.clone());
+                g = v.is_callable().then(|| Box::new(v.clone()));
             }
             if let Some(v) = &d.set {
-                s = v.is_callable().then(|| v.clone());
+                s = v.is_callable().then(|| Box::new(v.clone()));
             }
             Slot::Accessor { get: g, set: s }
         } else {
@@ -2311,7 +2311,8 @@ impl Interp {
                         .raw_props
                         .borrow()
                         .iter()
-                        .filter(|p| !p.key.starts_with("@@"))
+                        // `\0`-prefixed keys are the interpreter's own bookkeeping (`\0id`, `\0pkt`), never user-visible
+                        .filter(|p| !p.key.starts_with("@@") && !p.key.starts_with('\u{0}'))
                         .map(|p| p.key.clone())
                         .collect(),
                     _ => Vec::new(),
@@ -2474,8 +2475,8 @@ impl Interp {
                                 put(&d, "writable", Value::Bool(g.writable));
                             }
                             Slot::Accessor { get, set } => {
-                                put(&d, "get", get.unwrap_or(Value::Undefined));
-                                put(&d, "set", set.unwrap_or(Value::Undefined));
+                                put(&d, "get", get.map_or(Value::Undefined, |v| *v));
+                                put(&d, "set", set.map_or(Value::Undefined, |v| *v));
                             }
                             Slot::LazyProto { .. } => {
                                 unreachable!("a global binding is never a lazy prototype")
@@ -2498,8 +2499,8 @@ impl Interp {
                             put(&d, "writable", Value::Bool(e.writable));
                         }
                         Slot::Accessor { get, set } => {
-                            put(&d, "get", get.unwrap_or(Value::Undefined));
-                            put(&d, "set", set.unwrap_or(Value::Undefined));
+                            put(&d, "get", get.map_or(Value::Undefined, |v| *v));
+                            put(&d, "set", set.map_or(Value::Undefined, |v| *v));
                         }
                         Slot::LazyProto { .. } => {}
                     }
@@ -2557,8 +2558,8 @@ impl Interp {
                     }
                     Slot::LazyProto { .. } => unreachable!("the key is forced above"),
                     Slot::Accessor { get, set } => {
-                        put(&d, "get", get.unwrap_or(Value::Undefined));
-                        put(&d, "set", set.unwrap_or(Value::Undefined));
+                        put(&d, "get", get.map_or(Value::Undefined, |v| *v));
+                        put(&d, "set", set.map_or(Value::Undefined, |v| *v));
                     }
                 }
                 put(&d, "enumerable", Value::Bool(p.enumerable));
@@ -5462,10 +5463,10 @@ fn define_array_elem(o: &Obj, i: usize, d: &PropDesc, cur: Option<&Prop>) {
             _ => (None, None),
         };
         if let Some(v) = &d.get {
-            g = v.is_callable().then(|| v.clone());
+            g = v.is_callable().then(|| Box::new(v.clone()));
         }
         if let Some(v) = &d.set {
-            s = v.is_callable().then(|| v.clone());
+            s = v.is_callable().then(|| Box::new(v.clone()));
         }
         e.slot = Slot::Accessor { get: g, set: s };
         e.writable = false;
@@ -5512,9 +5513,9 @@ fn redefine_allowed(cur: &Prop, d: &PropDesc) -> bool {
             if d.value.is_some() || d.writable.is_some() {
                 return false;
             }
-            let same = |want: &Option<Value>, have: &Option<Value>| {
+            let same = |want: &Option<Value>, have: &Option<Box<Value>>| {
                 want.as_ref()
-                    .is_none_or(|w| same_value(w, have.as_ref().unwrap_or(&Value::Undefined)))
+                    .is_none_or(|w| same_value(w, have.as_deref().unwrap_or(&Value::Undefined)))
             };
             same(&d.get, get) && same(&d.set, set)
         }
