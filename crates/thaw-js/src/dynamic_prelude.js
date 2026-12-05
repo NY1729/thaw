@@ -716,6 +716,9 @@
         if (native) return native.isMap ? 'map' : 'set';
         try { Map.prototype.has.call(value, undefined); return 'map'; } catch (_) {}
         try { Set.prototype.has.call(value, undefined); return 'set'; } catch (_) {}
+        if (value !== null && typeof value === 'object') {
+          try { Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(value); if (Object.prototype.toString.call(value) === '[object RegExp]') return 'regexp'; } catch (_) {}
+        }
         return '';
       }
       // 32: the value's Object.prototype.toString tag (`[object Map]`, ...), from the captured realm intrinsic.

@@ -3781,7 +3781,11 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
                 },
             },
             9 => flag(is_object),
-            10 => number(it, &v),
+            // a BigInt answers its exact decimal digits, never a rounded number
+            10 => match &v {
+                Value::BigInt(_) => it.to_str(&v).to_string(),
+                _ => number(it, &v),
+            },
             14 => flag(v.is_callable()),
             16 => number(it, &v),
             // the UTF-16 code units of a string, as a JSON array of numbers
