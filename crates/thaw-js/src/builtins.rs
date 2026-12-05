@@ -5854,9 +5854,21 @@ impl Interp {
             return;
         };
         // one getter and one setter for both properties, as V8 shares %ThrowTypeError%
-        let get = self.native(|it, this, _| {
+        let get = self.native(|it, this, args_unused| {
+            let _ = args_unused;
             if sloppy_ordinary_fn(this) {
-                Ok(Value::Null)
+                // `caller`: the sloppy function whose frame sits right below the innermost active call of `this`
+                let Value::Object(me) = this else {
+                    return Ok(Value::Null);
+                };
+                let frames = &it.call_frames;
+                let caller = frames
+                    .iter()
+                    .rposition(|(_, _, f)| f.as_ref().is_some_and(|f| Rc::ptr_eq(f, me)))
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| frames[i].2.clone())
+                    .filter(sloppy_ordinary_obj);
+                Ok(caller.map_or(Value::Null, Value::Object))
             } else {
                 it.throw_error("TypeError", LEGACY_CALLER_MSG)
             }

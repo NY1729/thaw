@@ -24,3 +24,14 @@ console.log([f(1, 2), f(1), g(3), h(1), k(1), m(1), d(1, 2)].join(';'));"##
         "9,7,2;9,,1;3,5;undefined,false;1;42;2,undefined"
     );
 }
+
+// `f.caller` is the sloppy function whose call is below f's innermost one, `null` at the top level.
+#[test]
+fn function_caller_is_the_calling_sloppy_function() {
+    assert_eq!(
+        run_loop(
+            "function f() { return f.caller; } function g() { return f(); } function s() { 'use strict'; return f(); }\nfunction h() { return arguments.callee.caller; } function k() { return h(); }\nconsole.log([g() === g, f() === null, s() === null, k() === k].join());"
+        ),
+        "true,true,true,true"
+    );
+}
