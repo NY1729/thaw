@@ -295,8 +295,11 @@ impl<'a> FnLowerer<'a> {
         value: HirExpr,
     ) -> Result<HirExpr, String> {
         if let HirType::TypedArray(kind) = self.infer_expr_type_inner(&array)? {
+            if kind.is_big() {
+                self.expect_type(&HirType::BigInt, &value, "typed array element")?;
+            }
             return Ok(HirExpr::Call(
-                Box::new(HirExpr::Var("__thaw_typed_set".into())),
+                Box::new(HirExpr::Var(if kind.is_big() { "__thaw_typed_set_big" } else { "__thaw_typed_set" }.into())),
                 vec![array, index, value, HirExpr::Lit(HirLit::F64(kind.code()))],
             ));
         }

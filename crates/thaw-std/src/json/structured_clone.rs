@@ -87,6 +87,9 @@ impl GraphCloner {
             let kind = classify_host_for_clone(lease, self.mode)?;
             let copy = match kind {
                 HostCloneKind::Shared => Value::Host(Rc::clone(lease)),
+                HostCloneKind::Typed => host_query(lease, 27)
+                    .and_then(|probe| typed_value_from_probe(&probe))
+                    .unwrap_or_else(|| Value::Host(Rc::clone(lease))),
                 HostCloneKind::Array => {
                     let target = Value::shared_array(Vec::new());
                     let Value::Array(target_rc) = &target else {
@@ -350,6 +353,8 @@ enum HostCloneKind {
     Object,
     Map,
     Set,
+    /// A typed array over a plain (non-shared) buffer: copied into a native typed array of its own.
+    Typed,
 }
 
 fn host_operation_failed() -> bool {
@@ -420,7 +425,13 @@ fn classify_host_for_clone(lease: &Rc<HostLease>, _mode: CloneMode) -> Result<Ho
         return Err(());
     }
     if is_exotic == "1" {
-        return Ok(HostCloneKind::Shared);
+        // A typed array over a plain buffer is copied; a shared-buffer view, ArrayBuffer or RegExp stays shared.
+        let copyable = host_query(lease, 27).is_some_and(|probe| typed_probe_is_copyable(&probe));
+        return Ok(if copyable {
+            HostCloneKind::Typed
+        } else {
+            HostCloneKind::Shared
+        });
     }
 
     let Some(is_array) = host_query(lease, 4) else {

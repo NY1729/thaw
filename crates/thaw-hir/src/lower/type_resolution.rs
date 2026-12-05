@@ -651,6 +651,13 @@ fn lower_ts_type(
             if ref_name == Some("JsValue") && ty_ref.type_params.is_none() {
                 return Ok(HirType::JsValue);
             }
+            // A typed array parameter whose function only uses it natively (see `native_typed_parameters`).
+            if let Some(kind) = ref_name
+                .and_then(|name| name.strip_prefix(NATIVE_TYPED_PARAMETER_PREFIX))
+                .and_then(TypedKind::from_class)
+            {
+                return Ok(HirType::TypedArray(kind));
+            }
             // A `__thaw_`-prefixed name in type position is never
             // user-written: it's a registry rewrite of an imported
             // external value (e.g. `import { Context } from "hono"`, where

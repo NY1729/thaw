@@ -3870,7 +3870,7 @@ impl<'a> FnLowerer<'a> {
                     HirType::Array(_)
                         if matches!(
                             prop.sym.as_ref(),
-                            "byteLength" | "byteOffset" | "buffer" | "maxByteLength" | "resizable" | "detached"
+                            "byteLength" | "byteOffset" | "buffer" | "maxByteLength" | "resizable" | "growable" | "detached"
                         ) && self.infer_expr_type_inner(&obj)?.is_bytes() =>
                     {
                         let typed = match self.infer_expr_type_inner(&obj)? {
@@ -3891,7 +3891,7 @@ impl<'a> FnLowerer<'a> {
                                 Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
                                 vec![obj, HirExpr::Lit(HirLit::F64(5.0))],
                             )
-                        } else if prop.sym == *"resizable" {
+                        } else if prop.sym == *"resizable" || prop.sym == *"growable" {
                             HirExpr::BinOp(
                                 BinOp::EqEqEq,
                                 Box::new(HirExpr::Call(

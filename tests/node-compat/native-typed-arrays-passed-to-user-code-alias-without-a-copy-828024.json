@@ -1,0 +1,5 @@
+{
+  "name": "native typed arrays passed to user code alias without a copy",
+  "expect": "matched",
+  "source": "function fill(a: any, v: number): void {\n  for (let i = 0; i < a.length; i++) a[i] = v + i;\n}\nfunction total(a: any): number {\n  let s = 0;\n  for (let i = 0; i < a.length; i++) s += a[i];\n  return s;\n}\nfunction main(): void {\n  const a = new Int32Array(6);\n  fill(a, 10);\n  console.log(a[0], a[5], total(a), a.length);\n  a[1] = 100;\n  console.log(total(a));\n  const f = new Float64Array(3);\n  fill(f, 0.5);\n  console.log(f[2], total(f));\n  const b = new BigInt64Array(2);\n  b[0] = 5n;\n  const h = (x: any) => x[0];\n  console.log(h(b));\n}\n"
+}

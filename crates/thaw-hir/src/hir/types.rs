@@ -163,6 +163,9 @@ pub enum TypedKind {
     U32 = 6,
     F32 = 7,
     F64 = 8,
+    BigI64 = 9,
+    BigU64 = 10,
+    F16 = 11,
 }
 
 impl TypedKind {
@@ -176,6 +179,9 @@ impl TypedKind {
             "Uint32Array" => Self::U32,
             "Float32Array" => Self::F32,
             "Float64Array" => Self::F64,
+            "BigInt64Array" => Self::BigI64,
+            "BigUint64Array" => Self::BigU64,
+            "Float16Array" => Self::F16,
             _ => return None,
         })
     }
@@ -190,17 +196,33 @@ impl TypedKind {
             6 => Self::U32,
             7 => Self::F32,
             8 => Self::F64,
+            9 => Self::BigI64,
+            10 => Self::BigU64,
+            11 => Self::F16,
             _ => return None,
         })
+    }
+
+    /// `BigInt64Array` / `BigUint64Array`: elements are bigints, not numbers.
+    pub fn is_big(self) -> bool {
+        matches!(self, Self::BigI64 | Self::BigU64)
+    }
+
+    /// The integer kinds `Atomics` accepts (not clamped, float or BigInt).
+    pub fn supports_atomics(self) -> bool {
+        matches!(
+            self,
+            Self::I8 | Self::I16 | Self::U16 | Self::I32 | Self::U32 | Self::BigI64 | Self::BigU64
+        )
     }
 
     /// Bytes per element.
     pub fn width(self) -> usize {
         match self {
             Self::I8 | Self::U8Clamped => 1,
-            Self::I16 | Self::U16 => 2,
+            Self::I16 | Self::U16 | Self::F16 => 2,
             Self::I32 | Self::U32 | Self::F32 => 4,
-            Self::F64 => 8,
+            Self::F64 | Self::BigI64 | Self::BigU64 => 8,
         }
     }
 

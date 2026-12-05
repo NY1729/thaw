@@ -123,6 +123,10 @@ impl<'ctx> HirCompiler<'ctx> {
                 | "__thaw_typed_reorder"
                 | "__thaw_typed_get"
                 | "__thaw_typed_set"
+                | "__thaw_typed_get_big"
+                | "__thaw_atomics"
+                | "__thaw_atomics_big"
+                | "__thaw_typed_set_big"
                 | "__thaw_arraybuffer_alloc"
                 | "__thaw_dataview_new"
                 | "__thaw_arraybuffer_transfer"
@@ -987,13 +991,23 @@ impl<'ctx> HirCompiler<'ctx> {
                     .ok_or("Buffer.byteLength returned no value".to_string());
             }
             "__thaw_arraybuffer_alloc" => {
-                let (size, max) = match args {
-                    [size] => (size, None),
-                    [size, max] => (size, Some(max)),
+                let (size, max, shared) = match args {
+                    [size] => (size, None, false),
+                    [size, max] => (size, Some(max), false),
+                    // `SharedArrayBuffer`: the third operand is a marker; a NaN max means a fixed length.
+                    [size, max, _] => (size, Some(max), true),
                     _ => return Err("`__thaw_arraybuffer_alloc` expects a size and an optional maxByteLength".into()),
                 };
                 let size = self.compile_expr(size)?;
                 let call = match max {
+                    Some(max) if shared => {
+                        let max = self.compile_expr(max)?;
+                        self.builder.build_call(
+                            self.module.get_function("thaw_sab_alloc_local").unwrap(),
+                            &[size.into(), max.into()],
+                            "sab_alloc",
+                        )
+                    }
                     Some(max) => {
                         let max = self.compile_expr(max)?;
                         self.builder.build_call(
@@ -1115,6 +1129,39 @@ impl<'ctx> HirCompiler<'ctx> {
                 return self
                     .builder
                     .build_call(self.module.get_function(runtime).unwrap(), &call_args, "typed_access")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| format!("`{name}` returned no value"));
+            }
+            "__thaw_atomics" | "__thaw_atomics_big" => {
+                let record = self.compile_bytes_record(&args[0])?;
+                let mut call_args = vec![record.into()];
+                for argument in &args[1..] {
+                    call_args.push(self.compile_expr(argument)?.into());
+                }
+                return self
+                    .builder
+                    .build_call(
+                        self.module.get_function(if name == "__thaw_atomics_big" { "thaw_atomics_big" } else { "thaw_atomics" }).unwrap(),
+                        &call_args,
+                        "atomics",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "`__thaw_atomics` returned no value".to_string());
+            }
+            "__thaw_typed_get_big" | "__thaw_typed_set_big" => {
+                let record = self.compile_bytes_record(&args[0])?;
+                let mut call_args = vec![record.into()];
+                for argument in &args[1..] {
+                    call_args.push(self.compile_expr(argument)?.into());
+                }
+                let runtime = if name == "__thaw_typed_get_big" { "thaw_typed_get_big" } else { "thaw_typed_set_big" };
+                return self
+                    .builder
+                    .build_call(self.module.get_function(runtime).unwrap(), &call_args, "typed_big_access")
                     .map_err(|error| error.to_string())?
                     .try_as_basic_value()
                     .basic()

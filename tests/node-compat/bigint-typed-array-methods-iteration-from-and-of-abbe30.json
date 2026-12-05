@@ -1,0 +1,5 @@
+{
+  "name": "BigInt typed array methods iteration from and of",
+  "expect": "matched",
+  "source": "function main(): void {\n  const a = BigInt64Array.from([5n, -3n, 9223372036854775807n, 0n]);\n  const b = BigInt64Array.of(1n, 2n, 3n);\n  console.log(a.length, a.join(\",\"), b.join(\",\"));\n  a.sort();\n  console.log(a.join(\",\"));\n  a.reverse();\n  console.log(a[0], a[3]);\n  let t = 0n;\n  for (const x of b) t += x * 2n;\n  console.log(t);\n  const m = b.map((x: bigint) => x * 3n);\n  console.log(m.join(\",\"), m.length);\n  a.fill(7n, 1, 3);\n  console.log(a.join(\",\"));\n  const s = a.slice(1, 3);\n  const q = a.subarray(2);\n  q[0] = 42n;\n  console.log(s.join(\",\"), q.join(\",\"), a[2]);\n  b.set([10n, 20n], 1);\n  console.log(b.join(\",\"), b.reduce((p: bigint, x: bigint) => p + x, 0n));\n  const u = new BigUint64Array(2);\n  u[0] = 18446744073709551615n;\n  u.sort();\n  console.log(u.join(\",\"));\n}\n"
+}

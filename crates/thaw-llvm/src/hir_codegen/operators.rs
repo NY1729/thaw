@@ -255,6 +255,7 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "__thaw_json_array_assign"
                         | "__thaw_json_clone"
                         | "__thaw_json_from_bytes"
+                        | "__thaw_json_from_typed"
                         | "__thaw_json_get_mut"
                         | "__thaw_json_index_get_mut"
                         | "__thaw_json_get_prototype"
@@ -315,11 +316,15 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "__thaw_bytes_from_buffer_like"
                         | "__thaw_typed_alloc"
                         | "__thaw_typed_view"
+                        | "__thaw_json_as_typed"
                         | "__thaw_typed_to_array"
                         | "__thaw_typed_from_array"
                         | "__thaw_typed_subarray"
                         | "__thaw_typed_slice" => {
-                            return Some(HirType::Array(Box::new(HirType::F64)))
+                            // A BigInt typed array's slots are bigint handles.
+                            let big = name.starts_with("__thaw_typed_")
+                                && matches!(arguments.get(1), Some(HirExpr::Lit(HirLit::F64(code))) if (9.0..=10.0).contains(code));
+                            return Some(HirType::Array(Box::new(if big { HirType::BigInt } else { HirType::F64 })));
                         }
                         "__thaw_bytes_widen_list" | "__thaw_bytes_narrow_list" => {
                             return Some(HirType::Array(Box::new(HirType::Array(Box::new(HirType::F64)))))
@@ -400,6 +405,9 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "__thaw_i64_from_string"
                         | "__thaw_i64_as_int_n"
                         | "__thaw_i64_as_uint_n"
+                        | "__thaw_typed_get_big"
+                        | "__thaw_typed_set_big"
+                        | "__thaw_atomics_big"
                         | "__thaw_bytes_read_i64" => return Some(HirType::BigInt),
                         "__thaw_any_array_flat" => {
                             return Some(HirType::Array(Box::new(HirType::Json)))
