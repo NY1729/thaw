@@ -3,7 +3,7 @@
 use crate::*;
 
 /// A hashable stand-in for a value under SameValueZero (`NaN` equals `NaN`, `-0` equals `+0`).
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq)]
 enum HKey {
     Undefined,
     Null,
@@ -12,6 +12,34 @@ enum HKey {
     Str(JsStr),
     Big(Rc<num_bigint::BigInt>),
     Object(usize),
+}
+
+impl std::hash::Hash for HKey {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        match self {
+            HKey::Undefined => h.write_u8(0),
+            HKey::Null => h.write_u8(1),
+            HKey::Bool(b) => h.write_u8(2 + *b as u8),
+            // The bits of a small integer (`5.0` is 0x4014...) differ only in their top bits, and the table index
+            // is the low bits of an Fx hash: fold the top down or every small integer lands in one probe chain.
+            HKey::Number(n) => {
+                h.write_u8(4);
+                h.write_u64(n ^ (n >> 32));
+            }
+            HKey::Str(s) => {
+                h.write_u8(5);
+                s.hash(h);
+            }
+            HKey::Big(b) => {
+                h.write_u8(6);
+                b.hash(h);
+            }
+            HKey::Object(p) => {
+                h.write_u8(7);
+                h.write_usize(*p >> 4);
+            }
+        }
+    }
 }
 
 fn hkey(v: &Value) -> HKey {
@@ -1152,11 +1180,13 @@ mod tests {
         for i in 0..1000 {
             let mut h = FxHasher::default();
             HKey::Number((i as f64).to_bits()).hash(&mut h);
-            low.insert(h.finish() & 0xFFFF);
+            low.insert(h.finish() & 0xFF);
         }
+        // the table index is the low bits (a 128-bucket table uses 7): a hash whose low byte is nearly constant puts
+        // every small integer in one probe chain
         assert!(
-            low.len() > 900,
-            "only {} distinct low-16-bit hashes",
+            low.len() > 200,
+            "only {} distinct low-byte hashes",
             low.len()
         );
     }
