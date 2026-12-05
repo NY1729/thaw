@@ -116,6 +116,17 @@ pub extern "C" fn thaw_shared_release(id: f64) -> f64 {
     f64::from(u8::from(shared_release(id as u64)))
 }
 
+/// A thaw-js `ArrayBuffer` aliasing a shared store crosses to another thread by id: the id of the block starting at
+/// `ptr` with one more reference taken, 0 when `ptr` is not a shared store.
+#[no_mangle]
+pub extern "C" fn thaw_sab_share_ptr(ptr: *const u8) -> f64 {
+    let found = shared_table().lock().expect("shared table lock").iter().find(|(_, block)| block.ptr as *const u8 == ptr).map(|(id, _)| *id);
+    match found {
+        Some(id) if shared_retain(id) => id as f64,
+        _ => 0.0,
+    }
+}
+
 /// The first byte of the store (stable for its lifetime); null for an unknown id.
 #[no_mangle]
 pub extern "C" fn thaw_shared_ptr(id: f64) -> *mut u8 {

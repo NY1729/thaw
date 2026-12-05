@@ -1270,6 +1270,7 @@ unsafe extern "C" {
     fn thaw_bytes_alloc(size: f64) -> *mut u8;
     fn thaw_arraybuffer_alloc(size: f64) -> *mut u8;
     fn thaw_sab_share(buffer: *const u8) -> f64;
+    fn thaw_sab_share_ptr(ptr: *const u8) -> f64;
     fn thaw_sab_from_id(id: f64) -> *mut u8;
     fn thaw_bytes_as_u8(buffer: *mut u8) -> *mut u8;
     fn thaw_bytes_from_external(
@@ -1473,6 +1474,12 @@ fn write_bytes_node(bytes: &Rc<BytesRef>, out: &mut Vec<u8>) {
         }
     };
     let pin = pin_bytes(bytes);
+    // A SharedArrayBuffer's store is shared by id when thaw-js copies the value into a message (`"sh"`: the share function).
+    let share = if !whole.is_null() && unsafe { thaw_bytes_console_info(whole, 7.0) } != 0.0 {
+        thaw_sab_share_ptr as unsafe extern "C" fn(*const u8) -> f64 as usize
+    } else {
+        0
+    };
     // A native typed array is `k` 16 + its element kind, with `l` counting elements.
     let kind = if bytes.typed != 0 {
         16 + bytes.typed
@@ -1481,7 +1488,7 @@ fn write_bytes_node(bytes: &Rc<BytesRef>, out: &mut Vec<u8>) {
     };
     out.extend_from_slice(
         format!(
-            "{{\"x\":{{\"p\":{},\"sl\":{store_len},\"o\":{offset},\"l\":{length},\"k\":{kind},\"pin\":{pin},\"u\":{}}}}}",
+            "{{\"x\":{{\"p\":{},\"sl\":{store_len},\"o\":{offset},\"l\":{length},\"k\":{kind},\"pin\":{pin},\"u\":{},\"sh\":{share}}}}}",
             store as usize,
             thaw_bytes_unpin as extern "C" fn(u64) as usize
         )

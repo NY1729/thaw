@@ -268,7 +268,7 @@ fn shared_buffer_uses_ok(name: &str, stmts: &[Stmt]) -> bool {
         // `new Worker(file, { workerData: { sab } })` / `port.postMessage({ sab })`: the buffer crosses to another
         // thread by reference (the codec shares its refcounted store), so it stays native.
         fn visit_new_expr(&mut self, construction: &swc_ecma_ast::NewExpr) {
-            if matches!(construction.callee.as_ref(), Expr::Ident(class) if class.sym == "Worker") {
+            if matches!(construction.callee.as_ref(), Expr::Ident(class) if class.sym == "Worker" || class.sym.ends_with("_Worker")) {
                 if let Some([file, options]) = construction.args.as_deref() {
                     file.visit_with(self);
                     if let Expr::Object(options) = options.expr.as_ref() {
