@@ -179,27 +179,42 @@ pub(crate) fn active_for(owner: usize) -> bool {
         || DONE.with(|d| d.borrow().values().any(|(o, _)| *o == owner))
 }
 
+/// A host input: a typed array (bytes, answered as an `ArrayBuffer`) or the legacy hex string (answered as hex).
+fn bytes_in(it: &mut Interp, v: &Value) -> (Vec<u8>, bool) {
+    match Interp::typed_of(v) {
+        Some(buf) => (buf.window(), true),
+        None => (hex_decode(&it.to_str(v)), false),
+    }
+}
+
+fn bytes_out(it: &Interp, bytes: Vec<u8>, binary: bool) -> Value {
+    if binary {
+        it.array_buffer_from_vec(bytes)
+    } else {
+        Value::str(&hex_encode(&bytes))
+    }
+}
+
 pub(crate) fn install(it: &mut Interp) {
     let g = it.global.clone();
     let f = it.native(|it, _, a| {
-        let (op, format, value) = (
+        let (op, format) = (
             it.to_str(&arg(a, 0)).to_string(),
             it.to_str(&arg(a, 1)).to_string(),
-            it.to_str(&arg(a, 2)).to_string(),
         );
+        let (input, binary) = bytes_in(it, &arg(a, 2));
         let options = ZlibOptions::parse(&if matches!(arg(a, 3), Value::Undefined) {
             String::new()
         } else {
             it.to_str(&arg(a, 3)).to_string()
         });
-        let input = hex_decode(&value);
         let r = if op == "compress" {
             compress_bytes_with(&format, &input, &options)
         } else {
             decompress_bytes_with(&format, &input, &options)
         };
         match r {
-            Ok(b) => Ok(Value::str(&hex_encode(&b))),
+            Ok(b) => Ok(bytes_out(it, b, binary)),
             Err(e) => it.throw_error("Error", &e.to_string()),
         }
     });
@@ -226,7 +241,7 @@ pub(crate) fn install(it: &mut Interp) {
     g.declare("__thaw_zlib_stream_create", f, true);
     let f = it.native(|it, _, a| {
         let h = it.num(&arg(a, 0)) as u32;
-        let input = hex_decode(&it.to_str(&arg(a, 1)));
+        let (input, binary) = bytes_in(it, &arg(a, 1));
         let finish = arg(a, 2).truthy();
         let r = STREAMS.with(|m| {
             let mut m = m.borrow_mut();
@@ -238,7 +253,7 @@ pub(crate) fn install(it: &mut Interp) {
         });
         match r {
             None => it.throw_error("Error", "unknown stream handle"),
-            Some(Ok(b)) => Ok(Value::str(&hex_encode(&b))),
+            Some(Ok(b)) => Ok(bytes_out(it, b, binary)),
             Some(Err(e)) => it.throw_error("Error", &e.to_string()),
         }
     });
@@ -254,7 +269,7 @@ pub(crate) fn install(it: &mut Interp) {
     {
         let f = it.native(|it, _, a| {
             let h = it.num(&arg(a, 0)) as u32;
-            let input = hex_decode(&it.to_str(&arg(a, 1)));
+            let (input, binary) = bytes_in(it, &arg(a, 1));
             let directive = it.num(&arg(a, 2)) as u32;
             let r = STREAMS.with(|m| {
                 let mut m = m.borrow_mut();
@@ -266,7 +281,7 @@ pub(crate) fn install(it: &mut Interp) {
             });
             match r {
                 None => it.throw_error("Error", "unknown stream handle"),
-                Some(Ok(b)) => Ok(Value::str(&hex_encode(&b))),
+                Some(Ok(b)) => Ok(bytes_out(it, b, binary)),
                 Some(Err(e)) => it.throw_error("Error", &e.to_string()),
             }
         });
