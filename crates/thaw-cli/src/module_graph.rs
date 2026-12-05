@@ -13,6 +13,8 @@ use thaw_parser::ast::{
 pub(crate) struct NativeWorkerGraph {
     pub shim_path: PathBuf,
     pub sources: HashMap<PathBuf, String>,
+    /// Separate worker files, entry id = index + 1.
+    pub worker_files: Vec<PathBuf>,
 }
 
 thread_local! {
@@ -3539,6 +3541,25 @@ pub(crate) fn bundle_with_named_source_transform(
                 getters.join(",")
             ),
             thaw_parser::common::FileName::Custom("generated external namespace object.ts".into()),
+        )?
+        .0;
+        bundled_items.extend(generated.body);
+    }
+
+    // `__thawWorkerBoot(id)`: a worker thread of a separate worker file initialises that file's module.
+    if let Some(plan) = native_workers().filter(|plan| !plan.worker_files.is_empty()) {
+        let mut boot = String::from("function __thawWorkerBoot(id: number): void {\n");
+        for (position, file) in plan.worker_files.iter().enumerate() {
+            let index = modules
+                .iter()
+                .position(|module| module.path == *file)
+                .ok_or_else(|| format!("worker file `{}` is not part of the module graph", file.display()))?;
+            boot.push_str(&format!("  if (id === {}) {{ __thaw_lazy_module_{index}(); }}\n", position + 1));
+        }
+        boot.push_str("}\n");
+        let generated = thaw_parser::parse_typescript_with_shared_source_map_named(
+            &boot,
+            thaw_parser::common::FileName::Custom("generated worker boot.ts".into()),
         )?
         .0;
         bundled_items.extend(generated.body);

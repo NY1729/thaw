@@ -699,3 +699,7 @@ pub extern "C" fn thaw_worker_event_text() -> *const c_char {
 pub extern "C" fn thaw_worker_event_code() -> f64 {
     POLLED_EVENT.with(|slot| f64::from(slot.borrow().1))
 }
+
+/// Marker the shim declares when the program interrupts worker code (compiled code polls the stop byte); never called.
+#[no_mangle]
+pub extern "C" fn thaw_worker_stop_polls() {}

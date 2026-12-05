@@ -732,6 +732,9 @@ fn build_with_thaw_js_routing_inner(
     );
     // A native `worker_threads` build that fails is retried once on thaw-js workers.
     if result.is_err() && crate::native_workers::retry_without_native() {
+        if std::env::var_os("THAW_NATIVE_WORKERS_DEBUG").is_some() {
+            eprintln!("native worker_threads build failed, retrying on thaw-js: {:?}", result.as_ref().err());
+        }
         result = build_with_native_mode_routed(
             input, output, extra_links, bridge_dts, ffi_metadata, registry_dir, use_packages,
             static_link, assets, embed_native_addons, install_missing, icu4c, shared_rt, lib_mode,
