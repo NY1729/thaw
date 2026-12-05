@@ -410,12 +410,8 @@ const CASES: &[(&str, Option<FallbackReason>, &str)] = &[
     ),
     // generators and async
     ("function* f(a) { yield a }", Some(R::Generator), "a:slot"),
-    (
-        "async function f(a) { return await a }",
-        Some(R::Async),
-        "a:slot",
-    ),
-    ("var f = async (a) => a", Some(R::Async), "a:slot"),
+    ("async function f(a) { return await a }", None, "a:slot"),
+    ("var f = async (a) => a", None, "a:slot"),
     (
         "function f(a) { outer: for (;;) { inner: for (;;) { break outer } } return a }",
         Some(R::Labels),

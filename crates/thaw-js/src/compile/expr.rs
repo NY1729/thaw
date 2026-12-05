@@ -123,6 +123,14 @@ pub(crate) fn compile(g: &mut Gen, e: &a::Expr) -> CG<Ex> {
                 bx(it.arrow_value(&f, &fr.scope))
             }))
         }
+        // the call runs on a coroutine (`call_async`), so the suspension is a plain call from compiled code
+        a::Expr::Await(a) => {
+            let arg = compile(g, &a.arg)?;
+            Ok(mk_ex(move |it, f| {
+                let v = arg(it, f)?;
+                bx(it.await_value(v))
+            }))
+        }
         _ => reject(),
     }
 }
