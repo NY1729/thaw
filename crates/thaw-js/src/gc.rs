@@ -115,7 +115,7 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
     // is a plain cycle.
     if let Some(t) = weak.as_ref() {
         for (_, v) in t.iter() {
-            value_edge(&mut buf, v);
+            value_edge(f, v);
         }
     }
     // Every variant is named (no `_ =>`): a new `Kind` must be classified here.
