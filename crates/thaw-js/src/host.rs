@@ -2611,6 +2611,20 @@ fn graph_node(
             if number("sh") != 0.0 {
                 crate::typed::SAB_SHARE.with(|slot| slot.set(number("sh") as usize));
             }
+            // A shared store (`sh`: the program's share function) becomes a real SharedArrayBuffer (atomic `Atomics`).
+            if number("sh") != 0.0 && matches!(kind, 1 | 0 | 3 | 16..) && ptr as usize % 8 == 0 {
+                let view = match kind {
+                    1 => None,
+                    16.. => typed.map(|ty| (ty, off, len)),
+                    _ => Some((crate::typed::Ty::U8, off, len)),
+                };
+                if kind == 1 || view.is_some() {
+                    // SAFETY: the program's shared store is valid for `store_len` bytes until `unpin(pin)`.
+                    let shared = unsafe { it.shared_external(ptr, store_len, view, unpin, pin) };
+                    cx.memo[index] = Some(shared.clone());
+                    return Ok(shared);
+                }
+            }
             let release: Box<dyn FnOnce()> = Box::new(move || {
                 if unpin != 0 {
                     // SAFETY: the same process wrote the address of an `extern "C" fn(u64)`.

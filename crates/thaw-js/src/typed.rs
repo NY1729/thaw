@@ -201,6 +201,9 @@ pub(crate) struct SabBlock {
     len: AtomicUsize,
     /// `maxByteLength` of a growable SharedArrayBuffer; None when fixed.
     max: Option<usize>,
+    /// A block over a compiled program's refcounted shared store: the address of its `thaw_bytes_unpin` and the pin id.
+    /// The memory is not this block's to free; dropping the block unpins instead.
+    external: Option<(usize, u64)>,
 }
 
 // SAFETY: raw memory that every holder reaches only through its store, under the invariants above.
@@ -209,6 +212,14 @@ unsafe impl Sync for SabBlock {}
 
 impl Drop for SabBlock {
     fn drop(&mut self) {
+        if let Some((unpin, pin)) = self.external {
+            if unpin != 0 {
+                // SAFETY: the same process wrote the address of an `extern "C" fn(u64)`.
+                let unpin: extern "C" fn(u64) = unsafe { std::mem::transmute(unpin) };
+                unpin(pin);
+            }
+            return;
+        }
         // SAFETY: `ptr` and `words` are the `Box::into_raw` of `new_sab_block`, and the Vec aliases were forgotten
         // (invariant 1), so this is the only free.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.words)) });
@@ -238,6 +249,26 @@ pub(crate) fn new_sab_block_max(len: usize, max: Option<usize>) -> Arc<SabBlock>
         cap,
         len: AtomicUsize::new(len),
         max,
+        external: None,
+    })
+}
+
+/// A fixed-length SharedArrayBuffer block over the program's shared store at `ptr` (`len` bytes, 8-aligned).
+///
+/// SAFETY (the caller): `ptr` stays valid until `unpin(pin)` runs (when the last holder of the block drops).
+pub(crate) unsafe fn new_sab_block_external(
+    ptr: *mut u8,
+    len: usize,
+    unpin: usize,
+    pin: u64,
+) -> Arc<SabBlock> {
+    Arc::new(SabBlock {
+        ptr: ptr.cast(),
+        words: len.div_ceil(8),
+        cap: len,
+        len: AtomicUsize::new(len),
+        max: None,
+        external: Some((unpin, pin)),
     })
 }
 
@@ -316,6 +347,9 @@ thread_local! {
 impl Store {
     /// The first byte of a store aliasing memory another owner holds.
     pub(crate) fn external_ptr(&self) -> Option<*const u8> {
+        if let Some(block) = self.sab.as_ref().filter(|block| block.external.is_some()) {
+            return Some(block.ptr as *const u8);
+        }
         self.external
             .borrow()
             .is_some()
@@ -1107,6 +1141,27 @@ impl Interp {
         let data: Bytes = unsafe { new_external_bytes(ptr, store_len, release) };
         let abuf = self.new_array_buffer(data.clone());
         self.new_typed(ty, abuf, data, off, len, false)
+    }
+
+    /// A SharedArrayBuffer (or a typed view over it, `ty` Some) over the program's shared store at `ptr`.
+    ///
+    /// # Safety
+    ///
+    /// As `new_sab_block_external`; `off + len * ty.size() <= store_len` for a view.
+    pub(crate) unsafe fn shared_external(
+        &self,
+        ptr: *mut u8,
+        store_len: usize,
+        view: Option<(Ty, usize, usize)>,
+        unpin: usize,
+        pin: u64,
+    ) -> Value {
+        let data = sab_store(unsafe { new_sab_block_external(ptr, store_len, unpin, pin) });
+        let abuf = self.new_shared_buffer(data.clone());
+        match view {
+            Some((ty, off, len)) => self.new_typed(ty, abuf, data, off, len, false),
+            None => Value::Object(abuf),
+        }
     }
 
     /// A `Uint8Array` over a copy of `bytes`.
