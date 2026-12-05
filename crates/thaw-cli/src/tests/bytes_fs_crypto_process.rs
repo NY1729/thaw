@@ -936,12 +936,13 @@ fn native_worker_threads_run_a_separate_worker_file_in_every_static_spec_form() 
 parentPort!.postMessage({ doubled: workerData.n * 2 });
 "#;
     for (name, spec) in [
-        ("string", r#""./w.ts""#),
+        ("file_url", r#"fileURLToPath(new URL("./w.ts", import.meta.url))"#),
         ("url", r#"new URL("./w.ts", import.meta.url)"#),
         ("join", r#"path.join(import.meta.dirname, "w.ts")"#),
     ] {
         let main = format!(
             r#"import {{ Worker }} from "node:worker_threads";
+import {{ fileURLToPath }} from "node:url";
 import path from "node:path";
 const worker = new Worker({spec}, {{ workerData: {{ n: 21 }} }});
 worker.on("message", (message: {{ doubled: number }}) => {{ console.log("got", message.doubled); }});

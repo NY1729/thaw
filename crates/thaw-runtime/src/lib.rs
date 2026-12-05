@@ -1102,6 +1102,8 @@ include!("runtime/http.rs");
 include!("runtime/timers.rs");
 #[cfg(unix)]
 include!("runtime/workers.rs");
+#[cfg(unix)]
+include!("runtime/shared_store.rs");
 
 /// Drains all continuations which are ready now and returns how many ran.
 /// Callbacks may enqueue more work; that work is included in the same drain.

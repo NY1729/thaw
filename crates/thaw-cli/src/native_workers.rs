@@ -889,7 +889,7 @@ impl UseScan<'_> {
         Some((expr.span().lo, expr.span().hi, id))
     }
 
-    /// A statically known worker file: `"./w.js"`, `new URL("./w.js", import.meta.url)`,
+    /// A statically known worker file: an absolute path string, `new URL("./w.js", import.meta.url)`,
     /// `path.join(__dirname, "w.js")` / `path.resolve(...)` (also `import.meta.dirname`), resolved against this module.
     fn literal_file(&self, expr: &Expr) -> Option<PathBuf> {
         let dir = self.path.parent()?;
@@ -901,10 +901,12 @@ impl UseScan<'_> {
                 .flatten()
         };
         match expr {
+            // A plain relative string is resolved against the current directory by Node, not against this file: stays on
+            // thaw-js. An absolute path is the same everywhere.
             Expr::Lit(thaw_parser::ast::Lit::Str(text)) => {
-                let text = text.value.as_str()?;
-                (text.starts_with("./") || text.starts_with("../"))
-                    .then(|| resolve(text))
+                let path = Path::new(text.value.as_str()?);
+                (path.is_absolute() && path.is_file())
+                    .then(|| path.canonicalize().ok())
                     .flatten()
             }
             Expr::New(construction) => {
@@ -930,6 +932,17 @@ impl UseScan<'_> {
                 let Callee::Expr(callee) = &call.callee else {
                     return None;
                 };
+                if matches!(callee.as_ref(), Expr::Ident(name) if name.sym == *"fileURLToPath") {
+                    return match call.args.as_slice() {
+                        [argument]
+                            if argument.spread.is_none()
+                                && matches!(argument.expr.as_ref(), Expr::New(_)) =>
+                        {
+                            self.literal_file(&argument.expr)
+                        }
+                        _ => None,
+                    };
+                }
                 let joins = match callee.as_ref() {
                     Expr::Member(member) => {
                         matches!(member.obj.as_ref(), Expr::Ident(name) if name.sym == *"path")
@@ -974,5 +987,45 @@ fn is_this_file(expr: &Expr) -> bool {
         }
         Expr::Ident(name) => name.sym == *"__filename",
         other => is_import_meta(other, "filename"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(name: &str, main: &str) -> bool {
+        let dir =
+            std::env::temp_dir().join(format!("thaw-native-workers-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("w.ts"),
+            "import { parentPort } from \"node:worker_threads\";\nparentPort!.postMessage(1);\n",
+        )
+        .unwrap();
+        let main = main.replace("ABSOLUTE", &dir.join("w.ts").display().to_string());
+        std::fs::write(dir.join("main.ts"), &main).unwrap();
+        let native = install(&dir.join("main.ts"), &main).is_some();
+        module_graph::set_native_workers(None);
+        reset();
+        let _ = std::fs::remove_dir_all(dir);
+        native
+    }
+
+    #[test]
+    fn static_worker_specs_stay_native_except_cwd_relative_strings() {
+        let head = "import { Worker } from \"node:worker_threads\";\nimport { fileURLToPath } from \"node:url\";\nimport path from \"node:path\";\n";
+        for (spec, native) in [
+            ("new URL(\"./w.ts\", import.meta.url)", true),
+            ("fileURLToPath(new URL(\"./w.ts\", import.meta.url))", true),
+            ("path.join(import.meta.dirname, \"w.ts\")", true),
+            ("\"ABSOLUTE\"", true),
+            // Node resolves these against the current directory, not the importing file
+            ("\"./w.ts\"", false),
+            ("\"w.ts\"", false),
+        ] {
+            let main = format!("{head}new Worker({spec});\n");
+            assert_eq!(plan("specs", &main), native, "{spec}");
+        }
     }
 }
