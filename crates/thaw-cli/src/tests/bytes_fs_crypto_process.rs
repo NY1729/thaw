@@ -752,3 +752,29 @@ fn native_bigint_typed_arrays_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "5n -9223372036854775808n -9223372036854775808n undefined 3 24\n18446744073709551615n 18446744073709551615n 16\n3n\n16n 30n\n1 1 2\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_float16_typed_arrays_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_float16_typed_arrays-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = new Float16Array(8);
+  a[0] = 1.5; a[1] = 65504; a[2] = 65519.99; a[3] = 65520; a[4] = 1e-8; a[5] = 5.960464477539063e-8; a[6] = 0.1; a[7] = -0;
+  console.log(a[0], a[1], a[2], a[3], a[4], a[5], a[6], 1 / a[7], a.length, a.byteLength);
+  const b = Float16Array.from([2049, 2051, 0.30000001192092896, NaN, -Infinity, 6.103515625e-5, 6.097555160522461e-5]);
+  console.log(b.join(","));
+  const c = new Float16Array(new ArrayBuffer(8), 2, 2);
+  c[1] = 3.140625;
+  console.log(c.byteOffset, c.length, c[1]);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 with --js-float16array running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "1.5 65504 65504 Infinity 0 5.960464477539063e-8 0.0999755859375 -Infinity 8 16\n2048,2052,0.300048828125,NaN,-Infinity,0.00006103515625,0.00006097555160522461\n2 2 3.140625\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
