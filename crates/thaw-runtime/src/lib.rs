@@ -364,8 +364,6 @@ struct FdWatcher {
     interests: u8,
     callback: FdWatcherFn,
     context: *mut u8,
-    /// An unref'd watcher is still polled and dispatched but does not keep the event loop alive.
-    unref: bool,
     _root: thaw_arena::ArenaRoot,
 }
 
@@ -575,7 +573,6 @@ fn watch_fd(
     FD_WATCHERS.with(|watchers| {
         watchers.borrow_mut().push(FdWatcher {
             id,
-            unref: false,
             fd,
             interests,
             callback,

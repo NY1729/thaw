@@ -5960,7 +5960,7 @@ mod worker_tests {
     fn a_polled_worker_started_from_the_registered_entry_exchanges_messages_and_exits_with_its_status(
     ) {
         thaw_worker_register_entry(polling_entry);
-        let handle = thaw_worker_spawn_self(c"{}".as_ptr()) as u64;
+        let handle = thaw_worker_spawn_entry(0.0, c"{}".as_ptr()) as u64;
         assert_ne!(handle, 0);
         thaw_worker_post(handle as f64, c"ping".as_ptr());
         let mut seen = Vec::new();

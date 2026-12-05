@@ -20,16 +20,23 @@
 //! `x` is `fileURLToPath(import.meta.url)`, `import.meta.filename` or `__filename` and `opts` is absent or an object
 //! literal with just `workerData`; the `Worker` name used nowhere else (no subclass, no passing around).
 
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
 use swc_ecma_visit::{Visit, VisitWith};
+use thaw_parser::common::Spanned;
 use thaw_parser::ast::{
     Callee, Expr, ImportSpecifier, Module, ModuleDecl, ModuleItem, NewExpr, PropOrSpread,
 };
 
-const PRELUDE: &str = r#"
+use crate::module_graph::{self, NativeWorkerGraph};
+
+const SHIM: &str = r#"
 declare function thaw_worker_is_main(): number;
 declare function thaw_worker_thread_id(): number;
 declare function thaw_worker_data(): string;
-declare function thaw_worker_spawn_self(data: string): number;
+declare function thaw_worker_spawn_entry(entry: number, data: string): number;
 declare function thaw_worker_post(handle: number, message: string): number;
 declare function thaw_worker_poll(handle: number): number;
 declare function thaw_worker_event_text(): string;
@@ -43,9 +50,9 @@ declare function thaw_worker_set_next_limit(megabytes: number): void;
 declare function __thaw_worker_encode_ts(value: any): string;
 declare function __thaw_worker_decode_ts(text: string): any;
 
-const isMainThread: boolean = thaw_worker_is_main() === 1;
-const threadId: number = thaw_worker_thread_id();
-const workerData: any = isMainThread || thaw_worker_data() === "" ? undefined : __thaw_worker_decode_ts(thaw_worker_data());
+export const isMainThread: boolean = thaw_worker_is_main() === 1;
+export const threadId: number = thaw_worker_thread_id();
+export const workerData: any = isMainThread || thaw_worker_data() === "" ? undefined : __thaw_worker_decode_ts(thaw_worker_data());
 
 // The port's listeners live outside the class: a nullable class instance with a callback-array field is not lowered natively.
 const __thawPortListeners: Array<(value: any) => void> = [];
@@ -100,15 +107,19 @@ class __ThawParentPort {
   }
 }
 
-function __thawProcessExit(code?: number): void {
+// In a worker `process.exit` raises the stop request and throws the stop sentinel: nothing after it runs (no `catch` takes it).
+export function __thawProcessExit(code?: number): void {
   if (isMainThread) process.exit(code);
-  else thaw_worker_exit(code === undefined ? 0 : code);
+  else {
+    thaw_worker_exit(code === undefined ? 0 : code);
+    throw new Error("worker stopped");
+  }
 }
 
 // Always an object: the null tests of the source were rewritten to `isMainThread` tests (see `UseScan`).
-const parentPort: __ThawParentPort = new __ThawParentPort();
+export const parentPort: __ThawParentPort = new __ThawParentPort();
 
-class Worker {
+export class Worker {
   threadId: number = 0;
   private handle: number = 0;
   private messageListeners: Array<(value: any) => void> = [];
@@ -118,12 +129,12 @@ class Worker {
   private finished: boolean = false;
   private exitCode: number = 0;
   private terminators: Array<() => void> = [];
-  constructor(filename: string, options?: { workerData?: any; resourceLimits?: { maxOldGenerationSizeMb?: number } }) {
+  constructor(entry: number, options?: { workerData?: any; resourceLimits?: { maxOldGenerationSizeMb?: number } }) {
     if (options !== undefined && options.resourceLimits !== undefined && options.resourceLimits.maxOldGenerationSizeMb !== undefined) {
       thaw_worker_set_next_limit(options.resourceLimits.maxOldGenerationSizeMb);
     }
     const data = options === undefined || options.workerData === undefined ? "" : __thaw_worker_encode_ts(options.workerData);
-    this.handle = thaw_worker_spawn_self(data);
+    this.handle = thaw_worker_spawn_entry(entry, data);
     const worker: Worker = this;
     thaw_worker_watch(this.handle, (): void => worker.pump(), 1);
   }
@@ -193,59 +204,180 @@ const ALLOWED_IMPORTS: &[&str] = &[
     "threadId",
 ];
 
-/// The entry's source with an eligible `node:worker_threads` import replaced by the native prelude; any other source is
-/// returned unchanged.
-pub(crate) fn native_worker_source(source: &str) -> String {
-    if !source.contains("worker_threads") {
-        return source.to_string();
+thread_local! {
+    /// 0: normal; 1: the build in progress installed a native plan; 2: native workers are disabled (the retry on thaw-js).
+    static STATE: Cell<u8> = const { Cell::new(0) };
+}
+
+/// Clears the installed plan when the build ends.
+pub(crate) struct PlanGuard;
+
+impl Drop for PlanGuard {
+    fn drop(&mut self) {
+        module_graph::set_native_workers(None);
     }
-    let Ok((module, map)) = thaw_parser::parse_typescript_with_source_map(source) else {
-        return source.to_string();
-    };
-    let Some((index, worker_local)) = eligible_import(&module) else {
-        return source.to_string();
+}
+
+/// Whether the build that just ended ran with a native plan (and so is worth retrying on thaw-js when it failed).
+/// Disables the plan for the next build on this thread.
+pub(crate) fn retry_without_native() -> bool {
+    STATE.with(|state| {
+        let installed = state.get() == 1;
+        state.set(if installed { 2 } else { 0 });
+        installed
+    })
+}
+
+/// The build is done (success or final failure): later builds on this thread plan again.
+pub(crate) fn reset() {
+    STATE.with(|state| state.set(0));
+}
+
+/// Plans native workers for a build rooted at `entry`: every module of the graph (and of every worker file) that imports
+/// `node:worker_threads` must use only the supported shapes, otherwise the whole program stays on thaw-js. On success the
+/// shim module is installed for the graph and the entry's rewritten source is returned.
+pub(crate) fn install(entry: &Path, entry_source: &str) -> Option<(String, PlanGuard)> {
+    module_graph::set_native_workers(None);
+    if STATE.with(Cell::get) == 2 || !cfg!(target_os = "linux") || !entry_source.contains("worker_threads") {
+        return None;
+    }
+    let entry = entry.canonicalize().ok()?;
+    let entry_dir = entry.parent()?.to_path_buf();
+    let mut worker_files: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut sources: HashMap<PathBuf, String> = HashMap::new();
+    let mut roots = vec![entry.clone()];
+    let mut next_root = 0;
+    let mut any = false;
+    let mut interrupts = false;
+    while next_root < roots.len() {
+        let root = roots[next_root].clone();
+        next_root += 1;
+        let graph = module_graph::graph_module_sources(&root, (root == entry).then_some(entry_source)).ok()?;
+        for (path, _) in graph {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let raw = if path == entry { entry_source.to_string() } else { std::fs::read_to_string(&path).ok()? };
+            if !raw.contains("worker_threads") {
+                continue;
+            }
+            let (edited, spawned) = rewrite_module(&raw, &path, &entry, &mut worker_files)?;
+            any |= spawned.imports;
+            interrupts |= spawned.interrupts;
+            sources.insert(path, edited);
+            for file in &worker_files {
+                if !roots.contains(file) {
+                    roots.push(file.clone());
+                }
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    if !worker_files.is_empty() {
+        let mut boot = String::from("\nfunction __thawWorkerBoot(id: number): void {\n");
+        for (index, file) in worker_files.iter().enumerate() {
+            boot.push_str(&format!("  if (id === {}) {{ import({:?}); }}\n", index + 1, relative_specifier(&entry_dir, file)));
+        }
+        boot.push_str("}\n");
+        sources.get_mut(&entry)?.push_str(&boot);
+    }
+    let entry_text = sources.get(&entry)?.clone();
+    let shim_path = entry_dir.join("__thaw_worker_threads_shim.ts");
+    let mut shim = SHIM.to_string();
+    if interrupts {
+        // The program interrupts worker code: loop back-edges and `catch` entries poll the thread's stop byte.
+        shim.push_str("\ndeclare function thaw_worker_stop_polls(): void;\nexport function __thawStopPolls(): void { thaw_worker_stop_polls(); }\n");
+    }
+    sources.insert(shim_path.clone(), shim);
+    module_graph::set_native_workers(Some(NativeWorkerGraph { shim_path, sources }));
+    STATE.with(|state| state.set(1));
+    Some((entry_text, PlanGuard))
+}
+
+/// `./w.js` style specifier of `file` seen from `dir`.
+fn relative_specifier(dir: &Path, file: &Path) -> String {
+    let dir_parts: Vec<_> = dir.components().collect();
+    let file_parts: Vec<_> = file.components().collect();
+    let common = dir_parts.iter().zip(&file_parts).take_while(|(a, b)| a == b).count();
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..dir_parts.len() {
+        parts.push("..".into());
+    }
+    for part in &file_parts[common..] {
+        parts.push(part.as_os_str().to_string_lossy().into_owned());
+    }
+    let joined = parts.join("/");
+    if joined.starts_with("..") { joined } else { format!("./{joined}") }
+}
+
+struct ModuleScan {
+    imports: bool,
+    /// `process.exit`, `terminate()` or `resourceLimits`: code of a worker must be interruptible.
+    interrupts: bool,
+}
+
+/// One module's edited source: null tests of `parentPort`, `process.exit` and the first argument of every
+/// `new Worker(...)` rewritten; `None` when the module uses the import in a shape the native shim does not support.
+/// New worker files are appended to `worker_files` (the id of a file is its index + 1; the entry is 0).
+fn rewrite_module(source: &str, path: &Path, entry: &Path, worker_files: &mut Vec<PathBuf>) -> Option<(String, ModuleScan)> {
+    let (module, map) = thaw_parser::parse_typescript_with_source_map(source).ok()?;
+    let Some((_, worker_local)) = eligible_import(&module) else {
+        // A module that mentions the word without importing the module (a comment, a string) is left alone.
+        let other_form = mentions_import(&module) || source.contains("require(") || source.contains("import(");
+        return if other_form { None } else { Some((source.to_string(), ModuleScan { imports: false, interrupts: false })) };
     };
     let mut scan = UseScan {
         worker: worker_local.as_deref(),
+        path,
+        entry,
+        worker_files,
         total: 0,
         allowed: 0,
         valid: true,
         port_total: 0,
         port_allowed: 0,
+        exits: false,
         edits: Vec::new(),
     };
-    for (position, item) in module.body.iter().enumerate() {
-        if position != index {
-            item.visit_with(&mut scan);
-        }
+    for item in &module.body {
+        item.visit_with(&mut scan);
     }
     if !scan.valid || scan.total != scan.allowed || scan.port_total != scan.port_allowed {
-        return source.to_string();
+        return None;
     }
-    let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = &module.body[index] else {
-        return source.to_string();
-    };
+    let exits = scan.exits;
     let offset = |position| map.lookup_byte_offset(position).pos.0 as usize;
-    let mut edits: Vec<(usize, usize, &str)> = scan
-        .edits
-        .iter()
-        .map(|(lo, hi, text)| (offset(*lo), offset(*hi), *text))
-        .collect();
-    edits.push((offset(import.span.lo), offset(import.span.hi), PRELUDE));
+    let mut edits: Vec<(usize, usize, String)> =
+        scan.edits.iter().map(|(lo, hi, text)| (offset(*lo), offset(*hi), text.clone())).collect();
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut result = source.to_string();
     let mut limit = usize::MAX;
     for (start, end, text) in edits {
         if start >= end || end > result.len() || end > limit {
-            return source.to_string();
+            return None;
         }
-        result.replace_range(start..end, text);
+        result.replace_range(start..end, &text);
         limit = start;
     }
-    result
+    if exits {
+        result.insert_str(0, "import { __thawProcessExit } from \"node:worker_threads\"; ");
+    }
+    let interrupts = exits || source.contains("terminate(") || source.contains("resourceLimits");
+    Some((result, ModuleScan { imports: true, interrupts }))
 }
 
-/// The index of the entry's `node:worker_threads` import and the local name of `Worker`, when the import only names
+/// Whether the module has any import/require of `worker_threads` (so an ineligible shape must reject the program).
+fn mentions_import(module: &Module) -> bool {
+    module.body.iter().any(|item| {
+        matches!(item, ModuleItem::ModuleDecl(ModuleDecl::Import(import))
+            if matches!(import.src.value.as_str(), Some("node:worker_threads" | "worker_threads")))
+    })
+}
+
+/// The index of the module's `node:worker_threads` import and the local name of `Worker`, when the import only names
 /// the supported members under their own names (`Worker` may be renamed).
 fn eligible_import(module: &Module) -> Option<(usize, Option<String>)> {
     let mut found = None;
@@ -276,7 +408,7 @@ fn eligible_import(module: &Module) -> Option<(usize, Option<String>)> {
                 return None;
             }
             if binding.local.sym.as_ref() != imported {
-                // The prelude declares every member under its own name.
+                // The detection below keys on the member's own name.
                 return None;
             }
             if imported == "Worker" {
@@ -290,18 +422,22 @@ fn eligible_import(module: &Module) -> Option<(usize, Option<String>)> {
 
 struct UseScan<'a> {
     worker: Option<&'a str>,
+    path: &'a Path,
+    entry: &'a Path,
+    worker_files: &'a mut Vec<PathBuf>,
     total: usize,
     allowed: usize,
     valid: bool,
+    exits: bool,
     /// Every `parentPort` identifier, and those used as a method/property receiver or in a null test.
     port_total: usize,
     port_allowed: usize,
     /// Null tests of `parentPort` (`parentPort === null`, `!parentPort`, `if (parentPort)`) become `isMainThread` tests:
-    /// the prelude's port always exists, so these are rewritten in the source.
+    /// the shim's port always exists, so these are rewritten in the source.
     edits: Vec<(
         thaw_parser::common::BytePos,
         thaw_parser::common::BytePos,
-        &'static str,
+        String,
     )>,
 }
 
@@ -315,6 +451,9 @@ fn is_nothing(expr: &Expr) -> bool {
 }
 
 impl Visit for UseScan<'_> {
+    // The import itself names the members the shim exports.
+    fn visit_import_decl(&mut self, _import: &thaw_parser::ast::ImportDecl) {}
+
     fn visit_ident(&mut self, ident: &thaw_parser::ast::Ident) {
         if self.worker.is_some_and(|name| ident.sym == *name) {
             self.total += 1;
@@ -355,10 +494,10 @@ impl Visit for UseScan<'_> {
             match binary.op {
                 EqEq | EqEqEq => self
                     .edits
-                    .push((binary.span.lo, binary.span.hi, "isMainThread")),
+                    .push((binary.span.lo, binary.span.hi, "isMainThread".into())),
                 NotEq | NotEqEq => {
                     self.edits
-                        .push((binary.span.lo, binary.span.hi, "(!isMainThread)"))
+                        .push((binary.span.lo, binary.span.hi, "(!isMainThread)".into()))
                 }
                 _ => return binary.visit_children_with(self),
             }
@@ -372,7 +511,7 @@ impl Visit for UseScan<'_> {
     fn visit_unary_expr(&mut self, unary: &thaw_parser::ast::UnaryExpr) {
         if unary.op == thaw_parser::ast::UnaryOp::Bang && is_port(&unary.arg) {
             self.edits
-                .push((unary.span.lo, unary.span.hi, "isMainThread"));
+                .push((unary.span.lo, unary.span.hi, "isMainThread".into()));
             self.port_total += 1;
             self.port_allowed += 1;
             return;
@@ -384,7 +523,7 @@ impl Visit for UseScan<'_> {
         if is_port(&statement.test) {
             if let Expr::Ident(test) = statement.test.as_ref() {
                 self.edits
-                    .push((test.span.lo, test.span.hi, "(!isMainThread)"));
+                    .push((test.span.lo, test.span.hi, "(!isMainThread)".into()));
             }
             self.port_total += 1;
             self.port_allowed += 1;
@@ -404,8 +543,9 @@ impl Visit for UseScan<'_> {
                 if matches!(member.obj.as_ref(), Expr::Ident(name) if name.sym == *"process")
                     && matches!(&member.prop, thaw_parser::ast::MemberProp::Ident(name) if name.sym == *"exit")
                 {
+                    self.exits = true;
                     self.edits
-                        .push((member.span.lo, member.span.hi, "__thawProcessExit"));
+                        .push((member.span.lo, member.span.hi, "__thawProcessExit".into()));
                     for argument in &call.args {
                         argument.visit_with(self);
                     }
@@ -419,58 +559,137 @@ impl Visit for UseScan<'_> {
     fn visit_new_expr(&mut self, construction: &NewExpr) {
         if let (Some(name), Expr::Ident(callee)) = (self.worker, construction.callee.as_ref()) {
             if callee.sym == *name {
-                if self_spawn(construction) {
-                    self.allowed += 1;
-                } else {
-                    self.valid = false;
+                self.total += 1;
+                match self.worker_spawn(construction) {
+                    Some((lo, hi, id)) => {
+                        self.allowed += 1;
+                        self.edits.push((lo, hi, id.to_string()));
+                        // Only the options are scanned: the file expression is replaced by the entry id.
+                        if let Some(options) = construction.args.as_deref().and_then(|args| args.get(1)) {
+                            options.visit_with(self);
+                        }
+                    }
+                    None => self.valid = false,
                 }
+                return;
             }
         }
         construction.visit_children_with(self);
     }
 }
 
-/// `new Worker(<this file>, { workerData }?)`.
-fn self_spawn(construction: &NewExpr) -> bool {
-    let Some(args) = construction.args.as_deref() else {
-        return false;
-    };
-    if args.iter().any(|argument| argument.spread.is_some()) || !(1..=2).contains(&args.len()) {
-        return false;
-    }
-    if !is_this_file(&args[0].expr) {
-        return false;
-    }
-    match args.get(1).map(|options| options.expr.as_ref()) {
-        None => true,
-        Some(Expr::Object(options)) => options.props.iter().all(|prop| match prop {
-            PropOrSpread::Prop(prop) => match prop.as_ref() {
-                thaw_parser::ast::Prop::Shorthand(name) => {
-                    matches!(name.sym.as_ref(), "workerData" | "resourceLimits")
+impl UseScan<'_> {
+    /// `new Worker(<file>, { workerData, resourceLimits }?)`: the span of the file expression and the entry id it names.
+    fn worker_spawn(&mut self, construction: &NewExpr) -> Option<(thaw_parser::common::BytePos, thaw_parser::common::BytePos, usize)> {
+        let args = construction.args.as_deref()?;
+        if args.iter().any(|argument| argument.spread.is_some()) || !(1..=2).contains(&args.len()) {
+            return None;
+        }
+        match args.get(1).map(|options| options.expr.as_ref()) {
+            None => {}
+            Some(Expr::Object(options)) => {
+                let supported = options.props.iter().all(|prop| match prop {
+                    PropOrSpread::Prop(prop) => match prop.as_ref() {
+                        thaw_parser::ast::Prop::Shorthand(name) => {
+                            matches!(name.sym.as_ref(), "workerData" | "resourceLimits")
+                        }
+                        thaw_parser::ast::Prop::KeyValue(pair) => {
+                            matches!(&pair.key, thaw_parser::ast::PropName::Ident(name) if matches!(name.sym.as_ref(), "workerData" | "resourceLimits"))
+                        }
+                        _ => false,
+                    },
+                    PropOrSpread::Spread(_) => false,
+                });
+                if !supported {
+                    return None;
                 }
-                thaw_parser::ast::Prop::KeyValue(pair) => {
-                    matches!(&pair.key, thaw_parser::ast::PropName::Ident(name) if matches!(name.sym.as_ref(), "workerData" | "resourceLimits"))
+            }
+            Some(_) => return None,
+        }
+        let expr = args[0].expr.as_ref();
+        let target = if is_this_file(expr) { self.path.to_path_buf() } else { self.literal_file(expr)? };
+        let id = if target == self.entry {
+            0
+        } else {
+            if !matches!(target.extension().and_then(|ext| ext.to_str()), Some("js" | "mjs" | "ts" | "mts")) {
+                return None;
+            }
+            match self.worker_files.iter().position(|file| *file == target) {
+                Some(index) => index + 1,
+                None => {
+                    self.worker_files.push(target);
+                    self.worker_files.len()
                 }
-                _ => false,
-            },
-            PropOrSpread::Spread(_) => false,
-        }),
-        Some(_) => false,
+            }
+        };
+        Some((expr.span().lo, expr.span().hi, id))
+    }
+
+    /// A statically known worker file: `"./w.js"`, `new URL("./w.js", import.meta.url)`,
+    /// `path.join(__dirname, "w.js")` / `path.resolve(...)` (also `import.meta.dirname`), resolved against this module.
+    fn literal_file(&self, expr: &Expr) -> Option<PathBuf> {
+        let dir = self.path.parent()?;
+        let resolve = |relative: &str| -> Option<PathBuf> {
+            let candidate = dir.join(relative);
+            candidate.is_file().then(|| candidate.canonicalize().ok()).flatten()
+        };
+        match expr {
+            Expr::Lit(thaw_parser::ast::Lit::Str(text)) => {
+                let text = text.value.as_str()?;
+                (text.starts_with("./") || text.starts_with("../")).then(|| resolve(text)).flatten()
+            }
+            Expr::New(construction) => {
+                let Expr::Ident(callee) = construction.callee.as_ref() else { return None };
+                let args = construction.args.as_deref()?;
+                if callee.sym != *"URL" || args.len() != 2 || args.iter().any(|argument| argument.spread.is_some()) {
+                    return None;
+                }
+                let Expr::Lit(thaw_parser::ast::Lit::Str(text)) = args[0].expr.as_ref() else { return None };
+                if !is_import_meta(&args[1].expr, "url") {
+                    return None;
+                }
+                resolve(text.value.as_str()?)
+            }
+            Expr::Call(call) => {
+                let Callee::Expr(callee) = &call.callee else { return None };
+                let joins = match callee.as_ref() {
+                    Expr::Member(member) => {
+                        matches!(member.obj.as_ref(), Expr::Ident(name) if name.sym == *"path")
+                            && matches!(&member.prop, thaw_parser::ast::MemberProp::Ident(name) if matches!(name.sym.as_ref(), "join" | "resolve"))
+                    }
+                    Expr::Ident(name) => matches!(name.sym.as_ref(), "join" | "resolve"),
+                    _ => false,
+                };
+                if !joins || call.args.len() != 2 || call.args.iter().any(|argument| argument.spread.is_some()) {
+                    return None;
+                }
+                let base_is_dir = matches!(call.args[0].expr.as_ref(), Expr::Ident(name) if name.sym == *"__dirname")
+                    || is_import_meta(&call.args[0].expr, "dirname");
+                let Expr::Lit(thaw_parser::ast::Lit::Str(text)) = call.args[1].expr.as_ref() else { return None };
+                let text = text.value.as_str()?;
+                if !base_is_dir || text.starts_with('/') {
+                    return None;
+                }
+                resolve(text)
+            }
+            _ => None,
+        }
     }
 }
 
+fn is_import_meta(expr: &Expr, property: &str) -> bool {
+    matches!(expr, Expr::Member(member)
+        if matches!(member.obj.as_ref(), Expr::MetaProp(meta) if meta.kind == thaw_parser::ast::MetaPropKind::ImportMeta)
+            && matches!(&member.prop, thaw_parser::ast::MemberProp::Ident(name) if name.sym == *property))
+}
+
 fn is_this_file(expr: &Expr) -> bool {
-    let meta = |expr: &Expr, property: &str| {
-        matches!(expr, Expr::Member(member)
-            if matches!(member.obj.as_ref(), Expr::MetaProp(meta) if meta.kind == thaw_parser::ast::MetaPropKind::ImportMeta)
-                && matches!(&member.prop, thaw_parser::ast::MemberProp::Ident(name) if name.sym == *property))
-    };
     match expr {
         Expr::Call(call) => {
             matches!(&call.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Ident(name) if name.sym == *"fileURLToPath"))
-                && matches!(call.args.as_slice(), [argument] if argument.spread.is_none() && meta(&argument.expr, "url"))
+                && matches!(call.args.as_slice(), [argument] if argument.spread.is_none() && is_import_meta(&argument.expr, "url"))
         }
         Expr::Ident(name) => name.sym == *"__filename",
-        other => meta(other, "filename"),
+        other => is_import_meta(other, "filename"),
     }
 }

@@ -60,8 +60,27 @@ impl Drop for Mailbox {
     }
 }
 
+/// The address of a worker's thread-local stop byte (`__thaw_worker_stop` of the compiled program), registered by the
+/// program's C `main` on the worker thread. Loop back-edges and `catch` entries of programs that need to interrupt
+/// synchronous code poll it; any thread may raise it while the worker is alive (the lock orders the write before the
+/// thread's TLS goes away).
+struct StopFlag {
+    addr: Mutex<usize>,
+}
+
+impl StopFlag {
+    fn raise(&self) {
+        let addr = *self.addr.lock().expect("stop flag lock");
+        if addr != 0 {
+            // SAFETY: `addr` is the address of a live byte on the worker thread (cleared under the lock before it exits).
+            unsafe { (*(addr as *const std::sync::atomic::AtomicU8)).store(1, std::sync::atomic::Ordering::Relaxed) };
+        }
+    }
+}
+
 /// What the spawning thread keeps per worker.
 struct WorkerHandle {
+    stop: Arc<StopFlag>,
     inbox: Arc<Mailbox>,
     outbox: Arc<Mailbox>,
     join: Option<thread::JoinHandle<()>>,
@@ -102,7 +121,10 @@ struct WatchContext {
 
 /// The state of the thread that is itself a worker.
 struct WorkerSelf {
+    stop: Arc<StopFlag>,
     thread_id: u64,
+    /// 0: the program's own entry; n > 0: the n-th separate worker file (a lazy module of the same program).
+    entry_id: u64,
     data: CString,
     to_parent: Arc<Mailbox>,
     inbox: Arc<Mailbox>,
@@ -193,7 +215,7 @@ fn finish_worker_handle(handle: u64) {
 /// until `exit` (or `thaw_worker_set_ref(handle, 0)`).
 #[no_mangle]
 pub extern "C" fn thaw_worker_spawn(entry: extern "C" fn() -> i32, data: *const c_char, callback: WorkerEventFn, context: *mut u8) -> u64 {
-    spawn_worker(entry, data, Some(callback), context)
+    spawn_worker(entry, 0, data, Some(callback), context)
 }
 
 /// The compiled program's own entry (`main`), registered at startup by programs that spawn themselves.
@@ -204,17 +226,25 @@ pub extern "C" fn thaw_worker_register_entry(entry: extern "C" fn() -> i32) {
     WORKER_SELF_ENTRY.store(entry as usize, std::sync::atomic::Ordering::Release);
 }
 
-/// `new Worker(__filename, { workerData })` for a program that runs itself: a worker thread re-running the registered
-/// entry. Events are read with `thaw_worker_poll`. 0 when no entry is registered or the thread did not start.
+/// `new Worker(file, { workerData })` for a worker of the compiled program itself: a worker thread re-running the
+/// registered entry. `entry_id` 0 is the program's own entry (`__filename`); n > 0 is the n-th separate worker file, which
+/// the program's boot code dispatches on (`thaw_worker_entry_id`). Events are read with `thaw_worker_poll`.
+/// 0 when no entry is registered or the thread did not start.
 #[no_mangle]
-pub extern "C" fn thaw_worker_spawn_self(data: *const c_char) -> f64 {
+pub extern "C" fn thaw_worker_spawn_entry(entry_id: f64, data: *const c_char) -> f64 {
     let entry = WORKER_SELF_ENTRY.load(std::sync::atomic::Ordering::Acquire);
     if entry == 0 {
         return 0.0;
     }
     // SAFETY: the address of an `extern "C" fn() -> i32` stored by `thaw_worker_register_entry`.
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(entry) };
-    spawn_worker(entry, data, None, std::ptr::null_mut()) as f64
+    spawn_worker(entry, entry_id as u64, data, None, std::ptr::null_mut()) as f64
+}
+
+/// The entry id of this worker thread (0 on the main thread and for the program's own entry).
+#[no_mangle]
+pub extern "C" fn thaw_worker_entry_id() -> f64 {
+    WORKER_SELF.with(|state| state.borrow().as_ref().map_or(0, |worker| worker.entry_id)) as f64
 }
 
 thread_local! {
@@ -222,10 +252,25 @@ thread_local! {
     static NEXT_LIMIT_MB: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Sets the memory limit (MB) of the next `thaw_worker_spawn_self`.
+/// Sets the memory limit (MB) of the next `thaw_worker_spawn_entry`.
 #[no_mangle]
 pub extern "C" fn thaw_worker_set_next_limit(megabytes: f64) {
     NEXT_LIMIT_MB.with(|limit| limit.set(if megabytes.is_finite() && megabytes > 0.0 { megabytes as usize } else { 0 }));
+}
+
+/// Raises this worker thread's own stop flag (a no-op on the main thread or without a registered flag).
+fn raise_own_stop() {
+    if let Some(stop) = WORKER_SELF.with(|state| state.borrow().as_ref().map(|worker| Arc::clone(&worker.stop))) {
+        stop.raise();
+    }
+}
+
+/// Registers the address of the program's thread-local stop byte for the calling worker thread.
+#[no_mangle]
+pub extern "C" fn thaw_worker_register_stop_flag(flag: *mut u8) {
+    if let Some(stop) = WORKER_SELF.with(|state| state.borrow().as_ref().map(|worker| Arc::clone(&worker.stop))) {
+        *stop.addr.lock().expect("stop flag lock") = flag as usize;
+    }
 }
 
 /// The arena's limit hook on a worker thread: report `ERR_WORKER_OUT_OF_MEMORY` and stop the worker (exit code 1).
@@ -240,10 +285,11 @@ extern "C" fn worker_out_of_memory() {
         to_parent.push(WorkerEvent::Error("Error [ERR_WORKER_OUT_OF_MEMORY]: Worker terminated due to reaching memory limit: JS heap out of memory".into()));
     }
     STOP_REQUESTED.with(|stop| stop.set(true));
+    raise_own_stop();
     thaw_runtime_abort_pending_work();
 }
 
-fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Option<WorkerEventFn>, context: *mut u8) -> u64 {
+fn spawn_worker(entry: extern "C" fn() -> i32, entry_id: u64, data: *const c_char, callback: Option<WorkerEventFn>, context: *mut u8) -> u64 {
     let limit_mb = NEXT_LIMIT_MB.with(|limit| limit.replace(0));
     let (Some(inbox), Some(outbox)) = (Mailbox::new(), Mailbox::new()) else {
         return 0;
@@ -256,6 +302,8 @@ fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Op
     };
     let thread_id = NEXT_THREAD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (worker_to_parent, worker_inbox) = (Arc::clone(&inbox), Arc::clone(&outbox));
+    let stop = Arc::new(StopFlag { addr: Mutex::new(0) });
+    let worker_stop = Arc::clone(&stop);
     let spawned = thread::Builder::new().name(format!("thaw-worker-{thread_id}")).stack_size(64 << 20).spawn(move || {
         let wake = worker_inbox.wake;
         if limit_mb > 0 {
@@ -263,7 +311,9 @@ fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Op
         }
         WORKER_SELF.with(|state| {
             *state.borrow_mut() = Some(WorkerSelf {
+                stop: Arc::clone(&worker_stop),
                 thread_id,
+                entry_id,
                 data,
                 to_parent: Arc::clone(&worker_to_parent),
                 inbox: worker_inbox,
@@ -277,6 +327,7 @@ fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Op
         thaw_runtime_watch_fd_unref(wake, THAW_FD_READABLE, worker_terminate_watch, std::ptr::null_mut());
         worker_to_parent.push(WorkerEvent::Online);
         let status = entry();
+        *worker_stop.addr.lock().expect("stop flag lock") = 0;
         // The entry's own event loop has run to idle: report how it ended (an explicit `process.exit` code wins).
         let code = WORKER_SELF.with(|state| state.borrow().as_ref().map_or(status, |worker| if worker.exit_code != 0 { worker.exit_code } else { status }));
         worker_to_parent.push(WorkerEvent::Exit(code));
@@ -294,7 +345,7 @@ fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Op
     WORKER_HANDLES.with(|handles| {
         handles.borrow_mut().insert(
             handle,
-            WorkerHandle { inbox, outbox, join: Some(join), callback, context, watcher: (watcher != 0).then_some(watcher), pending: VecDeque::new() },
+            WorkerHandle { stop, inbox, outbox, join: Some(join), callback, context, watcher: (watcher != 0).then_some(watcher), pending: VecDeque::new() },
         );
     });
     handle
@@ -334,6 +385,8 @@ fn post_to_worker(handle: u64, message: *const c_char) -> u8 {
 /// code 1. False on the main thread (the caller prints it).
 fn worker_forward_uncaught(text: &str) -> bool {
     WORKER_SELF.with(|state| match state.borrow_mut().as_mut() {
+        // A stopped worker (`process.exit`, `terminate`, a memory limit) unwinds through the stop sentinel: not an error.
+        Some(_) if thread_stop_requested() => true,
         Some(worker) => {
             worker.to_parent.push(WorkerEvent::Error(text.to_string()));
             worker.exit_code = 1;
@@ -365,6 +418,7 @@ pub extern "C" fn thaw_worker_terminate(handle: f64) {
     WORKER_HANDLES.with(|handles| {
         if let Some(worker) = handles.borrow().get(&handle) {
             worker.outbox.push(WorkerEvent::Terminate);
+            worker.stop.raise();
         }
     });
 }
@@ -475,6 +529,7 @@ pub extern "C" fn thaw_worker_parent_set_ref(referenced: f64) {
 pub extern "C" fn thaw_worker_exit(code: f64) {
     let code = code as i32;
     STOP_REQUESTED.with(|stop| stop.set(true));
+    raise_own_stop();
     WORKER_SELF.with(|state| {
         if let Some(worker) = state.borrow_mut().as_mut() {
             worker.exit_code = code;

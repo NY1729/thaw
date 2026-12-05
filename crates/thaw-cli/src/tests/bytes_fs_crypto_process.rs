@@ -913,3 +913,100 @@ if (isMainThread) {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "error event ERR_WORKER_OUT_OF_MEMORY Worker terminated due to reaching memory limit: JS heap out of memory\nexit event 1\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Builds the `files` of a program (the first is the entry) and returns what the compiled binary prints; the expected
+/// strings of the tests below were produced by Node 22 running the same files.
+fn native_worker_program_output(name: &str, files: &[(&str, &str)]) -> String {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, source) in files {
+        std::fs::write(dir.join(file), source).unwrap();
+    }
+    let output = dir.join("app");
+    build(&dir.join(files[0].0), &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).current_dir(&dir).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+    String::from_utf8_lossy(&result.stdout).into_owned()
+}
+
+#[test]
+fn native_worker_threads_run_a_separate_worker_file_in_every_static_spec_form() {
+    let worker = r#"import { parentPort, workerData } from "node:worker_threads";
+parentPort!.postMessage({ doubled: workerData.n * 2 });
+"#;
+    for (name, spec) in [
+        ("string", r#""./w.ts""#),
+        ("url", r#"new URL("./w.ts", import.meta.url)"#),
+        ("join", r#"path.join(import.meta.dirname, "w.ts")"#),
+    ] {
+        let main = format!(
+            r#"import {{ Worker }} from "node:worker_threads";
+import path from "node:path";
+const worker = new Worker({spec}, {{ workerData: {{ n: 21 }} }});
+worker.on("message", (message: {{ doubled: number }}) => {{ console.log("got", message.doubled); }});
+worker.on("exit", (code: number) => {{ console.log("exit", code); }});
+"#
+        );
+        let output = native_worker_program_output(&format!("native_worker_file_{name}"), &[("main.ts", &main), ("w.ts", worker)]);
+        assert_eq!(output, "got 42\nexit 0\n", "{name}");
+    }
+}
+
+#[test]
+fn native_worker_threads_process_exit_stops_the_worker_at_once() {
+    let main = r#"import { Worker, isMainThread } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+function deep(level: number): void {
+  try {
+    if (level === 3) {
+      process.exit(7);
+    }
+    deep(level + 1);
+  } catch (error) {
+    console.log("catch must not run");
+  } finally {
+    console.log("finally must not run");
+  }
+}
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("exit", (code: number) => { console.log("exit", code); });
+} else {
+  console.log("before");
+  deep(0);
+  console.log("after must not run");
+}
+"#;
+    let output = native_worker_program_output("native_worker_exit_stops", &[("main.ts", main)]);
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(output, "before\nexit 7\n");
+}
+
+#[test]
+fn native_worker_threads_resource_limit_and_terminate_interrupt_synchronous_loops() {
+    let main = r#"import { Worker, isMainThread } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const limited = new Worker(fileURLToPath(import.meta.url), { resourceLimits: { maxOldGenerationSizeMb: 16 } });
+  limited.on("error", (error: any) => { console.log("error", error.code); });
+  limited.on("exit", (code: number) => {
+    console.log("limited exit", code);
+    const busy = new Worker(fileURLToPath(import.meta.url), { workerData: "busy" });
+    busy.on("online", () => { setTimeout(() => { busy.terminate().then((exit: number) => { console.log("terminated", exit); }); }, 100); });
+  });
+} else {
+  const keep: number[][] = [];
+  let spin = 0;
+  while (true) {
+    if (keep.length < 100000) keep.push(new Array(10000).fill(spin));
+    spin++;
+  }
+}
+"#;
+    let output = native_worker_program_output("native_worker_sync_interrupt", &[("main.ts", main)]);
+    assert_eq!(output, "error ERR_WORKER_OUT_OF_MEMORY\nlimited exit 1\nterminated 1\n");
+}
