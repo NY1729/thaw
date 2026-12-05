@@ -142,6 +142,28 @@ pub(crate) unsafe fn header_values_of(value: *const Value) -> Vec<String> {
     header_texts(value)
 }
 
+/// A flat `[name, value, ...]` headers array of odd length (Node: `ERR_INVALID_ARG_VALUE`): its inspected form.
+///
+/// # Safety
+/// `value` must be null or a live Json value.
+pub(crate) unsafe fn odd_header_array(value: *const Value) -> Option<String> {
+    let Value::Array(items) = (unsafe { value.as_ref() })? else {
+        return None;
+    };
+    let items = super::shared_array_ref(items);
+    if items.len() % 2 == 0 || matches!(items.first(), Some(Value::Array(_))) {
+        return None;
+    }
+    let shown: Vec<String> = items
+        .iter()
+        .map(|item| match item {
+            Value::String(text) => format!("'{text}'"),
+            other => scalar_text(other).unwrap_or_else(|| "undefined".into()),
+        })
+        .collect();
+    Some(format!("[ {} ]", shown.join(", ")))
+}
+
 /// `undefined` / `null` where `writeHead` expects its status message or headers.
 pub(crate) fn is_absent_header_argument(value: *const Value) -> bool {
     match unsafe { value.as_ref() } {

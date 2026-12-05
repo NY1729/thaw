@@ -2205,13 +2205,18 @@ unsafe extern "C" fn response_set_header(
     value: *const Value,
 ) -> *const c_void {
     let context = request_context(environment);
-    if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
+    let name = string_from_ptr(name);
+    if !crate::coded_error::is_http_token(&name) {
+        crate::coded_error::invalid_http_token("Header name", &name);
         return response_record(environment);
     }
-    let name = string_from_ptr(name);
     let values = crate::http_glue::header_values_of(value);
     if values.is_empty() {
-        // `setHeader(name, undefined)` is an error in Node (ERR_HTTP_INVALID_HEADER_VALUE); never write a bogus header.
+        crate::coded_error::invalid_header_value(&name, "undefined");
+        return response_record(environment);
+    }
+    if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
+        crate::coded_error::headers_sent("set");
         return response_record(environment);
     }
     let lower = name.to_ascii_lowercase();
@@ -2314,6 +2319,15 @@ unsafe extern "C" fn response_write_head(
 ) -> bool {
     let context = request_context(environment);
     if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
+        crate::coded_error::headers_sent("write");
+        return false;
+    }
+    if let Some(shown) = crate::http_glue::odd_header_array(headers) {
+        crate::coded_error::throw_coded_error(
+            "TypeError",
+            "ERR_INVALID_ARG_VALUE",
+            &format!("The argument 'headers' is invalid. Received {shown}"),
+        );
         return false;
     }
     context.response.status_code = status;
