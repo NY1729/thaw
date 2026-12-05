@@ -2674,6 +2674,24 @@ impl<'a> FnLowerer<'a> {
                             return Ok(native);
                         }
                     }
+                    // `Int32Array.from([..])` / `Int32Array.of(..)` marked native by the declaration gate.
+                    if let (Some(kind), true) = (
+                        TypedKind::from_class(object.sym.as_ref()),
+                        matches!(property.sym.as_ref(), "from" | "of")
+                            && self.native_u8_args.contains(&(call.args.as_ptr() as usize)),
+                    ) {
+                        let elements = if property.sym == *"of" {
+                            Expr::Array(swc_ecma_ast::ArrayLit { span: call.span, elems: call.args.iter().cloned().map(Some).collect() })
+                        } else {
+                            *call.args[0].expr.clone()
+                        };
+                        let source = self.lower_expr_with_expected_type(&elements, Some(&HirType::Array(Box::new(HirType::F64))))?;
+                        let source = self.coerce_to_declared(&HirType::Array(Box::new(HirType::F64)), source)?;
+                        return Ok(HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_typed_from_array".into())),
+                            vec![source, HirExpr::Lit(HirLit::F64(kind.code()))],
+                        ));
+                    }
                     if Self::is_static_builtin_call(object.sym.as_ref(), property.sym.as_ref()) {
                         return self.lower_static_builtin_call(object, property, call);
                     }

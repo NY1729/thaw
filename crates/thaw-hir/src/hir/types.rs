@@ -188,6 +188,15 @@ impl TypedKind {
         })
     }
 
+    /// Bytes per element.
+    pub fn width(self) -> usize {
+        match self {
+            Self::I8 | Self::U8Clamped => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I32 | Self::U32 => 4,
+        }
+    }
+
     pub fn code(self) -> f64 {
         f64::from(self as u8)
     }
