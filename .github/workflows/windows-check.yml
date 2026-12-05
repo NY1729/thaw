@@ -229,7 +229,7 @@ jobs:
             printf 'export declare function hashSync(input: string, cost: number): string;\nexport declare function verifySync(input: string, hash: string): boolean;\n' > pre/mods/node-rs-bcrypt/package.d.ts
             printf 'import { hashSync, verifySync } from "node-rs-bcrypt";\nfunction main(): void { const h: string = hashSync("pw", 4); console.log(verifySync("pw", h)); }\n' > pre/nr.ts
             ./target/debug/thaw.exe build pre/nr.ts -o pre/nr.exe --registry pre/mods --no-install
-            code=0; ./pre/nr.exe || code=$?; echo "node-rs exit $code"
+            code=0; ./pre/nr.exe || code=$?; echo "node-rs exit $code (the addon loaded and its init ran if an argument-type error from the addon follows: the raw binding signature of this package version is a guess)"
           } 2>&1 | tee pre.log
           { echo "## prebuilt N-API addons (${{ matrix.name }})"; echo '```'; tail -60 pre.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       # A small socket/fd-free slice of tests/node-compat (thaw vs the runner's node); failures are listed, not gating.
