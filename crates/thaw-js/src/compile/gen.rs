@@ -136,7 +136,6 @@ pub(crate) fn compile(
     intern: &mut dyn FnMut(&str) -> Rc<str>,
 ) -> CG<CompiledFn> {
     if def.is_gen
-        || def.is_async
         // the analyzer scopes only parameters and `var`s; any other scoped name here is a bug, not a fallback
         || plan
             .names

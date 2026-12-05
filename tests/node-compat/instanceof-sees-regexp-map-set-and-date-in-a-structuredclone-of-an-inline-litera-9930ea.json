@@ -1,0 +1,5 @@
+{
+  "name": "instanceof sees RegExp, Map, Set and Date in a structuredClone of an inline literal",
+  "expect": "matched",
+  "source": "function main(): void {\n  const c: any = structuredClone({ r: /a/g, d: new Date(0), n: [1, 2] });\n  console.log(c.r instanceof RegExp, c.d instanceof Date, c.n instanceof Array, c.r, c.r.test('a'));\n  const m: any = structuredClone({ m: new Map([[1, 2]]), s: new Set([1]), e: new RangeError('x') });\n  console.log(m.m instanceof Map, m.s instanceof Set, m.e instanceof RangeError, m.e instanceof Error, m.m.get(1), m.s.has(1));\n}\n"
+}

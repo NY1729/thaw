@@ -333,6 +333,24 @@ pub enum Value {
 
 pub type Obj = Rc<ObjData>;
 
+impl Value {
+    /// Drops the values of `v`, calling the drop glue only for the variants that own something: most slots and
+    /// arguments hold numbers or `undefined`, and the glue is an out-of-line call per element.
+    #[inline]
+    pub(crate) fn clear_all(v: &mut Vec<Value>) {
+        while let Some(x) = v.pop() {
+            match x {
+                Value::Undefined
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::Hole => std::mem::forget(x),
+                x => drop(x),
+            }
+        }
+    }
+}
+
 /// An array slot as seen by user code: holes read as `undefined`.
 pub(crate) fn unhole(v: Option<&Value>) -> Value {
     match v {
@@ -1997,6 +2015,8 @@ pub struct Interp {
     /// The deadline has passed: sticky, so later checks and `catch` keep seeing the timeout.
     pub(crate) dl_hit: bool,
     pub(crate) dl_tick: u32,
+    /// Safe points left before the next look at interrupts, the heap limit and the clock.
+    quick_budget: u8,
     /// Set by a worker's parent thread (worker.rs `terminate`): checked by `check_interrupt`.
     pub(crate) interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Worker threads this Interp spawned, and its own parent channel on a worker thread (worker.rs).
@@ -2175,6 +2195,7 @@ impl Interp {
             dl_ms: 0,
             dl_hit: false,
             dl_tick: 0,
+            quick_budget: 0,
             interrupt: None,
             worker: Default::default(),
             turn_hook: None,
@@ -2364,6 +2385,18 @@ impl Interp {
         if crate::gc_registry::due() {
             self.gc_safe_point();
         }
+        // interrupts, the heap limit and the clock are asynchronous events: looking every few safe points is as good
+        // as looking at each one (the collector's own flag above is still read every time)
+        if self.quick_budget != 0 {
+            self.quick_budget -= 1;
+            return Ok(());
+        }
+        self.quick_budget = 7;
+        self.check_async_events()
+    }
+
+    #[inline(never)]
+    fn check_async_events(&mut self) -> R<()> {
         self.check_interrupt()?;
         let Some(d) = self.deadline else {
             return Ok(());
@@ -2376,6 +2409,8 @@ impl Interp {
             return Ok(());
         }
         self.dl_hit = true;
+        // once expired every safe point throws
+        self.quick_budget = 0;
         // building the Error calls `call`, which would come back here: take the deadline meanwhile
         self.deadline = None;
         let r = self.throw_error::<()>(
