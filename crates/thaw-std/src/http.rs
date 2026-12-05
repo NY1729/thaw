@@ -895,6 +895,8 @@ struct RequestContext {
     response_listeners: Vec<ResponseListener>,
     /// `req.on("close", cb)`: fired together with the response's `close`.
     request_close_listeners: Vec<RequestListener>,
+    /// `req.on("aborted", cb)`: fired when the client went away before the response finished.
+    request_aborted_listeners: Vec<RequestListener>,
     /// Owned Json values and strings the `IncomingMessage` pointers borrow from.
     _request_json: Vec<*mut Value>,
     _http_version: CString,
@@ -1137,6 +1139,7 @@ impl RequestContext {
             numeric_headers: Vec::new(),
             response_listeners: Vec::new(),
             request_close_listeners: Vec::new(),
+            request_aborted_listeners: Vec::new(),
             _request_json: Vec::new(),
             socket_object: None,
             _http_version: CString::new("1.1").unwrap_or_default(),
@@ -1576,6 +1579,9 @@ unsafe extern "C" fn request_add_listener(
             .request_end_listeners
             .push(RequestListener::new(callback as usize)),
         "close" => request_add_close_listener(context, callback),
+        "aborted" => context
+            .request_aborted_listeners
+            .push(RequestListener::new(callback as usize)),
         _ => {}
     }
     true
@@ -1613,6 +1619,9 @@ unsafe extern "C" fn request_off_listener(
         "close" => context
             .request_close_listeners
             .retain(|listener| listener.callback != callback),
+        "aborted" => context
+            .request_aborted_listeners
+            .retain(|listener| listener.callback != callback),
         _ => {}
     }
     true
@@ -1628,6 +1637,7 @@ unsafe extern "C" fn request_listener_count(
         "data" => context.request_data_listeners.len(),
         "end" => context.request_end_listeners.len(),
         "close" => context.request_close_listeners.len(),
+        "aborted" => context.request_aborted_listeners.len(),
         _ => 0,
     }) as f64
 }
@@ -1642,6 +1652,7 @@ unsafe extern "C" fn request_remove_all_listeners(
         "data" => context.request_data_listeners.clear(),
         "end" => context.request_end_listeners.clear(),
         "close" => context.request_close_listeners.clear(),
+        "aborted" => context.request_aborted_listeners.clear(),
         _ => {}
     }
     true
@@ -1986,6 +1997,10 @@ fn mark_response_aborted(context: &mut RequestContext) {
         return;
     }
     context.request.aborted = 1;
+    let aborted = std::mem::take(&mut context.request_aborted_listeners);
+    if !aborted.is_empty() {
+        PENDING_RESPONSE_EVENTS.with(|queue| queue.borrow_mut().extend(aborted));
+    }
     queue_response_event(context, ResponseEvent::Close);
 }
 
