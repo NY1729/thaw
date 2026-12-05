@@ -2861,6 +2861,8 @@ impl Interp {
                 it.rt.note_bound(b, tok.clone());
                 if target0.is_constructor() {
                     put_hidden(b, "@@ctor", Value::Bool(true));
+                } else {
+                    b.no_ctor.set(true);
                 }
                 put_with(b, "length", Value::Number(length), false, false, true);
                 put_with(

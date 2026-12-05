@@ -917,7 +917,21 @@ impl<I: Tokens> Parser<I> {
         Ok(DoWhileStmt { span, test, body }.into())
     }
 
+    /// `arguments` as a label (`arguments: for (;;) break arguments;`) in a class field initializer: a label is no
+    /// IdentifierReference, so the early error the identifier parse emitted does not apply.
+    fn retract_arguments_label_error(&mut self, l: &Ident) {
+        if l.sym == atom!("arguments") {
+            let errs = self.input_mut().iter_mut().take_errors();
+            for e in errs {
+                if !(e.span() == l.span && matches!(e.kind(), SyntaxError::ArgumentsInClassField)) {
+                    self.input_mut().iter_mut().add_error(e);
+                }
+            }
+        }
+    }
+
     fn parse_labelled_stmt(&mut self, l: Ident) -> PResult<Stmt> {
+        self.retract_arguments_label_error(&l);
         self.do_inside_of_context(Context::IsBreakAllowed, |p| {
             p.do_outside_of_context(Context::AllowUsingDecl, |p| {
                 let start = l.span.lo();
@@ -2020,6 +2034,9 @@ impl<I: Tokens> Parser<I> {
                 None
             } else {
                 let i = self.parse_label_ident().map(Some)?;
+                if let Some(l) = &i {
+                    self.retract_arguments_label_error(l);
+                }
                 self.expect_general_semi()?;
                 i
             };

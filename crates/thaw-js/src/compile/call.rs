@@ -100,7 +100,7 @@ pub(crate) fn call(g: &mut Gen, c: &a::CallExpr) -> CG<Ex> {
     Ok(mk_ex(move |it, f| {
         let (fv, this) = match &target {
             Target::Plain(e) => (e(it, f)?, Value::Undefined),
-            Target::Super(e) => (e(it, f)?, it.this_of(&f.scope)),
+            Target::Super(e) => (e(it, f)?, bx(it.this_checked(&f.scope))?),
             Target::Method(obj, PropKey::Name(name)) => {
                 let o = obj(it, f)?;
                 (bx(it.get_named(&o, name, &hint))?, o)
