@@ -209,9 +209,12 @@ impl Interp {
         let mut cur: &Scope = scope;
         for _ in 0..hops {
             // an intermediate scope that may hold `name` decides the lookup, not the hint
+            // the mask is a bloom filter: a set bit only says the scope may hold `name`, so look before giving up
             if cur.mask.get() & bit != 0 {
-                st.bump(&st.miss_mid_mask);
-                return None;
+                if cur.with.is_some() || cur.vars.borrow().position(sym).is_some() {
+                    st.bump(&st.miss_mid_mask);
+                    return None;
+                }
             }
             let Some(parent) = cur.parent.as_deref() else {
                 st.bump(&st.miss_target);
