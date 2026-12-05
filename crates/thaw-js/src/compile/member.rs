@@ -455,7 +455,7 @@ pub(crate) fn super_prop(g: &mut Gen, sp: &a::SuperPropExpr) -> CG<Ex> {
         a::SuperProp::Computed(c) => PropKey::Computed(expr::compile(g, &c.expr)?),
     };
     Ok(mk_ex(move |it, f| {
-        let this = it.this_of(&f.scope);
+        let this = bx(it.this_checked(&f.scope))?;
         // the key expression, then GetSuperBase, then ToPropertyKey
         let kv = match &key {
             PropKey::Computed(e) => Some(e(it, f)?),

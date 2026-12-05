@@ -184,6 +184,10 @@ pub(crate) struct Rt {
     pub(crate) pending_nt: Option<Value>,
     /// Count of `super(...)` calls made so far: a derived constructor that returns without raising it never called super.
     pub(crate) super_calls: u64,
+    /// The `this` binding a derived constructor ended with (Hole when it never called `super()`).
+    pub(crate) ctor_this: Option<Value>,
+    /// NamedEvaluation of an anonymous class: (the class's span start, the name) its static elements already see.
+    pub(crate) class_name_hint: Option<(u32, Rc<str>)>,
     /// The new target of the native constructor being run by `construct_with`, and the `prototype` it already
     /// read (a native that must read it before allocating takes both, see `Interp::native_proto`).
     pub(crate) native_nt: Option<Value>,
