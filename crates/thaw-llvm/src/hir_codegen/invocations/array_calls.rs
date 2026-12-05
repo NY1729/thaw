@@ -114,6 +114,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 | "__thaw_bytes_byte_length"
                 | "__thaw_bytes_alloc"
                 | "__thaw_typed_alloc"
+                | "__thaw_typed_view"
                 | "__thaw_typed_get"
                 | "__thaw_typed_set"
                 | "__thaw_arraybuffer_alloc"
@@ -892,6 +893,28 @@ impl<'ctx> HirCompiler<'ctx> {
                     .try_as_basic_value()
                     .basic();
                 return Ok(result.unwrap_or_else(|| self.context.f64_type().const_zero().into()));
+            }
+            "__thaw_typed_view" => {
+                let [source, kind, offset, length] = args else {
+                    return Err("`__thaw_typed_view` expects a source, a kind, an offset and a length".into());
+                };
+                let record = self.compile_bytes_record(source)?;
+                let kind = self.compile_expr(kind)?;
+                let offset = self.compile_expr(offset)?;
+                let length = self.compile_expr(length)?;
+                let result = self
+                    .builder
+                    .build_call(
+                        self.module.get_function("thaw_typed_view").unwrap(),
+                        &[record.into(), offset.into(), length.into(), kind.into()],
+                        "typed_view",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("typed view returned no value")?
+                    .into_pointer_value();
+                return Ok(self.compile_array_wrap(result)?.into());
             }
             "__thaw_typed_alloc" => {
                 let [size, kind] = args else {

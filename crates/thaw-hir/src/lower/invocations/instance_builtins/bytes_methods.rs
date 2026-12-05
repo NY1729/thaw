@@ -1102,6 +1102,32 @@ impl<'a> FnLowerer<'a> {
             // `const u = new Uint8Array(length)`: a native
             // byte store (O(1) element access) instead of a JS-realm typed array whose every
             // element access would cross the bridge.
+            (_, 1..=3)
+                if TypedKind::from_class(class).is_some()
+                    && args.len() > 1
+                    && self.native_u8_args.contains(&(args.as_ptr() as usize)) =>
+            {
+                let source = self.lower_expr(&args[0].expr)?;
+                if !matches!(self.infer_expr_type_inner(&source)?, HirType::Bytes) {
+                    return Ok(None);
+                }
+                let kind = TypedKind::from_class(class).unwrap_or(TypedKind::I8);
+                let mut operand = |index: usize, this: &mut Self| -> Result<HirExpr, String> {
+                    match args.get(index) {
+                        Some(argument) => {
+                            let value = this.lower_expr(&argument.expr)?;
+                            this.coerce_primitive_to_number(value)
+                        }
+                        None => Ok(HirExpr::Lit(HirLit::F64(f64::NAN))),
+                    }
+                };
+                let offset = operand(1, self)?;
+                let length = operand(2, self)?;
+                HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_typed_view".into())),
+                    vec![source, number(kind.code()), offset, length],
+                )
+            }
             (_, 1)
                 if (class == "Uint8Array" || TypedKind::from_class(class).is_some())
                     && self.native_u8_args.contains(&(args.as_ptr() as usize)) =>
@@ -1134,6 +1160,14 @@ impl<'a> FnLowerer<'a> {
                             ),
                             None => as_u8(alloc(size)),
                         }
+                    }
+                    HirType::Bytes if TypedKind::from_class(class).is_some() => {
+                        let nan = HirExpr::Lit(HirLit::F64(f64::NAN));
+                        let kind = TypedKind::from_class(class).unwrap_or(TypedKind::I8);
+                        HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_typed_view".into())),
+                            vec![value, number(kind.code()), nan.clone(), nan],
+                        )
                     }
                     _ => return Ok(None),
                 }

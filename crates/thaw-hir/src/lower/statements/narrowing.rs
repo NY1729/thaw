@@ -752,6 +752,8 @@ impl<'a> FnLowerer<'a> {
             ok: bool,
             /// The static `Object.prototype.toString` tag is answered for `Uint8Array` only.
             allow_tag: bool,
+            /// `.byteLength` / `.byteOffset` / `.buffer` reads (typed arrays only).
+            allow_props: bool,
         }
         impl Visit for OnlyIndexed<'_> {
             fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
@@ -768,7 +770,9 @@ impl<'a> FnLowerer<'a> {
                 let own = matches!(member.obj.as_ref(), Expr::Ident(id) if id.sym == self.name);
                 let allowed = match &member.prop {
                     swc_ecma_ast::MemberProp::Computed(_) => true,
-                    swc_ecma_ast::MemberProp::Ident(prop) => prop.sym == "length",
+                    swc_ecma_ast::MemberProp::Ident(prop) => {
+                        prop.sym == "length" || (self.allow_props && matches!(prop.sym.as_ref(), "byteLength" | "byteOffset" | "buffer"))
+                    }
                     _ => false,
                 };
                 if own && allowed {
@@ -798,7 +802,8 @@ impl<'a> FnLowerer<'a> {
             };
             let Expr::New(construction) = init else { continue };
             let Some(arguments) = construction.args.as_deref() else { continue };
-            if arguments.len() != 1
+            let typed_class = construction.callee.as_ident().is_some_and(|class| class.sym != "Uint8Array");
+            if !(arguments.len() == 1 || (typed_class && arguments.len() <= 3))
                 || construction
                     .callee
                     .as_ident()
@@ -811,7 +816,7 @@ impl<'a> FnLowerer<'a> {
             if typed && binding.type_ann.is_some() {
                 continue;
             }
-            let mut uses = OnlyIndexed { name: binding.id.sym.as_ref(), ok: true, allow_tag: !typed };
+            let mut uses = OnlyIndexed { name: binding.id.sym.as_ref(), ok: true, allow_tag: !typed, allow_props: typed };
             for statement in later {
                 statement.visit_with(&mut uses);
             }

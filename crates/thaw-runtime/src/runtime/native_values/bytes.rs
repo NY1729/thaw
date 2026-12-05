@@ -1395,6 +1395,38 @@ pub extern "C" fn thaw_typed_alloc(n: f64, kind: f64) -> *mut u8 {
 }
 
 #[no_mangle]
+/// `new Int32Array(buffer, byteOffset?, length?)` over a native `ArrayBuffer` (a view sharing the memory); any other
+/// byte source is copied (its bytes become the elements). A misaligned offset or an out-of-range length clamps.
+///
+/// # Safety
+///
+/// `source` must be a byte view record.
+pub unsafe extern "C" fn thaw_typed_view(source: *const u8, byte_offset: f64, length: f64, kind: f64) -> *mut u8 {
+    let (Some(view), Some(width)) = (unsafe { coerce_view(source).as_ref() }, typed_width(kind)) else {
+        return std::ptr::null_mut();
+    };
+    if view_flags(view) & BYTE_VIEW_ARRAY_BUFFER == 0 {
+        let bytes = unsafe { view_bytes(source) }.unwrap_or_default();
+        let out = thaw_typed_alloc(bytes.len() as f64, kind);
+        for (i, byte) in bytes.iter().enumerate() {
+            unsafe { thaw_typed_set(out, i as f64, f64::from(*byte), kind) };
+        }
+        return out;
+    }
+    let start = if byte_offset.is_nan() { 0 } else { (byte_offset.max(0.0) as usize).min(view.len) };
+    let start = start - start % width;
+    let available = (view.len - start) / width;
+    let count = if length.is_nan() { available } else { (length.max(0.0) as usize).min(available) };
+    let created = unsafe { new_byte_view(source, start, count * width) };
+    if let Some(made) = unsafe { created.cast::<ByteView>().as_mut() } {
+        made.tag = BYTE_VIEW_MAGIC;
+        made.len = count;
+        made.fixed_len = count;
+    }
+    created
+}
+
+#[no_mangle]
 /// `typed[i]`: the element as a number, or NaN (the `undefined` sentinel) for an out-of-range or non-integer index.
 ///
 /// # Safety

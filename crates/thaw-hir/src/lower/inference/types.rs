@@ -1135,7 +1135,7 @@ impl<'a> FnLowerer<'a> {
                     | "__thaw_object_to_string"
                     | "__thaw_bytes_to_string" => return Ok(HirType::Str),
                     "__thaw_typed_get" | "__thaw_typed_set" => return Ok(HirType::F64),
-                    "__thaw_typed_alloc" => {
+                    "__thaw_typed_alloc" | "__thaw_typed_view" => {
                         return match args.get(1) {
                             Some(HirExpr::Lit(HirLit::F64(code))) => TypedKind::from_code(*code)
                                 .map(HirType::TypedArray)

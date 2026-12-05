@@ -3871,8 +3871,19 @@ impl<'a> FnLowerer<'a> {
                             "byteLength" | "byteOffset" | "buffer" | "maxByteLength" | "resizable" | "detached"
                         ) && self.infer_expr_type_inner(&obj)?.is_bytes() =>
                     {
+                        let typed = match self.infer_expr_type_inner(&obj)? {
+                            HirType::TypedArray(kind) => Some(kind),
+                            _ => None,
+                        };
                         Ok(if prop.sym == *"byteLength" {
-                            HirExpr::ArrayLen(Box::new(obj))
+                            match typed {
+                                Some(kind) => HirExpr::BinOp(
+                                    BinOp::Mul,
+                                    Box::new(HirExpr::ArrayLen(Box::new(obj))),
+                                    Box::new(HirExpr::Lit(HirLit::F64(kind.width() as f64))),
+                                ),
+                                None => HirExpr::ArrayLen(Box::new(obj)),
+                            }
                         } else if prop.sym == *"maxByteLength" {
                             HirExpr::Call(
                                 Box::new(HirExpr::Var("__thaw_bytes_kind".into())),

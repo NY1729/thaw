@@ -1531,6 +1531,11 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_typed_view",
+            i8_ptr.fn_type(&[i8_ptr.into(), f64_type.into(), f64_type.into(), f64_type.into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_typed_get",
             f64_type.fn_type(&[i8_ptr.into(), f64_type.into(), f64_type.into()], false),
             Some(Linkage::External),

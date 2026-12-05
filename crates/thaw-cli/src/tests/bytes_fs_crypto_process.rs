@@ -505,3 +505,33 @@ fn native_integer_typed_arrays_convert_and_bound_check_like_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "-2147483648 -1 1 0 undefined undefined 4\n4294967295 5 1661992960 3\n-56 127 127\n255 0 2 2 0\n-25536 25536 4464 65535\n278729287936\n0 undefined\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_typed_array_views_share_an_array_buffer_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_array_views-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const ab = new ArrayBuffer(16);
+  const a = new Int32Array(ab);
+  const b = new Int16Array(ab, 4, 4);
+  const c = new Uint8ClampedArray(ab, 8);
+  a[0] = -2; a[1] = 0x12345678; a[2] = 1000;
+  console.log(a.length, a.byteLength, a.byteOffset, b.length, b.byteLength, b.byteOffset, c.length, c.byteLength, c.byteOffset);
+  console.log(b[0], b[1], b[2], b[3], b[4]);
+  b[0] = 70000;
+  console.log(a[1], c[0], c[1]);
+  console.log(a.buffer === ab, a.buffer.byteLength);
+  const d = new Uint16Array(ab, 2);
+  console.log(d.length, d[0], d[1]);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "4 16 0 4 8 4 8 8 8\n22136 4660 1000 0 undefined\n305402224 232 3\ntrue 16\n7 65535 4464\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
