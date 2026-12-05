@@ -204,7 +204,7 @@ jobs:
           export THAW_RT_DIR="$PWD/rtdir-napi" THAW_NAPI_TRACE=1
           crash_report() { # $1 = exe, $2 = log: disassemble around the crash and list sections
             rip=$(grep -o 'rip_rva=0x[0-9a-f]*' "$2" | tail -1 | cut -d= -f2); fault=$(grep -o 'fault_rva=0x[0-9a-f]*' "$2" | tail -1 | cut -d= -f2)
-            [ -z "$rip" ] && return 0
+            if [ -z "$rip" ]; then return 0; fi
             echo "-- crash rip_rva=$rip fault_rva=$fault"; llvm-readobj --sections "$1" | grep -E "Name:|VirtualSize:|VirtualAddress:|Characteristics" | tr '\n' ' ' | sed 's/Name:/\nName:/g'
             echo; llvm-objdump -d --no-show-raw-insn --start-address=$((0x140000000 + rip - 80)) --stop-address=$((0x140000000 + rip + 24)) "$1" | tail -30
           }
