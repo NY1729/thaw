@@ -6383,6 +6383,10 @@ fn call_compiled_graph(
         items.push(it.array(rest));
     } else {
         items.extend(args.iter().take(params).cloned());
+        // fewer arguments than declared parameters (a timer calls a Promise resolver with none): the adapter decodes
+        // position `i` of the wire, so every declared position must exist, as `undefined`.
+        let declared = if method { params } else { params + 1 };
+        items.resize(items.len().max(declared), Value::Undefined);
     }
     // A masked declared position the caller did not pass (`cb(err)` for a `(err, data)` callback) crosses
     // as an `undefined` handle, not as the absent sentinel that decodes to handle 0.
