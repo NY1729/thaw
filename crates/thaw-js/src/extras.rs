@@ -33,7 +33,8 @@ pub(crate) const EXTRAS: &str = r#"
     }
     return r;
   });
-  def(AP, 'toString', function () { return this.join(','); });
+  var objToString = Object.prototype.toString;
+  def(AP, 'toString', function toString() { var o = arrThis(this, 'toString'), j = o.join; return typeof j === 'function' ? j.call(o) : objToString.call(o); });
   def(AP, 'entries', function () { var r = []; for (var i = 0; i < this.length; i++) r.push([i, this[i]]); return r; });
   def(AP, 'keys', function () { var r = []; for (var i = 0; i < this.length; i++) r.push(i); return r; });
   def(AP, 'values', function () { return this.slice(); });
@@ -564,22 +565,22 @@ pub(crate) const EXTRAS: &str = r#"
   def(Set.prototype, Symbol.toStringTag, 'Set');
   def(AP, 'copyWithin', function (target, start, end) {
     'use strict';
+    var o = arrThis(this, 'copyWithin');
     // ToLength(Symbol) throws; thaw's arithmetic on a Symbol does not yet, so this step is explicit
-    if (typeof this.length === 'symbol') throw new TypeError('Cannot convert a Symbol value to a number');
-    var len = this.length;
-    var to = target < 0 ? Math.max(len + target, 0) : Math.min(target, len);
-    var from = start === undefined ? 0 : start < 0 ? Math.max(len + start, 0) : Math.min(start, len);
-    var fin = end === undefined ? len : end < 0 ? Math.max(len + end, 0) : Math.min(end, len);
+    if (typeof o.length === 'symbol') throw new TypeError('Cannot convert a Symbol value to a number');
+    var len = arrLen(o);
+    function rel(v, dflt) { if (v === undefined) return dflt; var n = +v; n = n !== n ? 0 : Math.trunc(n); return n < 0 ? Math.max(len + n, 0) : Math.min(n, len); }
+    var to = rel(target, 0), from = rel(start, 0), fin = rel(end, len);
     var count = Math.min(fin - from, len - to), copy = [], has = [];
-    if (Array.isArray(this)) Array.prototype.slice.call(this, 0, 0); // refuses a sparse tail (`sparse_unsupported`)
-    if (count > 0 && Array.isArray(this) && Object.isFrozen(this)) throw new TypeError("Cannot assign to read only property '" + (from < to && to < from + count ? to + count - 1 : to) + "' of object '[object Array]'");
+    if (Array.isArray(o)) Array.prototype.slice.call(o, 0, 0); // refuses a sparse tail (`sparse_unsupported`)
+    if (count > 0 && Array.isArray(o) && Object.isFrozen(o)) throw new TypeError("Cannot assign to read only property '" + (from < to && to < from + count ? to + count - 1 : to) + "' of object '[object Array]'");
     // the source's presence is read before any write (HasProperty); a hole deletes the target, it does not copy undefined
-    for (var k = 0; k < count; k++) { has[k] = (from + k) in this; copy[k] = this[from + k]; }
+    for (var k = 0; k < count; k++) { has[k] = (from + k) in o; copy[k] = o[from + k]; }
     for (var i = 0; i < count; i++) {
-      if (has[i]) this[to + i] = copy[i];
-      else if (!delete this[to + i]) throw new TypeError("Cannot delete property '" + (to + i) + "' of [object Array]");
+      if (has[i]) o[to + i] = copy[i];
+      else if (!delete o[to + i]) throw new TypeError("Cannot delete property '" + (to + i) + "' of [object Array]");
     }
-    return this;
+    return o;
   });
   // RegExp.prototype[Symbol.match / replace / matchAll]: the spec algorithms over RegExpExec, so a user `exec`,
   // `flags`, `lastIndex` or species constructor is honoured. A pristine RegExp instance takes the native String

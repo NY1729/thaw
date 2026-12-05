@@ -481,6 +481,19 @@ impl Interp {
                     put_hidden(t, "__time", time);
                     return Ok(this.clone());
                 }
+                // a RegExp base keeps its source and flags in own slots next to `lastIndex`: they move along
+                if !Rc::ptr_eq(t, n)
+                    && matches!(&*co.kind.borrow(), Kind::Native(_))
+                    && matches!(&*t.kind.borrow(), Kind::Plain)
+                    && matches!(&*n.kind.borrow(), Kind::RegExp(_))
+                {
+                    n.force_lazy();
+                    let k = std::mem::replace(&mut *n.kind.borrow_mut(), Kind::Plain);
+                    *t.kind.borrow_mut() = k;
+                    *t.raw_props.borrow_mut() = std::mem::take(&mut *n.raw_props.borrow_mut());
+                    *t.raw_props.index.borrow_mut() = n.raw_props.index.borrow_mut().take();
+                    return Ok(this.clone());
+                }
                 if !Rc::ptr_eq(t, n)
                     && matches!(&*co.kind.borrow(), Kind::Native(_))
                     && matches!(&*t.kind.borrow(), Kind::Plain)

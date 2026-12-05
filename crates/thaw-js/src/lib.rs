@@ -2124,9 +2124,10 @@ impl Interp {
         );
         // Array.prototype is itself an Array exotic object (`Array.isArray` true, length 0)
         let array_proto = new_obj(Some(object_proto.clone()), Kind::Array(vec![]));
-        let (string_proto, regexp_proto) = (mk(&object_proto), mk(&object_proto));
-        // Number/Boolean.prototype are themselves wrapper objects (+0, false)
+        let regexp_proto = mk(&object_proto);
+        // String/Number/Boolean.prototype are themselves wrapper objects ("", +0, false)
         let wrap = |v: Value| new_obj(Some(object_proto.clone()), Kind::Wrapper(v));
+        let string_proto = wrap(Value::Str("".into()));
         let (number_proto, bool_proto) = (wrap(Value::Number(0.0)), wrap(Value::Bool(false)));
         let mut it = Interp {
             global: Scope::new(None),
@@ -2974,7 +2975,9 @@ impl Interp {
         if let Some(items) = self.proxy_array_elements(this)? {
             return self.join_items(&items, sep).map(Into::into);
         }
-        if !matches!(&*o.kind.borrow(), Kind::Array(_)) {
+        // a hole reads through `Array.prototype` / `Object.prototype` when they carry an index
+        let hole_through_chain = builtins::hole_reads_chain(self, this);
+        if hole_through_chain || !matches!(&*o.kind.borrow(), Kind::Array(_)) {
             // a generic array-like: `length` (ToLength), then each index through [[Get]]
             if !self.enter_walk(o) {
                 return Ok("".into());
@@ -3887,10 +3890,41 @@ impl Interp {
             && !matches!(value, Value::Number(_))
             && matches!(&*o.kind.borrow(), Kind::Array(_))
         {
+            // ToUint32 then ToNumber: the value's conversion runs twice (and may make `length` read-only)
+            self.tonum(&value)?;
             Value::Number(self.tonum(&value)?)
         } else {
             value
         };
+        let len_ro = o.len_ro.get();
+        // an absent element of an array whose `Array.prototype` holds an index accessor / read-only value: OrdinarySet
+        // reaches that holder (a setter runs instead of the array gaining the element)
+        if let Some(_i) = array_index(key).filter(|_i| {
+            array_has_elems(&self.array_proto) && matches!(&*o.kind.borrow(), Kind::Array(items) if array_elem(o, items, *_i).is_none())
+        }) {
+            match find_in_chain(o, key) {
+                Some(Slot::Accessor { set, .. }) => {
+                    let Some(s) = set else {
+                        return self.refuse_write(strict, o, key, Refusal::GetterOnly);
+                    };
+                    self.call(&s, target, &[value])?;
+                    return Ok(());
+                }
+                Some(Slot::Data(_)) => {
+                    let mut cur = o.proto.borrow().clone();
+                    while let Some(c) = cur {
+                        if let Some(w) = c.position(key).map(|i| c.raw_props.borrow()[i].writable) {
+                            if !w {
+                                return self.refuse_write(strict, o, key, Refusal::ReadOnly);
+                            }
+                            break;
+                        }
+                        cur = c.proto.borrow().clone();
+                    }
+                }
+                _ => {}
+            }
+        }
         // set when a new array length is not a uint32 (a RangeError below)
         let mut bad_len = false;
         let refused = {
@@ -7942,17 +7976,20 @@ impl Interp {
                     .borrow()
                     .as_ref()
                     .is_some_and(|p| matches!(&*p.kind.borrow(), Kind::Proxy(_)));
+                // `Array.prototype` holding an index accessor makes every absent element a write the setter sees
+                let proto_idx = array_has_elems(&self.array_proto);
                 if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
                     // a hole may be a side-table element (an accessor): the generic path decides
                     if i < items.len()
                         && (!o.is_exotic() || !matches!(items[i], Value::Hole))
                         && (!proxy_proto || !matches!(items[i], Value::Hole))
+                        && (!proto_idx || !matches!(items[i], Value::Hole))
                     {
                         items[i] = value;
                         return Ok(());
                     }
                     // an exotic array takes its appends through `set_impl` (its tail may hold sparse entries)
-                    if i == items.len() && !o.is_exotic() && !proxy_proto {
+                    if i == items.len() && !o.is_exotic() && !proxy_proto && !proto_idx {
                         let cap = items.capacity();
                         items.push(value);
                         grow_slots(o, std::mem::size_of::<Value>(), cap, items.capacity());

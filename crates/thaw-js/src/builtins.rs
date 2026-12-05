@@ -814,6 +814,21 @@ impl Interp {
         }
     }
 
+    /// A RegExp whose own `Symbol.<sym>` is `undefined`/`null` is searched for as the text of its source form
+    /// (GetMethod found no method, so the string steps run on ToString(searchValue)): the first argument, converted.
+    fn regexp_as_string_arg(&mut self, args: &[Value], sym: &str) -> R<Vec<Value>> {
+        let mut out = args.to_vec();
+        if let Some(pat @ Value::Object(o)) = args.first() {
+            let key = self.well_known_key(sym);
+            if self.regexp_of(pat).is_some()
+                && matches!(find_own(o, &key), Some((Slot::Data(Value::Undefined | Value::Null), _)))
+            {
+                out[0] = Value::Str(self.tostr(pat)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// The String.prototype.{match, replace, replaceAll, search, split} step 2: an object argument with a callable
     /// `Symbol.<sym>` method takes over (a real RegExp keeps the native path). `extra` follows the receiver in the call.
     pub(crate) fn string_symbol_dispatch(
@@ -848,10 +863,16 @@ impl Interp {
                 );
             }
         }
-        if self.regexp_of(pat).is_some() {
+        let key = self.well_known_key(sym);
+        // a real RegExp keeps the native path unless the instance itself carries an own `Symbol.<sym>` override
+        // (a subclass instance goes through its `Symbol.<sym>` method, which may be an override)
+        if self.regexp_of(pat).is_some()
+            && matches!(pat, Value::Object(o)
+                if find_own(o, &key).is_none()
+                    && o.proto.borrow().as_ref().is_some_and(|p| Rc::ptr_eq(p, &self.regexp_proto)))
+        {
             return Ok(None);
         }
-        let key = self.well_known_key(sym);
         let m = self.get(pat, &key)?;
         if matches!(m, Value::Undefined | Value::Null) {
             return Ok(None);
@@ -862,6 +883,24 @@ impl Interp {
         let mut call_args = vec![this.clone()];
         call_args.extend_from_slice(extra);
         Ok(Some(self.call(&m, pat, &call_args)?))
+    }
+}
+
+impl Interp {
+    /// `String.prototype.match/search` with a non-object pattern: RegExpCreate(pattern), then Invoke(rx, @@sym, S), so
+    /// an overridden `RegExp.prototype[Symbol.sym]` is honoured. `None` when the method is not callable.
+    fn invoke_created_regexp(&mut self, pat: &Value, s: &JsStr, sym: &str) -> R<Option<Value>> {
+        if matches!(pat, Value::Object(_)) {
+            return Ok(None);
+        }
+        let src: JsStr = if matches!(pat, Value::Undefined) { "(?:)".into() } else { self.tostr(pat)? };
+        let rx = self.new_regexp(&src, "")?;
+        let key = self.well_known_key(sym);
+        let m = self.get(&rx, &key)?;
+        if !m.is_callable() {
+            return Ok(None);
+        }
+        Ok(Some(self.call(&m, &rx, &[Value::Str(s.clone())])?))
     }
 }
 
@@ -1577,6 +1616,19 @@ impl Interp {
             return Ok(true);
         }
         let frozen = o.frozen.get();
+        // ArraySetLength coerces `Desc.value` first (ToUint32, then ToNumber: two conversions), so a bad length is a
+        // RangeError before any attribute check refuses the definition
+        let mut coerced_len = None;
+        if key == "length" && matches!(&*o.kind.borrow(), Kind::Array(_)) {
+            if let Some(v) = d.value.clone() {
+                self.tonum(&v)?;
+                let n = self.tonum(&v)?;
+                if n.fract() != 0.0 || !(0.0..=4294967295.0).contains(&n) {
+                    return self.throw_error("RangeError", "Invalid array length");
+                }
+                coerced_len = Some(n);
+            }
+        }
         // array elements and `length` have no Prop: their attributes derive from the object flags
         let arr_current = match &*o.kind.borrow() {
             Kind::Array(items) if key == "length" => Some(Prop {
@@ -1654,7 +1706,10 @@ impl Interp {
                 if key == "length" {
                     // ArraySetLength: ToUint32(v) must equal ToNumber(v); a truncation stopped by a
                     // non-configurable element shortens as far as it can and then refuses
-                    let n = self.tonum(&v)?;
+                    let n = match coerced_len {
+                        Some(n) => n,
+                        None => self.tonum(&v)?,
+                    };
                     if n.fract() != 0.0 || !(0.0..=4294967295.0).contains(&n) {
                         return self.throw_error("RangeError", "Invalid array length");
                     }
@@ -3376,11 +3431,21 @@ impl Interp {
         for (name, last) in [("indexOf", false), ("lastIndexOf", true)] {
             self.set_native(&ap, name, move |it, this, args| {
                 it.array_this(this, name)?;
-                if hole_reads_chain(it, this) || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
+                // an object `fromIndex` runs user code (ToNumber may throw or mutate the array): the spec-order path
+                if hole_reads_chain(it, this)
+                    || matches!(arg(args, 1), Value::Object(_))
+                    || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_)))
+                {
                     return generic_array_search(it, this, args, u8::from(last));
                 }
                 if let Value::Object(o) = this {
                     if crate::array_snapshot_unsafe(o) {
+                        // accessors may define or delete other elements while the search runs: a short array is
+                        // walked index by index (spec order); a huge sparse one visits only its present keys
+                        let l = it.get(this, "length")?;
+                        if it.num(&l) <= 65536.0 {
+                            return generic_array_search(it, this, args, u8::from(last));
+                        }
                         return Ok(Value::Number(live_search(it, this, args, last)?));
                     }
                 }
@@ -3389,8 +3454,9 @@ impl Interp {
                 // object one (valueOf may mutate the array) keeps the snapshot taken first
                 if !matches!(arg(args, 1), Value::Object(_)) {
                     if let Value::Object(o) = this {
+                        // `lastIndexOf(x, undefined)` starts at index 0; a missing argument starts at the end
                         let from = match arg(args, 1) {
-                            Value::Undefined => None,
+                            Value::Undefined if !(last && args.len() > 1) => None,
                             v => Some(it.num(&v)),
                         };
                         if let Kind::Array(items) = &*o.kind.borrow() {
@@ -3404,7 +3470,7 @@ impl Interp {
                     None => it.array_items_raw(this),
                 };
                 let from = match arg(args, 1) {
-                    Value::Undefined => None,
+                    Value::Undefined if !(last && args.len() > 1) => None,
                     v => Some(it.num(&v)),
                 };
                 let pos = index_search(&items, last, &needle, from);
@@ -3413,7 +3479,10 @@ impl Interp {
         }
         self.set_native(&ap, "includes", |it, this, args| {
             it.array_this(this, "includes")?;
-            if hole_reads_chain(it, this) || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_))) {
+            if hole_reads_chain(it, this)
+                || matches!(arg(args, 1), Value::Object(_))
+                || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_)))
+            {
                 return generic_array_search(it, this, args, 2);
             }
             it.sparse_unsupported(this)?;
@@ -3455,8 +3524,8 @@ impl Interp {
         });
         self.set_native(&ap, "slice", |it, this, args| {
             it.array_this(this, "slice")?;
-            let is_array =
-                matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)));
+            let is_array = matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)))
+                && !hole_reads_chain(it, this);
             if is_array {
                 it.sparse_unsupported(this)?;
                 // primitive bounds run no user code: copy just the window in place
@@ -3493,8 +3562,17 @@ impl Interp {
                 return it.throw_error("RangeError", "Invalid array length");
             }
             let mut out = Vec::with_capacity(to.saturating_sub(from));
+            let boxed = match this {
+                Value::Object(_) => this.clone(),
+                p => Value::Object(it.box_primitive(p.clone())),
+            };
             for i in from..to {
-                out.push(it.get_index(this, i)?);
+                // an absent index stays a hole in the result (HasProperty, then Get)
+                if it.has_property(&boxed, &i.to_string())? {
+                    out.push(it.get_index(this, i)?);
+                } else {
+                    out.push(Value::Hole);
+                }
             }
             Ok(it.array(out))
         });
@@ -3805,7 +3883,15 @@ impl Interp {
                 this_str(it, this, "localeCompare")?,
                 it.tostr(&arg(args, 0))?,
             );
-            Ok(Value::Number(match collate(&a, &b) {
+            // canonically equivalent strings compare equal: collate their NFC forms
+            let nfc = |s: &JsStr| -> String {
+                if s.is_ascii() {
+                    s.to_string()
+                } else {
+                    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(s).into_owned()
+                }
+            };
+            Ok(Value::Number(match collate(&nfc(&a), &nfc(&b)) {
                 std::cmp::Ordering::Less => -1.0,
                 std::cmp::Ordering::Equal => 0.0,
                 std::cmp::Ordering::Greater => 1.0,
@@ -3816,7 +3902,8 @@ impl Interp {
             if let Some(r) = it.string_symbol_dispatch("replace", this, "replace", &pat, &[rep])? {
                 return Ok(r);
             }
-            it.string_replace(this, args, false)
+            let args = it.regexp_as_string_arg(args, "replace")?;
+            it.string_replace(this, &args, false)
         });
         self.set_native(&sp, "replaceAll", |it, this, args| {
             let (pat, rep) = (arg(args, 0), arg(args, 1));
@@ -3825,7 +3912,8 @@ impl Interp {
             {
                 return Ok(r);
             }
-            it.string_replace(this, args, true)
+            let args = it.regexp_as_string_arg(args, "replace")?;
+            it.string_replace(this, &args, true)
         });
         self.set_native(&sp, "match", |it, this, args| {
             if let Some(r) =
@@ -3835,6 +3923,9 @@ impl Interp {
             }
             let s = this_str(it, this, "match")?;
             let pat = arg(args, 0);
+            if let Some(r) = it.invoke_created_regexp(&pat, &s, "match")? {
+                return Ok(r);
+            }
             let (ro, re) = match it.regexp_of(&pat) {
                 Some(x) => x,
                 None => {
@@ -3868,6 +3959,9 @@ impl Interp {
             }
             let s = this_str(it, this, "search")?;
             let pat = arg(args, 0);
+            if let Some(r) = it.invoke_created_regexp(&pat, &s, "search")? {
+                return Ok(r);
+            }
             let (_, re) = match it.regexp_of(&pat) {
                 Some(x) => x,
                 None => {
@@ -4927,7 +5021,7 @@ impl Interp {
 /// `mode`: 0 indexOf, 1 lastIndexOf, 2 includes.
 /// Whether an array read of a hole may find a value on the prototype chain: `this` is a plain array with a hole
 /// and `Array.prototype` or `Object.prototype` carries an index property.
-fn hole_reads_chain(it: &mut Interp, this: &Value) -> bool {
+pub(crate) fn hole_reads_chain(it: &mut Interp, this: &Value) -> bool {
     let Value::Object(o) = this else { return false };
     let has_hole = matches!(&*o.kind.borrow(), Kind::Array(items) if items.iter().any(|v| matches!(v, Value::Hole)));
     has_hole && chain_has_index(it)
@@ -4938,6 +5032,7 @@ fn hole_reads_chain(it: &mut Interp, this: &Value) -> bool {
 fn chain_has_index(it: &mut Interp) -> bool {
     let ap = it.array_proto.clone();
     if ap.is_exotic()
+        || crate::array_has_elems(&ap)
         || matches!(&*ap.kind.borrow(), Kind::Array(items) if items.iter().any(|v| !matches!(v, Value::Hole)))
     {
         return true;

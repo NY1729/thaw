@@ -161,3 +161,70 @@ fn sort_array_likes_and_big() {
     );
     assert_eq!(one("var a=[]; for(var i=0;i<50000;i++) a.push((i*7919)%50000); a.sort((x,y)=>x-y); var ok=true; for(var i=0;i<50000;i++) if(a[i]!==i) ok=false; console.log(ok)"), "true");
 }
+
+// Array.prototype / String.prototype spec-order fixes (expectations match Node 22).
+#[test]
+fn search_methods_coerce_from_index_through_user_code() {
+    // an object fromIndex runs ToNumber (and may throw) before the search
+    assert_eq!(one("try { [0, true].indexOf(true, { toString() { return {}; }, valueOf() { return {}; } }); } catch (e) { console.log(e.constructor.name); }"), "TypeError");
+    assert_eq!(one("console.log([1, 2, 1].lastIndexOf(2, undefined), [1, 2, 1].lastIndexOf(1), [1, 2, 1].lastIndexOf(1, undefined));"), "-1 2 0");
+    // an accessor that defines a later element is seen by indexOf
+    assert_eq!(one("var a = [0, , 2]; Object.defineProperty(a, '0', { get() { Object.defineProperty(a, '1', { get() { return 1; }, configurable: true }); return 0; }, configurable: true }); console.log(a.indexOf(1));"), "1");
+}
+
+#[test]
+fn array_index_setter_on_the_prototype_runs_for_absent_elements() {
+    assert_eq!(
+        one("var n = 0; Object.defineProperty(Array.prototype, '0', { set(v) { n++; }, configurable: true }); var a = []; a.push(1); var b = []; b[0] = 1; console.log(n, a.hasOwnProperty(0), b.hasOwnProperty(0), a.length);"),
+        "2 false false 1"
+    );
+    assert_eq!(
+        one("var c = []; Object.defineProperty(Array.prototype, '0', { set(v) { Object.freeze(c); }, configurable: true }); try { c.push(1); } catch (e) { console.log(e.constructor.name, c.length); }"),
+        "TypeError 0"
+    );
+}
+
+#[test]
+fn join_slice_and_tostring_read_holes_through_the_prototype() {
+    assert_eq!(one("Array.prototype[1] = 1; var x = [0]; x.length = 2; console.log(x.join(), x.toString(), x.slice().hasOwnProperty(1));"), "0,1 0,1 true");
+    assert_eq!(one("console.log(Array.prototype.toString.call(true), Array.prototype.toString.call({ join: 1 }));"), "[object Boolean] [object Object]");
+    assert_eq!(one("console.log(Array.prototype.slice.call({ length: 3, 0: 'a' }).hasOwnProperty(1));"), "false");
+}
+
+#[test]
+fn copy_within_coerces_its_arguments() {
+    assert_eq!(one("console.log([0, 1, 2, 3].copyWithin(1, 0, true).join(), [0, 1, 2, 3].copyWithin(1, 0, '-2').join(), [0, 1, 2, 3].copyWithin(1, 0, null).join());"), "0,0,2,3 0,0,1,3 0,1,2,3");
+    assert_eq!(one("console.log(Array.prototype.copyWithin.call(true) instanceof Boolean);"), "true");
+}
+
+#[test]
+fn array_length_definition_coerces_twice_before_checks() {
+    assert_eq!(one("try { Object.defineProperty([], 'length', { value: -1, configurable: true }); } catch (e) { console.log(e.constructor.name); }"), "RangeError");
+    assert_eq!(
+        one("var arr = [1, 2]; var calls = 0; var len = { valueOf() { calls++; if (calls !== 1) Object.defineProperty(arr, 'length', { writable: false }); return arr.length; } }; try { Object.defineProperty(arr, 'length', { value: len, writable: true }); } catch (e) { console.log(e.constructor.name, calls); }"),
+        "TypeError 2"
+    );
+}
+
+#[test]
+fn string_prototype_is_a_string_object_and_string_objects_keep_their_keys() {
+    assert_eq!(one("console.log(Object.prototype.toString.call(String.prototype), String.prototype.valueOf() === '', String.prototype.length);"), "[object String] true 0");
+    assert_eq!(one("var s = new String('abc'); console.log(delete s.length, delete s[0], s.hasOwnProperty('length'));"), "false false true");
+}
+
+#[test]
+fn string_search_methods_honour_regexp_symbol_overrides() {
+    assert_eq!(
+        one("var orig = RegExp.prototype[Symbol.search]; RegExp.prototype[Symbol.search] = function () { return 'hooked ' + this.source; }; try { console.log('target'.search('abc')); } finally { RegExp.prototype[Symbol.search] = orig; }"),
+        "hooked abc"
+    );
+    assert_eq!(
+        one("var re = /./g; Object.defineProperty(re, Symbol.replace, { value: undefined }); console.log('--- /./g --- /a/g ---'.replaceAll(re, 'X'));"),
+        "--- X --- /a/g ---"
+    );
+    assert_eq!(
+        one("class RE extends RegExp { [Symbol.replace](...a) { return 'subclass'; } } console.log('abc'.replaceAll(new RE('b', 'g'), 'z'));"),
+        "subclass"
+    );
+    assert_eq!(one("console.log('o\\u0308'.localeCompare('\\u00f6'));"), "0");
+}
