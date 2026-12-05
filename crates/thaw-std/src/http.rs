@@ -700,6 +700,14 @@ struct IncomingMessage {
     socket: *const NativeSocket,
     /// `request.resume()` -- returns the request itself.
     resume: *const NativeClosure,
+    /// `once` / `off` / `addListener` / `removeListener` / `listenerCount` / `removeAllListeners` over the
+    /// `data` / `end` / `close` listener lists (`addListener` and `removeListener` reuse `on` / `off`).
+    once: *const NativeClosure,
+    off: *const NativeClosure,
+    add_listener: *const NativeClosure,
+    remove_listener: *const NativeClosure,
+    listener_count: *const NativeClosure,
+    remove_all_listeners: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -747,6 +755,10 @@ struct ServerResponse {
     set_max_listeners: *const NativeClosure,
     get_max_listeners: *const NativeClosure,
     socket: *const NativeSocket,
+    /// `writeEarlyHints(hints)` / `writeContinue()` / `writeProcessing()`: 1xx heads written ahead of the final response.
+    write_early_hints: *const NativeClosure,
+    write_continue: *const NativeClosure,
+    write_processing: *const NativeClosure,
 }
 
 #[derive(Clone)]
@@ -815,6 +827,9 @@ struct RequestContext {
     request_body_bytes: NativeClosure,
     request_get_header: NativeClosure,
     request_resume: NativeClosure,
+    request_emitter: [NativeClosure; 4],
+    /// Callbacks of `request.once('data', ...)` listeners: dropped after the chunk that reaches them.
+    request_once_callbacks: Vec<usize>,
     write_bytes: NativeClosure,
     end_bytes: NativeClosure,
     /// The request body received so far, appended to as more arrives
@@ -873,6 +888,7 @@ struct RequestContext {
     res_off: NativeClosure,
     res_destroy: NativeClosure,
     res_emitter: [NativeClosure; 8],
+    res_informational: [NativeClosure; 3],
     /// Lowercased names whose last `setHeader` value was a number.
     numeric_headers: Vec<String>,
     /// `res.on/once("close" | "finish" | "drain", cb)`, in registration order.
@@ -953,6 +969,9 @@ impl RequestContext {
                 set_max_listeners: std::ptr::null(),
                 get_max_listeners: std::ptr::null(),
                 socket: std::ptr::null(),
+                write_early_hints: std::ptr::null(),
+                write_continue: std::ptr::null(),
+                write_processing: std::ptr::null(),
             },
             request: IncomingMessage {
                 method: std::ptr::null(),
@@ -974,6 +993,12 @@ impl RequestContext {
                 aborted: 0,
                 socket: std::ptr::null(),
                 resume: std::ptr::null(),
+                once: std::ptr::null(),
+                off: std::ptr::null(),
+                add_listener: std::ptr::null(),
+                remove_listener: std::ptr::null(),
+                listener_count: std::ptr::null(),
+                remove_all_listeners: std::ptr::null(),
             },
             request_on: NativeClosure::new(
                 request_add_listener as *const c_void,
@@ -999,6 +1024,19 @@ impl RequestContext {
                 request_resume as *const c_void,
                 std::ptr::null_mut(),
             ),
+            request_emitter: [
+                NativeClosure::new(request_once_listener as *const c_void, std::ptr::null_mut()),
+                NativeClosure::new(request_off_listener as *const c_void, std::ptr::null_mut()),
+                NativeClosure::new(
+                    request_listener_count as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+                NativeClosure::new(
+                    request_remove_all_listeners as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+            ],
+            request_once_callbacks: Vec::new(),
             write_bytes: NativeClosure::new(
                 response_write_bytes as *const c_void,
                 std::ptr::null_mut(),
@@ -1082,6 +1120,20 @@ impl RequestContext {
                     std::ptr::null_mut(),
                 ),
             ],
+            res_informational: [
+                NativeClosure::new(
+                    response_write_early_hints as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+                NativeClosure::new(
+                    response_write_continue as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+                NativeClosure::new(
+                    response_write_processing as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+            ],
             numeric_headers: Vec::new(),
             response_listeners: Vec::new(),
             request_close_listeners: Vec::new(),
@@ -1130,6 +1182,15 @@ impl RequestContext {
         context.request.body_bytes = &context.request_body_bytes;
         context.request.get_header = &context.request_get_header;
         context.request.resume = &context.request_resume;
+        for closure in &mut context.request_emitter {
+            closure.context = context_ptr.cast();
+        }
+        context.request.once = &context.request_emitter[0];
+        context.request.off = &context.request_emitter[1];
+        context.request.add_listener = &context.request_on;
+        context.request.remove_listener = &context.request_emitter[1];
+        context.request.listener_count = &context.request_emitter[2];
+        context.request.remove_all_listeners = &context.request_emitter[3];
         for closure in [
             &mut context.res_get_header,
             &mut context.res_get_headers,
@@ -1172,6 +1233,12 @@ impl RequestContext {
         context.response.event_names = &context.res_emitter[5];
         context.response.set_max_listeners = &context.res_emitter[6];
         context.response.get_max_listeners = &context.res_emitter[7];
+        for closure in &mut context.res_informational {
+            closure.context = context_ptr.cast();
+        }
+        context.response.write_early_hints = &context.res_informational[0];
+        context.response.write_continue = &context.res_informational[1];
+        context.response.write_processing = &context.res_informational[2];
         // Node-shaped request values: built once per request, owned by the Json box registry.
         let raw_flat: Vec<String> = raw_headers
             .iter()
@@ -1514,6 +1581,72 @@ unsafe extern "C" fn request_add_listener(
     true
 }
 
+/// `request.once(event, callback)`: `on`, except a `data` listener is dropped after its first chunk.
+unsafe extern "C" fn request_once_listener(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> bool {
+    if string_from_ptr(event) == "data" && !callback.is_null() {
+        request_context(environment)
+            .request_once_callbacks
+            .push(callback as usize);
+    }
+    request_add_listener(environment, event, callback)
+}
+
+/// `request.off(event, callback)` / `removeListener`.
+unsafe extern "C" fn request_off_listener(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> bool {
+    let context = request_context(environment);
+    let callback = callback as usize;
+    match string_from_ptr(event).as_str() {
+        "data" => context
+            .request_data_listeners
+            .retain(|listener| listener.callback != callback),
+        "end" => context
+            .request_end_listeners
+            .retain(|listener| listener.callback != callback),
+        "close" => context
+            .request_close_listeners
+            .retain(|listener| listener.callback != callback),
+        _ => {}
+    }
+    true
+}
+
+/// `request.listenerCount(event)`.
+unsafe extern "C" fn request_listener_count(
+    environment: *const c_void,
+    event: *const c_char,
+) -> f64 {
+    let context = request_context(environment);
+    (match string_from_ptr(event).as_str() {
+        "data" => context.request_data_listeners.len(),
+        "end" => context.request_end_listeners.len(),
+        "close" => context.request_close_listeners.len(),
+        _ => 0,
+    }) as f64
+}
+
+/// `request.removeAllListeners(event)`.
+unsafe extern "C" fn request_remove_all_listeners(
+    environment: *const c_void,
+    event: *const c_char,
+) -> bool {
+    let context = request_context(environment);
+    match string_from_ptr(event).as_str() {
+        "data" => context.request_data_listeners.clear(),
+        "end" => context.request_end_listeners.clear(),
+        "close" => context.request_close_listeners.clear(),
+        _ => {}
+    }
+    true
+}
+
 /// Fires every `request.on("end", ...)` listener for the one-shot helpers
 /// (`createServerOnce`/`serveOnce`/`run_server_many`), which have no event
 /// loop and so never parse a request body at all (always empty) -- there
@@ -1655,6 +1788,13 @@ fn deliver_request_body_listeners(body_complete: bool, context_ptr: *mut Request
     };
     if !new_bytes.is_empty() && !data_listeners.is_empty() {
         let chunk = native_bytes_from_slice(&new_bytes);
+        // A `once('data')` listener is gone before it runs, like Node's wrapper removing itself first.
+        unsafe {
+            let once = std::mem::take(&mut (*context_ptr).request_once_callbacks);
+            (*context_ptr)
+                .request_data_listeners
+                .retain(|listener| !once.contains(&listener.callback));
+        }
         for listener in data_listeners {
             let callback = listener.callback as *const c_void;
             unsafe {
@@ -2222,6 +2362,76 @@ fn frame_as_stream_unless_sized(context: &mut RequestContext) {
     {
         context.state.wrote = true;
     }
+}
+
+/// Writes a 1xx head on the connection right away, ahead of whatever final response follows; bytes the socket
+/// cannot take yet wait in `informational` and go out first with the next write.
+fn send_informational(context: &mut RequestContext, head: Vec<u8>) {
+    if context.connection.is_null()
+        || context.abandoned
+        || context.headers_sent
+        || context.response.headers_sent != 0
+    {
+        return;
+    }
+    let connection = unsafe { &mut *context.connection };
+    connection.informational.extend(head);
+    if connection.response.is_empty() {
+        if let Some(stream) = connection.stream.as_mut() {
+            while !connection.informational.is_empty() {
+                match stream.write(&connection.informational) {
+                    Ok(0) | Err(_) => break,
+                    Ok(length) => {
+                        connection.informational.drain(..length);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `response.writeEarlyHints({ link, ... })`: a `103 Early Hints` head; nothing is sent without a `link`.
+unsafe extern "C" fn response_write_early_hints(
+    environment: *const c_void,
+    hints: *const Value,
+) -> bool {
+    let context = request_context(environment);
+    let entries = crate::http_glue::header_entries_of(hints);
+    let link: Vec<String> = entries
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+        .flat_map(|(_, values)| values.clone())
+        .collect();
+    if link.is_empty() {
+        return true;
+    }
+    let mut head = format!("HTTP/1.1 103 Early Hints\r\nLink: {}\r\n", link.join(", "));
+    for (name, values) in &entries {
+        if !name.eq_ignore_ascii_case("link") {
+            for value in values {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+    }
+    head.push_str("\r\n");
+    send_informational(context, head.into_bytes());
+    true
+}
+
+unsafe extern "C" fn response_write_continue(environment: *const c_void) -> bool {
+    send_informational(
+        request_context(environment),
+        b"HTTP/1.1 100 Continue\r\n\r\n".to_vec(),
+    );
+    true
+}
+
+unsafe extern "C" fn response_write_processing(environment: *const c_void) -> bool {
+    send_informational(
+        request_context(environment),
+        b"HTTP/1.1 102 Processing\r\n\r\n".to_vec(),
+    );
+    true
 }
 
 /// `response.flushHeaders()`: the head goes out now (chunked) instead of with the first body bytes.
@@ -2816,6 +3026,8 @@ struct ConnectionState {
     server: *const ServerState,
     request: Vec<u8>,
     response: Vec<u8>,
+    /// 1xx heads (`writeEarlyHints`, ...) the socket could not take yet: they precede the next response bytes.
+    informational: Vec<u8>,
     written: usize,
     watcher: u64,
     /// Decided once per request, right after the head is parsed
@@ -3491,6 +3703,7 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
         server,
         request: Vec::new(),
         response: Vec::new(),
+        informational: Vec::new(),
         written: 0,
         watcher: 0,
         keep_alive: false,
@@ -4412,6 +4625,14 @@ enum FlushResult {
 }
 
 fn write_response(connection: &mut ConnectionState) -> FlushResult {
+    if connection.written == 0
+        && !connection.informational.is_empty()
+        && !connection.response.is_empty()
+    {
+        let mut head = std::mem::take(&mut connection.informational);
+        head.append(&mut connection.response);
+        connection.response = head;
+    }
     while connection.written < connection.response.len() {
         let Some(stream) = connection.stream.as_mut() else {
             finish_connection(connection);
@@ -6097,6 +6318,7 @@ mod tests {
             server: &*server,
             request,
             response: Vec::new(),
+            informational: Vec::new(),
             written: 0,
             watcher: 0,
             keep_alive: false,
@@ -6488,6 +6710,7 @@ mod tests {
             server: &*server,
             request: Vec::new(),
             response: Vec::new(),
+            informational: Vec::new(),
             written: 0,
             watcher: 0,
             keep_alive: false,
@@ -6579,6 +6802,7 @@ mod tests {
             server: std::ptr::null(),
             request: Vec::new(),
             response: Vec::new(),
+            informational: Vec::new(),
             written: 0,
             watcher: 0,
             keep_alive: false,
