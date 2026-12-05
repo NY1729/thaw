@@ -152,6 +152,47 @@ jobs:
         if: always()
         run: |
           { echo "## shared runtime (${{ matrix.name }})"; echo '```'; tail -60 shared.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # N-API on Windows: an addon built against thaw_napi.lib (imports thaw_napi.dll, whose thunks resolve to the program's exports).
+      - name: N-API addon smoke
+        if: always()
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          export THAW_RT_DIR="$PWD/rtdir-napi"
+          mkdir -p napi/modules/native-add
+          printf 'export declare function add(a: number, b: number): number;\n' > napi/modules/native-add/package.d.ts
+          cat > napi/addon.c <<'C'
+          #include <stddef.h>
+          typedef void* napi_env; typedef void* napi_value; typedef void* napi_callback_info; typedef int napi_status;
+          extern napi_status napi_get_cb_info(napi_env, napi_callback_info, size_t*, napi_value*, napi_value*, void**);
+          extern napi_status napi_get_value_double(napi_env, napi_value, double*);
+          extern napi_status napi_create_double(napi_env, double, napi_value*);
+          extern napi_status napi_create_function(napi_env, const char*, size_t, napi_value (*)(napi_env, napi_callback_info), void*, napi_value*);
+          extern napi_status napi_set_named_property(napi_env, napi_value, const char*, napi_value);
+          static napi_value add(napi_env env, napi_callback_info info) {
+            size_t argc = 2; napi_value argv[2]; double a, b; napi_value result;
+            napi_get_cb_info(env, info, &argc, argv, 0, 0);
+            napi_get_value_double(env, argv[0], &a); napi_get_value_double(env, argv[1], &b);
+            napi_create_double(env, a + b, &result); return result;
+          }
+          __declspec(dllexport) napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+            napi_value fn;
+            napi_create_function(env, "add", 3, add, 0, &fn);
+            napi_set_named_property(env, exports, "add", fn);
+            return exports;
+          }
+          C
+          printf 'import { add } from "native-add";\nfunction main(): void { console.log(add(20, 22)); }\n' > napi/main.ts
+          {
+            lib=$(./target/debug/thaw.exe napi-lib)
+            echo "thaw_napi.lib: $lib"; ls -R "$THAW_RT_DIR/napi"
+            clang -fuse-ld=lld -shared -o napi/modules/native-add/native.node napi/addon.c "$lib"
+            llvm-readobj --coff-imports napi/modules/native-add/native.node | grep -E "Name:|Symbol:"
+            ./target/debug/thaw.exe build napi/main.ts -o napi/app.exe --registry napi/modules --no-install
+            ./napi/app.exe | tee napi/out.txt
+            grep -qx 42 napi/out.txt
+          } 2>&1 | tee napi.log
+          { echo "## N-API (${{ matrix.name }})"; echo '```'; tail -60 napi.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       # A small socket/fd-free slice of tests/node-compat (thaw vs the runner's node); failures are listed, not gating.
       - name: node-compat subset
         if: always()

@@ -7,6 +7,7 @@ use thaw_llvm::HirCompiler;
 mod event_emitter_base;
 mod module_graph;
 mod msvc;
+mod napi_win;
 mod rt_dll;
 // thaw-js calls thaw-std symbols that MSVC's linker wants defined even in this (non-program) binary.
 #[cfg(windows)]
@@ -104,6 +105,12 @@ fn real_main() {
         }
         Some("install-rt") => {
             if let Err(err) = rt_dll::run_install_rt(&args[2..]) {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+        Some("napi-lib") => {
+            if let Err(err) = run_napi_lib() {
                 eprintln!("error: {err}");
                 std::process::exit(1);
             }
