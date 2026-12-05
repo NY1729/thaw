@@ -1269,6 +1269,8 @@ unsafe extern "C" {
     fn thaw_typed_alloc(n: f64, kind: f64) -> *mut u8;
     fn thaw_bytes_alloc(size: f64) -> *mut u8;
     fn thaw_arraybuffer_alloc(size: f64) -> *mut u8;
+    fn thaw_sab_share(buffer: *const u8) -> f64;
+    fn thaw_sab_from_id(id: f64) -> *mut u8;
     fn thaw_bytes_as_u8(buffer: *mut u8) -> *mut u8;
     fn thaw_bytes_from_external(
         store_data: *mut u8,
@@ -4813,6 +4815,20 @@ fn write_graph_token(
 ) {
     // A native byte view crosses by reference: one `x` node per view record (thaw-js aliases the store). A message to
     // another thread copies it instead (`thaw_worker_encode`): the store belongs to this thread's arena.
+    // A `SharedArrayBuffer` crosses to another thread as the id of its refcounted store (no copy): one node per record.
+    if let (Value::Bytes(bytes), true) = (value, GRAPH_COPY_BYTES.with(Cell::get)) {
+        if bytes.typed == 0
+            && bytes.kind() == 1
+            && unsafe { thaw_bytes_console_info(bytes.record, 7.0) } != 0.0
+        {
+            let index = *ids.entry(bytes.record as usize).or_insert_with(|| {
+                nodes.push(value.clone());
+                nodes.len() - 1
+            });
+            out.extend_from_slice(format!("{{\"r\":{index}}}").as_bytes());
+            return;
+        }
+    }
     if let (Value::Bytes(bytes), false) = (value, GRAPH_COPY_BYTES.with(Cell::get)) {
         let key = bytes.record as usize;
         let index = *ids.entry(key).or_insert_with(|| {
@@ -4943,6 +4959,13 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
         }
         let node = nodes[index].clone();
         if let Value::Bytes(bytes) = &node {
+            if GRAPH_COPY_BYTES.with(Cell::get) {
+                // Retained here, released by whichever thread decodes the node (`{"sab":id}`).
+                let id = unsafe { thaw_sab_share(bytes.record) };
+                out.extend_from_slice(format!("{{\"sab\":{id}}}").as_bytes());
+                index += 1;
+                continue;
+            }
             write_bytes_node(bytes, &mut out);
             index += 1;
             continue;
@@ -5419,6 +5442,16 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 b"timestamp".to_vec(),
                 timestamp,
             )])))
+        } else if let Some(id) = fields.get(b"sab".as_slice()).and_then(Value::as_f64) {
+            let record = unsafe { thaw_sab_from_id(id) };
+            if record.is_null() {
+                return None;
+            }
+            Value::Bytes(Rc::new(BytesRef {
+                record,
+                _root: thaw_arena::ArenaRoot::new(record as usize),
+                typed: 0,
+            }))
         } else if let Some(node) = fields.get(b"xj".as_slice()).and_then(Value::as_object) {
             external_bytes_value(node)?
         } else if let Some(bytes) = fields.get(b"b".as_slice()).and_then(Value::as_array) {

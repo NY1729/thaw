@@ -232,7 +232,7 @@ fn native_typed_parameters(module: &mut Module) {
     }
 }
 
-const ATOMICS_OPERATIONS: &[&str] = &["load", "store", "add", "sub", "and", "or", "xor", "exchange", "compareExchange"];
+const ATOMICS_OPERATIONS: &[&str] = &["load", "store", "add", "sub", "and", "or", "xor", "exchange", "compareExchange", "wait", "notify"];
 const SELF_RETURNING_TYPED_METHODS: &[&str] = &["fill", "reverse", "sort", "copyWithin"];
 const PRODUCING_TYPED_METHODS: &[&str] = &["subarray", "slice", "map", "filter", "toSorted", "toReversed", "with"];
 
@@ -263,6 +263,71 @@ fn shared_buffer_uses_ok(name: &str, stmts: &[Stmt]) -> bool {
                 && matches!(&member.prop, swc_ecma_ast::MemberProp::Ident(prop) if prop.sym == "byteLength");
             if !measured {
                 member.visit_children_with(self);
+            }
+        }
+        // `new Worker(file, { workerData: { sab } })` / `port.postMessage({ sab })`: the buffer crosses to another
+        // thread by reference (the codec shares its refcounted store), so it stays native.
+        fn visit_new_expr(&mut self, construction: &swc_ecma_ast::NewExpr) {
+            if matches!(construction.callee.as_ref(), Expr::Ident(class) if class.sym == "Worker") {
+                if let Some([file, options]) = construction.args.as_deref() {
+                    file.visit_with(self);
+                    if let Expr::Object(options) = options.expr.as_ref() {
+                        for prop in &options.props {
+                            match prop {
+                                swc_ecma_ast::PropOrSpread::Prop(prop)
+                                    if matches!(prop.as_ref(), swc_ecma_ast::Prop::KeyValue(pair)
+                                        if matches!(&pair.key, swc_ecma_ast::PropName::Ident(key) if key.sym == "workerData")) =>
+                                {
+                                    let swc_ecma_ast::Prop::KeyValue(pair) = prop.as_ref() else { unreachable!() };
+                                    self.message_value(&pair.value);
+                                }
+                                other => other.visit_with(self),
+                            }
+                        }
+                    } else {
+                        options.visit_with(self);
+                    }
+                    return;
+                }
+            }
+            construction.visit_children_with(self);
+        }
+        fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
+            if let (Callee::Expr(callee), [message, rest @ ..]) = (&call.callee, call.args.as_slice()) {
+                if matches!(callee.as_ref(), Expr::Member(member)
+                    if matches!(&member.prop, swc_ecma_ast::MemberProp::Ident(prop) if prop.sym == "postMessage"))
+                    && message.spread.is_none()
+                {
+                    callee.visit_with(self);
+                    self.message_value(&message.expr);
+                    rest.visit_with(self);
+                    return;
+                }
+            }
+            call.visit_children_with(self);
+        }
+    }
+    impl BufferUses<'_> {
+        /// A message value: the buffer itself or as a direct property value of an object literal.
+        fn message_value(&mut self, value: &Expr) {
+            match value {
+                Expr::Ident(id) if id.sym == self.name => {}
+                Expr::Object(object) => {
+                    for prop in &object.props {
+                        match prop {
+                            swc_ecma_ast::PropOrSpread::Prop(prop) => match prop.as_ref() {
+                                swc_ecma_ast::Prop::Shorthand(id) if id.sym == self.name => {}
+                                swc_ecma_ast::Prop::KeyValue(pair) => {
+                                    pair.key.visit_with(self);
+                                    self.message_value(&pair.value);
+                                }
+                                other => other.visit_with(self),
+                            },
+                            other => other.visit_with(self),
+                        }
+                    }
+                }
+                other => other.visit_with(self),
             }
         }
     }
