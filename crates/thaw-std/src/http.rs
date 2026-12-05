@@ -1993,7 +1993,10 @@ fn mark_response_ended(context: &mut RequestContext) {
 
 /// The connection went away before the response finished: `close` only, with `writableFinished` still false.
 fn mark_response_aborted(context: &mut RequestContext) {
-    if context.response.writable_ended != 0 || context.response.writable_finished != 0 {
+    if context.response.writable_ended != 0
+        || context.response.writable_finished != 0
+        || context.request.aborted != 0
+    {
         return;
     }
     context.request.aborted = 1;
@@ -2762,7 +2765,15 @@ fn client_hung_up(connection: &mut ConnectionState) -> bool {
             // read by a half-closed peer, so that case is preserved.
             Ok(0) => {
                 connection.peer_read_closed = true;
-                connection.awaiting_handler && !connection.streaming
+                // Node (httpAllowHalfOpen=false) emits the request's `aborted`/`close` and the response's
+                // `close` on the client's FIN even while a response is streaming, then ends the socket.
+                if connection.streaming
+                    && !connection.response_ended
+                    && !connection.response_ctx.is_null()
+                {
+                    mark_response_aborted(unsafe { &mut *connection.response_ctx });
+                }
+                connection.awaiting_handler || (connection.streaming && !connection.response_ended)
             }
             Ok(_) => false,
             Err(error)
@@ -6817,18 +6828,12 @@ mod tests {
         assert!(thaw_arena::was_reclaimed(callback as usize));
     }
 
-    // Unrun regression: a peer can finish sending and still receive delayed chunks.
+    // Node (httpAllowHalfOpen=false): a peer that finishes sending aborts the request even while a response streams.
     #[test]
-    fn peer_send_eof_preserves_pending_streamed_response() {
+    fn peer_send_eof_aborts_pending_streamed_response() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         client.shutdown(Shutdown::Write).unwrap();
         let mut connection = ConnectionState {
             stream: Some(stream),
@@ -6862,49 +6867,12 @@ mod tests {
             socket_timeout_cbs: Vec::new(),
             deferred_box_free: false,
         };
-        assert!(!client_hung_up(&mut connection));
-        assert!(connection.peer_read_closed);
-        assert!(!connection.client_gone);
-        // EOF can follow the last body bytes already buffered by a prior read.
-        let mut context = RequestContext::new("POST", "/", &[], &[], std::ptr::null_mut());
+        let mut context = RequestContext::new("GET", "/", &[], &[], std::ptr::null_mut());
         connection.response_ctx = &mut *context;
-        connection.request.extend_from_slice(b"abc");
-        connection.body_plan = BodyPlan::Fixed(3);
-        connection.body_complete = false;
-        assert!(matches!(
-            feed_parked_request_body(&mut connection),
-            ParkedBodyFeed::Fed
-        ));
-        assert!(connection.body_complete);
-        assert_eq!(context._raw_body, b"abc");
+        assert!(client_hung_up(&mut connection));
+        assert!(connection.peer_read_closed);
+        assert_eq!(context.request.aborted, 1);
         connection.response_ctx = std::ptr::null_mut();
-        connection.request.clear();
-        // The parked async handler may resume and produce multiple chunks.
-        for chunk in [b"first".as_slice(), b"second".as_slice()] {
-            connection.response.extend_from_slice(chunk);
-            assert!(matches!(
-                write_response(&mut connection),
-                FlushResult::Pending
-            ));
-            assert!(connection.stream.is_some());
-            assert_eq!(connection.watcher, 0);
-            let mut received = vec![0; chunk.len()];
-            client.read_exact(&mut received).unwrap();
-            assert_eq!(received, chunk);
-        }
-        // Already buffered pipeline requests survive peer send EOF too.
-        connection.streaming = false;
-        connection.keep_alive = true;
-        connection
-            .request
-            .extend_from_slice(b"GET /next HTTP/1.1\r\nHost: local\r\n\r\n");
-        connection.consumed = 0;
-        assert!(matches!(
-            write_response(&mut connection),
-            FlushResult::KeptAlive
-        ));
-        assert!(connection.request.starts_with(b"GET /next"));
-        assert_eq!(connection.watcher, 0);
     }
 
     /// Drops the (time-dependent) `Date:` header line from a rendered head.
