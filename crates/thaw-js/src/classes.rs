@@ -32,12 +32,16 @@ impl Interp {
         class: &a::Class,
         scope: &Rc<Scope>,
     ) -> R<Value> {
-        let parent = match &class.super_class {
-            Some(e) => Some(self.eval(e, scope)?),
-            None => None,
-        };
         let cscope = Scope::new(Some(scope.clone()));
         cscope.strict.set(true);
+        // the heritage is evaluated inside the class scope: the class's own name is in its TDZ there
+        if let (Some(i), Some(_)) = (ident, &class.super_class) {
+            cscope.declare(i.sym.as_ref(), Value::Hole, false);
+        }
+        let parent = match &class.super_class {
+            Some(e) => Some(self.eval(e, &cscope)?),
+            None => None,
+        };
         // every evaluation of a class gets its own private names; references resolve through `%pk:<name>`
         let eval_id = NEXT_CLASS_EVAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut private_keys: HashMap<String, Rc<str>> = HashMap::new();
@@ -197,6 +201,12 @@ impl Interp {
         put_hidden(&proto, "constructor", ctor.clone());
         if let Some(n) = &name {
             cscope.declare(n, ctor.clone(), false);
+        }
+        // NamedEvaluation hint: an anonymous class is named before its static elements run
+        if let Some((lo, hint)) = self.rt.class_name_hint.take() {
+            if name.is_none() && lo == class.span.lo.0 {
+                put_with(&ctor_obj, "name", Value::str(&hint), false, false, true);
+            }
         }
         cscope.declare("%class", ctor.clone(), false);
         let static_scope = Scope::new(Some(cscope.clone()));
@@ -367,6 +377,12 @@ impl Interp {
         let info = def.class.as_ref().expect("checked above");
         let (fields, scope) = (&info.fields, info.field_scope.clone());
         if let Value::Object(target) = this {
+            if !methods.is_empty() && (target.ext.get() != 0 || target.frozen.get()) {
+                return self.throw_error(
+                    "TypeError",
+                    "Cannot define private methods on a non-extensible object",
+                );
+            }
             for m in &methods {
                 if target.position(&m.key).is_some() {
                     return self.private_twice(&m.key);
@@ -403,8 +419,29 @@ impl Interp {
             };
             if key.starts_with("@@priv:") {
                 self.private_add(target, key, v)?;
+<<<<<<< HEAD
             } else {
                 crate::put_rc(target, key, v);
+=======
+            } else if target.ext.get() == 0
+                && !target.frozen.get()
+                && matches!(&*target.kind.borrow(), Kind::Plain)
+            {
+                crate::put_rc(target, key, v);
+            } else {
+                // CreateDataPropertyOrThrow: a Proxy sees `defineProperty`, a non-extensible object refuses
+                let d = self.plain();
+                put(&d, "value", v);
+                put(&d, "writable", Value::Bool(true));
+                put(&d, "enumerable", Value::Bool(true));
+                put(&d, "configurable", Value::Bool(true));
+                if !crate::reflect::define(self, target, key, &Value::Object(d))? {
+                    return self.throw_error(
+                        "TypeError",
+                        &format!("Cannot define property {key}, object is not extensible"),
+                    );
+                }
+>>>>>>> origin/main
             }
         }
         Ok(())
@@ -467,8 +504,22 @@ impl Interp {
             return Ok(this.clone());
         }
         let Some((def, scope)) = class_parts else {
+            // a wrapper constructor (Boolean, Number, String, ...) builds its object through the construct path;
+            // any other native runs as a constructor call (Symbol rejects it)
+            let wrap = find_own(co, "@@wrap").is_some();
+            let ntv = match &nt {
+                Some(v @ Value::Object(_)) => v.clone(),
+                _ => ctor.clone(),
+            };
             self.rt.pending_nt = nt;
-            let r = self.call(ctor, this, args);
+            let r = if wrap {
+                self.construct_with(ctor, args, &ntv)
+            } else if matches!(&*co.kind.borrow(), Kind::Native(_)) {
+                self.call_as(ctor, this, args, true)
+            } else {
+                self.call(ctor, this, args)
+            };
+            self.rt.constructing = false;
             self.rt.pending_nt = None;
             let r = r?;
             // a native base constructor (Set, Map, Array, Promise, ...) builds its own object:
@@ -488,6 +539,10 @@ impl Interp {
                 {
                     let k = std::mem::replace(&mut *n.kind.borrow_mut(), Kind::Plain);
                     *t.kind.borrow_mut() = k;
+                    // own properties the native gave its object (String `length`, RegExp `lastIndex`, ...)
+                    n.force_lazy();
+                    *t.raw_props.borrow_mut() = std::mem::take(&mut *n.raw_props.borrow_mut());
+                    *t.raw_props.index.borrow_mut() = n.raw_props.index.borrow_mut().take();
                     return Ok(this.clone());
                 }
             }
@@ -514,7 +569,15 @@ impl Interp {
                 self.call_closure(ctor, &def, &scope, this, args)
             } else if info.explicit_ctor {
                 self.rt.pending_nt = nt.clone();
-                self.call_closure(ctor, &def, &scope, this, args)
+                self.rt.ctor_this = None;
+                let r = self.call_closure(ctor, &def, &scope, this, args)?;
+                // no object returned: the constructor's final `this` (super() may have returned another object)
+                if info.derived && matches!(r, Value::Undefined) {
+                    if let Some(t @ Value::Object(_)) = self.rt.ctor_this.take() {
+                        return Ok(t);
+                    }
+                }
+                Ok(r)
             } else {
                 let parent = info.parent.clone().unwrap_or(Value::Undefined);
                 let mut over = None;
@@ -541,7 +604,9 @@ impl Interp {
     pub(crate) fn super_call(&mut self, args: &[Value], scope: &Rc<Scope>) -> R<Value> {
         self.rt.super_calls += 1;
         let class = self.lookup(scope, "%class").unwrap_or(Value::Undefined);
-        let this = self.this_of(scope);
+        let this = self
+            .lookup(scope, "%thisobj")
+            .unwrap_or_else(|| self.this_of(scope));
         let parent = match &class {
             Value::Object(co) => match &*co.kind.borrow() {
                 Kind::Closure { def, .. } => def.class.as_ref().and_then(|i| i.parent.clone()),
@@ -555,17 +620,7 @@ impl Interp {
         self.rt.pending_nt = self.lookup(scope, "%newtarget");
         let r = self.init_instance(&parent, &this, args);
         self.rt.pending_nt = None;
-        // a base constructor that returns another object makes that object `this` (and gets the fields)
-        let this = match r? {
-            over @ Value::Object(_)
-                if !is_native_fn(&parent)
-                    && !matches!((&over, &this), (Value::Object(o), Value::Object(t)) if Rc::ptr_eq(o, t)) =>
-            {
-                scope.rebind_this(over.clone());
-                over
-            }
-            _ => this,
-        };
+        let r = r?;
         // a second super() in one constructor call runs the parent again, then fails on the already bound `this`
         let mut cur = Some(scope.clone());
         while let Some(s) = cur {
@@ -581,6 +636,20 @@ impl Interp {
             }
             cur = s.parent.clone();
         }
+        // a base constructor that returns another object makes that object `this` (and gets the fields)
+        let this = match r {
+            over @ Value::Object(_)
+                if !is_native_fn(&parent)
+                    && !matches!((&over, &this), (Value::Object(o), Value::Object(t)) if Rc::ptr_eq(o, t)) =>
+            {
+                scope.rebind_this(over.clone());
+                over
+            }
+            _ => {
+                scope.rebind_this(this.clone());
+                this
+            }
+        };
         self.run_fields(&class, &this)?;
         Ok(Value::Undefined)
     }
@@ -739,6 +808,13 @@ impl Interp {
     pub(crate) fn private_add(&mut self, o: &Obj, key: &str, v: Value) -> R<()> {
         if o.position(key).is_some() {
             return self.private_twice(key);
+        }
+        // PrivateFieldAdd: a non-extensible object takes no private elements
+        if o.ext.get() != 0 || o.frozen.get() {
+            return self.throw_error(
+                "TypeError",
+                "Cannot define private field on a non-extensible object",
+            );
         }
         put_with(o, key, v, true, false, true);
         Ok(())

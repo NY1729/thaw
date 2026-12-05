@@ -7,6 +7,10 @@ use thaw_llvm::HirCompiler;
 mod event_emitter_base;
 mod module_graph;
 mod msvc;
+<<<<<<< HEAD
+=======
+mod napi_win;
+>>>>>>> origin/main
 mod rt_dll;
 // thaw-js calls thaw-std symbols that MSVC's linker wants defined even in this (non-program) binary.
 #[cfg(windows)]
@@ -17,7 +21,11 @@ include!("node_compat.rs");
 include!("completeness.rs");
 include!("js_infer_report.rs");
 
+<<<<<<< HEAD
 const USAGE: &str = "usage: thaw <script.ts> [arguments...]\n       thaw prepare\n       thaw install [directory]\n       thaw add <package>... [--prefix <directory>]\n       thaw run <file.ts> [arguments...]\n       thaw run <package-script> [--prefix <directory>]\n       thaw x <package>[@<version>] [--] [arguments...]\n       thaw dev <input.ts|project> [build options]\n       thaw build <input.ts|project> [-o <output>] [--static] [--external-native] [--no-install] [--icu4c] [--fast-compile] [--assets <directory> | --vite <directory>] [--link <path>]... [--bridge <path.d.ts>]... [--ffi-metadata <path.json>]... [--registry <dir>] [--use <package>]...\n       thaw inspect <executable>\n       thaw install-rt <abi-hash>\n       thaw rt list|prune --keep <abi-hash>...\n       thaw compat [manifest.json]\n       thaw node-compat [manifest.json|directory]\n       thaw completeness [--json] [--with-node]\n       thaw registry add <package>[@<version>] [--registry <dir>] [--from-node-modules <dir>]\n       thaw --help\n       thaw --version";
+=======
+const USAGE: &str = "usage: thaw <script.ts> [arguments...]\n       thaw prepare\n       thaw install [directory]\n       thaw add <package>... [--prefix <directory>]\n       thaw run <file.ts> [arguments...]\n       thaw run <package-script> [--prefix <directory>]\n       thaw x <package>[@<version>] [--] [arguments...]\n       thaw dev <input.ts|project> [build options]\n       thaw build <input.ts|project> [-o <output>] [--static] [--external-native] [--no-install] [--icu4c] [--fast-compile] [--assets <directory> | --vite <directory>] [--link <path>]... [--bridge <path.d.ts>]... [--ffi-metadata <path.json>]... [--registry <dir>] [--use <package>]...\n       thaw inspect <executable>\n       thaw install-rt <abi-hash>\n       thaw napi-lib\n       thaw rt list|prune --keep <abi-hash>...\n       thaw compat [manifest.json]\n       thaw node-compat [manifest.json|directory]\n       thaw completeness [--json] [--with-node]\n       thaw registry add <package>[@<version>] [--registry <dir>] [--from-node-modules <dir>]\n       thaw --help\n       thaw --version";
+>>>>>>> origin/main
 
 fn main() {
     // The compiler recurses deeply on large sources; the 8 MB main-thread stack overflows, so run
@@ -108,6 +116,15 @@ fn real_main() {
                 std::process::exit(1);
             }
         }
+<<<<<<< HEAD
+=======
+        Some("napi-lib") => {
+            if let Err(err) = run_napi_lib() {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+>>>>>>> origin/main
         Some("rt") => {
             if let Err(err) = rt_dll::run_rt(&args[2..]) {
                 eprintln!("error: {err}");

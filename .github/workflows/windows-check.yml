@@ -152,6 +152,89 @@ jobs:
         if: always()
         run: |
           { echo "## shared runtime (${{ matrix.name }})"; echo '```'; tail -60 shared.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+<<<<<<< HEAD
+=======
+      # N-API on Windows: an addon built against thaw_napi.lib (imports thaw_napi.dll, whose thunks resolve to the program's exports).
+      - name: N-API addon smoke
+        if: always()
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          export THAW_RT_DIR="$PWD/rtdir-napi" THAW_NAPI_TRACE=1
+          mkdir -p napi/modules/native-add
+          printf 'export declare function add(a: number, b: number): number;\n' > napi/modules/native-add/package.d.ts
+          cat > napi/addon.c <<'C'
+          #include <stddef.h>
+          int _fltused = 0;
+          typedef void* napi_env; typedef void* napi_value; typedef void* napi_callback_info; typedef int napi_status;
+          extern napi_status napi_get_cb_info(napi_env, napi_callback_info, size_t*, napi_value*, napi_value*, void**);
+          extern napi_status napi_get_value_double(napi_env, napi_value, double*);
+          extern napi_status napi_create_double(napi_env, double, napi_value*);
+          extern napi_status napi_create_function(napi_env, const char*, size_t, napi_value (*)(napi_env, napi_callback_info), void*, napi_value*);
+          extern napi_status napi_set_named_property(napi_env, napi_value, const char*, napi_value);
+          static napi_value add(napi_env env, napi_callback_info info) {
+            size_t argc = 2; napi_value argv[2]; double a, b; napi_value result;
+            napi_get_cb_info(env, info, &argc, argv, 0, 0);
+            napi_get_value_double(env, argv[0], &a); napi_get_value_double(env, argv[1], &b);
+            napi_create_double(env, a + b, &result); return result;
+          }
+          __declspec(dllexport) napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+            napi_value fn;
+            napi_create_function(env, "add", 3, add, 0, &fn);
+            napi_set_named_property(env, exports, "add", fn);
+            return exports;
+          }
+          C
+          printf 'import { add } from "native-add";\nfunction main(): void { console.log(add(20, 22)); }\n' > napi/main.ts
+          {
+            lib=$(./target/debug/thaw.exe napi-lib)
+            echo "thaw_napi.lib: $lib"; ls -R "$THAW_RT_DIR/napi"
+            clang -fuse-ld=lld -shared -nostdlib -Wl,-noentry -o napi/modules/native-add/native.node napi/addon.c "$lib"
+            llvm-readobj --coff-imports napi/modules/native-add/native.node | grep -E "Name:|Symbol:"
+            ./target/debug/thaw.exe build napi/main.ts -o napi/app.exe --registry napi/modules --no-install
+            ./napi/app.exe | tee napi/out.txt
+            grep -qx 42 napi/out.txt
+          } 2>&1 | tee napi.log
+          { echo "## N-API (${{ matrix.name }})"; echo '```'; tail -60 napi.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # Prebuilt addons from npm, unmodified: node-gyp builds delay-load node.exe (their hook resolves it to the host exe, which
+      # exports every napi_*), napi-rs builds look napi_* up in the host module at run time. Informational.
+      - name: Prebuilt N-API addons
+        if: always()
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          export THAW_RT_DIR="$PWD/rtdir-napi" THAW_NAPI_TRACE=1
+          crash_report() { # $1 = exe, $2 = log: disassemble around the crash and list sections
+            rip=$(grep -o 'rip_rva=0x[0-9a-f]*' "$2" | tail -1 | cut -d= -f2 || true); fault=$(grep -o 'fault_rva=0x[0-9a-f]*' "$2" | tail -1 | cut -d= -f2 || true)
+            if [ -z "$rip" ]; then return 0; fi
+            echo "-- crash rip_rva=$rip fault_rva=$fault"; llvm-readobj --sections "$1" | grep -E "Name:|VirtualSize:|VirtualAddress:|Characteristics" | tr '\n' ' ' | sed 's/Name:/\nName:/g'
+            echo; llvm-objdump -d --no-show-raw-insn --start-address=$((0x140000000 + rip - 80)) --stop-address=$((0x140000000 + rip + 24)) "$1" | tail -30
+          }
+          mkdir -p pre && cd pre
+          npm pack bcrypt @node-rs/bcrypt-win32-x64-msvc --silent
+          mkdir b n && tar -xzf bcrypt-*.tgz -C b && tar -xzf node-rs-bcrypt-win32-x64-msvc-*.tgz -C n
+          cd ..
+          {
+            echo "== imports of the prebuilt addons"
+            llvm-readobj --coff-imports pre/b/package/prebuilds/win32-x64/bcrypt.node | grep -E "^(Import|DelayImport)|^  Name:"
+            echo "== bcrypt (node-gyp, delay-loads node.exe)"
+            mkdir -p pre/mods/bcrypt-native
+            cp pre/b/package/prebuilds/win32-x64/bcrypt.node pre/mods/bcrypt-native/native.node
+            printf 'export declare function encrypt_sync(data: string, salt: string): string;\nexport declare function compare_sync(data: string, hash: string): boolean;\n' > pre/mods/bcrypt-native/package.d.ts
+            printf 'import { encrypt_sync, compare_sync } from "bcrypt-native";\nfunction main(): void { const h: string = encrypt_sync("pw", "$2b$04$abcdefghijklmnopqrstu."); console.log(compare_sync("pw", h)); console.log(compare_sync("no", h)); }\n' > pre/bcrypt.ts
+            ./target/debug/thaw.exe build pre/bcrypt.ts -o pre/bcrypt.exe --registry pre/mods --no-install
+            echo "exports napi_ in the program: $(llvm-readobj --coff-exports pre/bcrypt.exe | grep -c 'Name: napi_')"
+            code=0; ./pre/bcrypt.exe 2> pre/bcrypt.err || code=$?; cat pre/bcrypt.err; echo "bcrypt exit $code"; crash_report pre/bcrypt.exe pre/bcrypt.err
+            echo "== @node-rs/bcrypt (napi-rs)"
+            mkdir -p pre/mods/node-rs-bcrypt
+            cp pre/n/package/bcrypt.win32-x64-msvc.node pre/mods/node-rs-bcrypt/native.node
+            printf 'export declare function hashSync(input: string, cost: number): string;\nexport declare function verifySync(input: string, hash: string): boolean;\n' > pre/mods/node-rs-bcrypt/package.d.ts
+            printf 'import { hashSync, verifySync } from "node-rs-bcrypt";\nfunction main(): void { const h: string = hashSync("pw", 4); console.log(verifySync("pw", h)); }\n' > pre/nr.ts
+            ./target/debug/thaw.exe build pre/nr.ts -o pre/nr.exe --registry pre/mods --no-install
+            code=0; ./pre/nr.exe || code=$?; echo "node-rs exit $code (the addon loaded and its init ran if an argument-type error from the addon follows: the raw binding signature of this package version is a guess)"
+          } 2>&1 | tee pre.log
+          { echo "## prebuilt N-API addons (${{ matrix.name }})"; echo '```'; tail -60 pre.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+>>>>>>> origin/main
       # A small socket/fd-free slice of tests/node-compat (thaw vs the runner's node); failures are listed, not gating.
       - name: node-compat subset
         if: always()
