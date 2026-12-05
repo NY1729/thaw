@@ -2853,6 +2853,13 @@ impl Interp {
         // The indirect (global-scope) form; a direct call is recognised by the interpreter's Call arm.
         let eval = self.native(|it, _, args| match arg(args, 0) {
             Value::Str(src) => {
+                // a context realm evaluates in its sandboxed global (vars and functions land on the sandbox)
+                if let (Some(script), Some(sb)) = (
+                    it.vm_script.clone(),
+                    crate::vm::sandbox_of(&it.global_object),
+                ) {
+                    return it.run_vm_script(&src, &script, &sb, &mut Vec::new(), &mut Vec::new());
+                }
                 let global = it.global.clone();
                 it.direct_eval(&src, &global)
             }

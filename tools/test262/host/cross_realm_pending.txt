@@ -1,14 +1,3 @@
 test/built-ins/Function/call-bind-this-realm-undef.js
-test/built-ins/Function/internals/Call/class-ctor-realm.js
-test/built-ins/Proxy/defineProperty/targetdesc-undefined-target-is-not-extensible-realm.js
-test/built-ins/ThrowTypeError/distinct-cross-realm.js
-test/language/eval-code/indirect/realm.js
-test/language/expressions/async-generator/eval-body-proto-realm.js
-test/language/expressions/class/private-getter-brand-check-multiple-evaluations-of-class-realm-function-ctor.js
-test/language/expressions/class/private-getter-brand-check-multiple-evaluations-of-class-realm.js
-test/language/expressions/class/private-method-brand-check-multiple-evaluations-of-class-realm-function-ctor.js
-test/language/expressions/class/private-method-brand-check-multiple-evaluations-of-class-realm.js
-test/language/expressions/class/private-setter-brand-check-multiple-evaluations-of-class-realm-function-ctor.js
-test/language/expressions/class/private-setter-brand-check-multiple-evaluations-of-class-realm.js
 test/language/types/reference/get-value-prop-base-primitive-realm.js
 test/language/types/reference/put-value-prop-base-primitive-realm.js

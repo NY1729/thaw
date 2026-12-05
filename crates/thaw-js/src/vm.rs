@@ -542,3 +542,34 @@ pub(crate) fn with_realm<T>(it: &Interp, tag: u16, f: impl FnOnce(&Interp) -> T)
         Some(f(&r.interp))
     })
 }
+
+/// Runs `body` on the idle realm `tag` (`None` when it is busy, gone or this one): the caller's depth and stack limit
+/// follow. The caller then runs the work itself.
+pub(crate) fn on_realm<T>(
+    it: &mut Interp,
+    tag: u16,
+    body: impl FnOnce(&mut Interp) -> T,
+) -> Option<T> {
+    let claimed = CONTEXTS.with(|c| {
+        let mut c = c.borrow_mut();
+        let (id, slot) = c.iter_mut().find(|(_, s)| {
+            !s.busy
+                && s.realm
+                    .as_ref()
+                    .is_some_and(|r| tag_of(r.interp.realm_id) == tag)
+        })?;
+        slot.busy = true;
+        Some((*id, slot.realm.take()?))
+    });
+    let (id, mut realm) = claimed?;
+    realm.interp.restore(it.snapshot());
+    realm.interp.rt.pending_nt = it.rt.pending_nt.take();
+    let r = body(&mut realm.interp);
+    CONTEXTS.with(|c| {
+        if let Some(slot) = c.borrow_mut().get_mut(&id) {
+            slot.realm = Some(realm);
+            slot.busy = false;
+        }
+    });
+    Some(r)
+}

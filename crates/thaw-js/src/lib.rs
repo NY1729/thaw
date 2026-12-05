@@ -4040,6 +4040,14 @@ impl Interp {
         if matches!(&*fo.kind.borrow(), Kind::Proxy(_)) {
             return self.proxy_call(fo, this, args);
         }
+        // a function of another context realm runs on that realm's Interp (its own hints, intrinsics and errors)
+        let tag = fo.realm_tag.get();
+        if tag != 0 && tag != self.own_tag() && matches!(&*fo.kind.borrow(), Kind::Closure { .. }) {
+            if let Some(r) = vm::on_realm(self, tag, |sub| sub.call_as(f, this, args, constructing))
+            {
+                return r;
+            }
+        }
         let callee = match &*fo.kind.borrow() {
             Kind::Native(n) => Callee::Native(n.clone()),
             Kind::Closure { def, .. } if def.class.is_some() => {
@@ -4178,7 +4186,7 @@ impl Interp {
                 this.clone()
             } else {
                 match this {
-                    Value::Undefined | Value::Null => Value::Object(self.global_object.clone()),
+                    Value::Undefined | Value::Null => self.sloppy_this_global(),
                     // a sloppy function sees a primitive `this` as its wrapper object
                     Value::Str(_) | Value::Number(_) | Value::Bool(_) | Value::BigInt(_)
                         if def.uses_this =>
@@ -4407,6 +4415,14 @@ impl Interp {
         if matches!(&*fo.kind.borrow(), Kind::Proxy(p) if p.callable) {
             return self.proxy_construct(fo, args, new_target);
         }
+        // a constructor of another context realm constructs on that realm's Interp
+        let tag = fo.realm_tag.get();
+        if tag != 0 && tag != self.own_tag() && matches!(&*fo.kind.borrow(), Kind::Closure { .. }) {
+            if let Some(r) = vm::on_realm(self, tag, |sub| sub.construct_with(f, args, new_target))
+            {
+                return r;
+            }
+        }
         // methods, accessors, async and generator functions have no [[Construct]]; arrows neither
         let is_closure = matches!(&*fo.kind.borrow(), Kind::Closure { def, .. } if !def.arrow && !def.is_async && !def.is_gen && !def.no_prototype);
         // a host callback is a native, but a compiled function: it takes the ordinary [[Construct]] path below
@@ -4524,6 +4540,20 @@ impl Interp {
         match result {
             r @ Value::Object(_) => Ok(r),
             _ => Ok(this),
+        }
+    }
+
+    /// A sloppy function's `this` when none is given: the realm's global object (not a context's sandbox, as in Node).
+    pub(crate) fn sloppy_this_global(&self) -> Value {
+        Value::Object(self.global_object.clone())
+    }
+
+    /// The realm tag stored on this realm's functions: 0 for the host, `vm::tag_of` for a context.
+    pub(crate) fn own_tag(&self) -> u16 {
+        if self.is_vm {
+            vm::tag_of(self.realm_id)
+        } else {
+            0
         }
     }
 
@@ -4645,6 +4675,7 @@ impl Interp {
                 scope: scope.clone(),
             },
         );
+        f.realm_tag.set(self.own_tag());
         if is_gen {
             let parent = if is_async {
                 self.rt.async_generator_proto.clone()
