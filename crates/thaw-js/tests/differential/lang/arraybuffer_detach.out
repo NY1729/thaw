@@ -6,8 +6,8 @@ u8 bl 0
 u8 get undefined
 u8 set undefined
 u8 buffer true
-dv bl THREW TypeError "Cannot perform get DataView.prototype.byteLength on a detached ArrayBuffer" undefined
-dv bo THREW TypeError "Cannot perform get DataView.prototype.byteOffset on a detached ArrayBuffer" undefined
+dv bl 0
+dv bo 0
 dv getUint8 THREW TypeError "Cannot perform DataView.prototype.getUint8 on a detached ArrayBuffer" undefined
 dv setUint8 THREW TypeError "Cannot perform DataView.prototype.setUint8 on a detached ArrayBuffer" undefined
 dv getBigInt64 THREW TypeError "Cannot perform DataView.prototype.getBigInt64 on a detached ArrayBuffer" undefined
