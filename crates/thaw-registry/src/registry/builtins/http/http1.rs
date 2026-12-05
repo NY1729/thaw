@@ -156,7 +156,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                if (userChunked || (!streaming && framed && this._priorWrites > 0 && !bodyless)) {
                  if (!userChunked) framing = 'Transfer-Encoding: chunked\r\n';
                  body = Buffer.concat(this._chunks.map(function(piece) { return piece.length ? Buffer.concat([Buffer.from(piece.length.toString(16) + '\r\n'), piece, Buffer.from('\r\n')]) : Buffer.alloc(0); }).concat([Buffer.from('0\r\n\r\n')]));
-               } else if (body.length && framed) framing = 'Content-Length: ' + body.length + '\r\n';
+               } else if ((body.length || (!bodyless && !streaming)) && framed) framing = 'Content-Length: ' + body.length + '\r\n';
                else if (streaming && framed && !bodyless) framing = 'Transfer-Encoding: chunked\r\n';
                this._chunked = streaming && (framing !== '' ? true : /chunked/i.test(String(this.getHeader('transfer-encoding') || '')));
                if (!this.hasHeader('connection')) this.setHeader('Connection', this.agent && (this.agent.keepAlive || Number.isFinite(this.agent.maxSockets)) ? 'keep-alive' : 'close');
