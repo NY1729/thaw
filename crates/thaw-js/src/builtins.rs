@@ -3905,7 +3905,7 @@ impl Interp {
             }
             let s = this_str(it, this, "search")?;
             let pat = arg(args, 0);
-            let (_, re) = match it.regexp_of(&pat) {
+            let (ro, re) = match it.regexp_of(&pat) {
                 Some(x) => x,
                 None => {
                     let src: JsStr = if matches!(pat, Value::Undefined) {
@@ -3917,7 +3917,9 @@ impl Interp {
                     it.regexp_of(&r).unwrap()
                 }
             };
-            let m = re.find(&s);
+            // a sticky regexp only matches at index 0
+            let sticky = regexp_flags(&ro).contains('y');
+            let m = re.find(&s).filter(|m| !sticky || m.start() == 0);
             if let Some(m) = &m {
                 it.record_match(&s, m);
             }
@@ -4057,17 +4059,18 @@ impl Interp {
         }
         g.declare("RegExp", regexp, true);
         self.set_native(&rp, "exec", |it, this, args| {
-            let s = it.to_str(&arg(args, 0));
             let Some((ro, re)) = it.regexp_of(this) else {
                 return it.throw_error("TypeError", "exec called on incompatible receiver");
             };
+            // ToString runs user code and comes after the receiver check
+            let s = it.tostr(&arg(args, 0))?;
             it.regexp_exec(&ro, &re, &s)
         });
         self.set_native(&rp, "test", |it, this, args| {
-            let s = it.to_str(&arg(args, 0));
             let Some((ro, re)) = it.regexp_of(this) else {
                 return it.throw_error("TypeError", "test called on incompatible receiver");
             };
+            let s = it.tostr(&arg(args, 0))?;
             Ok(Value::Bool(!matches!(
                 it.regexp_exec(&ro, &re, &s)?,
                 Value::Null
@@ -4099,6 +4102,13 @@ impl Interp {
                     "Method RegExp.prototype.compile called on a RegExp of another realm",
                 );
             }
+            // a subclass instance has no legacy features: only the realm's own RegExp.prototype counts
+            if !matches!(&*ro.proto.borrow(), Some(p) if Rc::ptr_eq(p, &it.regexp_proto)) {
+                return it.throw_error(
+                    "TypeError",
+                    "Method RegExp.prototype.compile called on a RegExp subclass instance",
+                );
+            }
             let pattern = arg(args, 0);
             let (src, flags) = match it.regexp_of(&pattern) {
                 Some((po, _)) => {
@@ -4114,11 +4124,11 @@ impl Interp {
                 None => {
                     let src = match pattern {
                         Value::Undefined => "(?:)".to_string(),
-                        v => it.to_str(&v).to_string(),
+                        v => it.tostr(&v)?.to_string(),
                     };
                     let flags = match arg(args, 1) {
                         Value::Undefined => "".to_string(),
-                        v => it.to_str(&v).to_string(),
+                        v => it.tostr(&v)?.to_string(),
                     };
                     (src, flags)
                 }
