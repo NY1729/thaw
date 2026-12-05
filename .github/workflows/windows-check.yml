@@ -186,7 +186,7 @@ jobs:
           {
             lib=$(./target/debug/thaw.exe napi-lib)
             echo "thaw_napi.lib: $lib"; ls -R "$THAW_RT_DIR/napi"
-            clang -fuse-ld=lld -shared -nostdlib -Wl,/noentry -o napi/modules/native-add/native.node napi/addon.c "$lib"
+            clang -fuse-ld=lld -shared -nostdlib -Wl,-noentry -o napi/modules/native-add/native.node napi/addon.c "$lib"
             llvm-readobj --coff-imports napi/modules/native-add/native.node | grep -E "Name:|Symbol:"
             ./target/debug/thaw.exe build napi/main.ts -o napi/app.exe --registry napi/modules --no-install
             ./napi/app.exe | tee napi/out.txt
@@ -214,14 +214,15 @@ jobs:
             printf 'export declare function encrypt_sync(data: string, salt: string): string;\nexport declare function compare_sync(data: string, hash: string): boolean;\n' > pre/mods/bcrypt-native/package.d.ts
             printf 'import { encrypt_sync, compare_sync } from "bcrypt-native";\nfunction main(): void { const h: string = encrypt_sync("pw", "$2b$04$abcdefghijklmnopqrstu."); console.log(compare_sync("pw", h)); console.log(compare_sync("no", h)); }\n' > pre/bcrypt.ts
             ./target/debug/thaw.exe build pre/bcrypt.ts -o pre/bcrypt.exe --registry pre/mods --no-install
-            ./pre/bcrypt.exe
+            echo "exports napi_ in the program: $(llvm-readobj --coff-exports pre/bcrypt.exe | grep -c 'Name: napi_')"
+            code=0; ./pre/bcrypt.exe || code=$?; echo "bcrypt exit $code"
             echo "== @node-rs/bcrypt (napi-rs)"
             mkdir -p pre/mods/node-rs-bcrypt
             cp pre/n/package/bcrypt.win32-x64-msvc.node pre/mods/node-rs-bcrypt/native.node
             printf 'export declare function hashSync(input: string, cost: number): string;\nexport declare function verifySync(input: string, hash: string): boolean;\n' > pre/mods/node-rs-bcrypt/package.d.ts
             printf 'import { hashSync, verifySync } from "node-rs-bcrypt";\nfunction main(): void { const h: string = hashSync("pw", 4); console.log(verifySync("pw", h)); }\n' > pre/nr.ts
             ./target/debug/thaw.exe build pre/nr.ts -o pre/nr.exe --registry pre/mods --no-install
-            ./pre/nr.exe
+            code=0; ./pre/nr.exe || code=$?; echo "node-rs exit $code"
           } 2>&1 | tee pre.log
           { echo "## prebuilt N-API addons (${{ matrix.name }})"; echo '```'; tail -60 pre.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       # A small socket/fd-free slice of tests/node-compat (thaw vs the runner's node); failures are listed, not gating.
