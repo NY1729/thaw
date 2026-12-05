@@ -793,6 +793,47 @@ impl<'ctx> HirCompiler<'ctx> {
                     .basic()
                     .ok_or("thaw_json_from_bytes returned no value".into());
             }
+            "__thaw_json_from_typed" => {
+                let [source, kind] = args else {
+                    return Err("`__thaw_json_from_typed` expects a typed array and a kind".into());
+                };
+                let BasicValueEnum::PointerValue(handle) = self.compile_expr(source)? else {
+                    return Err("`__thaw_json_from_typed` expects a typed array".into());
+                };
+                let record = self.compile_array_data(handle)?;
+                let kind = self.compile_expr(kind)?;
+                return self
+                    .builder
+                    .build_call(self.module.get_function("thaw_json_from_typed").unwrap(), &[record.into(), kind.into()], "json_from_typed")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_from_typed returned no value".into());
+            }
+            "__thaw_json_as_typed" => {
+                let [json, kind] = args else {
+                    return Err("`__thaw_json_as_typed` expects a value and a kind".into());
+                };
+                let json = self.compile_expr(json)?;
+                let kind = self.compile_expr(kind)?;
+                let record = self
+                    .builder
+                    .build_call(self.module.get_function("thaw_json_as_typed").unwrap(), &[json.into(), kind.into()], "json_as_typed")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_as_typed returned no value")?
+                    .into_pointer_value();
+                let missing = self.builder.build_is_null(record, "typed_missing").map_err(|error| error.to_string())?;
+                let function = self.current_function();
+                let error_bb = self.context.append_basic_block(function, "typed_view_error");
+                let continue_bb = self.context.append_basic_block(function, "typed_view_ok");
+                self.builder.build_conditional_branch(missing, error_bb, continue_bb).map_err(|error| error.to_string())?;
+                self.builder.position_at_end(error_bb);
+                self.compile_throw_builtin_error("TypeError", "Value is not a typed array of the declared kind that can be viewed without a copy")?;
+                self.builder.position_at_end(continue_bb);
+                return Ok(self.compile_array_wrap(record)?.into());
+            }
             "__thaw_json_as_bytes" => {
                 // The next `JsonAsNative` array decode aliases a `Bytes` source instead of copying.
                 let [decode] = args else {

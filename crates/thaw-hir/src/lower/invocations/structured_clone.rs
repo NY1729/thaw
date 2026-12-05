@@ -7,6 +7,18 @@ impl<'a> FnLowerer<'a> {
         value: HirExpr,
         value_type: HirType,
     ) -> Result<HirExpr, String> {
+        // A native typed array clones into a fresh array of the same element kind (`slice()` of the whole view).
+        if let HirType::TypedArray(kind) = self.infer_expr_type_inner(&value)? {
+            return Ok(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_typed_slice".into())),
+                vec![
+                    value,
+                    HirExpr::Lit(HirLit::F64(kind.code())),
+                    HirExpr::Lit(HirLit::F64(0.0)),
+                    HirExpr::Lit(HirLit::F64(f64::INFINITY)),
+                ],
+            ));
+        }
         // A `Buffer` / `Uint8Array` clones into a fresh byte buffer of its own.
         if matches!(&value_type, HirType::Array(element) if **element == HirType::F64)
             && self.infer_expr_type_inner(&value)?.is_bytes()
