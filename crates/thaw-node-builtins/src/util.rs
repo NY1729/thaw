@@ -1,14 +1,15 @@
 pub(super) fn source(name: &str) -> Option<&'static str> {
     match name {
         "util" => Some(
-            "var inspectCustom = Symbol.for('nodejs.util.inspect.custom');\n\
+            "var ObjectKeys = Object.keys, ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols, ObjectGetOwnPropertyNames = Object.getOwnPropertyNames, ObjectGetPrototypeOf = Object.getPrototypeOf, ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor; // ponytail: captured like Node's primordials so a user's Object.keys = ... cannot break util.inspect\n\
+             var inspectCustom = Symbol.for('nodejs.util.inspect.custom');\n\
              function received(value) { if (value === null || value === undefined) return String(value); if (typeof value === 'function') return 'function ' + value.name; if (typeof value === 'object') return value.constructor && value.constructor.name ? 'an instance of ' + value.constructor.name : '[Object: null prototype] {}'; var text = typeof value === 'string' ? \"'\" + value + \"'\" : typeof value === 'bigint' ? String(value) + 'n' : Object.is(value, -0) ? '-0' : String(value); if (text.length > 28) text = text.slice(0, 25) + '...'; return 'type ' + typeof value + ' (' + text + ')'; }\n\
              function argTypeError(name, type, value) { var error = new TypeError('The \"' + name + '\" argument must be ' + type + '. Received ' + received(value)); error.code = 'ERR_INVALID_ARG_TYPE'; return error; }\n\
              function inspect(value, options) {\n\
              \x20\x20if (typeof options === 'boolean') options = { showHidden: options, depth: arguments[2], colors: arguments[3] };\n\
              \x20\x20var merged = {}, defaults = inspect.defaultOptions, given = options || {};\n\
-             \x20\x20Object.keys(defaults).forEach(function(key) { merged[key] = defaults[key]; });\n\
-             \x20\x20Object.keys(given).forEach(function(key) { if (given[key] !== undefined) merged[key] = given[key]; });\n\
+             \x20\x20ObjectKeys(defaults).forEach(function(key) { merged[key] = defaults[key]; });\n\
+             \x20\x20ObjectKeys(given).forEach(function(key) { if (given[key] !== undefined) merged[key] = given[key]; });\n\
              \x20\x20options = merged;\n\
              \x20\x20var depth = options.depth === null ? Infinity : options.depth, seen = [], refs = new Map();\n\
              \x20\x20var STYLES = { number: [33, 39], bigint: [33, 39], boolean: [33, 39], string: [32, 39], symbol: [32, 39], undefined: [90, 39], null: [1, 22], special: [36, 39], date: [35, 39], regexp: [31, 39] };\n\
@@ -38,16 +39,16 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20}\n\
              \x20\x20function identifierKey(key) { return /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key) ? key : paint(quote(key), 'string'); }\n\
              \x20\x20function constructorName(object) {\n\
-             \x20\x20\x20\x20for (var pointer = object; pointer; pointer = Object.getPrototypeOf(pointer)) {\n\
-             \x20\x20\x20\x20\x20\x20var descriptor = Object.getOwnPropertyDescriptor(pointer, 'constructor');\n\
+             \x20\x20\x20\x20for (var pointer = object; pointer; pointer = ObjectGetPrototypeOf(pointer)) {\n\
+             \x20\x20\x20\x20\x20\x20var descriptor = ObjectGetOwnPropertyDescriptor(pointer, 'constructor');\n\
              \x20\x20\x20\x20\x20\x20if (descriptor && typeof descriptor.value === 'function' && descriptor.value.name !== '') return descriptor.value.name;\n\
              \x20\x20\x20\x20}\n\
              \x20\x20\x20\x20return null;\n\
              \x20\x20}\n\
-             \x20\x20function isEmptyContainer(input) { if (Object.keys(input).length !== 0 || Object.getOwnPropertySymbols(input).length !== 0) return false; return Array.isArray(input) ? input.length === 0 : input instanceof Map || input instanceof Set ? input.size === 0 : true; }\n\
+             \x20\x20function isEmptyContainer(input) { if (ObjectKeys(input).length !== 0 || ObjectGetOwnPropertySymbols(input).length !== 0) return false; return Array.isArray(input) ? input.length === 0 : input instanceof Map || input instanceof Set ? input.size === 0 : true; }\n\
              \x20\x20function indented(value, remaining) { indentationLvl += 2; try { return render(value, remaining); } finally { indentationLvl -= 2; } }\n\
              \x20\x20function renderProperty(owner, key, remaining) {\n\
-             \x20\x20\x20\x20var descriptor = Object.getOwnPropertyDescriptor(owner, key);\n\
+             \x20\x20\x20\x20var descriptor = ObjectGetOwnPropertyDescriptor(owner, key);\n\
              \x20\x20\x20\x20if (!descriptor) return '';\n\
              \x20\x20\x20\x20if (Object.prototype.hasOwnProperty.call(descriptor, 'value')) return indented(descriptor.value, remaining);\n\
              \x20\x20\x20\x20var getter = descriptor.get, setter = descriptor.set, evaluate = getter && (options.getters === true || options.getters === 'get' && !setter || options.getters === 'set' && setter);\n\
@@ -58,14 +59,14 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20\x20\x20return paint(getter && setter ? '[Getter/Setter]' : getter ? '[Getter]' : '[Setter]', 'special');\n\
              \x20\x20}\n\
              \x20\x20function entriesOf(input, remaining, skipIndices) {\n\
-             \x20\x20\x20\x20var keys = Object.keys(input).filter(function(key) { return !skipIndices || !/^(0|[1-9][0-9]*)$/.test(key); });\n\
-             \x20\x20\x20\x20if (options.showHidden) Object.getOwnPropertyNames(input).forEach(function(key) { if (keys.indexOf(key) < 0 && !(skipIndices && (key === 'length' || /^(0|[1-9][0-9]*)$/.test(key))) && !(typeof input === 'function' && (key === 'length' || key === 'name' || key === 'prototype'))) keys.push(key); });\n\
+             \x20\x20\x20\x20var keys = ObjectKeys(input).filter(function(key) { return !skipIndices || !/^(0|[1-9][0-9]*)$/.test(key); });\n\
+             \x20\x20\x20\x20if (options.showHidden) ObjectGetOwnPropertyNames(input).forEach(function(key) { if (keys.indexOf(key) < 0 && !(skipIndices && (key === 'length' || /^(0|[1-9][0-9]*)$/.test(key))) && !(typeof input === 'function' && (key === 'length' || key === 'name' || key === 'prototype'))) keys.push(key); });\n\
              \x20\x20\x20\x20if (options.sorted) keys.sort(typeof options.sorted === 'function' ? options.sorted : undefined);\n\
              \x20\x20\x20\x20var out = keys.map(function(key) {\n\
              \x20\x20\x20\x20\x20\x20var enumerable = Object.prototype.propertyIsEnumerable.call(input, key), label = identifierKey(key);\n\
              \x20\x20\x20\x20\x20\x20return (enumerable ? label : '[' + label + ']') + ': ' + renderProperty(input, key, remaining);\n\
              \x20\x20\x20\x20});\n\
-             \x20\x20\x20\x20Object.getOwnPropertySymbols(input).forEach(function(symbol) {\n\
+             \x20\x20\x20\x20ObjectGetOwnPropertySymbols(input).forEach(function(symbol) {\n\
              \x20\x20\x20\x20\x20\x20if (Object.prototype.propertyIsEnumerable.call(input, symbol)) out.push('[' + paint(String(symbol), 'symbol') + ']: ' + renderProperty(input, symbol, remaining));\n\
              \x20\x20\x20\x20});\n\
              \x20\x20\x20\x20return out;\n\
@@ -141,7 +142,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20\x20\x20var base = '';\n\
              \x20\x20\x20\x20if (typeof input === 'function') {\n\
              \x20\x20\x20\x20\x20\x20var source = Function.prototype.toString.call(input), kind = /^class[\\s{]/.test(source) ? 'class' : 'Function';\n\
-             \x20\x20\x20\x20\x20\x20if (kind === 'class') { var parent = Object.getPrototypeOf(input); base = '[class ' + (input.name || '(anonymous)') + (parent && parent.name ? ' extends ' + parent.name : '') + ']'; }\n\
+             \x20\x20\x20\x20\x20\x20if (kind === 'class') { var parent = ObjectGetPrototypeOf(input); base = '[class ' + (input.name || '(anonymous)') + (parent && parent.name ? ' extends ' + parent.name : '') + ']'; }\n\
              \x20\x20\x20\x20\x20\x20else { var tag = input.constructor && input.constructor.name && input.constructor.name !== 'Function' ? input.constructor.name : 'Function'; base = '[' + tag + (input.name ? ': ' + input.name : ' (anonymous)') + ']'; }\n\
              \x20\x20\x20\x20\x20\x20base = paint(base, 'special');\n\
              \x20\x20\x20\x20\x20\x20var extra = entriesOf(input, remaining - 1, false);\n\
@@ -152,12 +153,12 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20\x20\x20if (input instanceof Date) return paint(isNaN(input.getTime()) ? 'Invalid Date' : input.toISOString(), 'date');\n\
              \x20\x20\x20\x20if (input instanceof RegExp) return paint(String(input), 'regexp');\n\
              \x20\x20\x20\x20if (ArrayBuffer.isView(input) && !(input instanceof DataView)) { if (typeof Buffer !== 'undefined' && Buffer.isBuffer(input)) { var hex = []; for (var b = 0; b < input.length && b < 50; b++) hex.push((input[b] < 16 ? '0' : '') + input[b].toString(16)); return '<Buffer' + (hex.length ? ' ' + hex.join(' ') : '') + (input.length > 50 ? ' ... ' + (input.length - 50) + ' more byte' + (input.length - 50 > 1 ? 's' : '') : '') + '>'; } var typedItems = [], typedMax = Math.min(input.length, options.maxArrayLength); for (var t = 0; t < typedMax; t++) typedItems.push(render(input[t], remaining - 1)); if (input.length > typedMax) typedItems.push('... ' + (input.length - typedMax) + ' more item' + (input.length - typedMax > 1 ? 's' : '')); if (options.showHidden) typedItems.push('[BYTES_PER_ELEMENT]: ' + input.BYTES_PER_ELEMENT, '[length]: ' + input.length, '[byteLength]: ' + input.byteLength, '[byteOffset]: ' + input.byteOffset, '[buffer]: ' + render(input.buffer, remaining - 1)); return input[Symbol.toStringTag] + '(' + input.length + ') ' + (typedItems.length ? '[ ' + typedItems.join(', ') + ' ]' : '[]'); }\n\
-             \x20\x20\x20\x20if (remaining < 0 && !(Array.isArray(input) ? input.length === 0 && Object.keys(input).length === 0 : Object.getPrototypeOf(input) === Object.prototype && Object.keys(input).length === 0 && Object.getOwnPropertySymbols(input).length === 0)) { var shortName = constructorName(input); return paint('[' + (Array.isArray(input) ? 'Array' : input instanceof Map ? 'Map' : input instanceof Set ? 'Set' : shortName || 'Object') + ']', 'special'); }\n\
+             \x20\x20\x20\x20if (remaining < 0 && !(Array.isArray(input) ? input.length === 0 && ObjectKeys(input).length === 0 : ObjectGetPrototypeOf(input) === Object.prototype && ObjectKeys(input).length === 0 && ObjectGetOwnPropertySymbols(input).length === 0)) { var shortName = constructorName(input); return paint('[' + (Array.isArray(input) ? 'Array' : input instanceof Map ? 'Map' : input instanceof Set ? 'Set' : shortName || 'Object') + ']', 'special'); }\n\
              \x20\x20\x20\x20if (seen.indexOf(input) >= 0) { if (!refs.has(input)) refs.set(input, refs.size + 1); return paint('[Circular *' + refs.get(input) + ']', 'special'); }\n\
              \x20\x20\x20\x20seen.push(input);\n\
              \x20\x20\x20\x20if (!isEmptyContainer(input)) currentDepth = seen.length - 1;\n\
              \x20\x20\x20\x20try {\n\
-             \x20\x20\x20\x20\x20\x20var name = constructorName(input), nullProto = Object.getPrototypeOf(input) === null, result;\n\
+             \x20\x20\x20\x20\x20\x20var name = constructorName(input), nullProto = ObjectGetPrototypeOf(input) === null, result;\n\
              \x20\x20\x20\x20\x20\x20if (Array.isArray(input)) {\n\
              \x20\x20\x20\x20\x20\x20\x20\x20var items = [], holes = 0, shown = 0, length = input.length;\n\
              \x20\x20\x20\x20\x20\x20\x20\x20for (var index = 0; index < length && shown < options.maxArrayLength; index++) {\n\
@@ -190,8 +191,8 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              function hasBuiltInToString(value) {\n\
              \x20\x20if (typeof value.toString !== 'function') return true;\n\
              \x20\x20if (Object.prototype.hasOwnProperty.call(value, 'toString')) return false;\n\
-             \x20\x20var pointer = value; do { pointer = Object.getPrototypeOf(pointer); } while (pointer && !Object.prototype.hasOwnProperty.call(pointer, 'toString'));\n\
-             \x20\x20if (!pointer) return true; var descriptor = Object.getOwnPropertyDescriptor(pointer, 'constructor');\n\
+             \x20\x20var pointer = value; do { pointer = ObjectGetPrototypeOf(pointer); } while (pointer && !Object.prototype.hasOwnProperty.call(pointer, 'toString'));\n\
+             \x20\x20if (!pointer) return true; var descriptor = ObjectGetOwnPropertyDescriptor(pointer, 'constructor');\n\
              \x20\x20return descriptor !== undefined && typeof descriptor.value === 'function' && globalThis[descriptor.value.name] === descriptor.value;\n\
              }\n\
              function format() {\n\
@@ -231,7 +232,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20if (typeof original !== 'function') throw argTypeError('original', 'of type function', original);\n\
              \x20\x20if (original[promisifyCustom]) { var custom = original[promisifyCustom]; if (typeof custom !== 'function') { var error = new TypeError('util.promisify.custom must be a function'); error.code = 'ERR_INVALID_ARG_TYPE'; throw error; } Object.defineProperty(custom, promisifyCustom, { value: custom, enumerable: false, writable: false, configurable: true }); return custom; }\n\
              \x20\x20function wrapped() { var self = this; var args = Array.prototype.slice.call(arguments); return new Promise(function(resolve, reject) { args.push(function(error, value) { if (error) reject(error); else resolve(value); }); original.apply(self, args); }); }\n\
-             \x20\x20Object.setPrototypeOf(wrapped, Object.getPrototypeOf(original));\n\
+             \x20\x20Object.setPrototypeOf(wrapped, ObjectGetPrototypeOf(original));\n\
              \x20\x20Object.defineProperty(wrapped, promisifyCustom, { value: wrapped, enumerable: false, writable: false, configurable: true }); return wrapped;\n\
              }\n\
              promisify.custom = promisifyCustom;\n\
@@ -248,7 +249,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              function parseArgs(config) {\n\
              \x20\x20config = config || {};\n\
              \x20\x20var args = Array.from(config.args === undefined ? (process.argv || []).slice(2) : config.args, String), definitions = config.options || {}, values = Object.create(null), positionals = [], tokens = [], short = Object.create(null), allowPositionals = config.allowPositionals === undefined ? config.strict === false : config.allowPositionals;\n\
-             \x20\x20Object.keys(definitions).forEach(function(name) { var definition = definitions[name] || {}; if (definition.short) short[String(definition.short)] = name; });\n\
+             \x20\x20ObjectKeys(definitions).forEach(function(name) { var definition = definitions[name] || {}; if (definition.short) short[String(definition.short)] = name; });\n\
              \x20\x20function assign(name, value, optionIndex, rawName, inlineValue) {\n\
              \x20\x20\x20\x20var definition = definitions[name];\n\
              \x20\x20\x20\x20if (!definition) { if (config.strict !== false) { var error = new TypeError('Unknown option --' + name); error.code = 'ERR_PARSE_ARGS_UNKNOWN_OPTION'; throw error; } definition = { type: 'boolean' }; }\n\
@@ -286,13 +287,13 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20\x20\x20\x20\x20}\n\
              \x20\x20\x20\x20} else addPositional(argument, index);\n\
              \x20\x20}\n\
-             \x20\x20Object.keys(definitions).forEach(function(name) { if (!Object.prototype.hasOwnProperty.call(values, name)) { var definition = definitions[name] || {}, defaultValue = definition.default; if (defaultValue !== undefined) values[name] = definition.multiple ? Array.from(defaultValue) : defaultValue; } });\n\
+             \x20\x20ObjectKeys(definitions).forEach(function(name) { if (!Object.prototype.hasOwnProperty.call(values, name)) { var definition = definitions[name] || {}, defaultValue = definition.default; if (defaultValue !== undefined) values[name] = definition.multiple ? Array.from(defaultValue) : defaultValue; } });\n\
              \x20\x20var result = { values: values, positionals: positionals }; if (config.tokens) result.tokens = tokens; return result;\n\
              }\n\
              function strictDeep(actual, expected, seen) {\n\
              if (Object.is(actual, expected)) return true;\n\
              if (actual === null || expected === null || typeof actual !== 'object' || typeof expected !== 'object') return false;\n\
-             if (Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) return false;\n\
+             if (ObjectGetPrototypeOf(actual) !== ObjectGetPrototypeOf(expected)) return false;\n\
              seen = seen || new Map(); if (seen.get(actual) === expected) return true; seen.set(actual, expected);\n\
              if (actual instanceof Date) return expected instanceof Date && actual.getTime() === expected.getTime();\n\
              if (actual instanceof RegExp) return expected instanceof RegExp && actual.source === expected.source && actual.flags === expected.flags;\n\
@@ -303,7 +304,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              if (ArrayBuffer.isView(actual)) { if (!ArrayBuffer.isView(expected) || actual.length !== expected.length) return false; for (var i = 0; i < actual.length; i++) if (!Object.is(actual[i], expected[i])) return false; return true; }\n\
              if (actual instanceof Map) { if (actual.size !== expected.size) return false; var usedKeys = new Set(); for (var entry of actual) { if (expected.has(entry[0]) && strictDeep(entry[1], expected.get(entry[0]), seen)) { usedKeys.add(entry[0]); continue; } var found = false; for (var other of expected) { if (usedKeys.has(other[0])) continue; if (strictDeep(entry[0], other[0], seen) && strictDeep(entry[1], other[1], seen)) { usedKeys.add(other[0]); found = true; break; } } if (!found) return false; } }\n\
              if (actual instanceof Set) { if (actual.size !== expected.size) return false; var usedValues = new Set(); for (var item of actual) { if (expected.has(item)) { usedValues.add(item); continue; } var matched = false; for (var candidate of expected) { if (usedValues.has(candidate)) continue; if (strictDeep(item, candidate, seen)) { usedValues.add(candidate); matched = true; break; } } if (!matched) return false; } }\n\
-             var left = Object.keys(actual); var right = Object.keys(expected); if (left.length !== right.length) return false;\n\
+             var left = ObjectKeys(actual); var right = ObjectKeys(expected); if (left.length !== right.length) return false;\n\
              for (var index = 0; index < left.length; index++) { var key = left[index]; if (!Object.prototype.hasOwnProperty.call(expected, key) || !strictDeep(actual[key], expected[key], seen)) return false; }\n\
              return true;\n\
              }\n\
@@ -312,7 +313,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              function styleText(format, text, options) {\n\
              \x20\x20if (typeof text !== 'string') throw argTypeError('text', 'of type string', text);\n\
              \x20\x20var names = Array.isArray(format) ? format : [format], left = '', right = '';\n\
-             \x20\x20names.forEach(function(name) { var code = styleCodes[name]; if (!code) { var formatError = new TypeError('The argument \\'format\\' must be one of: ' + Object.keys(styleCodes).map(function(key) { return \"'\" + key + \"'\"; }).join(', ') + '. Received ' + format); formatError.code = 'ERR_INVALID_ARG_VALUE'; throw formatError; } left += '\\u001b[' + code[0] + 'm'; right = '\\u001b[' + code[1] + 'm' + right; });\n\
+             \x20\x20names.forEach(function(name) { var code = styleCodes[name]; if (!code) { var formatError = new TypeError('The argument \\'format\\' must be one of: ' + ObjectKeys(styleCodes).map(function(key) { return \"'\" + key + \"'\"; }).join(', ') + '. Received ' + format); formatError.code = 'ERR_INVALID_ARG_VALUE'; throw formatError; } left += '\\u001b[' + code[0] + 'm'; right = '\\u001b[' + code[1] + 'm' + right; });\n\
              \x20\x20var stream = options && options.stream !== undefined ? options.stream : process.stdout;\n\
              \x20\x20if (!(options && options.validateStream === false) && !(stream && stream.isTTY && (typeof stream.hasColors !== 'function' || stream.hasColors()))) return text;\n\
              \x20\x20return left + text + right;\n\

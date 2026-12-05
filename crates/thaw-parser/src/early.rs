@@ -29,6 +29,11 @@ pub fn analyze(module: &Module, script: bool) -> Analysis {
         depth: 0,
         super_call: false,
         import_meta: false,
+        strict: !script
+            || stmts_strict(module.body.iter().filter_map(|i| match i {
+                ModuleItem::Stmt(s) => Some(s),
+                ModuleItem::ModuleDecl(_) => None,
+            })),
     };
     // the top level: var-scoped functions in a script, lexical ones in a module
     let stmts: Vec<&Stmt> = module
@@ -56,9 +61,48 @@ struct Early {
     depth: usize,
     super_call: bool,
     import_meta: bool,
+    /// the code being walked is strict (a module, a class body, or under a `"use strict"` directive)
+    strict: bool,
 }
 
+/// Whether a directive prologue holds `"use strict"` (written without escapes).
+fn stmts_strict<'a>(stmts: impl Iterator<Item = &'a Stmt>) -> bool {
+    for s in stmts {
+        let Stmt::Expr(e) = s else { return false };
+        let Expr::Lit(Lit::Str(l)) = &*e.expr else {
+            return false;
+        };
+        if l.raw
+            .as_deref()
+            .is_some_and(|r| r == "'use strict'" || r == "\"use strict\"")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Words that are identifiers in sloppy code only.
+const STRICT_RESERVED: &[&str] = &[
+    "implements",
+    "interface",
+    "let",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "static",
+    "yield",
+];
+
 impl Early {
+    /// Strict-mode restrictions on a binding name (`eval`, `arguments`).
+    fn strict_binding(&mut self, span: Span, name: &str) {
+        if self.strict && (name == "eval" || name == "arguments") {
+            self.fail(span, "Unexpected eval or arguments in strict mode");
+        }
+    }
+
     fn fail(&mut self, span: Span, msg: &str) {
         if self.err.is_none() {
             self.err = Some((span, msg.to_string()));
@@ -130,10 +174,46 @@ impl Visit for SuperFind {
     fn visit_class(&mut self, _: &Class) {}
 }
 
+impl Early {
+    fn visit_arrow_inner(&mut self, a: &ArrowExpr) {
+        if let ArrowFunctionBody::FunctionBody(body) = &*a.body {
+            if body.stmts.iter().any(|s| matches!(s, Stmt::Decl(_))) {
+                let mut names = Vec::new();
+                a.params.iter().for_each(|p| pat_names(p, &mut names));
+                self.scope(body.span, &body.stmts, true, &names);
+            }
+        }
+        if a.params.len() < 2 && a.params.iter().all(simple) {
+            a.visit_children_with(self);
+            return;
+        }
+        let pats: Vec<&Pat> = a.params.iter().collect();
+        if has_duplicate(&pats) {
+            self.fail(
+                a.span,
+                "Duplicate parameter name not allowed in this context",
+            );
+        }
+        a.visit_children_with(self);
+    }
+}
+
 impl Visit for Early {
     fn visit_unary_expr(&mut self, u: &UnaryExpr) {
         if u.op == UnaryOp::Delete && is_private_reference(&u.arg) {
             self.fail(u.span, "Private fields can not be deleted");
+        }
+        if self.strict && u.op == UnaryOp::Delete {
+            let mut e = &*u.arg;
+            while let Expr::Paren(p) = e {
+                e = &p.expr;
+            }
+            if matches!(e, Expr::Ident(_)) {
+                self.fail(
+                    u.span,
+                    "Delete of an unqualified identifier in strict mode.",
+                );
+            }
         }
         u.visit_children_with(self);
     }
@@ -217,37 +297,121 @@ impl Visit for Early {
     }
 
     fn visit_class(&mut self, c: &Class) {
+        let saved = std::mem::replace(&mut self.strict, true);
         self.depth += 1;
         c.visit_children_with(self);
         self.depth -= 1;
+        self.strict = saved;
     }
 
     fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
-        if let ArrowFunctionBody::FunctionBody(body) = &*a.body {
-            if body.stmts.iter().any(|s| matches!(s, Stmt::Decl(_))) {
-                let mut names = Vec::new();
-                a.params.iter().for_each(|p| pat_names(p, &mut names));
-                self.scope(body.span, &body.stmts, true, &names);
+        let saved = self.strict;
+        if let ArrowFunctionBody::FunctionBody(b) = &*a.body {
+            self.strict |= stmts_strict(b.stmts.iter());
+        }
+        self.visit_arrow_inner(a);
+        self.strict = saved;
+    }
+
+    fn visit_function(&mut self, f: &Function) {
+        let saved = self.strict;
+        self.strict |= f
+            .body
+            .as_ref()
+            .is_some_and(|b| stmts_strict(b.stmts.iter()));
+        if self.strict {
+            let mut names = Vec::new();
+            f.params.iter().for_each(|p| pat_names(&p.pat, &mut names));
+            for n in &names {
+                self.strict_binding(f.span, n);
+            }
+            let pats: Vec<&Pat> = f.params.iter().map(|p| &p.pat).collect();
+            if has_duplicate(&pats) {
+                self.fail(
+                    f.span,
+                    "Duplicate parameter name not allowed in this context",
+                );
             }
         }
-        if a.params.len() < 2 && a.params.iter().all(simple) {
-            a.visit_children_with(self);
-            return;
+        self.depth += 1;
+        self.function_checks(f);
+        self.depth -= 1;
+        self.strict = saved;
+    }
+
+    fn visit_fn_decl(&mut self, f: &FnDecl) {
+        let body_strict = f
+            .function
+            .body
+            .as_ref()
+            .is_some_and(|b| stmts_strict(b.stmts.iter()));
+        if self.strict || body_strict {
+            let saved = std::mem::replace(&mut self.strict, true);
+            self.strict_binding(f.ident.span, &f.ident.sym);
+            self.strict = saved;
         }
-        let pats: Vec<&Pat> = a.params.iter().collect();
-        if has_duplicate(&pats) {
-            self.fail(
-                a.span,
-                "Duplicate parameter name not allowed in this context",
-            );
+        f.visit_children_with(self);
+    }
+
+    fn visit_fn_expr(&mut self, f: &FnExpr) {
+        let body_strict = f
+            .function
+            .body
+            .as_ref()
+            .is_some_and(|b| stmts_strict(b.stmts.iter()));
+        if let (Some(id), true) = (&f.ident, self.strict || body_strict) {
+            let saved = std::mem::replace(&mut self.strict, true);
+            self.strict_binding(id.span, &id.sym);
+            self.strict = saved;
+        }
+        f.visit_children_with(self);
+    }
+
+    // `export { x as static }`: an export name is not a binding
+    fn visit_module_export_name(&mut self, _: &ModuleExportName) {}
+
+    fn visit_ident(&mut self, i: &Ident) {
+        if self.strict && STRICT_RESERVED.contains(&&*i.sym) {
+            self.fail(i.span, "Unexpected strict mode reserved word");
+        }
+    }
+
+    fn visit_assign_expr(&mut self, a: &AssignExpr) {
+        if let AssignTarget::Simple(SimpleAssignTarget::Ident(b)) = &a.left {
+            self.strict_binding(b.id.span, &b.id.sym);
         }
         a.visit_children_with(self);
     }
 
-    fn visit_function(&mut self, f: &Function) {
-        self.depth += 1;
-        self.function_checks(f);
-        self.depth -= 1;
+    fn visit_update_expr(&mut self, u: &UpdateExpr) {
+        if let Expr::Ident(i) = &*u.arg {
+            self.strict_binding(i.span, &i.sym);
+        }
+        u.visit_children_with(self);
+    }
+
+    fn visit_str(&mut self, s: &Str) {
+        if self.strict {
+            if let Some(raw) = s.raw.as_deref() {
+                if legacy_octal_escape(raw) {
+                    self.fail(
+                        s.span,
+                        "Octal escape sequences are not allowed in strict mode",
+                    );
+                }
+            }
+        }
+    }
+
+    fn visit_number(&mut self, n: &Number) {
+        if self.strict {
+            if let Some(raw) = n.raw.as_deref() {
+                let b = raw.as_bytes();
+                if b.len() > 1 && b[0] == b'0' && b[1].is_ascii_digit() {
+                    self.fail(n.span, "Octal literals are not allowed in strict mode");
+                }
+            }
+        }
     }
 }
 
@@ -286,6 +450,25 @@ impl Early {
             self.fail(span, "Duplicate parameter name not allowed in this context");
         }
     }
+}
+
+/// A legacy octal or `\8` `\9` escape in a string literal's source text.
+fn legacy_octal_escape(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            match b.get(i + 1) {
+                Some(b'0') if !b.get(i + 2).is_some_and(|c| c.is_ascii_digit()) => {}
+                Some(c) if c.is_ascii_digit() => return true,
+                _ => {}
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 // ---- redeclarations in one scope ----

@@ -40,6 +40,7 @@ mod cpu_profile;
 mod jsstr;
 pub mod mem_trace;
 mod profile;
+mod propic;
 mod regexp_statics;
 pub use jsstr::JsStr;
 
@@ -223,7 +224,7 @@ impl Elem {
     pub(crate) fn into_values(self) -> Vec<Value> {
         match self.slot {
             Slot::Data(v) => vec![v],
-            Slot::Accessor { get, set } => get.into_iter().chain(set).collect(),
+            Slot::Accessor { get, set } => get.into_iter().chain(set).map(|v| *v).collect(),
             Slot::LazyProto { .. } => Vec::new(),
         }
     }
@@ -762,9 +763,11 @@ struct Prop {
 #[derive(Clone)]
 enum Slot {
     Data(Value),
+    /// Boxed so an accessor pair does not set `Slot` (and so `Prop`) to 48 bytes for the data properties that
+    /// are nearly all of them.
     Accessor {
-        get: Option<Value>,
-        set: Option<Value>,
+        get: Option<Box<Value>>,
+        set: Option<Box<Value>>,
     },
     /// A plain function's `prototype` before its first use. `owner` is the function (a weak link, so
     /// no cycle) and `parent` the Object.prototype the materialised object inherits from.
@@ -1798,7 +1801,7 @@ pub(crate) fn number_to_string(n: f64) -> String {
             _ => s,
         }
     } else if n.fract() == 0.0 && n.abs() < 9007199254740992.0 {
-        format!("{n:.0}")
+        (n as i64).to_string()
     } else if n.fract() == 0.0 {
         // large integers: the shortest round-trip digits, zero padded (not the exact binary value)
         let s = format!("{:e}", n.abs());
@@ -2483,8 +2486,8 @@ impl Interp {
                 Prop {
                     key: "callee".into(),
                     slot: Slot::Accessor {
-                        get: t.clone(),
-                        set: t,
+                        get: t.clone().map(Box::new),
+                        set: t.map(Box::new),
                     },
                     enumerable: false,
                     writable: false,
@@ -2570,7 +2573,7 @@ impl Interp {
                         Ok(Value::Undefined)
                     })
                 });
-                (name, Slot::Accessor { get: Some(get), set })
+                (name, Slot::Accessor { get: Some(Box::new(get)), set: set.map(Box::new) })
             })
             .collect()
     }
@@ -8154,7 +8157,7 @@ fn read_own(o: &ObjData, key: &str) -> Option<Read> {
                 }
                 array_entry(o, items, i).map(|e| match e.slot {
                     Slot::Data(v) => Read::Data(v),
-                    Slot::Accessor { get: Some(g), .. } => Read::Getter(g),
+                    Slot::Accessor { get: Some(g), .. } => Read::Getter(*g),
                     _ => Read::NoGetter,
                 })
             }),
@@ -8164,7 +8167,7 @@ fn read_own(o: &ObjData, key: &str) -> Option<Read> {
     let props = o.raw_props.borrow();
     Some(match &props[i].slot {
         Slot::Data(v) => Read::Data(v.clone()),
-        Slot::Accessor { get: Some(g), .. } => Read::Getter(g.clone()),
+        Slot::Accessor { get: Some(g), .. } => Read::Getter((**g).clone()),
         Slot::Accessor { .. } => Read::NoGetter,
         Slot::LazyProto { .. } => unreachable!("`force_key` runs before the slot is read"),
     })
@@ -8554,13 +8557,16 @@ pub(crate) fn define_accessor(
         Some(p) => {
             if let Slot::Accessor { get: g, set: s } = &mut p.slot {
                 if get.is_some() {
-                    *g = get;
+                    *g = get.map(Box::new);
                 }
                 if set.is_some() {
-                    *s = set;
+                    *s = set.map(Box::new);
                 }
             } else {
-                p.slot = Slot::Accessor { get, set };
+                p.slot = Slot::Accessor {
+                    get: get.map(Box::new),
+                    set: set.map(Box::new),
+                };
             }
             p.enumerable = enumerable;
         }
@@ -8569,7 +8575,10 @@ pub(crate) fn define_accessor(
             &mut props,
             Prop {
                 key: key.into(),
-                slot: Slot::Accessor { get, set },
+                slot: Slot::Accessor {
+                    get: get.map(Box::new),
+                    set: set.map(Box::new),
+                },
                 enumerable,
                 writable: true,
                 configurable: true,
@@ -9175,7 +9184,7 @@ impl Interp {
                     Slot::Data(Value::Object(v)) => objs.push(v.clone()),
                     Slot::Accessor { get, set } => {
                         for v in [get, set].into_iter().flatten() {
-                            if let Value::Object(v) = v {
+                            if let Value::Object(v) = &**v {
                                 objs.push(v.clone());
                             }
                         }
