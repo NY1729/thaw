@@ -952,6 +952,10 @@ impl<'a> FnLowerer<'a> {
                     // away, so ask for the raw receiver type.
                     let receiver_is_bytes =
                         self.infer_expr_type_inner(&receiver)?.is_bytes();
+                    let typed_kind = match self.infer_expr_type_inner(&receiver)? {
+                        HirType::TypedArray(kind) => Some(kind),
+                        _ => None,
+                    };
                     let mut receiver_type = self.infer_expr_type(&receiver)?;
                     if receiver_type == HirType::Json && property.sym == *"slice" {
                         // String branch on the run-time string value; a Buffer-shaped value
@@ -1122,7 +1126,12 @@ impl<'a> FnLowerer<'a> {
                         arguments.push(HirExpr::Var(name.clone()));
                         bindings.push((name, HirType::F64, index));
                     }
-                    let intrinsic = if receiver_is_bytes {
+                    if let Some(kind) = typed_kind {
+                        arguments.insert(1, HirExpr::Lit(HirLit::F64(kind.code())));
+                    }
+                    let intrinsic = if typed_kind.is_some() {
+                        if is_subarray { "__thaw_typed_subarray" } else { "__thaw_typed_slice" }
+                    } else if receiver_is_bytes {
                         if is_subarray { "__thaw_bytes_subarray" } else { "__thaw_bytes_slice" }
                     } else {
                         "__thaw_array_slice"
