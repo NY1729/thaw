@@ -165,6 +165,7 @@ pub enum TypedKind {
     F64 = 8,
     BigI64 = 9,
     BigU64 = 10,
+    F16 = 11,
 }
 
 impl TypedKind {
@@ -180,6 +181,7 @@ impl TypedKind {
             "Float64Array" => Self::F64,
             "BigInt64Array" => Self::BigI64,
             "BigUint64Array" => Self::BigU64,
+            "Float16Array" => Self::F16,
             _ => return None,
         })
     }
@@ -196,6 +198,7 @@ impl TypedKind {
             8 => Self::F64,
             9 => Self::BigI64,
             10 => Self::BigU64,
+            11 => Self::F16,
             _ => return None,
         })
     }
@@ -209,7 +212,7 @@ impl TypedKind {
     pub fn width(self) -> usize {
         match self {
             Self::I8 | Self::U8Clamped => 1,
-            Self::I16 | Self::U16 => 2,
+            Self::I16 | Self::U16 | Self::F16 => 2,
             Self::I32 | Self::U32 | Self::F32 => 4,
             Self::F64 | Self::BigI64 | Self::BigU64 => 8,
         }

@@ -1380,7 +1380,7 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
 fn typed_width(kind: f64) -> Option<usize> {
     match kind as u8 {
         1 | 2 => Some(1),
-        3 | 4 => Some(2),
+        3 | 4 | 11 => Some(2),
         5 | 6 | 7 => Some(4),
         8 | 9 | 10 => Some(8),
         _ => None,
@@ -1452,6 +1452,7 @@ unsafe fn typed_read(at: *const u8, kind: u8) -> f64 {
             5 => f64::from(at.cast::<i32>().read_unaligned()),
             6 => f64::from(at.cast::<u32>().read_unaligned()),
             7 => f64::from(at.cast::<f32>().read_unaligned()),
+            11 => f16_bits_to_f64(at.cast::<u16>().read_unaligned()),
             _ => at.cast::<f64>().read_unaligned(),
         }
     }
@@ -1468,6 +1469,7 @@ unsafe fn typed_write(at: *mut u8, kind: u8, value: f64) {
             3 => at.cast::<i16>().write_unaligned(wrapped as i16),
             4 => at.cast::<u16>().write_unaligned(wrapped as u16),
             7 => at.cast::<f32>().write_unaligned(value as f32),
+            11 => at.cast::<u16>().write_unaligned(f64_to_f16_bits(value)),
             8 => at.cast::<f64>().write_unaligned(value),
             _ => at.cast::<u32>().write_unaligned(wrapped),
         }
