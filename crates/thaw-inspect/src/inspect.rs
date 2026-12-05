@@ -1012,6 +1012,15 @@ fn braced_entries(open: &str, entries: &[String], indent: usize) -> String {
 
 /// `ArrayBuffer { [Uint8Contents]: <00 00>, [byteLength]: 2 }` (up to 100 bytes listed).
 pub fn format_array_buffer(bytes: &[u8], indent: usize) -> String {
+    format_buffer_named("ArrayBuffer", bytes, indent)
+}
+
+/// `SharedArrayBuffer { [Uint8Contents]: <00 00>, [byteLength]: 2 }`.
+pub fn format_shared_array_buffer(bytes: &[u8], indent: usize) -> String {
+    format_buffer_named("SharedArrayBuffer", bytes, indent)
+}
+
+fn format_buffer_named(name: &str, bytes: &[u8], indent: usize) -> String {
     const MAX: usize = 100;
     let mut contents = bytes[..MAX.min(bytes.len())]
         .iter()
@@ -1027,7 +1036,7 @@ pub fn format_array_buffer(bytes: &[u8], indent: usize) -> String {
         );
     }
     braced_entries(
-        "ArrayBuffer {",
+        &format!("{name} {{"),
         &[
             format!("[Uint8Contents]: <{contents}>"),
             format!("[byteLength]: {}", bytes.len()),

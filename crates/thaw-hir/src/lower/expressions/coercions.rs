@@ -3871,11 +3871,31 @@ impl<'a> FnLowerer<'a> {
                     HirExpr::OptionalValue(Box::new(bound.clone()), payload.as_ref().clone()),
                     for_add,
                 )?;
-                let result = HirExpr::Block(vec![HirStmt::If(
-                    HirExpr::OptionalIsNone(Box::new(bound), payload.as_ref().clone()),
-                    vec![HirStmt::Return(Some(HirExpr::Lit(HirLit::F64(f64::NAN))))],
-                    vec![HirStmt::Return(Some(present))],
-                )]);
+                // `undefined` against a bigint operand is a TypeError, not NaN.
+                let absent = if payload.as_ref() == &HirType::BigInt {
+                    HirExpr::ThrowValue(
+                        Box::new(HirExpr::Lit(HirLit::Str(
+                            "\u{1}TypeError\u{1}Cannot mix BigInt and other types, use explicit conversions".into(),
+                        ))),
+                        Box::new(HirExpr::Lit(HirLit::BigInt("0".into()))),
+                    )
+                } else {
+                    HirExpr::Lit(HirLit::F64(f64::NAN))
+                };
+                let result = if payload.as_ref() == &HirType::BigInt {
+                    HirExpr::Conditional(
+                        Box::new(HirExpr::OptionalIsNone(Box::new(bound), payload.as_ref().clone())),
+                        Box::new(absent),
+                        Box::new(present),
+                        HirType::BigInt,
+                    )
+                } else {
+                    HirExpr::Block(vec![HirStmt::If(
+                        HirExpr::OptionalIsNone(Box::new(bound), payload.as_ref().clone()),
+                        vec![HirStmt::Return(Some(absent))],
+                        vec![HirStmt::Return(Some(present))],
+                    )])
+                };
                 self.wrap_call_argument_bindings(result, &[(name, optional_type, value)])
             }
             HirType::Nullable(payload) => {

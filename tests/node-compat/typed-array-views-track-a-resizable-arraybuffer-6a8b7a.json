@@ -1,0 +1,5 @@
+{
+  "name": "typed array views track a resizable ArrayBuffer",
+  "expect": "matched",
+  "source": "function main(): void {\n  const rab = new ArrayBuffer(8, { maxByteLength: 24 });\n  const a = new Int32Array(rab);\n  const b = new Int32Array(rab, 4, 1);\n  const c = new Uint16Array(rab, 2);\n  console.log(a.length, b.length, c.length, a.byteLength);\n  rab.resize(16);\n  a[3] = 77;\n  console.log(a.length, b.length, c.length, a.byteLength, a[3]);\n  rab.resize(5);\n  console.log(a.length, b.length, c.length, a.byteLength, b.byteOffset);\n  rab.resize(23);\n  console.log(a.length, b.length, c.length, a[4]);\n  const s = a.subarray(1);\n  rab.resize(24);\n  console.log(a.length, s.length, c.length);\n  const odd = new ArrayBuffer(7, { maxByteLength: 16 });\n  const o = new Int32Array(odd);\n  console.log(o.length);\n}\n"
+}
