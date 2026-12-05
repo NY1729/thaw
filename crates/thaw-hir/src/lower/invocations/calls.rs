@@ -3538,10 +3538,19 @@ impl<'a> FnLowerer<'a> {
         if let Expr::Member(member) = callee_expr.as_ref() {
             if let MemberProp::Computed(computed) = &member.prop {
                 // A `Json` key is only taken for a non-identifier receiver (`this[k]()`); `arr[i]()` stays an element call.
-                let bytes_receiver = self.peek_type_without_lowering(&member.obj).is_some_and(|ty| ty.is_bytes());
+                let bytes_receiver = match self.peek_type_without_lowering(&member.obj) {
+                    Some(ty) => ty.is_bytes(),
+                    // `Buffer.alloc(1)[name](..)`: a call/construction receiver has no peeked type; lower it to see.
+                    None if matches!(member.obj.as_ref(), Expr::Call(_) | Expr::New(_)) => self
+                        .lower_expr(&member.obj)
+                        .ok()
+                        .and_then(|value| self.infer_expr_type_inner(&value).ok())
+                        .is_some_and(|ty| ty.is_bytes()),
+                    None => false,
+                };
                 let named = (self.json_receiver_candidate(&member.obj) || bytes_receiver)
-                    && match self.computed_key_type(&computed.expr) {
-                        Some(HirType::Str) => true,
+                    && match if matches!(computed.expr.as_ref(), Expr::Tpl(_)) { Some(HirType::Str) } else { self.computed_key_type(&computed.expr) } {
+                        Some(HirType::Str | HirType::StrLiteral(_)) => true,
                         Some(HirType::Optional(inner)) => bytes_receiver && *inner == HirType::Str,
                         Some(HirType::Json) => bytes_receiver || !matches!(member.obj.as_ref(), Expr::Ident(_)),
                         _ => false,
@@ -5780,7 +5789,12 @@ impl<'a> FnLowerer<'a> {
                     .push(CallConstraint::Generic(callee_name.clone(), types.clone()));
             } else {
                 for (index, (declared, value)) in signature.params.iter().zip(&args).enumerate() {
-                    let actual = self.infer_expr_type(value)?;
+                    // A byte buffer argument keeps its `Bytes` identity (`infer_expr_type` would normalise it to `number[]`),
+                    // so an untyped parameter that receives a Buffer is a Buffer: `buf.readUInt8(0)`, `buf[name](0)`.
+                    let actual = match self.infer_expr_type_inner(value) {
+                        Ok(HirType::Bytes) if *declared == HirType::Dynamic => HirType::Bytes,
+                        _ => self.infer_expr_type(value)?,
+                    };
                     if *declared == HirType::Dynamic
                         || (*declared == HirType::Json && actual == HirType::JsValue)
                     {
