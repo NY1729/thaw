@@ -56,13 +56,16 @@ mod stub {
         // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | UNCHANGED_REFCOUNT
         GetModuleHandleExW(0x4 | 0x2, record.address, &mut module);
         let length = GetModuleFileNameW(module, name.as_mut_ptr(), 260) as usize;
+        let base = module as usize;
         eprintln!(
-            "thaw-napi: crash code {:#x} at {:?} in {} (access {:?} {:#x})",
+            "thaw-napi: crash code {:#x} at {:?} in {} (access {:?} {:#x}) rip_rva={:#x} fault_rva={:#x}",
             record.code,
             record.address,
             String::from_utf16_lossy(&name[..length]),
             record.information[0],
-            record.information[1]
+            record.information[1],
+            (record.address as usize).wrapping_sub(base),
+            record.information[1].wrapping_sub(base)
         );
         0
     }

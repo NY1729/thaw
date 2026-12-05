@@ -202,6 +202,12 @@ jobs:
         run: |
           set -o pipefail
           export THAW_RT_DIR="$PWD/rtdir-napi" THAW_NAPI_TRACE=1
+          crash_report() { # $1 = exe, $2 = log: disassemble around the crash and list sections
+            rip=$(grep -o 'rip_rva=0x[0-9a-f]*' "$2" | tail -1 | cut -d= -f2); fault=$(grep -o 'fault_rva=0x[0-9a-f]*' "$2" | tail -1 | cut -d= -f2)
+            [ -z "$rip" ] && return 0
+            echo "-- crash rip_rva=$rip fault_rva=$fault"; llvm-readobj --sections "$1" | grep -E "Name:|VirtualSize:|VirtualAddress:|Characteristics" | tr '\n' ' ' | sed 's/Name:/\nName:/g'
+            echo; llvm-objdump -d --no-show-raw-insn --start-address=$((0x140000000 + rip - 80)) --stop-address=$((0x140000000 + rip + 24)) "$1" | tail -30
+          }
           mkdir -p pre && cd pre
           npm pack bcrypt @node-rs/bcrypt-win32-x64-msvc --silent
           mkdir b n && tar -xzf bcrypt-*.tgz -C b && tar -xzf node-rs-bcrypt-win32-x64-msvc-*.tgz -C n
@@ -216,7 +222,7 @@ jobs:
             printf 'import { encrypt_sync, compare_sync } from "bcrypt-native";\nfunction main(): void { const h: string = encrypt_sync("pw", "$2b$04$abcdefghijklmnopqrstu."); console.log(compare_sync("pw", h)); console.log(compare_sync("no", h)); }\n' > pre/bcrypt.ts
             ./target/debug/thaw.exe build pre/bcrypt.ts -o pre/bcrypt.exe --registry pre/mods --no-install
             echo "exports napi_ in the program: $(llvm-readobj --coff-exports pre/bcrypt.exe | grep -c 'Name: napi_')"
-            code=0; ./pre/bcrypt.exe || code=$?; echo "bcrypt exit $code"
+            code=0; ./pre/bcrypt.exe 2> pre/bcrypt.err || code=$?; cat pre/bcrypt.err; echo "bcrypt exit $code"; crash_report pre/bcrypt.exe pre/bcrypt.err
             echo "== @node-rs/bcrypt (napi-rs)"
             mkdir -p pre/mods/node-rs-bcrypt
             cp pre/n/package/bcrypt.win32-x64-msvc.node pre/mods/node-rs-bcrypt/native.node
