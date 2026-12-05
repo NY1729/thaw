@@ -3723,10 +3723,8 @@ impl<'ctx> HirCompiler<'ctx> {
             // ever calls it or not).
             HirType::Union(elements) => {
                 let value = self.compile_json_to_union_result(json, elements)?;
-                // ponytail: a `Json` member aliases the input box, so it is not destroyed (small leak); free per-member if it matters.
-                if !elements.contains(&HirType::Json) {
-                    self.compile_destroy_decoded_owned_json(json, ty)?;
-                }
+                // A `Json` member is a copy of the input box, so the input is always released here.
+                self.compile_destroy_decoded_owned_json(json, ty)?;
                 Ok(value)
             },
             HirType::Optional(payload) => {
