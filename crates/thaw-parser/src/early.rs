@@ -29,6 +29,11 @@ pub fn analyze(module: &Module, script: bool, check_private: bool) -> Analysis {
 fn analyze_in(module: &Module, script: bool, check_private: bool) -> Analysis {
     let mut v = Early {
         check_private,
+        in_generator: false,
+        in_static: false,
+        breakable: 0,
+        loops: 0,
+        labels: Vec::new(),
         ctor_super_depth: None,
         derived: Vec::new(),
         private_scopes: Vec::new(),
@@ -53,6 +58,16 @@ fn analyze_in(module: &Module, script: bool, check_private: bool) -> Analysis {
         })
         .collect();
     v.scope_refs(module.span, &stmts, script, &[]);
+    if script
+        && stmts
+            .iter()
+            .any(|s| matches!(s, Stmt::Decl(Decl::Using(_))))
+    {
+        v.fail(
+            module.span,
+            "'using' declarations are not allowed at the top level of a script",
+        );
+    }
     module.visit_with(&mut v);
     Analysis {
         error: v.err,
@@ -73,6 +88,15 @@ struct Early {
     strict: bool,
     /// check that every `#name` reference is declared by an enclosing class
     check_private: bool,
+    /// walking a generator body (`yield` is not an identifier there)
+    in_generator: bool,
+    /// inside a class static block (outside any nested function): `break`/`continue` cannot leave it
+    in_static: bool,
+    /// enclosing loop-or-switch / loop nesting inside the current function or static block
+    breakable: u32,
+    loops: u32,
+    /// enclosing statement labels with whether each labels a loop (`continue L` needs a loop)
+    labels: Vec<(String, bool)>,
     /// `depth` of the body of the derived-class constructor being walked (where `super()` is allowed)
     ctor_super_depth: Option<usize>,
     /// whether each enclosing class has a heritage
@@ -152,6 +176,63 @@ const STRICT_RESERVED: &[&str] = &[
 ];
 
 impl Early {
+    /// The body of an `if` / loop / `with`: a labelled function, or an async/generator declaration, is an early error
+    /// (`plain_fn_ok`: a plain `function` is allowed as an `if` body in sloppy code, Annex B).
+    fn sub_statement(&mut self, body: &Stmt, plain_fn_ok: bool) {
+        match body {
+            Stmt::Decl(Decl::Fn(f)) if f.function.is_async || f.function.is_generator => {
+                self.fail(
+                    f.function.span,
+                    "Async and generator declarations are not allowed here",
+                );
+            }
+            Stmt::Decl(Decl::Fn(f)) if !plain_fn_ok || self.strict => {
+                self.fail(
+                    f.function.span,
+                    "Function declarations are not allowed here",
+                );
+            }
+            Stmt::Expr(e) if starts_with_let_bracket(&e.expr) => {
+                self.fail(
+                    e.span,
+                    "Lexical declaration cannot appear in a single-statement context",
+                );
+            }
+            Stmt::Labeled(l) => {
+                let mut inner = &*l.body;
+                while let Stmt::Labeled(n) = inner {
+                    inner = &n.body;
+                }
+                if matches!(inner, Stmt::Decl(Decl::Fn(_))) {
+                    self.fail(
+                        l.span,
+                        "Labelled function declarations are not allowed here",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A `for (let/const ...)` head: no duplicate bound names, and none redeclared by a `var` in the body.
+    fn loop_head(&mut self, v: &VarDecl, body: &Stmt, span: Span) {
+        if v.kind == VarDeclKind::Var {
+            return;
+        }
+        let mut names = Vec::new();
+        v.decls.iter().for_each(|d| pat_names(&d.name, &mut names));
+        let mut seen = std::collections::HashSet::new();
+        if names.iter().any(|n| !seen.insert(n.clone())) {
+            self.fail(span, "Identifier has already been declared");
+            return;
+        }
+        let mut vars = Vec::new();
+        collect_vars(body, &mut vars);
+        if vars.iter().any(|v| names.contains(v)) {
+            self.fail(span, "Identifier has already been declared");
+        }
+    }
+
     fn private_reference(&mut self, n: &PrivateName) {
         if self.check_private && !self.private_scopes.iter().any(|s| s.contains(&*n.name)) {
             self.fail(
@@ -521,7 +602,26 @@ impl Visit for Early {
         }
         self.scope(b.body.span, &b.body.stmts, true, &[]);
         self.bodies.insert(b.body.span);
+        let saved = (
+            std::mem::replace(&mut self.in_static, true),
+            std::mem::take(&mut self.breakable),
+            std::mem::take(&mut self.loops),
+            std::mem::take(&mut self.labels),
+        );
         b.visit_children_with(self);
+        (self.in_static, self.breakable, self.loops, self.labels) = saved;
+    }
+
+    fn visit_break_stmt(&mut self, n: &BreakStmt) {
+        if self.in_static {
+            let escapes = match &n.label {
+                Some(l) => !self.labels.iter().any(|(name, _)| *name == *l.sym),
+                None => self.breakable == 0,
+            };
+            if escapes {
+                self.fail(n.span, "Illegal break statement");
+            }
+        }
     }
 
     fn visit_constructor(&mut self, c: &Constructor) {
@@ -539,7 +639,15 @@ impl Visit for Early {
     fn visit_switch_stmt(&mut self, s: &SwitchStmt) {
         let all: Vec<&Stmt> = s.cases.iter().flat_map(|c| c.cons.iter()).collect();
         self.scope_refs(s.span, &all, false, &[]);
+        if all.iter().any(|s| matches!(s, Stmt::Decl(Decl::Using(_)))) {
+            self.fail(
+                s.span,
+                "'using' declarations are not allowed in a case clause",
+            );
+        }
+        self.breakable += 1;
         s.visit_children_with(self);
+        self.breakable -= 1;
     }
 
     fn visit_call_expr(&mut self, c: &CallExpr) {
@@ -597,11 +705,19 @@ impl Visit for Early {
 
     fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
         let saved = self.strict;
+        let (gen, labels, st) = (
+            std::mem::replace(&mut self.in_generator, false),
+            std::mem::take(&mut self.labels),
+            std::mem::replace(&mut self.in_static, false),
+        );
         if let ArrowFunctionBody::FunctionBody(b) = &*a.body {
             self.strict |= stmts_strict(b.stmts.iter());
         }
         self.visit_arrow_inner(a);
         self.strict = saved;
+        self.in_generator = gen;
+        self.labels = labels;
+        self.in_static = st;
     }
 
     fn visit_function(&mut self, f: &Function) {
@@ -624,10 +740,181 @@ impl Visit for Early {
                 );
             }
         }
+        let (gen, labels, st) = (
+            std::mem::replace(&mut self.in_generator, f.is_generator),
+            std::mem::take(&mut self.labels),
+            std::mem::replace(&mut self.in_static, false),
+        );
         self.depth += 1;
         self.function_checks(f);
         self.depth -= 1;
         self.strict = saved;
+        self.in_generator = gen;
+        self.labels = labels;
+        self.in_static = st;
+    }
+
+    fn visit_if_stmt(&mut self, n: &IfStmt) {
+        self.sub_statement(&n.cons, true);
+        if let Some(alt) = &n.alt {
+            self.sub_statement(alt, true);
+        }
+        n.visit_children_with(self);
+    }
+
+    fn visit_while_stmt(&mut self, n: &WhileStmt) {
+        self.sub_statement(&n.body, false);
+        self.breakable += 1;
+        self.loops += 1;
+        n.visit_children_with(self);
+        self.breakable -= 1;
+        self.loops -= 1;
+    }
+
+    fn visit_do_while_stmt(&mut self, n: &DoWhileStmt) {
+        self.sub_statement(&n.body, false);
+        self.breakable += 1;
+        self.loops += 1;
+        n.visit_children_with(self);
+        self.breakable -= 1;
+        self.loops -= 1;
+    }
+
+    fn visit_with_stmt(&mut self, n: &WithStmt) {
+        self.sub_statement(&n.body, false);
+        n.visit_children_with(self);
+    }
+
+    fn visit_for_stmt(&mut self, n: &ForStmt) {
+        self.sub_statement(&n.body, false);
+        if let Some(VarDeclOrExpr::VarDecl(v)) = &n.init {
+            self.loop_head(v, &n.body, n.span);
+        }
+        self.breakable += 1;
+        self.loops += 1;
+        n.visit_children_with(self);
+        self.breakable -= 1;
+        self.loops -= 1;
+    }
+
+    fn visit_for_in_stmt(&mut self, n: &ForInStmt) {
+        self.sub_statement(&n.body, false);
+        if let ForHead::VarDecl(v) = &n.left {
+            self.loop_head(v, &n.body, n.span);
+        }
+        self.breakable += 1;
+        self.loops += 1;
+        n.visit_children_with(self);
+        self.breakable -= 1;
+        self.loops -= 1;
+    }
+
+    fn visit_for_of_stmt(&mut self, n: &ForOfStmt) {
+        self.sub_statement(&n.body, false);
+        if let ForHead::UsingDecl(u) = &n.left {
+            let mut names = Vec::new();
+            u.decls.iter().for_each(|d| pat_names(&d.name, &mut names));
+            let mut vars = Vec::new();
+            collect_vars(&n.body, &mut vars);
+            if names.iter().any(|n| n == "let" || vars.contains(n)) {
+                self.fail(n.span, "Invalid binding in a using declaration");
+            }
+        }
+        if let ForHead::VarDecl(v) = &n.left {
+            self.loop_head(v, &n.body, n.span);
+        }
+        self.breakable += 1;
+        self.loops += 1;
+        n.visit_children_with(self);
+        self.breakable -= 1;
+        self.loops -= 1;
+    }
+
+    fn visit_labeled_stmt(&mut self, n: &LabeledStmt) {
+        let mut inner = &*n.body;
+        while let Stmt::Labeled(l) = inner {
+            inner = &l.body;
+        }
+        match inner {
+            Stmt::Decl(Decl::Fn(f)) if f.function.is_async || f.function.is_generator => {
+                self.fail(n.span, "Async and generator functions cannot be labelled");
+            }
+            _ => {}
+        }
+        let is_loop = matches!(
+            inner,
+            Stmt::While(_) | Stmt::DoWhile(_) | Stmt::For(_) | Stmt::ForIn(_) | Stmt::ForOf(_)
+        );
+        if let Stmt::Expr(e) = inner {
+            if starts_with_let_bracket(&e.expr) {
+                self.fail(
+                    n.span,
+                    "Lexical declaration cannot appear in a single-statement context",
+                );
+            }
+        }
+        self.labels.push((n.label.sym.to_string(), is_loop));
+        n.visit_children_with(self);
+        self.labels.pop();
+    }
+
+    fn visit_continue_stmt(&mut self, n: &ContinueStmt) {
+        if self.in_static {
+            let escapes = match &n.label {
+                Some(l) => !self.labels.iter().any(|(name, _)| *name == *l.sym),
+                None => self.loops == 0,
+            };
+            if escapes {
+                self.fail(n.span, "Illegal continue statement");
+            }
+        }
+        if let Some(l) = &n.label {
+            if self
+                .labels
+                .iter()
+                .rev()
+                .find(|(name, _)| *name == *l.sym)
+                .is_some_and(|(_, is_loop)| !is_loop)
+            {
+                self.fail(
+                    n.span,
+                    "Illegal continue statement: does not denote an iteration statement",
+                );
+            }
+        }
+    }
+
+    fn visit_catch_clause(&mut self, h: &CatchClause) {
+        if let Some(p) = &h.param {
+            let mut names = Vec::new();
+            pat_names(p, &mut names);
+            let mut seen = std::collections::HashSet::new();
+            if names.iter().any(|n| !seen.insert(n.clone())) {
+                self.fail(h.span, "Identifier has already been declared");
+            }
+            let mut lex = Vec::new();
+            h.body
+                .stmts
+                .iter()
+                .for_each(|s| lexical_of(s, false, &mut lex));
+            if lex.iter().any(|(n, _)| names.contains(n)) {
+                self.fail(h.span, "Identifier has already been declared");
+            }
+        }
+        h.visit_children_with(self);
+    }
+
+    fn visit_assign_pat_prop(&mut self, p: &AssignPatProp) {
+        self.strict_binding(p.key.id.span, &p.key.id.sym);
+        if self.in_generator && &*p.key.id.sym == "yield" {
+            self.fail(p.key.id.span, "Unexpected identifier 'yield'");
+        }
+        p.visit_children_with(self);
+    }
+
+    fn visit_binding_ident(&mut self, b: &BindingIdent) {
+        self.strict_binding(b.id.span, &b.id.sym);
+        b.visit_children_with(self);
     }
 
     fn visit_fn_decl(&mut self, f: &FnDecl) {
@@ -813,10 +1100,39 @@ enum Kind {
     PlainFn,
 }
 
+/// An expression statement may not begin with the tokens `let [` (they start a declaration).
+fn starts_with_let_bracket(e: &Expr) -> bool {
+    match e {
+        Expr::Member(m) => match &*m.obj {
+            Expr::Ident(i) if &*i.sym == "let" => matches!(m.prop, MemberProp::Computed(_)),
+            o => starts_with_let_bracket(o),
+        },
+        Expr::Assign(a) => match &a.left {
+            AssignTarget::Simple(SimpleAssignTarget::Member(m)) => match &*m.obj {
+                Expr::Ident(i) if &*i.sym == "let" => matches!(m.prop, MemberProp::Computed(_)),
+                o => starts_with_let_bracket(o),
+            },
+            _ => false,
+        },
+        Expr::Bin(b) => starts_with_let_bracket(&b.left),
+        Expr::Call(c) => matches!(&c.callee, Callee::Expr(e) if starts_with_let_bracket(e)),
+        Expr::Seq(s) => s.exprs.first().is_some_and(|e| starts_with_let_bracket(e)),
+        Expr::Cond(c) => starts_with_let_bracket(&c.test),
+        Expr::Update(u) if !u.prefix => starts_with_let_bracket(&u.arg),
+        Expr::TaggedTpl(t) => starts_with_let_bracket(&t.tag),
+        _ => false,
+    }
+}
+
 fn lexical_of(s: &Stmt, top: bool, out: &mut Vec<(String, Kind)>) {
     let Stmt::Decl(d) = s else { return };
     match d {
         Decl::Class(c) => out.push((c.ident.sym.to_string(), Kind::Lexical)),
+        Decl::Using(u) => {
+            let mut names = Vec::new();
+            u.decls.iter().for_each(|d| pat_names(&d.name, &mut names));
+            out.extend(names.into_iter().map(|n| (n, Kind::Lexical)));
+        }
         Decl::Var(v) if v.kind != VarDeclKind::Var => {
             let mut names = Vec::new();
             v.decls.iter().for_each(|d| pat_names(&d.name, &mut names));
@@ -947,6 +1263,57 @@ impl Early {
         if stmts.iter().any(|s| matches!(s, Stmt::Decl(_))) {
             let refs: Vec<&Stmt> = stmts.iter().collect();
             self.scope_refs(span, &refs, top, params);
+        }
+    }
+}
+
+#[cfg(test)]
+mod statement_tests {
+    fn rejects(src: &str) {
+        assert!(
+            crate::parse_javascript_script(src).is_err(),
+            "should be a SyntaxError: {src}"
+        );
+    }
+    fn accepts(src: &str) {
+        assert!(
+            crate::parse_javascript_script(src).is_ok(),
+            "should parse: {src}"
+        );
+    }
+
+    #[test]
+    fn statement_position_early_errors() {
+        for src in [
+            "a: async function f() {}",
+            "while (0) async function f() {}",
+            "if (0) a: function f() {}",
+            "with ({}) function f() {}",
+            "a: { continue a; }",
+            "try {} catch (e) { let e; }",
+            "try {} catch (e) { function e() {} }",
+            "for (let a, a;;) {}",
+            "for (let x of []) { var x; }",
+            "class C { static { while (0) { class D { static { break; } } } } }",
+            "class C { static { continue; } }",
+            "switch (0) { case 0: using x = null; }",
+            "using x = null;",
+            "for (using let of []) {}",
+            "for (using x of []) { var x; }",
+            "if (0) let\n[a] = 0;",
+            "({ yield } = {}); function* g() { ({ yield } = {}); }",
+            "(function () { 'use strict'; ({ eval = 0 } = {}); })",
+        ] {
+            rejects(src);
+        }
+        for src in [
+            "if (0) function f() {}",
+            "try {} catch (e) { var e; }",
+            "a: while (0) { while (0) { continue a; } }",
+            "class C { static { while (0) { break; continue; } } }",
+            "for (let x of []) { let y; }",
+        ] {
+            accepts(src);
         }
     }
 }
