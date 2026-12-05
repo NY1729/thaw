@@ -40,6 +40,7 @@ mod cpu_profile;
 mod jsstr;
 pub mod mem_trace;
 mod profile;
+mod propic;
 mod regexp_statics;
 pub use jsstr::JsStr;
 

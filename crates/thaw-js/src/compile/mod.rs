@@ -32,6 +32,8 @@ mod diff_tests_elemw;
 #[cfg(test)]
 mod diff_tests_fndecl;
 #[cfg(test)]
+mod diff_tests_hint;
+#[cfg(test)]
 mod diff_tests_inner;
 #[cfg(test)]
 mod diff_tests_inre;
