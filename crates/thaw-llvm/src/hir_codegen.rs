@@ -501,6 +501,8 @@ pub struct HirCompiler<'ctx> {
     function_body_text: String,
     /// Entry-block slots holding fresh JsValue handles to release once the enclosing dynamic call has used them.
     deferred_arg_releases: Vec<PointerValue<'ctx>>,
+    /// `(function, handle)` of each JsValue capture retained at closure creation (see `compile_promise_new`).
+    captured_js_retains: Vec<(FunctionValue<'ctx>, IntValue<'ctx>)>,
     /// Names captured by real (non-inlined) closures; see `function_body_text`.
     real_closure_names: std::collections::BTreeSet<String>,
     /// Loop-local string variable cell -> its `[owned, len, cap]` append state.
@@ -897,6 +899,7 @@ impl<'ctx> HirCompiler<'ctx> {
             captured_names: None,
             function_body_text: String::new(),
             deferred_arg_releases: Vec::new(),
+            captured_js_retains: Vec::new(),
             real_closure_names: std::collections::BTreeSet::new(),
             string_append_states: HashMap::new(),
             async_frame_cells: HashSet::new(),

@@ -17,10 +17,19 @@ thread_local! {
     // Names (variables, parameters, globals) declared `Bytes`, and functions returning
     // `Bytes`, as seen so far in the traversal; the indexing fixups below read them.
     static BYTES_NAMES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    static TYPED_NAMES: std::cell::RefCell<std::collections::HashMap<String, TypedKind>> = Default::default();
     static BYTES_FUNCTIONS: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
 }
 
 fn note_bytes_name(name: &str, ty: &HirType) {
+    TYPED_NAMES.with(|names| match ty {
+        HirType::TypedArray(kind) => {
+            names.borrow_mut().insert(name.to_string(), *kind);
+        }
+        _ => {
+            names.borrow_mut().remove(name);
+        }
+    });
     BYTES_NAMES.with(|names| {
         if ty.is_bytes() {
             names.borrow_mut().insert(name.to_string());
@@ -28,6 +37,21 @@ fn note_bytes_name(name: &str, ty: &HirType) {
             names.borrow_mut().remove(name);
         }
     });
+}
+
+/// The element kind of `expr` (not yet erased) when it is a native typed array.
+fn typed_kind_of(expr: &HirExpr) -> Option<TypedKind> {
+    match expr {
+        HirExpr::Var(name) => TYPED_NAMES.with(|names| names.borrow().get(name).copied()),
+        HirExpr::Call(callee, args) if matches!(callee.as_ref(), HirExpr::Var(name) if name == "__thaw_typed_alloc") => {
+            match args.get(1) {
+                Some(HirExpr::Lit(HirLit::F64(code))) => TypedKind::from_code(*code),
+                _ => None,
+            }
+        }
+        HirExpr::EvalThen(_, second) => typed_kind_of(second),
+        _ => None,
+    }
 }
 
 /// Whether `expr` (not yet erased) is a byte buffer, from declared types alone.
@@ -57,7 +81,7 @@ fn is_bytes_expr(expr: &HirExpr) -> bool {
                         | "__thaw_bytes_from_array" | "__thaw_bytes_concat" | "__thaw_bytes_slice"
                         | "__thaw_bytes_subarray" | "__thaw_bytes_clone" | "__thaw_bytes_as_u8"
                         | "__thaw_bytes_narrow_list" | "__thaw_bytes_buffer"
-                        | "__thaw_bytes_from_buffer_like"
+                        | "__thaw_bytes_from_buffer_like" | "__thaw_typed_alloc"
                 ) || BYTES_FUNCTIONS.with(|names| names.borrow().contains(name))
             }
             HirExpr::Lambda(_, _, ret, _) => ret.is_bytes(),
@@ -100,6 +124,7 @@ fn erase_reached_recursive_layouts() {
 fn erase_bytes(program: &mut HirProgram) {
     SEEN_RECURSIVE.with(|keys| keys.borrow_mut().clear());
     BYTES_NAMES.with(|names| names.borrow_mut().clear());
+    TYPED_NAMES.with(|names| names.borrow_mut().clear());
     BYTES_FUNCTIONS.with(|names| {
         *names.borrow_mut() = program
             .functions
@@ -253,7 +278,7 @@ fn fold_to_back_edge(ty: &mut HirType) -> bool {
 
 fn erase_ty(ty: &mut HirType) {
     match ty {
-        HirType::Bytes => *ty = HirType::Array(Box::new(HirType::F64)),
+        HirType::Bytes | HirType::TypedArray(_) => *ty = HirType::Array(Box::new(HirType::F64)),
         HirType::Array(inner)
         | HirType::Promise(inner)
         | HirType::Dictionary(inner)
@@ -388,18 +413,32 @@ fn erase_bytes_element_access(expr: &mut HirExpr) {
     let taken = std::mem::replace(expr, HirExpr::Lit(HirLit::Undefined));
     *expr = match taken {
         HirExpr::Index(mut object, mut index) | HirExpr::TypedIndex(mut object, mut index, _) => {
+            let kind = typed_kind_of(&object);
             erase_expr(&mut object);
             erase_expr(&mut index);
-            HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_get_safe".into())), vec![*object, *index])
+            match kind {
+                Some(kind) => HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_typed_get".into())),
+                    vec![*object, *index, HirExpr::Lit(HirLit::F64(kind.code()))],
+                ),
+                None => HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_get_safe".into())), vec![*object, *index]),
+            }
         }
         HirExpr::IndexAssign(mut object, mut index, mut value) => {
+            let kind = typed_kind_of(&object);
             erase_expr(&mut object);
             erase_expr(&mut index);
             erase_expr(&mut value);
-            HirExpr::Call(
-                Box::new(HirExpr::Var("__thaw_bytes_set_safe".into())),
-                vec![*object, *index, *value],
-            )
+            match kind {
+                Some(kind) => HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_typed_set".into())),
+                    vec![*object, *index, *value, HirExpr::Lit(HirLit::F64(kind.code()))],
+                ),
+                None => HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_bytes_set_safe".into())),
+                    vec![*object, *index, *value],
+                ),
+            }
         }
         other => other,
     };

@@ -1365,6 +1365,90 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
     block
 }
 
+/// Element width in bytes of a native typed array kind (`TypedKind` codes in thaw-hir).
+fn typed_width(kind: f64) -> Option<usize> {
+    match kind as u8 {
+        1 | 2 => Some(1),
+        3 | 4 => Some(2),
+        5 | 6 => Some(4),
+        _ => None,
+    }
+}
+
+#[no_mangle]
+/// `new Int32Array(n)` and friends: a zero-filled native typed array of `n` elements. The record's `len` counts
+/// elements (so `.length` is the plain word-0 read); the store's `len` counts bytes.
+pub extern "C" fn thaw_typed_alloc(n: f64, kind: f64) -> *mut u8 {
+    let Some(width) = typed_width(kind) else {
+        return std::ptr::null_mut();
+    };
+    let n = if n.is_finite() && n > 0.0 { n as usize } else { 0 };
+    let Some(bytes) = n.checked_mul(width) else {
+        return std::ptr::null_mut();
+    };
+    let block = unsafe { alloc_byte_owner(bytes, 0) };
+    if let Some(view) = unsafe { block.cast::<ByteView>().as_mut() } {
+        view.len = n;
+        view.fixed_len = n;
+    }
+    block
+}
+
+#[no_mangle]
+/// `typed[i]`: the element as a number, or NaN (the `undefined` sentinel) for an out-of-range or non-integer index.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record made by `thaw_typed_alloc`.
+pub unsafe extern "C" fn thaw_typed_get(buffer: *const u8, index: f64, kind: f64) -> f64 {
+    let (Some(view), Some(width)) = (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind)) else {
+        return f64::NAN;
+    };
+    if !(index >= 0.0 && index.fract() == 0.0 && index < view.len as f64) {
+        return f64::NAN;
+    }
+    let at = unsafe { view.base.add(index as usize * width) };
+    unsafe {
+        match kind as u8 {
+            1 => f64::from(at.cast::<i8>().read_unaligned()),
+            2 => f64::from(at.read_unaligned()),
+            3 => f64::from(at.cast::<i16>().read_unaligned()),
+            4 => f64::from(at.cast::<u16>().read_unaligned()),
+            5 => f64::from(at.cast::<i32>().read_unaligned()),
+            _ => f64::from(at.cast::<u32>().read_unaligned()),
+        }
+    }
+}
+
+#[no_mangle]
+/// `typed[i] = v`: converts like the spec's `ToInt8/ToUint8Clamp/...` (modulo wrap, clamp for `Uint8ClampedArray`);
+/// an out-of-range or non-integer index is ignored. Returns `v`.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record made by `thaw_typed_alloc`.
+pub unsafe extern "C" fn thaw_typed_set(buffer: *mut u8, index: f64, value: f64, kind: f64) -> f64 {
+    let (Some(view), Some(width)) = (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind)) else {
+        return value;
+    };
+    if !(index >= 0.0 && index.fract() == 0.0 && index < view.len as f64) {
+        return value;
+    }
+    let at = unsafe { view.base.add(index as usize * width) };
+    // Every integer kind but Uint8Clamped is the value truncated and wrapped modulo 2^32, then narrowed.
+    let wrapped = if value.is_finite() { value.trunc().rem_euclid(4294967296.0) as u32 } else { 0 };
+    unsafe {
+        match kind as u8 {
+            1 => at.cast::<i8>().write_unaligned(wrapped as i8),
+            2 => at.write_unaligned(if value.is_nan() { 0 } else { value.clamp(0.0, 255.0).round_ties_even() as u8 }),
+            3 => at.cast::<i16>().write_unaligned(wrapped as i16),
+            4 => at.cast::<u16>().write_unaligned(wrapped as u16),
+            _ => at.cast::<u32>().write_unaligned(wrapped),
+        }
+    }
+    value
+}
+
 #[no_mangle]
 /// `Buffer.alloc(size)` -- a zero-filled byte buffer of `size` bytes
 /// (clamped at 0; a fractional/negative size truncates like `Buffer`).

@@ -280,11 +280,8 @@ impl<'a> FnLowerer<'a> {
     /// A temp that re-binds an index-assignment receiver must stay `Bytes`
     /// so the write still routes through `lower_bytes_index_write`.
     fn keep_bytes_type(&mut self, array: &HirExpr, erased: HirType) -> Result<HirType, String> {
-        Ok(if self.infer_expr_type_inner(array)?.is_bytes() {
-            HirType::Bytes
-        } else {
-            erased
-        })
+        let ty = self.infer_expr_type_inner(array)?;
+        Ok(if ty.is_bytes() { ty } else { erased })
     }
 
     /// `buf[i] = v` on a Buffer/Uint8Array: an out-of-range, negative or
@@ -297,6 +294,12 @@ impl<'a> FnLowerer<'a> {
         index: HirExpr,
         value: HirExpr,
     ) -> Result<HirExpr, String> {
+        if let HirType::TypedArray(kind) = self.infer_expr_type_inner(&array)? {
+            return Ok(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_typed_set".into())),
+                vec![array, index, value, HirExpr::Lit(HirLit::F64(kind.code()))],
+            ));
+        }
         Ok(HirExpr::Call(
             Box::new(HirExpr::Var("__thaw_bytes_set_safe".into())),
             vec![array, index, value],
