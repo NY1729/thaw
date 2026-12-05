@@ -29,9 +29,9 @@ pub(crate) enum Edge<'a> {
     Scope(&'a Rc<Scope>),
 }
 
-fn value_edge<'a>(buf: &mut Vec<Edge<'a>>, v: &'a Value) {
+fn value_edge<'a>(f: &mut dyn FnMut(Edge), v: &'a Value) {
     if let Value::Object(o) = v {
-        buf.push(Edge::Obj(o));
+        f(Edge::Obj(o));
     }
 }
 
@@ -54,7 +54,7 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
     ) else {
         return false;
     };
-    // A proxy's handler sits in its own cell: borrow it here so the edges it yields live as long as `buf`.
+    // A proxy's handler sits in its own cell: borrow it here so the edges it yields live as long as the calls to `f`.
     let proxy_handler = match &*kind {
         Kind::Proxy(p) => match p.handler.try_borrow() {
             Ok(h) => Some(h),
@@ -64,7 +64,7 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
     };
     // A generator's cells are read only while it is not started or already finished. A started, unfinished generator
     // owns a coroutine whose frames hold strong `Rc`s (roots by deduction): it is opaque, so it is never cleared.
-    // The guards live here, before `buf`, so the edges borrowed from them stay valid.
+    // The guards live here, before the edge calls, so the edges borrowed from them stay valid.
     let gen_cells = match &*kind {
         Kind::Generator(g) => {
             if Rc::strong_count(g) != 1 {
@@ -84,26 +84,31 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
         }
         _ => None,
     };
-    let mut buf = Vec::new();
+    // the opaque cases are decided before any edge is reported (a `false` return means `f` was never called)
+    match &*kind {
+        Kind::Global => return false,
+        Kind::Proxy(p) if Rc::strong_count(p) != 1 => return false,
+        _ => {}
+    }
     for p in props.iter() {
         match &p.slot {
-            Slot::Data(v) => value_edge(&mut buf, v),
+            Slot::Data(v) => value_edge(f, v),
             Slot::Accessor { get, set } => {
                 for v in [get, set].into_iter().flatten() {
-                    value_edge(&mut buf, v);
+                    value_edge(f, v);
                 }
             }
-            Slot::LazyProto { parent, .. } => buf.push(Edge::Obj(parent)),
+            Slot::LazyProto { parent, .. } => f(Edge::Obj(parent)),
         }
     }
     if let Some(p) = proto.as_ref() {
-        buf.push(Edge::Obj(p));
+        f(Edge::Obj(p));
     }
     // Weak-collection values owned by this key (`weak.rs`): one clone each, so a value that refers back to its key
     // is a plain cycle.
     if let Some(t) = weak.as_ref() {
         for (_, v) in t.iter() {
-            value_edge(&mut buf, v);
+            value_edge(f, v);
         }
     }
     // Every variant is named (no `_ =>`): a new `Kind` must be classified here.
@@ -119,15 +124,15 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
         | Kind::WeakTarget(_) => {}
         Kind::Array(items) => {
             for v in items {
-                value_edge(&mut buf, v);
+                value_edge(f, v);
             }
             if let Some(s) = sparse.as_ref() {
                 for e in s.elems.values() {
                     match &e.slot {
-                        Slot::Data(v) => value_edge(&mut buf, v),
+                        Slot::Data(v) => value_edge(f, v),
                         Slot::Accessor { get, set } => {
                             for v in [get, set].into_iter().flatten() {
-                                value_edge(&mut buf, v);
+                                value_edge(f, v);
                             }
                         }
                         Slot::LazyProto { .. } => {}
@@ -136,43 +141,40 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
             }
         }
         Kind::Closure { def, scope } => {
-            buf.push(Edge::Scope(scope));
+            f(Edge::Scope(scope));
             // The class's field scope and parent live in `FuncDef.class`. Only the constructor holds that `FuncDef` when
             // its count is 1; any other holder (a call in flight, `call_frames`, a generator's `def`) makes it 2 or more,
             // and then these two edges are not counted, so their targets keep an external count (the safe direction).
             if let Some(ci) = def.class.as_ref().filter(|_| Rc::strong_count(def) == 1) {
-                buf.push(Edge::Scope(&ci.field_scope));
+                f(Edge::Scope(&ci.field_scope));
                 if let Some(p) = &ci.parent {
-                    value_edge(&mut buf, p);
+                    value_edge(f, p);
                 }
             }
         }
-        Kind::Wrapper(v) => value_edge(&mut buf, v),
+        Kind::Wrapper(v) => value_edge(f, v),
         // Entries are held by the `MapData`/`SetData` inline in the kind (no other clone): one edge per Object key and
         // per Object value. The lookup index holds addresses only, and cursors are `Weak`.
         Kind::Map(m) => {
             for (k, v) in &m.entries {
-                value_edge(&mut buf, k);
-                value_edge(&mut buf, v);
+                value_edge(f, k);
+                value_edge(f, v);
             }
         }
         Kind::Set(s) => {
             for v in &s.items {
-                value_edge(&mut buf, v);
+                value_edge(f, v);
             }
         }
         // A live iterator's collection (`cursor` is a bare `Rc<Cell>`, not a node).
-        Kind::CollIter(c) => buf.push(Edge::Obj(&c.src)),
-        Kind::Typed(t) => buf.push(Edge::Obj(&t.abuf)),
-        Kind::ArgMap(m) => buf.push(Edge::Scope(&m.frame)),
+        Kind::CollIter(c) => f(Edge::Obj(&c.src)),
+        Kind::Typed(t) => f(Edge::Obj(&t.abuf)),
+        Kind::ArgMap(m) => f(Edge::Scope(&m.frame)),
         Kind::Proxy(p) => {
             // A `ProxyData` with another owner (a trap in flight) is opaque: its target and handler keep their counts.
-            if Rc::strong_count(p) != 1 {
-                return false;
-            }
-            value_edge(&mut buf, &p.target);
+            value_edge(f, &p.target);
             if let Some(h) = proxy_handler.as_deref() {
-                value_edge(&mut buf, h);
+                value_edge(f, h);
             }
         }
         // A promise's state and each reaction's callbacks, derived promise and async-context frame: one clone each
@@ -180,16 +182,16 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
         // Reactions held by a queued job or a timer are not here: those holders are strong `Rc`s, roots by deduction.
         Kind::Promise(d) => {
             if let PState::Fulfilled(v) | PState::Rejected(v) = &d.state {
-                value_edge(&mut buf, v);
+                value_edge(f, v);
             }
             for r in &d.reactions {
-                value_edge(&mut buf, &r.on_ful);
-                value_edge(&mut buf, &r.on_rej);
+                value_edge(f, &r.on_ful);
+                value_edge(f, &r.on_rej);
                 if let Some(o) = &r.result {
-                    buf.push(Edge::Obj(o));
+                    f(Edge::Obj(o));
                 }
-                if let Some(f) = &r.frame {
-                    value_edge(&mut buf, f);
+                if let Some(fr) = &r.frame {
+                    value_edge(f, fr);
                 }
             }
         }
@@ -199,19 +201,16 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
         Kind::Generator(_) => {
             if let Some((start, queue)) = gen_cells.as_ref() {
                 if let Some(st) = start.as_ref() {
-                    value_edge(&mut buf, &st.f);
-                    buf.push(Edge::Scope(&st.frame));
+                    value_edge(f, &st.f);
+                    f(Edge::Scope(&st.frame));
                 }
                 for (_, v, p) in queue.iter() {
-                    value_edge(&mut buf, v);
-                    buf.push(Edge::Obj(p));
+                    value_edge(f, v);
+                    f(Edge::Obj(p));
                 }
             }
         }
-        Kind::Global => return false,
-    }
-    for e in buf {
-        f(e);
+        Kind::Global => unreachable!("opaque: returned above"),
     }
     true
 }
@@ -224,21 +223,17 @@ pub(crate) fn scope_edges(s: &Scope, f: &mut dyn FnMut(Edge)) -> bool {
     let (Ok(vars), Ok(this)) = (s.vars.try_borrow(), s.this_val.try_borrow()) else {
         return false;
     };
-    let mut buf = Vec::new();
     if let Some(p) = &s.parent {
-        buf.push(Edge::Scope(p));
+        f(Edge::Scope(p));
     }
     if let Some(w) = &s.with {
-        buf.push(Edge::Obj(w));
+        f(Edge::Obj(w));
     }
     if let Some(v) = this.as_ref() {
-        value_edge(&mut buf, v);
+        value_edge(f, v);
     }
     for (_, b) in &vars.list {
-        value_edge(&mut buf, &b.value);
-    }
-    for e in buf {
-        f(e);
+        value_edge(f, &b.value);
     }
     true
 }
