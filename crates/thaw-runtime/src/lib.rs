@@ -573,6 +573,7 @@ fn watch_fd(
     FD_WATCHERS.with(|watchers| {
         watchers.borrow_mut().push(FdWatcher {
             id,
+            unref: false,
             fd,
             interests,
             callback,

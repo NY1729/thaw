@@ -484,7 +484,7 @@ fn native_integer_typed_arrays_convert_and_bound_check_like_node() {
   console.log(d[0], d[1], d[2], d[3], d[4]);
   const e = new Int16Array(2);
   e[0] = 40000; e[1] = -40000;
-  const f = new Uint8Array(2);
+  const f = new Uint16Array(2);
   f[0] = 70000; f[1] = -1;
   console.log(e[0], e[1], f[0], f[1]);
   let sum = 0;
@@ -522,7 +522,7 @@ fn native_typed_array_views_share_an_array_buffer_like_node() {
   b[0] = 70000;
   console.log(a[1], c[0], c[1]);
   console.log(a.buffer === ab, a.buffer.byteLength);
-  const d = new Uint8Array(ab, 2);
+  const d = new Uint16Array(ab, 2);
   console.log(d.length, d[0], d[1]);
 }
 "#;
@@ -593,7 +593,7 @@ fn native_typed_array_iteration_match_node() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("main.ts");
     let source = r#"function main(): void {
-  const a = new Uint8Array(5);
+  const a = new Uint16Array(5);
   for (let i = 0; i < a.length; i++) a[i] = i * 20000;
   let t = 0;
   for (const x of a) t += x;
