@@ -3643,6 +3643,17 @@ fn typed_probe_text(it: &mut Interp, v: &Value) -> String {
             t.cur_len(),
             !crate::typed::bytes_is_plain_owned(&t.data),
         ),
+        // a SharedArrayBuffer prints its bytes (`{"n":"SharedArrayBuffer","b":[..]}`)
+        Kind::ArrayBuffer(_) => {
+            let is_shared = matches!(
+                crate::builtins::object_prototype_to_string(it, v),
+                Ok(Value::Str(tag)) if &*tag == "[object SharedArrayBuffer]"
+            );
+            return match array_buffer_bytes_json(v) {
+                bytes if is_shared && bytes != "null" => format!(r#"{{"n":"SharedArrayBuffer","b":{bytes}}}"#),
+                _ => String::new(),
+            };
+        }
         _ => return String::new(),
     };
     let mut items = Vec::with_capacity(len);
