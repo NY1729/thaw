@@ -73,7 +73,15 @@ var left = Object.keys(actual); var right = Object.keys(expected); if (left.leng
 for (var index = 0; index < left.length; index++) { var key = left[index]; if (!Object.prototype.hasOwnProperty.call(expected, key) || !deep(actual[key], expected[key], seen)) return false; }
 return true;
 }
-function ok(value, message) { if (!value) failure(value, true, message, '==', ok, arguments.length ? show(value) + ' == true' : 'No value argument passed to `assert.ok()`'); }
+function ok(value, message) {
+if (value) return;
+// The compiler appends the rendered call (`assert.ok(0)`) as a marker-prefixed message when none was given (Node reads the call's source).
+if (typeof message === 'string' && message.charCodeAt(0) === 0xE000 && message.indexOf('THAW_ASSERT_SRC') === 1) {
+var source = message.slice(message.indexOf('\uE000', 1) + 1), noArg = source.charCodeAt(0) === 0xE001;
+failure(value, true, undefined, '==', ok, noArg ? 'No value argument passed to `assert.ok()`' : 'The expression evaluated to a falsy value:\n\n  ' + source + '\n');
+}
+failure(value, true, message, '==', ok, arguments.length ? show(value) + ' == true' : 'No value argument passed to `assert.ok()`');
+}
 function equal(actual, expected, message) { if (actual != expected) failure(actual, expected, message, '==', equal, show(actual) + ' == ' + show(expected)); }
 function notEqual(actual, expected, message) { if (actual == expected) failure(actual, expected, message, '!=', notEqual, show(actual) + ' != ' + show(expected)); }
 // Node 22 appends the diff body (generated text minus its header line) to a custom string message for the strict-equal family only.
