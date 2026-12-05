@@ -69,7 +69,7 @@ pub(crate) struct MapData {
     index: Option<FxMap<HKey, usize>>,
     /// Positions of live iterators, kept in step with `delete`/`clear`.
     #[allow(clippy::box_collection)]
-    // one word instead of three keeps `Kind` at 80 bytes (size_tests)
+    // one word instead of three keeps `MapData` small (it is boxed in `Kind`)
     cursors: Box<Vec<Weak<Cell<usize>>>>,
     /// Deleted slots in `entries`.
     dead: usize,
@@ -163,7 +163,7 @@ pub(crate) struct SetData {
     index: Option<FxMap<HKey, usize>>,
     /// Positions of live iterators, kept in step with `delete`/`clear`.
     #[allow(clippy::box_collection)]
-    // one word instead of three keeps `Kind` at 80 bytes (size_tests)
+    // one word instead of three keeps `SetData` small (it is boxed in `Kind`)
     cursors: Box<Vec<Weak<Cell<usize>>>>,
     /// Deleted slots in `items`.
     dead: usize,
@@ -841,7 +841,10 @@ impl Interp {
         let map = self.native({
             let mp = mp.clone();
             move |it, _, args| {
-                let obj = Value::Object(new_obj(Some(mp.clone()), Kind::Map(MapData::default())));
+                let obj = Value::Object(new_obj(
+                    Some(mp.clone()),
+                    Kind::Map(MapData::default().into()),
+                ));
                 it.fill_collection(&obj, &arg(args, 0), "set", true)?;
                 Ok(obj)
             }
@@ -964,7 +967,10 @@ impl Interp {
         let set = self.native({
             let sp = sp.clone();
             move |it, _, args| {
-                let obj = Value::Object(new_obj(Some(sp.clone()), Kind::Set(SetData::default())));
+                let obj = Value::Object(new_obj(
+                    Some(sp.clone()),
+                    Kind::Set(SetData::default().into()),
+                ));
                 it.fill_collection(&obj, &arg(args, 0), "add", false)?;
                 Ok(obj)
             }

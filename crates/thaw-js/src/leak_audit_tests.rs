@@ -976,7 +976,7 @@ fn gc_edges_match_rc_clones_data_kinds() {
         md.entries
             .push((Value::Object(t.clone()), Value::Object(t.clone())));
     }
-    let m = new_obj(None, Kind::Map(md));
+    let m = new_obj(None, Kind::Map(md.into()));
     assert_eq!(Rc::strong_count(&t) - base, 4, "map handles");
     assert_eq!(count_edges_to(|f| obj_edges(&m, f), &t), 4, "map edges");
 
@@ -985,7 +985,7 @@ fn gc_edges_match_rc_clones_data_kinds() {
     let mut sd = crate::collections::SetData::default();
     sd.items.push(Value::Object(t.clone()));
     sd.items.push(Value::Object(t.clone()));
-    let s = new_obj(None, Kind::Set(sd));
+    let s = new_obj(None, Kind::Set(sd.into()));
     assert_eq!(Rc::strong_count(&t) - before, 2, "set handles");
     assert_eq!(count_edges_to(|f| obj_edges(&s, f), &t), 2, "set edges");
 
@@ -1020,7 +1020,7 @@ fn gc_edges_match_rc_clones_data_kinds() {
         track: false,
         rz: false,
     };
-    let view = new_obj(None, Kind::Typed(ta));
+    let view = new_obj(None, Kind::Typed(ta.into()));
     assert_eq!(
         count_edges_to(|f| obj_edges(&view, f), &ab),
         1,
