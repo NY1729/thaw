@@ -337,7 +337,7 @@ impl Interp {
             return None;
         };
         match find_own(&symbol, name) {
-            Some((Slot::Data(Value::Object(s)), _)) => match &*s.kind.borrow() {
+            Some((Slot::Data(Value::Symbol(s)), _)) => match &*s.kind.borrow() {
                 Kind::Symbol { id, .. } => Some(format!("@@sym:{id}").into()),
                 _ => None,
             },

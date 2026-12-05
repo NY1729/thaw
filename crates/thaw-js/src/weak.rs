@@ -59,21 +59,27 @@ pub(crate) fn install(it: &mut Interp) {
     });
     it.global.declare("__thaw_wk_new", new, true);
     let get = it.native(|_, _, a| {
-        let (Some(t), Some(Value::Object(k))) = (a.first().and_then(token), a.get(1)) else {
+        let (Some(t), Some(Value::Object(k) | Value::Symbol(k))) =
+            (a.first().and_then(token), a.get(1))
+        else {
             return Ok(Value::Undefined);
         };
         Ok(k.weak_find(&t).unwrap_or(Value::Undefined))
     });
     it.global.declare("__thaw_wk_get", get, true);
     let has = it.native(|_, _, a| {
-        let (Some(t), Some(Value::Object(k))) = (a.first().and_then(token), a.get(1)) else {
+        let (Some(t), Some(Value::Object(k) | Value::Symbol(k))) =
+            (a.first().and_then(token), a.get(1))
+        else {
             return Ok(Value::Bool(false));
         };
         Ok(Value::Bool(k.weak_find(&t).is_some()))
     });
     it.global.declare("__thaw_wk_has", has, true);
     let set = it.native(|_, _, a| {
-        let (Some(t), Some(Value::Object(k))) = (a.first().and_then(token), a.get(1)) else {
+        let (Some(t), Some(Value::Object(k) | Value::Symbol(k))) =
+            (a.first().and_then(token), a.get(1))
+        else {
             return Ok(Value::Undefined);
         };
         let v = a.get(2).cloned().unwrap_or(Value::Undefined);
@@ -103,7 +109,9 @@ pub(crate) fn install(it: &mut Interp) {
     });
     it.global.declare("__thaw_wk_set", set, true);
     let del = it.native(|_, _, a| {
-        let (Some(t), Some(Value::Object(k))) = (a.first().and_then(token), a.get(1)) else {
+        let (Some(t), Some(Value::Object(k) | Value::Symbol(k))) =
+            (a.first().and_then(token), a.get(1))
+        else {
             return Ok(Value::Bool(false));
         };
         let Some(cell) = k.weak.get() else {
@@ -119,6 +127,10 @@ pub(crate) fn install(it: &mut Interp) {
     });
     it.global.declare("__thaw_wk_del", del, true);
     let wr_new = it.native(|_, _, a| {
+        // a symbol is never collected (symbol_table.rs): its WeakRef just holds it
+        if let Some(sym @ Value::Symbol(_)) = a.first() {
+            return Ok(Value::Object(new_obj(None, Kind::Wrapper(sym.clone()))));
+        }
         let Some(Value::Object(t)) = a.first() else {
             return Ok(Value::Undefined);
         };
@@ -133,6 +145,9 @@ pub(crate) fn install(it: &mut Interp) {
         let Some(Value::Object(r)) = a.first() else {
             return Ok(Value::Undefined);
         };
+        if let Kind::Wrapper(sym @ Value::Symbol(_)) = &*r.kind.borrow() {
+            return Ok(sym.clone());
+        }
         let t = match &*r.kind.borrow() {
             Kind::WeakTarget(w) => w.upgrade(),
             _ => None,

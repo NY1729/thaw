@@ -75,6 +75,7 @@ fn vrepr(v: &Value, stack: &mut Vec<N>) -> String {
             stack.push(N::Obj(o.clone()));
             format!("o{:x}", ptr_of(o))
         }
+        Value::Symbol(o) => format!("y{:x}", ptr_of(o)),
         Value::Hole => "hole".into(),
     }
 }

@@ -822,7 +822,7 @@ fn load_module(loader: &Rc<Loader>, it: &mut Interp, key: &str) -> R<Value> {
         it.native(move |it, _, args| {
             // `import()` coerces the specifier once, here (ToString); a failure rejects the promise, never throws
             let arg = crate::arg(args, 0);
-            let converted = if matches!(&arg, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. })) {
+            let converted = if matches!(&arg, Value::Symbol(_)) {
                 it.throw_error("TypeError", "Cannot convert a Symbol value to a string")
             } else {
                 it.try_to_str(&arg)
@@ -833,7 +833,9 @@ fn load_module(loader: &Rc<Loader>, it: &mut Interp, key: &str) -> R<Value> {
                     let (l2, k2) = (l.clone(), k.clone());
                     it.native(move |it, _, _| require_async_namespace(&l2, it, &k2, &spec))
                 }
-                Err(Ctl::Throw(reason)) => it.native(move |_, _, _| Err(Ctl::Throw(reason.clone()))),
+                Err(Ctl::Throw(reason)) => {
+                    it.native(move |_, _, _| Err(Ctl::Throw(reason.clone())))
+                }
                 Err(other) => return Err(other),
             };
             let promise_of = l.promise_of.clone();
@@ -3363,7 +3365,7 @@ impl WireOut {
             }
             // A BigInt result crosses as its decimal (`{"bi"}`), plain mode included.
             Value::BigInt(_) => format!("{{\"bi\":\"{}\"}}", it.to_str(&v)),
-            Value::Object(o) => {
+            Value::Object(o) | Value::Symbol(o) => {
                 if self.plain && v.is_callable() && !self.live_functions {
                     return Ok("{\"u\":1}".into());
                 }
@@ -3672,7 +3674,7 @@ fn typed_probe_extra(it: &mut Interp, v: &Value) -> String {
             Value::Bool(b) => ("b", b.to_string()),
             Value::Undefined | Value::Hole => ("u", String::new()),
             Value::Null => ("l", String::new()),
-            Value::Object(_) => continue,
+            Value::Object(_) | Value::Symbol(_) => continue,
         };
         let (mut k, mut t) = (String::new(), String::new());
         crate::builtins::json_quote(&key, &mut k);
@@ -3753,7 +3755,7 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
                 Value::Str(_) => "string",
                 Value::BigInt(_) => "bigint",
                 Value::Object(_) if v.is_callable() => "function",
-                Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. }) => "symbol",
+                Value::Symbol(_) => "symbol",
                 Value::Object(_) => "object",
             }
             .to_string(),
@@ -7487,7 +7489,7 @@ pub fn from_value(it: &mut Interp, v: &Value, depth: usize) -> Result<Native, Ho
         Value::Number(n) => Native::Number(*n),
         Value::Str(s) => Native::Str(s.to_string()),
         Value::BigInt(_) => return Err(HostError::NotPlainData("bigint".into())),
-        Value::Object(o) => {
+        Value::Object(o) | Value::Symbol(o) => {
             if v.is_callable() {
                 return Err(HostError::NotPlainData("function".into()));
             }

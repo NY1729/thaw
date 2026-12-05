@@ -1442,8 +1442,7 @@ impl Interp {
     /// descriptor, a `get`/`set` that is neither callable nor undefined, or accessor fields mixed with
     /// `value`/`writable` throw a TypeError. Every define path calls this once before it applies anything.
     pub(crate) fn prop_desc_of(&mut self, desc: &Value) -> R<PropDesc> {
-        let is_sym =
-            matches!(desc, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. }));
+        let is_sym = matches!(desc, Value::Symbol(_));
         let Value::Object(d) = desc else {
             let shown = self.to_str(desc);
             return self.throw_error(
@@ -2219,7 +2218,7 @@ impl Interp {
                 | Value::Str(_)
                 | Value::Bool(_)
                 | Value::BigInt(_)
-                | Value::Object(_)) => Value::Object(it.box_primitive(v)),
+                | Value::Symbol(_)) => Value::Object(it.box_primitive(v)),
                 _ => Value::Object(it.plain()),
             })
         });
@@ -2297,7 +2296,7 @@ impl Interp {
             });
             self.set_native(o, "getPrototypeOf", |it, _, args| match arg(args, 0) {
                 // a symbol is a primitive: ToObject gives this realm's Symbol.prototype
-                v @ Value::Object(_) if is_symbol_object(&v) => {
+                Value::Symbol(_) => {
                     let global = it.global.clone();
                     match it.lookup(&global, "Symbol") {
                         Some(sym) => it.get(&sym, "prototype"),
@@ -2491,7 +2490,7 @@ impl Interp {
                     .borrow()
                     .iter()
                     .filter_map(|p| p.key.strip_prefix("@@sym:")?.parse::<u64>().ok())
-                    .filter_map(|id| crate::symbol_table::by_id(id).map(Value::Object))
+                    .filter_map(|id| crate::symbol_table::by_id(id).map(Value::Symbol))
                     .collect();
                 Ok(it.array(found))
             });

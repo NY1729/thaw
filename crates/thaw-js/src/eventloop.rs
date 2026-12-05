@@ -3088,6 +3088,7 @@ fn received(v: &Value, shown: &str) -> String {
         Value::Number(_) => format!("type number ({shown})"),
         Value::Str(s) => format!("type string ('{s}')"),
         Value::BigInt(b) => format!("type bigint ({b}n)"),
+        Value::Symbol(_) => format!("type symbol ({shown})"),
         Value::Object(_) => "an instance of Object".into(),
     }
 }

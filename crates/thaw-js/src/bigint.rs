@@ -248,8 +248,9 @@ impl Interp {
             self.set_native(c, name, move |it, _, args| {
                 // ToIndex: ToNumber first (a BigInt throws there), then an integer in [0, 2^53 - 1]
                 let raw = arg(args, 0);
-                if matches!(&raw, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. })) {
-                    return it.throw_error("TypeError", "Cannot convert a Symbol value to a number");
+                if matches!(&raw, Value::Symbol(_)) {
+                    return it
+                        .throw_error("TypeError", "Cannot convert a Symbol value to a number");
                 }
                 let bits = it.primitive_of(&raw, extras::Hint::Number)?;
                 if matches!(bits, Value::BigInt(_)) {

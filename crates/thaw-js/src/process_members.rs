@@ -102,7 +102,7 @@ impl Interp {
         let capture = self
             .new_symbol(Some("kCapture".into()))
             .unwrap_or_else(|_| panic!("thaw-js kCapture symbol must be created"));
-        if let Value::Object(s) = &capture {
+        if let Value::Symbol(s) = &capture {
             if let Kind::Symbol { id, .. } = &*s.kind.borrow() {
                 put_with(
                     p,

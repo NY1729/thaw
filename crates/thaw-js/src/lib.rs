@@ -325,6 +325,8 @@ pub enum Value {
     Number(f64),
     Str(JsStr),
     BigInt(Rc<num_bigint::BigInt>),
+    /// A symbol: the `Obj` is the thread-wide symbol record (`Kind::Symbol`, `symbol_table.rs`), never exposed as an object.
+    Symbol(Obj),
     Object(Obj),
     /// An empty array slot (`[1,,3]`, `new Array(3)`, `delete a[i]`). Only ever stored inside
     /// `Kind::Array`; every read path maps it to `undefined`.
@@ -1391,9 +1393,9 @@ fn append_in_place(scope: &Rc<Scope>, name: &str, cur: &mut Value, rhs: &JsStr) 
     })
 }
 
-/// A Symbol value (a Symbol object here, see `reject_symbol_operand`).
+/// A Symbol value.
 fn is_symbol_object(v: &Value) -> bool {
-    matches!(v, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. }))
+    matches!(v, Value::Symbol(_))
 }
 
 /// The first proxy on `o`'s prototype chain when no object before it owns `key` (and `o` does not).
@@ -1724,7 +1726,7 @@ impl Value {
             Value::Number(n) => !(*n == 0.0 || n.is_nan()),
             Value::Str(s) => !s.is_empty(),
             Value::BigInt(b) => !num_traits::Zero::is_zero(&**b),
-            Value::Object(_) => true,
+            Value::Object(_) | Value::Symbol(_) => true,
         }
     }
     pub fn as_number(&self) -> Option<f64> {
@@ -1901,7 +1903,9 @@ pub(crate) fn strict_equals(x: &Value, y: &Value) -> bool {
         (Value::Number(p), Value::Number(q)) => p == q,
         (Value::Str(p), Value::Str(q)) => p == q,
         (Value::BigInt(p), Value::BigInt(q)) => p == q,
-        (Value::Object(p), Value::Object(q)) => Rc::ptr_eq(p, q),
+        (Value::Object(p), Value::Object(q)) | (Value::Symbol(p), Value::Symbol(q)) => {
+            Rc::ptr_eq(p, q)
+        }
         _ => false,
     }
 }
@@ -2863,6 +2867,12 @@ impl Interp {
             Value::Number(n) => number_to_string(*n).into(),
             Value::Str(s) => s.clone(),
             Value::BigInt(b) => b.to_string().into(),
+            Value::Symbol(o) => match &*o.kind.borrow() {
+                Kind::Symbol { desc, .. } => {
+                    format!("Symbol({})", desc.as_deref().unwrap_or("")).into()
+                }
+                _ => "Symbol()".into(),
+            },
             Value::Object(_) => {
                 if let Ok(p) = self.primitive_of(v, extras::Hint::String) {
                     return self.to_str(&p);
@@ -2884,6 +2894,7 @@ impl Interp {
             Value::Number(n) => *n,
             Value::Str(s) => string_to_number(s),
             Value::BigInt(b) => num_traits::ToPrimitive::to_f64(&**b).unwrap_or(f64::NAN),
+            Value::Symbol(_) => f64::NAN,
             Value::Object(_) => match self.primitive_of(v, extras::Hint::Number) {
                 Ok(p) => self.num(&p),
                 Err(_) => f64::NAN,
@@ -3559,6 +3570,8 @@ impl Interp {
                     &format!("Cannot read properties of {what} (reading '{key}')"),
                 );
             }
+            // a symbol reads through its record's prototype (the shared Symbol.prototype)
+            Value::Symbol(o) => &**o,
             Value::Str(s) => {
                 if key == "length" {
                     return Ok(Value::Number(s.len16() as f64));
@@ -3775,6 +3788,19 @@ impl Interp {
             return self.private_set(target, key, value);
         }
         let Value::Object(o) = target else {
+            if is_symbol_object(target) {
+                // OrdinarySet from this realm's Symbol.prototype, with the symbol as receiver
+                let global = self.global.clone();
+                if let Some(sym) = self.lookup(&global, "Symbol") {
+                    if let Value::Object(h) = self.get(&sym, "prototype")? {
+                        let intr = reflect::intrinsics(self);
+                        if reflect::set(self, &h, key, value, target, &intr)? {
+                            return Ok(());
+                        }
+                    }
+                }
+                return self.refuse_primitive_write(strict, target, key);
+            }
             if matches!(target, Value::Undefined | Value::Null) {
                 return self.throw_error(
                     "TypeError",
@@ -3808,19 +3834,6 @@ impl Interp {
             }
             return self.refuse_primitive_write(strict, target, key);
         };
-        if is_symbol_object(target) {
-            // OrdinarySet from this realm's Symbol.prototype, with the symbol as receiver
-            let global = self.global.clone();
-            if let Some(sym) = self.lookup(&global, "Symbol") {
-                if let Value::Object(h) = self.get(&sym, "prototype")? {
-                    let intr = reflect::intrinsics(self);
-                    if reflect::set(self, &h, key, value, target, &intr)? {
-                        return Ok(());
-                    }
-                }
-            }
-            return self.refuse_primitive_write(strict, target, key);
-        }
         if self.proxy_set(o, key, &value, target, strict)? {
             return Ok(());
         }
@@ -4120,7 +4133,7 @@ impl Interp {
             Value::Number(_) => "number",
             Value::Str(_) => "string",
             Value::BigInt(_) => "bigint",
-            Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. }) => "symbol",
+            Value::Symbol(_) => "symbol",
             Value::Object(_) => "object",
         };
         let mut detail = Vec::new();
@@ -4332,7 +4345,7 @@ impl Interp {
                     {
                         Value::Object(self.box_primitive(this.clone()))
                     }
-                    Value::Object(_) if def.uses_this && is_symbol_object(this) => {
+                    Value::Symbol(_) if def.uses_this => {
                         Value::Object(self.box_primitive(this.clone()))
                     }
                     _ => this.clone(),
@@ -4930,7 +4943,7 @@ impl Interp {
                 .bigint_proto
                 .clone()
                 .unwrap_or_else(|| self.object_proto.clone()),
-            Value::Object(_) => self
+            Value::Symbol(_) => self
                 .symbol_ctor
                 .as_ref()
                 .and_then(|c| match find_in_chain(c, "prototype") {
@@ -4993,7 +5006,7 @@ impl Interp {
         };
         let id = match self.lookup(&self.global, "Symbol") {
             Some(Value::Object(sym)) => match find_in_chain(&sym, "unscopables") {
-                Some(Slot::Data(Value::Object(u))) => match &*u.kind.borrow() {
+                Some(Slot::Data(Value::Symbol(u))) => match &*u.kind.borrow() {
                     Kind::Symbol { id, .. } => Some(*id),
                     _ => None,
                 },
@@ -7369,9 +7382,7 @@ impl Interp {
                     Value::Str(_) => "string",
                     Value::BigInt(_) => "bigint",
                     Value::Object(_) if v.is_callable() => "function",
-                    Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. }) => {
-                        "symbol"
-                    }
+                    Value::Symbol(_) => "symbol",
                     Value::Object(_) => "object",
                 }))
             }
@@ -8285,7 +8296,7 @@ impl Interp {
         match (l, r) {
             (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
             (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => false,
-            (Value::Object(_), Value::Object(_)) if is_symbol_object(l) == is_symbol_object(r) => {
+            (Value::Object(_), Value::Object(_)) | (Value::Symbol(_), Value::Symbol(_)) => {
                 strict_equals(l, r)
             }
             (Value::Str(_), Value::Str(_)) => strict_equals(l, r),

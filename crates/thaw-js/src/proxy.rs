@@ -180,7 +180,7 @@ impl Interp {
             .and_then(|i| i.parse::<u64>().ok())
         {
             if let Some(s) = crate::symbol_table::by_id(id) {
-                return Value::Object(s);
+                return Value::Symbol(s);
             }
         }
         Value::Str(key.into())

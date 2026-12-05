@@ -23,7 +23,7 @@ fn hkey(v: &Value) -> HKey {
         Value::Number(n) => HKey::Number((if *n == 0.0 { 0.0 } else { *n }).to_bits()),
         Value::Str(s) => HKey::Str(s.clone()),
         Value::BigInt(b) => HKey::Big(b.clone()),
-        Value::Object(o) => HKey::Object(Rc::as_ptr(o) as usize),
+        Value::Object(o) | Value::Symbol(o) => HKey::Object(Rc::as_ptr(o) as usize),
     }
 }
 
@@ -676,10 +676,12 @@ impl Interp {
 
     /// Property key for a value (symbols map to reserved `@@sym:` keys).
     pub(crate) fn key_of(&mut self, v: &Value) -> Rc<str> {
-        if let Value::Object(o) = v {
+        if let Value::Symbol(o) = v {
             if let Kind::Symbol { id, .. } = &*o.kind.borrow() {
                 return format!("@@sym:{id}").into();
             }
+        }
+        if let Value::Object(_) = v {
             // ToPropertyKey of an object: a ToPrimitive that gives a symbol (a wrapper, `@@toPrimitive`) is that key
             if let Ok(p) = self.primitive_of(v, crate::extras::Hint::String) {
                 return self.key_of(&p);
@@ -758,14 +760,14 @@ impl Interp {
                 };
                 let (id, o) = symbol_table::new_symbol(sp.clone(), desc);
                 it.symbols_made.push(id);
-                Ok(Value::Object(o))
+                Ok(Value::Symbol(o))
             }
         });
         if let Value::Object(s) = &symbol {
             put_hidden(s, "prototype", Value::Object(sym_proto.clone()));
             self.symbol_ctor = Some(s.clone());
             self.set_native(s, "keyFor", move |it, _, args| {
-                let Value::Object(sym) = arg(args, 0) else {
+                let Value::Symbol(sym) = arg(args, 0) else {
                     let shown = it.inspect(&arg(args, 0), false);
                     return it.throw_error("TypeError", &format!("{shown} is not a symbol"));
                 };
@@ -782,18 +784,18 @@ impl Interp {
                 .iter()
                 .zip(symbol_table::well_known(&sym_proto))
             {
-                put_hidden(s, name, Value::Object(o));
+                put_hidden(s, name, Value::Symbol(o));
             }
         }
         self.set_native(&sym_proto, "toString", |it, this, _| {
             let sym = match this {
                 Value::Object(o) => match &*o.kind.borrow() {
-                    Kind::Wrapper(w @ Value::Object(_)) => w.clone(),
+                    Kind::Wrapper(w @ Value::Symbol(_)) => w.clone(),
                     _ => this.clone(),
                 },
                 _ => this.clone(),
             };
-            if let Value::Object(o) = &sym {
+            if let Value::Symbol(o) = &sym {
                 if let Kind::Symbol { desc, .. } = &*o.kind.borrow() {
                     return Ok(Value::Str(
                         format!("Symbol({})", desc.as_deref().unwrap_or("")).into(),
@@ -807,12 +809,14 @@ impl Interp {
         });
         // thisSymbolValue: a symbol, or the TypeError Node gives for any other receiver
         let this_symbol = |it: &mut Interp, this: &Value, what: &str| -> R<Value> {
-            if let Value::Object(o) = this {
-                match &*o.kind.borrow() {
-                    Kind::Symbol { .. } => return Ok(this.clone()),
-                    Kind::Wrapper(w @ Value::Object(_)) => return Ok(w.clone()),
-                    _ => {}
+            match this {
+                Value::Symbol(_) => return Ok(this.clone()),
+                Value::Object(o) => {
+                    if let Kind::Wrapper(w @ Value::Symbol(_)) = &*o.kind.borrow() {
+                        return Ok(w.clone());
+                    }
                 }
+                _ => {}
             }
             it.throw_error(
                 "TypeError",
@@ -824,7 +828,7 @@ impl Interp {
         });
         let description = self.native(move |it, this, _| {
             let sym = this_symbol(it, this, "Symbol.prototype.description")?;
-            let Value::Object(o) = &sym else {
+            let Value::Symbol(o) = &sym else {
                 return Ok(Value::Undefined);
             };
             let desc = match &*o.kind.borrow() {

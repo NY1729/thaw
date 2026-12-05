@@ -58,11 +58,6 @@ pub(crate) fn new_symbol(proto: Obj, desc: Option<Rc<str>>) -> (u64, Obj) {
             desc: desc.clone(),
         },
     );
-    put_hidden(
-        &o,
-        "description",
-        desc.map_or(Value::Undefined, |d| Value::Str(d.into())),
-    );
     BY_ID.with(|m| m.borrow_mut().insert(id, o.clone()));
     (id, o)
 }
@@ -128,7 +123,7 @@ pub(crate) fn key_in_registry(registry: &Obj, sym: &Obj) -> Option<Rc<str>> {
         .borrow()
         .iter()
         .find_map(|p| match &p.slot {
-            Slot::Data(Value::Object(o)) if Rc::ptr_eq(o, sym) => Some(p.key.clone()),
+            Slot::Data(Value::Symbol(o)) if Rc::ptr_eq(o, sym) => Some(p.key.clone()),
             _ => None,
         })
 }

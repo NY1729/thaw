@@ -114,7 +114,7 @@ fn value_of(value: u64) -> ThawCallWithExceptionResult {
 }
 
 fn is_symbol(v: &Value) -> bool {
-    matches!(v, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. }))
+    matches!(v, Value::Symbol(_))
 }
 
 /// `Reflect.set(target, key, value, receiver)` as a bool: false where the write is refused (a

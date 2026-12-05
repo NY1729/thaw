@@ -347,6 +347,7 @@ impl Interp {
             Value::BigInt(_) => {
                 self.throw_error("TypeError", "Do not know how to serialize a BigInt")
             }
+            Value::Symbol(_) => Ok(false),
             Value::Object(o) => {
                 let raw = match &*o.kind.borrow() {
                     Kind::RawJson(t) => Some(t.clone()),

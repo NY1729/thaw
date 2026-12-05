@@ -567,7 +567,7 @@ impl NapiWireOut {
                 }
             },
             Value::BigInt(b) => format!("{{\"bi\":\"{b}\"}}"),
-            Value::Object(o) => {
+            Value::Object(o) | Value::Symbol(o) => {
                 let symbol = is_symbol(v);
                 if symbol {
                     if let Some(id) = crate::napi_symbols::native_id_of_value(self.owner as u64, v)

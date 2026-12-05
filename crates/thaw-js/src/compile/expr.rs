@@ -11,7 +11,7 @@ use super::gen::{reject, Gen, CG};
 use super::member;
 use super::num::{self, Bl, Side};
 use super::{bx, Ex, Frame, CR};
-use crate::{bigint, builtins, to_int32, Interp, JsStr, Kind, Value, R};
+use crate::{bigint, builtins, to_int32, Interp, JsStr, Value, R};
 
 /// Wraps a closure as an `Ex`; the bound gives the closure its `&mut Interp` / `&mut Frame` signature.
 pub(crate) fn mk_ex<F>(f: F) -> Ex
@@ -489,7 +489,7 @@ fn typeof_value(v: &Value) -> Value {
         Value::Str(_) => "string",
         Value::BigInt(_) => "bigint",
         Value::Object(_) if v.is_callable() => "function",
-        Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. }) => "symbol",
+        Value::Symbol(_) => "symbol",
         Value::Object(_) => "object",
     })
 }
