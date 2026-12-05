@@ -40,7 +40,7 @@ fn frame_this() -> Ex {
 
 /// `this` in an arrow: the enclosing non-arrow frame's binding, found through the closure scope.
 fn arrow_this() -> Ex {
-    mk_ex(|it, f| Ok(it.this_of(&f.scope)))
+    mk_ex(|it, f| bx(it.this_checked(&f.scope)))
 }
 
 /// Comma operator: every operand, value of the last.
@@ -199,7 +199,18 @@ pub(crate) fn named(e: &a::Expr, name: &str, ex: Ex) -> Ex {
         return ex;
     }
     let name: Rc<str> = name.into();
+    fn class_lo(e: &a::Expr) -> Option<u32> {
+        match e {
+            a::Expr::Paren(p) => class_lo(&p.expr),
+            a::Expr::Class(c) if c.ident.is_none() => Some(c.class.span.lo.0),
+            _ => None,
+        }
+    }
+    let hint = class_lo(e);
     mk_ex(move |it, f| {
+        if let Some(lo) = hint {
+            it.rt.class_name_hint = Some((lo, name.clone()));
+        }
         let v = ex(it, f)?;
         crate::name_anonymous_fn(&v, &name);
         Ok(v)
