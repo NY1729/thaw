@@ -353,6 +353,8 @@ struct PromiseFdWait {
 #[derive(Clone)]
 struct FdWatcher {
     id: u64,
+    /// An unref'd watcher is still polled but does not keep the loop alive (`server.unref()`).
+    unref: bool,
     fd: libc::c_int,
     interests: u8,
     callback: FdWatcherFn,
@@ -486,6 +488,30 @@ fn poll_fd_waits(timeout: Option<Duration>) -> usize {
     count + watcher_count
 }
 
+/// Whether an fd wait or a ref'd watcher exists: an unref'd watcher alone does not keep the loop running.
+fn fd_waits_keep_alive() -> bool {
+    FD_WAITS.with(|waits| !waits.borrow().is_empty())
+        || FD_WATCHERS.with(|watchers| watchers.borrow().iter().any(|watcher| !watcher.unref))
+}
+
+/// `server.ref()` / `server.unref()` for a watcher registered with `thaw_runtime_watch_fd`.
+#[no_mangle]
+pub extern "C" fn thaw_runtime_fd_watcher_set_ref(id: u64, referenced: bool) -> bool {
+    FD_WATCHERS.with(|watchers| {
+        match watchers
+            .borrow_mut()
+            .iter_mut()
+            .find(|watcher| watcher.id == id)
+        {
+            Some(watcher) => {
+                watcher.unref = !referenced;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
 fn has_fd_waits() -> bool {
     FD_WAITS.with(|waits| !waits.borrow().is_empty())
         || FD_WATCHERS.with(|watchers| !watchers.borrow().is_empty())
@@ -521,6 +547,7 @@ pub extern "C" fn thaw_runtime_watch_fd(
     FD_WATCHERS.with(|watchers| {
         watchers.borrow_mut().push(FdWatcher {
             id,
+            unref: false,
             fd,
             interests,
             callback,
@@ -558,7 +585,7 @@ pub extern "C" fn thaw_runtime_run_one_event() -> bool {
         return true;
     }
     let delay = next_timer_delay();
-    if has_fd_waits() {
+    if has_fd_waits() && (fd_waits_keep_alive() || delay.is_some()) {
         poll_fd_waits(delay);
         let _ = thaw_runtime_poll_one();
         true
@@ -1085,7 +1112,7 @@ pub extern "C" fn thaw_runtime_async_work_pending() -> u8 {
         READY_CONTINUATIONS.with(|ready| !ready.borrow().is_empty())
             || TIMERS.with(|timers| !timers.borrow().is_empty())
             || native_timers_keep_alive()
-            || has_fd_waits(),
+            || fd_waits_keep_alive(),
     )
 }
 
@@ -1142,7 +1169,7 @@ pub extern "C" fn thaw_runtime_callback_failed() -> u8 {
 pub extern "C" fn thaw_runtime_shutdown_wait() {
     // Only native timers pending: sleep to the next one instead of polling every millisecond.
     let only_timers = native_timers_pending()
-        && !has_fd_waits()
+        && !fd_waits_keep_alive()
         && READY_CONTINUATIONS.with(|ready| ready.borrow().is_empty())
         && TIMERS.with(|timers| timers.borrow().is_empty());
     let nap = if only_timers {

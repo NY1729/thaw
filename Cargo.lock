@@ -3368,6 +3368,7 @@ version = "0.1.0"
 name = "thaw-parser"
 version = "0.1.0"
 dependencies = [
+ "regress",
  "swc_common",
  "swc_ecma_ast",
  "swc_ecma_parser",

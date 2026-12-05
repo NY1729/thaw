@@ -9,11 +9,16 @@ use std::rc::Rc;
 
 use crate::{Interp, Kind, Obj, ObjData, Slot, Value, INDEX_MIN, R};
 
+const BAIL_LIMIT: u8 = 4;
+
 /// A read site's guesses: the own-property index and the prototype-holder index.
 #[derive(Default)]
 pub(crate) struct Hint {
     own: Cell<u32>,
     proto: Cell<u32>,
+    /// Reads of this site the fast path gave up on (an accessor, a proxy, an exotic holder): a site that keeps
+    /// bailing goes straight to the generic read instead of paying for the probe twice.
+    bails: Cell<u8>,
 }
 
 enum Probe {
@@ -49,24 +54,31 @@ fn probe(o: &ObjData, key: &str, cell: &Cell<u32>) -> Probe {
         Ok(k) if plain_like(&k, key) => {}
         _ => return Probe::Bail,
     }
-    let Ok(props) = o.raw_props.v.try_borrow() else {
+    let Ok(mut props) = o.raw_props.v.try_borrow() else {
         return Probe::Bail;
     };
     let h = cell.get() as usize;
     let i = match props.get(h) {
         Some(p) if key_eq(&p.key, key) => h,
+        _ if props.len() < INDEX_MIN => match props.iter().position(|p| key_eq(&p.key, key)) {
+            Some(i) => {
+                cell.set(i as u32);
+                i
+            }
+            None => return Probe::Miss,
+        },
         _ => {
-            // a large object has a hash index and `position_raw`; leave it to the generic path
-            if props.len() >= INDEX_MIN {
-                return Probe::Bail;
-            }
-            match props.iter().position(|p| key_eq(&p.key, key)) {
-                Some(i) => {
-                    cell.set(i as u32);
-                    i
-                }
-                None => return Probe::Miss,
-            }
+            // a large object has a hash index: ask it, then remember where the key sits
+            drop(props);
+            let Some(i) = o.position(key) else {
+                return Probe::Miss;
+            };
+            cell.set(i as u32);
+            props = match o.raw_props.v.try_borrow() {
+                Ok(p) => p,
+                Err(_) => return Probe::Bail,
+            };
+            i
         }
     };
     match &props[i].slot {
@@ -212,8 +224,11 @@ impl Interp {
                         return Ok(Value::Number(crate::array_length(o, items.len())));
                     }
                 }
-                if let Some(v) = fast(o, key, hint) {
-                    return Ok(v);
+                if hint.bails.get() < BAIL_LIMIT {
+                    if let Some(v) = fast(o, key, hint) {
+                        return Ok(v);
+                    }
+                    hint.bails.set(hint.bails.get() + 1);
                 }
             }
             Value::Str(s) if key == "length" => return Ok(Value::Number(s.len16() as f64)),
