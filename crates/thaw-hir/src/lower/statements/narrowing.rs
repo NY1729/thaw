@@ -165,6 +165,38 @@ fn native_uses_ok(name: &str, stmts: &[Stmt], typed: bool) -> bool {
     uses.ok
 }
 
+/// `const a: Int32Array = new Int32Array(..)` as the same declaration without its annotation, when the binding
+/// passes the native typed array use check (the annotation names the constructed class, nothing else).
+fn annotation_free_native_typed_declaration(stmt: &Stmt, later: &[Stmt]) -> Option<Stmt> {
+    let Stmt::Decl(Decl::Var(declaration)) = stmt else { return None };
+    if declaration.kind != VarDeclKind::Const {
+        return None;
+    }
+    let mut rewritten = declaration.clone();
+    let mut changed = false;
+    for declarator in &mut rewritten.decls {
+        let (Pat::Ident(binding), Some(init)) = (&mut declarator.name, declarator.init.as_deref()) else { continue };
+        let Some(annotation) = binding.type_ann.as_ref() else { continue };
+        let swc_ecma_ast::TsType::TsTypeRef(reference) = annotation.type_ann.as_ref() else { continue };
+        let Expr::New(construction) = init else { continue };
+        let (Some(class), Some(name)) = (construction.callee.as_ident(), reference.type_name.as_ident()) else {
+            continue;
+        };
+        let arguments = construction.args.as_ref().map_or(0, Vec::len);
+        if class.sym != name.sym
+            || reference.type_params.is_some()
+            || TypedKind::from_class(&class.sym).is_none()
+            || !(1..=3).contains(&arguments)
+            || !native_uses_ok(binding.id.sym.as_ref(), later, true)
+        {
+            continue;
+        }
+        binding.type_ann = None;
+        changed = true;
+    }
+    changed.then(|| Stmt::Decl(Decl::Var(rewritten)))
+}
+
 impl<'a> FnLowerer<'a> {
     fn save_narrowings(&self) -> NarrowingSnapshot {
         NarrowingSnapshot {
@@ -1022,6 +1054,13 @@ impl<'a> FnLowerer<'a> {
         // `out` index from which each resource is live.
         let mut using_starts: Vec<usize> = Vec::new();
         for (index, stmt) in stmts.iter().enumerate() {
+            // `const a: Int32Array = new Int32Array(n)`: the annotation only repeats what the constructor says, so a
+            // declaration that goes native drops it (the native type is inferred).
+            let stmt = match annotation_free_native_typed_declaration(stmt, &stmts[index + 1..]) {
+                // Leaked so the marked argument list keeps a unique address for the whole lowering.
+                Some(rewritten) => &*Box::leak(Box::new(rewritten)),
+                None => stmt,
+            };
             if let Stmt::Decl(Decl::Var(var_decl)) = stmt {
                 self.mark_native_uint8array_declarations(var_decl, &stmts[index + 1..]);
                 let uninit: Vec<Symbol> = var_decl
