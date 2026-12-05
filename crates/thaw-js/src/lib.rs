@@ -3632,7 +3632,7 @@ impl Interp {
                             TypedKey::Ordinary => Fast::Chain,
                         },
                     },
-                    Kind::ArrayBuffer(b) if key == "byteLength" => {
+                    Kind::ArrayBuffer(b) if key == "byteLength" && find_own(o, key).is_none() => {
                         Fast::Hit(Value::Number(b.borrow().len() as f64))
                     }
                     Kind::Closure { def, .. }
@@ -3899,6 +3899,29 @@ impl Interp {
                 }
             }
         }
+        // an absent element of an array with a non-standard prototype: a typed array up the chain owns every canonical
+        // numeric key, so an index outside it is dropped (TypedArray [[Set]] returns true without defining)
+        if let Some(i) = array_index(key) {
+            let nonstd = o
+                .proto
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| !Rc::ptr_eq(p, &self.array_proto));
+            if nonstd
+                && matches!(&*o.kind.borrow(), Kind::Array(items) if array_elem(o, items, i).is_none())
+            {
+                let mut cur = o.proto.borrow().clone();
+                while let Some(c) = cur {
+                    if let Some(valid) = crate::typed::typed_own_key(&c, key) {
+                        if !valid {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    cur = c.proto.borrow().clone();
+                }
+            }
+        }
         // ArraySetLength: the new length is `ToNumber`'d first (valueOf runs once, abrupt completions propagate)
         let value = if key == "length"
             && !matches!(value, Value::Number(_))
@@ -4015,7 +4038,8 @@ impl Interp {
                 }
                 // a non-element numeric key: the conversion still runs, the store is dropped (out of range)
                 TypedKey::Invalid => {
-                    t.set_value(self, usize::MAX, &value)?;
+                    // (an integer key past the end is re-checked after the conversion: it may have grown the buffer)
+                    t.set_value(self, array_index(key).unwrap_or(usize::MAX), &value)?;
                     return Ok(());
                 }
                 TypedKey::Ordinary => {}
@@ -4031,6 +4055,10 @@ impl Interp {
             let mut cur = o.proto.borrow().clone();
             while let Some(c) = cur {
                 if let Some(valid) = crate::typed::typed_own_key(&c, key) {
+                    if matches!(&*c.kind.borrow(), Kind::Typed(t) if crate::typed::is_immutable(&t.data))
+                    {
+                        return self.refuse_write(strict, o, key, Refusal::ReadOnly);
+                    }
                     if !valid {
                         return Ok(());
                     }
@@ -4254,7 +4282,16 @@ impl Interp {
         new_target: Option<Value>,
     ) -> R<Value> {
         let frame = self.bind_frame(f, def, scope, this, args, new_target)?;
-        self.run_body(def, &frame)
+        let r = self.run_body(def, &frame);
+        // a derived constructor leaves its final `this` binding (super() may have replaced it) for `init_instance`
+        if def
+            .class
+            .as_ref()
+            .is_some_and(|c| c.derived && c.explicit_ctor)
+        {
+            self.rt.ctor_this = Some(self.this_of(&frame));
+        }
+        r
     }
 
     /// FunctionDeclarationInstantiation (`this`, self name, `arguments`, params and defaults): the call's frame.
@@ -4301,7 +4338,16 @@ impl Interp {
                     _ => this.clone(),
                 }
             };
-            if def.uses_this {
+            // a derived constructor's `this` is uninitialised (a ReferenceError to read) until `super()` returns; the
+            // pre-allocated object waits in `%thisobj`
+            if def
+                .class
+                .as_ref()
+                .is_some_and(|c| c.derived && c.explicit_ctor)
+            {
+                frame.declare("%thisobj", this, false);
+                frame.set_this(Value::Hole);
+            } else if def.uses_this {
                 frame.set_this(this);
             }
             if let Some(name) = def.name.as_ref().filter(|_| def.bind_self) {
@@ -4642,7 +4688,7 @@ impl Interp {
             let r = self.init_instance(f, &this, args);
             // a derived constructor that returns no object without ever calling super() leaves `this` uninitialised
             if explicit_derived
-                && matches!(&r, Ok(v) if !matches!(v, Value::Object(_) | Value::Undefined))
+                && matches!(&r, Ok(v) if !matches!(v, Value::Undefined) && (!matches!(v, Value::Object(_)) || is_symbol_object(v)))
             {
                 self.rt.pending_nt = None;
                 return self.throw_origin(
@@ -4898,6 +4944,17 @@ impl Interp {
     }
 
     /// The `this` of the nearest scope that binds one. `with` records never supply it.
+    /// `this` as an expression reads it: a derived constructor's binding is a ReferenceError until `super()` returns.
+    pub(crate) fn this_checked(&mut self, scope: &Rc<Scope>) -> R<Value> {
+        match self.this_of(scope) {
+            Value::Hole => self.throw_error(
+                "ReferenceError",
+                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+            ),
+            v => Ok(v),
+        }
+    }
+
     fn this_of(&self, scope: &Rc<Scope>) -> Value {
         let mut cur: &Scope = scope;
         loop {
@@ -6511,7 +6568,12 @@ impl Interp {
         let mutable = !matches!(v.kind, a::VarDeclKind::Const);
         for d in &v.decls {
             let value = match &d.init {
-                Some(e) => self.eval(e, scope)?,
+                Some(e) => {
+                    if let a::Pat::Ident(id) = &d.name {
+                        hint_class_name(self, e, &id.id.sym);
+                    }
+                    self.eval(e, scope)?
+                }
                 None if is_var => continue, // hoisted already
                 None => Value::Undefined,
             };
@@ -6864,7 +6926,7 @@ impl Interp {
                 _ => return unsupported("bigint"),
             }),
             a::Expr::Ident(i) => self.eval_ident(i, scope),
-            a::Expr::This(_) => Ok(self.this_of(scope)),
+            a::Expr::This(_) => self.this_checked(scope),
             a::Expr::Paren(p) => self.eval(&p.expr, scope),
             a::Expr::Seq(s) => {
                 let mut last = Value::Undefined;
@@ -7019,7 +7081,7 @@ impl Interp {
                     return self.call(&hook, &Value::Undefined, &args);
                 };
                 let (f, this) = match &**callee {
-                    a::Expr::SuperProp(_) => (self.eval(callee, scope)?, self.this_of(scope)),
+                    a::Expr::SuperProp(_) => (self.eval(callee, scope)?, self.this_checked(scope)?),
                     a::Expr::Member(m) => {
                         let obj = self.eval(&m.obj, scope)?;
                         let key = self.member_key(&m.prop, scope)?;
@@ -7467,6 +7529,9 @@ impl Interp {
         let named = named && matches!(&loc, Loc::Ident(_) | Loc::Ref(..));
         let value = match asg.op {
             A::Assign => {
+                if let (true, Loc::Ident(id) | Loc::Ref(id, _)) = (named, &loc) {
+                    hint_class_name(self, &asg.right, &id.sym);
+                }
                 let v = self.eval(&asg.right, scope)?;
                 if let (true, Loc::Ident(id) | Loc::Ref(id, _)) = (named, &loc) {
                     name_if_anonymous_def(&asg.right, &v, &id.sym);
@@ -7678,7 +7743,7 @@ impl Interp {
     /// `super.x` / `super[e]`: the `this` binding, then the key expression, then the home object's
     /// prototype (GetSuperBase), all before the key is converted.
     fn super_loc<'a>(&mut self, sp: &'a a::SuperPropExpr, scope: &Rc<Scope>) -> R<Loc<'a>> {
-        let this = self.this_of(scope);
+        let this = self.this_checked(scope)?;
         match &sp.prop {
             a::SuperProp::Ident(i) => {
                 let base = self.super_base(scope)?;
@@ -8695,6 +8760,17 @@ fn name_anonymous_fn(v: &Value, name: &str) {
         if anonymous && find_own(o, "name").is_none() {
             put_with(o, "name", Value::str(name), false, false, true);
         }
+    }
+}
+
+/// Before evaluating `e`: an anonymous class gets its NamedEvaluation name up front (its static elements see it).
+fn hint_class_name(it: &mut Interp, e: &a::Expr, name: &str) {
+    match e {
+        a::Expr::Paren(p) => hint_class_name(it, &p.expr, name),
+        a::Expr::Class(c) if c.ident.is_none() => {
+            it.rt.class_name_hint = Some((c.class.span.lo.0, name.into()));
+        }
+        _ => {}
     }
 }
 

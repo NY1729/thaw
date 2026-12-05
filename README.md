@@ -20,7 +20,7 @@ fast builds. It is not yet a drop-in replacement for Node.js or `tsc`.
 |---|---|
 | Linux x86_64 | Primary target; everything in this document is tested here in CI. |
 | macOS (Apple Silicon) | `thaw build` produces a runnable Mach-O executable (`thaw inspect` reports the format). Compiling the whole workspace is checked on a real Mac and by the manual `macos-check` workflow. Not yet supported: programs served by thaw-js, `--shared-rt`/`thaw lib`, N-API `.node` add-ons, `Error.stack` frames, stack-overflow detection, `os.*` values that Linux reads from `/proc`, and `--static` (rejected with an error, as there is no static libSystem). |
-| Windows | Not supported yet. The planned first target is `x86_64-pc-windows-msvc`. |
+| Windows | `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` are checked by the `windows-check` workflow (compile, link, shared runtime, N-API smoke). See [Windows runtime DLL and N-API](#windows-runtime-dll-and-n-api). Not everything in this document is verified there. |
 
 Building the `thaw` binary itself on macOS needs an LLVM 22 whose static libraries are readable by the linker you use; the
 official release archives contain LTO bitcode that Apple's `ld` cannot read, so link with `lld`.
@@ -91,6 +91,32 @@ Inspect a binary without running it:
 ```sh
 target/release/thaw inspect app
 ```
+
+## Windows runtime DLL and N-API
+
+`thaw build --shared-rt` links the runtime as `thaw_rt-<abi-hash>.dll` (`thaw_rt_intl-<abi-hash>.dll` with Intl) instead of
+into every executable. The hash is part of the file name, so runtimes from different Thaw versions live side by side.
+
+- **Where it lives.** `thaw build --shared-rt` installs the DLL into a per-user directory, `%LOCALAPPDATA%\thaw\rt\<abi-hash>\`
+  (override the root with `THAW_RT_DIR`), next to a `manifest.json` (ABI hash, Thaw version, variant, target, DLL name, sha256).
+  The manifest is written last, so a half-installed directory is never used.
+- **How a program finds it.** At the first runtime call the program looks in `THAW_RT_DIR\<hash>`, then
+  `%LOCALAPPDATA%\thaw\rt\<hash>`, then its own directory, and checks the DLL's ABI hash.
+- **`--bundle`** (with `--shared-rt`) also copies the DLL next to the output, so the program runs on a machine that never ran `thaw`.
+- **When the runtime is missing** (or its ABI hash differs) the program prints `thaw: runtime thaw_rt-<hash>.dll not found ...`
+  and exits with code 127; it never falls back to a different version. Fix it with `thaw install-rt <hash>` (installs a runtime
+  already built on this machine) or rebuild with `--bundle`.
+- **`thaw rt list`** shows installed runtimes; **`thaw rt prune --keep <hash>...`** removes every other one (nothing is removed
+  without at least one `--keep`).
+- **`thaw lib build <package>`** builds `thaw_pkg_<name>.dll` plus its import library into the library store, with the runtime
+  DLL and import library copied beside it.
+
+**N-API addons.** Add-ons must be rebuilt against Thaw's import library; prebuilt binaries that import the Node-API from
+`node.exe` are rejected at `thaw build` with a message saying so. `thaw napi-lib` makes `thaw_napi.lib` / `thaw_napi.dll`
+current in `<root>\napi\` and prints the `.lib` path. Link the addon with it, for example
+`clang -fuse-ld=lld -shared -o addon.node addon.c <that .lib>` (add `-nostdlib -Wl,/noentry` if the addon uses no C runtime) or `libraries: ["<path>"]` in `binding.gyp`. The addon then
+imports from `thaw_napi.dll`, whose entry points resolve to the program's own `napi_*` exports. Load-time import patching of
+prebuilt `node.exe` addons is not implemented; `tools/win-addon-survey/survey.py` measures how many popular npm packages need it.
 
 ## Projects and npm packages
 
