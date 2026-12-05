@@ -180,6 +180,17 @@ unsafe fn register_view(view: *mut ByteView) {
 
 const BYTE_VIEW_MAGIC: u64 = 0x7FF8_5EED_B17E_B100;
 const BYTE_VIEW_FLAG_MASK: u64 = 0xFF;
+/// Bits 6-7 of a typed array view's tag hold log2 of its element width (a view's `len` counts elements, so a
+/// resize needs the width to recompute it).
+const BYTE_VIEW_WIDTH_SHIFT: u32 = 6;
+
+fn view_width(view: &ByteView) -> usize {
+    1 << ((view.tag >> BYTE_VIEW_WIDTH_SHIFT) & 3)
+}
+
+fn width_tag(width: usize) -> u64 {
+    u64::from(width.trailing_zeros() & 3) << BYTE_VIEW_WIDTH_SHIFT
+}
 /// A `Buffer` (as opposed to a plain `Uint8Array`): `slice` shares.
 const BYTE_VIEW_BUFFER: u64 = 1;
 /// The whole backing store as an `ArrayBuffer` (`buf.buffer`): `slice` copies and
@@ -1391,6 +1402,7 @@ pub extern "C" fn thaw_typed_alloc(n: f64, kind: f64) -> *mut u8 {
     if let Some(view) = unsafe { block.cast::<ByteView>().as_mut() } {
         view.len = n;
         view.fixed_len = n;
+        view.tag |= width_tag(width);
     }
     block
 }
@@ -1418,9 +1430,11 @@ pub unsafe extern "C" fn thaw_typed_view(source: *const u8, byte_offset: f64, le
     let start = start - start % width;
     let available = (view.len - start) / width;
     let count = if length.is_nan() { available } else { (length.max(0.0) as usize).min(available) };
+    // No explicit length over a resizable buffer: the view follows the buffer's length.
+    let tracking = length.is_nan() && unsafe { (*view.store).flags } & STORE_RESIZABLE != 0;
     let created = unsafe { new_byte_view(source, start, count * width) };
     if let Some(made) = unsafe { created.cast::<ByteView>().as_mut() } {
-        made.tag = BYTE_VIEW_MAGIC;
+        made.tag = BYTE_VIEW_MAGIC | width_tag(width) | if tracking { BYTE_VIEW_TRACKING } else { 0 };
         made.len = count;
         made.fixed_len = count;
     }
@@ -1575,6 +1589,11 @@ pub unsafe extern "C" fn thaw_typed_subarray(buffer: *const u8, start: f64, end:
     if let Some(made) = unsafe { created.cast::<ByteView>().as_mut() } {
         made.len = to - from;
         made.fixed_len = to - from;
+        // An explicit end fixes the length; an open-ended sub-range of a length-tracking view keeps following it.
+        made.tag &= !BYTE_VIEW_OUT_OF_BOUNDS;
+        if end != f64::INFINITY {
+            made.tag &= !BYTE_VIEW_TRACKING;
+        }
     }
     created
 }
@@ -1932,13 +1951,13 @@ pub unsafe extern "C" fn thaw_arraybuffer_resize(buffer: *const u8, length: f64)
                 v.len = new_len;
             } else if v.tag & BYTE_VIEW_TRACKING != 0 {
                 if offset <= new_len {
-                    v.len = new_len - offset;
+                    v.len = (new_len - offset) / view_width(v);
                     v.tag &= !BYTE_VIEW_OUT_OF_BOUNDS;
                 } else {
                     v.len = 0;
                     v.tag |= BYTE_VIEW_OUT_OF_BOUNDS;
                 }
-            } else if offset + v.fixed_len <= new_len {
+            } else if offset + v.fixed_len * view_width(v) <= new_len {
                 v.len = v.fixed_len;
                 v.tag &= !BYTE_VIEW_OUT_OF_BOUNDS;
             } else {
