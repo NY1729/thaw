@@ -186,10 +186,11 @@ pub(crate) fn set(
 ) -> R<bool> {
     // integer-indexed [[Set]]: a numeric key of a typed array never reaches the prototype or a define
     if let Some(valid) = crate::typed::typed_own_key(o, key) {
+        // an immutable buffer rejects every canonical numeric key, whatever the receiver
+        if matches!(&*o.kind.borrow(), Kind::Typed(t) if crate::typed::is_immutable(&t.data)) {
+            return Ok(false);
+        }
         if matches!(recv, Value::Object(r) if std::rc::Rc::ptr_eq(r, o)) {
-            if matches!(&*o.kind.borrow(), Kind::Typed(t) if crate::typed::is_immutable(&t.data)) {
-                return Ok(false);
-            }
             it.set(&Value::Object(o.clone()), key, v)?;
             return Ok(true);
         }
@@ -206,6 +207,10 @@ pub(crate) fn set(
         // a typed array on the chain owns every canonical numeric key: its [[Set]] never reaches the prototypes
         if !Rc::ptr_eq(&cur, o) {
             if let Some(valid) = crate::typed::typed_own_key(&cur, key) {
+                if matches!(&*cur.kind.borrow(), Kind::Typed(t) if crate::typed::is_immutable(&t.data))
+                {
+                    return Ok(false);
+                }
                 if matches!(recv, Value::Object(r) if Rc::ptr_eq(r, &cur)) {
                     it.set(&Value::Object(cur.clone()), key, v)?;
                     return Ok(true);

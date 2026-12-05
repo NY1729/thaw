@@ -1372,6 +1372,21 @@ fn build_with_native_mode_routed(
     if let Some(napi_lib) = &napi_lib {
         validate_native_addon_imports(&native_addons, napi_lib)?;
     }
+    // Windows: addons import the Node-API from `thaw_napi.dll`, whose thunks resolve to this program's own
+    // exports, so the program exports every `napi_*` by name and the per-user `thaw_napi.dll` is made current.
+    let napi_windows_exports = match (&napi_lib, cfg!(windows)) {
+        (Some(napi_lib), true) => {
+            let names = napi_names_of(napi_lib)?;
+            #[cfg(windows)]
+            {
+                let root = crate::rt_dll::shared_root(&|name| std::env::var(name).ok())
+                    .ok_or("N-API on Windows: neither THAW_RT_DIR nor LOCALAPPDATA is set")?;
+                crate::napi_win::install_forwarder(&root, &names)?;
+            }
+            crate::napi_win::host_export_args(&names)
+        }
+        _ => Vec::new(),
+    };
 
     // `--link <path>` lets a program using `declare function` (see
     // docs/design/bridge.md section 6) actually resolve at link time,
@@ -1468,7 +1483,11 @@ fn build_with_native_mode_routed(
             // Native addons resolve only the public Node-API surface from the
             // executable. Exporting every Rust symbol keeps otherwise unreachable
             // TLS/WASM/runtime sections alive and bloats dynamic symbol tables.
-            linker.args(export_args(&napi_export_args()));
+            if cfg!(windows) {
+                linker.args(&napi_windows_exports);
+            } else {
+                linker.args(export_args(&napi_export_args()));
+            }
         }
         if compiler.uses_thaw_js() && !shared_rt_js {
             // Promise-valued native callbacks poll these through RTLD_DEFAULT
@@ -1763,15 +1782,54 @@ fn nm_symbols(path: &Path, defined: bool) -> Result<Vec<String>, String> {
 }
 
 fn validate_native_addon_imports(addons: &[PathBuf], napi_lib: &Path) -> Result<(), String> {
-    let supported = nm_symbols(napi_lib, true)?
-        .into_iter()
-        .filter(|name| name.starts_with("napi_") || name.starts_with("node_api_"))
-        .collect::<std::collections::HashSet<_>>();
+    let supported = napi_names_of(napi_lib)?.into_iter().collect::<std::collections::HashSet<_>>();
     for addon in addons {
-        let imports = nm_symbols(addon, false)?;
+        let imports = if cfg!(windows) { windows_addon_imports(addon)? } else { nm_symbols(addon, false)? };
         if let Some(error) = native_addon_compatibility_error(addon, &imports, &supported) {
             return Err(error);
         }
+    }
+    Ok(())
+}
+
+/// `napi_*` / `node_api_*` functions the napi archive defines.
+fn napi_names_of(napi_lib: &Path) -> Result<Vec<String>, String> {
+    Ok(nm_symbols(napi_lib, true)?
+        .into_iter()
+        .filter(|name| name.starts_with("napi_") || name.starts_with("node_api_"))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+/// Windows addon: the names it imports from `thaw_napi.dll` (an addon importing the Node-API from `node.exe` is
+/// refused). Other imports, such as KERNEL32, are the addon's own business.
+fn windows_addon_imports(addon: &Path) -> Result<Vec<String>, String> {
+    let output = Command::new("llvm-readobj")
+        .arg("--coff-imports")
+        .arg(addon)
+        .output()
+        .map_err(|e| format!("failed to inspect `{}` with llvm-readobj: {e}", addon.display()))?;
+    if !output.status.success() {
+        return Err(format!("llvm-readobj failed on `{}`: {}", addon.display(), String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let imports = crate::napi_win::coff_imports(&String::from_utf8_lossy(&output.stdout));
+    crate::napi_win::addon_napi_imports(&addon.display().to_string(), &imports)
+}
+
+/// `thaw napi-lib`: make `thaw_napi.lib` / `thaw_napi.dll` current in the per-user directory and print the `.lib` path.
+fn run_napi_lib() -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("thaw napi-lib is for Windows addons (other platforms resolve napi_* from the executable)".into());
+    }
+    #[cfg(windows)]
+    {
+        let archive = build_staticlib_without_default_features("thaw-napi")?;
+        let names = napi_names_of(&archive)?;
+        let root = crate::rt_dll::shared_root(&|name| std::env::var(name).ok())
+            .ok_or("neither THAW_RT_DIR nor LOCALAPPDATA is set")?;
+        let dir = crate::napi_win::install_forwarder(&root, &names)?;
+        println!("{}", dir.join("thaw_napi.lib").display());
     }
     Ok(())
 }
@@ -1791,6 +1849,8 @@ fn native_addon_compatibility_error(
         .iter()
         .filter(|name| {
             name.as_str() == "node_module_register"
+                || name.contains("@v8@@")
+                || name.contains("@node@@")
                 || name.starts_with("_ZN2v8")
                 || name.starts_with("_ZN4node")
                 || name.starts_with("_ZNK2v8")

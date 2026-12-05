@@ -352,7 +352,11 @@ impl<'ctx> HirCompiler<'ctx> {
         kind: u8,
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let f64_type = self.context.f64_type();
-        let element = self.typed_element_type(kind);
+        let element: inkwell::types::BasicTypeEnum<'ctx> = match kind {
+            7 => self.context.f32_type().into(),
+            8 => f64_type.into(),
+            _ => self.typed_element_type(kind).into(),
+        };
         let in_range = self.compile_bytes_index_in_range(record, index)?;
         let function = self.current_function();
         let read = self.context.append_basic_block(function, "typed_get_read");
@@ -370,14 +374,23 @@ impl<'ctx> HirCompiler<'ctx> {
                 .build_in_bounds_gep(element, base, &[slot_index], "typed_slot")
                 .map_err(|error| error.to_string())?
         };
-        let raw = self.builder.build_load(element, slot, "typed_raw").map_err(|error| error.to_string())?.into_int_value();
+        let raw = self.builder.build_load(element, slot, "typed_raw").map_err(|error| error.to_string())?;
         let signed = matches!(kind, 1 | 3 | 5);
-        let value = if signed {
-            self.builder.build_signed_int_to_float(raw, f64_type, "typed_f64")
-        } else {
-            self.builder.build_unsigned_int_to_float(raw, f64_type, "typed_f64")
-        }
-        .map_err(|error| error.to_string())?;
+        let value = match kind {
+            7 => self
+                .builder
+                .build_float_ext(raw.into_float_value(), f64_type, "typed_f64")
+                .map_err(|error| error.to_string())?,
+            8 => raw.into_float_value(),
+            _ if signed => self
+                .builder
+                .build_signed_int_to_float(raw.into_int_value(), f64_type, "typed_f64")
+                .map_err(|error| error.to_string())?,
+            _ => self
+                .builder
+                .build_unsigned_int_to_float(raw.into_int_value(), f64_type, "typed_f64")
+                .map_err(|error| error.to_string())?,
+        };
         let back = self
             .builder
             .build_unsigned_int_to_float(slot_index, f64_type, "typed_index_back")
@@ -424,7 +437,11 @@ impl<'ctx> HirCompiler<'ctx> {
             runtime_call(self)?;
             return Ok(value.into());
         }
-        let element = self.typed_element_type(kind);
+        let element: inkwell::types::BasicTypeEnum<'ctx> = match kind {
+            7 => self.context.f32_type().into(),
+            8 => f64_type.into(),
+            _ => self.typed_element_type(kind).into(),
+        };
         let function = self.current_function();
         let in_range = self.compile_bytes_index_in_range(record, index)?;
         let check = self.context.append_basic_block(function, "typed_set_check");
@@ -454,17 +471,28 @@ impl<'ctx> HirCompiler<'ctx> {
             .build_float_compare(inkwell::FloatPredicate::OLT, value, f64_type.const_float(9.2e18), "typed_value_below")
             .map_err(|error| error.to_string())?;
         let small = self.builder.build_and(above, below, "typed_value_small").map_err(|error| error.to_string())?;
+        // Float kinds convert any value, so only the index needs to be whole.
+        let small = if kind >= 7 { self.context.bool_type().const_int(1, false) } else { small };
         let simple = self.builder.build_and(small, whole, "typed_set_simple").map_err(|error| error.to_string())?;
         self.builder.build_conditional_branch(simple, fast, slow).map_err(|error| error.to_string())?;
         self.builder.position_at_end(fast);
-        let wide = self
-            .builder
-            .build_float_to_signed_int(value, self.context.i64_type(), "typed_wide")
-            .map_err(|error| error.to_string())?;
-        let narrow = if element.get_bit_width() < 64 {
-            self.builder.build_int_truncate(wide, element, "typed_narrow").map_err(|error| error.to_string())?
-        } else {
-            wide
+        let narrow: inkwell::values::BasicValueEnum<'ctx> = match kind {
+            7 => self
+                .builder
+                .build_float_trunc(value, self.context.f32_type(), "typed_f32")
+                .map_err(|error| error.to_string())?
+                .into(),
+            8 => value.into(),
+            _ => {
+                let wide = self
+                    .builder
+                    .build_float_to_signed_int(value, self.context.i64_type(), "typed_wide")
+                    .map_err(|error| error.to_string())?;
+                self.builder
+                    .build_int_truncate(wide, element.into_int_type(), "typed_narrow")
+                    .map_err(|error| error.to_string())?
+                    .into()
+            }
         };
         let base = self.compile_typed_base(record)?;
         let slot = unsafe {
@@ -1068,7 +1096,7 @@ impl<'ctx> HirCompiler<'ctx> {
             "__thaw_typed_get" | "__thaw_typed_set" => {
                 let record = self.compile_bytes_record(&args[0])?;
                 let literal_kind = match args.last() {
-                    Some(HirExpr::Lit(HirLit::F64(code))) if (1.0..=6.0).contains(code) => Some(*code as u8),
+                    Some(HirExpr::Lit(HirLit::F64(code))) if (1.0..=8.0).contains(code) => Some(*code as u8),
                     _ => None,
                 };
                 if let Some(kind) = literal_kind {
