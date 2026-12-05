@@ -37,6 +37,7 @@ mod call_frames;
 mod child;
 mod classes;
 mod cpu_profile;
+mod fnprof;
 mod jsstr;
 pub mod mem_trace;
 mod profile;
@@ -2397,6 +2398,7 @@ impl Interp {
 
     #[inline(never)]
     fn check_async_events(&mut self) -> R<()> {
+        self.fnprof_tick();
         self.check_interrupt()?;
         let Some(d) = self.deadline else {
             return Ok(());
