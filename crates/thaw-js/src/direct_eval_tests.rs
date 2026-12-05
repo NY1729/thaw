@@ -46,6 +46,8 @@ fn normalize(lines: &[String]) -> Vec<String> {
 /// way. Each entry must still mismatch, or the test fails until the entry is removed.
 enum Gap {
     Message(&'static str, &'static str),
+    // no gap needs it today; the hook stays for a future probe line that differs in more than wording
+    #[allow(dead_code)]
     Divergence(&'static str, &'static str),
 }
 
