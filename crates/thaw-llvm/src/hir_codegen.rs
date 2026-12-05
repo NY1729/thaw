@@ -1010,7 +1010,9 @@ impl<'ctx> HirCompiler<'ctx> {
         self.declare_runtime_builtins();
         self.declare_exception_state();
         if self.worker_stop_polls {
-            let flag = self.module.add_global(self.context.i8_type(), None, WORKER_STOP_SYMBOL);
+            let flag = self
+                .module
+                .add_global(self.context.i8_type(), None, WORKER_STOP_SYMBOL);
             flag.set_linkage(Linkage::Internal);
             flag.set_initializer(&self.context.i8_type().const_zero());
         }
@@ -1324,9 +1326,16 @@ impl<'ctx> HirCompiler<'ctx> {
 
     /// `thaw_worker_entry_id()`: 0 on the main thread and for the program's own entry.
     fn worker_entry_id(&mut self) -> Result<inkwell::values::FloatValue<'ctx>, String> {
-        let function = self.module.get_function("thaw_worker_entry_id").unwrap_or_else(|| {
-            self.module.add_function("thaw_worker_entry_id", self.context.f64_type().fn_type(&[], false), Some(Linkage::External))
-        });
+        let function = self
+            .module
+            .get_function("thaw_worker_entry_id")
+            .unwrap_or_else(|| {
+                self.module.add_function(
+                    "thaw_worker_entry_id",
+                    self.context.f64_type().fn_type(&[], false),
+                    Some(Linkage::External),
+                )
+            });
         Ok(self
             .builder
             .build_call(function, &[], "worker_entry_id")
@@ -1450,10 +1459,17 @@ impl<'ctx> HirCompiler<'ctx> {
                 let id = self.worker_entry_id()?;
                 let separate = self
                     .builder
-                    .build_float_compare(inkwell::FloatPredicate::OGT, id, self.context.f64_type().const_zero(), "separate_worker_entry")
+                    .build_float_compare(
+                        inkwell::FloatPredicate::OGT,
+                        id,
+                        self.context.f64_type().const_zero(),
+                        "separate_worker_entry",
+                    )
                     .map_err(|error| error.to_string())?;
                 let run = self.context.append_basic_block(init, "run_eager_module");
-                let join = self.context.append_basic_block(init, "skipped_eager_module");
+                let join = self
+                    .context
+                    .append_basic_block(init, "skipped_eager_module");
                 self.builder
                     .build_conditional_branch(separate, join, run)
                     .map_err(|error| error.to_string())?;
@@ -2467,7 +2483,10 @@ impl<'ctx> HirCompiler<'ctx> {
 
     /// Propagates the pending exception like `branch_on_pending_exception` when `condition` holds (default: a pending
     /// exception exists). A stop poll passes its flag test; the pending slot then holds the stop sentinel.
-    fn branch_on_exception_condition(&mut self, condition: Option<IntValue<'ctx>>) -> Result<(), String> {
+    fn branch_on_exception_condition(
+        &mut self,
+        condition: Option<IntValue<'ctx>>,
+    ) -> Result<(), String> {
         let function = self.current_function();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let pending = self
