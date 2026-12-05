@@ -102,9 +102,9 @@ impl<'ctx> HirCompiler<'ctx> {
                 .basic()
         });
         // From here the entry point's frame holds no arena pointers (globals are registered roots), so
-        // the native loop drivers may reclaim between turns. Programs driven by thaw-js, napi or a native
-        // http server keep arena pointers in tables the audit has not covered: they never reclaim.
-        if !self.uses_thaw_js && !self.uses_napi && self.module.get_function("createServer").is_none() {
+        // the native loop drivers may reclaim between turns. thaw-js roots what it retains (callback and native-object
+        // `ArenaRoot`s); napi and a native http server keep arena pointers in tables the audit has not covered: they never reclaim.
+        if !self.uses_napi && self.module.get_function("createServer").is_none() {
             self.builder.build_call(
                 self.module.get_function("thaw_runtime_enable_turn_reset").unwrap(), &[],
                 "enable_native_turn_reset",
