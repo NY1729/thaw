@@ -13461,10 +13461,10 @@ fn a_json_stringify_property_list_reads_a_proxy_through_its_get_trap() {
 
 #[test]
 fn array_natives_in_place_keep_snapshot_and_hole_semantics() {
-    // fromIndex.valueOf mutating the array: length and elements come from before the conversion
+    // fromIndex.valueOf mutating the array: the length is read first, the elements after the conversion (Node: -1 0)
     assert_eq!(
         one("var a=[1,2,3]; var r=a.indexOf(3,{valueOf(){a.length=0;return 0}}); console.log(r,a.length)"),
-        "2 0"
+        "-1 0"
     );
     assert_eq!(
         one("var a=[1,2,3]; var s=a.slice({valueOf(){a.length=0;return 1}}); console.log(s.join(),a.length)"),

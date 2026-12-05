@@ -326,6 +326,12 @@ fn delete_own_ord(it: &mut Interp, o: &Obj, key: &str) -> R<bool> {
     if crate::is_legacy_fn_key(o, key) {
         return Ok(false);
     }
+    // a String object's `length` and index properties are non-configurable
+    if let Kind::Wrapper(Value::Str(text)) = &*o.kind.borrow() {
+        if key == "length" || array_index(key).is_some_and(|i| i < text.len16()) {
+            return Ok(false);
+        }
+    }
     // a closure's `name`/`length` is synthesized on read (no `Prop`): deleting it records a tombstone
     if matches!(key, "name" | "length") && crate::synth_fn_own(o, key).is_some() {
         if o.frozen.get() || o.ext.get() == 2 {
