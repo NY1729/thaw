@@ -231,19 +231,30 @@ fn lib_build(
         .ok_or("runtime library has no ABI hash directory")?
         .to_string();
     let rt_dir = store.join("rt").join(&rt_hash);
-    let rt_lib = rt_dir.join(variant.soname());
+    let rt_image = variant.image_name(&rt_hash);
+    let rt_lib = rt_dir.join(&rt_image);
     if !rt_lib.is_file() {
         lib_private_dir(&rt_dir)?;
-        let tmp = rt_dir.join(format!("{}.tmp-{}-{}", variant.soname(), std::process::id(), unique_suffix()));
-        std::fs::copy(&rt_cached, &tmp).map_err(|e| format!("failed to copy the runtime: {e}"))?;
-        lib_set_mode(&tmp, 0o755)?;
-        std::fs::rename(&tmp, &rt_lib).map_err(|e| format!("failed to install the runtime: {e}"))?;
+        // Windows: the import library (what `rt_cached` is) plus the DLL it names, both beside the package DLLs.
+        let mut copies = vec![(rt_cached.clone(), rt_image.clone())];
+        if cfg!(windows) {
+            copies.push((rt_cached.with_extension("dll"), rt_image.clone()));
+            copies[0].1 = crate::rt_dll::import_lib_name(variant, &rt_hash);
+        }
+        for (from, name) in copies {
+            let tmp = rt_dir.join(format!("{name}.tmp-{}-{}", std::process::id(), unique_suffix()));
+            std::fs::copy(&from, &tmp).map_err(|e| format!("failed to copy the runtime: {e}"))?;
+            lib_set_mode(&tmp, 0o755)?;
+            std::fs::rename(&tmp, rt_dir.join(&name)).map_err(|e| format!("failed to install the runtime: {e}"))?;
+        }
     }
 
     let triple = inkwell::targets::TargetMachine::get_default_triple().to_string();
     let key = lib_store_key(&info.bundle_sha, &sha256_hex(info.dts.as_bytes()), &info.version, runtime_fingerprint(), &rt_hash, variant, &triple);
     let final_dir = store.join("store").join(&key);
-    let soname = if cfg!(target_vendor = "apple") {
+    let soname = if cfg!(windows) {
+        format!("thaw_pkg_{ident}.dll")
+    } else if cfg!(target_vendor = "apple") {
         format!("libthaw_pkg_{ident}.dylib")
     } else {
         format!("libthaw_pkg_{ident}.so")
@@ -288,7 +299,7 @@ fn lib_build(
     // The base entry keeps its original shape; only the intl one names its image.
     let rt_manifest = match variant {
         RtVariant::Base => serde_json::json!({ "variant": "core", "abi_hash": rt_hash }),
-        RtVariant::Intl => serde_json::json!({ "variant": "intl", "soname": variant.soname(), "abi_hash": rt_hash }),
+        RtVariant::Intl => serde_json::json!({ "variant": "intl", "soname": variant.image_name(&rt_hash), "abi_hash": rt_hash }),
     };
     let manifest = sorted_json(serde_json::json!({
         "schema": 1,
@@ -367,6 +378,15 @@ fn lib_build(
         lib_set_mode(&path, mode)
     };
     write(&soname, &std::fs::read(&built).map_err(|e| e.to_string())?, 0o755)?;
+    if cfg!(windows) {
+        // The import library other Windows code links against (`/IMPLIB` of the package DLL).
+        let implib = built.with_extension("lib");
+        write(
+            implib.file_name().and_then(|n| n.to_str()).unwrap_or("package.lib"),
+            &std::fs::read(&implib).map_err(|e| e.to_string())?,
+            0o600,
+        )?;
+    }
     write("thaw.json", (serde_json::to_string_pretty(&full).map_err(|e| e.to_string())? + "\n").as_bytes(), 0o600)?;
     write(&format!("{ident}.h"), lib_header(&ident, &header_exports).as_bytes(), 0o600)?;
     if final_dir.exists() {
@@ -396,7 +416,7 @@ fn lib_private_dir(path: &Path) -> Result<(), String> {
 /// Links `obj` into the shared library `output` against the store's runtime image.
 fn link_library(obj: &Path, output: &Path, mode: &LibBuildMode) -> Result<(), String> {
     if cfg!(windows) {
-        return Err("unsupported on Windows: `thaw lib build` (shared runtime libraries)".into());
+        return link_library_windows(obj, output, mode);
     }
     let map = output.with_extension("map");
     let globals: Vec<&str> = mode.exports.iter().map(|e| e.c_symbol.as_str()).collect();
@@ -415,6 +435,42 @@ fn link_library(obj: &Path, output: &Path, mode: &LibBuildMode) -> Result<(), St
         return Err(format!("linking the library failed:\n{}", String::from_utf8_lossy(&result.stderr)));
     }
     Ok(())
+}
+
+/// Windows: the package DLL exports its C symbols (and the metadata symbol, as data) through a `.def` and links
+/// against the store's runtime import library; the runtime DLL sits beside it (`LOAD_WITH_ALTERED_SEARCH_PATH`).
+fn link_library_windows(obj: &Path, output: &Path, mode: &LibBuildMode) -> Result<(), String> {
+    let def = output.with_extension("def");
+    let mut text = format!("LIBRARY {}\nEXPORTS\n", mode.soname);
+    for export in &mode.exports {
+        text.push_str(&format!("    {}\n", export.c_symbol));
+    }
+    text.push_str("    __thaw_pkg_metadata DATA\n");
+    std::fs::write(&def, text).map_err(|e| format!("failed to write the export list: {e}"))?;
+    let rt_lib = mode.rt_dir.join(crate::rt_dll::import_lib_name(mode.variant, &runtime_hash_of_dir(&mode.rt_dir)));
+    let mut command = Command::new("clang");
+    #[cfg(windows)]
+    command.env("LIB", crate::msvc::lib_env(&|name| std::env::var(name).ok(), crate::msvc::lib_arch())?);
+    command
+        .args(["-fuse-ld=lld", "-shared", "-o"])
+        .arg(output)
+        .arg(obj)
+        .arg(&rt_lib)
+        .arg(format!("-Wl,/DEF:{}", def.display()))
+        .arg(format!("-Wl,/IMPLIB:{}", output.with_extension("lib").display()))
+        .args(["-Wl,/Brepro", "-Wl,/OPT:REF", "-Wl,/OPT:ICF"])
+        .args(crate::msvc::system_libs());
+    let result = command.output().map_err(|e| format!("failed to invoke clang: {e}"))?;
+    let _ = std::fs::remove_file(&def);
+    if !result.status.success() {
+        return Err(format!("linking the library failed:\n{}", String::from_utf8_lossy(&result.stderr)));
+    }
+    Ok(())
+}
+
+/// `<store>/rt/<abi hash>` -> the hash.
+fn runtime_hash_of_dir(rt_dir: &Path) -> String {
+    rt_dir.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string()
 }
 
 #[cfg(not(target_vendor = "apple"))]
@@ -486,7 +542,7 @@ fn lib_list(store: &Path) -> Result<(), String> {
             manifest["name"].as_str().unwrap_or("?"),
             manifest["version"].as_str().unwrap_or("?"),
             manifest["soname"].as_str().unwrap_or("?"),
-            manifest["rt"]["soname"].as_str().unwrap_or(RtVariant::Base.soname()),
+            manifest["rt"]["soname"].as_str().map(str::to_string).unwrap_or_else(|| RtVariant::Base.image_name(manifest["rt"]["abi_hash"].as_str().unwrap_or_default())),
         );
     }
     Ok(())
@@ -505,8 +561,10 @@ fn lib_verify_one(dir: &Path) -> Result<(), String> {
         }
     }
     // The runtime image the library was linked against must still be in the store.
-    let rt_soname = manifest["rt"]["soname"].as_str().unwrap_or(RtVariant::Base.soname());
-    if RtVariant::from_soname(rt_soname).is_none() {
+    let rt_hash_text = manifest["rt"]["abi_hash"].as_str().unwrap_or_default();
+    let rt_soname = manifest["rt"]["soname"].as_str().map(str::to_string).unwrap_or_else(|| RtVariant::Base.image_name(rt_hash_text));
+    let rt_soname = rt_soname.as_str();
+    if RtVariant::from_image_name(rt_soname).is_none() {
         return Err(format!("thaw.json names an unknown runtime image `{rt_soname}`"));
     }
     if let (Some(rt_hash), Some(store)) = (manifest["rt"]["abi_hash"].as_str(), dir.parent().and_then(Path::parent)) {
