@@ -539,6 +539,7 @@ pub(crate) const EXTRAS: &str = r#"
       if (s.live !== undefined) {
         // an array iterator: reads the live array on each step; `live` becomes null once it is done
         var o = s.live;
+        if (o !== null && __thaw_ta_oob(o)) throw new TypeError('Cannot perform %ArrayIteratorPrototype%.next on a detached or out-of-bounds typed array');
         if (o === null || s.i >= o.length) { s.live = null; return { value: undefined, done: true }; }
         var i = s.i++;
         return { value: s.kind === 'keys' ? i : s.kind === 'values' ? o[i] : [i, o[i]], done: false };
@@ -983,6 +984,12 @@ pub(crate) const EXTRAS_LATE: &str = r#"
   function dvLen(dv) { return dv.__track ? dv.__buf.byteLength - dv.__off : dv.__len; }
   // Detached or out of bounds (a fixed window that no longer fits, or an offset past a shrunk end): TypeError.
   // `oobWhat` is the name V8 gives an out-of-bounds (not detached) view: a setter reports its getter's name there.
+  // (the getters byteLength / byteOffset report 0 for such a view instead of throwing: ES2026, test262 DataView/prototype/byte*)
+  function dvOob(dv) {
+    var b = dv.__buf;
+    if (!(b instanceof ArrayBuffer)) return false;
+    return detGet.call(b) || dv.__off > b.byteLength || (!dv.__track && dv.__off + dv.__len > b.byteLength);
+  }
   function dvLive(dv, what, oobWhat) {
     var b = dv.__buf;
     if (!(b instanceof ArrayBuffer)) return;
@@ -990,8 +997,8 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     if (dv.__off > b.byteLength || (!dv.__track && dv.__off + dv.__len > b.byteLength)) throw new TypeError('Cannot perform ' + (oobWhat || what) + ' on a detached ArrayBuffer');
   }
   Object.defineProperty(DataView.prototype, 'buffer', { enumerable: false, configurable: true, get: function () { if (!Object.prototype.hasOwnProperty.call(this, '__buf')) throw new TypeError('Method get DataView.prototype.buffer called on incompatible receiver'); return this.__buf; } });
-  Object.defineProperty(DataView.prototype, 'byteLength', { enumerable: false, configurable: true, get: function () { dvBrand(this, 'get DataView.prototype.byteLength'); dvLive(this, 'get DataView.prototype.byteLength'); return dvLen(this); } });
-  Object.defineProperty(DataView.prototype, 'byteOffset', { enumerable: false, configurable: true, get: function () { dvBrand(this, 'get DataView.prototype.byteOffset'); dvLive(this, 'get DataView.prototype.byteOffset'); return this.__off; } });
+  Object.defineProperty(DataView.prototype, 'byteLength', { enumerable: false, configurable: true, get: function () { dvBrand(this, 'get DataView.prototype.byteLength'); return dvOob(this) ? 0 : dvLen(this); } });
+  Object.defineProperty(DataView.prototype, 'byteOffset', { enumerable: false, configurable: true, get: function () { dvBrand(this, 'get DataView.prototype.byteOffset'); return dvOob(this) ? 0 : this.__off; } });
   var detGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get;
   var resizableGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable').get;
   var scratch = new Uint8Array(8);
