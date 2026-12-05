@@ -489,6 +489,15 @@ impl<'ctx> HirCompiler<'ctx> {
             self.compile_console_subclass_name(collection, object)?;
         }
         self.mark_fresh_owned_json_result(object)?;
+        // Outside console/inspect the wrapper is a real `any` Map/Set (`instanceof`, methods): brand it like the
+        // HIR-level `any` coercion of a collection does.
+        if !self.console_omit_absent_fields {
+            return Ok(self.builder
+                .build_call(self.module.get_function("thaw_json_brand_wrapper").unwrap(), &[object.into()], "brand_collection_wrapper")
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value().basic()
+                .ok_or("thaw_json_brand_wrapper returned no value")?);
+        }
         Ok(object)
     }
 
@@ -1617,7 +1626,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     value = self.bigint_call("thaw_json_receiver_bigint", &[value.into()])?;
                     "thaw_json_object_set_json"
                 }
-                HirType::Map(..) | HirType::Set(_) if self.console_omit_absent_fields => {
+                HirType::Map(..) | HirType::Set(_) if self.console_omit_absent_fields || !self.encoding_stringify_errors => {
                     value = self.compile_native_collection_to_json(value.into_pointer_value(), field_type, preserve_undefined)?;
                     "thaw_json_object_set_json"
                 }
@@ -2502,7 +2511,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 value = self.bigint_call("thaw_json_receiver_bigint", &[value.into()])?;
                 "thaw_json_array_push_json"
             }
-            HirType::Map(..) | HirType::Set(_) if self.console_omit_absent_fields => {
+            HirType::Map(..) | HirType::Set(_) if self.console_omit_absent_fields || !self.encoding_stringify_errors => {
                 value = self.compile_native_collection_to_json(value.into_pointer_value(), element_type, preserve_undefined)?;
                 "thaw_json_array_push_json"
             }
