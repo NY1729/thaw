@@ -110,7 +110,7 @@ pub(crate) struct CoCtx {
     pub(crate) agen: bool,
     /// The coroutine's own call frames while it is suspended (`frames_suspend`); back on the shared
     /// stack at its next resume (`frames_resume`).
-    pub(crate) frames: RefCell<Vec<(Rc<FuncDef>, bool)>>,
+    pub(crate) frames: RefCell<Vec<crate::CallFrame>>,
     /// `Interp::frame_base` of the host that last resumed this coroutine, restored at `frames_return`.
     pub(crate) host_base: Cell<usize>,
 }
@@ -188,6 +188,8 @@ pub(crate) struct Rt {
     /// read (a native that must read it before allocating takes both, see `Interp::native_proto`).
     pub(crate) native_nt: Option<Value>,
     pub(crate) native_proto: Option<Value>,
+    /// TypeError / ReferenceError of the realm whose `new` this realm is running (`throw_origin`).
+    pub(crate) origin_errors: Option<(Option<Value>, Option<Value>)>,
     /// `Array.prototype.values`, `%ArrayIteratorPrototype%.next` and `%ArrayIteratorPrototype%`, captured on first use.
     pub(crate) array_iter_orig: Option<(Value, Value, Obj, Rc<str>)>,
     pub(crate) bigint_proto: Option<Obj>,
@@ -1179,11 +1181,11 @@ impl Interp {
             && self
                 .call_frames
                 .last()
-                .is_some_and(|(d, _)| Rc::ptr_eq(d, def));
+                .is_some_and(|(d, _, _)| Rc::ptr_eq(d, def));
         ctx.host_base.set(self.frame_base);
         self.frame_base = before - usize::from(own_pushed);
         if def.is_gen {
-            self.call_frames.push((def.clone(), false));
+            self.call_frames.push((def.clone(), false, None));
         }
         let ip = self as *mut Interp;
         let (f, def, scope, this, args) = (
@@ -3093,11 +3095,13 @@ const PROMISE_PRELUDE: &str = r#"
     Object.defineProperty(o, name, { value: f, writable: true, enumerable: false, configurable: true });
   }
   var P = Promise;
+  var markError = __thaw_mark_error;
   var AE = function (errors, message) {
     if (new.target === undefined && !(this instanceof AE)) return new AE(errors, message);
     if (message !== undefined) def(this, 'message', String(message));
     def(this, 'errors', errors);
     def(this, 'stack', 'AggregateError' + (message !== undefined ? ': ' + String(message) : ''));
+    markError(this);
   };
   AE.prototype = Object.create(Error.prototype);
   def(AE.prototype, 'constructor', AE);
