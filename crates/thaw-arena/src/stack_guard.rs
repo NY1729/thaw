@@ -32,11 +32,25 @@ const MARGIN: u64 = 1 << 20;
 #[no_mangle]
 pub extern "C" fn thaw_stack_guard_register(slot: *mut u64) {
     SLOT.store(slot as usize, Ordering::Release);
+    THREAD_SLOT.with(|cell| cell.set(slot as usize));
+}
+
+thread_local! {
+    /// This thread's own limit slot when the program's globals are thread-local; 0 uses the process-wide one.
+    static THREAD_SLOT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Runs `f` with the registered stack limit valid for the current thread.
 pub fn with_thread_stack_guard<T>(f: impl FnOnce() -> T) -> T {
-    with_guard_slot(SLOT.load(Ordering::Acquire) as *mut u64, f)
+    let own = THREAD_SLOT.with(Cell::get);
+    with_guard_slot(
+        if own != 0 {
+            own
+        } else {
+            SLOT.load(Ordering::Acquire)
+        } as *mut u64,
+        f,
+    )
 }
 
 fn with_guard_slot<T>(slot: *mut u64, f: impl FnOnce() -> T) -> T {

@@ -1610,7 +1610,7 @@ pub(crate) fn classify(it: &mut Interp, c: Ctl) -> HostError {
     LAST_FRAME.with(|f| *f.borrow_mut() = None);
     LAST_MESSAGE.with(|m| *m.borrow_mut() = None);
     // Reading the thrown object (its `message` and `name`, a Proxy's prototype trap) runs user code exactly
-    // once, here. What that read threw is kept with the error instead of being swallowed, and host query 35
+    // once, here. What that read threw is kept with the error instead of being swallowed, and host query 60
     // throws it when compiled code asks for the message (the console of a caught error).
     let framed = match &c {
         Ctl::Throw(v) => match frame_error(it, v) {
@@ -3227,6 +3227,97 @@ pub(crate) struct WireOut {
     pub(crate) leases: Vec<u64>,
 }
 
+thread_local! {
+    /// Set while a message for another thread is copied out (host query 60): nothing stays a live handle.
+    static DEEP_COPY: Cell<bool> = const { Cell::new(false) };
+    static DEEP_KEEPALIVE: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The wire node of a Date/RegExp/Map/Set in deep-copy mode (`None` for any other value).
+fn deep_special_node(
+    out: &mut WireOut,
+    it: &mut Interp,
+    v: &Value,
+) -> Result<Option<String>, HostError> {
+    if !matches!(v, Value::Object(_)) {
+        return Ok(None);
+    }
+    // Byte stores are copied (a message never aliases the sender's memory).
+    let bytes = match v {
+        Value::Object(o) => match &*o.kind.borrow() {
+            Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8) => {
+                Some((t.window().to_vec(), "Uint8Array"))
+            }
+            Kind::ArrayBuffer(data) if !crate::typed::is_detached(data) => {
+                Some((data.borrow().to_vec(), "ArrayBuffer"))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((bytes, kind)) = bytes {
+        let items: Vec<String> = bytes.iter().map(u8::to_string).collect();
+        out.nodes
+            .push(format!("{{\"b\":[{}],\"k\":\"{kind}\"}}", items.join(",")));
+        return Ok(Some(format!("{{\"r\":{}}}", out.nodes.len() - 1)));
+    }
+    let tag = match crate::builtins::object_prototype_to_string(it, v) {
+        Ok(tag) => it.to_str(&tag).to_string(),
+        Err(_) => String::new(),
+    };
+    let quote = |text: &str| {
+        let mut q = String::new();
+        crate::builtins::json_quote(text, &mut q);
+        q
+    };
+    let node = match tag.as_str() {
+        "[object Date]" => {
+            let get_time = it.get(v, "getTime").map_err(|c| classify(it, c))?;
+            let ms = it.call(&get_time, v, &[]).map_err(|c| classify(it, c))?;
+            let ms = it.num(&ms);
+            if ms.is_finite() {
+                format!("{{\"d\":{}}}", crate::number_to_string(ms))
+            } else {
+                "{\"d\":null}".into()
+            }
+        }
+        "[object RegExp]" => {
+            let source = it.get(v, "source").map_err(|c| classify(it, c))?;
+            let flags = it.get(v, "flags").map_err(|c| classify(it, c))?;
+            let last_index = it.get(v, "lastIndex").map_err(|c| classify(it, c))?;
+            let last_index = it.num(&last_index);
+            format!(
+                "{{\"re\":[{},{},{}]}}",
+                quote(&it.to_str(&source)),
+                quote(&it.to_str(&flags)),
+                if last_index.is_finite() {
+                    crate::number_to_string(last_index)
+                } else {
+                    "0".into()
+                }
+            )
+        }
+        "[object Map]" | "[object Set]" => {
+            let global = it.global.clone();
+            let array = it
+                .lookup(&global, "Array")
+                .ok_or_else(|| HostError::Unsupported("Array".into()))?;
+            let from = it.get(&array, "from").map_err(|c| classify(it, c))?;
+            let items = it
+                .call(&from, &array, std::slice::from_ref(v))
+                .map_err(|c| classify(it, c))?;
+            // Keep the temporary array alive for the whole copy: `seen` is keyed by address, and a freed one is reused.
+            DEEP_KEEPALIVE.with(|keep| keep.borrow_mut().push(items.clone()));
+            let items = out.token(it, &items)?;
+            let key = if tag == "[object Map]" { "m" } else { "s" };
+            format!("{{\"{key}\":{items}}}")
+        }
+        _ => return Ok(None),
+    };
+    out.nodes.push(node);
+    Ok(Some(format!("{{\"r\":{}}}", out.nodes.len() - 1)))
+}
+
 impl WireOut {
     /// A host-handle node for `id` (the wire owns one reference, released by the decoder); its token.
     fn lease(&mut self, id: u64) -> String {
@@ -3261,6 +3352,11 @@ impl WireOut {
 
     pub(crate) fn token(&mut self, it: &mut Interp, v: &Value) -> Result<String, HostError> {
         let mut v = v.clone();
+        if DEEP_COPY.with(Cell::get) {
+            if let Some(node) = deep_special_node(self, it, &v)? {
+                return Ok(node);
+            }
+        }
         if let Some((id, r)) = &self.receiver {
             if matches!((&v, r), (Value::Object(a), Value::Object(b)) if Rc::ptr_eq(a, b)) {
                 if let Some(node) = self.node_of(&v) {
@@ -3336,8 +3432,9 @@ impl WireOut {
                     .map_err(|c| classify(it, c))?;
             }
         }
+        let deep = DEEP_COPY.with(Cell::get);
         // A plain result that compiled code already holds by handle stays that handle (same identity).
-        if self.plain && (!v.is_callable() || self.live_functions) {
+        if self.plain && !deep && (!v.is_callable() || self.live_functions) {
             if let Some(id) = live_handle_of(&v) {
                 if let Some(node) = self.node_of(&v) {
                     return Ok(format!("{{\"r\":{node}}}"));
@@ -3368,12 +3465,12 @@ impl WireOut {
                     return Ok("{\"u\":1}".into());
                 }
                 // A class instance (prototype other than Object.prototype) keeps its identity and methods.
-                let instance = !v.is_callable() && is_live_value(it, &v);
+                let instance = !deep && !v.is_callable() && is_live_value(it, &v);
                 let first = self.copy_root && self.nodes.is_empty();
                 let live = (!self.plain && !first)
                     || v.is_callable()
                     || instance
-                    || !matches!(&*o.kind.borrow(), Kind::Plain | Kind::Array(_));
+                    || (!deep && !matches!(&*o.kind.borrow(), Kind::Plain | Kind::Array(_)));
                 if live {
                     // ponytail: Date/Map/Set/RegExp/typed-array results stay live handles; give them wire nodes if a package needs the copy
                     if let Some(node) = self.node_of(&v) {
@@ -3775,6 +3872,25 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
                 .unwrap_or_else(|_| "null".into()),
             // the text a user-facing `JSON.stringify` writes for a live value (no handle marker)
             34 => crate::napi_eval::json_stringify(it, &v)?.unwrap_or_else(|| "null".into()),
+            // The value copied deeply into a graph wire (Date/Map/Set/BigInt/typed arrays kept): a message for another thread.
+            60 => {
+                let mut out = WireOut {
+                    owner: 0,
+                    plain: true,
+                    live_functions: false,
+                    copy_root: false,
+                    receiver: None,
+                    nodes: Vec::new(),
+                    seen: Vec::new(),
+                    leases: Vec::new(),
+                };
+                DEEP_COPY.with(|flag| flag.set(true));
+                let root = out.token(it, &v);
+                DEEP_COPY.with(|flag| flag.set(false));
+                DEEP_KEEPALIVE.with(|keep| keep.borrow_mut().clear());
+                let root = root?;
+                out.finish(root)
+            }
             // 35: the `message` read when this thrown Error was reported (once), else a live read
             35 => match MESSAGE_SNAPSHOTS.with(|m| m.borrow_mut().remove(&handle)) {
                 Some(Ok(message)) => message,
@@ -7048,7 +7164,7 @@ thread_local! {
     /// The `message` `classify` read from the error it framed (see `MESSAGE_SNAPSHOTS`).
     static LAST_MESSAGE: RefCell<Option<Result<String, Value>>> = const { RefCell::new(None) };
     /// handle -> the `message` read when that thrown Error was reported. The compiled console prints a caught
-    /// engine Error's message from it (host query 35) instead of reading the getter again; one use, then live.
+    /// engine Error's message from it (host query 60) instead of reading the getter again; one use, then live.
     static MESSAGE_SNAPSHOTS: RefCell<HashMap<u64, Result<String, Value>>> = RefCell::new(HashMap::new());
     /// The native packet of the last carrier `classify` saw; `error_string` binds it to the error text.
     static LAST_PACKET: RefCell<Option<Rc<thaw_arena::exception::ExceptionPacket>>> = const { RefCell::new(None) };
@@ -7178,7 +7294,7 @@ pub unsafe extern "C" fn thaw_tjs_frame_error(error: *mut c_char) -> *mut c_char
 /// then `\u{3}code` and `\u{5}{own properties as JSON}` like the retired-engine bridge.
 ///
 /// A throwing `getPrototypeOf` trap / `message` / `name` getter is returned as `Err`; the third element is
-/// the message read, kept as the snapshot the compiled console prints (host query 35).
+/// the message read, kept as the snapshot the compiled console prints (host query 60).
 pub(crate) fn frame_error(
     it: &mut Interp,
     v: &Value,

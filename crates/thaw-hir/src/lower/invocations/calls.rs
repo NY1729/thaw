@@ -584,6 +584,25 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_call(&mut self, call: &CallExpr) -> Result<HirExpr, String> {
+        // `__thaw_worker_encode(any): string` / `__thaw_worker_decode(string): any`: the message codec of native workers
+        // (declared in their prelude so inference knows the signature, lowered here instead of as an FFI call).
+        if let Callee::Expr(callee) = &call.callee {
+            if let Expr::Ident(name) = callee.as_ref() {
+                if matches!(name.sym.as_ref(), "__thaw_worker_encode_ts" | "__thaw_worker_decode_ts") {
+                    let encode = name.sym.as_ref() == "__thaw_worker_encode_ts";
+                    let name = name.sym.to_string();
+                    let (arguments, bindings) = self.lower_native_spread_values(&call.args, &name)?;
+                    let [value] = arguments.as_slice() else {
+                        return Err(format!("`{name}` expects one argument"));
+                    };
+                    let declared = if encode { HirType::Json } else { HirType::Str };
+                    let value = self.coerce_to_declared(&declared, value.clone())?;
+                    let intrinsic = if encode { "__thaw_json_worker_encode" } else { "__thaw_json_worker_decode" };
+                    let result = HirExpr::Call(Box::new(HirExpr::Var(intrinsic.to_string())), vec![value]);
+                    return self.wrap_call_argument_bindings(result, &bindings);
+                }
+            }
+        }
         if let Callee::Expr(callee) = &call.callee {
             if matches!(callee.as_ref(), Expr::Ident(name) if name.sym == *"Buffer") && !self.scope.contains_key("Buffer") {
                 return self.lower_legacy_buffer_call(&call.args);

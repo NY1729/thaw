@@ -682,3 +682,439 @@ fn native_float_typed_arrays_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1.100000023841858 -Infinity 16777216 NaN undefined 4 16\n3.141592653589793 Infinity -2.5e-300 24\n-1,0,0,0.5,3,NaN -1 -Infinity\n1.5,2.25,Infinity 3,4.5,Infinity\n0 1072693248 2\n3 -0 8\nNaN\n0.10000000149011612 0.10000000149011612 1\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_worker_threads_run_a_program_that_spawns_itself_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_self-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  console.log("port is null", parentPort === null);
+  const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { base: 100 } });
+  worker.on("message", (message: { sum: number; label: string }) => {
+    console.log("main got", message.sum, message.label);
+    worker.postMessage({ stop: true });
+  });
+  worker.on("exit", (code: number) => {
+    console.log("worker exit", code);
+  });
+  worker.postMessage({ add: [1, 2, 3] });
+} else {
+  parentPort!.on("message", (message: { add?: number[]; stop?: boolean }) => {
+    if (message.stop) {
+      parentPort!.close();
+      return;
+    }
+    let sum = (workerData as { base: number }).base;
+    const values: number[] = message.add as number[];
+    for (let i = 0; i < values.length; i++) sum += values[i];
+    parentPort!.postMessage({ sum, label: "from worker" });
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "port is null true\nmain got 106 from worker\nworker exit 0\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_worker_threads_forward_an_uncaught_error_then_exit_1() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_forward_an_uncaught_error_then_exit_1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("error", (error: Error) => {
+    console.log("error event", error.message);
+  });
+  worker.on("exit", (code: number) => {
+    console.log("exit event", code);
+  });
+} else {
+  parentPort!.postMessage("unused");
+  throw new Error("worker failed");
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "error event worker failed\nexit event 1\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_worker_threads_terminate_ends_a_waiting_worker_with_exit_1() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_terminate_ends_a_waiting_worker_with_exit_1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("exit", (code: number) => {
+    console.log("exit event", code);
+  });
+  worker.on("message", (m: string) => {
+    console.log("worker says", m);
+    worker.terminate().then((code: number) => {
+      console.log("terminated", code);
+    });
+  });
+} else {
+  parentPort!.on("message", () => {});
+  parentPort!.postMessage("ready");
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "worker says ready\nexit event 1\nterminated 1\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_worker_threads_structured_clone_messages_keep_dates_maps_sets_and_bigints() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_structured_clone_messages_keep_dates_maps_sets_and_bigints-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("message", (m: any) => {
+    console.log(m.d instanceof Date, m.d.getTime(), m.m instanceof Map, m.m.get(1), m.s instanceof Set, m.s.size);
+    console.log(m.b, typeof m.b, m.nested[1].x, m.r.source, m.r.flags);
+    console.log(m.u === undefined, m.n === null, m.neg0 === 0 && 1 / m.neg0 < 0);
+    worker.terminate();
+  });
+  worker.postMessage({
+    d: new Date(86400000),
+    m: new Map([[1, "one"]]),
+    s: new Set([1, 2, 3]),
+    b: 1234567890123n,
+    nested: [1, { x: 2 }],
+    r: /ab+/gi,
+    u: undefined,
+    n: null,
+    neg0: -0,
+  });
+} else {
+  parentPort!.on("message", (m: any) => {
+    parentPort!.postMessage(m);
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "true 86400000 true one true 3\n1234567890123n bigint 2 ab+ gi\ntrue true true\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_worker_threads_byte_stores_are_copied_between_threads() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_byte_stores_are_copied_between_threads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  const u8 = new Uint8Array([1, 2, 3, 4]);
+  
+  const buf = new ArrayBuffer(4);
+  new Uint8Array(buf).set([9, 8, 7, 6]);
+  worker.on("message", (m: any) => {
+    console.log(m.u8 instanceof Uint8Array, m.u8.length, m.u8[2], m.buf.byteLength);
+    u8[0] = 99;
+    console.log("sender unchanged", m.u8[0], u8[0]);
+    worker.terminate();
+  });
+  worker.postMessage({ u8, buf });
+} else {
+  parentPort!.on("message", (m: any) => {
+    m.u8[0] = 42;
+    parentPort!.postMessage({ u8: m.u8, buf: m.buf });
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "true 4 3 4\nsender unchanged 42 99\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_worker_threads_process_exit_ends_only_the_worker() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_process_exit_ends_only_the_worker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("message", (m: any) => { console.log("worker says", m); });
+  worker.on("exit", (code: number) => { console.log("exit event", code); });
+} else {
+  parentPort!.postMessage("before exit");
+  setTimeout(() => { console.log("never printed"); }, 200);
+  process.exit(3);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "worker says before exit\nexit event 3\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_worker_threads_unref_lets_the_main_thread_exit() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_unref_lets_the_main_thread_exit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("exit", () => { console.log("exit event"); });
+  worker.unref();
+  console.log("main done");
+} else {
+  parentPort!.on("message", () => {});
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "main done\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_worker_threads_resource_limit_reports_err_worker_out_of_memory() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_resource_limit_reports_err_worker_out_of_memory-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url), { resourceLimits: { maxOldGenerationSizeMb: 16 } });
+  worker.on("error", (error: any) => { console.log("error event", error.code, error.message); });
+  worker.on("exit", (code: number) => { console.log("exit event", code); });
+} else {
+  const keep: number[][] = [];
+  const grow = (): void => {
+    for (let i = 0; i < 100; i++) keep.push(new Array(10000).fill(i));
+    setTimeout(grow, 1);
+  };
+  grow();
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "error event ERR_WORKER_OUT_OF_MEMORY Worker terminated due to reaching memory limit: JS heap out of memory\nexit event 1\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Builds the `files` of a program (the first is the entry) and returns what the compiled binary prints; the expected
+/// strings of the tests below were produced by Node 22 running the same files.
+fn native_worker_program_output(name: &str, files: &[(&str, &str)]) -> String {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, source) in files {
+        std::fs::write(dir.join(file), source).unwrap();
+    }
+    let output = dir.join("app");
+    build(&dir.join(files[0].0), &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).current_dir(&dir).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+    String::from_utf8_lossy(&result.stdout).into_owned()
+}
+
+#[test]
+fn native_worker_threads_run_a_separate_worker_file_in_every_static_spec_form() {
+    let worker = r#"import { parentPort, workerData } from "node:worker_threads";
+parentPort!.postMessage({ doubled: workerData.n * 2 });
+"#;
+    for (name, spec) in [
+        ("file_url", r#"fileURLToPath(new URL("./w.ts", import.meta.url))"#),
+        ("url", r#"new URL("./w.ts", import.meta.url)"#),
+        ("join", r#"path.join(import.meta.dirname, "w.ts")"#),
+    ] {
+        let main = format!(
+            r#"import {{ Worker }} from "node:worker_threads";
+import {{ fileURLToPath }} from "node:url";
+import path from "node:path";
+const worker = new Worker({spec}, {{ workerData: {{ n: 21 }} }});
+worker.on("message", (message: {{ doubled: number }}) => {{ console.log("got", message.doubled); }});
+worker.on("exit", (code: number) => {{ console.log("exit", code); }});
+"#
+        );
+        let output = native_worker_program_output(&format!("native_worker_file_{name}"), &[("main.ts", &main), ("w.ts", worker)]);
+        assert_eq!(output, "got 42\nexit 0\n", "{name}");
+    }
+}
+
+#[test]
+fn native_worker_threads_process_exit_stops_the_worker_at_once() {
+    let main = r#"import { Worker, isMainThread } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+function deep(level: number): void {
+  try {
+    if (level === 3) {
+      process.exit(7);
+    }
+    deep(level + 1);
+  } catch (error) {
+    console.log("catch must not run");
+  } finally {
+    console.log("finally must not run");
+  }
+}
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("exit", (code: number) => { console.log("exit", code); });
+} else {
+  console.log("before");
+  deep(0);
+  console.log("after must not run");
+}
+"#;
+    let output = native_worker_program_output("native_worker_exit_stops", &[("main.ts", main)]);
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(output, "before\nexit 7\n");
+}
+
+#[test]
+fn native_worker_threads_resource_limit_and_terminate_interrupt_synchronous_loops() {
+    let main = r#"import { Worker, isMainThread } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const limited = new Worker(fileURLToPath(import.meta.url), { resourceLimits: { maxOldGenerationSizeMb: 16 } });
+  limited.on("error", (error: any) => { console.log("error", error.code); });
+  limited.on("exit", (code: number) => {
+    console.log("limited exit", code);
+    const busy = new Worker(fileURLToPath(import.meta.url), { workerData: "busy" });
+    busy.on("online", () => { setTimeout(() => { busy.terminate().then((exit: number) => { console.log("terminated", exit); }); }, 100); });
+  });
+} else {
+  const keep: number[][] = [];
+  let spin = 0;
+  while (true) {
+    if (keep.length < 100000) keep.push(new Array(10000).fill(spin));
+    spin++;
+  }
+}
+"#;
+    let output = native_worker_program_output("native_worker_sync_interrupt", &[("main.ts", main)]);
+    assert_eq!(output, "error ERR_WORKER_OUT_OF_MEMORY\nlimited exit 1\nterminated 1\n");
+}
+
+#[test]
+fn native_worker_threads_transfer_list_detaches_a_typed_array_buffer() {
+    let main = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  const view = new Uint8Array([1, 2, 3, 4]);
+  const buffer = view.buffer;
+  worker.on("message", (message: { sum: number; length: number }) => {
+    console.log("sum", message.sum, "length", message.length);
+    console.log("sender after", buffer.byteLength, view.length);
+  });
+  worker.on("exit", (code: number) => { console.log("exit", code); });
+  worker.postMessage({ data: view }, [buffer]);
+  console.log("sender sync", buffer.byteLength, view.length);
+} else {
+  parentPort!.on("message", (message: any) => {
+    let sum = 0;
+    for (let i = 0; i < message.data.length; i++) sum += message.data[i];
+    parentPort!.postMessage({ sum, length: message.data.length });
+    parentPort!.close();
+  });
+}
+"#;
+    let output = native_worker_program_output("native_worker_transfer_detach", &[("main.ts", main)]);
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(output, "sender sync 0 0\nsum 10 length 4\nsender after 0 0\nexit 0\n");
+}
+
+#[test]
+fn native_worker_threads_message_ports_cross_threads_by_transfer() {
+    let main = r#"import { Worker, isMainThread, parentPort, MessageChannel, MessagePort, receiveMessageOnPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+if (isMainThread) {
+  const local = new MessageChannel();
+  local.port1.postMessage({ hello: "local" });
+  const got = receiveMessageOnPort(local.port2);
+  console.log("sync", got === undefined ? "none" : got.message.hello, receiveMessageOnPort(local.port2) === undefined);
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  const channel = new MessageChannel();
+  channel.port1.on("message", (message: { n: number }) => {
+    console.log("main port got", message.n);
+    if (message.n === 3) channel.port1.close();
+  });
+  channel.port1.on("close", () => { console.log("main port closed"); });
+  worker.postMessage({ port: channel.port2 }, [channel.port2]);
+  channel.port1.postMessage("ping");
+  worker.on("exit", (code: number) => { console.log("exit", code); });
+} else {
+  parentPort!.once("message", (message: { port: MessagePort }) => {
+    const port = message.port;
+    port.on("message", (text: string) => {
+      console.log("worker got", text);
+      for (let n = 1; n <= 3; n++) port.postMessage({ n });
+    });
+    port.on("close", () => { console.log("worker port closed"); parentPort!.close(); });
+  });
+}
+"#;
+    let output = native_worker_program_output("native_worker_message_port", &[("main.ts", main)]);
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(output, "sync local true\nworker got ping\nmain port got 1\nmain port got 2\nmain port got 3\nmain port closed\nworker port closed\nexit 0\n");
+}

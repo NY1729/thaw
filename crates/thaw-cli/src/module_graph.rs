@@ -8,6 +8,27 @@ use thaw_parser::ast::{
     ModuleItem, Pat, TsEntityName, TsInterfaceDecl, TsTypeRef,
 };
 
+/// The native `node:worker_threads` plan of the build in progress (this thread): a virtual shim module standing in for
+/// `node:worker_threads` in every module of the graph, plus the rewritten source of the modules that use it.
+pub(crate) struct NativeWorkerGraph {
+    pub shim_path: PathBuf,
+    pub sources: HashMap<PathBuf, String>,
+    /// Separate worker files, entry id = index + 1.
+    pub worker_files: Vec<PathBuf>,
+}
+
+thread_local! {
+    static NATIVE_WORKERS: RefCell<Option<std::rc::Rc<NativeWorkerGraph>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn set_native_workers(plan: Option<NativeWorkerGraph>) {
+    NATIVE_WORKERS.with(|slot| *slot.borrow_mut() = plan.map(std::rc::Rc::new));
+}
+
+fn native_workers() -> Option<std::rc::Rc<NativeWorkerGraph>> {
+    NATIVE_WORKERS.with(|slot| slot.borrow().clone())
+}
+
 type SourceTransform<'a> = dyn Fn(&str, &Path, bool) -> Result<String, String> + 'a;
 pub(crate) const EXTERNAL_MODULE_OFFSET: usize = 1_000_000;
 /// The `external_exports` key under which the shim binds a thaw-js builtin's own module value. A bare
@@ -343,7 +364,7 @@ fn constant_string(expr: &Expr) -> Option<String> {
     }
 }
 
-fn resolve_relative(from: &Path, specifier: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_relative(from: &Path, specifier: &str) -> Result<PathBuf, String> {
     if !specifier.starts_with('.') {
         return Err(format!(
             "user modules only support relative imports, not `{specifier}`; use `--use` for registry packages"
@@ -1093,10 +1114,14 @@ fn load_module(
     if let Some(index) = loaded.get(&path) {
         return Ok(*index);
     }
+    let native = native_workers();
     let source = match source_override {
         Some(source) => source.to_string(),
-        None => std::fs::read_to_string(&path)
-            .map_err(|error| format!("failed to read `{}`: {error}", path.display()))?,
+        None => match native.as_ref().and_then(|plan| plan.sources.get(&path)) {
+            Some(source) => source.clone(),
+            None => std::fs::read_to_string(&path)
+                .map_err(|error| format!("failed to read `{}`: {error}", path.display()))?,
+        },
     };
     let source = destructure_builtin_module_objects(&source);
     let source = match transform {
@@ -1195,13 +1220,20 @@ fn load_module(
     let mut runtime_dependencies = HashSet::new();
     let mut static_dependencies = HashSet::new();
     for (specifier, is_runtime, is_static) in specifiers.iter().cloned() {
-        if !specifier.starts_with('.') {
+        let native_shim = native
+            .as_ref()
+            .filter(|_| specifier == "node:worker_threads")
+            .map(|plan| plan.shim_path.clone());
+        if !specifier.starts_with('.') && native_shim.is_none() {
             continue;
         }
-        let dependency_path = resolve_relative(&path, &specifier).map_err(|error| {
-            watched.extend(relative_candidates(&path, &specifier));
-            format!("{}: {error}", source_location(&path, &source, &specifier))
-        })?;
+        let dependency_path = match native_shim {
+            Some(shim) => shim,
+            None => resolve_relative(&path, &specifier).map_err(|error| {
+                watched.extend(relative_candidates(&path, &specifier));
+                format!("{}: {error}", source_location(&path, &source, &specifier))
+            })?,
+        };
         let dependency = load_module(dependency_path, None, transform, modules, loaded, watched)?;
         if is_runtime {
             runtime_dependencies.insert(dependency);
@@ -1210,6 +1242,12 @@ fn load_module(
             static_dependencies.insert(dependency);
         }
         dependencies.insert(specifier, dependency);
+    }
+    if native.is_some() {
+        // The shim is a module of the graph, not an external package.
+        modules[index]
+            .specifiers
+            .retain(|(name, _, _)| name != "node:worker_threads");
     }
     modules[index].dependencies = dependencies;
     modules[index].runtime_dependencies = runtime_dependencies;
@@ -2267,16 +2305,30 @@ pub fn external_specifiers(
 
 /// The source text of every user module of the graph, the entry included.
 pub fn graph_sources(entry: &Path, entry_source: &str) -> Result<Vec<String>, String> {
+    Ok(graph_module_sources(entry, Some(entry_source))?
+        .into_iter()
+        .map(|(_, source)| source)
+        .collect())
+}
+
+/// Every user module of the graph rooted at `entry` as `(canonical path, source)`.
+pub(crate) fn graph_module_sources(
+    entry: &Path,
+    entry_source: Option<&str>,
+) -> Result<Vec<(PathBuf, String)>, String> {
     let mut modules = Vec::new();
     load_module(
         entry.canonicalize().map_err(|error| error.to_string())?,
-        Some(entry_source),
+        entry_source,
         None,
         &mut modules,
         &mut HashMap::new(),
         &mut HashSet::new(),
     )?;
-    Ok(modules.into_iter().map(|module| module.source).collect())
+    Ok(modules
+        .into_iter()
+        .map(|module| (module.path, module.source))
+        .collect())
 }
 
 /// External packages needed at runtime. The complete specifier list above is
@@ -3500,6 +3552,33 @@ pub(crate) fn bundle_with_named_source_transform(
                 getters.join(",")
             ),
             thaw_parser::common::FileName::Custom("generated external namespace object.ts".into()),
+        )?
+        .0;
+        bundled_items.extend(generated.body);
+    }
+
+    // `__thawWorkerBoot(id)`: a worker thread of a separate worker file initialises that file's module.
+    if let Some(plan) = native_workers().filter(|plan| !plan.worker_files.is_empty()) {
+        let mut boot = String::from("function __thawWorkerBoot(id: number): void {\n");
+        for (position, file) in plan.worker_files.iter().enumerate() {
+            let index = modules
+                .iter()
+                .position(|module| module.path == *file)
+                .ok_or_else(|| {
+                    format!(
+                        "worker file `{}` is not part of the module graph",
+                        file.display()
+                    )
+                })?;
+            boot.push_str(&format!(
+                "  if (id === {}) {{ __thaw_lazy_module_{index}(); }}\n",
+                position + 1
+            ));
+        }
+        boot.push_str("}\n");
+        let generated = thaw_parser::parse_typescript_with_shared_source_map_named(
+            &boot,
+            thaw_parser::common::FileName::Custom("generated worker boot.ts".into()),
         )?
         .0;
         bundled_items.extend(generated.body);
