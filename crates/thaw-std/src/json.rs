@@ -1520,7 +1520,7 @@ fn external_bytes_value(node: &indexmap::IndexMap<Vec<u8>, Value>) -> Option<Val
     let release: extern "C" fn(u64) = unsafe { std::mem::transmute(release) };
     let record =
         unsafe { thaw_bytes_from_external(ptr as *mut u8, store_len, offset, len, kind, pin) };
-    let typed = kind.checked_sub(16).unwrap_or(0);
+    let typed = kind.saturating_sub(16);
     if record.is_null() {
         release(pin);
         return None;
