@@ -203,7 +203,10 @@ pub(crate) const EXTRAS: &str = r#"
       });
     })(HTML[hi][0], HTML[hi][1], HTML[hi][2]);
   }
-  def(Object, 'hasOwn', function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); });
+  def(Object, 'hasOwn', function hasOwn(o, k) {
+    if (o === undefined || o === null) throw new TypeError('Cannot convert undefined or null to object');
+    return Object.prototype.hasOwnProperty.call(Object(o), k);
+  });
   def(Object, 'fromEntries', function fromEntries(iterable) {
     if (iterable === undefined || iterable === null) throw new TypeError(String(iterable) + ' is not iterable');
     var method = iterable[Symbol.iterator];

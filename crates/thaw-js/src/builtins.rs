@@ -4555,7 +4555,11 @@ impl Interp {
     }
 
     fn define_through_proxy(&mut self, target: &Value, key: &Value, desc: &Value) -> R<()> {
-        let key_text = self.key_of(key);
+        if !matches!(target, Value::Object(_)) {
+            return self.throw_error("TypeError", "Object.defineProperty called on non-object");
+        }
+        // ToPropertyKey: an object key runs its toString / valueOf
+        let key_text = self.prop_key(key)?;
         if let Value::Object(po) = target {
             if matches!(&*po.kind.borrow(), Kind::Proxy(_)) {
                 if !self.proxy_define(po, &key_text, desc)? {
