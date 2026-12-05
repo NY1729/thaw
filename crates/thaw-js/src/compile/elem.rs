@@ -175,7 +175,12 @@ fn fast_set(v: &Value, i: usize, x: f64) -> bool {
             }
         }
         // a resizable buffer's view takes the slow path: its length is re-derived on each access
-        Kind::Typed(t) if !t.rz && i < t.fixed_len && !t.ty.is_big() => {
+        Kind::Typed(t)
+            if !t.rz
+                && i < t.fixed_len
+                && !t.ty.is_big()
+                && !crate::typed::is_immutable(&t.data) =>
+        {
             t.set(i, x);
             true
         }

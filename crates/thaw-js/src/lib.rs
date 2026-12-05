@@ -3632,7 +3632,7 @@ impl Interp {
                             TypedKey::Ordinary => Fast::Chain,
                         },
                     },
-                    Kind::ArrayBuffer(b) if key == "byteLength" => {
+                    Kind::ArrayBuffer(b) if key == "byteLength" && find_own(o, key).is_none() => {
                         Fast::Hit(Value::Number(b.borrow().len() as f64))
                     }
                     Kind::Closure { def, .. }
@@ -3899,6 +3899,29 @@ impl Interp {
                 }
             }
         }
+        // an absent element of an array with a non-standard prototype: a typed array up the chain owns every canonical
+        // numeric key, so an index outside it is dropped (TypedArray [[Set]] returns true without defining)
+        if let Some(i) = array_index(key) {
+            let nonstd = o
+                .proto
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| !Rc::ptr_eq(p, &self.array_proto));
+            if nonstd
+                && matches!(&*o.kind.borrow(), Kind::Array(items) if array_elem(o, items, i).is_none())
+            {
+                let mut cur = o.proto.borrow().clone();
+                while let Some(c) = cur {
+                    if let Some(valid) = crate::typed::typed_own_key(&c, key) {
+                        if !valid {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    cur = c.proto.borrow().clone();
+                }
+            }
+        }
         // ArraySetLength: the new length is `ToNumber`'d first (valueOf runs once, abrupt completions propagate)
         let value = if key == "length"
             && !matches!(value, Value::Number(_))
@@ -4015,7 +4038,8 @@ impl Interp {
                 }
                 // a non-element numeric key: the conversion still runs, the store is dropped (out of range)
                 TypedKey::Invalid => {
-                    t.set_value(self, usize::MAX, &value)?;
+                    // (an integer key past the end is re-checked after the conversion: it may have grown the buffer)
+                    t.set_value(self, array_index(key).unwrap_or(usize::MAX), &value)?;
                     return Ok(());
                 }
                 TypedKey::Ordinary => {}
@@ -4031,6 +4055,10 @@ impl Interp {
             let mut cur = o.proto.borrow().clone();
             while let Some(c) = cur {
                 if let Some(valid) = crate::typed::typed_own_key(&c, key) {
+                    if matches!(&*c.kind.borrow(), Kind::Typed(t) if crate::typed::is_immutable(&t.data))
+                    {
+                        return self.refuse_write(strict, o, key, Refusal::ReadOnly);
+                    }
                     if !valid {
                         return Ok(());
                     }
