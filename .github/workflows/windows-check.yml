@@ -123,17 +123,25 @@ jobs:
       # --shared-rt: the runtime as thaw_rt-<hash>.dll in a per-user shared directory (THAW_RT_DIR here), found by a delay-load hook.
       - name: shared runtime DLL hello
         if: always()
-        continue-on-error: true
         run: |
           set -o pipefail
           export THAW_RT_DIR="$PWD/rtdir"
           {
-            ./target/debug/thaw.exe build hello.ts -o hello-shared.exe --shared-rt && ./hello-shared.exe
+            ./target/debug/thaw.exe build hello.ts -o hello-shared.exe --shared-rt
+            ./hello-shared.exe
             echo "-- installed:"; ls -R rtdir
             echo "-- missing runtime (expect exit 127):"
-            THAW_RT_DIR="$PWD/nowhere" LOCALAPPDATA="$PWD/nowhere" ./hello-shared.exe; echo "exit $?"
-            ./target/debug/thaw.exe build hello.ts -o hello-bundle.exe --shared-rt --bundle && ls hello-bundle.exe thaw_rt-*.dll
+            code=0; THAW_RT_DIR="$PWD/nowhere" LOCALAPPDATA="$PWD/nowhere" ./hello-shared.exe || code=$?
+            echo "exit $code"; test "$code" = 127
+            echo "-- bundle (runs without any installed runtime):"
+            ./target/debug/thaw.exe build hello.ts -o hello-bundle.exe --shared-rt --bundle
+            ls thaw_rt-*.dll
+            THAW_RT_DIR="$PWD/nowhere" LOCALAPPDATA="$PWD/nowhere" ./hello-bundle.exe
           } 2>&1 | tee shared.log
+        # the summary below runs even when the step above fails
+      - name: shared runtime summary
+        if: always()
+        run: |
           { echo "## shared runtime (${{ matrix.name }})"; echo '```'; tail -60 shared.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       # A small socket/fd-free slice of tests/node-compat (thaw vs the runner's node); failures are listed, not gating.
       - name: node-compat subset
