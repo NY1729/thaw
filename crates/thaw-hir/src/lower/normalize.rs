@@ -815,6 +815,64 @@ pub fn normalize_listener_function_references(module: &Module) -> Module {
     module
 }
 
+/// `new Promise((resolve) => setTimeout(resolve, ms))`: the timer calls `resolve` with no argument, but the executor's
+/// untyped `resolve` is a native closure that reads one dynamic parameter, so the bare call read garbage and crashed
+/// (an `await` of it segfaulted). Pass `() => resolve()` instead; the observable behaviour is the same.
+pub fn normalize_promise_resolver_timers(module: &Module) -> Module {
+    use swc_ecma_ast::*;
+    use swc_ecma_visit::VisitMutWith;
+    struct Inner(Symbol);
+    impl swc_ecma_visit::VisitMut for Inner {
+        fn visit_mut_call_expr(&mut self, call: &mut CallExpr) {
+            call.visit_mut_children_with(self);
+            let Callee::Expr(callee) = &call.callee else { return };
+            let Expr::Ident(timer) = callee.as_ref() else { return };
+            if !matches!(timer.sym.as_ref(), "setTimeout" | "setInterval" | "setImmediate") {
+                return;
+            }
+            let Some(first) = call.args.first_mut() else { return };
+            if first.spread.is_some() || !matches!(first.expr.as_ref(), Expr::Ident(id) if id.sym.as_ref() == self.0.as_str()) {
+                return;
+            }
+            let span = first.expr.span();
+            let invoked = Expr::Call(CallExpr {
+                span,
+                ctxt: swc_common::SyntaxContext::empty(),
+                callee: Callee::Expr(first.expr.clone()),
+                args: Vec::new(),
+                type_args: None,
+            });
+            *first.expr = Expr::Arrow(ArrowExpr {
+                span,
+                ctxt: Default::default(),
+                params: Vec::new(),
+                body: Box::new(ArrowFunctionBody::Expr(Box::new(invoked))),
+                is_async: false,
+                is_generator: false,
+                type_params: None,
+                return_type: None,
+            });
+        }
+    }
+    struct Rewriter;
+    impl swc_ecma_visit::VisitMut for Rewriter {
+        fn visit_mut_new_expr(&mut self, new_expr: &mut NewExpr) {
+            new_expr.visit_mut_children_with(self);
+            if !matches!(new_expr.callee.as_ref(), Expr::Ident(id) if id.sym.as_ref() == "Promise") || new_expr.type_args.is_some() {
+                return;
+            }
+            let Some(executor) = new_expr.args.as_mut().and_then(|args| args.first_mut()) else { return };
+            let Expr::Arrow(arrow) = executor.expr.as_mut() else { return };
+            let Some(Pat::Ident(resolver)) = arrow.params.first() else { return };
+            let mut inner = Inner(resolver.id.sym.to_string());
+            arrow.body.visit_mut_with(&mut inner);
+        }
+    }
+    let mut module = module.clone();
+    module.visit_mut_with(&mut Rewriter);
+    module
+}
+
 fn ts_any_type() -> swc_ecma_ast::TsType {
     use swc_ecma_ast::*;
     TsType::TsKeywordType(TsKeywordType {

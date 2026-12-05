@@ -384,6 +384,7 @@ fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
     let normalized = infer_collection_type_args(&normalized);
     let normalized = normalize_any_async_call_aliases(&normalized);
     let normalized = normalize_listener_function_references(&normalized);
+    let normalized = normalize_promise_resolver_timers(&normalized);
     let normalized = normalize_stream_option_this(&normalized);
     let normalized = hoist_top_level_vars(&normalized);
     let normalized = throw_top_level_class_tdz(&normalized);
