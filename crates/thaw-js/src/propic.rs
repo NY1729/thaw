@@ -9,11 +9,16 @@ use std::rc::Rc;
 
 use crate::{Interp, Kind, Obj, ObjData, Slot, Value, INDEX_MIN, R};
 
+const BAIL_LIMIT: u8 = 4;
+
 /// A read site's guesses: the own-property index and the prototype-holder index.
 #[derive(Default)]
 pub(crate) struct Hint {
     own: Cell<u32>,
     proto: Cell<u32>,
+    /// Reads of this site the fast path gave up on (an accessor, a proxy, an exotic holder): a site that keeps
+    /// bailing goes straight to the generic read instead of paying for the probe twice.
+    bails: Cell<u8>,
 }
 
 enum Probe {
@@ -219,8 +224,11 @@ impl Interp {
                         return Ok(Value::Number(crate::array_length(o, items.len())));
                     }
                 }
-                if let Some(v) = fast(o, key, hint) {
-                    return Ok(v);
+                if hint.bails.get() < BAIL_LIMIT {
+                    if let Some(v) = fast(o, key, hint) {
+                        return Ok(v);
+                    }
+                    hint.bails.set(hint.bails.get() + 1);
                 }
             }
             Value::Str(s) if key == "length" => return Ok(Value::Number(s.len16() as f64)),
