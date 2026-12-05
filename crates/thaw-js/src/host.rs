@@ -3650,7 +3650,9 @@ fn typed_probe_text(it: &mut Interp, v: &Value) -> String {
                 Ok(Value::Str(tag)) if &*tag == "[object SharedArrayBuffer]"
             );
             return match array_buffer_bytes_json(v) {
-                bytes if is_shared && bytes != "null" => format!(r#"{{"n":"SharedArrayBuffer","b":{bytes}}}"#),
+                bytes if is_shared && bytes != "null" => {
+                    format!(r#"{{"n":"SharedArrayBuffer","b":{bytes}}}"#)
+                }
                 _ => String::new(),
             };
         }

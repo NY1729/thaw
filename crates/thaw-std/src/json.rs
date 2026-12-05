@@ -7444,7 +7444,9 @@ fn typed_probe_node(probe: &str) -> Option<crate::inspect::Node> {
     let name = json.get("n")?.as_str()?.to_string();
     if name == "SharedArrayBuffer" {
         let bytes = serde_json::from_value::<Vec<u8>>(json.get("b")?.clone()).ok()?;
-        return Some(crate::inspect::Node::Raw(crate::inspect::format_shared_array_buffer(&bytes, 0)));
+        return Some(crate::inspect::Node::Raw(
+            crate::inspect::format_shared_array_buffer(&bytes, 0),
+        ));
     }
     if name == "Buffer" {
         let bytes = json
