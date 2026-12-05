@@ -2232,11 +2232,27 @@ impl Interp {
                 Ok(arg(args, 0))
             });
             self.set_native(o, "getPrototypeOf", |it, _, args| match arg(args, 0) {
+                // a symbol is a primitive: ToObject gives this realm's Symbol.prototype
+                v @ Value::Object(_) if is_symbol_object(&v) => {
+                    let global = it.global.clone();
+                    match it.lookup(&global, "Symbol") {
+                        Some(sym) => it.get(&sym, "prototype"),
+                        None => Ok(Value::Null),
+                    }
+                }
                 Value::Object(o) => match it.proxy_get_prototype_of(&o)? {
                     Some(proto) => Ok(proto),
                     None => Ok(o.proto.borrow().clone().map_or(Value::Null, Value::Object)),
                 },
                 Value::Str(_) => Ok(Value::Object(it.string_proto.clone())),
+                Value::Number(_) => Ok(Value::Object(it.number_proto.clone())),
+                Value::Bool(_) => Ok(Value::Object(it.bool_proto.clone())),
+                Value::BigInt(_) => Ok(Value::Object(
+                    it.rt
+                        .bigint_proto
+                        .clone()
+                        .unwrap_or_else(|| it.object_proto.clone()),
+                )),
                 Value::Undefined | Value::Null => {
                     it.throw_error("TypeError", "Cannot convert undefined or null to object")
                 }
