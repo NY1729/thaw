@@ -253,3 +253,11 @@ fn sort_scratch_arrays_ignore_prototype_index_accessors_and_nonunicode_regex_see
     );
     assert_eq!(one("console.log('\\u{20BB7}a'.match(/./g).length, '\\u{20BB7}a'.match(/./gu).length, new RegExp('\\u{20BB7}').test('x\\u{20BB7}'));"), "3 2 true");
 }
+
+#[test]
+fn nonunicode_lone_surrogate_escapes_match_halves_of_astral_text() {
+    assert_eq!(
+        one("var t = '\\u{20BB7}'; console.log(/\\uD842/.test(t), /\\uDFB7/.test(t), /[\\uD800-\\uDBFF]/.test(t), t.match(/\\uD842(.)/)[1] === '\\uDFB7', /\\uD842/.test('\\uD842'), /\\uD842/u.test(t));"),
+        "true true true true true false"
+    );
+}

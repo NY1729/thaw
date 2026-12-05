@@ -1785,7 +1785,7 @@ where
                         // to see if we can rebuild the original `char`
 
                         if !self.try_consume_str("\\u") {
-                            return Some(u as u32);
+                            return Some(stored_unit(u));
                         }
                         orig_input = self.input.clone();
 
@@ -1807,12 +1807,12 @@ where
 
                         result.or_else(|| {
                             self.input = orig_input;
-                            Some(u as u32)
+                            Some(stored_unit(u))
                         })
                     } else {
                         // If `u` is not a surrogate or is a low surrogate we can directly return it,
                         // since all paired low surrogates should have been handled above.
-                        Some(u as u32)
+                        Some(stored_unit(u))
                     }
                 }
                 _ => {
@@ -2086,4 +2086,14 @@ where
         has_lookbehind: false,
     };
     p.try_parse()
+}
+
+/// thaw: a lone surrogate unit is stored in text as the char U+10F800 + (unit - 0xD800); a lone-surrogate escape
+/// in a pattern must name that same char to match it.
+fn stored_unit(u: u16) -> u32 {
+    if (0xD800..=0xDFFF).contains(&u) {
+        0x10F800 + (u as u32 - 0xD800)
+    } else {
+        u as u32
+    }
 }
