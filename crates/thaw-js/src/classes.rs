@@ -8,7 +8,7 @@ pub(crate) struct ClassInfo {
     pub parent: Option<Value>,
     pub explicit_ctor: bool,
     /// instance field initializers, evaluated per construction with `this` bound
-    pub fields: Vec<(Rc<str>, Option<a::Expr>)>,
+    pub fields: Vec<(Rc<str>, Option<Rc<a::Expr>>)>,
     pub field_scope: Rc<Scope>,
     /// instance private methods/accessors, installed on each instance before its fields (filled while the class evaluates)
     pub private_methods: Box<RefCell<Vec<PrivMethod>>>,
@@ -95,7 +95,7 @@ impl Interp {
         }
         let proto_scope = Scope::new(Some(cscope.clone()));
         proto_scope.declare("%home", Value::Object(proto.clone()), false);
-        let mut fields: Vec<(Rc<str>, Option<a::Expr>)> = Vec::new();
+        let mut fields: Vec<(Rc<str>, Option<Rc<a::Expr>>)> = Vec::new();
         // computed keys of static fields are evaluated in source order with the instance fields' (their
         // initialisers run after every method is defined)
         let mut static_keys: std::collections::HashMap<usize, Rc<str>> = Default::default();
@@ -107,11 +107,11 @@ impl Interp {
                 }
                 a::ClassMember::ClassProp(p) if !p.is_static => {
                     let k = self.prop_name(&p.key, &proto_scope)?;
-                    fields.push((k, p.value.as_ref().map(|v| (**v).clone())));
+                    fields.push((k, p.value.as_ref().map(|v| Rc::new((**v).clone()))));
                 }
                 a::ClassMember::PrivateProp(p) if !p.is_static => {
                     let k: Rc<str> = private_keys[&*p.key.name].clone();
-                    fields.push((k, p.value.as_ref().map(|v| (**v).clone())));
+                    fields.push((k, p.value.as_ref().map(|v| Rc::new((**v).clone()))));
                 }
                 _ => {}
             }
@@ -353,24 +353,19 @@ impl Interp {
         let Value::Object(co) = class else {
             return Ok(());
         };
-        let (fields, scope, methods) = match &*co.kind.borrow() {
+        let (def, methods) = match &*co.kind.borrow() {
             Kind::Closure { def, .. } => match &def.class {
                 Some(info)
                     if !info.fields.is_empty() || !info.private_methods.borrow().is_empty() =>
                 {
-                    (
-                        info.fields
-                            .iter()
-                            .map(|(k, e)| (k.clone(), e.clone()))
-                            .collect::<Vec<_>>(),
-                        info.field_scope.clone(),
-                        info.private_methods.borrow().clone(),
-                    )
+                    (def.clone(), info.private_methods.borrow().clone())
                 }
                 _ => return Ok(()),
             },
             _ => return Ok(()),
         };
+        let info = def.class.as_ref().expect("checked above");
+        let (fields, scope) = (&info.fields, info.field_scope.clone());
         if let Value::Object(target) = this {
             for m in &methods {
                 if target.position(&m.key).is_some() {
@@ -391,11 +386,11 @@ impl Interp {
         for (key, init) in fields {
             let v = match init {
                 Some(e) => {
-                    let v = self.eval(&e, &frame)?;
-                    if crate::is_anonymous_fn_def(&e) {
+                    let v = self.eval(e, &frame)?;
+                    if crate::is_anonymous_fn_def(e) {
                         let name = match key.strip_prefix("@@priv:") {
                             Some(n) => format!("#{}", crate::private_names::source_name(n)).into(),
-                            None => self.fn_name_of_key(&key),
+                            None => self.fn_name_of_key(key),
                         };
                         crate::name_anonymous_fn(&v, &name);
                     }
@@ -407,9 +402,9 @@ impl Interp {
                 return Ok(());
             };
             if key.starts_with("@@priv:") {
-                self.private_add(target, &key, v)?;
+                self.private_add(target, key, v)?;
             } else {
-                put(target, &key, v);
+                crate::put_rc(target, key, v);
             }
         }
         Ok(())
