@@ -718,7 +718,7 @@ impl Interp {
     pub(crate) fn typed_of(v: &Value) -> Option<TypedArr> {
         match v {
             Value::Object(o) => match &*o.kind.borrow() {
-                Kind::Typed(t) => Some(t.clone()),
+                Kind::Typed(t) => Some(TypedArr::clone(t)),
                 _ => None,
             },
             _ => None,
@@ -970,15 +970,18 @@ impl Interp {
         let rz = data.max.is_some();
         Value::Object(new_obj(
             proto,
-            Kind::Typed(TypedArr {
-                abuf,
-                data,
-                ty,
-                off,
-                fixed_len: len,
-                track,
-                rz,
-            }),
+            Kind::Typed(
+                TypedArr {
+                    abuf,
+                    data,
+                    ty,
+                    off,
+                    fixed_len: len,
+                    track,
+                    rz,
+                }
+                .into(),
+            ),
         ))
     }
 
