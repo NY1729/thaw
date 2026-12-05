@@ -13636,3 +13636,23 @@ fn lexical_bindings_are_in_their_tdz_until_declared() {
         "1"
     );
 }
+
+#[test]
+fn a_prelude_wrapper_is_not_kept_after_it_ran() {
+    let mut it = Interp::new();
+    let before = it.fn_cache.len();
+    // the wrapper's body is moved into its definition (no clone) and the definition is dropped after the run
+    it.run_builtin(
+        "(function () {\n  globalThis.__wrapped = typeof arguments + typeof this;\n})();",
+    )
+    .unwrap_or_else(|_| panic!("wrapper must run"));
+    assert_eq!(it.fn_cache.len(), before);
+    let v = it.run("__wrapped").unwrap_or_else(|_| panic!("read"));
+    assert_eq!(it.to_str(&v).as_ref(), "objectobject");
+    // a wrapper that keeps a function alive keeps that function's definition, not its own
+    it.run_builtin("(function () {\n  globalThis.__kept = function inner() { return 7; };\n})();")
+        .unwrap_or_else(|_| panic!("wrapper must run"));
+    assert_eq!(it.fn_cache.len(), before + 1);
+    let v = it.run("__kept()").unwrap_or_else(|_| panic!("call"));
+    assert_eq!(it.to_str(&v).as_ref(), "7");
+}

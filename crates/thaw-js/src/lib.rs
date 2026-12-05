@@ -5450,10 +5450,16 @@ impl Interp {
     /// Evaluate a script in the global scope; the value is that of the last expression statement.
     pub fn run(&mut self, source: &str) -> R<Value> {
         let source = &*builtins::to_source(source);
-        if too_nested(source) {
-            return self.throw_error("RangeError", STACK_OVERFLOW);
-        }
-        self.run_parsed(source, thaw_parser::parse_javascript(source), true)
+        // builtin text (the engine's own preludes) is known valid and shallow: no depth scan, no early-error pass
+        let parsed = if self.builtin_pending {
+            thaw_parser::parse_javascript_trusted(source)
+        } else {
+            if too_nested(source) {
+                return self.throw_error("RangeError", STACK_OVERFLOW);
+            }
+            thaw_parser::parse_javascript(source)
+        };
+        self.run_parsed(source, parsed, true)
     }
 
     /// [`run`](Self::run) for a main file. Node runs a plain `.js` main as a sloppy CommonJS script, so it is
@@ -5514,8 +5520,70 @@ impl Interp {
         self.run_id = next_run_id();
         self.mark_builtin_run();
         self.sources.insert(self.run_id, Rc::from(source));
+        let run_id = self.run_id;
+        let iife = if self.builtin_runs.contains(&run_id) {
+            self.preseed_prelude_iife(&mut module)
+        } else {
+            None
+        };
         let stmts = module_stmts(module)?;
-        self.run_global(&stmts, script)
+        let r = self.run_global(&stmts, script);
+        if let Some(lo) = iife {
+            // the wrapper ran once: its definition (and with it the whole prelude body) is garbage now
+            self.fn_cache.remove(&(run_id, lo));
+        }
+        r
+    }
+
+    /// A prelude is `(function () { BODY })();`. Evaluating that creates the wrapper's definition by cloning BODY (the
+    /// whole prelude AST, held for the life of the realm). For this shape the definition is built here from BODY moved
+    /// out of the parse tree instead, and entered in `fn_cache`, so the evaluation finds it and clones nothing. Returns
+    /// the wrapper's cache position (the caller drops the entry after the run), or None for any other shape.
+    fn preseed_prelude_iife(&mut self, module: &mut a::Module) -> Option<u32> {
+        let [a::ModuleItem::Stmt(a::Stmt::Expr(es))] = module.body.as_mut_slice() else {
+            return None;
+        };
+        let a::Expr::Call(call) = &mut *es.expr else {
+            return None;
+        };
+        let a::Callee::Expr(callee) = &mut call.callee else {
+            return None;
+        };
+        let mut callee = &mut **callee;
+        while let a::Expr::Paren(p) = callee {
+            callee = &mut *p.expr;
+        }
+        let a::Expr::Fn(fe) = callee else {
+            return None;
+        };
+        let f = &mut fe.function;
+        if !call.args.is_empty()
+            || fe.ident.is_some()
+            || !f.params.is_empty()
+            || f.is_async
+            || f.is_generator
+        {
+            return None;
+        }
+        let body = f.body.as_mut()?;
+        let stmts = std::mem::take(&mut body.stmts);
+        let (lo, hi) = (f.span.lo.0, f.span.hi.0);
+        let global = self.global.clone();
+        // the throwaway closure is dropped here; the definition stays in `fn_cache`
+        let _ = self.make_function(
+            None,
+            Vec::new(),
+            Body::Block(Rc::new(stmts)),
+            false,
+            false,
+            false,
+            true,
+            false,
+            lo,
+            hi,
+            &global,
+        );
+        Some(lo)
     }
 
     /// The `var` scope names of `stmts` (a function body, script or eval text). Sloppy code registers its Annex B
