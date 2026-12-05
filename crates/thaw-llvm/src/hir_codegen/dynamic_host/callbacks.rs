@@ -1534,7 +1534,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 .filter(|(_, param)| **param == HirType::JsValue)
                 .map(|(index, _)| callback_args[index + 1 + holder_offset])
                 .collect::<Vec<_>>();
-            self.compile_release_handles_on_settle(promise, &deferred_handles)?;
+            self.compile_release_handles_on_settle(promise, &deferred_handles, true)?;
             for (position, value) in argument_json.iter().copied().enumerate() {
                 let param = position.checked_sub(holder_offset).and_then(|index| params.get(index));
                 self.compile_release_callback_json_argument(value, param, "deferred_callback_argument")?;
@@ -1872,10 +1872,11 @@ impl<'ctx> HirCompiler<'ctx> {
     /// being destroyed under the stored reference. Every other box is a pure decoding temporary.
     /// Releases `handles` (thaw-js handle ids, i64) when the native `promise` settles: the handles are stored in an
     /// arena cell that a subscription keeps rooted, and the continuation releases each one.
-    fn compile_release_handles_on_settle(
+    pub(in crate::hir_codegen) fn compile_release_handles_on_settle(
         &mut self,
         promise: PointerValue<'ctx>,
         handles: &[BasicMetadataValueEnum<'ctx>],
+        mark_handled: bool,
     ) -> Result<(), String> {
         if handles.is_empty() {
             return Ok(());
@@ -1937,7 +1938,7 @@ impl<'ctx> HirCompiler<'ctx> {
         body?;
         self.builder
             .build_call(
-                self.module.get_function("thaw_promise_subscribe").unwrap(),
+                self.module.get_function(if mark_handled { "thaw_promise_subscribe" } else { "thaw_promise_on_settle" }).unwrap(),
                 &[promise.into(), release.as_global_value().as_pointer_value().into(), cell.into()],
                 "release_callback_handles_on_settle",
             )
@@ -2197,6 +2198,17 @@ impl<'ctx> HirCompiler<'ctx> {
             self.compiling_js_dynamic_arguments =
                 outer_compiling_js_dynamic_arguments;
             pushed?;
+            if *resolved == HirType::JsValue && value.is_int_value() {
+                // The async return handed this reference over (`compile_owned_async_return_value`); the wire marker
+                // is no lease, so the host drops it once JS decoded the result.
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_tjs_release_after_decode").unwrap(),
+                        &[value.into()],
+                        "release_async_result_after_decode",
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
             self.builder
                 .build_call(
                     self.module.get_function("thaw_json_index").unwrap(),
