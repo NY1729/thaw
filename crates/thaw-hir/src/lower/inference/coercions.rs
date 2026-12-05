@@ -1458,6 +1458,14 @@ impl<'a> FnLowerer<'a> {
             // two copies (a `Buffer[]` list converts one level deep).
             if bytes_layout_eq(declared, &actual) {
                 let inner = self.infer_expr_type_inner(&value)?;
+                if let (HirType::Array(element), HirType::TypedArray(kind)) = (declared, &inner) {
+                    if **element == HirType::F64 {
+                        return Ok(HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_typed_to_array".into())),
+                            vec![value, HirExpr::Lit(HirLit::F64(kind.code()))],
+                        ));
+                    }
+                }
                 let intrinsic = match (declared, &inner) {
                     (HirType::Bytes, HirType::Array(element)) if **element == HirType::F64 => {
                         Some("__thaw_bytes_from_array")

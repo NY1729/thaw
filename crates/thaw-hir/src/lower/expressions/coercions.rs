@@ -3856,6 +3856,11 @@ impl<'a> FnLowerer<'a> {
                     &[(name, HirType::Undefined, value)],
                 )
             }
+            // An in-bounds array read is `Some(x)` on one branch and `undefined` (NaN once read as a number) on the others:
+            // read the number directly instead of boxing the optional.
+            HirType::Optional(payload) if payload.as_ref() == &HirType::F64 && unboxed_optional_number(&value).is_some() => {
+                Ok(unboxed_optional_number(&value).unwrap_or(value))
+            }
             HirType::Optional(payload) => {
                 let optional_type = HirType::Optional(payload.clone());
                 let name = format!("__thaw_number_optional_{}", self.next_binding);
@@ -5812,5 +5817,30 @@ impl<'a> FnLowerer<'a> {
     /// applies). See `lower_loose_equality`'s call site.
     fn dynamic_value_is_nullish(&mut self, value: HirExpr) -> HirExpr {
         self.dynamic_value_check("__thaw_is_nullish_dynamic_value", value)
+    }
+}
+
+
+/// `expr` (an `Optional(f64)` array-read tree of conditionals and immediately applied lambdas whose leaves are
+/// `Some(x)` / `None`) rewritten to produce the number itself, `None` becoming NaN (what `undefined` converts to).
+fn unboxed_optional_number(expr: &HirExpr) -> Option<HirExpr> {
+    let optional_f64 = |ty: &HirType| matches!(ty, HirType::Optional(payload) if payload.as_ref() == &HirType::F64);
+    match expr {
+        HirExpr::OptionalSome(value, ty) if ty == &HirType::F64 => Some(value.as_ref().clone()),
+        HirExpr::OptionalNone(ty) if ty == &HirType::F64 => Some(HirExpr::Lit(HirLit::F64(f64::NAN))),
+        HirExpr::Conditional(test, then, other, ty) if optional_f64(ty) => Some(HirExpr::Conditional(
+            test.clone(),
+            Box::new(unboxed_optional_number(then)?),
+            Box::new(unboxed_optional_number(other)?),
+            HirType::F64,
+        )),
+        HirExpr::Call(callee, args) => match callee.as_ref() {
+            HirExpr::Lambda(captures, params, ret, body) if optional_f64(ret) => Some(HirExpr::Call(
+                Box::new(HirExpr::Lambda(captures.clone(), params.clone(), HirType::F64, Box::new(unboxed_optional_number(body)?))),
+                args.clone(),
+            )),
+            _ => None,
+        },
+        _ => None,
     }
 }
