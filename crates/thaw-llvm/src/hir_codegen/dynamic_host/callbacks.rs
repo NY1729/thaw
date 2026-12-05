@@ -3184,6 +3184,15 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(promise.into())
     }
 
+    fn compile_json_clone_for_union_member(&mut self, json: BasicValueEnum<'ctx>) -> Result<BasicValueEnum<'ctx>, String> {
+        self.builder
+            .build_call(self.module.get_function("thaw_json_clone").unwrap(), &[json.into()], "dynamic_union_json_clone")
+            .map_err(|error| error.to_string())?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "thaw_json_clone returned no value".to_string())
+    }
+
     fn compile_json_to_union_result(
         &mut self,
         json: BasicValueEnum<'ctx>,
@@ -3371,6 +3380,10 @@ impl<'ctx> HirCompiler<'ctx> {
             self.builder.position_at_end(matched_block);
             let native = if let HirType::Promise(resolved) = element {
                 self.compile_borrowed_json_promise_member(json, resolved)?
+            } else if *element == HirType::Json {
+                // The member must outlive the input box: a callback adapter destroys its argument boxes once the
+                // closure returns, and a stored `Json` (a Promise resolver's value) would dangle.
+                self.compile_json_clone_for_union_member(json)?
             } else {
                 self.compile_json_value_to_native(json, element)?
             };
@@ -3710,10 +3723,8 @@ impl<'ctx> HirCompiler<'ctx> {
             // ever calls it or not).
             HirType::Union(elements) => {
                 let value = self.compile_json_to_union_result(json, elements)?;
-                // ponytail: a `Json` member aliases the input box, so it is not destroyed (small leak); free per-member if it matters.
-                if !elements.contains(&HirType::Json) {
-                    self.compile_destroy_decoded_owned_json(json, ty)?;
-                }
+                // A `Json` member is a copy of the input box, so the input is always released here.
+                self.compile_destroy_decoded_owned_json(json, ty)?;
                 Ok(value)
             },
             HirType::Optional(payload) => {

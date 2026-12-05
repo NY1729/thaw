@@ -1,0 +1,5 @@
+{
+  "name": "a Promise resolver passed to a timer through an alias resolves",
+  "expect": "matched",
+  "source": "async function main(): Promise<void> {\n  await new Promise((r) => { const g = r; setTimeout(g, 5); });\n  console.log('alias setTimeout');\n  await new Promise((r) => { const g = r; setImmediate(g); });\n  console.log('alias setImmediate');\n  const later = new Promise((r) => { const g = r; setTimeout(g, 5); });\n  await later;\n  console.log('held promise');\n}\n"
+}
