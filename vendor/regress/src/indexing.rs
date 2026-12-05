@@ -269,6 +269,43 @@ impl<'a> Utf8Input<'a> {
     }
 }
 
+impl<'a> Utf8Input<'a> {
+    /// thaw: a lone surrogate unit is stored as the char U+10F800 + (unit - 0xD800), so a surrogate pair whose code
+    /// point is >= U+10F800 is stored as two such chars (hi: F4 8F A0..AF xx, lo: F4 8F B0..BF xx). In unicode mode
+    /// the pair is one code point: \return whether the 4 bytes at `pos` are a stored high surrogate / low surrogate.
+    #[inline(always)]
+    fn stored_hi_at(&self, pos: <Self as InputIndexer>::Position) -> bool {
+        pos + 4 <= self.right_end()
+            && self.getb(pos) == 0xF4
+            && self.getb(pos + 1) == 0x8F
+            && (0xA0..=0xAF).contains(&self.getb(pos + 2))
+    }
+
+    #[inline(always)]
+    fn stored_lo_at(&self, pos: <Self as InputIndexer>::Position) -> bool {
+        pos + 4 <= self.right_end()
+            && self.getb(pos) == 0xF4
+            && self.getb(pos + 1) == 0x8F
+            && (0xB0..=0xBF).contains(&self.getb(pos + 2))
+    }
+
+    /// The code point of a stored (hi, lo) surrogate pair starting at `pos`.
+    #[inline(always)]
+    fn paired(&self, pos: <Self as InputIndexer>::Position) -> char {
+        let unit = |p| {
+            let cp = utf8_w4(
+                self.getb(p),
+                self.getb(p + 1),
+                self.getb(p + 2),
+                self.getb(p + 3),
+            );
+            cp - 0x10F800
+        };
+        let (hi, lo) = (unit(pos), unit(pos + 4) - 0x400);
+        core::char::from_u32(0x10000 + (hi << 10) + lo).unwrap_or('\u{FFFD}')
+    }
+}
+
 impl<'a> InputIndexer for Utf8Input<'a> {
     type Position = DefPosition<'a>;
     type Element = char;
@@ -300,6 +337,11 @@ impl<'a> InputIndexer for Utf8Input<'a> {
 
         // Multibyte case.
         let len = utf8_seq_len(b0);
+        if self.unicode && len == 4 && self.stored_hi_at(*pos) && self.stored_lo_at(*pos + 4) {
+            let c = self.paired(*pos);
+            *pos += 8;
+            return Some(c);
+        }
         let codepoint = match len {
             2 => utf8_w2(b0, self.getb(*pos + 1)),
             3 => utf8_w3(b0, self.getb(*pos + 1), self.getb(*pos + 2)),
@@ -332,7 +374,11 @@ impl<'a> InputIndexer for Utf8Input<'a> {
         }
 
         // Multibyte case.
-        pos += utf8_seq_len(b0);
+        if self.unicode && self.stored_hi_at(pos) && self.stored_lo_at(pos + 4) {
+            pos += 8;
+        } else {
+            pos += utf8_seq_len(b0);
+        }
         self.debug_assert_boundary(pos);
         Some(pos)
     }
@@ -351,6 +397,12 @@ impl<'a> InputIndexer for Utf8Input<'a> {
         }
 
         // Multibyte case.
+        if self.unicode && *pos - 4 >= self.left_end() && self.stored_lo_at(*pos - 4) {
+            if *pos - 8 >= self.left_end() && self.stored_hi_at(*pos - 8) {
+                *pos -= 8;
+                return Some(self.paired(*pos));
+            }
+        }
         // bytes are w x y z, with 'pos' pointing after z.
         let codepoint;
         let y = self.getb(*pos - 2);
@@ -390,7 +442,13 @@ impl<'a> InputIndexer for Utf8Input<'a> {
             return Some(pos);
         }
 
-        if !is_utf8_continuation(self.getb(pos - 2)) {
+        if self.unicode
+            && pos - 8 >= self.left_end()
+            && self.stored_lo_at(pos - 4)
+            && self.stored_hi_at(pos - 8)
+        {
+            pos -= 8;
+        } else if !is_utf8_continuation(self.getb(pos - 2)) {
             pos -= 2;
         } else if !is_utf8_continuation(self.getb(pos - 3)) {
             pos -= 3;

@@ -180,7 +180,11 @@ impl Interp {
         };
         let hit = match &*fo.kind.borrow() {
             Kind::Closure { def, scope }
-                if def.class.is_none() && !def.is_gen && !def.is_async && !def.uses_new_target =>
+                if def.class.is_none()
+                    && !def.is_gen
+                    && !def.is_async
+                    && !def.uses_new_target
+                    && fo.realm_tag.get() == self.own_tag() =>
             {
                 match &*def.cstate.borrow() {
                     CState::Compiled(c) if !applies(self.compile_mode, c) => {

@@ -195,7 +195,7 @@ impl Interp {
         let frame = frame?;
         gc_registry::capture_scope(&frame);
         let proto = match self.get(f, "prototype")? {
-            Value::Object(p) => Some(p),
+            Value::Object(p) if !is_symbol_object(&Value::Object(p.clone())) => Some(p),
             _ => {
                 // the default is the generator prototype of the function's own realm
                 let (is_async, realm) = (def.is_async, crate::vm::function_realm(self, f)?);

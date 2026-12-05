@@ -54,7 +54,7 @@ impl CompiledFn {
             this.clone()
         } else {
             match this {
-                Value::Undefined | Value::Null => Value::Object(it.global_object.clone()),
+                Value::Undefined | Value::Null => it.sloppy_this_global(),
                 // a sloppy function sees a primitive `this` as its wrapper object
                 Value::Str(_) | Value::Number(_) | Value::Bool(_) | Value::BigInt(_) => {
                     Value::Object(it.box_primitive(this.clone()))
