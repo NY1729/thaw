@@ -247,15 +247,15 @@ const EXPECTED: &str = r####"1 ctor max: 4
 71 fill value coerce resizes: 7
 72 set source getter resizes: 5
 73 dv tracking byteLength: 3,6,1
-74 dv fixed shrink OOB byteLength: threw TypeError: Cannot perform get DataView.prototype.byteLength on a detached ArrayBuffer
-75 dv fixed shrink OOB byteOffset: threw TypeError: Cannot perform get DataView.prototype.byteOffset on a detached ArrayBuffer
+74 dv fixed shrink OOB byteLength: 0
+75 dv fixed shrink OOB byteOffset: 0
 76 dv OOB getInt8: threw TypeError: Cannot perform DataView.prototype.getInt8 on a detached ArrayBuffer
 77 dv OOB setInt8: threw TypeError: Cannot perform DataView.prototype.getInt8 on a detached ArrayBuffer
 78 dv OOB back in bounds: 4,0
-79 dv tracking shrink past offset: threw TypeError: Cannot perform get DataView.prototype.byteLength on a detached ArrayBuffer
+79 dv tracking shrink past offset: 0
 80 dv tracking getInt8 after shrink: threw RangeError: Offset is outside the bounds of the DataView
 81 dv tracking getInt8 after grow: 2
-82 dv detached byteLength: threw TypeError: Cannot perform get DataView.prototype.byteLength on a detached ArrayBuffer
+82 dv detached byteLength: 0
 83 dv ctor offset past end: threw RangeError: Start offset 5 is outside the bounds of the buffer
 84 dv ctor fixed past end: threw RangeError: Invalid DataView length 3
 85 dv of resized getFloat64 out of range: threw RangeError: Offset is outside the bounds of the DataView

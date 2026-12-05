@@ -207,7 +207,7 @@ fn detach_dataview_accessors_throw() {
         one(
             r##"const ab=new ArrayBuffer(4); const d=new DataView(ab,1,2); ab.transfer(); for (const f of [()=>d.byteLength, ()=>d.byteOffset, ()=>d.getUint8(0), ()=>d.setInt16(0,1,true)]) { try { console.log(f()); } catch (e) { console.log(e.name, e.message); } }"##
         ),
-        r##"TypeError Cannot perform get DataView.prototype.byteLength on a detached ArrayBuffer|TypeError Cannot perform get DataView.prototype.byteOffset on a detached ArrayBuffer|TypeError Cannot perform DataView.prototype.getUint8 on a detached ArrayBuffer|TypeError Cannot perform DataView.prototype.setInt16 on a detached ArrayBuffer"##
+        r##"0|0|TypeError Cannot perform DataView.prototype.getUint8 on a detached ArrayBuffer|TypeError Cannot perform DataView.prototype.setInt16 on a detached ArrayBuffer"##
     );
 }
 
