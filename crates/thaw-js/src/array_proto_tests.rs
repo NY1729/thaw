@@ -228,3 +228,19 @@ fn string_search_methods_honour_regexp_symbol_overrides() {
     );
     assert_eq!(one("console.log('o\\u0308'.localeCompare('\\u00f6'));"), "0");
 }
+
+#[test]
+fn huge_array_like_lengths_and_string_object_receivers() {
+    assert_eq!(
+        one("var a = { 9007199254740989: 'x', 9007199254740990: 'y', length: 2 ** 53 + 2 }; console.log(JSON.stringify(Array.prototype.slice.call(a, 9007199254740989)));"),
+        "[\"x\",\"y\"]"
+    );
+    assert_eq!(
+        one("var p = new Proxy([], { get(t, k) { return k === 'length' ? 2 ** 32 : t[k]; } }); try { Array.prototype.splice.call(p, 0); } catch (e) { console.log(e.constructor.name); }"),
+        "RangeError"
+    );
+    assert_eq!(
+        one("var s = new String('Leo'); var re = /./g; Object.defineProperty(re, Symbol.replace, { value(O) { return O === s; } }); console.log(s.replaceAll(re, 'x'));"),
+        "true"
+    );
+}

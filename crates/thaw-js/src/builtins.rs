@@ -3358,7 +3358,7 @@ impl Interp {
         self.set_native(&ap, "reverse", |it, this, _| {
             it.array_this(this, "reverse")?;
             if !is_dense_array_receiver(this)
-                && !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Proxy(_)) || crate::array_has_sparse_tail(o))
+                && !matches!(this, Value::Object(o) if crate::array_has_sparse_tail(o))
             {
                 return generic_array_reverse_splice(it, this, &[], false);
             }
@@ -3379,7 +3379,7 @@ impl Interp {
         self.set_native(&ap, "splice", |it, this, args| {
             it.array_this(this, "splice")?;
             if !is_dense_array_receiver(this)
-                && !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Proxy(_)) || crate::array_has_sparse_tail(o))
+                && !matches!(this, Value::Object(o) if crate::array_has_sparse_tail(o))
             {
                 return generic_array_reverse_splice(it, this, args, true);
             }
@@ -3555,7 +3555,7 @@ impl Interp {
             let len = if n.is_nan() {
                 0
             } else {
-                n.trunc().clamp(0.0, 9e15) as usize
+                n.trunc().clamp(0.0, 9007199254740991.0) as usize
             };
             let (from, to) = it.range(args, len)?;
             if to.saturating_sub(from) >= MAX_DENSE_ARRAY_LEN {
@@ -5329,6 +5329,10 @@ fn generic_array_reverse_splice(
         return it.throw_error("TypeError", "Invalid array length");
     }
     let removed = it.array_species_create(&o, delete_count as usize)?;
+    // `new Array(n)` for the default constructor: n must be a uint32
+    if removed.is_none() && delete_count > 4294967295.0 {
+        return it.throw_error("RangeError", "Invalid array length");
+    }
     let mut plain = Vec::new();
     let mut k = 0.0;
     while k < delete_count {

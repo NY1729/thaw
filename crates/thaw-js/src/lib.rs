@@ -2461,7 +2461,12 @@ impl Interp {
     ) {
         let v = self.native(f);
         if let Value::Object(fo) = &v {
-            if Rc::ptr_eq(target, &self.object_proto) {
+            // the String methods that dispatch to a `Symbol.*` method pass the receiver object itself (a String
+            // object stays an object there; ToString runs afterwards)
+            if Rc::ptr_eq(target, &self.object_proto)
+                || (Rc::ptr_eq(target, &self.string_proto)
+                    && matches!(name, "replace" | "replaceAll" | "match" | "search" | "split"))
+            {
                 fo.raw_this.set(true);
             }
         }
