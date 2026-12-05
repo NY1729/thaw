@@ -1258,10 +1258,15 @@ pub(crate) enum Value {
 pub(crate) struct BytesRef {
     record: *const u8,
     _root: thaw_arena::ArenaRoot,
+    /// The element kind (`TypedKind` code) of a native typed array crossing to thaw-js, 0 for the byte kinds. Such a
+    /// value only exists to be written as a graph node (aliasing the store); it never lives in `any` data.
+    typed: u8,
 }
 
 unsafe extern "C" {
     fn thaw_bytes_clone_kind(buffer: *const u8) -> *mut u8;
+    fn thaw_typed_slice(buffer: *const u8, start: f64, end: f64, kind: f64) -> *mut u8;
+    fn thaw_typed_alloc(n: f64, kind: f64) -> *mut u8;
     fn thaw_bytes_alloc(size: f64) -> *mut u8;
     fn thaw_arraybuffer_alloc(size: f64) -> *mut u8;
     fn thaw_bytes_as_u8(buffer: *mut u8) -> *mut u8;
@@ -1281,6 +1286,121 @@ unsafe extern "C" {
 }
 
 impl BytesRef {
+    /// The inspector node of a native typed array (`Int32Array(3) [ 1, 2, 3 ]`), read from its element kind.
+    fn typed_node(&self) -> crate::inspect::Node {
+        let name = self.typed_name();
+        let items = (0..self.len())
+            .filter_map(|index| self.typed_elem(index))
+            .map(|elem| match elem {
+                Ok(n) => crate::inspect::Node::Number(n),
+                Err(digits) => crate::inspect::Node::BigInt(digits),
+            })
+            .collect();
+        crate::inspect::Node::Typed {
+            name: name.into(),
+            items,
+            extra: Vec::new(),
+        }
+    }
+
+    /// The class name of a native typed array (`Int32Array`).
+    fn typed_name(&self) -> &'static str {
+        match self.typed {
+            1 => "Int8Array",
+            2 => "Uint8ClampedArray",
+            3 => "Int16Array",
+            4 => "Uint16Array",
+            5 => "Int32Array",
+            6 => "Uint32Array",
+            7 => "Float32Array",
+            8 => "Float64Array",
+            9 => "BigInt64Array",
+            10 => "BigUint64Array",
+            _ => "Float16Array",
+        }
+    }
+
+    /// Element width in bytes (1 for the byte kinds).
+    fn width(&self) -> usize {
+        match self.typed {
+            0..=2 => 1,
+            3 | 4 | 11 => 2,
+            5..=7 => 4,
+            _ => 8,
+        }
+    }
+
+    /// Element `index` of a native typed array (`None` out of range): a number, or `Err(decimal)` for a BigInt kind.
+    fn typed_elem(&self, index: usize) -> Option<Result<f64, String>> {
+        let data = unsafe { thaw_bytes_data(self.record) };
+        if data.is_null() || index >= self.len() {
+            return None;
+        }
+        // SAFETY: `index < len` elements of `width` bytes lie inside the view.
+        let at = unsafe { data.add(index * self.width()) };
+        unsafe {
+            Some(match self.typed {
+                1 => Ok(f64::from(at.cast::<i8>().read_unaligned())),
+                2 => Ok(f64::from(at.read_unaligned())),
+                3 => Ok(f64::from(at.cast::<i16>().read_unaligned())),
+                4 => Ok(f64::from(at.cast::<u16>().read_unaligned())),
+                5 => Ok(f64::from(at.cast::<i32>().read_unaligned())),
+                6 => Ok(f64::from(at.cast::<u32>().read_unaligned())),
+                7 => Ok(f64::from(at.cast::<f32>().read_unaligned())),
+                8 => Ok(at.cast::<f64>().read_unaligned()),
+                9 => Err(at.cast::<i64>().read_unaligned().to_string()),
+                10 => Err(at.cast::<u64>().read_unaligned().to_string()),
+                _ => Ok(half_bits_to_f64(at.cast::<u16>().read_unaligned())),
+            })
+        }
+    }
+
+    /// `typed[index] = bigint` for the BigInt64/BigUint64 kinds (wrapped to 64 bits).
+    fn typed_store_big(&self, index: usize, value: i128) {
+        let data = unsafe { thaw_bytes_data(self.record) };
+        if data.is_null() || index >= self.len() || !matches!(self.typed, 9 | 10) {
+            return;
+        }
+        // SAFETY: `index < len` 8-byte elements lie inside the view.
+        unsafe {
+            data.add(index * 8)
+                .cast::<u64>()
+                .write_unaligned(value as u64)
+        };
+    }
+
+    /// `typed[index] = number` with the element conversion (out of range ignored; BigInt kinds and Float16 not written).
+    fn typed_store(&self, index: usize, number: f64) {
+        let data = unsafe { thaw_bytes_data(self.record) };
+        if data.is_null() || index >= self.len() {
+            return;
+        }
+        let wrap = |bits: i32| {
+            if number.is_finite() {
+                number.trunc().rem_euclid(2f64.powi(bits)) as u64
+            } else {
+                0
+            }
+        };
+        // SAFETY: `index < len` elements of `width` bytes lie inside the view.
+        let at = unsafe { data.add(index * self.width()) };
+        unsafe {
+            match self.typed {
+                1 => at.write_unaligned(wrap(8) as u8),
+                2 => at.write_unaligned(if number.is_nan() {
+                    0
+                } else {
+                    number.clamp(0.0, 255.0).round_ties_even() as u8
+                }),
+                3 | 4 => at.cast::<u16>().write_unaligned(wrap(16) as u16),
+                5 | 6 => at.cast::<u32>().write_unaligned(wrap(32) as u32),
+                7 => at.cast::<f32>().write_unaligned(number as f32),
+                8 => at.cast::<f64>().write_unaligned(number),
+                _ => {}
+            }
+        }
+    }
+
     fn len(&self) -> usize {
         unsafe { thaw_bytes_console_info(self.record, 1.0) as usize }
     }
@@ -1290,7 +1410,10 @@ impl BytesRef {
     }
     #[allow(clippy::mut_from_ref)]
     fn bytes(&self) -> &mut [u8] {
-        let (data, len) = (unsafe { thaw_bytes_data(self.record) }, self.len());
+        let (data, len) = (
+            unsafe { thaw_bytes_data(self.record) },
+            self.len() * self.width(),
+        );
         if data.is_null() {
             &mut []
         } else {
@@ -1348,11 +1471,16 @@ fn write_bytes_node(bytes: &Rc<BytesRef>, out: &mut Vec<u8>) {
         }
     };
     let pin = pin_bytes(bytes);
+    // A native typed array is `k` 16 + its element kind, with `l` counting elements.
+    let kind = if bytes.typed != 0 {
+        16 + bytes.typed
+    } else {
+        bytes.kind()
+    };
     out.extend_from_slice(
         format!(
-            "{{\"x\":{{\"p\":{},\"sl\":{store_len},\"o\":{offset},\"l\":{length},\"k\":{},\"pin\":{pin},\"u\":{}}}}}",
+            "{{\"x\":{{\"p\":{},\"sl\":{store_len},\"o\":{offset},\"l\":{length},\"k\":{kind},\"pin\":{pin},\"u\":{}}}}}",
             store as usize,
-            bytes.kind(),
             thaw_bytes_unpin as extern "C" fn(u64) as usize
         )
         .as_bytes(),
@@ -1398,6 +1526,7 @@ fn native_bytes_of_kind(bytes: &[u8], kind: Option<&str>) -> Option<Value> {
     Some(Value::Bytes(Rc::new(BytesRef {
         record,
         _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed: 0,
     })))
 }
 
@@ -1420,6 +1549,7 @@ fn external_bytes_value(node: &indexmap::IndexMap<Vec<u8>, Value>) -> Option<Val
     let release: extern "C" fn(u64) = unsafe { std::mem::transmute(release) };
     let record =
         unsafe { thaw_bytes_from_external(ptr as *mut u8, store_len, offset, len, kind, pin) };
+    let typed = kind.saturating_sub(16);
     if record.is_null() {
         release(pin);
         return None;
@@ -1429,19 +1559,78 @@ fn external_bytes_value(node: &indexmap::IndexMap<Vec<u8>, Value>) -> Option<Val
     Some(Value::Bytes(Rc::new(BytesRef {
         record,
         _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed,
     })))
 }
 
 /// A copy of a `Bytes` value with its own store and the same kind (`structuredClone`).
 pub(crate) fn clone_bytes_value(bytes: &BytesRef) -> Value {
-    let record = unsafe { thaw_bytes_clone_kind(bytes.record) };
+    let record = if bytes.typed != 0 {
+        unsafe { thaw_typed_slice(bytes.record, 0.0, f64::INFINITY, f64::from(bytes.typed)) }
+    } else {
+        unsafe { thaw_bytes_clone_kind(bytes.record) }
+    };
     if record.is_null() {
         return Value::Null;
     }
     Value::Bytes(Rc::new(BytesRef {
         record,
         _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed: bytes.typed,
     }))
+}
+
+/// The `TypedKind` code of a typed array class name (`Float16Array` is not copied here: no half-float encoder).
+fn typed_code_of_name(name: &str) -> Option<u8> {
+    Some(match name {
+        "Int8Array" => 1,
+        "Uint8ClampedArray" => 2,
+        "Int16Array" => 3,
+        "Uint16Array" => 4,
+        "Int32Array" => 5,
+        "Uint32Array" => 6,
+        "Float32Array" => 7,
+        "Float64Array" => 8,
+        "BigInt64Array" => 9,
+        "BigUint64Array" => 10,
+        _ => return None,
+    })
+}
+
+/// Whether a host typed-array probe (`{"n":name,"v":[..]}`) describes a plain-buffer array of a copyable kind.
+pub(crate) fn typed_probe_is_copyable(probe: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(probe).is_ok_and(|json| {
+        json.get("sab").is_none()
+            && json
+                .get("n")
+                .and_then(|n| n.as_str())
+                .and_then(typed_code_of_name)
+                .is_some()
+    })
+}
+
+/// A native typed array holding a copy of the elements of a host typed-array probe.
+pub(crate) fn typed_value_from_probe(probe: &str) -> Option<Value> {
+    let json = serde_json::from_str::<serde_json::Value>(probe).ok()?;
+    let code = typed_code_of_name(json.get("n")?.as_str()?)?;
+    let items = json.get("v")?.as_array()?;
+    let record = unsafe { thaw_typed_alloc(items.len() as f64, f64::from(code)) };
+    if record.is_null() {
+        return None;
+    }
+    let bytes = BytesRef {
+        record,
+        _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed: code,
+    };
+    for (index, item) in items.iter().enumerate() {
+        let text = item.as_str()?;
+        match text.strip_suffix('n') {
+            Some(digits) => bytes.typed_store_big(index, digits.parse::<i128>().ok()?),
+            None => bytes.typed_store(index, text.parse::<f64>().ok()?),
+        }
+    }
+    Some(Value::Bytes(Rc::new(bytes)))
 }
 
 /// A fresh `Json` box aliasing the native byte view `record`.
@@ -1453,7 +1642,32 @@ pub extern "C" fn thaw_json_from_bytes(record: *const u8) -> *mut Value {
     leak(Value::Bytes(Rc::new(BytesRef {
         record,
         _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed: 0,
     })))
+}
+
+/// A fresh `Json` box aliasing the native typed array `record` of element kind `kind` (`TypedKind` code), which crosses
+/// to thaw-js as a typed array over the same store.
+#[no_mangle]
+pub extern "C" fn thaw_json_from_typed(record: *const u8, kind: f64) -> *mut Value {
+    if record.is_null() {
+        return leak(Value::Null);
+    }
+    leak(Value::Bytes(Rc::new(BytesRef {
+        record,
+        _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed: kind as u8,
+    })))
+}
+
+/// The native typed array record behind a `Bytes` value of element kind `kind`, null for every other value (a thaw-js
+/// typed array that crossed by alias, or a native one that went out and came back).
+#[no_mangle]
+pub extern "C" fn thaw_json_as_typed(value: *const Value, kind: f64) -> *const u8 {
+    match unsafe { value.as_ref() } {
+        Some(Value::Bytes(bytes)) if bytes.typed == kind as u8 => bytes.record,
+        _ => std::ptr::null(),
+    }
 }
 
 /// The native view record behind a `Bytes` value, null for every other value.
@@ -1497,6 +1711,44 @@ fn bytes_stringify_form(value: &Value) -> Option<Value> {
 }
 
 fn bytes_to_json_text(bytes: &BytesRef, out: &mut Vec<u8>) {
+    // A native typed array stringifies as an object of its elements (`{"0":1,"1":2}`); a non-finite one is `null`.
+    if bytes.typed != 0 {
+        out.push(b'{');
+        if let crate::inspect::Node::Typed { items, .. } = bytes.typed_node() {
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(format!("\"{index}\":").as_bytes());
+                match item {
+                    crate::inspect::Node::Number(value)
+                        if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e15 =>
+                    {
+                        out.extend_from_slice(format!("{}", *value as i64).as_bytes());
+                    }
+                    crate::inspect::Node::Number(value) => {
+                        match serde_json::Number::from_f64(*value) {
+                            Some(number) => {
+                                let text = number.to_string();
+                                // JS writes a positive exponent as `e+21`.
+                                let text = match text.split_once('e') {
+                                    Some((mantissa, exponent)) if !exponent.starts_with('-') => {
+                                        format!("{mantissa}e+{exponent}")
+                                    }
+                                    _ => text,
+                                };
+                                out.extend_from_slice(text.as_bytes());
+                            }
+                            None => out.extend_from_slice(b"null"),
+                        }
+                    }
+                    other => out.extend_from_slice(format!("{other:?}").as_bytes()),
+                }
+            }
+        }
+        out.push(b'}');
+        return;
+    }
     let data = bytes.bytes();
     let list = |out: &mut Vec<u8>| {
         out.push(b'[');
@@ -6394,6 +6646,14 @@ fn host_inspect_node(lease: &Rc<HostLease>, stack: &mut Vec<usize>) -> crate::in
             .map(|time| unsafe { thaw_date_to_iso_string(time) });
         return Node::Date(text.filter(|text| !text.is_null()).map(to_str));
     }
+    // A host SharedArrayBuffer prints its contents (`SharedArrayBuffer { [Uint8Contents]: <00 00>, ... }`).
+    if host_query(lease, 32).as_deref() == Some("[object SharedArrayBuffer]") {
+        if let Some(contents) =
+            host_query(lease, 31).and_then(|json| serde_json::from_str::<Vec<u8>>(&json).ok())
+        {
+            return Node::Raw(crate::inspect::format_shared_array_buffer(&contents, 0));
+        }
+    }
     // A host typed array nested in a value prints `Uint8Array(2) [ 0, 0 ]`.
     if let Some(node) = host_query(lease, 27).and_then(|probe| typed_probe_node(&probe)) {
         return node;
@@ -6599,6 +6859,9 @@ fn inspect_node(value: &Value, stack: &mut Vec<usize>) -> crate::inspect::Node {
         return host_inspect_node(lease, stack);
     }
     if let Value::Bytes(bytes) = value {
+        if bytes.typed != 0 {
+            return bytes.typed_node();
+        }
         let data = bytes.bytes().to_vec();
         return match bytes.kind() {
             0 => Node::Buffer(data),
@@ -7227,6 +7490,12 @@ pub extern "C" fn thaw_console_typed_or(
 fn typed_probe_node(probe: &str) -> Option<crate::inspect::Node> {
     let json = serde_json::from_str::<serde_json::Value>(probe).ok()?;
     let name = json.get("n")?.as_str()?.to_string();
+    if name == "SharedArrayBuffer" {
+        let bytes = serde_json::from_value::<Vec<u8>>(json.get("b")?.clone()).ok()?;
+        return Some(crate::inspect::Node::Raw(
+            crate::inspect::format_shared_array_buffer(&bytes, 0),
+        ));
+    }
     if name == "Buffer" {
         let bytes = json
             .get("v")?
@@ -8014,7 +8283,9 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
     if let Value::Bytes(bytes) = value {
         match key.as_slice() {
             b"byteLength" => {
-                return track_typed_decode_child(leak(number_value(bytes.len() as f64)))
+                return track_typed_decode_child(leak(number_value(
+                    (bytes.len() * bytes.width()) as f64,
+                )))
             }
             // ArrayBuffer members of a native store (fixed length, never growable here).
             b"resizable" if bytes.kind() == 1 => {
@@ -8242,6 +8513,12 @@ pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_c
         // numeric-string key (`{"0": "one", ...}`, a real pattern this
         // same function already serves) falls through to the plain key
         // lookup below untouched.
+        Value::Bytes(bytes) if valid_index && bytes.typed != 0 => {
+            bytes.typed_elem(index as usize).map(|elem| match elem {
+                Ok(n) => number_value(n),
+                Err(digits) => Value::BigInt(digits),
+            })
+        }
         Value::Bytes(bytes) if valid_index => bytes
             .bytes()
             .get(index as usize)
@@ -8339,6 +8616,10 @@ pub unsafe extern "C" fn thaw_json_index_set(
 fn json_buffer_index_store(container: &Value, index: f64, value: &Value) {
     if let Value::Bytes(bytes) = container {
         let number = json_to_number(value);
+        if bytes.typed != 0 {
+            bytes.typed_store(index as usize, number);
+            return;
+        }
         let byte = if number.is_finite() {
             number.trunc().rem_euclid(256.0) as u8
         } else {
@@ -8975,6 +9256,7 @@ fn json_object_tag(value: &Value) -> String {
         Value::Host(lease) => {
             return host_query(lease, 32).unwrap_or_else(|| "[object Object]".into());
         }
+        Value::Bytes(bytes) if bytes.typed != 0 => bytes.typed_name(),
         Value::Bytes(bytes) => match bytes.kind() {
             1 => "ArrayBuffer",
             2 => "DataView",
@@ -12145,6 +12427,17 @@ fn json_array_or_buffer_data(value: &Value) -> Option<std::borrow::Cow<'_, [Valu
     }
     if let Value::Bytes(bytes) = value {
         // A copy: only the length-and-read callers use this, writes go through the view.
+        if bytes.typed != 0 {
+            return Some(Cow::Owned(
+                (0..bytes.len())
+                    .filter_map(|index| bytes.typed_elem(index))
+                    .map(|elem| match elem {
+                        Ok(n) => number_value(n),
+                        Err(digits) => Value::BigInt(digits),
+                    })
+                    .collect(),
+            ));
+        }
         return Some(Cow::Owned(
             bytes
                 .bytes()
@@ -18243,6 +18536,7 @@ mod bytes_pin_tests {
         let bytes = Rc::new(BytesRef {
             record: 0x1000 as *const u8,
             _root: thaw_arena::ArenaRoot::new(0x1000),
+            typed: 0,
         });
         let first = pin_bytes(&bytes);
         let second = pin_bytes(&bytes);
@@ -18260,5 +18554,18 @@ mod bytes_pin_tests {
         thaw_bytes_unpin(second);
         assert_eq!(thaw_bytes_pin_count(), before);
         assert_eq!(Rc::strong_count(&bytes), 1);
+    }
+}
+
+/// IEEE half precision bits as a number.
+fn half_bits_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 31);
+    let mantissa = f64::from(bits & 1023);
+    sign * match exponent {
+        0 => mantissa * 2f64.powi(-24),
+        31 if mantissa == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        _ => (1.0 + mantissa / 1024.0) * 2f64.powi(exponent - 15),
     }
 }

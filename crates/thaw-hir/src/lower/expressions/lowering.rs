@@ -2175,7 +2175,11 @@ impl<'a> FnLowerer<'a> {
                                 // instanceof_json_sentinel` entry, since
                                 // that helper's single-key check doesn't
                                 // fit this two-field shape.
-                                if matches!(class.sym.as_ref(), "Uint8Array" | "ArrayBuffer" | "DataView") {
+                                if matches!(
+                                    class.sym.as_ref(),
+                                    "Uint8Array" | "ArrayBuffer" | "SharedArrayBuffer" | "DataView"
+                                ) || TypedKind::from_class(class.sym.as_ref()).is_some()
+                                {
                                     // A real Buffer/Uint8Array crossing
                                     // into `any` via a *statically*-typed
                                     // (`HirType::Bytes`) source is caught
@@ -2963,6 +2967,30 @@ impl<'a> FnLowerer<'a> {
                     self.scope.insert(rhs_name.clone(), rhs_type.clone());
                     bindings.push((rhs_name.clone(), rhs_type, rhs));
                     rhs = HirExpr::Var(rhs_name);
+                }
+                // A bigint array element read is `bigint | undefined`; against an arithmetic operator `undefined`
+                // is a TypeError, so the present value is used directly.
+                if matches!(
+                    bin.op,
+                    BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::Mod
+                        | BinaryOp::Exp
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::LShift
+                        | BinaryOp::RShift
+                ) {
+                    let optional_bigint = HirType::Optional(Box::new(HirType::BigInt));
+                    if self.infer_expr_type(&lhs)? == optional_bigint {
+                        lhs = self.coerce_primitive_to_number(lhs)?;
+                    }
+                    if self.infer_expr_type(&rhs)? == optional_bigint {
+                        rhs = self.coerce_primitive_to_number(rhs)?;
+                    }
                 }
                 if let Some(result) = self.lower_bigint_arithmetic(&lhs, &rhs, bin.op)? {
                     return self.wrap_call_argument_bindings(result, &bindings);
