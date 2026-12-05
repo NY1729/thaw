@@ -3568,6 +3568,7 @@ impl Interp {
                                 })
                         }
                     }
+                    Kind::Symbol { .. } => Fast::Symbol,
                     Kind::Typed(t) => match key {
                         "length" => Fast::Hit(Value::Number(t.cur_len() as f64)),
                         "byteLength" => {
@@ -3629,10 +3630,32 @@ impl Interp {
                         }
                     }
                     Fast::Chain => {}
+                    Fast::Symbol => {
+                        let sym = self.lookup(&self.global.clone(), "Symbol");
+                        if let Some(sym) = sym {
+                            if let Value::Object(p) = self.get(&sym, "prototype")? {
+                                holder = p;
+                                return self.get_from(&holder, key, target);
+                            }
+                        }
+                    }
                 }
                 o
             }
         };
+        match read_in_chain(start, key) {
+            None => Ok(Value::Undefined),
+            Some(Read::Data(v)) => Ok(v),
+            Some(Read::Getter(g)) => self.call(&g, target, &[]),
+            Some(Read::NoGetter) => Ok(Value::Undefined),
+            Some(Read::Proxy(p)) => {
+                Ok(self.proxy_get(&p, key, target)?.unwrap_or(Value::Undefined))
+            }
+        }
+    }
+
+    /// `[[Get]]` of `key` starting at `start` with `target` as the receiver.
+    fn get_from(&mut self, start: &Obj, key: &str, target: &Value) -> R<Value> {
         match read_in_chain(start, key) {
             None => Ok(Value::Undefined),
             Some(Read::Data(v)) => Ok(v),
@@ -3717,9 +3740,37 @@ impl Interp {
                     ),
                 );
             }
+            // OrdinarySet from the primitive's prototype: a setter or a Proxy on the chain answers, with the primitive as receiver
+            let own_str_key = matches!(target, Value::Str(s) if key == "length" || array_index(key).is_some_and(|i| i < s.len16()));
+            if !own_str_key {
+                let holder = match target {
+                    Value::Str(_) => Some(self.string_proto.clone()),
+                    Value::Number(_) => Some(self.number_proto.clone()),
+                    Value::Bool(_) => Some(self.bool_proto.clone()),
+                    Value::BigInt(_) => self.rt.bigint_proto.clone(),
+                    _ => None,
+                };
+                if let Some(h) = holder {
+                    let intr = reflect::intrinsics(self);
+                    if reflect::set(self, &h, key, value, target, &intr)? {
+                        return Ok(());
+                    }
+                    return self.refuse_primitive_write(strict, target, key);
+                }
+            }
             return self.refuse_primitive_write(strict, target, key);
         };
         if is_symbol_object(target) {
+            // OrdinarySet from this realm's Symbol.prototype, with the symbol as receiver
+            let global = self.global.clone();
+            if let Some(sym) = self.lookup(&global, "Symbol") {
+                if let Value::Object(h) = self.get(&sym, "prototype")? {
+                    let intr = reflect::intrinsics(self);
+                    if reflect::set(self, &h, key, value, target, &intr)? {
+                        return Ok(());
+                    }
+                }
+            }
             return self.refuse_primitive_write(strict, target, key);
         }
         if self.proxy_set(o, key, &value, target, strict)? {
@@ -4557,8 +4608,17 @@ impl Interp {
         }
     }
 
-    /// A sloppy function's `this` when none is given: the realm's global object (not a context's sandbox, as in Node).
+    /// A sloppy function's `this` when none is given: the realm's global object (a context's sandbox only when marked, see below).
     pub(crate) fn sloppy_this_global(&self) -> Value {
+        // ponytail: a sandbox carrying the hidden `@@thisglobal` mark (the test262 harness's `realm.global`) stands for the
+        // realm's global object; a plain `vm.createContext` sandbox does not, as in Node
+        if self.is_vm {
+            if let Some(sb) = vm::sandbox_of(&self.global_object) {
+                if find_own(&sb, "@@thisglobal").is_some() {
+                    return Value::Object(sb);
+                }
+            }
+        }
         Value::Object(self.global_object.clone())
     }
 
@@ -8216,6 +8276,8 @@ enum Fast {
     Hit(Value),
     Global,
     Proxy,
+    /// A symbol: its properties come from the running realm's `Symbol.prototype` (ToObject of a primitive).
+    Symbol,
     Chain,
 }
 
