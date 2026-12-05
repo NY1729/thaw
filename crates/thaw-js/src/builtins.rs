@@ -958,6 +958,12 @@ fn regex_shape(src: &str) -> (usize, usize) {
 impl Interp {
     /// Compile through the realm's cache; the caller stores the result in a RegExp object.
     pub(crate) fn compile_regex(&mut self, source: &str, flags: &str) -> R<Rc<regress::Regex>> {
+        if !thaw_parser::early::valid_regex_flags(flags) {
+            return self.throw_error(
+                "SyntaxError",
+                &format!("Invalid flags supplied to RegExp constructor '{flags}'"),
+            );
+        }
         let engine_flags: String = flags.chars().filter(|c| "imsuv".contains(*c)).collect();
         let key = (source.to_string(), engine_flags.clone());
         match self.regex_cache.get(&key) {

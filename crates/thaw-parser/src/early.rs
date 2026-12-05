@@ -8,7 +8,7 @@ use swc_ecma_visit::{Visit, VisitWith};
 
 /// The first early error in `module`, as `(span, message)`.
 pub fn first_error(module: &Module, script: bool) -> Option<(Span, String)> {
-    analyze(module, script).error
+    analyze_in(module, script, true).error
 }
 
 /// What one walk over a module finds: the first early error, and the two facts the eval entry also needs.
@@ -22,8 +22,16 @@ pub struct Analysis {
 
 /// The early-error pass, `super()` and `import.meta` detection in a single walk (each separate walk costs a
 /// fraction of the parse time).
-pub fn analyze(module: &Module, script: bool) -> Analysis {
+pub fn analyze(module: &Module, script: bool, check_private: bool) -> Analysis {
+    analyze_in(module, script, check_private)
+}
+
+fn analyze_in(module: &Module, script: bool, check_private: bool) -> Analysis {
     let mut v = Early {
+        check_private,
+        ctor_super_depth: None,
+        derived: Vec::new(),
+        private_scopes: Vec::new(),
         err: None,
         bodies: Default::default(),
         depth: 0,
@@ -63,6 +71,14 @@ struct Early {
     import_meta: bool,
     /// the code being walked is strict (a module, a class body, or under a `"use strict"` directive)
     strict: bool,
+    /// check that every `#name` reference is declared by an enclosing class
+    check_private: bool,
+    /// `depth` of the body of the derived-class constructor being walked (where `super()` is allowed)
+    ctor_super_depth: Option<usize>,
+    /// whether each enclosing class has a heritage
+    derived: Vec<bool>,
+    /// the private names each enclosing class declares, innermost last
+    private_scopes: Vec<std::collections::HashSet<String>>,
 }
 
 /// Whether a directive prologue holds `"use strict"` (written without escapes).
@@ -96,6 +112,128 @@ const STRICT_RESERVED: &[&str] = &[
 ];
 
 impl Early {
+    fn private_reference(&mut self, n: &PrivateName) {
+        if self.check_private && !self.private_scopes.iter().any(|s| s.contains(&*n.name)) {
+            self.fail(
+                n.span,
+                "Private field must be declared in an enclosing class",
+            );
+        }
+    }
+
+    /// The private names `c` declares; a duplicate (other than a getter with a setter of the same staticness) is an
+    /// early error.
+    fn declared_privates(&mut self, c: &Class) -> std::collections::HashSet<String> {
+        // name -> (getter, setter, other) with the staticness of the first declaration
+        let mut seen: std::collections::HashMap<String, (bool, bool, bool, bool)> =
+            Default::default();
+        let mut add =
+            |me: &mut Early, n: &PrivateName, kind: Option<MethodKind>, is_static: bool| {
+                let name = n.name.to_string();
+                if name == "constructor" {
+                    me.fail(
+                        n.span,
+                        "Classes may not have a private field named '#constructor'",
+                    );
+                }
+                let e = seen.entry(name).or_insert((false, false, false, is_static));
+                let (g, s, o) = (e.0, e.1, e.2);
+                let dup = match kind {
+                    Some(MethodKind::Getter) => g || o || (s && e.3 != is_static),
+                    Some(MethodKind::Setter) => s || o || (g && e.3 != is_static),
+                    _ => g || s || o,
+                };
+                if dup {
+                    me.fail(n.span, "Identifier has already been declared");
+                }
+                match kind {
+                    Some(MethodKind::Getter) => e.0 = true,
+                    Some(MethodKind::Setter) => e.1 = true,
+                    _ => e.2 = true,
+                }
+            };
+        for m in &c.body {
+            match m {
+                ClassMember::PrivateMethod(p) => add(self, &p.key, Some(p.kind), p.is_static),
+                ClassMember::PrivateProp(p) => add(self, &p.key, None, p.is_static),
+                _ => {}
+            }
+        }
+        seen.into_keys().collect()
+    }
+
+    /// Class element early errors: `static prototype`, a `constructor` that is not a plain method, `super()` outside
+    /// a derived constructor.
+    fn class_checks(&mut self, c: &Class) {
+        let key_is = |k: &PropName, name: &str| match k {
+            PropName::Ident(i) => &*i.sym == name,
+            PropName::Str(s) => s.value.as_str() == Some(name),
+            _ => false,
+        };
+        for m in &c.body {
+            match m {
+                ClassMember::Method(cm) => {
+                    if cm.is_static && key_is(&cm.key, "prototype") {
+                        self.fail(
+                            cm.span,
+                            "Classes may not have a static property named 'prototype'",
+                        );
+                    }
+                    if !cm.is_static
+                        && key_is(&cm.key, "constructor")
+                        && (cm.kind != MethodKind::Method
+                            || cm.function.is_generator
+                            || cm.function.is_async)
+                    {
+                        self.fail(
+                            cm.span,
+                            "Class constructor may not be an accessor, generator or async",
+                        );
+                    }
+                    if !(key_is(&cm.key, "constructor") && !cm.is_static) {
+                        if let Some(b) = &cm.function.body {
+                            if contains_super_call(b)
+                                || cm
+                                    .function
+                                    .params
+                                    .iter()
+                                    .any(|p| contains_super_call(&p.pat))
+                            {
+                                self.fail(cm.span, "'super' keyword unexpected here");
+                            }
+                        }
+                    }
+                }
+                ClassMember::PrivateMethod(pm) => {
+                    if let Some(b) = &pm.function.body {
+                        if contains_super_call(b) {
+                            self.fail(pm.span, "'super' keyword unexpected here");
+                        }
+                    }
+                }
+                ClassMember::ClassProp(p) => {
+                    if (p.is_static && key_is(&p.key, "prototype")) || key_is(&p.key, "constructor")
+                    {
+                        self.fail(
+                            p.span,
+                            "Classes may not have a field named 'prototype' or 'constructor'",
+                        );
+                    }
+                }
+                ClassMember::Constructor(k) => {
+                    if c.super_class.is_none() {
+                        if let Some(b) = &k.body {
+                            if contains_super_call(b) {
+                                self.fail(k.span, "'super' keyword unexpected here");
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Strict-mode restrictions on a binding name (`eval`, `arguments`).
     fn strict_binding(&mut self, span: Span, name: &str) {
         if self.strict && (name == "eval" || name == "arguments") {
@@ -162,6 +300,28 @@ fn contains_super_call<N: VisitWith<SuperFind>>(n: &N) -> bool {
     f.0
 }
 
+/// `return`, `await` or `yield` in a class static block, outside nested functions and arrows.
+struct StaticScan(bool);
+impl Visit for StaticScan {
+    fn visit_return_stmt(&mut self, _: &ReturnStmt) {
+        self.0 = true;
+    }
+    fn visit_ident(&mut self, i: &Ident) {
+        if matches!(&*i.sym, "await" | "yield") {
+            self.0 = true;
+        }
+    }
+    fn visit_await_expr(&mut self, _: &AwaitExpr) {
+        self.0 = true;
+    }
+    fn visit_yield_expr(&mut self, _: &YieldExpr) {
+        self.0 = true;
+    }
+    fn visit_function(&mut self, _: &Function) {}
+    fn visit_class(&mut self, _: &Class) {}
+    fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+}
+
 struct SuperFind(bool);
 impl Visit for SuperFind {
     fn visit_call_expr(&mut self, c: &CallExpr) {
@@ -198,7 +358,62 @@ impl Early {
     }
 }
 
+/// Whether `flags` is a valid RegularExpressionFlags text: only `dgimsuvy`, each at most once, and not `u` with `v`.
+pub fn valid_regex_flags(flags: &str) -> bool {
+    let mut seen = 0u16;
+    for c in flags.chars() {
+        let Some(bit) = "dgimsuvy".find(c) else {
+            return false;
+        };
+        if seen & (1 << bit) != 0 {
+            return false;
+        }
+        seen |= 1 << bit;
+    }
+    !(flags.contains('u') && flags.contains('v'))
+}
+
+thread_local! {
+    /// Regex literals already checked on this thread (the same text is parsed again for every realm and eval).
+    static CHECKED_REGEX: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default();
+}
+
+impl Early {
+    fn visit_constructor_inner(&mut self, c: &Constructor) {
+        if let Some(body) = &c.body {
+            self.bodies.insert(body.span);
+            let mut names = Vec::new();
+            for p in &c.params {
+                if let ParamOrTsParamProp::Param(p) = p {
+                    pat_names(&p.pat, &mut names);
+                }
+            }
+            self.scope(body.span, &body.stmts, true, &names);
+        }
+        c.visit_children_with(self);
+    }
+}
+
 impl Visit for Early {
+    /// A regular expression literal is an early error when its flags or pattern do not parse.
+    fn visit_regex(&mut self, r: &Regex) {
+        let (exp, flags) = (r.exp.to_string(), r.flags.to_string());
+        if CHECKED_REGEX.with(|c| c.borrow().contains(&(exp.clone(), flags.clone()))) {
+            return;
+        }
+        if !valid_regex_flags(&flags) {
+            self.fail(r.span, "Invalid regular expression flags");
+            return;
+        }
+        let engine: String = flags.chars().filter(|c| "imsuv".contains(*c)).collect();
+        match regress::Regex::with_flags(&exp, engine.as_str()) {
+            Ok(_) => CHECKED_REGEX.with(|c| {
+                c.borrow_mut().insert((exp, flags));
+            }),
+            Err(e) => self.fail(r.span, &format!("Invalid regular expression: /{exp}/: {e}")),
+        }
+    }
+
     fn visit_unary_expr(&mut self, u: &UnaryExpr) {
         if u.op == UnaryOp::Delete && is_private_reference(&u.arg) {
             self.fail(u.span, "Private fields can not be deleted");
@@ -255,6 +470,14 @@ impl Visit for Early {
     }
 
     fn visit_static_block(&mut self, b: &StaticBlock) {
+        let mut scan = StaticScan(false);
+        b.body.visit_with(&mut scan);
+        if scan.0 {
+            self.fail(
+                b.span,
+                "'return', 'await' and 'yield' are not allowed in a class static block",
+            );
+        }
         if contains_super_call(&b.body) {
             self.fail(b.span, "'super' keyword unexpected here");
         }
@@ -264,17 +487,15 @@ impl Visit for Early {
     }
 
     fn visit_constructor(&mut self, c: &Constructor) {
-        if let Some(body) = &c.body {
-            self.bodies.insert(body.span);
-            let mut names = Vec::new();
-            for p in &c.params {
-                if let ParamOrTsParamProp::Param(p) = p {
-                    pat_names(&p.pat, &mut names);
-                }
-            }
-            self.scope(body.span, &body.stmts, true, &names);
-        }
-        c.visit_children_with(self);
+        let saved = self.ctor_super_depth;
+        self.ctor_super_depth = self
+            .derived
+            .last()
+            .copied()
+            .unwrap_or(false)
+            .then_some(self.depth);
+        self.visit_constructor_inner(c);
+        self.ctor_super_depth = saved;
     }
 
     fn visit_switch_stmt(&mut self, s: &SwitchStmt) {
@@ -284,8 +505,16 @@ impl Visit for Early {
     }
 
     fn visit_call_expr(&mut self, c: &CallExpr) {
-        if self.depth == 0 && matches!(c.callee, Callee::Super(_)) {
-            self.super_call = true;
+        if matches!(c.callee, Callee::Super(_)) {
+            if self.depth == 0 {
+                self.super_call = true;
+                if self.check_private {
+                    // a script or module: no enclosing function can allow it
+                    self.fail(c.span, "'super' keyword unexpected here");
+                }
+            } else if self.ctor_super_depth != Some(self.depth) {
+                self.fail(c.span, "'super' keyword unexpected here");
+            }
         }
         c.visit_children_with(self);
     }
@@ -299,9 +528,33 @@ impl Visit for Early {
     fn visit_class(&mut self, c: &Class) {
         let saved = std::mem::replace(&mut self.strict, true);
         self.depth += 1;
-        c.visit_children_with(self);
+        self.class_checks(c);
+        // the heritage sees the enclosing classes' private names, not this class's own
+        if let Some(h) = &c.super_class {
+            h.visit_with(self);
+        }
+        let declared = self.declared_privates(c);
+        self.private_scopes.push(declared);
+        self.derived.push(c.super_class.is_some());
+        c.body.visit_with(self);
+        self.derived.pop();
+        self.private_scopes.pop();
         self.depth -= 1;
         self.strict = saved;
+    }
+
+    fn visit_member_expr(&mut self, m: &MemberExpr) {
+        if let MemberProp::PrivateName(n) = &m.prop {
+            self.private_reference(n);
+        }
+        m.visit_children_with(self);
+    }
+
+    fn visit_expr(&mut self, e: &Expr) {
+        if let Expr::PrivateName(n) = e {
+            self.private_reference(n);
+        }
+        e.visit_children_with(self);
     }
 
     fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
@@ -365,6 +618,43 @@ impl Visit for Early {
             self.strict = saved;
         }
         f.visit_children_with(self);
+    }
+
+    fn visit_object_lit(&mut self, o: &ObjectLit) {
+        let protos = o
+            .props
+            .iter()
+            .filter(|p| match p {
+                PropOrSpread::Prop(p) => match &**p {
+                    Prop::KeyValue(kv) => match &kv.key {
+                        PropName::Ident(i) => &*i.sym == "__proto__",
+                        PropName::Str(s) => s.value.as_str() == Some("__proto__"),
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            })
+            .count();
+        if protos > 1 {
+            self.fail(
+                o.span,
+                "Duplicate __proto__ fields are not allowed in object literals",
+            );
+        }
+        o.visit_children_with(self);
+    }
+
+    fn visit_ident_name(&mut self, i: &IdentName) {
+        if i.sym.starts_with(['\u{200C}', '\u{200D}']) {
+            self.fail(i.span, "Invalid or unexpected token");
+        }
+    }
+
+    fn visit_private_name(&mut self, n: &PrivateName) {
+        if n.name.starts_with(['\u{200C}', '\u{200D}']) {
+            self.fail(n.span, "Invalid or unexpected token");
+        }
     }
 
     // `export { x as static }`: an export name is not a binding

@@ -5846,6 +5846,7 @@ impl Interp {
             super_prop: self.lookup(scope, "%home").is_some(),
             class_field,
             super_call: eval_super_call(scope),
+            private_names: true,
         };
         let mut module = match thaw_parser::parse_javascript_eval(src, cx) {
             Ok(m) => m,
