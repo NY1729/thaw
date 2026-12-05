@@ -2365,7 +2365,13 @@ fn storage_reference_type(ty: &TsType) -> bool {
 fn storage_parameter_type(pattern: &Pat, source: HirType) -> HirType {
     remember_storage_source(storage_key(pattern.span()), &source);
     if is_js_function_value_slot(pattern.span()) {
-        return js_reference_slot_type(source);
+        let slot = js_reference_slot_type(source);
+        // A rest parameter stays a packed array (see below).
+        return if matches!(pattern, Pat::Rest(_)) && !matches!(slot, HirType::Array(_)) {
+            HirType::Array(Box::new(HirType::Json))
+        } else {
+            slot
+        };
     }
     if matches!(pattern, Pat::Rest(_)) && has_dynamic_storage(pattern.span()) {
         return HirType::Array(Box::new(HirType::Json));
