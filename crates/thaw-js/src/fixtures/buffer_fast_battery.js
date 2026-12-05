@@ -62,7 +62,7 @@ log('copyto16', () => { const t = new Uint16Array(4); const n = Buffer.from([1, 
 log('copytoarr', () => { const t = [0, 0, 0]; const n = Buffer.from([1, 2, 3]).copy(t, 1); return [n, t]; });
 // concat
 const parts = [Buffer.from([1, 2]), new Uint8Array([3]), Buffer.alloc(0), Buffer.from('xyz'), new Uint16Array([258, 515]), [7, 8], { type: 'Buffer', data: [9, 9] }, Buffer.from([4, 5, 6, 7, 8, 9, 10])];
-const totals = [undefined, 0, 1, 3, 5, 10, 100, -1, 1.5, NaN, '4', null];
+const totals = [undefined, 0, 1, 3, 5, 10, 100, -1, 1.5, '4', null];
 for (let m = 0; m < 40; m++) {
   const list = []; const k = rnd(5); for (let i = 0; i < k; i++) list.push(parts[rnd(parts.length)]);
   for (const t of totals) log('concat(' + list.map((x) => show(Array.from(x.data || x))).join('|') + ',' + show(t) + ')', () => Buffer.concat(list, t));

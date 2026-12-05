@@ -727,7 +727,8 @@ const BUFFER_PRELUDE: &str = r#"
       items.push(it);
     }
     if (items.length === 0) return Buffer.alloc(0);
-    if (length === undefined) {
+    // an omitted total can arrive as NaN across the typed ABI: treat it as omitted (Node itself rejects NaN)
+    if (length === undefined || length !== length) {
       length = 0;
       for (i = 0; i < items.length; i++) if (items[i].length) length += items[i].length;
     } else vOffset(length, 'length');

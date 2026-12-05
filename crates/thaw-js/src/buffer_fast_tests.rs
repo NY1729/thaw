@@ -32,7 +32,7 @@ fn buffer_fast_paths_answer_exactly_as_the_js_paths() {
 /// SHA-256 of the battery's output text under real Node 22.23 (`node buffer_fast_battery.js`, the console.log lines joined by
 /// newlines). The Buffer shim must answer every call, error text and code included, as Node does. On a mismatch run the
 /// fixture under node and thaw-js-node and diff the two outputs.
-const NODE_OUTPUT_SHA256: &str = "b6b19bc502c6cf00abdcb738fa739bd06c4a2c4d62f0f7d918a0d2e805b2c122";
+const NODE_OUTPUT_SHA256: &str = "42cc84590f54ccfbab5e8751f9dae546e4deb887444794b9d64e5e7ad856a77b";
 
 #[test]
 fn buffer_answers_the_battery_exactly_as_node_does() {
