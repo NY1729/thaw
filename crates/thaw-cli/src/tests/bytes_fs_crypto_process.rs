@@ -1046,3 +1046,30 @@ fn native_typed_arrays_stringify_like_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "{\"0\":5,\"1\":0,\"2\":-7}\n{\"0\":1.5,\"1\":null,\"2\":1e+21}\n{} 20\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn thawjs_typed_arrays_keep_kind_across_the_boundary() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-thawjs_typed_arrays_keep_kind-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const C: any = Float64Array;
+  const t: any = new C(3);
+  t[0] = 1.5; t[2] = -4;
+  console.log(t.length, t[0], t[1], t[2], t.byteLength);
+  t[1] = 7;
+  console.log(t);
+  const I: any = Int16Array;
+  const u: any = new I(2);
+  u[0] = 70000; u[1] = -1;
+  console.log(u[0], u[1], u.length, u.byteLength);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "3 1.5 0 -4 24\nFloat64Array(3) [ 1.5, 7, -4 ]\n4464 -1 2 4\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

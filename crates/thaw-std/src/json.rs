@@ -1284,55 +1284,97 @@ unsafe extern "C" {
 impl BytesRef {
     /// The inspector node of a native typed array (`Int32Array(3) [ 1, 2, 3 ]`), read from its element kind.
     fn typed_node(&self) -> crate::inspect::Node {
-        let (name, width) = match self.typed {
-            1 => ("Int8Array", 1),
-            2 => ("Uint8ClampedArray", 1),
-            3 => ("Int16Array", 2),
-            4 => ("Uint16Array", 2),
-            5 => ("Int32Array", 4),
-            6 => ("Uint32Array", 4),
-            7 => ("Float32Array", 4),
-            8 => ("Float64Array", 8),
-            9 => ("BigInt64Array", 8),
-            10 => ("BigUint64Array", 8),
-            _ => ("Float16Array", 2),
+        let name = match self.typed {
+            1 => "Int8Array",
+            2 => "Uint8ClampedArray",
+            3 => "Int16Array",
+            4 => "Uint16Array",
+            5 => "Int32Array",
+            6 => "Uint32Array",
+            7 => "Float32Array",
+            8 => "Float64Array",
+            9 => "BigInt64Array",
+            10 => "BigUint64Array",
+            _ => "Float16Array",
         };
-        let data = unsafe { thaw_bytes_data(self.record) };
-        let count = self.len();
-        let read = |index: usize| -> crate::inspect::Node {
-            // SAFETY: `index < count` elements of `width` bytes lie inside the view.
-            let at = unsafe { data.add(index * width) };
-            unsafe {
-                match self.typed {
-                    1 => crate::inspect::Node::Number(f64::from(at.cast::<i8>().read_unaligned())),
-                    2 => crate::inspect::Node::Number(f64::from(at.read_unaligned())),
-                    3 => crate::inspect::Node::Number(f64::from(at.cast::<i16>().read_unaligned())),
-                    4 => crate::inspect::Node::Number(f64::from(at.cast::<u16>().read_unaligned())),
-                    5 => crate::inspect::Node::Number(f64::from(at.cast::<i32>().read_unaligned())),
-                    6 => crate::inspect::Node::Number(f64::from(at.cast::<u32>().read_unaligned())),
-                    7 => crate::inspect::Node::Number(f64::from(at.cast::<f32>().read_unaligned())),
-                    8 => crate::inspect::Node::Number(at.cast::<f64>().read_unaligned()),
-                    9 => {
-                        crate::inspect::Node::BigInt(at.cast::<i64>().read_unaligned().to_string())
-                    }
-                    10 => {
-                        crate::inspect::Node::BigInt(at.cast::<u64>().read_unaligned().to_string())
-                    }
-                    _ => crate::inspect::Node::Number(half_bits_to_f64(
-                        at.cast::<u16>().read_unaligned(),
-                    )),
-                }
-            }
-        };
-        let items = if data.is_null() {
-            Vec::new()
-        } else {
-            (0..count).map(read).collect()
-        };
+        let items = (0..self.len())
+            .filter_map(|index| self.typed_elem(index))
+            .map(|elem| match elem {
+                Ok(n) => crate::inspect::Node::Number(n),
+                Err(digits) => crate::inspect::Node::BigInt(digits),
+            })
+            .collect();
         crate::inspect::Node::Typed {
             name: name.into(),
             items,
             extra: Vec::new(),
+        }
+    }
+
+    /// Element width in bytes (1 for the byte kinds).
+    fn width(&self) -> usize {
+        match self.typed {
+            0..=2 => 1,
+            3 | 4 | 11 => 2,
+            5..=7 => 4,
+            _ => 8,
+        }
+    }
+
+    /// Element `index` of a native typed array (`None` out of range): a number, or `Err(decimal)` for a BigInt kind.
+    fn typed_elem(&self, index: usize) -> Option<Result<f64, String>> {
+        let data = unsafe { thaw_bytes_data(self.record) };
+        if data.is_null() || index >= self.len() {
+            return None;
+        }
+        // SAFETY: `index < len` elements of `width` bytes lie inside the view.
+        let at = unsafe { data.add(index * self.width()) };
+        unsafe {
+            Some(match self.typed {
+                1 => Ok(f64::from(at.cast::<i8>().read_unaligned())),
+                2 => Ok(f64::from(at.read_unaligned())),
+                3 => Ok(f64::from(at.cast::<i16>().read_unaligned())),
+                4 => Ok(f64::from(at.cast::<u16>().read_unaligned())),
+                5 => Ok(f64::from(at.cast::<i32>().read_unaligned())),
+                6 => Ok(f64::from(at.cast::<u32>().read_unaligned())),
+                7 => Ok(f64::from(at.cast::<f32>().read_unaligned())),
+                8 => Ok(at.cast::<f64>().read_unaligned()),
+                9 => Err(at.cast::<i64>().read_unaligned().to_string()),
+                10 => Err(at.cast::<u64>().read_unaligned().to_string()),
+                _ => Ok(half_bits_to_f64(at.cast::<u16>().read_unaligned())),
+            })
+        }
+    }
+
+    /// `typed[index] = number` with the element conversion (out of range ignored; BigInt kinds and Float16 not written).
+    fn typed_store(&self, index: usize, number: f64) {
+        let data = unsafe { thaw_bytes_data(self.record) };
+        if data.is_null() || index >= self.len() {
+            return;
+        }
+        let wrap = |bits: i32| {
+            if number.is_finite() {
+                number.trunc().rem_euclid(2f64.powi(bits)) as u64
+            } else {
+                0
+            }
+        };
+        // SAFETY: `index < len` elements of `width` bytes lie inside the view.
+        let at = unsafe { data.add(index * self.width()) };
+        unsafe {
+            match self.typed {
+                1 => at.write_unaligned(wrap(8) as u8),
+                2 => at.write_unaligned(if number.is_nan() {
+                    0
+                } else {
+                    number.clamp(0.0, 255.0).round_ties_even() as u8
+                }),
+                3 | 4 => at.cast::<u16>().write_unaligned(wrap(16) as u16),
+                5 | 6 => at.cast::<u32>().write_unaligned(wrap(32) as u32),
+                7 => at.cast::<f32>().write_unaligned(number as f32),
+                8 => at.cast::<f64>().write_unaligned(number),
+                _ => {}
+            }
         }
     }
 
@@ -1345,7 +1387,10 @@ impl BytesRef {
     }
     #[allow(clippy::mut_from_ref)]
     fn bytes(&self) -> &mut [u8] {
-        let (data, len) = (unsafe { thaw_bytes_data(self.record) }, self.len());
+        let (data, len) = (
+            unsafe { thaw_bytes_data(self.record) },
+            self.len() * self.width(),
+        );
         if data.is_null() {
             &mut []
         } else {
@@ -8098,7 +8143,9 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
     if let Value::Bytes(bytes) = value {
         match key.as_slice() {
             b"byteLength" => {
-                return track_typed_decode_child(leak(number_value(bytes.len() as f64)))
+                return track_typed_decode_child(leak(number_value(
+                    (bytes.len() * bytes.width()) as f64,
+                )))
             }
             // ArrayBuffer members of a native store (fixed length, never growable here).
             b"resizable" if bytes.kind() == 1 => {
@@ -8326,6 +8373,12 @@ pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_c
         // numeric-string key (`{"0": "one", ...}`, a real pattern this
         // same function already serves) falls through to the plain key
         // lookup below untouched.
+        Value::Bytes(bytes) if valid_index && bytes.typed != 0 => {
+            bytes.typed_elem(index as usize).map(|elem| match elem {
+                Ok(n) => number_value(n),
+                Err(digits) => Value::BigInt(digits),
+            })
+        }
         Value::Bytes(bytes) if valid_index => bytes
             .bytes()
             .get(index as usize)
@@ -8423,6 +8476,10 @@ pub unsafe extern "C" fn thaw_json_index_set(
 fn json_buffer_index_store(container: &Value, index: f64, value: &Value) {
     if let Value::Bytes(bytes) = container {
         let number = json_to_number(value);
+        if bytes.typed != 0 {
+            bytes.typed_store(index as usize, number);
+            return;
+        }
         let byte = if number.is_finite() {
             number.trunc().rem_euclid(256.0) as u8
         } else {
@@ -12228,6 +12285,17 @@ fn json_array_or_buffer_data(value: &Value) -> Option<std::borrow::Cow<'_, [Valu
     }
     if let Value::Bytes(bytes) = value {
         // A copy: only the length-and-read callers use this, writes go through the view.
+        if bytes.typed != 0 {
+            return Some(Cow::Owned(
+                (0..bytes.len())
+                    .filter_map(|index| bytes.typed_elem(index))
+                    .map(|elem| match elem {
+                        Ok(n) => number_value(n),
+                        Err(digits) => Value::BigInt(digits),
+                    })
+                    .collect(),
+            ));
+        }
         return Some(Cow::Owned(
             bytes
                 .bytes()

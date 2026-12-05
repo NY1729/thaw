@@ -3301,12 +3301,12 @@ impl WireOut {
             // store stays pinned until the program's view record is reclaimed.
             let external = match &v {
                 Value::Object(o) => match &*o.kind.borrow() {
-                    // Only a `Uint8Array` crosses back by reference: any other typed array stays a live handle (the
-                    // `Json` side would index its bytes), which is why a native typed array parameter never takes one.
-                    Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8) && !t.track && !t.rz => {
+                    // A fixed typed array crosses back by reference with its element kind (`k` 16 + code, `l` in
+                    // elements); a `Uint8Array` keeps kind 0.
+                    Kind::Typed(t) if !t.track && !t.rz => {
                         let len = t.view_len().unwrap_or(0);
                         (len > 0 && crate::typed::bytes_is_plain_owned(&t.data))
-                            .then(|| ((t.data.clone(), t.off, len), 0))
+                            .then(|| ((t.data.clone(), t.off, len), t.ty.wire_kind().unwrap_or(0)))
                     }
                     _ => None,
                 },
