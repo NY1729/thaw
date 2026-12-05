@@ -3401,6 +3401,31 @@ impl Interp {
         }
     }
 
+    /// ToObject for an already-coercible value: an object stays, any primitive (a symbol too) is boxed.
+    pub(crate) fn coerce_object(&mut self, v: &Value) -> Value {
+        match v {
+            Value::Object(_) if !is_symbol_object(v) => v.clone(),
+            Value::Undefined | Value::Null => v.clone(),
+            _ => Value::Object(self.box_primitive(v.clone())),
+        }
+    }
+
+    /// SetIntegrityLevel / TestIntegrityLevel over a Proxy, run key by key through its traps (self-hosted in extras).
+    pub(crate) fn proxy_integrity_helper(
+        &mut self,
+        name: &str,
+        target: &Value,
+        frozen: bool,
+    ) -> R<Value> {
+        let g = self.global.clone();
+        let f = self.lookup(&g, name).unwrap_or(Value::Undefined);
+        self.call(
+            &f,
+            &Value::Undefined,
+            &[target.clone(), Value::Bool(frozen)],
+        )
+    }
+
     /// Own enumerable string keys (array indices first).
     /// `own_keys` that propagates what a Proxy `ownKeys` / `getOwnPropertyDescriptor` trap throws.
     /// The spec's `ToObject` precondition: `undefined`/`null` throw, anything else passes.
