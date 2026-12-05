@@ -1580,6 +1580,44 @@ fn bytes_stringify_form(value: &Value) -> Option<Value> {
 }
 
 fn bytes_to_json_text(bytes: &BytesRef, out: &mut Vec<u8>) {
+    // A native typed array stringifies as an object of its elements (`{"0":1,"1":2}`); a non-finite one is `null`.
+    if bytes.typed != 0 {
+        out.push(b'{');
+        if let crate::inspect::Node::Typed { items, .. } = bytes.typed_node() {
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(format!("\"{index}\":").as_bytes());
+                match item {
+                    crate::inspect::Node::Number(value)
+                        if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e15 =>
+                    {
+                        out.extend_from_slice(format!("{}", *value as i64).as_bytes());
+                    }
+                    crate::inspect::Node::Number(value) => {
+                        match serde_json::Number::from_f64(*value) {
+                            Some(number) => {
+                                let text = number.to_string();
+                                // JS writes a positive exponent as `e+21`.
+                                let text = match text.split_once('e') {
+                                    Some((mantissa, exponent)) if !exponent.starts_with('-') => {
+                                        format!("{mantissa}e+{exponent}")
+                                    }
+                                    _ => text,
+                                };
+                                out.extend_from_slice(text.as_bytes());
+                            }
+                            None => out.extend_from_slice(b"null"),
+                        }
+                    }
+                    other => out.extend_from_slice(format!("{other:?}").as_bytes()),
+                }
+            }
+        }
+        out.push(b'}');
+        return;
+    }
     let data = bytes.bytes();
     let list = |out: &mut Vec<u8>| {
         out.push(b'[');

@@ -170,7 +170,7 @@ impl Visit for OnlyIndexed<'_> {
 /// Whether a call's callee is user code: a plain function name, or a method of an object that is not a builtin namespace.
 fn call_is_user_code(call: &swc_ecma_ast::CallExpr) -> bool {
     const BUILTINS: &[&str] = &[
-        "JSON", "Object", "Array", "Buffer", "Math", "Atomics", "Number", "String", "Boolean", "Reflect",
+        "Object", "Array", "Buffer", "Math", "Atomics", "Number", "String", "Boolean", "Reflect",
         "Promise", "Symbol", "BigInt", "Date", "Map", "Set", "WeakMap", "WeakSet", "ArrayBuffer", "SharedArrayBuffer",
         "DataView", "Uint8Array", "Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
         "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "process",

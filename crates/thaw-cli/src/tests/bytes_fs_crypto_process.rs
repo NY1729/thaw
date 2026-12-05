@@ -1020,3 +1020,29 @@ fn native_typed_arrays_print_and_spread_like_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "Int32Array(5) [ -3, -2, 1, 6, 13 ]\ntyped Int32Array(5) [ -3, -2, 1, 6, 13 ] 5\nFloat32Array(3) [ 1.5, 0, -2 ] [ 1.5, 0, -2, 9 ]\nBigInt64Array(2) [ 0n, -7n ]\n[ -3, -2, 1, 6, 13 ] 13\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_typed_arrays_stringify_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_arrays_stringify_like_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = new Int32Array(3);
+  a[0] = 5; a[2] = -7;
+  console.log(JSON.stringify(a));
+  const f = new Float64Array(3);
+  f[0] = 1.5; f[1] = NaN; f[2] = 1e21;
+  console.log(JSON.stringify(f));
+  const e = new Uint8ClampedArray(0);
+  console.log(JSON.stringify(e), JSON.stringify(a).length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "{\"0\":5,\"1\":0,\"2\":-7}\n{\"0\":1.5,\"1\":null,\"2\":1e+21}\n{} 20\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
