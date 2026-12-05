@@ -622,6 +622,28 @@ impl Visit for Early<'_> {
         m.visit_children_with(self);
     }
 
+    fn visit_named_export(&mut self, n: &NamedExport) {
+        // `export { a }` ends its statement: another token on the same line (not `;`, a comment or `}`) has no ASI
+        if n.src.is_none() {
+            let from = n.span.hi.0.saturating_sub(self.base) as usize;
+            if let Some(rest) = self.src.get(from..) {
+                let line = rest
+                    .split(['\n', '\r', '\u{2028}', '\u{2029}'])
+                    .next()
+                    .unwrap_or("")
+                    .trim_start();
+                if !(line.is_empty()
+                    || line.starts_with([';', '}'])
+                    || line.starts_with("//")
+                    || line.starts_with("/*"))
+                {
+                    self.fail(n.span, "Unexpected token after export");
+                }
+            }
+        }
+        n.visit_children_with(self);
+    }
+
     fn visit_method_prop(&mut self, m: &MethodProp) {
         self.method_params(&m.function.params, m.function.span);
         if m.function.is_async {
@@ -1494,6 +1516,17 @@ mod statement_tests {
             "tag`\\8`",
         ] {
             accepts(src);
+        }
+    }
+}
+
+#[cfg(test)]
+mod export_asi_tests {
+    #[test]
+    fn export_list_needs_a_terminator_on_its_line() {
+        assert!(crate::parse_javascript_module_located("var a = 1; export { a } null;").is_err());
+        for ok in ["var a = 1; export { a };", "var a = 1; export { a }\nnull;", "var a = 1; export { a } // c", "export {}", "var a; export { a } from 'x';"] {
+            assert!(crate::parse_javascript_module_located(ok).is_ok(), "{ok}");
         }
     }
 }
