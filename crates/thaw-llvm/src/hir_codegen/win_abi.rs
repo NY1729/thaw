@@ -10,9 +10,7 @@ use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::targets::TargetData;
-use inkwell::types::{
-    AnyType, AnyTypeEnum, BasicMetadataTypeEnum, BasicType, BasicTypeEnum, StructType,
-};
+use inkwell::types::{AnyType, BasicMetadataTypeEnum, BasicTypeEnum, StructType};
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, CallSiteValue, FunctionValue, InstructionOpcode,
     InstructionValue, Operand,
@@ -128,9 +126,6 @@ pub(crate) fn lower_aggregate_returns<'ctx>(
     }
     Ok(())
 }
-
-#[allow(dead_code)]
-fn _assert_any(_: AnyTypeEnum<'_>) {}
 
 #[cfg(test)]
 mod tests {
