@@ -1263,6 +1263,8 @@ pub(crate) struct BytesRef {
 unsafe extern "C" {
     fn thaw_bytes_clone_kind(buffer: *const u8) -> *mut u8;
     fn thaw_bytes_alloc(size: f64) -> *mut u8;
+    fn thaw_arraybuffer_alloc(size: f64) -> *mut u8;
+    fn thaw_bytes_as_u8(buffer: *mut u8) -> *mut u8;
     fn thaw_bytes_from_external(
         store_data: *mut u8,
         store_len: usize,
@@ -1379,7 +1381,18 @@ fn release_external_views(tracing: bool) {
 
 /// A fresh native `Buffer` holding a copy of `bytes`, as a `Value::Bytes`.
 fn native_buffer_from_bytes(bytes: &[u8]) -> Option<Value> {
-    let record = unsafe { thaw_bytes_alloc(bytes.len() as f64) };
+    native_bytes_of_kind(bytes, None)
+}
+
+/// A fresh native byte value holding `bytes`: a Buffer, or the `ArrayBuffer` / `Uint8Array` named by a wire `k`.
+fn native_bytes_of_kind(bytes: &[u8], kind: Option<&str>) -> Option<Value> {
+    let record = unsafe {
+        match kind {
+            Some("ArrayBuffer") => thaw_arraybuffer_alloc(bytes.len() as f64),
+            Some("Uint8Array") => thaw_bytes_as_u8(thaw_bytes_alloc(bytes.len() as f64)),
+            _ => thaw_bytes_alloc(bytes.len() as f64),
+        }
+    };
     if record.is_null() {
         return None;
     }
@@ -5131,7 +5144,13 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                         }
                     })
                 });
-        if fields.len() != 1 && !array_with_properties {
+        // A byte node may also name its kind (`"k"`).
+        let bytes_with_kind = fields.len() == 2
+            && fields.get(b"b".as_slice()).is_some_and(Value::is_array)
+            && fields
+                .get(b"k".as_slice())
+                .is_some_and(|kind| kind.as_str().is_some());
+        if fields.len() != 1 && !array_with_properties && !bytes_with_kind {
             return None;
         }
         let node = if let Some(items) = fields.get(b"a".as_slice()).and_then(Value::as_array) {
@@ -5163,11 +5182,12 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 return None;
             }
             // A thaw-js byte result that cannot be viewed in place crosses as a copy: a native Buffer of its own.
-            native_buffer_from_bytes(
+            native_bytes_of_kind(
                 &bytes
                     .iter()
                     .filter_map(|byte| byte.as_f64().map(|n| n as u8))
                     .collect::<Vec<_>>(),
+                fields.get(b"k".as_slice()).and_then(Value::as_str),
             )?
         } else if let Some(handle) = fields.get(b"nh".as_slice()).and_then(Value::as_str) {
             let handle = handle.parse::<u64>().ok()?;

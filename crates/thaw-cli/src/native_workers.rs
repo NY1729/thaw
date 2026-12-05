@@ -48,8 +48,9 @@ const __thawPortListeners: Array<(value: any) => void> = [];
 class __ThawParentPort {
   private closed: boolean = false;
   private polling: boolean = false;
-  postMessage(value: any): void {
+  postMessage(value: any, transfer?: ArrayBuffer[]): void {
     thaw_worker_post(0, __thaw_worker_encode_ts(value));
+    if (transfer !== undefined) for (const buffer of transfer) buffer.transfer();
   }
   on(event: string, listener: (value: any) => void): __ThawParentPort {
     if (event === "message") {
@@ -114,8 +115,9 @@ class Worker {
   once(event: string, listener: any): Worker {
     return this.on(event, listener);
   }
-  postMessage(value: any): void {
+  postMessage(value: any, transfer?: ArrayBuffer[]): void {
     thaw_worker_post(this.handle, __thaw_worker_encode_ts(value));
+    if (transfer !== undefined) for (const buffer of transfer) buffer.transfer();
   }
   terminate(): Promise<number> {
     thaw_worker_terminate(this.handle);

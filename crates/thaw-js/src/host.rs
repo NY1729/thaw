@@ -3242,6 +3242,25 @@ fn deep_special_node(
     if !matches!(v, Value::Object(_)) {
         return Ok(None);
     }
+    // Byte stores are copied (a message never aliases the sender's memory).
+    let bytes = match v {
+        Value::Object(o) => match &*o.kind.borrow() {
+            Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8) => {
+                Some((t.window().to_vec(), "Uint8Array"))
+            }
+            Kind::ArrayBuffer(data) if !crate::typed::is_detached(data) => {
+                Some((data.borrow().to_vec(), "ArrayBuffer"))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((bytes, kind)) = bytes {
+        let items: Vec<String> = bytes.iter().map(u8::to_string).collect();
+        out.nodes
+            .push(format!("{{\"b\":[{}],\"k\":\"{kind}\"}}", items.join(",")));
+        return Ok(Some(format!("{{\"r\":{}}}", out.nodes.len() - 1)));
+    }
     let tag = match crate::builtins::object_prototype_to_string(it, v) {
         Ok(tag) => it.to_str(&tag).to_string(),
         Err(_) => String::new(),
@@ -3333,6 +3352,11 @@ impl WireOut {
 
     pub(crate) fn token(&mut self, it: &mut Interp, v: &Value) -> Result<String, HostError> {
         let mut v = v.clone();
+        if DEEP_COPY.with(Cell::get) {
+            if let Some(node) = deep_special_node(self, it, &v)? {
+                return Ok(node);
+            }
+        }
         if let Some((id, r)) = &self.receiver {
             if matches!((&v, r), (Value::Object(a), Value::Object(b)) if Rc::ptr_eq(a, b)) {
                 if let Some(node) = self.node_of(&v) {
@@ -3409,11 +3433,6 @@ impl WireOut {
             }
         }
         let deep = DEEP_COPY.with(Cell::get);
-        if deep {
-            if let Some(node) = deep_special_node(self, it, &v)? {
-                return Ok(node);
-            }
-        }
         // A plain result that compiled code already holds by handle stays that handle (same identity).
         if self.plain && !deep && (!v.is_callable() || self.live_functions) {
             if let Some(id) = live_handle_of(&v) {

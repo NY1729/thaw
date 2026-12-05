@@ -789,3 +789,41 @@ if (isMainThread) {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "true 86400000 true one true 3\n1234567890123n bigint 2 ab+ gi\ntrue true true\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_worker_threads_byte_stores_are_copied_between_threads() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_byte_stores_are_copied_between_threads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  const u8 = new Uint8Array([1, 2, 3, 4]);
+  
+  const buf = new ArrayBuffer(4);
+  new Uint8Array(buf).set([9, 8, 7, 6]);
+  worker.on("message", (m: any) => {
+    console.log(m.u8 instanceof Uint8Array, m.u8.length, m.u8[2], m.buf.byteLength);
+    u8[0] = 99;
+    console.log("sender unchanged", m.u8[0], u8[0]);
+    worker.terminate();
+  });
+  worker.postMessage({ u8, buf });
+} else {
+  parentPort!.on("message", (m: any) => {
+    m.u8[0] = 42;
+    parentPort!.postMessage({ u8: m.u8, buf: m.buf });
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "true 4 3 4\nsender unchanged 42 99\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
