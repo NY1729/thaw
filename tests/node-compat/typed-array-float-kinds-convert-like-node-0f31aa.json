@@ -1,0 +1,5 @@
+{
+  "name": "typed array float kinds convert like Node",
+  "expect": "matched",
+  "source": "function main(): void {\n  const a = new Float32Array(4);\n  a[0] = 1.1; a[1] = -0; a[2] = 16777217; a[3] = NaN;\n  console.log(a[0], 1 / a[1], a[2], a[3], a[4], a.length, a.byteLength);\n  const b = new Float64Array(3);\n  b[0] = Math.PI; b[1] = Infinity; b[2] = -2.5e-300;\n  console.log(b[0], b[1], b[2], b.byteLength);\n  const c = Float64Array.from([3, NaN, -1, 0.5, -0, 0]);\n  c.sort();\n  console.log(c.join(\",\"), 1 / c[0], 1 / c[1]);\n  const d = Float32Array.of(1.5, 2.25, 1e40);\n  const d2 = d.map((x: number) => x * 2);\n  console.log(d.join(\",\"), d2.join(\",\"));\n  const ab = new ArrayBuffer(16);\n  const f = new Float64Array(ab);\n  const i = new Int32Array(ab);\n  f[0] = 1;\n  console.log(i[0], i[1], f.length);\n  const s = c.subarray(1, 4);\n  console.log(s.length, s[0], s.byteOffset);\n  let t = 0;\n  for (const x of c) t += x;\n  console.log(t);\n  const e = new Float32Array(2);\n  e.fill(0.1);\n  console.log(e[0], e[1], e.slice(1).length);\n}\n"
+}
