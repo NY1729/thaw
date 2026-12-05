@@ -152,7 +152,7 @@ impl Profile {
         if it.call_frames.is_empty() {
             at = self.child(it, at, Key::Program);
         }
-        for (def, _) in &it.call_frames {
+        for (def, _, _) in &it.call_frames {
             at = self.child(it, at, Key::Func(def));
         }
         self.nodes[at].hits += 1;
