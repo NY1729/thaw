@@ -1,0 +1,6 @@
+hello [ 2, 4 ]
+68c3a96c6c6f
+Float64Array(2) [ 3, 4 ]
+stack ok
+a/b darwin arm64 true darwin
+0.8414709848078965 1970-01-01T00:00:00.000Z
