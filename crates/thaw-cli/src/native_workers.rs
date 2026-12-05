@@ -50,9 +50,201 @@ declare function thaw_worker_set_next_limit(megabytes: number): void;
 declare function __thaw_worker_encode_ts(value: any): string;
 declare function __thaw_worker_decode_ts(text: string): any;
 
+declare function thaw_port_pair(): number;
+declare function thaw_port_close(id: number): void;
+
+// Ports in a message travel as `{ __thawPort: id }`; the receiving side turns them back into MessagePort objects.
+function __thawDecode(text: string): any {
+  const value: any = __thaw_worker_decode_ts(text);
+  return text.indexOf("__thawPort") >= 0 ? __thawRehydrate(value) : value;
+}
+
+function __thawRehydrate(value: any): any {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) value[i] = __thawRehydrate(value[i]);
+    return value;
+  }
+  if (typeof value.__thawPort === "number") return __thawPortObject(value.__thawPort);
+  const keys: string[] = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const name = String(keys[i]);
+    value[name] = __thawRehydrate(value[name]);
+  }
+  return value;
+}
+
+// Encodes a message; ports in the transfer list cross as `{ __thawPort: id }` (the closures of the port object stay).
+function __thawEncode(value: any, transfer: any[] | undefined): string {
+  let ported = false;
+  if (transfer !== undefined) for (const item of transfer) if (typeof item.__thawPort === "number") ported = true;
+  const text = __thaw_worker_encode_ts(ported ? __thawStrip(value) : value);
+  __thawTransfer(transfer);
+  return text;
+}
+
+function __thawStrip(value: any): any {
+  if (value === null || typeof value !== "object") return value;
+  if (typeof value.__thawPort === "number") return { __thawPort: value.__thawPort };
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) value[i] = __thawStrip(value[i]);
+    return value;
+  }
+  const keys: string[] = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const name = String(keys[i]);
+    value[name] = __thawStrip(value[name]);
+  }
+  return value;
+}
+
+// Transferred ports leave this thread (their listeners are dropped); transferred buffers are detached.
+function __thawTransfer(transfer: any[] | undefined): void {
+  if (transfer === undefined) return;
+  for (const item of transfer) {
+    if (typeof item.__thawPort === "number") __thawPortDetach(item.__thawPort);
+    else item.transfer();
+  }
+}
+
+// Per-port listener tables live outside the class: the class instance itself is what crosses threads (its fields are encoded).
+const __thawPortIds: number[] = [];
+const __thawPortMessage: Array<Array<(value: any) => void>> = [];
+const __thawPortClose: Array<Array<() => void>> = [];
+const __thawPortWatching: boolean[] = [];
+
+function __thawPortSlot(id: number): number {
+  let slot = __thawPortIds.indexOf(id);
+  if (slot < 0) {
+    __thawPortIds.push(id);
+    __thawPortMessage.push([]);
+    __thawPortClose.push([]);
+    __thawPortWatching.push(false);
+    slot = __thawPortIds.length - 1;
+  }
+  return slot;
+}
+
+function __thawPortDetach(id: number): void {
+  thaw_worker_unwatch(id);
+  const slot = __thawPortSlot(id);
+  __thawPortMessage.splice(slot, 1, []);
+  __thawPortClose.splice(slot, 1, []);
+  __thawPortWatching.splice(slot, 1, false);
+}
+
+function __thawPortFinish(id: number): void {
+  const slot = __thawPortSlot(id);
+  const listeners = __thawPortClose[slot];
+  __thawPortClose.splice(slot, 1, []);
+  __thawPortMessage.splice(slot, 1, []);
+  __thawPortWatching.splice(slot, 1, false);
+  for (const listener of listeners) listener();
+}
+
+function __thawPortPump(id: number): void {
+  let kind = thaw_worker_poll(id);
+  while (kind !== 0) {
+    if (kind === 2) {
+      const value = __thawDecode(thaw_worker_event_text());
+      for (const listener of __thawPortMessage[__thawPortSlot(id)]) listener(value);
+    } else if (kind === 4) {
+      thaw_worker_unwatch(id);
+      __thawPortFinish(id);
+      return;
+    }
+    kind = thaw_worker_poll(id);
+  }
+}
+
+function __thawPortStart(id: number): void {
+  const slot = __thawPortSlot(id);
+  if (__thawPortWatching[slot]) return;
+  __thawPortWatching.splice(slot, 1, true);
+  thaw_worker_watch(id, (): void => __thawPortPump(id), 1);
+}
+
+// A port is a plain object of closures (not a class instance): it must survive being stored in and read back from a
+// message value, where class identity is lost. `MessagePort` as a type is `any` for the same reason.
+export type MessagePort = any;
+
+function __thawPortObject(id: number): any {
+  // The methods return the port itself: a closure cannot name the object literal it is part of.
+  const holder: any[] = [];
+  const port: any = {
+    __thawPort: id,
+    postMessage: (value: any, transfer?: any[]): void => {
+      thaw_worker_post(id, __thawEncode(value, transfer));
+    },
+    on: (event: string, listener: any): any => {
+      const slot: number = __thawPortSlot(id);
+      if (event === "message") {
+        __thawPortMessage[slot].push(listener);
+        __thawPortStart(id);
+      } else if (event === "close") {
+        __thawPortClose[slot].push(listener);
+      }
+      return holder[0];
+    },
+    once: (event: string, listener: any): any => {
+      const done: boolean[] = [false];
+      const wrapper = (value: any): void => {
+        if (done[0]) return;
+        done[0] = true;
+        holder[0].off(event, wrapper);
+        listener(value);
+      };
+      return holder[0].on(event, wrapper);
+    },
+    off: (event: string, listener: any): any => {
+      const slot: number = __thawPortSlot(id);
+      if (event === "message") {
+        const at = __thawPortMessage[slot].indexOf(listener);
+        if (at >= 0) __thawPortMessage[slot].splice(at, 1);
+      } else if (event === "close") {
+        const at = __thawPortClose[slot].indexOf(listener);
+        if (at >= 0) __thawPortClose[slot].splice(at, 1);
+      }
+      return holder[0];
+    },
+    start: (): void => {
+      __thawPortStart(id);
+    },
+    close: (): void => {
+      thaw_port_close(id);
+      thaw_worker_unwatch(id);
+      Promise.resolve().then((): void => __thawPortFinish(id));
+    },
+    ref: (): void => {
+      thaw_worker_watch_set_ref(id, 1);
+    },
+    unref: (): void => {
+      thaw_worker_watch_set_ref(id, 0);
+    },
+  };
+  holder.push(port);
+  return port;
+}
+
+export class MessageChannel {
+  port1: any;
+  port2: any;
+  constructor() {
+    const id = thaw_port_pair();
+    this.port1 = __thawPortObject(id);
+    this.port2 = __thawPortObject(id + 1);
+  }
+}
+
+export function receiveMessageOnPort(port: any): any {
+  const kind = thaw_worker_poll(port.__thawPort);
+  if (kind === 2) return { message: __thawDecode(thaw_worker_event_text()) };
+  return undefined;
+}
+
 export const isMainThread: boolean = thaw_worker_is_main() === 1;
 export const threadId: number = thaw_worker_thread_id();
-export const workerData: any = isMainThread || thaw_worker_data() === "" ? undefined : __thaw_worker_decode_ts(thaw_worker_data());
+export const workerData: any = isMainThread || thaw_worker_data() === "" ? undefined : __thawDecode(thaw_worker_data());
 
 // The port's listeners live outside the class: a nullable class instance with a callback-array field is not lowered natively.
 const __thawPortListeners: Array<(value: any) => void> = [];
@@ -60,9 +252,8 @@ const __thawPortListeners: Array<(value: any) => void> = [];
 class __ThawParentPort {
   private closed: boolean = false;
   private polling: boolean = false;
-  postMessage(value: any, transfer?: ArrayBuffer[]): void {
-    thaw_worker_post(0, __thaw_worker_encode_ts(value));
-    if (transfer !== undefined) for (const buffer of transfer) buffer.transfer();
+  postMessage(value: any, transfer?: any[]): void {
+    thaw_worker_post(0, __thawEncode(value, transfer));
   }
   on(event: string, listener: (value: any) => void): __ThawParentPort {
     if (event === "message") {
@@ -95,7 +286,7 @@ class __ThawParentPort {
     let kind = thaw_worker_poll(0);
     while (kind !== 0) {
       if (kind === 2) {
-        const value = __thaw_worker_decode_ts(thaw_worker_event_text());
+        const value = __thawDecode(thaw_worker_event_text());
         for (const listener of __thawPortListeners) listener(value);
       } else if (kind === 5) {
         this.closed = true;
@@ -129,11 +320,11 @@ export class Worker {
   private finished: boolean = false;
   private exitCode: number = 0;
   private terminators: Array<() => void> = [];
-  constructor(entry: number, options?: { workerData?: any; resourceLimits?: { maxOldGenerationSizeMb?: number } }) {
+  constructor(entry: number, options?: { workerData?: any; transferList?: any[]; resourceLimits?: { maxOldGenerationSizeMb?: number } }) {
     if (options !== undefined && options.resourceLimits !== undefined && options.resourceLimits.maxOldGenerationSizeMb !== undefined) {
       thaw_worker_set_next_limit(options.resourceLimits.maxOldGenerationSizeMb);
     }
-    const data = options === undefined || options.workerData === undefined ? "" : __thaw_worker_encode_ts(options.workerData);
+    const data = options === undefined || options.workerData === undefined ? "" : __thawEncode(options.workerData, options.transferList);
     this.handle = thaw_worker_spawn_entry(entry, data);
     const worker: Worker = this;
     thaw_worker_watch(this.handle, (): void => worker.pump(), 1);
@@ -154,9 +345,8 @@ export class Worker {
   once(event: string, listener: any): Worker {
     return this.on(event, listener);
   }
-  postMessage(value: any, transfer?: ArrayBuffer[]): void {
-    thaw_worker_post(this.handle, __thaw_worker_encode_ts(value));
-    if (transfer !== undefined) for (const buffer of transfer) buffer.transfer();
+  postMessage(value: any, transfer?: any[]): void {
+    thaw_worker_post(this.handle, __thawEncode(value, transfer));
   }
   terminate(): Promise<number> {
     thaw_worker_terminate(this.handle);
@@ -173,7 +363,7 @@ export class Worker {
       if (kind === 1) {
         for (const listener of this.onlineListeners) listener();
       } else if (kind === 2) {
-        const value = __thaw_worker_decode_ts(thaw_worker_event_text());
+        const value = __thawDecode(thaw_worker_event_text());
         for (const listener of this.messageListeners) listener(value);
       } else if (kind === 3) {
         const text = thaw_worker_event_text();
@@ -202,6 +392,9 @@ const ALLOWED_IMPORTS: &[&str] = &[
     "parentPort",
     "workerData",
     "threadId",
+    "MessageChannel",
+    "MessagePort",
+    "receiveMessageOnPort",
 ];
 
 thread_local! {
@@ -593,10 +786,10 @@ impl UseScan<'_> {
                 let supported = options.props.iter().all(|prop| match prop {
                     PropOrSpread::Prop(prop) => match prop.as_ref() {
                         thaw_parser::ast::Prop::Shorthand(name) => {
-                            matches!(name.sym.as_ref(), "workerData" | "resourceLimits")
+                            matches!(name.sym.as_ref(), "workerData" | "transferList" | "resourceLimits")
                         }
                         thaw_parser::ast::Prop::KeyValue(pair) => {
-                            matches!(&pair.key, thaw_parser::ast::PropName::Ident(name) if matches!(name.sym.as_ref(), "workerData" | "resourceLimits"))
+                            matches!(&pair.key, thaw_parser::ast::PropName::Ident(name) if matches!(name.sym.as_ref(), "workerData" | "transferList" | "resourceLimits"))
                         }
                         _ => false,
                     },

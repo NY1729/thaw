@@ -143,6 +143,63 @@ static NEXT_WORKER_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// Thread ids: 0 is the main thread, workers count up from 1 (Node's `threadId`).
 static NEXT_THREAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Port handles share the handle space of workers (`thaw_worker_post` / `poll` / `watch` take either) above this base.
+const PORT_BASE: u64 = 1 << 40;
+static NEXT_PORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(PORT_BASE);
+
+/// One end of a `MessageChannel`: its inbox is the peer's `postMessage` target. Any thread may watch or poll it (a
+/// transferred port keeps its mailbox; only the watching thread changes).
+struct PortState {
+    inbox: Arc<Mailbox>,
+    /// Events drained from the inbox but not yet polled.
+    pending: Mutex<VecDeque<WorkerEvent>>,
+}
+
+fn port_table() -> &'static Mutex<HashMap<u64, Arc<PortState>>> {
+    static PORTS: std::sync::OnceLock<Mutex<HashMap<u64, Arc<PortState>>>> = std::sync::OnceLock::new();
+    PORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn port_state(id: u64) -> Option<Arc<PortState>> {
+    port_table().lock().expect("port table lock").get(&id).cloned()
+}
+
+/// A new `MessageChannel`: returns the id of port1; port2 is the id + 1. 0 when the mailboxes could not be created.
+#[no_mangle]
+pub extern "C" fn thaw_port_pair() -> f64 {
+    let (Some(a), Some(b)) = (Mailbox::new(), Mailbox::new()) else {
+        return 0.0;
+    };
+    let id = NEXT_PORT.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+    let mut table = port_table().lock().expect("port table lock");
+    table.insert(id, Arc::new(PortState { inbox: a, pending: Mutex::new(VecDeque::new()) }));
+    table.insert(id + 1, Arc::new(PortState { inbox: b, pending: Mutex::new(VecDeque::new()) }));
+    id as f64
+}
+
+/// `port.close()`: the peer's `close` event is queued, and this end is forgotten once both ends closed.
+#[no_mangle]
+pub extern "C" fn thaw_port_close(id: f64) {
+    let id = id as u64;
+    remove_closure_watch(id);
+    if let Some(peer) = port_state(id ^ 1) {
+        peer.inbox.push(WorkerEvent::Exit(0));
+    }
+}
+
+/// The next event of a port as `thaw_worker_poll` kinds (2 message, 4 close), or 0.
+fn poll_port(state: &PortState) -> Option<(u32, String)> {
+    let mut pending = state.pending.lock().expect("port pending lock");
+    if pending.is_empty() {
+        pending.extend(state.inbox.drain());
+    }
+    match pending.pop_front()? {
+        WorkerEvent::Message(text) => Some((WORKER_EVENT_MESSAGE + 1, text)),
+        WorkerEvent::Exit(_) => Some((WORKER_EVENT_EXIT + 1, String::new())),
+        _ => Some((0, String::new())),
+    }
+}
+
 /// An entry that is a worker has `isMainThread === false`.
 #[no_mangle]
 pub extern "C" fn thaw_worker_is_main() -> f64 {
@@ -363,6 +420,15 @@ fn post_to_worker(handle: u64, message: *const c_char) -> u8 {
     }
     // SAFETY: the caller passes a NUL-terminated graph text.
     let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy().into_owned();
+    if handle >= PORT_BASE {
+        return match port_state(handle ^ 1) {
+            Some(peer) => {
+                peer.inbox.push(WorkerEvent::Message(text));
+                1
+            }
+            None => 0,
+        };
+    }
     if handle == 0 {
         return WORKER_SELF.with(|state| match state.borrow().as_ref() {
             Some(worker) => {
@@ -565,7 +631,9 @@ extern "C" fn closure_watch_ready(context: *mut u8, _events: i16) {
 }
 
 fn mailbox_wake(handle: u64) -> Option<libc::c_int> {
-    if handle == 0 {
+    if handle >= PORT_BASE {
+        port_state(handle).map(|port| port.inbox.wake)
+    } else if handle == 0 {
         WORKER_SELF.with(|state| state.borrow().as_ref().map(|worker| worker.inbox.wake))
     } else {
         WORKER_HANDLES.with(|handles| handles.borrow().get(&handle).map(|worker| worker.inbox.wake))
@@ -642,6 +710,13 @@ const WORKER_POLL_TERMINATE: u32 = 5;
 #[no_mangle]
 pub extern "C" fn thaw_worker_poll(handle: f64) -> f64 {
     let handle = handle as u64;
+    if handle >= PORT_BASE {
+        let Some((kind, text)) = port_state(handle).and_then(|port| poll_port(&port)) else {
+            return 0.0;
+        };
+        POLLED_EVENT.with(|slot| *slot.borrow_mut() = (CString::new(text).unwrap_or_default(), 0));
+        return f64::from(kind);
+    }
     let event = if handle == 0 {
         WORKER_SELF.with(|state| {
             let mut state = state.borrow_mut();
