@@ -1,0 +1,5 @@
+{
+  "name": "BigInt keeps its exact digits inside any object literals and arrays",
+  "expect": "matched",
+  "source": "function main(): void {\n  const x = 12345678901234567890n;\n  const o: any = { b: 12345678901234567890n, n: { c: 9007199254740993n } };\n  const a: any = [x, 9007199254740993n];\n  console.log(o.b, o.n.c, a[0], a[1], o.b === x, o.b + 1n, typeof o.b);\n  console.log(o);\n}\n"
+}

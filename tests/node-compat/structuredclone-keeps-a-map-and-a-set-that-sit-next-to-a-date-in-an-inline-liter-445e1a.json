@@ -1,0 +1,5 @@
+{
+  "name": "structuredClone keeps a Map and a Set that sit next to a Date in an inline literal",
+  "expect": "matched",
+  "source": "function main(): void {\n  const c: any = structuredClone({ d: new Date(0), m: new Map([[1, 2]]), s: new Set([3]) });\n  console.log(c.d instanceof Date, c.m instanceof Map, c.s instanceof Set, c.m.get(1), c.s.has(3), c.m.size);\n  const o = { d: new Date(0), m: new Map([[1, 2]]) };\n  console.log(JSON.stringify(o));\n}\n"
+}

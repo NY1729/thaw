@@ -42,6 +42,15 @@ impl<'a> FnLowerer<'a> {
                 }
                 Ok(HirExpr::ArrayLit(cloned))
             }
+            // A `RegExp` clones through its dynamic form, which keeps it a RegExp (a field-wise copy would
+            // be a plain `{source, flags, lastIndex}` object once it sits next to other branded fields).
+            HirType::Object(_) if value_type == regex_object_type() => {
+                let dynamic = self.coerce_to_declared(&HirType::Json, value)?;
+                Ok(HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_json_clone".to_string())),
+                    vec![dynamic],
+                ))
+            }
             HirType::Object(fields) => {
                 let source_name = format!("__thaw_clone_object_{}", self.next_binding);
                 self.next_binding += 1;
