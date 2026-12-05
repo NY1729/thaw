@@ -2334,6 +2334,11 @@ unsafe extern "C" fn response_write_head(
     if !message.is_null() && *message != 0 {
         context._status_message = std::ffi::CStr::from_ptr(message).to_owned();
         context.response.status_message = context._status_message.as_ptr();
+    } else if context.response.status_message.is_null() && status_reason(status as u16) == "unknown"
+    {
+        // Node: a status code without a standard reason phrase reads back as `res.statusMessage === 'unknown'`.
+        context._status_message = CString::new("unknown").unwrap_or_default();
+        context.response.status_message = context._status_message.as_ptr();
     }
     for (name, values) in crate::http_glue::header_entries_of(headers) {
         set_response_header(context, name, values);
