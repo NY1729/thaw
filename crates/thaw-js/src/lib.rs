@@ -1355,6 +1355,10 @@ impl Vars {
         if let Some(map) = &mut self.index {
             map.insert(key.clone(), i);
         }
+        // block and loop-iteration scopes mostly hold one variable: do not take the growth default of 4 slots (192 bytes)
+        if self.list.capacity() == 0 {
+            self.list.reserve_exact(1);
+        }
         self.list.push((key, binding));
         if self.index.is_none() && self.list.len() >= VARS_INDEX_MIN {
             self.index = Some(Box::new(
