@@ -1166,7 +1166,7 @@ impl<'ctx> HirCompiler<'ctx> {
         self.uses_thaw_js
     }
 
-    /// Enables the host-symbol table registration at the C entry point (thaw-js programs linked statically).
+    /// Enables the host-symbol table registration at the C entry point (thaw-js programs; shared-runtime ones too).
     pub fn set_host_symbol_table(&mut self, enabled: bool) {
         self.host_symbol_table = enabled;
     }
