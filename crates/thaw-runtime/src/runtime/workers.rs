@@ -101,13 +101,13 @@ static NEXT_THREAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// An entry that is a worker has `isMainThread === false`.
 #[no_mangle]
-pub extern "C" fn thaw_worker_is_main() -> u8 {
-    u8::from(WORKER_SELF.with(|state| state.borrow().is_none()))
+pub extern "C" fn thaw_worker_is_main() -> f64 {
+    f64::from(u8::from(WORKER_SELF.with(|state| state.borrow().is_none())))
 }
 
 #[no_mangle]
-pub extern "C" fn thaw_worker_thread_id() -> u64 {
-    WORKER_SELF.with(|state| state.borrow().as_ref().map_or(0, |worker| worker.thread_id))
+pub extern "C" fn thaw_worker_thread_id() -> f64 {
+    WORKER_SELF.with(|state| state.borrow().as_ref().map_or(0, |worker| worker.thread_id)) as f64
 }
 
 /// The `workerData` graph text of this worker (empty on the main thread); valid for the thread's lifetime.
@@ -184,14 +184,14 @@ pub extern "C" fn thaw_worker_register_entry(entry: extern "C" fn() -> i32) {
 /// `new Worker(__filename, { workerData })` for a program that runs itself: a worker thread re-running the registered
 /// entry. Events are read with `thaw_worker_poll`. 0 when no entry is registered or the thread did not start.
 #[no_mangle]
-pub extern "C" fn thaw_worker_spawn_self(data: *const c_char) -> u64 {
+pub extern "C" fn thaw_worker_spawn_self(data: *const c_char) -> f64 {
     let entry = WORKER_SELF_ENTRY.load(std::sync::atomic::Ordering::Acquire);
     if entry == 0 {
-        return 0;
+        return 0.0;
     }
     // SAFETY: the address of an `extern "C" fn() -> i32` stored by `thaw_worker_register_entry`.
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(entry) };
-    spawn_worker(entry, data, None, std::ptr::null_mut())
+    spawn_worker(entry, data, None, std::ptr::null_mut()) as f64
 }
 
 fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Option<WorkerEventFn>, context: *mut u8) -> u64 {
@@ -246,7 +246,11 @@ fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Op
 
 /// Posts a message to worker `handle`; handle 0 posts from a worker to its parent. 1 when queued.
 #[no_mangle]
-pub extern "C" fn thaw_worker_post(handle: u64, message: *const c_char) -> u8 {
+pub extern "C" fn thaw_worker_post(handle: f64, message: *const c_char) -> f64 {
+    f64::from(post_to_worker(handle as u64, message))
+}
+
+fn post_to_worker(handle: u64, message: *const c_char) -> u8 {
     if message.is_null() {
         return 0;
     }
@@ -287,7 +291,8 @@ pub extern "C" fn thaw_worker_report_error(text: *const c_char) {
 
 /// `worker.terminate()`: asks the worker to stop at its next loop turn. The `exit` event follows (code 1).
 #[no_mangle]
-pub extern "C" fn thaw_worker_terminate(handle: u64) {
+pub extern "C" fn thaw_worker_terminate(handle: f64) {
+    let handle = handle as u64;
     WORKER_HANDLES.with(|handles| {
         if let Some(worker) = handles.borrow().get(&handle) {
             worker.outbox.push(WorkerEvent::Terminate);
@@ -297,7 +302,8 @@ pub extern "C" fn thaw_worker_terminate(handle: u64) {
 
 /// `worker.ref()` / `worker.unref()`: whether the worker keeps the parent's loop alive.
 #[no_mangle]
-pub extern "C" fn thaw_worker_set_ref(handle: u64, referenced: u8) {
+pub extern "C" fn thaw_worker_set_ref(handle: f64, referenced: f64) {
+    let (handle, referenced) = (handle as u64, referenced as u8);
     let reregister = WORKER_HANDLES.with(|handles| {
         let mut handles = handles.borrow_mut();
         let worker = handles.get_mut(&handle)?;
@@ -378,8 +384,8 @@ pub extern "C" fn thaw_worker_listen_parent(callback: WorkerEventFn, context: *m
 
 /// Worker side: `parentPort.unref()` / `ref()`; closing the port is `unref` plus dropping the listener.
 #[no_mangle]
-pub extern "C" fn thaw_worker_parent_set_ref(referenced: u8) {
-    if referenced == 0 {
+pub extern "C" fn thaw_worker_parent_set_ref(referenced: f64) {
+    if referenced as u8 == 0 {
         WORKER_SELF.with(|state| {
             if let Some(worker) = state.borrow_mut().as_mut() {
                 if let Some(watcher) = worker.watcher.take() {
@@ -397,7 +403,8 @@ pub extern "C" fn thaw_worker_parent_set_ref(referenced: u8) {
 
 /// `process.exit(code)` inside a worker: the loop ends and the worker's exit code is `code`.
 #[no_mangle]
-pub extern "C" fn thaw_worker_exit(code: i32) {
+pub extern "C" fn thaw_worker_exit(code: f64) {
+    let code = code as i32;
     WORKER_SELF.with(|state| {
         if let Some(worker) = state.borrow_mut().as_mut() {
             worker.exit_code = code;
@@ -420,7 +427,8 @@ const WORKER_POLL_TERMINATE: u32 = 5;
 /// The next event of worker `handle` (0 = this worker's own parent port), or 0 when none is pending. The text and exit
 /// code of the event are read with `thaw_worker_event_text` / `thaw_worker_event_code`.
 #[no_mangle]
-pub extern "C" fn thaw_worker_poll(handle: u64) -> u32 {
+pub extern "C" fn thaw_worker_poll(handle: f64) -> f64 {
+    let handle = handle as u64;
     let event = if handle == 0 {
         WORKER_SELF.with(|state| {
             let mut state = state.borrow_mut();
@@ -443,7 +451,7 @@ pub extern "C" fn thaw_worker_poll(handle: u64) -> u32 {
         })
     };
     let Some(event) = event else {
-        return 0;
+        return 0.0;
     };
     let (kind, text, code) = match event {
         WorkerEvent::Online => (WORKER_EVENT_ONLINE + 1, String::new(), 0),
@@ -456,7 +464,7 @@ pub extern "C" fn thaw_worker_poll(handle: u64) -> u32 {
         finish_worker_handle(handle);
     }
     POLLED_EVENT.with(|slot| *slot.borrow_mut() = (CString::new(text).unwrap_or_default(), code));
-    kind
+    f64::from(kind)
 }
 
 #[no_mangle]
@@ -465,6 +473,6 @@ pub extern "C" fn thaw_worker_event_text() -> *const c_char {
 }
 
 #[no_mangle]
-pub extern "C" fn thaw_worker_event_code() -> i32 {
-    POLLED_EVENT.with(|slot| slot.borrow().1)
+pub extern "C" fn thaw_worker_event_code() -> f64 {
+    POLLED_EVENT.with(|slot| f64::from(slot.borrow().1))
 }

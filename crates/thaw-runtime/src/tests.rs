@@ -5827,15 +5827,15 @@ mod worker_tests {
     }
 
     extern "C" fn posts_hello() -> i32 {
-        assert_eq!(thaw_worker_is_main(), 0);
-        thaw_worker_post(0, c"hello".as_ptr());
-        thaw_worker_post(0, c"again".as_ptr());
+        assert_eq!(thaw_worker_is_main(), 0.0);
+        thaw_worker_post(0.0, c"hello".as_ptr());
+        thaw_worker_post(0.0, c"again".as_ptr());
         0
     }
 
     #[test]
     fn a_worker_reports_online_its_messages_then_exit_in_order() {
-        assert_eq!(thaw_worker_is_main(), 1);
+        assert_eq!(thaw_worker_is_main(), 1.0);
         let log = new_log();
         let handle = thaw_worker_spawn(posts_hello, c"{}".as_ptr(), record, log);
         assert_ne!(handle, 0);
@@ -5861,11 +5861,11 @@ mod worker_tests {
             .to_string_lossy()
             .into_owned();
         if text == "bye" {
-            thaw_worker_parent_set_ref(0);
+            thaw_worker_parent_set_ref(0.0);
             return;
         }
         let reply = CString::new(text.to_uppercase()).unwrap();
-        thaw_worker_post(0, reply.as_ptr());
+        thaw_worker_post(0.0, reply.as_ptr());
     }
 
     extern "C" fn echo_until_bye() -> i32 {
@@ -5878,9 +5878,9 @@ mod worker_tests {
     fn messages_flow_both_ways_and_the_worker_lives_while_its_port_is_referenced() {
         let log = new_log();
         let handle = thaw_worker_spawn(echo_until_bye, c"".as_ptr(), record, log);
-        thaw_worker_post(handle, c"abc".as_ptr());
-        thaw_worker_post(handle, c"xyz".as_ptr());
-        thaw_worker_post(handle, c"bye".as_ptr());
+        thaw_worker_post(handle as f64, c"abc".as_ptr());
+        thaw_worker_post(handle as f64, c"xyz".as_ptr());
+        thaw_worker_post(handle as f64, c"bye".as_ptr());
         drive_until_idle();
         let seen = unsafe { &*log.cast::<Log>() }.lock().unwrap().clone();
         let messages: Vec<_> = seen
@@ -5903,7 +5903,7 @@ mod worker_tests {
     fn terminate_stops_a_worker_waiting_on_its_port_with_exit_code_1() {
         let log = new_log();
         let handle = thaw_worker_spawn(waits_forever, c"".as_ptr(), record, log);
-        thaw_worker_terminate(handle);
+        thaw_worker_terminate(handle as f64);
         drive_until_idle();
         let seen = unsafe { &*log.cast::<Log>() }.lock().unwrap().clone();
         assert_eq!(seen.last(), Some(&(WORKER_EVENT_EXIT, String::new(), 1)));
@@ -5912,8 +5912,8 @@ mod worker_tests {
     extern "C" fn reads_its_data() -> i32 {
         // SAFETY: `thaw_worker_data` is valid for the worker thread's lifetime.
         let data = unsafe { std::ffi::CStr::from_ptr(thaw_worker_data()) }.to_owned();
-        assert_eq!(thaw_worker_thread_id() > 0, true);
-        thaw_worker_post(0, data.as_ptr());
+        assert!(thaw_worker_thread_id() > 0.0);
+        thaw_worker_post(0.0, data.as_ptr());
         0
     }
 
@@ -5928,10 +5928,10 @@ mod worker_tests {
             .any(|e| e.0 == WORKER_EVENT_MESSAGE && e.1 == "{\"n\":21}"));
         let log = new_log();
         let handle2 = thaw_worker_spawn(waits_forever, c"".as_ptr(), record, log);
-        thaw_worker_set_ref(handle2, 0);
+        thaw_worker_set_ref(handle2 as f64, 0.0);
         drive_until_idle(); // returns at once: the unref'd worker does not keep the loop alive
-        thaw_worker_terminate(handle2);
-        thaw_worker_set_ref(handle2, 1);
+        thaw_worker_terminate(handle2 as f64);
+        thaw_worker_set_ref(handle2 as f64, 1.0);
         drive_until_idle();
         let seen = unsafe { &*log.cast::<Log>() }.lock().unwrap().clone();
         assert_eq!(seen.last().map(|e| e.0), Some(WORKER_EVENT_EXIT));
@@ -5941,13 +5941,13 @@ mod worker_tests {
     extern "C" fn polling_entry() -> i32 {
         // Worker side polling: wait for one message from the parent, answer, finish.
         loop {
-            match thaw_worker_poll(0) {
+            match thaw_worker_poll(0.0) as u32 {
                 2 => {
                     let text = unsafe { std::ffi::CStr::from_ptr(thaw_worker_event_text()) }
                         .to_string_lossy()
                         .into_owned();
                     let reply = CString::new(format!("echo:{text}")).unwrap();
-                    thaw_worker_post(0, reply.as_ptr());
+                    thaw_worker_post(0.0, reply.as_ptr());
                     return 3;
                 }
                 0 => std::thread::sleep(Duration::from_millis(1)),
@@ -5960,12 +5960,12 @@ mod worker_tests {
     fn a_polled_worker_started_from_the_registered_entry_exchanges_messages_and_exits_with_its_status(
     ) {
         thaw_worker_register_entry(polling_entry);
-        let handle = thaw_worker_spawn_self(c"{}".as_ptr());
+        let handle = thaw_worker_spawn_self(c"{}".as_ptr()) as u64;
         assert_ne!(handle, 0);
-        thaw_worker_post(handle, c"ping".as_ptr());
+        thaw_worker_post(handle as f64, c"ping".as_ptr());
         let mut seen = Vec::new();
         while seen.last().map(|event: &(u32, String, i32)| event.0) != Some(4) {
-            let kind = thaw_worker_poll(handle);
+            let kind = thaw_worker_poll(handle as f64) as u32;
             if kind == 0 {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
@@ -5973,7 +5973,7 @@ mod worker_tests {
             let text = unsafe { std::ffi::CStr::from_ptr(thaw_worker_event_text()) }
                 .to_string_lossy()
                 .into_owned();
-            seen.push((kind, text, thaw_worker_event_code()));
+            seen.push((kind, text, thaw_worker_event_code() as i32));
         }
         assert_eq!(
             seen,
