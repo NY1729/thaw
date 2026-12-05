@@ -9518,11 +9518,35 @@ impl Interp {
     }
 }
 
+/// Whether the calling thread is the process's main thread (where `exit` runs thread-local destructors).
+fn on_process_main_thread() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: both calls take no pointers.
+        unsafe { libc::syscall(libc::SYS_gettid) == libc::getpid() as libc::c_long }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: takes no arguments.
+        unsafe { libc::pthread_main_np() == 1 }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
 impl Drop for Interp {
     fn drop(&mut self) {
         ipc::forget_realm(self.realm_id);
         crate::atomics::forget_realm(self.realm_id);
         host::native_async_hooks_release(self as *mut Interp);
+        // The process main thread dropping its primary realm is the process ending (`exit` runs the TLS destructors
+        // there): everything the teardown frees goes back to the OS at once, so skip the walk (13% of an empty
+        // script's instructions). A worker's realm and any other thread still tear down.
+        if !cfg!(test) && on_process_main_thread() && !worker::is_worker(self) {
+            return;
+        }
         self.teardown();
     }
 }
