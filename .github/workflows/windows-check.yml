@@ -137,6 +137,15 @@ jobs:
             ./target/debug/thaw.exe build hello.ts -o hello-bundle.exe --shared-rt --bundle
             ls thaw_rt-*.dll
             THAW_RT_DIR="$PWD/nowhere" LOCALAPPDATA="$PWD/nowhere" ./hello-bundle.exe
+            echo "-- install-rt / rt list / rt prune:"
+            hash=$(ls rtdir | head -1)
+            export THAW_RT_DIR="$PWD/rtdir2"
+            ./target/debug/thaw.exe install-rt "$hash"
+            ./target/debug/thaw.exe rt list | tee rt-list.txt
+            grep -q "$hash" rt-list.txt
+            ./target/debug/thaw.exe rt prune --keep 0000000000000000 | tee rt-prune.txt
+            grep -q "removed $hash" rt-prune.txt
+            test -z "$(./target/debug/thaw.exe rt list)"
           } 2>&1 | tee shared.log
         # the summary below runs even when the step above fails
       - name: shared runtime summary
