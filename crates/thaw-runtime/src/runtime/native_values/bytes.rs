@@ -1337,7 +1337,13 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
     kind: u8,
     js: u64,
 ) -> *mut u8 {
-    if offset.checked_add(len).is_none_or(|end| end > store_len) {
+    // Kinds from 16 are typed arrays (`16 + TypedKind`): `len` counts elements, `offset` is in bytes.
+    let typed = if kind >= 16 { typed_width(f64::from(kind - 16)) } else { None };
+    if kind >= 16 && typed.is_none() {
+        return std::ptr::null_mut();
+    }
+    let byte_len = len.checked_mul(typed.unwrap_or(1));
+    if byte_len.and_then(|bytes| offset.checked_add(bytes)).is_none_or(|end| end > store_len) {
         return std::ptr::null_mut();
     }
     let header = std::mem::size_of::<ByteView>() + std::mem::size_of::<ByteStore>();
@@ -1349,6 +1355,7 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
         0 => (BYTE_VIEW_BUFFER, len, offset),
         1 => (BYTE_VIEW_ARRAY_BUFFER, store_len, 0),
         2 => (BYTE_VIEW_DATAVIEW, len, offset),
+        16.. => (typed.map_or(0, width_tag), len, offset),
         _ => (0, len, offset),
     };
     let view = block.cast::<ByteView>();

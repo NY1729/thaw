@@ -1258,6 +1258,9 @@ pub(crate) enum Value {
 pub(crate) struct BytesRef {
     record: *const u8,
     _root: thaw_arena::ArenaRoot,
+    /// The element kind (`TypedKind` code) of a native typed array crossing to thaw-js, 0 for the byte kinds. Such a
+    /// value only exists to be written as a graph node (aliasing the store); it never lives in `any` data.
+    typed: u8,
 }
 
 unsafe extern "C" {
@@ -1346,11 +1349,16 @@ fn write_bytes_node(bytes: &Rc<BytesRef>, out: &mut Vec<u8>) {
         }
     };
     let pin = pin_bytes(bytes);
+    // A native typed array is `k` 16 + its element kind, with `l` counting elements.
+    let kind = if bytes.typed != 0 {
+        16 + bytes.typed
+    } else {
+        bytes.kind()
+    };
     out.extend_from_slice(
         format!(
-            "{{\"x\":{{\"p\":{},\"sl\":{store_len},\"o\":{offset},\"l\":{length},\"k\":{},\"pin\":{pin},\"u\":{}}}}}",
+            "{{\"x\":{{\"p\":{},\"sl\":{store_len},\"o\":{offset},\"l\":{length},\"k\":{kind},\"pin\":{pin},\"u\":{}}}}}",
             store as usize,
-            bytes.kind(),
             thaw_bytes_unpin as extern "C" fn(u64) as usize
         )
         .as_bytes(),
@@ -1390,6 +1398,7 @@ fn native_buffer_from_bytes(bytes: &[u8]) -> Option<Value> {
     Some(Value::Bytes(Rc::new(BytesRef {
         record,
         _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed: 0,
     })))
 }
 
@@ -1412,6 +1421,7 @@ fn external_bytes_value(node: &indexmap::IndexMap<Vec<u8>, Value>) -> Option<Val
     let release: extern "C" fn(u64) = unsafe { std::mem::transmute(release) };
     let record =
         unsafe { thaw_bytes_from_external(ptr as *mut u8, store_len, offset, len, kind, pin) };
+    let typed = kind.checked_sub(16).unwrap_or(0);
     if record.is_null() {
         release(pin);
         return None;
@@ -1421,6 +1431,7 @@ fn external_bytes_value(node: &indexmap::IndexMap<Vec<u8>, Value>) -> Option<Val
     Some(Value::Bytes(Rc::new(BytesRef {
         record,
         _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed,
     })))
 }
 
@@ -1433,6 +1444,7 @@ pub(crate) fn clone_bytes_value(bytes: &BytesRef) -> Value {
     Value::Bytes(Rc::new(BytesRef {
         record,
         _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed: 0,
     }))
 }
 
@@ -1445,7 +1457,32 @@ pub extern "C" fn thaw_json_from_bytes(record: *const u8) -> *mut Value {
     leak(Value::Bytes(Rc::new(BytesRef {
         record,
         _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed: 0,
     })))
+}
+
+/// A fresh `Json` box aliasing the native typed array `record` of element kind `kind` (`TypedKind` code), which crosses
+/// to thaw-js as a typed array over the same store.
+#[no_mangle]
+pub extern "C" fn thaw_json_from_typed(record: *const u8, kind: f64) -> *mut Value {
+    if record.is_null() {
+        return leak(Value::Null);
+    }
+    leak(Value::Bytes(Rc::new(BytesRef {
+        record,
+        _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed: kind as u8,
+    })))
+}
+
+/// The native typed array record behind a `Bytes` value of element kind `kind`, null for every other value (a thaw-js
+/// typed array that crossed by alias, or a native one that went out and came back).
+#[no_mangle]
+pub extern "C" fn thaw_json_as_typed(value: *const Value, kind: f64) -> *const u8 {
+    match unsafe { value.as_ref() } {
+        Some(Value::Bytes(bytes)) if bytes.typed == kind as u8 => bytes.record,
+        _ => std::ptr::null(),
+    }
 }
 
 /// The native view record behind a `Bytes` value, null for every other value.
@@ -18194,6 +18231,7 @@ mod bytes_pin_tests {
         let bytes = Rc::new(BytesRef {
             record: 0x1000 as *const u8,
             _root: thaw_arena::ArenaRoot::new(0x1000),
+            typed: 0,
         });
         let first = pin_bytes(&bytes);
         let second = pin_bytes(&bytes);
