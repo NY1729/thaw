@@ -2175,7 +2175,11 @@ impl<'a> FnLowerer<'a> {
                                 // instanceof_json_sentinel` entry, since
                                 // that helper's single-key check doesn't
                                 // fit this two-field shape.
-                                if matches!(class.sym.as_ref(), "Uint8Array" | "ArrayBuffer" | "DataView") {
+                                if matches!(
+                                    class.sym.as_ref(),
+                                    "Uint8Array" | "ArrayBuffer" | "SharedArrayBuffer" | "DataView"
+                                ) || TypedKind::from_class(class.sym.as_ref()).is_some()
+                                {
                                     // A real Buffer/Uint8Array crossing
                                     // into `any` via a *statically*-typed
                                     // (`HirType::Bytes`) source is caught
@@ -2407,7 +2411,7 @@ impl<'a> FnLowerer<'a> {
                     // path, above), handled by the ordinary dynamic-
                     // value dispatch below; only `Uint8Array`/`Array`
                     // need this dedicated native-shape check.
-                    if matches!(class.sym.as_ref(), "Uint8Array" | "Array" | "ArrayBuffer" | "DataView")
+                    if matches!(class.sym.as_ref(), "Uint8Array" | "Array" | "ArrayBuffer" | "SharedArrayBuffer" | "DataView")
                         && self.infer_expr_type_inner(&value)?.is_bytes()
                     {
                         let name = format!("__thaw_instanceof_value_{}", self.next_binding);
@@ -2427,8 +2431,28 @@ impl<'a> FnLowerer<'a> {
                                         Box::new(HirExpr::Lit(HirLit::F64(kind))),
                                     )
                                 };
+                                // A `SharedArrayBuffer` is an `ArrayBuffer` store flagged shared (`__thaw_bytes_kind(x, 8)`).
+                                let shared_flag = |want: f64| {
+                                    HirExpr::BinOp(
+                                        BinOp::EqEqEq,
+                                        Box::new(HirExpr::Call(
+                                            Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
+                                            vec![HirExpr::Var(name.clone()), HirExpr::Lit(HirLit::F64(8.0))],
+                                        )),
+                                        Box::new(HirExpr::Lit(HirLit::F64(want))),
+                                    )
+                                };
+                                let shared_is = |want: bool| {
+                                    HirExpr::Conditional(
+                                        Box::new(is_kind(1.0)),
+                                        Box::new(shared_flag(if want { 1.0 } else { 0.0 })),
+                                        Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                                        HirType::Bool,
+                                    )
+                                };
                                 match other {
-                                    "ArrayBuffer" => is_kind(1.0),
+                                    "ArrayBuffer" => shared_is(false),
+                                    "SharedArrayBuffer" => shared_is(true),
                                     "DataView" => is_kind(2.0),
                                     // A `Buffer` (kind 0) and a plain `Uint8Array` (kind 3) are both Uint8Arrays.
                                     _ => HirExpr::Conditional(
@@ -2963,6 +2987,30 @@ impl<'a> FnLowerer<'a> {
                     self.scope.insert(rhs_name.clone(), rhs_type.clone());
                     bindings.push((rhs_name.clone(), rhs_type, rhs));
                     rhs = HirExpr::Var(rhs_name);
+                }
+                // A bigint array element read is `bigint | undefined`; against an arithmetic operator `undefined`
+                // is a TypeError, so the present value is used directly.
+                if matches!(
+                    bin.op,
+                    BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::Mod
+                        | BinaryOp::Exp
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::LShift
+                        | BinaryOp::RShift
+                ) {
+                    let optional_bigint = HirType::Optional(Box::new(HirType::BigInt));
+                    if self.infer_expr_type(&lhs)? == optional_bigint {
+                        lhs = self.coerce_primitive_to_number(lhs)?;
+                    }
+                    if self.infer_expr_type(&rhs)? == optional_bigint {
+                        rhs = self.coerce_primitive_to_number(rhs)?;
+                    }
                 }
                 if let Some(result) = self.lower_bigint_arithmetic(&lhs, &rhs, bin.op)? {
                     return self.wrap_call_argument_bindings(result, &bindings);

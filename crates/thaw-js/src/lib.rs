@@ -3193,6 +3193,7 @@ impl Interp {
                         K::Bytes("ArrayBuffer { (detached), [byteLength]: 0 }".into())
                     }
                     Kind::ArrayBuffer(b) => {
+                        let shared = typed::bytes_is_shared(b);
                         let b = b.borrow();
                         let shown: Vec<String> =
                             b.iter().take(50).map(|x| format!("{x:02x}")).collect();
@@ -3206,7 +3207,12 @@ impl Interp {
                             String::new()
                         };
                         K::Bytes(format!(
-                            "ArrayBuffer {{ [Uint8Contents]: <{}{more}>, [byteLength]: {} }}",
+                            "{} {{ [Uint8Contents]: <{}{more}>, [byteLength]: {} }}",
+                            if shared {
+                                "SharedArrayBuffer"
+                            } else {
+                                "ArrayBuffer"
+                            },
                             shown.join(" "),
                             b.len()
                         ))

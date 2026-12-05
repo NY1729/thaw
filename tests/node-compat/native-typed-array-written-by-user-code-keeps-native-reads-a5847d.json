@@ -1,0 +1,5 @@
+{
+  "name": "native typed array written by user code keeps native reads",
+  "expect": "matched",
+  "source": "function touch(a: any): void { a[0] = 7; a[1] = 9; }\nfunction main(): void {\n  const n = 1000000;\n  const a = new Int32Array(n);\n  touch(a);\n  for (let i = 2; i < n; i++) a[i] = i;\n  let s = 0;\n  for (let r = 0; r < 5; r++) for (let i = 0; i < n; i++) s += a[i];\n  console.log(s, a[0], a[1]);\n}\n"
+}

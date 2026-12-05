@@ -1,0 +1,5 @@
+{
+  "name": "console.log prints native typed arrays and spread widens them",
+  "expect": "matched",
+  "source": "function main(): void {\n  const a = new Int32Array(5);\n  for (let i = 0; i < 5; i++) a[i] = i * i - 3;\n  console.log(a);\n  console.log(\"typed\", a, a.length);\n  const f = new Float32Array(3);\n  f[0] = 1.5; f[2] = -2;\n  console.log(f, [...f, 9]);\n  const b = new BigInt64Array(2);\n  b[1] = -7n;\n  console.log(b);\n  const u = new Uint8ClampedArray(2);\n  u[0] = 300;\n  console.log(u);\n  const sp = [...a];\n  console.log(sp, Math.max(...sp));\n}\n"
+}

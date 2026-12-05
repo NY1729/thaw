@@ -1,0 +1,5 @@
+{
+  "name": "BigInt64Array and BigUint64Array elements",
+  "expect": "matched",
+  "source": "function main(): void {\n  const a = new BigInt64Array(3);\n  const u = new BigUint64Array(2);\n  a[0] = 5n; a[1] = -9223372036854775808n; a[2] = 9223372036854775808n;\n  u[0] = 18446744073709551615n; u[1] = -1n;\n  console.log(a[0], a[1], a[2], a[3], a.length, a.byteLength);\n  console.log(u[0], u[1], u.byteLength);\n  let t = 0n;\n  for (let i = 0; i < a.length; i++) t += a[i] % 7n;\n  console.log(t);\n  a[0] += 10n;\n  console.log(a[0] + 1n, a[0] * 2n);\n  const ab = new ArrayBuffer(16);\n  const big = new BigInt64Array(ab);\n  const small = new Int32Array(ab);\n  big[1] = 4294967297n;\n  console.log(small[2], small[3], big.length);\n}\n"
+}

@@ -1,0 +1,5 @@
+{
+  "name": "typed array parameters read natively",
+  "expect": "matched",
+  "source": "function sum(a: Int32Array): number {\n  let s = 0;\n  for (let i = 0; i < a.length; i++) s += a[i];\n  return s;\n}\nfunction bump(a: Float64Array, by: number): void {\n  for (let i = 0; i < a.length; i++) a[i] += by;\n}\nfunction fillBig(a: BigInt64Array): bigint {\n  a.fill(3n);\n  return a[0] + a[a.length - 1];\n}\nfunction main(): void {\n  const n = 2000000;\n  const a = new Int32Array(n);\n  for (let i = 0; i < n; i++) a[i] = i % 7;\n  console.log(sum(a), sum(a));\n  const f = new Float64Array(4);\n  bump(f, 0.5); bump(f, 1);\n  console.log(f[0], f[3]);\n  const b = new BigInt64Array(3);\n  console.log(fillBig(b), b[1]);\n  const raw = new Int32Array(3);\n  raw[2] = 9;\n  const slice = raw.subarray(1);\n  console.log(sum(slice), sum(raw));\n}\n"
+}
