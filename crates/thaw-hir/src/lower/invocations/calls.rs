@@ -1930,8 +1930,11 @@ impl<'a> FnLowerer<'a> {
                             (Expr::Ident(class), MemberProp::Ident(property))
                                 if TypedKind::from_class(class.sym.as_ref()).is_some()
                                     && matches!(property.sym.as_ref(), "from" | "of")
-                                    && !inner.args.is_empty()
-                                    && inner.args.iter().all(|a| a.spread.is_none()))
+                                    && inner.args.iter().all(|a| a.spread.is_none())
+                                    && (property.sym == *"of" && !inner.args.is_empty()
+                                        || property.sym == *"from"
+                                            && (inner.args.len() == 2
+                                                || matches!(inner.args.as_slice(), [only] if matches!(only.expr.as_ref(), Expr::Array(_) | Expr::Object(_))))))
                         {
                             self.native_u8_args.insert(inner.args.as_ptr() as usize);
                         }

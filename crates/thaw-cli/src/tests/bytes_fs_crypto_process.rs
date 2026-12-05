@@ -1073,3 +1073,69 @@ fn thawjs_typed_arrays_keep_kind_across_the_boundary() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "3 1.5 0 -4 24\nFloat64Array(3) [ 1.5, 7, -4 ]\n4464 -1 2 4\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_typed_array_statics_search_and_instanceof_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_array_statics_search-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const f = new Float64Array([3, 1, 2, 1]);
+  console.log(f.indexOf(1), f.lastIndexOf(1), f.includes(2), f.includes(9));
+  console.log([...f.entries()], [...f.keys()], [...f.values()]);
+  console.log(f.toString(), String(f), f.join("-"));
+  console.log(Array.from(f), Array.from(f, (x) => x * 2));
+  console.log(Object.keys(f), Object.entries(f));
+  const a = new Int32Array(3);
+  a.set(new Int32Array([1, 2]), 1);
+  console.log(a);
+  const b = new Float64Array([1.5, 2.5, 3.5]);
+  a.set(b);
+  console.log(a);
+  console.log(Float64Array.from([1, 2, 3], (x) => x + 1), Int32Array.of(4, 5, 6));
+  console.log(Int32Array.from({ length: 3 }, (_, i) => i * i));
+  const i32 = new Int32Array([5, 6, 7]);
+  const o: any = { a: i32 };
+  console.log(o.a instanceof Int32Array, o.a instanceof Float64Array, o.a.length, o.a[1]);
+  const t = Int16Array.from([1, 2, 3], (x) => x * 2);
+  console.log(t, t instanceof Int16Array);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "1 3 true false\n[ [ 0, 3 ], [ 1, 1 ], [ 2, 2 ], [ 3, 1 ] ] [ 0, 1, 2, 3 ] [ 3, 1, 2, 1 ]\n3,1,2,1 3,1,2,1 3-1-2-1\n[ 3, 1, 2, 1 ] [ 6, 2, 4, 2 ]\n[ '0', '1', '2', '3' ] [ [ '0', 3 ], [ '1', 1 ], [ '2', 2 ], [ '3', 1 ] ]\nInt32Array(3) [ 0, 1, 2 ]\nInt32Array(3) [ 1, 2, 3 ]\nFloat64Array(3) [ 2, 3, 4 ] Int32Array(3) [ 4, 5, 6 ]\nInt32Array(3) [ 0, 1, 4 ]\ntrue false 3 6\nInt16Array(3) [ 2, 4, 6 ] true\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn structured_clone_copies_thawjs_typed_arrays_and_from_takes_iterables() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-structured_clone_copies_typed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const C: any = Float64Array;
+  const live: any = new C([3, 1, 2]);
+  const copy = structuredClone(live);
+  copy[0] = 99;
+  console.log(live[0], copy[0], copy.length, copy instanceof Float64Array, copy);
+  const big: any = new BigInt64Array(2);
+  big[1] = -5n;
+  const bigCopy = structuredClone(big);
+  console.log(bigCopy, bigCopy[1]);
+  console.log(Float64Array.from("123"), Int8Array.from(new Set([1, 2, 3])));
+  console.log(Uint16Array.from("45", (x) => Number(x) * 2));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "3 99 3 true Float64Array(3) [ 99, 1, 2 ]\nBigInt64Array(2) [ 0n, -5n ] -5n\nFloat64Array(3) [ 1, 2, 3 ] Int8Array(3) [ 1, 2, 3 ]\nUint16Array(2) [ 8, 10 ]\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

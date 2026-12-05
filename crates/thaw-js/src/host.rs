@@ -3633,8 +3633,12 @@ fn typed_probe_text(it: &mut Interp, v: &Value) -> String {
     };
     // a Buffer answers its own name, so the console prints `<Buffer 61>` for one nested in a value
     let buffer = is_buffer_value(v);
-    let (name, len) = match &*o.kind.borrow() {
-        Kind::Typed(t) => (if buffer { "Buffer" } else { t.ty.name() }, t.cur_len()),
+    let (name, len, shared) = match &*o.kind.borrow() {
+        Kind::Typed(t) => (
+            if buffer { "Buffer" } else { t.ty.name() },
+            t.cur_len(),
+            !crate::typed::bytes_is_plain_owned(&t.data),
+        ),
         _ => return String::new(),
     };
     let mut items = Vec::with_capacity(len);
@@ -3650,8 +3654,9 @@ fn typed_probe_text(it: &mut Interp, v: &Value) -> String {
         });
     }
     format!(
-        r#"{{"n":"{name}","v":[{}]{}}}"#,
+        r#"{{"n":"{name}","v":[{}]{}{}}}"#,
         items.join(","),
+        if shared { r#","sab":1"# } else { "" },
         typed_probe_extra(it, v)
     )
 }

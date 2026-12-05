@@ -1266,6 +1266,7 @@ pub(crate) struct BytesRef {
 unsafe extern "C" {
     fn thaw_bytes_clone_kind(buffer: *const u8) -> *mut u8;
     fn thaw_typed_slice(buffer: *const u8, start: f64, end: f64, kind: f64) -> *mut u8;
+    fn thaw_typed_alloc(n: f64, kind: f64) -> *mut u8;
     fn thaw_bytes_alloc(size: f64) -> *mut u8;
     fn thaw_bytes_from_external(
         store_data: *mut u8,
@@ -1350,6 +1351,20 @@ impl BytesRef {
                 _ => Ok(half_bits_to_f64(at.cast::<u16>().read_unaligned())),
             })
         }
+    }
+
+    /// `typed[index] = bigint` for the BigInt64/BigUint64 kinds (wrapped to 64 bits).
+    fn typed_store_big(&self, index: usize, value: i128) {
+        let data = unsafe { thaw_bytes_data(self.record) };
+        if data.is_null() || index >= self.len() || !matches!(self.typed, 9 | 10) {
+            return;
+        }
+        // SAFETY: `index < len` 8-byte elements lie inside the view.
+        unsafe {
+            data.add(index * 8)
+                .cast::<u64>()
+                .write_unaligned(value as u64)
+        };
     }
 
     /// `typed[index] = number` with the element conversion (out of range ignored; BigInt kinds and Float16 not written).
@@ -1555,6 +1570,59 @@ pub(crate) fn clone_bytes_value(bytes: &BytesRef) -> Value {
         _root: thaw_arena::ArenaRoot::new(record as usize),
         typed: bytes.typed,
     }))
+}
+
+/// The `TypedKind` code of a typed array class name (`Float16Array` is not copied here: no half-float encoder).
+fn typed_code_of_name(name: &str) -> Option<u8> {
+    Some(match name {
+        "Int8Array" => 1,
+        "Uint8ClampedArray" => 2,
+        "Int16Array" => 3,
+        "Uint16Array" => 4,
+        "Int32Array" => 5,
+        "Uint32Array" => 6,
+        "Float32Array" => 7,
+        "Float64Array" => 8,
+        "BigInt64Array" => 9,
+        "BigUint64Array" => 10,
+        _ => return None,
+    })
+}
+
+/// Whether a host typed-array probe (`{"n":name,"v":[..]}`) describes a plain-buffer array of a copyable kind.
+pub(crate) fn typed_probe_is_copyable(probe: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(probe).is_ok_and(|json| {
+        json.get("sab").is_none()
+            && json
+                .get("n")
+                .and_then(|n| n.as_str())
+                .and_then(typed_code_of_name)
+                .is_some()
+    })
+}
+
+/// A native typed array holding a copy of the elements of a host typed-array probe.
+pub(crate) fn typed_value_from_probe(probe: &str) -> Option<Value> {
+    let json = serde_json::from_str::<serde_json::Value>(probe).ok()?;
+    let code = typed_code_of_name(json.get("n")?.as_str()?)?;
+    let items = json.get("v")?.as_array()?;
+    let record = unsafe { thaw_typed_alloc(items.len() as f64, f64::from(code)) };
+    if record.is_null() {
+        return None;
+    }
+    let bytes = BytesRef {
+        record,
+        _root: thaw_arena::ArenaRoot::new(record as usize),
+        typed: code,
+    };
+    for (index, item) in items.iter().enumerate() {
+        let text = item.as_str()?;
+        match text.strip_suffix('n') {
+            Some(digits) => bytes.typed_store_big(index, digits.parse::<i128>().ok()?),
+            None => bytes.typed_store(index, text.parse::<f64>().ok()?),
+        }
+    }
+    Some(Value::Bytes(Rc::new(bytes)))
 }
 
 /// A fresh `Json` box aliasing the native byte view `record`.
