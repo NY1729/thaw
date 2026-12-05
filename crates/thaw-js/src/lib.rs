@@ -40,6 +40,7 @@ mod cpu_profile;
 mod jsstr;
 pub mod mem_trace;
 mod profile;
+mod propic;
 mod regexp_statics;
 pub use jsstr::JsStr;
 
@@ -1800,7 +1801,7 @@ pub(crate) fn number_to_string(n: f64) -> String {
             _ => s,
         }
     } else if n.fract() == 0.0 && n.abs() < 9007199254740992.0 {
-        format!("{n:.0}")
+        (n as i64).to_string()
     } else if n.fract() == 0.0 {
         // large integers: the shortest round-trip digits, zero padded (not the exact binary value)
         let s = format!("{:e}", n.abs());
