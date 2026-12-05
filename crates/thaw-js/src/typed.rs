@@ -755,13 +755,7 @@ impl Interp {
 
     /// The storage behind an ArrayBuffer receiver (a SharedArrayBuffer is not one: V8 rejects it too).
     fn ab_receiver(&mut self, this: &Value, method: &str) -> R<Bytes> {
-        let shared = match this {
-            Value::Object(o) => match (&*o.proto.borrow(), &self.rt.sharedarraybuffer_proto) {
-                (Some(op), Some(sp)) => Rc::ptr_eq(op, sp),
-                _ => false,
-            },
-            _ => false,
-        };
+        let shared = Self::bytes_of_buffer(this).is_some_and(|b| b.sab.is_some());
         match Self::bytes_of_buffer(this) {
             Some(b) if !shared => Ok(b),
             _ => {
@@ -787,7 +781,7 @@ impl Interp {
         if matches!(m, Value::Undefined) {
             return Ok(None);
         }
-        let m = self.num(&m);
+        let m = self.tonum(&m)?;
         let m = if m.is_nan() { 0.0 } else { m.trunc() };
         if !(0.0..=9007199254740991.0).contains(&m) || len as f64 > m {
             return self.throw_error("RangeError", "Invalid array buffer max length");
@@ -805,7 +799,7 @@ impl Interp {
                 "Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>",
             );
         };
-        let n = self.num(&arg(a, 0));
+        let n = self.tonum(&arg(a, 0))?;
         let n = if n.is_nan() { 0.0 } else { n.trunc() };
         if !(0.0..=9007199254740991.0).contains(&n) {
             return self.throw_error(
@@ -914,11 +908,16 @@ impl Interp {
             },
         )?;
         let n = self.index_of(&arg(args, 0), "array buffer length")?;
+        // the options are validated before the prototype is read from newTarget, the allocation limits after it
+        let max = self.ab_max_option(&arg(args, 1), n as usize)?;
         self.native_proto()?;
         if n > 2f64.powi(32) {
             return self.throw_error("RangeError", "Array buffer allocation failed");
         }
-        let max = self.ab_max_option(&arg(args, 1), n as usize)?;
+        // a resizable ArrayBuffer only reserves address space: anything past the 48-bit user space cannot be
+        if !shared && max.is_some_and(|m| m as f64 > 2f64.powi(48)) {
+            return self.throw_error("RangeError", "Array buffer allocation failed");
+        }
         let obj = if shared {
             // a growable block reserves its whole maximum now
             if max.is_some_and(|m| m as f64 > 2f64.powi(32)) {
@@ -1308,7 +1307,10 @@ impl Interp {
                 );
             }
             let cur = data.borrow().len() as f64;
-            let (s, e) = (s.min(cur), e.min(cur));
+            // the resolved window must still fit the buffer the coercions may have shrunk
+            if s.max(e) > cur {
+                return it.throw_error("RangeError", "Invalid array buffer length");
+            }
             let bytes = if e > s {
                 data.borrow()[s as usize..e as usize].to_vec()
             } else {
@@ -1368,9 +1370,7 @@ impl Interp {
             put_hidden(&sab_proto, "constructor", sab.clone());
         }
         self.set_native(&sab_proto, "slice", |it, this, a| {
-            let Some(data) = Self::bytes_of_buffer(this) else {
-                return it.throw_error("TypeError", "Receiver is not a SharedArrayBuffer");
-            };
+            let data = sab_receiver(it, this, "SharedArrayBuffer.prototype.slice")?;
             let out = Self::slice_bytes(it, &data, a);
             let copy = new_sab_bytes(out.len());
             copy.borrow_mut().copy_from_slice(&out);
@@ -1378,15 +1378,9 @@ impl Interp {
         });
         // a SharedArrayBuffer receiver's storage, or V8's TypeError (a plain ArrayBuffer is not one)
         fn sab_receiver(it: &mut Interp, this: &Value, method: &str) -> R<Bytes> {
-            let shared = match this {
-                Value::Object(o) => match (&*o.proto.borrow(), &it.rt.sharedarraybuffer_proto) {
-                    (Some(op), Some(sp)) => Rc::ptr_eq(op, sp),
-                    _ => false,
-                },
-                _ => false,
-            };
+            let shared = Interp::bytes_of_buffer(this).is_some_and(|b| b.sab.is_some());
             match Interp::bytes_of_buffer(this) {
-                Some(b) if shared && b.sab.is_some() => Ok(b),
+                Some(b) if shared => Ok(b),
                 _ => {
                     let desc = if matches!(this, Value::Object(_)) {
                         "#<Object>"
@@ -1420,7 +1414,7 @@ impl Interp {
                     "Method SharedArrayBuffer.prototype.grow called on incompatible receiver #<SharedArrayBuffer>",
                 );
             }
-            let n = it.num(&arg(a, 0));
+            let n = it.tonum(&arg(a, 0))?;
             let n = if n.is_nan() { 0.0 } else { n.trunc() };
             if !(0.0..=9007199254740991.0).contains(&n) || !grow_sab(&data, n as usize) {
                 return it.throw_error(
@@ -1435,7 +1429,7 @@ impl Interp {
         // length-tracking and out-of-bounds views (the prelude's brand checks and DataView / structuredClone use them)
         let oob = self.native(|_, _, a| {
             Ok(Value::Bool(
-                Self::typed_of(&arg(a, 0)).is_some_and(|t| !t.live()),
+                Self::typed_of(&arg(a, 0)).is_some_and(|t| t.gone()),
             ))
         });
         g.declare("__thaw_ta_oob", oob, true);
@@ -1445,6 +1439,13 @@ impl Interp {
             ))
         });
         g.declare("__thaw_ta_track", track, true);
+        // [[ByteOffset]] as stored (the `byteOffset` getter reports 0 for an out-of-bounds view)
+        let rawoff = self.native(|_, _, a| {
+            Ok(Value::Number(
+                Self::typed_of(&arg(a, 0)).map_or(0.0, |t| t.off as f64),
+            ))
+        });
+        g.declare("__thaw_ta_rawoff", rawoff, true);
         let imm = self.native(|_, _, a| {
             Ok(Value::Bool(
                 Self::typed_of(&arg(a, 0)).is_some_and(|t| is_immutable(&t.data)),
@@ -1554,6 +1555,9 @@ impl Interp {
             let Some(t) = Self::typed_of(this) else {
                 return it.throw_error("TypeError", "this is not a typed array.");
             };
+            if is_immutable(&t.data) {
+                return it.throw_error("TypeError", "Cannot modify an immutable ArrayBuffer");
+            }
             let off = match arg(a, 1) {
                 Value::Undefined => 0,
                 v => {
@@ -1617,6 +1621,8 @@ impl Interp {
                         i
                     }
                     None => {
+                        // the target's length is read before the source's `length` getter can resize it
+                        let tlen = t.cur_len();
                         let n = it.get(&arg(a, 0), "length")?;
                         let n = it.tonum(&n)?;
                         let n = if n.is_nan() {
@@ -1624,7 +1630,7 @@ impl Interp {
                         } else {
                             n.trunc().max(0.0) as usize
                         };
-                        if off + n > t.cur_len() {
+                        if off + n > tlen {
                             return it.throw_error("RangeError", "offset is out of bounds");
                         }
                         for i in 0..n {
@@ -1644,13 +1650,11 @@ impl Interp {
             let Some(t) = Self::typed_of(this) else {
                 return it.throw_error("TypeError", "this is not a typed array.");
             };
-            if is_detached(&t.data) {
-                return it.throw_error(
-                    "TypeError",
-                    "Cannot perform Construct on a detached ArrayBuffer",
-                );
-            }
-            let n = t.cur_len() as f64;
+            // the JS wrapper passes the length its indices were clamped against
+            let n = match arg(a, 2) {
+                Value::Number(x) => x,
+                _ => t.cur_len() as f64,
+            };
             let rel = |it: &mut Interp, v: Value, d: f64| -> R<f64> {
                 let x = if matches!(v, Value::Undefined) {
                     d
@@ -1668,6 +1672,19 @@ impl Interp {
             let len = if e > s { (e - s) as usize } else { 0 };
             // a length-tracking view with no end stays tracking (spec: the result's length is auto too)
             let track = t.track && matches!(arg(a, 1), Value::Undefined);
+            // the new view is constructed over the buffer as it is now (the coercions above may have resized or
+            // detached it), so it is checked like `new TA(buffer, byteOffset, length)`
+            if is_detached(&t.data) {
+                return it.throw_error(
+                    "TypeError",
+                    "Cannot perform Construct on a detached ArrayBuffer",
+                );
+            }
+            let begin = t.off + s as usize * t.ty.size();
+            let blen = t.data.borrow().len();
+            if begin > blen || (!track && begin + len * t.ty.size() > blen) {
+                return it.throw_error("RangeError", "Invalid typed array length");
+            }
             let view = it.new_typed(
                 t.ty,
                 t.abuf.clone(),
@@ -1686,13 +1703,18 @@ impl Interp {
             let Some(t) = Self::typed_of(this) else {
                 return it.throw_error("TypeError", "this is not a typed array.");
             };
-            if t.gone() {
+            if t.gone() && matches!(arg(a, 2), Value::Undefined) {
                 return it.throw_error(
                     "TypeError",
                     "Cannot perform %TypedArray%.prototype.slice on a detached ArrayBuffer",
                 );
             }
-            let n = t.cur_len() as f64;
+            // the JS wrapper passes the length its indices were clamped against (the coercions may have
+            // resized the buffer since)
+            let n = match arg(a, 2) {
+                Value::Number(x) => x,
+                _ => t.cur_len() as f64,
+            };
             let rel = |it: &mut Interp, v: Value, d: f64| -> R<f64> {
                 let x = if matches!(v, Value::Undefined) {
                     d
@@ -1708,13 +1730,25 @@ impl Interp {
             };
             let (s, e) = (rel(it, arg(a, 0), 0.0)?, rel(it, arg(a, 1), n)?);
             let (s, e) = (s as usize, (e as usize).max(s as usize));
-            // same element type on both sides: the bytes copy as they are (no f64 round trip)
+            // the result has the count computed up front; the copy re-validates the source and only
+            // covers what is still inside it (the rest stays zero)
             let out = it.typed_with_len(t.ty, e - s);
-            let o = Self::typed_of(&out).unwrap();
-            let size = t.ty.size();
-            let src = t.data.borrow();
-            o.data.borrow_mut()[..(e - s) * size]
-                .copy_from_slice(&src[t.off + s * size..t.off + e * size]);
+            if e > s {
+                if t.gone() {
+                    return it.throw_error(
+                        "TypeError",
+                        "Cannot perform %TypedArray%.prototype.slice on a detached ArrayBuffer",
+                    );
+                }
+                let e = e.min(t.cur_len());
+                if e > s {
+                    let o = Self::typed_of(&out).unwrap();
+                    let size = t.ty.size();
+                    let src = t.data.borrow();
+                    o.data.borrow_mut()[..(e - s) * size]
+                        .copy_from_slice(&src[t.off + s * size..t.off + e * size]);
+                }
+            }
             if let (Value::Object(v), Value::Object(r)) = (&out, this) {
                 *v.proto.borrow_mut() = r.proto.borrow().clone();
             }
@@ -1733,33 +1767,31 @@ impl Interp {
                     "Cannot perform %TypedArray%.prototype.with on a detached ArrayBuffer",
                 );
             }
-            // the relative index, then the value's conversion (which may detach or shrink), then the bounds
+            // the length is read first; the relative index, then the value's conversion (which may detach or
+            // resize), then IsValidIntegerIndex against the length now, then a copy of the original length
+            let n = t.cur_len();
             let rel = match it.tonum(&arg(a, 0))?.trunc() {
                 x if x.is_nan() => 0.0,
                 x => x,
             };
+            let idx = if rel < 0.0 { n as f64 + rel } else { rel };
             let scratch = it.typed_with_len(t.ty, 1);
             let sc = Self::typed_of(&scratch).unwrap();
             sc.set_value(it, 0, &arg(a, 1))?;
             let value = sc.get_value(0).unwrap_or(Value::Undefined);
-            if t.gone() {
-                return it.throw_error(
-                    "TypeError",
-                    "Cannot perform %TypedArray%.prototype.with on a detached ArrayBuffer",
-                );
+            if !(idx >= 0.0 && idx < t.cur_len() as f64) {
+                return it.throw_error("RangeError", "Invalid typed array index");
             }
-            let n = t.cur_len();
-            let idx = if rel < 0.0 { n as f64 + rel } else { rel };
-            let in_range = idx >= 0.0 && idx < n as f64;
-            let at = if in_range { idx as usize } else { n };
             let out = it.typed_with_len(t.ty, n);
             let o = Self::typed_of(&out).unwrap();
-            let size = t.ty.size();
-            let bytes = n * size;
-            o.data.borrow_mut()[..bytes].copy_from_slice(&t.data.borrow()[t.off..t.off + bytes]);
-            o.set_value(it, at, &value)?;
-            if !in_range {
-                return it.throw_error("RangeError", "Invalid typed array index");
+            for k in 0..n {
+                // an element past the shrunk buffer reads undefined (a TypeError for BigInt arrays)
+                let v = if k == idx as usize {
+                    Some(value.clone())
+                } else {
+                    t.get_value(k)
+                };
+                o.set_value(it, k, &v.unwrap_or(Value::Undefined))?;
             }
             Ok(out)
         });
@@ -1931,8 +1963,8 @@ const TYPED_PRELUDE: &str = r#"
     if (args.length === 1 && typeof args[0] === 'number' && r.length < args[0]) throw new TypeError('constructor returned a too short TypedArray');
     return r;
   }
-  function speciesCreate(o, args, count, writes) {
-    var r = createFrom(speciesCtor(o), args);
+  function speciesCreate(o, args, count, writes, C) {
+    var r = createFrom(C === undefined ? speciesCtor(o) : C, args);
     if (writes && __thaw_ta_imm(r)) throw new TypeError('constructor returned a view of an immutable ArrayBuffer');
     if (isBig(r) !== isBig(o)) throw new TypeError('Content type mismatch');
     if (count !== undefined && r.length < count) throw new TypeError('species constructor returned a too short TypedArray');
@@ -2016,16 +2048,17 @@ const TYPED_PRELUDE: &str = r#"
     if (mapFn !== undefined && typeof mapFn !== 'function') throw new TypeError(String(mapFn) + ' is not a function');
     var using = src === undefined || src === null ? src[ITER] : Object(src)[ITER];
     if (using !== undefined && using !== null && typeof using !== 'function') throw new TypeError('source[Symbol.iterator] is not a function');
-    var items;
+    var items, lazy, lazyLen;
     // an array or typed array with the intrinsic `values` iterator: read it natively (the protocol walk costs ~3us per element)
     if (using !== undefined && using !== null && ((isTA(src) && using === TP.values) || (Array.isArray(src) && using === Array.prototype.values))) items = Array.from(src);
     else if (using !== undefined && using !== null) items = Array.from({ [ITER]: function () { return rApply(using, src, []); } });
-    else { var o = Object(src), n = Math.min(Math.max(toInt(o.length), 0), 9007199254740991); items = []; for (var i = 0; i < n; i++) items.push(o[i]); }
-    var len = items.length, r = createFrom(C, [len]);
+    // an array-like: the length is read, the result constructed, and only then the elements (each read, mapped, set in turn)
+    else { lazy = Object(src); lazyLen = Math.min(Math.max(toInt(lazy.length), 0), 9007199254740991); }
+    var len = lazy ? lazyLen : items.length, r = createFrom(C, [len]);
     if (__thaw_ta_imm(r)) throw new TypeError('constructor returned a view of an immutable ArrayBuffer');
-    if (mapFn === undefined && isTA(r) && r.length === len) { TP.set.call(r, items); return r; }
+    if (!lazy && mapFn === undefined && isTA(r) && r.length === len) { TP.set.call(r, items); return r; }
     for (var k = 0; k < len; k++) {
-      var v = items[k];
+      var v = lazy ? lazy[k] : items[k];
       if (mapFn !== undefined) v = rApply(mapFn, thisArg, [v, k]);
       if (!Reflect.set(r, k, v)) throw new TypeError('Cannot set element ' + k);
     }
@@ -2073,8 +2106,8 @@ const TYPED_PRELUDE: &str = r#"
     if (!isTA(this)) throw new TypeError('this is not a typed array.');
     if (gone(this)) throw new TypeError('Cannot perform %TypedArray%.prototype.slice on a detached ArrayBuffer');
     var len = this.length, s = relIdx(start, len, 0), e = relIdx(end, len, len), C = speciesCtor(this);
-    if (plainCtor(C, this)) return nSlice.call(this, s, e);
-    var cnt = Math.max(e - s, 0), r = speciesCreate(this, [cnt], cnt, true);
+    if (plainCtor(C, this)) return nSlice.call(this, s, e, len);
+    var cnt = Math.max(e - s, 0), r = speciesCreate(this, [cnt], cnt, true, C);
     if (cnt > 0) {
       if (gone(this)) throw new TypeError('Cannot perform %TypedArray%.prototype.slice on a detached ArrayBuffer');
       e = Math.min(e, this.length);
@@ -2084,12 +2117,12 @@ const TYPED_PRELUDE: &str = r#"
   });
   def(TP, 'subarray', function (begin, end) {
     if (!isTA(this)) throw new TypeError('this is not a typed array.');
-    var len = this.length, off = this.byteOffset, buf = this.buffer, tracking = __thaw_ta_track(this);
+    var len = this.length, off = __thaw_ta_rawoff(this), buf = this.buffer, tracking = __thaw_ta_track(this);
     var s = relIdx(begin, len, 0), e = relIdx(end, len, len), C = speciesCtor(this);
-    if (plainCtor(C, this)) return nSub.call(this, s, end === undefined ? undefined : e);
+    if (plainCtor(C, this)) return nSub.call(this, s, end === undefined ? undefined : e, len);
     var args = [buf, off + s * this.BYTES_PER_ELEMENT];
     if (!(end === undefined && tracking)) args.push(Math.max(e - s, 0));
-    return speciesCreate(this, args);
+    return speciesCreate(this, args, undefined, false, C);
   });
   // ArrayBuffer.prototype.slice: relative indices, then SpeciesConstructor and the checks on what it builds
   var abSlice = ArrayBuffer.prototype.slice, AB = ArrayBuffer;
@@ -2114,6 +2147,27 @@ const TYPED_PRELUDE: &str = r#"
     if (detGet.call(this)) throw new TypeError('Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer');
     var avail = Math.max(Math.min(n, this.byteLength - first), 0);
     if (avail > 0) new Uint8Array(r).set(new Uint8Array(this, first, avail));
+    return r;
+  });
+  // SharedArrayBuffer.prototype.slice: the same species protocol over shared buffers
+  var sabSlice = SharedArrayBuffer.prototype.slice, SAB = SharedArrayBuffer;
+  var sabLenGet = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get;
+  def(SharedArrayBuffer.prototype, 'slice', function slice(start, end) {
+    var len;
+    try { len = sabLenGet.call(this); } catch (e) { return rApply(sabSlice, this, [start, end]); } // the native names the bad receiver
+    var first = relIdx(start, len, 0), fin = relIdx(end, len, len), n = Math.max(fin - first, 0);
+    var C = this.constructor, S = SAB;
+    if (C !== undefined) {
+      if ((typeof C !== 'object' && typeof C !== 'function') || C === null) throw new TypeError('object.constructor is not an object');
+      var sp = C[SPECIES];
+      if (sp !== undefined && sp !== null) { if (!isCtor(sp)) throw new TypeError('object.constructor[Symbol.species] is not a constructor'); S = sp; }
+    }
+    if (S === SAB) return rApply(sabSlice, this, [first, fin]);
+    var r = rConstruct(S, [n]), rl;
+    try { rl = sabLenGet.call(r); } catch (e) { throw new TypeError('species constructor did not return a SharedArrayBuffer'); }
+    if (r === this) throw new TypeError('species constructor returned the same SharedArrayBuffer');
+    if (rl < n) throw new TypeError('species constructor returned a too small SharedArrayBuffer');
+    if (n > 0) new Uint8Array(r).set(new Uint8Array(this, first, n));
     return r;
   });
   // Uint8Array base64 / hex (proposal-arraybuffer-base64): FromBase64 / FromHex return {read, bytes, error}.

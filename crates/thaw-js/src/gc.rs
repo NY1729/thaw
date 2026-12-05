@@ -111,6 +111,13 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
             value_edge(f, v);
         }
     }
+    // Weak-collection values owned by this key (`weak.rs`): one clone each, so a value that refers back to its key
+    // is a plain cycle.
+    if let Some(t) = weak.as_ref() {
+        for (_, v) in t.iter() {
+            value_edge(&mut buf, v);
+        }
+    }
     // Every variant is named (no `_ =>`): a new `Kind` must be classified here.
     match &*kind {
         // Strong captures inside a native closure are not visible here; they count as external.
@@ -167,9 +174,15 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
             }
         }
         // A live iterator's collection (`cursor` is a bare `Rc<Cell>`, not a node).
+<<<<<<< HEAD
         Kind::CollIter(c) => f(Edge::Obj(&c.src)),
         Kind::Typed(t) => f(Edge::Obj(&t.abuf)),
         Kind::ArgMap(m) => f(Edge::Scope(&m.frame)),
+=======
+        Kind::CollIter(c) => buf.push(Edge::Obj(&c.src)),
+        Kind::Typed(t) => buf.push(Edge::Obj(&t.abuf)),
+        Kind::ArgMap(m) => buf.push(Edge::Scope(&m.frame)),
+>>>>>>> origin/main
         Kind::Proxy(p) => {
             // A `ProxyData` with another owner (a trap in flight) is opaque: its target and handler keep their counts.
             value_edge(f, &p.target);
