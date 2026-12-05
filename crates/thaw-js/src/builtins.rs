@@ -248,6 +248,9 @@ pub(crate) const PRELUDE: &str = r#"
   Object.defineProperty(Function.prototype, Symbol.hasInstance, { value: function (v) {
     'use strict';
     if (typeof this !== 'function') return false;
+    // a bound function asks its target (InstanceofOperator)
+    var bt = typeof __thaw_bound_target === 'function' ? __thaw_bound_target(this) : undefined;
+    if (bt !== undefined) return v instanceof bt;
     if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return false;
     var p = this.prototype;
     if (p === null || (typeof p !== 'object' && typeof p !== 'function')) throw new TypeError("Function has non-object prototype '" + String(p) + "' in instanceof check");
@@ -2833,6 +2836,16 @@ impl Interp {
             };
             it.call(this, &arg(args, 0), &list)
         });
+        // the target of a bound function (for OrdinaryHasInstance), or undefined
+        let bound_target = self.native(|it, _, a| {
+            Ok(match arg(a, 0) {
+                Value::Object(o) => it.rt.bound_target(&o).unwrap_or(Value::Undefined),
+                _ => Value::Undefined,
+            })
+        });
+        self.global
+            .clone()
+            .declare("__thaw_bound_target", bound_target, true);
         self.set_native(&fp, "bind", |it, this, args| {
             if !this.is_callable() {
                 return it.throw_error("TypeError", "Bind must be called on a function");
@@ -4389,7 +4402,7 @@ impl Interp {
             let dp = dp.clone();
             move |it, this, args| {
                 // `Date()` without `new` is the current time as a string
-                if !std::mem::take(&mut it.rt.constructing) && matches!(this, Value::Undefined) {
+                if !std::mem::take(&mut it.rt.constructing) && it.rt.pending_nt.is_none() {
                     let o = new_obj(Some(dp.clone()), Kind::Plain);
                     put_hidden(&o, "__time", Value::Number(now_ms()));
                     let f = it.get(&Value::Object(o.clone()), "toString")?;
