@@ -488,15 +488,18 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 /// `Date.UTC`-style arguments: year, month (0-based), day, hours, minutes, seconds, ms.
 pub(crate) fn civil_to_ms(n: &[f64]) -> f64 {
-    if n.iter().any(|x| x.is_nan()) || n.is_empty() {
+    // MakeDay / MakeTime / MakeDate: every component goes through ToIntegerOrInfinity, and a non-finite one makes NaN
+    if n.is_empty() || n.iter().any(|x| !x.is_finite()) {
         return f64::NAN;
     }
-    let get = |i: usize, d: f64| n.get(i).copied().unwrap_or(d);
-    let (y, mo) = (
-        get(0, 1970.0) as i64 + (get(1, 0.0) as i64).div_euclid(12),
-        (get(1, 0.0) as i64).rem_euclid(12),
-    );
-    let days = days_from_civil(y, mo + 1, 1) as f64 + get(2, 1.0) - 1.0;
+    let get = |i: usize, d: f64| n.get(i).map_or(d, |x| x.trunc());
+    let ym = get(0, 1970.0) + (get(1, 0.0) / 12.0).floor();
+    // a year this far out is past any time value, whatever the day count
+    if ym.abs() > 1.0e9 {
+        return f64::NAN;
+    }
+    let mo = get(1, 0.0).rem_euclid(12.0) as i64;
+    let days = days_from_civil(ym as i64, mo + 1, 1) as f64 + get(2, 1.0) - 1.0;
     days * 86_400_000.0
         + get(3, 0.0) * 3_600_000.0
         + get(4, 0.0) * 60_000.0
@@ -4447,9 +4450,15 @@ impl Interp {
             let days = (t / 86_400_000.0).floor();
             let r = t - days * 86_400_000.0;
             let (y, m, d) = civil_from_days(days as i64);
+            // years outside 0..=9999 are signed six-digit years
+            let ys = if (0..=9999).contains(&y) {
+                format!("{y:04}")
+            } else {
+                format!("{}{:06}", if y < 0 { '-' } else { '+' }, y.abs())
+            };
             Ok(Value::Str(
                 format!(
-                    "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+                    "{ys}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
                     (r / 3_600_000.0).floor(),
                     ((r / 60_000.0).floor()) % 60.0,
                     ((r / 1000.0).floor()) % 60.0,
