@@ -27,8 +27,8 @@ fn hot_type_sizes_are_pinned() {
 }
 
 const VALUE: usize = 24;
-const SLOT: usize = 48;
-const PROP: usize = 72;
+const SLOT: usize = 24;
+const PROP: usize = 48;
 const KIND: usize = 80;
 const OBJDATA: usize = 216;
 const SCOPE: usize = 128;

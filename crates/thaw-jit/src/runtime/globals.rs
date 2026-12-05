@@ -470,7 +470,7 @@ extern "C" fn set_like_dictionary(handle: f64) -> f64 {
 
 static STRING_CONSTANTS: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
 
-#[link(name = "m")]
+#[cfg_attr(not(windows), link(name = "m"))]
 extern "C" {
     fn fmod(left: f64, right: f64) -> f64;
 }
