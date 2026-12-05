@@ -1439,6 +1439,7 @@ fn gc_edges_match_rc_clones_control_kinds() {
             Value::Object(t.clone()),
             pending.clone(),
         )])),
+        is_async: true,
     };
     let qobj = new_obj(None, Kind::Generator(Rc::new(qd)));
     assert_eq!(Rc::strong_count(&t) - base, 1, "queue value handle");

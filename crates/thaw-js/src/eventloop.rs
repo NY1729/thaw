@@ -801,11 +801,16 @@ impl Interp {
         ));
     }
 
-    /// `PromiseResolve(%Promise%, v)`.
-    fn promise_resolve_value(&mut self, v: Value) -> R<Obj> {
+    /// `PromiseResolve(%Promise%, v)` with the `constructor` check: a promise whose `constructor` is not %Promise%
+    /// (or whose getter throws) is wrapped like any other thenable.
+    pub(crate) fn promise_resolve_intrinsic(&mut self, v: Value) -> R<Obj> {
         if let Value::Object(o) = &v {
             if matches!(&*o.kind.borrow(), Kind::Promise(_)) {
-                return Ok(o.clone());
+                let c = self.get(&v, "constructor")?;
+                if matches!((&c, self.rt.promise_ctor.as_ref()), (Value::Object(a), Some(b)) if Rc::ptr_eq(a, b))
+                {
+                    return Ok(o.clone());
+                }
             }
         }
         let p = self.new_promise();
@@ -1276,7 +1281,7 @@ impl Interp {
                     let derived = self.new_promise_child(&p);
                     (p, Some(derived))
                 } else {
-                    (self.promise_resolve_value(v)?, None)
+                    (self.promise_resolve_intrinsic(v)?, None)
                 };
                 let (c1, c2) = (co.clone(), co.clone());
                 let on_ful = self.native(move |it, _, a| {
@@ -2237,7 +2242,7 @@ impl Interp {
                 move |it, this, a| {
                     let x = arg(a, 0);
                     match it.capability_ctor(this, &intrinsic)? {
-                        None => Ok(Value::Object(it.promise_resolve_value(x)?)),
+                        None => Ok(Value::Object(it.promise_resolve_intrinsic(x)?)),
                         Some(c) => {
                             if matches!(&x, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Promise(_)))
                                 && strict_equals(&it.get(&x, "constructor")?, &c)
