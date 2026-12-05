@@ -1549,6 +1549,75 @@ impl<'a> FnLowerer<'a> {
             } else {
                 self.infer_expr_type(&value)?
             };
+            // `const { a, b: c } = dynamicValue` (a live JS value): bind each property with its own dynamic get on
+            // the value, so functions and classes stay live (a Json conversion would drop them).
+            if let (Pat::Object(pattern), HirType::JsValue) = (&decl.name, &ty) {
+                let simple = pattern.props.iter().all(|prop| match prop {
+                    swc_ecma_ast::ObjectPatProp::Assign(assign) => assign.value.is_none(),
+                    swc_ecma_ast::ObjectPatProp::KeyValue(pair) => {
+                        matches!(pair.value.as_ref(), Pat::Ident(_))
+                            && matches!(&pair.key, swc_ecma_ast::PropName::Ident(_) | swc_ecma_ast::PropName::Str(_) | swc_ecma_ast::PropName::Num(_))
+                    }
+                    swc_ecma_ast::ObjectPatProp::Rest(_) => false,
+                });
+                if simple {
+                    let temporary = format!("__thaw_destructure_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(temporary.clone(), HirType::JsValue);
+                    statements.push(HirStmt::Let(temporary.clone(), HirType::JsValue, value));
+                    let receiver = || {
+                        Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                            temporary.clone().into(),
+                            swc_common::DUMMY_SP,
+                        )))
+                    };
+                    let mut decls = Vec::new();
+                    for prop in &pattern.props {
+                        let (name, key) = match prop {
+                            swc_ecma_ast::ObjectPatProp::Assign(assign) => (
+                                assign.key.id.clone(),
+                                swc_ecma_ast::MemberProp::Ident(swc_ecma_ast::IdentName::new(
+                                    assign.key.id.sym.clone(),
+                                    swc_common::DUMMY_SP,
+                                )),
+                            ),
+                            swc_ecma_ast::ObjectPatProp::KeyValue(pair) => {
+                                let Pat::Ident(target) = pair.value.as_ref() else { unreachable!() };
+                                let key = match &pair.key {
+                                    swc_ecma_ast::PropName::Ident(id) => swc_ecma_ast::MemberProp::Ident(
+                                        swc_ecma_ast::IdentName::new(id.sym.clone(), swc_common::DUMMY_SP),
+                                    ),
+                                    swc_ecma_ast::PropName::Str(text) => swc_ecma_ast::MemberProp::Ident(
+                                        swc_ecma_ast::IdentName::new(text.value.to_atom_lossy().into_owned(), swc_common::DUMMY_SP),
+                                    ),
+                                    swc_ecma_ast::PropName::Num(number) => {
+                                        swc_ecma_ast::MemberProp::Computed(swc_ecma_ast::ComputedPropName {
+                                            span: swc_common::DUMMY_SP,
+                                            expr: Box::new(Expr::Lit(swc_ecma_ast::Lit::Num(number.clone()))),
+                                        })
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                (target.id.clone(), key)
+                            }
+                            swc_ecma_ast::ObjectPatProp::Rest(_) => unreachable!(),
+                        };
+                        decls.push(swc_ecma_ast::VarDeclarator {
+                            span: swc_common::DUMMY_SP,
+                            name: Pat::Ident(swc_ecma_ast::BindingIdent { id: name, type_ann: None }),
+                            init: Some(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                                span: swc_common::DUMMY_SP,
+                                obj: receiver(),
+                                prop: key,
+                            }))),
+                            definite: false,
+                        });
+                    }
+                    let rewritten = VarDecl { decls, ..var_decl.clone() };
+                    statements.extend(self.lower_var_decl_inner(&rewritten)?);
+                    continue;
+                }
+            }
             // `const [first] = map` / `= set`: destructure the snapshot of its entries / values.
             let (value, ty) = if matches!(&decl.name, Pat::Array(_))
                 && matches!(&ty, HirType::Map(..) | HirType::Set(_))
