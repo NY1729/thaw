@@ -2683,7 +2683,6 @@ impl Interp {
             self.set_native(o, "freeze", |it, _, args| {
                 if let Value::Object(o) = arg(args, 0) {
                     // a Proxy: its `preventExtensions` trap, then the target takes the integrity level
-                    // ponytail: the `defineProperty` / `getOwnPropertyDescriptor` traps of the per-key steps are not run
                     if let Some(prevented) = it.proxy_prevent_extensions(&o)? {
                         if !prevented {
                             return it.throw_error(
@@ -2691,10 +2690,7 @@ impl Interp {
                                 "'preventExtensions' on proxy: trap returned falsish",
                             );
                         }
-                        let target = it.proxy_unwrap(&arg(args, 0), "freeze")?;
-                        if let Value::Object(t) = target {
-                            freeze_obj(&t);
-                        }
+                        it.proxy_integrity_helper("__thaw_proxy_integrity", &arg(args, 0), true)?;
                         return Ok(arg(args, 0));
                     }
                     if matches!(&*o.kind.borrow(), Kind::Typed(t) if t.cur_len() > 0) {
@@ -2708,6 +2704,9 @@ impl Interp {
                 Ok(arg(args, 0))
             });
             self.set_native(o, "isFrozen", |it, _, args| {
+                if matches!(arg(args, 0), Value::Object(p) if matches!(&*p.kind.borrow(), Kind::Proxy(_))) {
+                    return it.proxy_integrity_helper("__thaw_proxy_test_integrity", &arg(args, 0), true);
+                }
                 let subject = it.proxy_unwrap(&arg(args, 0), "isFrozen")?;
                 Ok(Value::Bool(match subject {
                     Value::Object(o) => test_integrity(&o, true),
@@ -2739,10 +2738,7 @@ impl Interp {
                                 "'preventExtensions' on proxy: trap returned falsish",
                             );
                         }
-                        let target = it.proxy_unwrap(&arg(args, 0), "seal")?;
-                        if let Value::Object(t) = target {
-                            seal_obj(&t);
-                        }
+                        it.proxy_integrity_helper("__thaw_proxy_integrity", &arg(args, 0), false)?;
                         return Ok(arg(args, 0));
                     }
                     seal_obj(&o);
@@ -2759,6 +2755,9 @@ impl Interp {
                 }))
             });
             self.set_native(o, "isSealed", |it, _, args| {
+                if matches!(arg(args, 0), Value::Object(p) if matches!(&*p.kind.borrow(), Kind::Proxy(_))) {
+                    return it.proxy_integrity_helper("__thaw_proxy_test_integrity", &arg(args, 0), false);
+                }
                 let subject = it.proxy_unwrap(&arg(args, 0), "isSealed")?;
                 Ok(Value::Bool(match subject {
                     Value::Object(o) => test_integrity(&o, false),

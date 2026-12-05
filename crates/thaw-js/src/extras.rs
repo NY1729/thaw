@@ -225,6 +225,31 @@ pub(crate) const EXTRAS: &str = r#"
       }
     }
   });
+  // SetIntegrityLevel / TestIntegrityLevel for a Proxy: every key goes through the traps, in [[OwnPropertyKeys]] order
+  var rOwnKeys = Reflect.ownKeys, oGopd = Object.getOwnPropertyDescriptor, oDefine = Object.defineProperty, oIsExt = Object.isExtensible;
+  def(globalThis, '__thaw_proxy_integrity', function (o, frozen) {
+    var keys = rOwnKeys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var nd = { configurable: false };
+      if (frozen) {
+        var d = oGopd(o, keys[i]);
+        if (d === undefined) continue;
+        if (!('get' in d) && !('set' in d)) nd.writable = false;
+      }
+      oDefine(o, keys[i], nd);
+    }
+  });
+  def(globalThis, '__thaw_proxy_test_integrity', function (o, frozen) {
+    if (oIsExt(o)) return false;
+    var keys = rOwnKeys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var d = oGopd(o, keys[i]);
+      if (d === undefined) continue;
+      if (d.configurable) return false;
+      if (frozen && 'value' in d && d.writable) return false;
+    }
+    return true;
+  });
   def(Object, 'groupBy', function (items, f) {
     if (items === undefined || items === null) throw new TypeError('Object.groupBy called on non-iterable');
     if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function');
