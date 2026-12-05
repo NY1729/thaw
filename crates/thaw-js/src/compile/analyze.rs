@@ -612,6 +612,16 @@ impl Visit for Walk {
         }
     }
 
+    // `o.#x` is a member access (resolved through the scope at run time); a bare `#x` (`#x in o`) stays blocked
+    fn visit_member_prop(&mut self, n: &a::MemberProp) {
+        if matches!(n, a::MemberProp::PrivateName(_)) {
+            // a private accessor runs user code
+            self.impure = true;
+            return;
+        }
+        n.visit_children_with(self);
+    }
+
     fn visit_private_name(&mut self, _: &a::PrivateName) {
         self.block(FallbackReason::PrivateName);
     }

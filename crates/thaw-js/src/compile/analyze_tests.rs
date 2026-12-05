@@ -375,8 +375,13 @@ const CASES: &[(&str, Option<FallbackReason>, &str)] = &[
     ("var f = ({ m() { return super.toString() } }).m", None, ""),
     (
         "var f = (class { #x = 1; m() { return this.#x } }).prototype.m",
-        Some(R::PrivateName),
+        None,
         "",
+    ),
+    (
+        "var f = (class { #x = 1; static m(o) { return #x in o } }).m",
+        Some(R::PrivateName),
+        "o:slot",
     ),
     (
         "function f() { class A {} return A }",

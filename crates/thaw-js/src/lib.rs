@@ -2219,6 +2219,8 @@ impl Interp {
             it.install_esm_convert();
         }
         crate::mem_trace::mem_trace_report("after-core-preludes");
+        // the context natives (`ShadowRealm` is built on them); hidden again in a context realm once built
+        vm::install(&mut it);
         it.run_prelude(extras::EXTRAS).unwrap_or_else(|e| {
             let why = match &e {
                 Ctl::Throw(v) => {
@@ -2247,7 +2249,6 @@ impl Interp {
             crate::mem_trace::mem_trace_report("worker");
             dns::install(&mut it);
             crate::mem_trace::mem_trace_report("dns");
-            vm::install(&mut it);
             crate::mem_trace::mem_trace_report("vm");
             zlib::install(&mut it);
             crate::mem_trace::mem_trace_report("zlib");
@@ -8581,6 +8582,15 @@ fn host_thread_stack_has_room(_sp: usize) -> bool {
 }
 
 pub(crate) fn put(o: &Obj, key: &str, value: Value) {
+    put_key(o, key, || key.into(), value);
+}
+
+/// `put` for a key that is already an `Rc<str>`: a new property shares it instead of copying the text.
+pub(crate) fn put_rc(o: &Obj, key: &Rc<str>, value: Value) {
+    put_key(o, key, || key.clone(), value);
+}
+
+fn put_key(o: &Obj, key: &str, new_key: impl FnOnce() -> Rc<str>, value: Value) {
     let pos = o.position(key);
     let mut props = o.raw_props.borrow_mut();
     match pos.map(|i| &mut props[i]) {
@@ -8589,7 +8599,7 @@ pub(crate) fn put(o: &Obj, key: &str, value: Value) {
             o,
             &mut props,
             Prop {
-                key: key.into(),
+                key: new_key(),
                 slot: Slot::Data(value),
                 enumerable: true,
                 writable: true,
@@ -9151,6 +9161,8 @@ mod registry_tests;
 mod resizable_buffer_tests;
 #[cfg(test)]
 mod sab_tests;
+#[cfg(test)]
+mod shadow_realm_tests;
 #[cfg(test)]
 mod size_tests;
 #[cfg(test)]

@@ -19,6 +19,43 @@ pub(crate) enum PropKey {
     Computed(Ex),
     /// A computed key that is a Number by construction (a bitwise node): no `Value` is built for it.
     Num(num::Nm),
+    /// `o.#x`: the per-class-evaluation key resolved through the scope (`Interp::private_key`'s rule).
+    Private(Box<Private>),
+}
+
+/// A private name of a member access. The scope lookup names are built once; the resolved key is cached by value,
+/// so a read allocates nothing while the class evaluation (and with it the key) stays the same.
+pub(crate) struct Private {
+    lookup: String,
+    fallback: Rc<str>,
+    cache: std::cell::RefCell<Option<Rc<str>>>,
+}
+
+impl Private {
+    fn new(name: &str) -> Box<Self> {
+        Box::new(Private {
+            lookup: format!("%pk:{name}"),
+            fallback: format!("@@priv:{name}").into(),
+            cache: Default::default(),
+        })
+    }
+
+    fn key(&self, it: &Interp, f: &Frame) -> Rc<str> {
+        match it.lookup(&f.scope, &self.lookup) {
+            Some(Value::Str(k)) => {
+                let mut c = self.cache.borrow_mut();
+                match &*c {
+                    Some(r) if **r == *k => r.clone(),
+                    _ => {
+                        let r: Rc<str> = Rc::from(&*k);
+                        *c = Some(r.clone());
+                        r
+                    }
+                }
+            }
+            _ => self.fallback.clone(),
+        }
+    }
 }
 
 /// A located property: an integer index (kept numeric, so `arr[i]` builds no key) or a string key.
@@ -36,7 +73,7 @@ pub(crate) fn prop_key(g: &mut Gen, p: &a::MemberProp) -> CG<PropKey> {
             Side::N(n) => PropKey::Num(n),
             side => PropKey::Computed(num::side_ex(side)),
         }),
-        a::MemberProp::PrivateName(_) => reject(),
+        a::MemberProp::PrivateName(p) => Ok(PropKey::Private(Private::new(&p.name))),
     }
 }
 
@@ -44,6 +81,7 @@ pub(crate) fn prop_key(g: &mut Gen, p: &a::MemberProp) -> CG<PropKey> {
 fn locate(it: &mut Interp, f: &mut Frame, obj: Value, key: &PropKey) -> CR<MLoc> {
     match key {
         PropKey::Name(n) => Ok(MLoc::Prop(obj, n.clone())),
+        PropKey::Private(p) => Ok(MLoc::Prop(obj, p.key(it, f))),
         PropKey::Computed(e) => {
             let kv = e(it, f)?;
             if let Value::Number(n) = &kv {
@@ -73,6 +111,7 @@ fn locate(it: &mut Interp, f: &mut Frame, obj: Value, key: &PropKey) -> CR<MLoc>
 pub(crate) fn callee_key(it: &mut Interp, f: &mut Frame, key: &PropKey) -> CR<Rc<str>> {
     match key {
         PropKey::Name(n) => Ok(n.clone()),
+        PropKey::Private(p) => Ok(p.key(it, f)),
         PropKey::Computed(e) => {
             let v = e(it, f)?;
             bx(it.prop_key(&v))
@@ -387,7 +426,7 @@ pub(crate) fn object(g: &mut Gen, o: &a::ObjectLit) -> CG<Ex> {
             if *name_it {
                 crate::name_anonymous_fn(&v, &it.fn_name_of_key(&k));
             }
-            put(&obj, &k, v);
+            crate::put_rc(&obj, &k, v);
         }
         Ok(Value::Object(obj))
     }))
@@ -397,6 +436,7 @@ pub(crate) fn object(g: &mut Gen, o: &a::ObjectLit) -> CG<Ex> {
 fn prop_key_value(it: &mut Interp, f: &mut Frame, k: &PropKey) -> CR<Rc<str>> {
     Ok(match k {
         PropKey::Name(n) => n.clone(),
+        PropKey::Private(p) => p.key(it, f),
         PropKey::Computed(e) => {
             let kv = e(it, f)?;
             bx(it.prop_key(&kv))?
