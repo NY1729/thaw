@@ -14,6 +14,7 @@ mod stub {
     use std::ffi::CStr;
     use std::sync::{Mutex, Once};
 
+    #[allow(dead_code)]
     pub(crate) const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
     pub(crate) const RTLD_NOW: c_int = 0;
     pub(crate) const RTLD_GLOBAL: c_int = 0;

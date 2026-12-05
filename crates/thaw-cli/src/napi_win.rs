@@ -195,6 +195,15 @@ mod tests {
         );
     }
 
+    /// Verbatim `llvm-readobj --coff-imports` output for a DLL linked against `thaw_napi.lib`.
+    #[test]
+    fn real_readobj_output_is_parsed() {
+        let text = "File: a.node\nFormat: COFF-x86-64\nArch: x86_64\nAddressSize: 64bit\nImport {\n  Name: thaw_napi.dll\n  ImportLookupTableRVA: 0x2080\n  ImportAddressTableRVA: 0x2090\n  Symbol: napi_create_object (0)\n}\n";
+        let imports = coff_imports(text);
+        assert_eq!(imports, [("thaw_napi.dll".to_string(), "napi_create_object".to_string())]);
+        assert_eq!(addon_napi_imports("a.node", &imports).unwrap(), ["napi_create_object"]);
+    }
+
     #[test]
     fn imports_are_walked_and_node_exe_is_refused() {
         let imports = coff_imports(READOBJ);
