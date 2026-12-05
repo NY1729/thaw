@@ -746,3 +746,46 @@ if (isMainThread) {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "worker says ready\nexit event 1\nterminated 1\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_worker_threads_structured_clone_messages_keep_dates_maps_sets_and_bigints() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_structured_clone_messages_keep_dates_maps_sets_and_bigints-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("message", (m: any) => {
+    console.log(m.d instanceof Date, m.d.getTime(), m.m instanceof Map, m.m.get(1), m.s instanceof Set, m.s.size);
+    console.log(m.b, typeof m.b, m.nested[1].x, m.r.source, m.r.flags);
+    console.log(m.u === undefined, m.n === null, m.neg0 === 0 && 1 / m.neg0 < 0);
+    worker.terminate();
+  });
+  worker.postMessage({
+    d: new Date(86400000),
+    m: new Map([[1, "one"]]),
+    s: new Set([1, 2, 3]),
+    b: 1234567890123n,
+    nested: [1, { x: 2 }],
+    r: /ab+/gi,
+    u: undefined,
+    n: null,
+    neg0: -0,
+  });
+} else {
+  parentPort!.on("message", (m: any) => {
+    parentPort!.postMessage(m);
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "true 86400000 true one true 3\n1234567890123n bigint 2 ab+ gi\ntrue true true\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

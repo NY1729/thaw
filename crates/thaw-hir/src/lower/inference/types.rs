@@ -2544,6 +2544,8 @@ impl<'a> FnLowerer<'a> {
                         return Ok(HirType::Json);
                     }
                     "__thaw_json_from_bytes" => return Ok(HirType::Json),
+                    "__thaw_json_worker_encode" => return Ok(HirType::Str),
+                    "__thaw_json_worker_decode" => return Ok(HirType::Json),
                     "__thaw_json_as_bytes" => {
                         let [value] = args.as_slice() else {
                             return Err("`__thaw_json_as_bytes` expects one operand".into());

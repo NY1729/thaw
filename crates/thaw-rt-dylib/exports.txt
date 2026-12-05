@@ -792,3 +792,4 @@ thaw_timer_run_until_idle
 thaw_timer_set
 thaw_timer_unref
 thaw_unescape
+thaw_worker_encode

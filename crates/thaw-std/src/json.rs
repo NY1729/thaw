@@ -4551,8 +4551,9 @@ fn write_graph_token(
     ids: &mut HashMap<usize, usize>,
     nodes: &mut Vec<Value>,
 ) {
-    // A native byte view crosses by reference: one `x` node per view record (thaw-js aliases the store).
-    if let Value::Bytes(bytes) = value {
+    // A native byte view crosses by reference: one `x` node per view record (thaw-js aliases the store). A message to
+    // another thread copies it instead (`thaw_worker_encode`): the store belongs to this thread's arena.
+    if let (Value::Bytes(bytes), false) = (value, GRAPH_COPY_BYTES.with(Cell::get)) {
         let key = bytes.record as usize;
         let index = *ids.entry(key).or_insert_with(|| {
             nodes.push(value.clone());
@@ -4620,6 +4621,38 @@ fn write_graph_token(
 fn trace_wire() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("THAW_JS_TRACE_WIRE").is_some())
+}
+
+thread_local! {
+    /// Set while encoding a message for another thread: byte views are copied into the wire, not aliased.
+    static GRAPH_COPY_BYTES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `thaw_json_graph_encode` for a message that another thread decodes (`worker.postMessage`).
+#[no_mangle]
+pub extern "C" fn thaw_worker_encode(value: *const Value) -> *const c_char {
+    GRAPH_COPY_BYTES.with(|flag| flag.set(true));
+    let mut text = thaw_json_graph_encode(value);
+    // A live JS-engine value cannot cross to another thread as a handle: copy it deeply (host query 60) and re-encode.
+    if !value.is_null() && !text.is_null() && to_str(text).contains("\"hdl\"") {
+        let wire = match unsafe { &*value } {
+            Value::Host(lease) => host_query_handle(lease.handle, 60),
+            _ => None,
+        };
+        if let Some(wire) = wire {
+            if trace_wire() {
+                eprintln!("worker_encode: copied wire {wire}");
+            }
+            if let Ok(wire) = CString::new(wire) {
+                text = thaw_json_graph_encode(thaw_json_graph_decode(wire.as_ptr()));
+            }
+        }
+    }
+    GRAPH_COPY_BYTES.with(|flag| flag.set(false));
+    if trace_wire() && !text.is_null() {
+        eprintln!("worker_encode: {}", to_str(text));
+    }
+    text
 }
 
 #[no_mangle]

@@ -35,10 +35,12 @@ declare function thaw_worker_poll(handle: number): number;
 declare function thaw_worker_event_text(): string;
 declare function thaw_worker_event_code(): number;
 declare function thaw_worker_terminate(handle: number): void;
+declare function __thaw_worker_encode_ts(value: any): string;
+declare function __thaw_worker_decode_ts(text: string): any;
 
 const isMainThread: boolean = thaw_worker_is_main() === 1;
 const threadId: number = thaw_worker_thread_id();
-const workerData: any = isMainThread ? undefined : JSON.parse(thaw_worker_data());
+const workerData: any = isMainThread || thaw_worker_data() === "" ? undefined : __thaw_worker_decode_ts(thaw_worker_data());
 
 // The port's listeners live outside the class: a nullable class instance with a callback-array field is not lowered natively.
 const __thawPortListeners: Array<(value: any) => void> = [];
@@ -47,7 +49,7 @@ class __ThawParentPort {
   private closed: boolean = false;
   private polling: boolean = false;
   postMessage(value: any): void {
-    thaw_worker_post(0, JSON.stringify(value));
+    thaw_worker_post(0, __thaw_worker_encode_ts(value));
   }
   on(event: string, listener: (value: any) => void): __ThawParentPort {
     if (event === "message") {
@@ -72,7 +74,7 @@ class __ThawParentPort {
     let kind = thaw_worker_poll(0);
     while (kind !== 0) {
       if (kind === 2) {
-        const value = JSON.parse(thaw_worker_event_text());
+        const value = __thaw_worker_decode_ts(thaw_worker_event_text());
         for (const listener of __thawPortListeners) listener(value);
       } else if (kind === 5) {
         this.closed = true;
@@ -98,7 +100,7 @@ class Worker {
   private exitCode: number = 0;
   private terminators: Array<() => void> = [];
   constructor(filename: string, options?: { workerData?: any }) {
-    const data = options === undefined || options.workerData === undefined ? "null" : JSON.stringify(options.workerData);
+    const data = options === undefined || options.workerData === undefined ? "" : __thaw_worker_encode_ts(options.workerData);
     this.handle = thaw_worker_spawn_self(data);
     this.pump();
   }
@@ -113,7 +115,7 @@ class Worker {
     return this.on(event, listener);
   }
   postMessage(value: any): void {
-    thaw_worker_post(this.handle, JSON.stringify(value));
+    thaw_worker_post(this.handle, __thaw_worker_encode_ts(value));
   }
   terminate(): Promise<number> {
     thaw_worker_terminate(this.handle);
@@ -130,7 +132,7 @@ class Worker {
       if (kind === 1) {
         for (const listener of this.onlineListeners) listener();
       } else if (kind === 2) {
-        const value = JSON.parse(thaw_worker_event_text());
+        const value = __thaw_worker_decode_ts(thaw_worker_event_text());
         for (const listener of this.messageListeners) listener(value);
       } else if (kind === 3) {
         const text = thaw_worker_event_text();
@@ -288,6 +290,13 @@ impl Visit for UseScan<'_> {
         }
         if ident.sym == *"parentPort" {
             self.port_total += 1;
+        }
+        // Globals served by the thaw-js engine cannot run on a worker thread: such a program stays on thaw-js.
+        if matches!(
+            ident.sym.as_ref(),
+            "process" | "require" | "module" | "exports" | "__dirname"
+        ) {
+            self.valid = false;
         }
     }
 
