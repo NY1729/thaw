@@ -49,24 +49,31 @@ fn probe(o: &ObjData, key: &str, cell: &Cell<u32>) -> Probe {
         Ok(k) if plain_like(&k, key) => {}
         _ => return Probe::Bail,
     }
-    let Ok(props) = o.raw_props.v.try_borrow() else {
+    let Ok(mut props) = o.raw_props.v.try_borrow() else {
         return Probe::Bail;
     };
     let h = cell.get() as usize;
     let i = match props.get(h) {
         Some(p) if key_eq(&p.key, key) => h,
+        _ if props.len() < INDEX_MIN => match props.iter().position(|p| key_eq(&p.key, key)) {
+            Some(i) => {
+                cell.set(i as u32);
+                i
+            }
+            None => return Probe::Miss,
+        },
         _ => {
-            // a large object has a hash index and `position_raw`; leave it to the generic path
-            if props.len() >= INDEX_MIN {
-                return Probe::Bail;
-            }
-            match props.iter().position(|p| key_eq(&p.key, key)) {
-                Some(i) => {
-                    cell.set(i as u32);
-                    i
-                }
-                None => return Probe::Miss,
-            }
+            // a large object has a hash index: ask it, then remember where the key sits
+            drop(props);
+            let Some(i) = o.position(key) else {
+                return Probe::Miss;
+            };
+            cell.set(i as u32);
+            props = match o.raw_props.v.try_borrow() {
+                Ok(p) => p,
+                Err(_) => return Probe::Bail,
+            };
+            i
         }
     };
     match &props[i].slot {
