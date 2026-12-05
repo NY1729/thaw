@@ -164,7 +164,7 @@ pub(crate) unsafe fn odd_header_array(value: *const Value) -> Option<String> {
         }
         _ => return None,
     };
-    if items.len() % 2 == 0 || matches!(items.first(), Some(Value::Array(_))) {
+    if items.len().is_multiple_of(2) || matches!(items.first(), Some(Value::Array(_))) {
         return None;
     }
     let shown: Vec<String> = items

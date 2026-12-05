@@ -1139,6 +1139,7 @@ pub extern "C" fn thaw_runtime_register_exception_slot(slot: *const *const c_cha
 /// `code` set through `thaw_error_set_prop`). The compiled caller of a native closure sees the pending
 /// exception right after the call returns and unwinds to its `catch`, exactly as for a thrown user error.
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // `text` is only stored, never dereferenced
 pub extern "C" fn thaw_runtime_set_pending_exception(text: *const c_char) {
     let slot = EXCEPTION_SLOT.load(std::sync::atomic::Ordering::Acquire) as *mut *const c_char;
     if !slot.is_null() {
