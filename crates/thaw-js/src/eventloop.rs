@@ -110,7 +110,7 @@ pub(crate) struct CoCtx {
     pub(crate) agen: bool,
     /// The coroutine's own call frames while it is suspended (`frames_suspend`); back on the shared
     /// stack at its next resume (`frames_resume`).
-    pub(crate) frames: RefCell<Vec<(Rc<FuncDef>, bool, Option<Obj>)>>,
+    pub(crate) frames: RefCell<Vec<crate::CallFrame>>,
     /// `Interp::frame_base` of the host that last resumed this coroutine, restored at `frames_return`.
     pub(crate) host_base: Cell<usize>,
 }

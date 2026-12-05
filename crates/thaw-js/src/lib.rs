@@ -818,6 +818,9 @@ struct ArgMap {
     names: RefCell<Vec<Option<Rc<str>>>>,
 }
 
+/// A running closure: its definition, whether the call constructs, and the function object (for `caller`).
+pub(crate) type CallFrame = (Rc<FuncDef>, bool, Option<Obj>);
+
 type NativeFn = Rc<dyn Fn(&mut Interp, &Value, &[Value]) -> R<Value>>;
 
 struct FuncDef {
@@ -1956,7 +1959,7 @@ pub struct Interp {
     pub(crate) is_vm: bool,
     depth: usize,
     /// Closures being run, innermost last, with whether the call constructs (`call_frames.rs`).
-    pub(crate) call_frames: Vec<(Rc<FuncDef>, bool, Option<Obj>)>,
+    pub(crate) call_frames: Vec<CallFrame>,
     /// Index in `call_frames` where the running coroutine's own segment starts (0 on the host). Marks
     /// taken by call sites are relative to it, so a coroutine resumed at another depth still truncates
     /// only its own frames (`call_frames.rs`).
