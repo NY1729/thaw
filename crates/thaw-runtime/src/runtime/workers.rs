@@ -217,7 +217,34 @@ pub extern "C" fn thaw_worker_spawn_self(data: *const c_char) -> f64 {
     spawn_worker(entry, data, None, std::ptr::null_mut()) as f64
 }
 
+thread_local! {
+    /// `resourceLimits.maxOldGenerationSizeMb` of the next worker this thread spawns (0 = none).
+    static NEXT_LIMIT_MB: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Sets the memory limit (MB) of the next `thaw_worker_spawn_self`.
+#[no_mangle]
+pub extern "C" fn thaw_worker_set_next_limit(megabytes: f64) {
+    NEXT_LIMIT_MB.with(|limit| limit.set(if megabytes.is_finite() && megabytes > 0.0 { megabytes as usize } else { 0 }));
+}
+
+/// The arena's limit hook on a worker thread: report `ERR_WORKER_OUT_OF_MEMORY` and stop the worker (exit code 1).
+extern "C" fn worker_out_of_memory() {
+    let to_parent = WORKER_SELF.with(|state| {
+        state.borrow_mut().as_mut().map(|worker| {
+            worker.exit_code = 1;
+            Arc::clone(&worker.to_parent)
+        })
+    });
+    if let Some(to_parent) = to_parent {
+        to_parent.push(WorkerEvent::Error("Error [ERR_WORKER_OUT_OF_MEMORY]: Worker terminated due to reaching memory limit: JS heap out of memory".into()));
+    }
+    STOP_REQUESTED.with(|stop| stop.set(true));
+    thaw_runtime_abort_pending_work();
+}
+
 fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Option<WorkerEventFn>, context: *mut u8) -> u64 {
+    let limit_mb = NEXT_LIMIT_MB.with(|limit| limit.replace(0));
     let (Some(inbox), Some(outbox)) = (Mailbox::new(), Mailbox::new()) else {
         return 0;
     };
@@ -231,6 +258,9 @@ fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Op
     let (worker_to_parent, worker_inbox) = (Arc::clone(&inbox), Arc::clone(&outbox));
     let spawned = thread::Builder::new().name(format!("thaw-worker-{thread_id}")).stack_size(64 << 20).spawn(move || {
         let wake = worker_inbox.wake;
+        if limit_mb > 0 {
+            thaw_arena::thaw_arena_set_memory_limit(limit_mb << 20, worker_out_of_memory);
+        }
         WORKER_SELF.with(|state| {
             *state.borrow_mut() = Some(WorkerSelf {
                 thread_id,

@@ -39,6 +39,7 @@ declare function thaw_worker_watch(handle: number, pump: () => void, referenced:
 declare function thaw_worker_unwatch(handle: number): void;
 declare function thaw_worker_watch_set_ref(handle: number, referenced: number): void;
 declare function thaw_worker_exit(code: number): void;
+declare function thaw_worker_set_next_limit(megabytes: number): void;
 declare function __thaw_worker_encode_ts(value: any): string;
 declare function __thaw_worker_decode_ts(text: string): any;
 
@@ -117,7 +118,10 @@ class Worker {
   private finished: boolean = false;
   private exitCode: number = 0;
   private terminators: Array<() => void> = [];
-  constructor(filename: string, options?: { workerData?: any }) {
+  constructor(filename: string, options?: { workerData?: any; resourceLimits?: { maxOldGenerationSizeMb?: number } }) {
+    if (options !== undefined && options.resourceLimits !== undefined && options.resourceLimits.maxOldGenerationSizeMb !== undefined) {
+      thaw_worker_set_next_limit(options.resourceLimits.maxOldGenerationSizeMb);
+    }
     const data = options === undefined || options.workerData === undefined ? "" : __thaw_worker_encode_ts(options.workerData);
     this.handle = thaw_worker_spawn_self(data);
     const worker: Worker = this;
@@ -164,6 +168,8 @@ class Worker {
         const text = thaw_worker_event_text();
         const colon = text.indexOf(": ");
         const failure = new Error(colon > 0 ? text.slice(colon + 2) : text);
+        const open = text.indexOf("[");
+        if (open >= 0 && open < colon) (failure as any).code = text.slice(open + 1, text.indexOf("]"));
         if (this.errorListeners.length === 0) throw failure;
         for (const listener of this.errorListeners) listener(failure);
       } else if (kind === 4) {
@@ -439,9 +445,11 @@ fn self_spawn(construction: &NewExpr) -> bool {
         None => true,
         Some(Expr::Object(options)) => options.props.iter().all(|prop| match prop {
             PropOrSpread::Prop(prop) => match prop.as_ref() {
-                thaw_parser::ast::Prop::Shorthand(name) => name.sym == *"workerData",
+                thaw_parser::ast::Prop::Shorthand(name) => {
+                    matches!(name.sym.as_ref(), "workerData" | "resourceLimits")
+                }
                 thaw_parser::ast::Prop::KeyValue(pair) => {
-                    matches!(&pair.key, thaw_parser::ast::PropName::Ident(name) if name.sym == *"workerData")
+                    matches!(&pair.key, thaw_parser::ast::PropName::Ident(name) if matches!(name.sym.as_ref(), "workerData" | "resourceLimits"))
                 }
                 _ => false,
             },
