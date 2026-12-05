@@ -6735,7 +6735,10 @@ mod tests {
         assert_eq!(ok("GET / HTTP/1.1\r\nHost: x\r\n"), Ok(None));
         // `requireHostHeader: false` lets an HTTP/1.1 request without Host through.
         assert_eq!(scan_head(b"GET / HTTP/1.1\r\n\r\n", false), Ok(Some(18)));
-        assert_eq!(scan_head(b"GET / HTTP/1.1\r\n\r\n", true), Err(Reject::MissingHost));
+        assert_eq!(
+            scan_head(b"GET / HTTP/1.1\r\n\r\n", true),
+            Err(Reject::MissingHost)
+        );
         for bad in [
             "GET\r\n\r\n",
             "GET / HTTP/9.9\r\nHost: x\r\n\r\n",
