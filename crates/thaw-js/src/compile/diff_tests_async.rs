@@ -1,0 +1,73 @@
+//! Differential tests of compiled async functions: the body runs on the call's coroutine, so `await` is an
+//! ordinary call from compiled code. `off` is the reference.
+
+use super::*;
+use crate::Interp;
+
+fn run_mode(src: &str, mode: CompileMode) -> (Vec<String>, bool, Interp) {
+    let mut it = Interp::with_compile_mode(mode);
+    it.compile_after = 1;
+    let ok = it.run_sloppy(src).is_ok() && it.run_event_loop().is_ok();
+    (it.out.clone(), ok, it)
+}
+
+fn same(src: &str, min_compiled: u64) -> Vec<String> {
+    let (want, ok_want, _) = run_mode(src, CompileMode::Off);
+    for mode in [CompileMode::On, CompileMode::Check] {
+        let (got, ok, it) = run_mode(src, mode);
+        assert_eq!(ok, ok_want, "{mode:?}: {src}");
+        assert_eq!(got, want, "{mode:?}: {src}");
+        if mode == CompileMode::On {
+            assert!(
+                it.cstats.compiled() >= min_compiled,
+                "compiled {}: {src}",
+                it.cstats.compiled()
+            );
+        }
+    }
+    want
+}
+
+#[test]
+fn awaits_in_loops_and_interleaved_calls() {
+    let out = same(
+        r#"
+        const sleep = (v) => new Promise((r) => r(v));
+        async function work(tag, n) {
+          let s = 0;
+          for (let i = 0; i < n; i++) { s += await sleep(i); if (i % 2) await null; }
+          console.log(tag, s, arguments.length);
+          return s * 2;
+        }
+        async function main() {
+          const r = await Promise.all([work('a', 4, 1), work('b', 3), work('c', 5)]);
+          console.log(r.join());
+        }
+        main();
+        "#,
+        2,
+    );
+    assert!(out.len() >= 4, "{out:?}");
+}
+
+#[test]
+fn rejections_try_catch_finally() {
+    same(
+        r#"
+        async function bad(x) { if (x) throw new Error('boom' + x); return await Promise.reject(new Error('rej')); }
+        async function f(x) {
+          try { return await bad(x); } catch (e) { console.log('caught', e.message); return 'c' + x; } finally { console.log('fin', x); }
+        }
+        async function g(a = (() => { throw new Error('param'); })()) { return a; }
+        async function main() {
+          console.log(await f(0), await f(1));
+          await g().catch((e) => console.log('g', e.message));
+          const o = { async m(y) { return (await y) + this.k; }, k: 10 };
+          console.log(await o.m(Promise.resolve(5)));
+          console.log(await (async () => 7)());
+        }
+        main().then(() => console.log('done'));
+        "#,
+        2,
+    );
+}

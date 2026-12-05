@@ -165,6 +165,8 @@ struct Walk {
     self_name: Option<String>,
     /// `arguments` references may be compiled: a non-arrow function the interpreter gives an `arguments` binding.
     args_ok: bool,
+    /// The function being analysed is async: its own `await`s run on the coroutine the call already holds.
+    async_fn: bool,
     args_used: bool,
     /// Names each nested function being walked binds for its whole body (see `shadow_names`): a reference to one
     /// is its own, not a capture of this function's name.
@@ -190,6 +192,7 @@ impl Walk {
             impure: false,
             self_name: None,
             args_ok: false,
+            async_fn: false,
             args_used: false,
             shadow: Vec::new(),
             uses_super: false,
@@ -624,7 +627,12 @@ impl Visit for Walk {
     }
 
     fn visit_await_expr(&mut self, n: &a::AwaitExpr) {
-        self.block(FallbackReason::Async);
+        // an await of a nested function is that function's (it is blocked as an inner function anyway)
+        if !self.async_fn || self.fn_depth > 0 {
+            self.block(FallbackReason::Async);
+        }
+        // the suspension runs the event loop: user code
+        self.impure = true;
         n.visit_children_with(self);
     }
 
@@ -874,9 +882,7 @@ pub(crate) fn analyze(def: &FuncDef) -> FnPlan {
     if def.is_gen {
         w.block(FallbackReason::Generator);
     }
-    if def.is_async {
-        w.block(FallbackReason::Async);
-    }
+    w.async_fn = def.is_async;
     for (i, p) in def.params.iter().enumerate() {
         let mut names = Vec::new();
         pat_names(p, &mut names);
