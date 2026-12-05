@@ -1,0 +1,5 @@
+{
+  "name": "an unref http server does not keep the process alive",
+  "expect": "matched",
+  "source": "import http from 'node:http';\nasync function main(): Promise<void> {\n  const idle = http.createServer((req, res) => { res.end('x'); });\n  idle.listen(0, '127.0.0.1', () => console.log('idle listening'));\n  idle.unref();\n}\n"
+}
