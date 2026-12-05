@@ -954,12 +954,9 @@ pub(crate) fn split_astral_pattern(src: &str) -> Option<String> {
         if in_name {
             in_name = c != '>';
             out.push(c);
-        } else if c == '\\' && cs.get(i + 1) == Some(&'k') && cs.get(i + 2) == Some(&'<') {
-            out.extend(&cs[i..i + 3]);
-            i += 3;
-            in_name = true;
-            continue;
-        } else if c == '(' && cs.get(i + 1) == Some(&'?') && cs.get(i + 2) == Some(&'<') && !matches!(cs.get(i + 3), Some('=') | Some('!')) {
+        } else if (c == '\\' && cs.get(i + 1) == Some(&'k') && cs.get(i + 2) == Some(&'<'))
+            || (c == '(' && cs.get(i + 1) == Some(&'?') && cs.get(i + 2) == Some(&'<') && !matches!(cs.get(i + 3), Some('=') | Some('!')))
+        {
             out.extend(&cs[i..i + 3]);
             i += 3;
             in_name = true;

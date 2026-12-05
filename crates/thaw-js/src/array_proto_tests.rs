@@ -188,13 +188,19 @@ fn array_index_setter_on_the_prototype_runs_for_absent_elements() {
 fn join_slice_and_tostring_read_holes_through_the_prototype() {
     assert_eq!(one("Array.prototype[1] = 1; var x = [0]; x.length = 2; console.log(x.join(), x.toString(), x.slice().hasOwnProperty(1));"), "0,1 0,1 true");
     assert_eq!(one("console.log(Array.prototype.toString.call(true), Array.prototype.toString.call({ join: 1 }));"), "[object Boolean] [object Object]");
-    assert_eq!(one("console.log(Array.prototype.slice.call({ length: 3, 0: 'a' }).hasOwnProperty(1));"), "false");
+    assert_eq!(
+        one("console.log(Array.prototype.slice.call({ length: 3, 0: 'a' }).hasOwnProperty(1));"),
+        "false"
+    );
 }
 
 #[test]
 fn copy_within_coerces_its_arguments() {
     assert_eq!(one("console.log([0, 1, 2, 3].copyWithin(1, 0, true).join(), [0, 1, 2, 3].copyWithin(1, 0, '-2').join(), [0, 1, 2, 3].copyWithin(1, 0, null).join());"), "0,0,2,3 0,0,1,3 0,1,2,3");
-    assert_eq!(one("console.log(Array.prototype.copyWithin.call(true) instanceof Boolean);"), "true");
+    assert_eq!(
+        one("console.log(Array.prototype.copyWithin.call(true) instanceof Boolean);"),
+        "true"
+    );
 }
 
 #[test]
@@ -226,7 +232,10 @@ fn string_search_methods_honour_regexp_symbol_overrides() {
         one("class RE extends RegExp { [Symbol.replace](...a) { return 'subclass'; } } console.log('abc'.replaceAll(new RE('b', 'g'), 'z'));"),
         "subclass"
     );
-    assert_eq!(one("console.log('o\\u0308'.localeCompare('\\u00f6'));"), "0");
+    assert_eq!(
+        one("console.log('o\\u0308'.localeCompare('\\u00f6'));"),
+        "0"
+    );
 }
 
 #[test]

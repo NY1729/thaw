@@ -3898,7 +3898,6 @@ impl Interp {
             }
         }
         let not_ext = frozen || o.ext.get() != 0;
-        let len_ro = o.len_ro.get();
         // fast path: an existing dense data element takes the write. A non-hole dense slot never has a side-table
         // entry, and only a frozen array refuses writing one, so this is the whole check for an ordinary array.
         if !frozen {
@@ -6090,7 +6089,7 @@ impl Interp {
                 var_scope
                     .vars
                     .borrow()
-                    .get(&***n)
+                    .get(n)
                     .is_some_and(|b| b.origin != Origin::SelfName)
             });
             if let Some(name) = clash {
@@ -8184,7 +8183,7 @@ impl Interp {
     }
 
     /// ToNumeric(v) for an operand: ToPrimitive (a Symbol is a TypeError), then a Number or BigInt.
-    fn to_numeric_value(&mut self, v: &Value) -> R<Value> {
+    fn numeric_operand(&mut self, v: &Value) -> R<Value> {
         let p = if matches!(v, Value::Object(_)) && !is_symbol_object(v) {
             self.primitive_of(v, extras::Hint::Number)?
         } else {
@@ -8207,8 +8206,8 @@ impl Interp {
             B::Sub | B::Mul | B::Div | B::Mod | B::Exp | B::BitAnd | B::BitOr | B::BitXor | B::LShift | B::RShift | B::ZeroFillRShift
         ) && (matches!(l, Value::Object(_)) || matches!(r, Value::Object(_)))
         {
-            let ln = self.to_numeric_value(l)?;
-            let rn = self.to_numeric_value(r)?;
+            let ln = self.numeric_operand(l)?;
+            let rn = self.numeric_operand(r)?;
             return self.binary(op, &ln, &rn);
         }
         // `+` converts a Symbol operand before ToPrimitive could turn it into its `toString` text
