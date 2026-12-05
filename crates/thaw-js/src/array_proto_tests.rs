@@ -261,3 +261,12 @@ fn nonunicode_lone_surrogate_escapes_match_halves_of_astral_text() {
         "true true true true true false"
     );
 }
+
+#[test]
+fn nonunicode_surrogate_pair_escapes_are_two_units() {
+    // the escaped pair names the astral character's two halves (the same in debug and release builds)
+    assert_eq!(
+        one("var t = '\\u{20BB7}'; console.log(/^\\uD842\\uDFB7$/.test(t), /\\uD842\\uDFB7/.test(t), /^\\uD842\\uDFB7$/.test('\\uD842\\uDFB7'), /^\\u{20BB7}$/u.test(t));"),
+        "true true true true"
+    );
+}

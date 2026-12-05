@@ -1780,6 +1780,10 @@ where
             }
             match u16::from_str_radix(&s, 16) {
                 Ok(u) => {
+                    if (0xD800..=0xDBFF).contains(&u) && !(self.flags.unicode || self.flags.unicode_sets) {
+                        // thaw: without u/v a surrogate pair escape is two units, matched as two stored halves
+                        return Some(stored_unit(u));
+                    }
                     if (0xD800..=0xDBFF).contains(&u) {
                         // Found a high surrogate. Try to parse a low surrogate next
                         // to see if we can rebuild the original `char`
