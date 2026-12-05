@@ -7627,69 +7627,91 @@ impl Native {
     /// `undefined` marker instead of vanishing (Object.keys / console.log see it; JSON.stringify still omits it).
     /// Array items and the top level are unchanged (`undefined` stays `null` there).
     pub(crate) fn to_json_keeping_undefined(&self) -> String {
+        let mut out = String::new();
+        self.write_json_keeping_undefined(&mut out);
+        out
+    }
+
+    fn write_json_keeping_undefined(&self, out: &mut String) {
         match self {
-            Native::Number(n) if !n.is_finite() => Native::non_finite_sentinel(*n),
-            Native::Array(a) => format!(
-                "[{}]",
-                a.iter()
-                    .map(|v| {
-                        if *v == Native::Undefined {
-                            "null".to_string()
-                        } else {
-                            v.to_json_keeping_undefined()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Native::Object(o) => format!(
-                "{{{}}}",
-                o.iter()
-                    .map(|(k, v)| {
-                        let mut key = String::new();
-                        crate::builtins::json_quote(k, &mut key);
-                        let value = if *v == Native::Undefined {
-                            format!("{{\"{UNDEFINED_KEY}\":true}}")
-                        } else {
-                            v.to_json_keeping_undefined()
-                        };
-                        format!("{key}:{value}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            other => other.to_json(),
+            Native::Number(n) if !n.is_finite() => out.push_str(&Native::non_finite_sentinel(*n)),
+            Native::Array(a) => {
+                out.push('[');
+                for (i, v) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if *v == Native::Undefined {
+                        out.push_str("null");
+                    } else {
+                        v.write_json_keeping_undefined(out);
+                    }
+                }
+                out.push(']');
+            }
+            Native::Object(o) => {
+                out.push('{');
+                for (i, (k, v)) in o.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    crate::builtins::json_quote(k, out);
+                    out.push(':');
+                    if *v == Native::Undefined {
+                        out.push_str(&format!("{{\"{UNDEFINED_KEY}\":true}}"));
+                    } else {
+                        v.write_json_keeping_undefined(out);
+                    }
+                }
+                out.push('}');
+            }
+            other => other.write_json(out),
         }
     }
 
     /// JSON text (`undefined` becomes `null`; object keys keep order).
     pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+
+    fn write_json(&self, out: &mut String) {
+        use std::fmt::Write;
         match self {
-            Native::Undefined | Native::Null => "null".into(),
-            Native::Bool(b) => b.to_string(),
-            Native::Number(n) if n.is_finite() => crate::number_to_string(*n),
-            Native::Number(_) => "null".into(),
-            Native::Str(s) => {
-                let mut out = String::new();
-                crate::builtins::json_quote(s, &mut out);
-                out
+            Native::Undefined | Native::Null => out.push_str("null"),
+            Native::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            // an integer-valued number prints as itself; the general path formats exactly (slow)
+            Native::Number(n) if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 => {
+                let _ = write!(out, "{}", *n as i64);
             }
-            Native::Array(a) => format!(
-                "[{}]",
-                a.iter().map(Native::to_json).collect::<Vec<_>>().join(",")
-            ),
-            Native::Object(o) => format!(
-                "{{{}}}",
-                o.iter()
-                    .filter(|(_, v)| *v != Native::Undefined)
-                    .map(|(k, v)| {
-                        let mut key = String::new();
-                        crate::builtins::json_quote(k, &mut key);
-                        format!("{key}:{}", v.to_json())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            Native::Number(n) if n.is_finite() => out.push_str(&crate::number_to_string(*n)),
+            Native::Number(_) => out.push_str("null"),
+            Native::Str(s) => crate::builtins::json_quote(s, out),
+            Native::Array(a) => {
+                out.push('[');
+                for (i, v) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    v.write_json(out);
+                }
+                out.push(']');
+            }
+            Native::Object(o) => {
+                out.push('{');
+                let mut first = true;
+                for (k, v) in o.iter().filter(|(_, v)| *v != Native::Undefined) {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    crate::builtins::json_quote(k, out);
+                    out.push(':');
+                    v.write_json(out);
+                }
+                out.push('}');
+            }
         }
     }
 
