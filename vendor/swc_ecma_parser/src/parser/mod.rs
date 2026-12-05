@@ -995,6 +995,17 @@ impl<I: Tokens> Parser<I> {
     }
 
     pub fn check_assign_target(&mut self, expr: &Expr, deny_call: bool) {
+        // thaw (Annex B web compat): a call expression as an assignment target is a runtime ReferenceError in
+        // sloppy code, not an early error
+        if !self.ctx().contains(Context::Strict) && !self.input().syntax().typescript() {
+            let mut e = expr;
+            while let Expr::Paren(p) = e {
+                e = &p.expr;
+            }
+            if matches!(e, Expr::Call(..)) {
+                return;
+            }
+        }
         if !expr.is_valid_simple_assignment_target(self.ctx().contains(Context::Strict)) {
             self.emit_err(expr.span(), SyntaxError::TS2406);
         }

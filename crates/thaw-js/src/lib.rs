@@ -6111,6 +6111,8 @@ impl Interp {
                 }
             }
         }
+        // `let`/`const`/class of the eval text are in their temporal dead zone until declared
+        self.declare_tdz(stmts, lex);
         for s in stmts {
             self.exec(s, lex)?;
         }
@@ -7903,6 +7905,10 @@ impl Interp {
                 self.member_loc_raw(obj, &m.prop, scope)
             }
             a::Expr::SuperProp(sp) => self.super_loc(sp, scope),
+            a::Expr::Call(_) => {
+                self.eval(target, scope)?;
+                self.throw_error("ReferenceError", "Invalid left-hand side in assignment")
+            }
             _ => unsupported("assignment target"),
         }
     }
@@ -7919,6 +7925,11 @@ impl Interp {
                 self.settle_loc(loc)
             }
             a::Expr::Paren(p) => self.loc_of(&p.expr, scope),
+            // Annex B: a call as an assignment target runs the call, then fails (the right side never runs)
+            a::Expr::Call(_) => {
+                self.eval(target, scope)?;
+                self.throw_error("ReferenceError", "Invalid left-hand side in assignment")
+            }
             _ => unsupported("assignment target"),
         }
     }
