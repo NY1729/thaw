@@ -2327,6 +2327,8 @@ impl Interp {
         }
         it.run_prelude(extras::EXTRAS_LATE)
             .unwrap_or_else(|_| panic!("thaw-js late extras prelude must evaluate"));
+        it.run_prelude(generators::ASYNC_ITER_PRELUDE)
+            .unwrap_or_else(|_| panic!("thaw-js async iterator prelude must evaluate"));
         web_console::install(&mut it);
         it.apply_builtin_table();
         it.mark_methods_non_constructors();
@@ -6768,17 +6770,15 @@ impl Interp {
                             };
                             match outcome {
                                 Ok(false) => {}
-                                Ok(true) | Err(_) => {
-                                    let early = outcome;
-                                    if let Ok(ret) = self.get(&iterator, "return") {
-                                        if ret.is_callable() {
-                                            if let Ok(r) = self.call(&ret, &iterator, &[]) {
-                                                let _ = self.await_value(r);
-                                            }
-                                        }
-                                    }
-                                    early?;
+                                Ok(true) => {
+                                    self.async_iterator_close(&iterator, false)?;
                                     break;
+                                }
+                                Err(e) => {
+                                    // a throw completion keeps its error; any other abrupt one reports a close failure
+                                    let is_throw = matches!(e, Ctl::Throw(_));
+                                    self.async_iterator_close(&iterator, is_throw)?;
+                                    return Err(e);
                                 }
                             }
                         }

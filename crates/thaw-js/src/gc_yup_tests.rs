@@ -151,6 +151,7 @@ fn obj_shape(o: &Obj, stack: &mut Vec<N>) -> String {
                     GStatus::Start => "start",
                     GStatus::Suspended => "susp",
                     GStatus::Running => "run",
+                    GStatus::AwaitingReturn => "await-return",
                     GStatus::Done => "done",
                 };
                 match g.co.try_borrow() {

@@ -11,11 +11,105 @@ use crate::eventloop::Co;
 use crate::*;
 use std::collections::VecDeque;
 
+/// `%AsyncFromSyncIteratorPrototype%` (what `for await` / `yield*` wrap a sync iterator in) and
+/// `%AsyncIteratorPrototype%[Symbol.asyncDispose]`, as JS over captured Promise intrinsics.
+pub(crate) const ASYNC_ITER_PRELUDE: &str = r#"
+(function () {
+  var P = Promise, resolveP = P.resolve, thenP = P.prototype.then, rApply = Reflect.apply;
+  var wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set;
+  var records = new WeakMap();
+  var AIP = Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype));
+  function isObject(x) { return x !== null && (typeof x === 'object' || typeof x === 'function'); }
+  function cap() {
+    var c = {};
+    c.promise = new P(function (res, rej) { c.resolve = res; c.reject = rej; });
+    return c;
+  }
+  // IteratorClose for a throw completion: errors from `return` are dropped
+  function closeQuiet(iterator) {
+    try { var r = iterator.return; if (r !== undefined && r !== null) rApply(r, iterator, []); } catch (e) {}
+  }
+  function continuation(result, pc, iterator, closeOnRejection) {
+    var done, value, wrapper;
+    try { done = !!result.done; value = result.value; } catch (e) { pc.reject(e); return pc.promise; }
+    try { wrapper = rApply(resolveP, P, [value]); }
+    catch (e) {
+      if (!done && closeOnRejection) closeQuiet(iterator);
+      pc.reject(e); return pc.promise;
+    }
+    var closing = !done && closeOnRejection;
+    thenP.call(wrapper,
+      function (v) { pc.resolve({ value: v, done: done }); },
+      function (err) { if (closing) closeQuiet(iterator); pc.reject(err); });
+    return pc.promise;
+  }
+  var AFSP = Object.create(AIP);
+  function def(o, name, f) { Object.defineProperty(o, name, { value: f, writable: true, enumerable: false, configurable: true }); }
+  def(AFSP, 'next', { next: function (value) {
+    var pc = cap(), rec = rApply(wmGet, records, [this]), result;
+    try {
+      result = arguments.length ? rApply(rec.next, rec.iterator, [value]) : rApply(rec.next, rec.iterator, []);
+      if (!isObject(result)) throw new TypeError('Iterator result ' + String(result) + ' is not an object');
+    } catch (e) { pc.reject(e); return pc.promise; }
+    return continuation(result, pc, rec.iterator, true);
+  } }.next);
+  def(AFSP, 'return', { return: function (value) {
+    var pc = cap(), rec = rApply(wmGet, records, [this]), it = rec.iterator, result;
+    try {
+      var ret = it.return;
+      if (ret === undefined || ret === null) { pc.resolve({ value: value, done: true }); return pc.promise; }
+      if (typeof ret !== 'function') throw new TypeError('Iterator return is not a function');
+      result = arguments.length ? rApply(ret, it, [value]) : rApply(ret, it, []);
+      if (!isObject(result)) throw new TypeError('Iterator result ' + String(result) + ' is not an object');
+    } catch (e) { pc.reject(e); return pc.promise; }
+    return continuation(result, pc, it, false);
+  } }.return);
+  def(AFSP, 'throw', { throw: function (value) {
+    var pc = cap(), rec = rApply(wmGet, records, [this]), it = rec.iterator, result;
+    try {
+      var thr = it.throw;
+      if (thr === undefined || thr === null) {
+        // the sync iterator is closed, then the request fails with a TypeError (the protocol was violated)
+        var ret = it.return;
+        if (ret !== undefined && ret !== null) {
+          var r = rApply(ret, it, []);
+          if (!isObject(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object');
+        }
+        throw new TypeError('The iterator does not provide a \'throw\' method');
+      }
+      if (typeof thr !== 'function') throw new TypeError('Iterator throw is not a function');
+      result = arguments.length ? rApply(thr, it, [value]) : rApply(thr, it, []);
+      if (!isObject(result)) throw new TypeError('Iterator result ' + String(result) + ' is not an object');
+    } catch (e) { pc.reject(e); return pc.promise; }
+    return continuation(result, pc, it, true);
+  } }.throw);
+  def(globalThis, '__thaw_async_from_sync', function (iterator, next) {
+    var o = Object.create(AFSP);
+    rApply(wmSet, records, [o, { iterator: iterator, next: next }]);
+    return o;
+  });
+  var dispose = { [Symbol.asyncDispose]() {
+    var O = this, pc = cap();
+    try {
+      var ret = O.return;
+      if (ret === undefined || ret === null) { pc.resolve(undefined); return pc.promise; }
+      if (typeof ret !== 'function') throw new TypeError('return is not a function');
+      var wrapper = rApply(resolveP, P, [rApply(ret, O, [])]);
+      thenP.call(wrapper, function () { pc.resolve(undefined); }, function (e) { pc.reject(e); });
+    } catch (e) { pc.reject(e); }
+    return pc.promise;
+  } }[Symbol.asyncDispose];
+  def(AIP, Symbol.asyncDispose, dispose);
+})();
+"#;
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum GStatus {
     Start,
     Suspended,
     Running,
+    /// A `return(value)` request is waiting for `value` to settle (AsyncGeneratorAwaitReturn): later requests queue up.
+    AwaitingReturn,
     Done,
 }
 
@@ -40,6 +134,7 @@ pub(crate) struct GenData {
     pub(crate) start: RefCell<Option<GenStart>>,
     pub(crate) co: RefCell<Option<Rc<Co>>>,
     pub(crate) queue: RefCell<VecDeque<(Req, Value, Obj)>>,
+    pub(crate) is_async: bool,
 }
 
 fn gen_data(this: &Value) -> Option<Rc<GenData>> {
@@ -86,11 +181,18 @@ impl Interp {
                 ("return", Req::Return),
             ] {
                 let f = self.native(move |it, this, args| {
-                    let Some(g) = gen_data(this) else {
-                        return it.throw_error(
+                    let Some(g) = gen_data(this).filter(|g| g.is_async == asyn) else {
+                        let err = it.make_error(
                             "TypeError",
                             &format!("{name} method called on incompatible receiver"),
-                        );
+                        )?;
+                        // an async generator method never throws: a bad receiver is a rejected promise
+                        if asyn {
+                            let p = it.new_promise();
+                            it.reject_promise(&p, err);
+                            return Ok(Value::Object(p));
+                        }
+                        return Err(Ctl::Throw(err));
                     };
                     let v = arg(args, 0);
                     if asyn {
@@ -225,6 +327,7 @@ impl Interp {
             })),
             co: RefCell::new(None),
             queue: RefCell::new(VecDeque::new()),
+            is_async: def.is_async,
         });
         Ok(Value::Object(new_obj(proto, Kind::Generator(data))))
     }
@@ -319,7 +422,7 @@ impl Interp {
 
     fn agen_drive(&mut self, gobj: &Obj, g: &Rc<GenData>) -> R<()> {
         loop {
-            if g.status.get() == GStatus::Running {
+            if matches!(g.status.get(), GStatus::Running | GStatus::AwaitingReturn) {
                 return Ok(());
             }
             let front = g.queue.borrow().front().cloned();
@@ -339,8 +442,39 @@ impl Interp {
                             self.resolve_promise(&p, r)?;
                         }
                         Req::Return => {
-                            let r = self.iter_result(v, true);
-                            self.resolve_promise(&p, r)?;
+                            // AsyncGeneratorAwaitReturn: the value is awaited (a thenable is unwrapped, a rejection
+                            // rejects the request) before the request settles; the queue waits meanwhile
+                            g.queue.borrow_mut().push_front((req, v.clone(), p.clone()));
+                            g.status.set(GStatus::AwaitingReturn);
+                            let waited = match self.promise_resolve_intrinsic(v) {
+                                Ok(w) => w,
+                                Err(Ctl::Throw(e)) => {
+                                    g.status.set(GStatus::Done);
+                                    g.queue.borrow_mut().pop_front();
+                                    self.reject_promise(&p, e);
+                                    continue;
+                                }
+                                Err(other) => return Err(other),
+                            };
+                            let (g1, o1, p1) = (g.clone(), gobj.clone(), p.clone());
+                            let on_ful = self.native(move |it, _, a| {
+                                g1.status.set(GStatus::Done);
+                                g1.queue.borrow_mut().pop_front();
+                                let r = it.iter_result(arg(a, 0), true);
+                                it.resolve_promise(&p1, r)?;
+                                it.agen_drive(&o1, &g1)?;
+                                Ok(Value::Undefined)
+                            });
+                            let (g2, o2, p2) = (g.clone(), gobj.clone(), p.clone());
+                            let on_rej = self.native(move |it, _, a| {
+                                g2.status.set(GStatus::Done);
+                                g2.queue.borrow_mut().pop_front();
+                                it.reject_promise(&p2, arg(a, 0));
+                                it.agen_drive(&o2, &g2)?;
+                                Ok(Value::Undefined)
+                            });
+                            self.promise_then_native(&Value::Object(waited), on_ful, on_rej);
+                            return Ok(());
                         }
                         Req::Throw => self.reject_promise(&p, v),
                     }
@@ -443,16 +577,51 @@ impl Interp {
         }
     }
 
+    /// AsyncIteratorClose: `return()` is called and awaited; with `suppress` (a throw completion) any failure of the
+    /// close itself is dropped, otherwise it surfaces (a non-object result is a TypeError).
+    pub(crate) fn async_iterator_close(&mut self, iterator: &Value, suppress: bool) -> R<()> {
+        let r = (|| -> R<()> {
+            let ret = self.get(iterator, "return")?;
+            if matches!(ret, Value::Undefined | Value::Null) {
+                return Ok(());
+            }
+            if !ret.is_callable() {
+                return self.throw_error("TypeError", "Iterator return is not a function");
+            }
+            let r = self.call(&ret, iterator, &[])?;
+            let r = self.await_value(r)?;
+            if !matches!(r, Value::Object(_)) {
+                return self.throw_error("TypeError", "Iterator result is not an object");
+            }
+            Ok(())
+        })();
+        if suppress {
+            Ok(())
+        } else {
+            r
+        }
+    }
+
     /// `(iterator, next)` of a `Symbol.asyncIterator` iterable; `None` if it has none.
     pub(crate) fn get_async_iterator(&mut self, iterable: &Value) -> R<Option<(Value, Value)>> {
-        if !matches!(iterable, Value::Object(_)) {
+        if matches!(iterable, Value::Undefined | Value::Null) {
             return Ok(None);
         }
         let key = self.well_known_key("asyncIterator");
         let method = self.get(iterable, &key)?;
         // GetMethod: undefined and null mean "none"; anything else that is not callable is a TypeError
         if matches!(method, Value::Undefined | Value::Null) {
-            return Ok(None);
+            // CreateAsyncFromSyncIterator over the sync iterator, when there is one
+            let Some((iter, next)) = self.get_iterator(iterable)? else {
+                return Ok(None);
+            };
+            let g = self.global.clone();
+            let make = self
+                .lookup(&g, "__thaw_async_from_sync")
+                .unwrap_or(Value::Undefined);
+            let wrapper = self.call(&make, &Value::Undefined, &[iter, next])?;
+            let next = self.get(&wrapper, "next")?;
+            return Ok(Some((wrapper, next)));
         }
         if !method.is_callable() {
             return self.throw_error("TypeError", "Symbol.asyncIterator is not a function");
