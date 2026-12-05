@@ -114,7 +114,7 @@ into every executable. The hash is part of the file name, so runtimes from diffe
 **N-API addons.** Add-ons must be rebuilt against Thaw's import library; prebuilt binaries that import the Node-API from
 `node.exe` are rejected at `thaw build` with a message saying so. `thaw napi-lib` makes `thaw_napi.lib` / `thaw_napi.dll`
 current in `<root>\napi\` and prints the `.lib` path. Link the addon with it, for example
-`clang -fuse-ld=lld -shared -o addon.node addon.c <that .lib>` or `libraries: ["<path>"]` in `binding.gyp`. The addon then
+`clang -fuse-ld=lld -shared -o addon.node addon.c <that .lib>` (add `-nostdlib -Wl,/noentry` if the addon uses no C runtime) or `libraries: ["<path>"]` in `binding.gyp`. The addon then
 imports from `thaw_napi.dll`, whose entry points resolve to the program's own `napi_*` exports. Load-time import patching of
 prebuilt `node.exe` addons is not implemented; `tools/win-addon-survey/survey.py` measures how many popular npm packages need it.
 

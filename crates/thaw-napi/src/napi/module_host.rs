@@ -1474,6 +1474,13 @@ fn load_embedded_impl(bytes: &[u8], root_name: Option<&str>, package_name: Optio
         .map_err(|error| format!("failed to write embedded addon: {error}"))?;
     file.flush()
         .map_err(|error| format!("failed to flush embedded addon: {error}"))?;
+    // Windows maps a DLL only when no handle is open for writing (ERROR_SHARING_VIOLATION otherwise): close ours first.
+    // The file is deleted when `path` drops; a loaded DLL cannot be deleted, so it then stays in the temp directory.
+    #[cfg(windows)]
+    let path = file.into_temp_path();
+    #[cfg(windows)]
+    return unsafe { load_impl(&path.to_string_lossy(), root_name, package_name) };
+    #[cfg(not(windows))]
     unsafe { load_impl(&file.path().to_string_lossy(), root_name, package_name) }
 }
 

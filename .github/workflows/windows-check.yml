@@ -186,7 +186,7 @@ jobs:
           {
             lib=$(./target/debug/thaw.exe napi-lib)
             echo "thaw_napi.lib: $lib"; ls -R "$THAW_RT_DIR/napi"
-            clang -fuse-ld=lld -shared -o napi/modules/native-add/native.node napi/addon.c "$lib"
+            clang -fuse-ld=lld -shared -nostdlib -Wl,/noentry -o napi/modules/native-add/native.node napi/addon.c "$lib"
             llvm-readobj --coff-imports napi/modules/native-add/native.node | grep -E "Name:|Symbol:"
             ./target/debug/thaw.exe build napi/main.ts -o napi/app.exe --registry napi/modules --no-install
             ./napi/app.exe | tee napi/out.txt
