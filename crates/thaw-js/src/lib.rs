@@ -1956,7 +1956,7 @@ pub struct Interp {
     pub(crate) is_vm: bool,
     depth: usize,
     /// Closures being run, innermost last, with whether the call constructs (`call_frames.rs`).
-    pub(crate) call_frames: Vec<(Rc<FuncDef>, bool)>,
+    pub(crate) call_frames: Vec<(Rc<FuncDef>, bool, Option<Obj>)>,
     /// Index in `call_frames` where the running coroutine's own segment starts (0 on the host). Marks
     /// taken by call sites are relative to it, so a coroutine resumed at another depth still truncates
     /// only its own frames (`call_frames.rs`).
@@ -4068,7 +4068,8 @@ impl Interp {
             }
             Callee::Closure(def, scope) => {
                 let mark = self.frame_mark();
-                self.call_frames.push((def.clone(), constructing));
+                self.call_frames
+                    .push((def.clone(), constructing, Some(fo.clone())));
                 let r = self.call_closure(f, &def, &scope, this, args);
                 self.frame_truncate(mark);
                 r

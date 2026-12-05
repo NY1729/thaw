@@ -110,7 +110,7 @@ pub(crate) struct CoCtx {
     pub(crate) agen: bool,
     /// The coroutine's own call frames while it is suspended (`frames_suspend`); back on the shared
     /// stack at its next resume (`frames_resume`).
-    pub(crate) frames: RefCell<Vec<(Rc<FuncDef>, bool)>>,
+    pub(crate) frames: RefCell<Vec<(Rc<FuncDef>, bool, Option<Obj>)>>,
     /// `Interp::frame_base` of the host that last resumed this coroutine, restored at `frames_return`.
     pub(crate) host_base: Cell<usize>,
 }
@@ -1179,11 +1179,11 @@ impl Interp {
             && self
                 .call_frames
                 .last()
-                .is_some_and(|(d, _)| Rc::ptr_eq(d, def));
+                .is_some_and(|(d, _, _)| Rc::ptr_eq(d, def));
         ctx.host_base.set(self.frame_base);
         self.frame_base = before - usize::from(own_pushed);
         if def.is_gen {
-            self.call_frames.push((def.clone(), false));
+            self.call_frames.push((def.clone(), false, None));
         }
         let ip = self as *mut Interp;
         let (f, def, scope, this, args) = (
