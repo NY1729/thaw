@@ -356,6 +356,8 @@ impl Visit for StaticScan {
         self.0 = true;
     }
     fn visit_function(&mut self, _: &Function) {}
+    // a function expression's own name (`function await() {}`) is not a reference of the block
+    fn visit_fn_expr(&mut self, _: &FnExpr) {}
     fn visit_class(&mut self, _: &Class) {}
     fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
 }
@@ -948,5 +950,20 @@ impl Early {
             let refs: Vec<&Stmt> = stmts.iter().collect();
             self.scope_refs(span, &refs, top, params);
         }
+    }
+}
+
+#[cfg(test)]
+mod scoping_tests {
+    #[test]
+    fn await_names_inside_static_blocks_and_strict_scripts() {
+        for ok in [
+            "class C { static { (function await(await) { return await; })(1); } }",
+            "class C { static { (function * await(await) {}); } }",
+            "'use strict'; var await = 1;",
+        ] {
+            assert!(crate::parse_javascript_script(ok).is_ok(), "{ok}");
+        }
+        assert!(crate::parse_javascript_script("class C { static { await; } }").is_err());
     }
 }

@@ -689,6 +689,12 @@ impl Visit for Walk {
     }
 
     fn visit_assign_expr(&mut self, n: &a::AssignExpr) {
+        // a write to the function expression's immutable self binding (dropped / TypeError) stays on the AST
+        if let a::AssignTarget::Simple(a::SimpleAssignTarget::Ident(b)) = &n.left {
+            if self.self_name.as_deref() == Some(&*b.id.sym) {
+                self.block(FallbackReason::SelfBinding);
+            }
+        }
         match &n.left {
             // iterators and getters run user code
             a::AssignTarget::Pat(_) => self.impure = true,
@@ -704,6 +710,9 @@ impl Visit for Walk {
 
     fn visit_update_expr(&mut self, n: &a::UpdateExpr) {
         if let a::Expr::Ident(b) = &*n.arg {
+            if self.self_name.as_deref() == Some(&*b.sym) {
+                self.block(FallbackReason::SelfBinding);
+            }
             if self.fn_depth == 0 && !self.is_resolved(&b.sym) {
                 self.impure = true;
             }
