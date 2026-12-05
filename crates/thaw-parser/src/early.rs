@@ -2,13 +2,13 @@
 //! `super()` in a class field initializer or static block, and duplicate parameter names where they are forbidden
 //! (methods, and any function with a non-simple parameter list).
 
-use swc_common::Span;
+use swc_common::{Span, Spanned};
 use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
 /// The first early error in `module`, as `(span, message)`.
-pub fn first_error(module: &Module, script: bool) -> Option<(Span, String)> {
-    analyze_in(module, script, true).error
+pub fn first_error(module: &Module, script: bool, src: &str, base: u32) -> Option<(Span, String)> {
+    analyze_in(module, script, true, src, base).error
 }
 
 /// What one walk over a module finds: the first early error, and the two facts the eval entry also needs.
@@ -22,12 +22,26 @@ pub struct Analysis {
 
 /// The early-error pass, `super()` and `import.meta` detection in a single walk (each separate walk costs a
 /// fraction of the parse time).
-pub fn analyze(module: &Module, script: bool, check_private: bool) -> Analysis {
-    analyze_in(module, script, check_private)
+pub fn analyze(
+    module: &Module,
+    script: bool,
+    check_private: bool,
+    src: &str,
+    base: u32,
+) -> Analysis {
+    analyze_in(module, script, check_private, src, base)
 }
 
-fn analyze_in(module: &Module, script: bool, check_private: bool) -> Analysis {
+fn analyze_in(
+    module: &Module,
+    script: bool,
+    check_private: bool,
+    src: &str,
+    base: u32,
+) -> Analysis {
     let mut v = Early {
+        src,
+        base,
         check_private,
         in_generator: false,
         in_static: false,
@@ -58,6 +72,12 @@ fn analyze_in(module: &Module, script: bool, check_private: bool) -> Analysis {
         })
         .collect();
     v.scope_refs(module.span, &stmts, script, &[]);
+    if has_numeric_separator_in_unicode_escape(src) {
+        v.fail(
+            module.span,
+            "Numeric separators are not allowed in a unicode escape",
+        );
+    }
     module.visit_with(&mut v);
     Analysis {
         error: v.err,
@@ -66,7 +86,10 @@ fn analyze_in(module: &Module, script: bool, check_private: bool) -> Analysis {
     }
 }
 
-struct Early {
+struct Early<'s> {
+    /// the source text and the `BytePos` of its first byte (spans index into it)
+    src: &'s str,
+    base: u32,
     err: Option<(Span, String)>,
     /// spans of function-like bodies: their `BlockStmt` is a function scope, checked with the parameters
     bodies: std::collections::HashSet<Span>,
@@ -165,7 +188,7 @@ const STRICT_RESERVED: &[&str] = &[
     "yield",
 ];
 
-impl Early {
+impl Early<'_> {
     /// The body of an `if` / loop / `with`: a labelled function, or an async/generator declaration, is an early error
     /// (`plain_fn_ok`: a plain `function` is allowed as an `if` body in sloppy code, Annex B).
     fn sub_statement(&mut self, body: &Stmt, plain_fn_ok: bool) {
@@ -443,7 +466,7 @@ impl Visit for SuperFind {
     fn visit_class(&mut self, _: &Class) {}
 }
 
-impl Early {
+impl Early<'_> {
     fn visit_arrow_inner(&mut self, a: &ArrowExpr) {
         if let ArrowFunctionBody::FunctionBody(body) = &*a.body {
             if body.stmts.iter().any(|s| matches!(s, Stmt::Decl(_))) {
@@ -487,7 +510,7 @@ thread_local! {
     static CHECKED_REGEX: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default();
 }
 
-impl Early {
+impl Early<'_> {
     fn visit_constructor_inner(&mut self, c: &Constructor) {
         if let Some(body) = &c.body {
             self.bodies.insert(body.span);
@@ -503,7 +526,7 @@ impl Early {
     }
 }
 
-impl Visit for Early {
+impl Visit for Early<'_> {
     /// A regular expression literal is an early error when its flags or pattern do not parse.
     fn visit_regex(&mut self, r: &Regex) {
         let (exp, flags) = (r.exp.to_string(), r.flags.to_string());
@@ -601,6 +624,9 @@ impl Visit for Early {
 
     fn visit_method_prop(&mut self, m: &MethodProp) {
         self.method_params(&m.function.params, m.function.span);
+        if m.function.is_async {
+            self.async_newline(m.key.span().lo, m.function.span);
+        }
         m.visit_children_with(self);
     }
 
@@ -733,6 +759,14 @@ impl Visit for Early {
             std::mem::take(&mut self.labels),
             std::mem::replace(&mut self.in_static, false),
         );
+        let mut pa = ParamAwait(false);
+        a.params.visit_with(&mut pa);
+        if pa.0 {
+            self.fail(
+                a.span,
+                "Arrow parameters cannot contain await or yield expressions",
+            );
+        }
         if let ArrowFunctionBody::FunctionBody(b) = &*a.body {
             self.strict |= stmts_strict(b.stmts.iter());
         }
@@ -810,6 +844,24 @@ impl Visit for Early {
 
     fn visit_for_stmt(&mut self, n: &ForStmt) {
         self.sub_statement(&n.body, false);
+        // the header's two `;` are required (no ASI): each of init / test needs one before the next part
+        let next = |from: Option<swc_common::BytePos>| from.unwrap_or(n.body.span().lo);
+        let update_lo = n.update.as_ref().map(|u| u.span().lo);
+        let test_lo = n.test.as_ref().map(|t| t.span().lo);
+        let init_lo = n.init.as_ref().map(|i| match i {
+            VarDeclOrExpr::VarDecl(v) => v.span.lo,
+            VarDeclOrExpr::Expr(e) => e.span().lo,
+        });
+        if let Some(lo) = init_lo {
+            if !self.text(lo, next(test_lo.or(update_lo))).contains(';') {
+                self.fail(n.span, "Unexpected token in for header");
+            }
+        }
+        if let Some(lo) = test_lo {
+            if !self.text(lo, next(update_lo)).contains(';') {
+                self.fail(n.span, "Unexpected token in for header");
+            }
+        }
         if let Some(VarDeclOrExpr::VarDecl(v)) = &n.init {
             self.loop_head(v, &n.body, n.span);
         }
@@ -1021,6 +1073,10 @@ impl Visit for Early {
     fn visit_module_export_name(&mut self, _: &ModuleExportName) {}
 
     fn visit_ident(&mut self, i: &Ident) {
+        // ZWNJ / ZWJ may continue an identifier but not start one (reachable through a `\u200D` escape)
+        if i.sym.starts_with(['\u{200c}', '\u{200d}']) {
+            self.fail(i.span, "Invalid identifier start");
+        }
         // a reserved word can never be an identifier, however it is spelled (`({ \u0062reak } = {})`)
         if RESERVED_WORDS.contains(&&*i.sym) {
             self.fail(i.span, "Unexpected reserved word");
@@ -1069,7 +1125,7 @@ impl Visit for Early {
     }
 }
 
-impl Early {
+impl Early<'_> {
     fn function_checks(&mut self, f: &Function) {
         if let Some(body) = &f.body {
             if body.stmts.iter().any(|s| matches!(s, Stmt::Decl(_))) {
@@ -1093,7 +1149,7 @@ impl Early {
     }
 }
 
-impl Early {
+impl Early<'_> {
     /// Methods never allow duplicate parameter names.
     fn method_params(&mut self, params: &[Param], span: Span) {
         if params.len() < 2 && params.iter().all(|p| simple(&p.pat)) {
@@ -1148,6 +1204,62 @@ fn has_legacy_escape(raw: &str) -> bool {
         }
     }
     false
+}
+
+/// `\u{1F_639}`: a numeric separator inside a braced unicode escape (only an unescaped backslash starts an escape).
+fn has_numeric_separator_in_unicode_escape(src: &str) -> bool {
+    let b = src.as_bytes();
+    let mut i = 0;
+    while let Some(p) = src[i..].find("\\u{") {
+        let at = i + p;
+        let backslashes = b[..at].iter().rev().take_while(|c| **c == b'\\').count();
+        if backslashes % 2 == 0 {
+            let rest = &src[at + 3..];
+            let end = rest.find('}').unwrap_or(rest.len().min(12));
+            if rest[..end].contains('_') {
+                return true;
+            }
+        }
+        i = at + 3;
+    }
+    false
+}
+
+impl Early<'_> {
+    /// `async` [no LineTerminator here] PropertyName: a line break between the keyword and the method name.
+    fn async_newline(&mut self, key_lo: swc_common::BytePos, span: Span) {
+        let end = key_lo.0.saturating_sub(self.base) as usize;
+        let Some(before) = self.src.get(..end) else {
+            return;
+        };
+        let trimmed = before.trim_end_matches(|c: char| c.is_whitespace());
+        if trimmed.ends_with("async")
+            && before[trimmed.len()..].contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        {
+            self.fail(span, "Unexpected newline after async");
+        }
+    }
+
+    /// The source text of `lo..hi` (empty when the span is not inside the text).
+    fn text(&self, lo: swc_common::BytePos, hi: swc_common::BytePos) -> &str {
+        let (lo, hi) = (
+            lo.0.saturating_sub(self.base) as usize,
+            hi.0.saturating_sub(self.base) as usize,
+        );
+        self.src.get(lo..hi.max(lo)).unwrap_or("")
+    }
+}
+
+/// Whether an arrow's parameters contain an `await` / `yield` expression (not inside a nested function).
+struct ParamAwait(bool);
+impl Visit for ParamAwait {
+    fn visit_await_expr(&mut self, _: &AwaitExpr) {
+        self.0 = true;
+    }
+    fn visit_yield_expr(&mut self, _: &YieldExpr) {
+        self.0 = true;
+    }
+    fn visit_function(&mut self, _: &Function) {}
 }
 
 /// An expression statement may not begin with the tokens `let [` (they start a declaration).
@@ -1301,7 +1413,7 @@ fn redeclaration(stmts: &[&Stmt], top: bool, params: &[String], strict: bool) ->
     None
 }
 
-impl Early {
+impl Early<'_> {
     fn scope_refs(&mut self, span: Span, stmts: &[&Stmt], top: bool, params: &[String]) {
         if let Some(msg) = redeclaration(stmts, top, params, self.strict) {
             self.fail(span, &msg);
@@ -1348,6 +1460,13 @@ mod statement_tests {
             "'use strict'; { function f() {} function f() {} }",
             "for (var [a] = 0 in {}) {}",
             "`\\8`",
+            "var \\u{00_76} = 1;",
+            "'\\u{1F_639}'",
+            "var \\u200D;",
+            "for (false;false\n) { break; }",
+            "for (false\n;false\n) { break; }",
+            "({ async\n foo() {} })",
+            "async () => { (a = await/r/g) => {} };",
             "class C { #a; m() { #a in #a in this; } }",
             "class C { static { continue; } }",
             "switch (0) { case 0: using x = null; }",
@@ -1367,6 +1486,10 @@ mod statement_tests {
             "class C { static { while (0) { break; continue; } } }",
             "for (let x of []) { let y; }",
             "{ function f() {} function f() {} }",
+            "for (false;\nfalse;\n) { break; }",
+            "for (var i = 0; i < 1; i++) {}",
+            "({ async foo() {} })",
+            "var x = '\\\\u{1_2}';",
             "for (var a = 0 in {}) {}",
             "tag`\\8`",
         ] {
