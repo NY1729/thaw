@@ -771,7 +771,7 @@ pub fn normalize_promise_resolver_timers(module: &Module) -> Module {
                 args: Vec::new(),
                 type_args: None,
             });
-            first.expr = Box::new(Expr::Arrow(ArrowExpr {
+            *first.expr = Expr::Arrow(ArrowExpr {
                 span,
                 ctxt: Default::default(),
                 params: Vec::new(),
@@ -780,7 +780,7 @@ pub fn normalize_promise_resolver_timers(module: &Module) -> Module {
                 is_generator: false,
                 type_params: None,
                 return_type: None,
-            }));
+            });
         }
     }
     struct Rewriter;
