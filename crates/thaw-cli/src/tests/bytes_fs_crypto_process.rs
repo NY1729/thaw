@@ -1714,3 +1714,30 @@ function main(): void {
     // Expected output produced by Node 22 running the same program.
     assert_eq!(output, "received 800 sum 25600\n");
 }
+
+#[test]
+fn native_worker_threads_share_a_shared_array_buffer_with_atomics_wait_and_notify() {
+    let worker = r#"import { parentPort, workerData } from "node:worker_threads";
+const view = new Int32Array(workerData.sab as SharedArrayBuffer);
+for (let i = 0; i < 1000; i++) Atomics.add(view, 0, 1);
+Atomics.store(view, 1, 1);
+console.log("woke", Atomics.notify(view, 1, 1));
+parentPort!.postMessage("done");
+"#;
+    let main = r#"import { Worker } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+const sab = new SharedArrayBuffer(8);
+const view = new Int32Array(sab);
+console.log("not-equal", Atomics.wait(view, 0, 5, 10));
+console.log("timed-out", Atomics.wait(view, 1, 0, 10));
+const worker = new Worker(new URL("./w.ts", import.meta.url), { workerData: { sab } });
+worker.on("message", (message: string) => {
+  console.log(message, Atomics.load(view, 0), Atomics.load(view, 1));
+});
+worker.on("exit", (code: number) => { console.log("exit", code); });
+"#;
+    let output = native_worker_program_output("native_worker_sab", &[("main.ts", main), ("w.ts", worker)]);
+    // The notify may land before or after the main thread parks; both orders print the same lines.
+    assert!(output.ends_with("done 1000 1\nexit 0\n"), "{output}");
+    assert!(output.starts_with("not-equal not-equal\ntimed-out timed-out\n"), "{output}");
+}

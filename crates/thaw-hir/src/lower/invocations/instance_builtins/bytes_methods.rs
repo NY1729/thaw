@@ -411,16 +411,20 @@ impl<'a> FnLowerer<'a> {
             "xor" => (6.0, 3),
             "exchange" => (7.0, 3),
             "compareExchange" => (8.0, 4),
+            // `wait(ta, i, expected[, timeout])` / `notify(ta, i[, count])`: the optional operand defaults to Infinity.
+            "wait" => (9.0, 4),
+            "notify" => (10.0, 3),
             _ => return Ok(None),
         };
-        if call.args.len() != operands {
+        let waiting = code >= 9.0;
+        if call.args.len() != operands && !(waiting && call.args.len() + 1 == operands) {
             return Ok(None);
         }
         let array = self.lower_expr(&call.args[0].expr)?;
         let HirType::TypedArray(kind) = self.infer_expr_type_inner(&array)? else {
             return Ok(None);
         };
-        if !kind.supports_atomics() {
+        if !kind.supports_atomics() || (waiting && kind.code() != 5.0) {
             return Ok(None);
         }
         let mut bindings = Vec::new();
@@ -444,6 +448,7 @@ impl<'a> FnLowerer<'a> {
                     Ok(this.bind_bytes_number("__thaw_atomics_operand", value, &mut bindings))
                 }
                 None if big && position >= 2 => Ok(HirExpr::Lit(HirLit::BigInt("0".into()))),
+                None if waiting && position == (if code == 9.0 { 3 } else { 2 }) => Ok(HirExpr::Lit(HirLit::F64(f64::INFINITY))),
                 None => Ok(HirExpr::Lit(HirLit::F64(0.0))),
             }
         };
@@ -486,6 +491,23 @@ impl<'a> FnLowerer<'a> {
                 HirExpr::Lit(HirLit::F64(kind.code())),
             ],
         );
+        let access = if code == 9.0 {
+            // 0 "ok", 1 "not-equal", otherwise "timed-out".
+            let code_var = format!("__thaw_wait_code_{}", self.next_binding);
+            self.next_binding += 1;
+            self.scope.insert(code_var.clone(), HirType::F64);
+            bindings.push((code_var.clone(), HirType::F64, access));
+            let is = |n: f64| HirExpr::BinOp(BinOp::EqEqEq, Box::new(HirExpr::Var(code_var.clone())), Box::new(HirExpr::Lit(HirLit::F64(n))));
+            let text = |t: &str| HirExpr::Lit(HirLit::Str(t.into()));
+            HirExpr::Conditional(
+                Box::new(is(0.0)),
+                Box::new(text("ok")),
+                Box::new(HirExpr::Conditional(Box::new(is(1.0)), Box::new(text("not-equal")), Box::new(text("timed-out")), HirType::Str)),
+                HirType::Str,
+            )
+        } else {
+            access
+        };
         let result = HirExpr::EvalThen(Box::new(check), Box::new(access));
         Ok(Some(self.wrap_call_argument_bindings(result, &bindings)?))
     }

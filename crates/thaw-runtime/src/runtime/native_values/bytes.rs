@@ -150,6 +150,9 @@ const BYTE_VIEW_OUT_OF_BOUNDS: u64 = 32;
 /// records are reclaimed): stores above `EXTERNAL_THRESHOLD`, so a big buffer neither bloats an arena block nor gets
 /// scanned as pointers.
 const STORE_EXTERNAL: u64 = 8;
+/// A `SharedArrayBuffer`: `ByteStore::js` is the id of a refcounted `shared_store` block (outside every arena) that other
+/// threads' records share; reclaiming the record releases one reference.
+const STORE_SHARED: u64 = 16;
 /// Stores larger than this are allocated outside the arena.
 const EXTERNAL_THRESHOLD: usize = 256 << 10;
 /// The largest `maxByteLength` of a native resizable `ArrayBuffer` (the bytes are reserved up front; untouched pages cost nothing).
@@ -272,6 +275,93 @@ fn release_external_stores(tracing: bool) {
         unsafe { std::alloc::dealloc(data, std::alloc::Layout::from_size_align_unchecked(cap, 16)) };
         count_external(false, cap);
     }
+}
+
+thread_local! {
+    /// (owning record, shared block id) of every `SharedArrayBuffer` record of this thread.
+    static SHARED_STORES: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn release_shared_stores(tracing: bool) {
+    let dead: Vec<u64> = SHARED_STORES.with(|stores| {
+        let mut stores = stores.borrow_mut();
+        let (dead, live): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut *stores).into_iter().partition(|&(record, _)| !tracing || thaw_arena::was_reclaimed(record));
+        *stores = live;
+        dead.into_iter().map(|(_, id)| id).collect()
+    });
+    for id in dead {
+        thaw_shared_release(id as f64);
+    }
+}
+
+/// An `ArrayBuffer` record over the shared block `id`, which this record owns one reference of.
+unsafe fn alloc_shared_record(id: u64) -> *mut u8 {
+    let header = (std::mem::size_of::<ByteView>() + std::mem::size_of::<ByteStore>()).next_multiple_of(16);
+    let block = thaw_arena::thaw_arena_alloc(header, 16);
+    let data = thaw_shared_ptr(id as f64);
+    if block.is_null() || data.is_null() {
+        thaw_shared_release(id as f64);
+        return std::ptr::null_mut();
+    }
+    let len = thaw_shared_len(id as f64) as usize;
+    let view = block.cast::<ByteView>();
+    let store = unsafe { block.add(std::mem::size_of::<ByteView>()) }.cast::<ByteStore>();
+    unsafe {
+        store.write(ByteStore {
+            data,
+            len,
+            js: id,
+            flags: STORE_TRACKED | STORE_SHARED,
+            ab_view: view,
+            views: view,
+            max: 0,
+        });
+        view.write(ByteView {
+            len,
+            tag: BYTE_VIEW_MAGIC | BYTE_VIEW_ARRAY_BUFFER,
+            base: data,
+            store,
+            next: std::ptr::null_mut(),
+            fixed_len: len,
+        });
+    }
+    thaw_arena::register_reset_hook(release_shared_stores);
+    SHARED_STORES.with(|stores| stores.borrow_mut().push((block as usize, id)));
+    block
+}
+
+/// `new SharedArrayBuffer(n)`: the bytes live in a refcounted block other threads can share.
+#[no_mangle]
+pub extern "C" fn thaw_sab_alloc(len: f64) -> *mut u8 {
+    let len = if len.is_finite() && len > 0.0 { len as usize } else { 0 };
+    let id = thaw_shared_alloc(len as f64, 0.0) as u64;
+    if id == 0 {
+        return std::ptr::null_mut();
+    }
+    unsafe { alloc_shared_record(id) }
+}
+
+/// A message carries the buffer to another thread: the id of its shared block with one more reference taken (the
+/// receiver's `thaw_sab_from_id` consumes it); 0 for a buffer that is not shared.
+///
+/// # Safety
+///
+/// `buffer` must be a byte view record.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_sab_share(buffer: *const u8) -> f64 {
+    let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else { return 0.0 };
+    let store = unsafe { &*view.store };
+    if store.flags & STORE_SHARED == 0 || thaw_shared_retain(store.js as f64) == 0.0 {
+        return 0.0;
+    }
+    store.js as f64
+}
+
+/// The receiving thread's `SharedArrayBuffer` over a block `thaw_sab_share` retained.
+#[no_mangle]
+pub extern "C" fn thaw_sab_from_id(id: f64) -> *mut u8 {
+    unsafe { alloc_shared_record(id as u64) }
 }
 
 /// Like `alloc_byte_owner`, reserving `cap` bytes (`max` > 0: a resizable `ArrayBuffer` of that `maxByteLength`).
@@ -1541,6 +1631,24 @@ pub unsafe extern "C" fn thaw_atomics(buffer: *const u8, op: f64, index: f64, va
         return f64::NAN;
     }
     let at = unsafe { view.base.add(index as usize * width) };
+    if op == 9.0 || op == 10.0 {
+        // `Atomics.wait` (value: expected, replacement: timeout in ms) / `Atomics.notify` (value: count) over the
+        // refcounted store of a SharedArrayBuffer; a plain buffer has no other thread to wake.
+        let store = unsafe { &*view.store };
+        let shared = store.flags & STORE_SHARED != 0;
+        let byte_offset = (at as usize - store.data as usize) as f64;
+        if op == 10.0 {
+            return if shared { thaw_atomics_notify(store.js as f64, byte_offset, if value.is_nan() { f64::INFINITY } else { value.max(0.0) }) } else { 0.0 };
+        }
+        if !shared {
+            return 3.0;
+        }
+        let expected = (if value.is_finite() { value.trunc() as i64 as i32 } else { 0 }) as i64;
+        let timeout = if replacement.is_nan() { f64::INFINITY } else { replacement.max(0.0) };
+        // `thaw_atomics_wait` waits forever for a negative timeout; an infinite one is NaN to it.
+        let code = thaw_atomics_wait(store.js as f64, byte_offset, 4.0, expected, if timeout.is_infinite() { f64::NAN } else { timeout });
+        return if code == 3.0 { 0.0 } else { code };
+    }
     // ToIntegerOrInfinity then the element conversion: truncate, wrap modulo 2^64 (enough for every width).
     // (Beyond 2^100 every double is a multiple of 2^48, so the low 32 bits are zero.)
     let wrap = |v: f64| -> i64 { if v.is_finite() && v.abs() < 1.2676506002282294e30 { (v.trunc() as i128) as i64 } else { 0 } };
@@ -2009,9 +2117,13 @@ pub unsafe extern "C" fn thaw_bytes_console_info(buffer: *const u8, field: f64) 
     if field == 6.0 {
         return f64::from(u8::from(view.tag & (BYTE_VIEW_DETACHED | BYTE_VIEW_OUT_OF_BOUNDS) != 0));
     }
-    // Field 8: 1 for a single-thread `SharedArrayBuffer` (an `ArrayBuffer` store flagged `STORE_SAB`; its inspect kind stays 1).
+    // Field 8: 1 for a `SharedArrayBuffer` (an `ArrayBuffer` store flagged `STORE_SAB`; its inspect kind stays 1).
     if field == 8.0 {
         return f64::from(u8::from(view_flags(view) & BYTE_VIEW_ARRAY_BUFFER != 0 && unsafe { (*view.store).flags } & STORE_SAB != 0));
+    }
+    // Field 7: 1 for a `SharedArrayBuffer` whose store is a refcounted block shared with other threads.
+    if field == 7.0 {
+        return f64::from(u8::from(unsafe { (*view.store).flags } & STORE_SHARED != 0));
     }
     // Fields 4 / 5: `ArrayBuffer.prototype.resizable` / `maxByteLength`.
     if field == 4.0 || field == 5.0 {
@@ -2097,6 +2209,10 @@ fn f16_bits_to_f64(bits: u16) -> f64 {
 /// `new ArrayBuffer(len, { maxByteLength })`: a zero-filled resizable `ArrayBuffer` whose `max` bytes are reserved
 /// inline. Null (the caller throws a RangeError) when `len > max` or `max` is beyond the inline limit.
 pub extern "C" fn thaw_arraybuffer_alloc_resizable(len: f64, max: f64) -> *mut u8 {
+    if max == -1.0 {
+        // The compiler's marker for `new SharedArrayBuffer(len)`.
+        return thaw_sab_alloc(len);
+    }
     let (len, max) = (if len.is_finite() && len > 0.0 { len as usize } else { 0 }, if max.is_finite() && max > 0.0 { max as usize } else { 0 });
     if len > max || max > MAX_RESIZABLE_BYTES {
         return std::ptr::null_mut();
