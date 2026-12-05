@@ -309,7 +309,7 @@ const BUFFER_PRELUDE: &str = r#"
     if (typeof v === 'string') return wrap(fromString(v, a));
     // no length: a view to the buffer's end (length-tracking when it is resizable, as in Node)
     if (isAB(v)) return wrap(new U8(v, a === undefined ? 0 : a, b));
-    if (ArrayBuffer.isView(v)) return wrap(new U8(Array.from(v)));
+    if (ArrayBuffer.isView(v)) return wrap(new U8(v));
     if (v && typeof v === 'object') {
       if (v.type === 'Buffer' && Array.isArray(v.data)) return wrap(new U8(v.data));
       if (typeof v.length === 'number' || Array.isArray(v)) return wrap(new U8(v));
