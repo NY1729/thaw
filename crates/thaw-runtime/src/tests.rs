@@ -5826,10 +5826,11 @@ mod worker_tests {
         while thaw_runtime_run_one_event() {}
     }
 
-    extern "C" fn posts_hello() {
+    extern "C" fn posts_hello() -> i32 {
         assert_eq!(thaw_worker_is_main(), 0);
         thaw_worker_post(0, c"hello".as_ptr());
         thaw_worker_post(0, c"again".as_ptr());
+        0
     }
 
     #[test]
@@ -5867,9 +5868,10 @@ mod worker_tests {
         thaw_worker_post(0, reply.as_ptr());
     }
 
-    extern "C" fn echo_until_bye() {
+    extern "C" fn echo_until_bye() -> i32 {
         thaw_worker_listen_parent(shout, std::ptr::null_mut());
         drive_until_idle();
+        0
     }
 
     #[test]
@@ -5891,9 +5893,10 @@ mod worker_tests {
         assert_eq!(seen.last(), Some(&(WORKER_EVENT_EXIT, String::new(), 0)));
     }
 
-    extern "C" fn waits_forever() {
+    extern "C" fn waits_forever() -> i32 {
         thaw_worker_listen_parent(shout, std::ptr::null_mut());
         drive_until_idle();
+        0
     }
 
     #[test]
@@ -5906,11 +5909,12 @@ mod worker_tests {
         assert_eq!(seen.last(), Some(&(WORKER_EVENT_EXIT, String::new(), 1)));
     }
 
-    extern "C" fn reads_its_data() {
+    extern "C" fn reads_its_data() -> i32 {
         // SAFETY: `thaw_worker_data` is valid for the worker thread's lifetime.
         let data = unsafe { std::ffi::CStr::from_ptr(thaw_worker_data()) }.to_owned();
         assert_eq!(thaw_worker_thread_id() > 0, true);
         thaw_worker_post(0, data.as_ptr());
+        0
     }
 
     #[test]
@@ -5932,5 +5936,52 @@ mod worker_tests {
         let seen = unsafe { &*log.cast::<Log>() }.lock().unwrap().clone();
         assert_eq!(seen.last().map(|e| e.0), Some(WORKER_EVENT_EXIT));
         let _ = handle;
+    }
+
+    extern "C" fn polling_entry() -> i32 {
+        // Worker side polling: wait for one message from the parent, answer, finish.
+        loop {
+            match thaw_worker_poll(0) {
+                2 => {
+                    let text = unsafe { std::ffi::CStr::from_ptr(thaw_worker_event_text()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    let reply = CString::new(format!("echo:{text}")).unwrap();
+                    thaw_worker_post(0, reply.as_ptr());
+                    return 3;
+                }
+                0 => std::thread::sleep(Duration::from_millis(1)),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_polled_worker_started_from_the_registered_entry_exchanges_messages_and_exits_with_its_status(
+    ) {
+        thaw_worker_register_entry(polling_entry);
+        let handle = thaw_worker_spawn_self(c"{}".as_ptr());
+        assert_ne!(handle, 0);
+        thaw_worker_post(handle, c"ping".as_ptr());
+        let mut seen = Vec::new();
+        while seen.last().map(|event: &(u32, String, i32)| event.0) != Some(4) {
+            let kind = thaw_worker_poll(handle);
+            if kind == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let text = unsafe { std::ffi::CStr::from_ptr(thaw_worker_event_text()) }
+                .to_string_lossy()
+                .into_owned();
+            seen.push((kind, text, thaw_worker_event_code()));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (1, String::new(), 0),
+                (2, "echo:ping".into(), 0),
+                (4, String::new(), 3)
+            ]
+        );
     }
 }

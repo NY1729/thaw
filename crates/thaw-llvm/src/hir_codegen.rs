@@ -629,6 +629,8 @@ pub struct HirCompiler<'ctx> {
     /// Every mutable global of the program is thread-local, so each thread running the program (a worker) has its own
     /// module state, pending exception and stack limit.
     thread_local_globals: bool,
+    /// The program declares `thaw_worker_spawn_self`: its C `main` registers itself as the worker entry.
+    spawns_self_workers: bool,
 }
 
 // Prove that a generated typed thaw-js wrapper returns a newly retained
@@ -962,12 +964,21 @@ impl<'ctx> HirCompiler<'ctx> {
             library_exports: Vec::new(),
             pic: false,
             thread_local_globals: false,
+            spawns_self_workers: false,
         }
     }
 
     pub fn compile_program(&mut self, program: &HirProgram) -> Result<(), String> {
         self.share_error_setter = true;
         self.stack_guard = true;
+        // A program that spawns copies of itself as worker threads gives every thread its own module state.
+        self.spawns_self_workers = program
+            .extern_functions
+            .iter()
+            .any(|sig| sig.symbol == "thaw_worker_spawn_self");
+        if self.spawns_self_workers && cfg!(target_os = "linux") {
+            self.thread_local_globals = true;
+        }
         self.fn_locs = program.fn_locs.0.clone();
         self.class_layouts = program.class_layouts.clone();
         self.projects_native_objects =

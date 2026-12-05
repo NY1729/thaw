@@ -65,9 +65,12 @@ struct WorkerHandle {
     inbox: Arc<Mailbox>,
     outbox: Arc<Mailbox>,
     join: Option<thread::JoinHandle<()>>,
-    callback: WorkerEventFn,
+    /// `None` for a handle driven by `thaw_worker_poll` (no loop watcher: the poller's own timer keeps the loop alive).
+    callback: Option<WorkerEventFn>,
     context: *mut u8,
     watcher: Option<u64>,
+    /// Events drained from `inbox` but not yet polled.
+    pending: VecDeque<WorkerEvent>,
 }
 
 /// Passed (leaked, then reclaimed) as the fd watcher context.
@@ -133,7 +136,7 @@ fn deliver_worker_event(callback: WorkerEventFn, context: *mut u8, event: &Worke
 extern "C" fn parent_mailbox_ready(context: *mut u8, _events: i16) {
     // SAFETY: `context` is the leaked `WatchContext` of `thaw_worker_spawn`, alive while the watcher is registered.
     let handle = unsafe { (*context.cast::<WatchContext>()).handle };
-    let Some((inbox, callback, user)) = WORKER_HANDLES.with(|handles| {
+    let Some((inbox, Some(callback), user)) = WORKER_HANDLES.with(|handles| {
         handles.borrow().get(&handle).map(|worker| (Arc::clone(&worker.inbox), worker.callback, worker.context))
     }) else {
         return;
@@ -166,7 +169,32 @@ fn finish_worker_handle(handle: u64) {
 /// worker's online / message / error / exit events, in that order; the registered mailbox keeps the loop alive
 /// until `exit` (or `thaw_worker_set_ref(handle, 0)`).
 #[no_mangle]
-pub extern "C" fn thaw_worker_spawn(entry: extern "C" fn(), data: *const c_char, callback: WorkerEventFn, context: *mut u8) -> u64 {
+pub extern "C" fn thaw_worker_spawn(entry: extern "C" fn() -> i32, data: *const c_char, callback: WorkerEventFn, context: *mut u8) -> u64 {
+    spawn_worker(entry, data, Some(callback), context)
+}
+
+/// The compiled program's own entry (`main`), registered at startup by programs that spawn themselves.
+static WORKER_SELF_ENTRY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[no_mangle]
+pub extern "C" fn thaw_worker_register_entry(entry: extern "C" fn() -> i32) {
+    WORKER_SELF_ENTRY.store(entry as usize, std::sync::atomic::Ordering::Release);
+}
+
+/// `new Worker(__filename, { workerData })` for a program that runs itself: a worker thread re-running the registered
+/// entry. Events are read with `thaw_worker_poll`. 0 when no entry is registered or the thread did not start.
+#[no_mangle]
+pub extern "C" fn thaw_worker_spawn_self(data: *const c_char) -> u64 {
+    let entry = WORKER_SELF_ENTRY.load(std::sync::atomic::Ordering::Acquire);
+    if entry == 0 {
+        return 0;
+    }
+    // SAFETY: the address of an `extern "C" fn() -> i32` stored by `thaw_worker_register_entry`.
+    let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(entry) };
+    spawn_worker(entry, data, None, std::ptr::null_mut())
+}
+
+fn spawn_worker(entry: extern "C" fn() -> i32, data: *const c_char, callback: Option<WorkerEventFn>, context: *mut u8) -> u64 {
     let (Some(inbox), Some(outbox)) = (Mailbox::new(), Mailbox::new()) else {
         return 0;
     };
@@ -192,9 +220,9 @@ pub extern "C" fn thaw_worker_spawn(entry: extern "C" fn(), data: *const c_char,
             });
         });
         worker_to_parent.push(WorkerEvent::Online);
-        entry();
-        // The entry's own event loop has run to idle: report how it ended.
-        let code = WORKER_SELF.with(|state| state.borrow().as_ref().map_or(0, |worker| worker.exit_code));
+        let status = entry();
+        // The entry's own event loop has run to idle: report how it ended (an explicit `process.exit` code wins).
+        let code = WORKER_SELF.with(|state| state.borrow().as_ref().map_or(status, |worker| if worker.exit_code != 0 { worker.exit_code } else { status }));
         worker_to_parent.push(WorkerEvent::Exit(code));
     });
     let Ok(join) = spawned else {
@@ -202,11 +230,15 @@ pub extern "C" fn thaw_worker_spawn(entry: extern "C" fn(), data: *const c_char,
     };
     let handle = NEXT_WORKER_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let watch = Box::into_raw(Box::new(WatchContext { handle })).cast::<u8>();
-    let watcher = thaw_runtime_watch_fd(inbox.wake, THAW_FD_READABLE, parent_mailbox_ready, watch);
+    let watcher = if callback.is_some() {
+        thaw_runtime_watch_fd(inbox.wake, THAW_FD_READABLE, parent_mailbox_ready, watch)
+    } else {
+        0
+    };
     WORKER_HANDLES.with(|handles| {
         handles.borrow_mut().insert(
             handle,
-            WorkerHandle { inbox, outbox, join: Some(join), callback, context, watcher: (watcher != 0).then_some(watcher) },
+            WorkerHandle { inbox, outbox, join: Some(join), callback, context, watcher: (watcher != 0).then_some(watcher), pending: VecDeque::new() },
         );
     });
     handle
@@ -375,4 +407,64 @@ pub extern "C" fn thaw_worker_exit(code: i32) {
         }
     });
     thaw_runtime_abort_pending_work();
+}
+
+thread_local! {
+    /// The text and code of the event `thaw_worker_poll` returned last.
+    static POLLED_EVENT: RefCell<(CString, i32)> = RefCell::new((CString::default(), 0));
+}
+
+/// Poll event kinds: 0 none, then the `WORKER_EVENT_*` kinds plus one, and 5 for "terminate requested".
+const WORKER_POLL_TERMINATE: u32 = 5;
+
+/// The next event of worker `handle` (0 = this worker's own parent port), or 0 when none is pending. The text and exit
+/// code of the event are read with `thaw_worker_event_text` / `thaw_worker_event_code`.
+#[no_mangle]
+pub extern "C" fn thaw_worker_poll(handle: u64) -> u32 {
+    let event = if handle == 0 {
+        WORKER_SELF.with(|state| {
+            let mut state = state.borrow_mut();
+            let worker = state.as_mut()?;
+            let mut events = worker.inbox.drain().into_iter();
+            let first = events.next();
+            // Keep the rest queued for the next poll (a worker inbox has no pending list of its own).
+            for rest in events {
+                worker.inbox.queue.lock().expect("mailbox lock").push_back(rest);
+            }
+            first
+        })
+    } else {
+        WORKER_HANDLES.with(|handles| {
+            let mut handles = handles.borrow_mut();
+            let worker = handles.get_mut(&handle)?;
+            let drained = worker.inbox.drain();
+            worker.pending.extend(drained);
+            worker.pending.pop_front()
+        })
+    };
+    let Some(event) = event else {
+        return 0;
+    };
+    let (kind, text, code) = match event {
+        WorkerEvent::Online => (WORKER_EVENT_ONLINE + 1, String::new(), 0),
+        WorkerEvent::Message(text) => (WORKER_EVENT_MESSAGE + 1, text, 0),
+        WorkerEvent::Error(text) => (WORKER_EVENT_ERROR + 1, text, 0),
+        WorkerEvent::Exit(code) => (WORKER_EVENT_EXIT + 1, String::new(), code),
+        WorkerEvent::Terminate => (WORKER_POLL_TERMINATE, String::new(), 0),
+    };
+    if kind == WORKER_EVENT_EXIT + 1 {
+        finish_worker_handle(handle);
+    }
+    POLLED_EVENT.with(|slot| *slot.borrow_mut() = (CString::new(text).unwrap_or_default(), code));
+    kind
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_worker_event_text() -> *const c_char {
+    POLLED_EVENT.with(|slot| slot.borrow().0.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_worker_event_code() -> i32 {
+    POLLED_EVENT.with(|slot| slot.borrow().1)
 }

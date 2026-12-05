@@ -8,6 +8,19 @@ impl<'ctx> HirCompiler<'ctx> {
         let (main_fn, entry) = self.new_c_main();
         self.builder.position_at_end(entry);
         self.emit_stack_table_registration().unwrap();
+        if self.spawns_self_workers {
+            // Lets `thaw_worker_spawn_self` start another thread that re-runs this program.
+            let register = self.module.get_function("thaw_worker_register_entry").unwrap_or_else(|| {
+                self.module.add_function(
+                    "thaw_worker_register_entry",
+                    self.context.void_type().fn_type(&[self.context.ptr_type(AddressSpace::default()).into()], false),
+                    Some(Linkage::External),
+                )
+            });
+            self.builder
+                .build_call(register, &[main_fn.as_global_value().as_pointer_value().into()], "register_worker_entry")
+                .unwrap();
+        }
         let cleanup = self.context.append_basic_block(main_fn, "entry_cleanup");
         self.builder.position_at_end(entry);
         // Live JS handles reaching a graph encoder or reader on the main thread
