@@ -60,6 +60,8 @@ fn new_realm(host: &Interp) -> Box<Interp> {
         .chain(HOST_ONLY.iter().copied())
     {
         sub.global.declare(name, Value::Undefined, true);
+        // configurable, like every global of a fresh realm (a ShadowRealm's globalThis has no fixed property but NaN & co.)
+        sub.global.set_origin(name, crate::Origin::Defined);
     }
     for name in SHARED {
         if let Some(v) = host.lookup(&host.global, name) {
@@ -67,6 +69,7 @@ fn new_realm(host: &Interp) -> Box<Interp> {
                 sub.vm_shared.push(o.clone());
             }
             sub.global.declare(name, v, true);
+            sub.global.set_origin(name, crate::Origin::Defined);
         }
     }
     let global = Value::Object(sub.global_object.clone());

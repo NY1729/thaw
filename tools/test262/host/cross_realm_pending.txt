@@ -1,3 +1,0 @@
-test/built-ins/Function/call-bind-this-realm-undef.js
-test/language/types/reference/get-value-prop-base-primitive-realm.js
-test/language/types/reference/put-value-prop-base-primitive-realm.js
