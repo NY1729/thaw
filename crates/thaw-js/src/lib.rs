@@ -3404,6 +3404,15 @@ impl Interp {
     /// Own enumerable string keys (array indices first).
     /// `own_keys` that propagates what a Proxy `ownKeys` / `getOwnPropertyDescriptor` trap throws.
     /// The spec's `ToObject` precondition: `undefined`/`null` throw, anything else passes.
+    /// ToObject for an already-coercible value: an object stays, any primitive (a symbol too) is boxed.
+    pub(crate) fn coerce_object(&mut self, v: &Value) -> Value {
+        match v {
+            Value::Object(_) if !is_symbol_object(v) => v.clone(),
+            Value::Undefined | Value::Null => v.clone(),
+            _ => Value::Object(self.box_primitive(v.clone())),
+        }
+    }
+
     pub(crate) fn require_object_coercible(&mut self, v: &Value) -> R<()> {
         match v {
             Value::Undefined | Value::Null => {
