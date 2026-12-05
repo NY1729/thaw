@@ -13636,3 +13636,21 @@ fn lexical_bindings_are_in_their_tdz_until_declared() {
         "1"
     );
 }
+
+#[test]
+fn require_of_node_crypto_loads_the_lazy_js_half() {
+    use crate::host::thaw_tjs_register;
+    use std::ffi::CString;
+    // a package that requires `node:crypto` reaches host.rs's builtin-module read, which must trigger the lazy load
+    let bundle = r#"module.exports = (function(require){
+var __thaw_bundle_factories = { "rq/index.js": function(module, exports, require) {
+  exports.h = require("node:crypto").createHash("sha1").update("abc").digest("hex");
+}, };
+var __thaw_bundle_require_maps = { "rq/index.js": {}, };
+var __thaw_bundle_entry_key = "rq/index.js";
+})(globalThis.require);"#;
+    let (name, source) = (CString::new("rq").unwrap(), CString::new(bundle).unwrap());
+    assert_eq!(thaw_tjs_register(name.as_ptr(), source.as_ptr()), 1);
+    let h = class_call("$value$rq::h$arity0", "[]", 0, false).unwrap();
+    assert_eq!(h, "\"a9993e364706816aba3e25717850c26c9cd0d89d\"");
+}
