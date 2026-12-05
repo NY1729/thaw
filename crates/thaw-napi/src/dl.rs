@@ -32,6 +32,12 @@ mod stub {
     static LAST_ERROR: Mutex<Option<std::ffi::CString>> = Mutex::new(None);
     static NAPI_DLL: Once = Once::new();
 
+    fn trace(message: &str) {
+        if std::env::var_os("THAW_NAPI_TRACE").is_some() {
+            eprintln!("thaw-napi: {message}");
+        }
+    }
+
     fn wide(path: &str) -> Vec<u16> {
         path.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -111,7 +117,9 @@ mod stub {
         } else {
             handle
         };
-        GetProcAddress(module, name)
+        let address = GetProcAddress(module, name);
+        trace(&format!("dlsym {:?} -> {address:?}", CStr::from_ptr(name)));
+        address
     }
     pub(crate) unsafe fn dlclose(handle: *mut c_void) -> c_int {
         if FreeLibrary(handle) != 0 {

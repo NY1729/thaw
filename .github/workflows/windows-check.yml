@@ -158,11 +158,12 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
-          export THAW_RT_DIR="$PWD/rtdir-napi"
+          export THAW_RT_DIR="$PWD/rtdir-napi" THAW_NAPI_TRACE=1
           mkdir -p napi/modules/native-add
           printf 'export declare function add(a: number, b: number): number;\n' > napi/modules/native-add/package.d.ts
           cat > napi/addon.c <<'C'
           #include <stddef.h>
+          int _fltused = 0;
           typedef void* napi_env; typedef void* napi_value; typedef void* napi_callback_info; typedef int napi_status;
           extern napi_status napi_get_cb_info(napi_env, napi_callback_info, size_t*, napi_value*, napi_value*, void**);
           extern napi_status napi_get_value_double(napi_env, napi_value, double*);
@@ -200,7 +201,7 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
-          export THAW_RT_DIR="$PWD/rtdir-napi"
+          export THAW_RT_DIR="$PWD/rtdir-napi" THAW_NAPI_TRACE=1
           mkdir -p pre && cd pre
           npm pack bcrypt @node-rs/bcrypt-win32-x64-msvc --silent
           mkdir b n && tar -xzf bcrypt-*.tgz -C b && tar -xzf node-rs-bcrypt-win32-x64-msvc-*.tgz -C n
