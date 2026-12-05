@@ -9440,6 +9440,7 @@ pub extern "C" fn thaw_json_has_wrapper_key(value: *const Value, key: *const c_c
         let collection = match key.as_slice() {
             b"__thaw_map_entries__" => "map",
             b"__thaw_set_values__" => "set",
+            b"__thaw_regexp__" => "regexp",
             _ => return u8::from(key.as_slice() == b"__thaw_js_handle_id__"),
         };
         return u8::from(host_query(lease, 24).as_deref() == Some(collection));

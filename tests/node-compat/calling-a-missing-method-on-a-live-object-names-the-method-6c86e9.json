@@ -1,0 +1,5 @@
+{
+  "name": "calling a missing method on a live object names the method",
+  "expect": "matched",
+  "source": "import http from 'node:http';\nasync function main(): Promise<void> {\n  const server: any = http.createServer((req, res) => { res.end('x'); });\n  try { server.noSuchMethod(1); } catch (e: any) { console.log(e.name, e.message.includes('noSuchMethod')); }\n}\n"
+}
