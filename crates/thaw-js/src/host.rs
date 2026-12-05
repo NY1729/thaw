@@ -2273,6 +2273,14 @@ impl GraphCx {
 }
 
 /// One graph-wire token (`{"v":..}`, `{"r":i}`, `{"nf":..}`, `{"u":1}`) as a value.
+/// `\u{3}[R]<digits>` optionally followed by `:description`: the wire text of a unique or registered Symbol.
+fn symbol_wire_text(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('\u{3}') else { return false };
+    let rest = rest.strip_prefix('R').unwrap_or(rest);
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && matches!(rest.as_bytes().get(digits), None | Some(b':'))
+}
+
 pub(crate) fn graph_token(
     it: &mut Interp,
     token: &Native,
@@ -2291,7 +2299,9 @@ pub(crate) fn graph_token(
     match (key.as_str(), payload) {
         // A well-known symbol crosses as its private `"\u{1f}@@name"` string: re-key it here so a
         // dynamic `defineProperty`/`fromEntries` key is the real symbol (the retired-engine graph decoder did).
-        ("v", Native::Str(s)) if s.starts_with("\u{1f}@@") => match dynamic_property_key(it, s) {
+        // A unique/registered Symbol crosses as `\u{3}[R]<id>[:description]`; decode it to the real Symbol too, so
+        // String(sym) and friends throw the TypeError they must on the thaw-js side.
+        ("v", Native::Str(s)) if s.starts_with("\u{1f}@@") || symbol_wire_text(s) => match dynamic_property_key(it, s) {
             Ok(key) => Ok(it.key_value(&key)),
             Err(_) => Ok(to_value(it, payload)),
         },

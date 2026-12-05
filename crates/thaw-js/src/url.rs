@@ -298,19 +298,21 @@ const URL_PRELUDE: &str = r#"
       def(proto, key, w);
     });
   }
-  def(P, 'append', function (k, v) { need(2, arguments); this['@@list'].push([String(k), String(v)]); update(this); });
+    // WebIDL USVString conversion: ToString (a Symbol throws TypeError), unlike String(x).
+  function tostr(x) { return `${x}`; }
+  def(P, 'append', function (k, v) { need(2, arguments); this['@@list'].push([tostr(k), tostr(v)]); update(this); });
   def(P, 'delete', function (k, v) {
     need(1, arguments);
-    k = String(k);
-    this['@@list'] = this['@@list'].filter(function (p) { return !(p[0] === k && (v === undefined || p[1] === String(v))); });
+    k = tostr(k);
+    this['@@list'] = this['@@list'].filter(function (p) { return !(p[0] === k && (v === undefined || p[1] === tostr(v))); });
     update(this);
   });
-  def(P, 'get', function (k) { need(1, arguments); k = String(k); var l = this['@@list']; for (var i = 0; i < l.length; i++) if (l[i][0] === k) return l[i][1]; return null; });
-  def(P, 'getAll', function (k) { need(1, arguments); k = String(k); return this['@@list'].filter(function (p) { return p[0] === k; }).map(function (p) { return p[1]; }); });
-  def(P, 'has', function (k, v) { need(1, arguments); k = String(k); return this['@@list'].some(function (p) { return p[0] === k && (v === undefined || p[1] === String(v)); }); });
+  def(P, 'get', function (k) { need(1, arguments); k = tostr(k); var l = this['@@list']; for (var i = 0; i < l.length; i++) if (l[i][0] === k) return l[i][1]; return null; });
+  def(P, 'getAll', function (k) { need(1, arguments); k = tostr(k); return this['@@list'].filter(function (p) { return p[0] === k; }).map(function (p) { return p[1]; }); });
+  def(P, 'has', function (k, v) { need(1, arguments); k = tostr(k); return this['@@list'].some(function (p) { return p[0] === k && (v === undefined || p[1] === tostr(v)); }); });
   def(P, 'set', function (k, v) {
     need(2, arguments);
-    k = String(k); v = String(v);
+    k = tostr(k); v = tostr(v);
     var l = this['@@list'], found = false, out = [];
     for (var i = 0; i < l.length; i++) {
       if (l[i][0] === k) { if (!found) { out.push([k, v]); found = true; } } else out.push(l[i]);
