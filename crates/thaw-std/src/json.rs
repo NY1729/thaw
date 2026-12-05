@@ -1265,6 +1265,7 @@ pub(crate) struct BytesRef {
 
 unsafe extern "C" {
     fn thaw_bytes_clone_kind(buffer: *const u8) -> *mut u8;
+    fn thaw_typed_slice(buffer: *const u8, start: f64, end: f64, kind: f64) -> *mut u8;
     fn thaw_bytes_alloc(size: f64) -> *mut u8;
     fn thaw_bytes_from_external(
         store_data: *mut u8,
@@ -1284,19 +1285,7 @@ unsafe extern "C" {
 impl BytesRef {
     /// The inspector node of a native typed array (`Int32Array(3) [ 1, 2, 3 ]`), read from its element kind.
     fn typed_node(&self) -> crate::inspect::Node {
-        let name = match self.typed {
-            1 => "Int8Array",
-            2 => "Uint8ClampedArray",
-            3 => "Int16Array",
-            4 => "Uint16Array",
-            5 => "Int32Array",
-            6 => "Uint32Array",
-            7 => "Float32Array",
-            8 => "Float64Array",
-            9 => "BigInt64Array",
-            10 => "BigUint64Array",
-            _ => "Float16Array",
-        };
+        let name = self.typed_name();
         let items = (0..self.len())
             .filter_map(|index| self.typed_elem(index))
             .map(|elem| match elem {
@@ -1308,6 +1297,23 @@ impl BytesRef {
             name: name.into(),
             items,
             extra: Vec::new(),
+        }
+    }
+
+    /// The class name of a native typed array (`Int32Array`).
+    fn typed_name(&self) -> &'static str {
+        match self.typed {
+            1 => "Int8Array",
+            2 => "Uint8ClampedArray",
+            3 => "Int16Array",
+            4 => "Uint16Array",
+            5 => "Int32Array",
+            6 => "Uint32Array",
+            7 => "Float32Array",
+            8 => "Float64Array",
+            9 => "BigInt64Array",
+            10 => "BigUint64Array",
+            _ => "Float16Array",
         }
     }
 
@@ -1536,14 +1542,18 @@ fn external_bytes_value(node: &indexmap::IndexMap<Vec<u8>, Value>) -> Option<Val
 
 /// A copy of a `Bytes` value with its own store and the same kind (`structuredClone`).
 pub(crate) fn clone_bytes_value(bytes: &BytesRef) -> Value {
-    let record = unsafe { thaw_bytes_clone_kind(bytes.record) };
+    let record = if bytes.typed != 0 {
+        unsafe { thaw_typed_slice(bytes.record, 0.0, f64::INFINITY, f64::from(bytes.typed)) }
+    } else {
+        unsafe { thaw_bytes_clone_kind(bytes.record) }
+    };
     if record.is_null() {
         return Value::Null;
     }
     Value::Bytes(Rc::new(BytesRef {
         record,
         _root: thaw_arena::ArenaRoot::new(record as usize),
-        typed: 0,
+        typed: bytes.typed,
     }))
 }
 
@@ -9116,6 +9126,7 @@ fn json_object_tag(value: &Value) -> String {
         Value::Host(lease) => {
             return host_query(lease, 32).unwrap_or_else(|| "[object Object]".into());
         }
+        Value::Bytes(bytes) if bytes.typed != 0 => bytes.typed_name(),
         Value::Bytes(bytes) => match bytes.kind() {
             1 => "ArrayBuffer",
             2 => "DataView",

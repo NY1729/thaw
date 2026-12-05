@@ -1918,6 +1918,27 @@ impl<'a> FnLowerer<'a> {
         ) {
             return Err("typed-wrapper JSON ownership marker is compiler-private".into());
         }
+        // `console.log(Int32Array.of(1, 2))`: a typed `from`/`of` printed in place is a native typed array.
+        if let Callee::Expr(callee) = &call.callee {
+            if let Expr::Member(member) = callee.as_ref() {
+                if matches!(member.obj.as_ref(), Expr::Ident(object) if object.sym == "console") {
+                    for argument in &call.args {
+                        let Expr::Call(inner) = argument.expr.as_ref() else { continue };
+                        let Callee::Expr(inner_callee) = &inner.callee else { continue };
+                        let Expr::Member(inner_member) = inner_callee.as_ref() else { continue };
+                        if matches!((inner_member.obj.as_ref(), &inner_member.prop),
+                            (Expr::Ident(class), MemberProp::Ident(property))
+                                if TypedKind::from_class(class.sym.as_ref()).is_some()
+                                    && matches!(property.sym.as_ref(), "from" | "of")
+                                    && !inner.args.is_empty()
+                                    && inner.args.iter().all(|a| a.spread.is_none()))
+                        {
+                            self.native_u8_args.insert(inner.args.as_ptr() as usize);
+                        }
+                    }
+                }
+            }
+        }
         // `Stack.from(..)` / `Stack.of(..)` / `Stack.isArray(..)` / `Counter.groupBy(..)`: statics
         // inherited from `Array` / `Map` (through any number of subclasses). `from`/`of` produce
         // an instance of the class (see `wrap_native_species`); `Map.groupBy` is a plain `Map`.
@@ -2697,8 +2718,17 @@ impl<'a> FnLowerer<'a> {
                     ) {
                         let elements = if property.sym == *"of" {
                             Expr::Array(swc_ecma_ast::ArrayLit { span: call.span, elems: call.args.iter().cloned().map(Some).collect() })
-                        } else {
+                        } else if call.args.len() == 1 && matches!(call.args[0].expr.as_ref(), Expr::Array(_)) {
                             *call.args[0].expr.clone()
+                        } else {
+                            // `from(arrayLike)` / `from(source, mapFn)`: the same elements `Array.from` produces.
+                            let mut array_from = call.clone();
+                            array_from.callee = Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                                span: call.span,
+                                obj: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("Array".into(), call.span))),
+                                prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("from".into(), call.span)),
+                            })));
+                            Expr::Call(array_from)
                         };
                         let element = if kind.is_big() { HirType::BigInt } else { HirType::F64 };
                         let source = self.lower_expr_with_expected_type(&elements, Some(&HirType::Array(Box::new(element.clone()))))?;
@@ -3893,6 +3923,16 @@ impl<'a> FnLowerer<'a> {
         }
 
         if callee_name == "structuredClone" {
+            // A native typed array is cloned natively (the generic argument lowering would hand user code a thaw-js alias).
+            if let [only] = call.args.as_slice() {
+                if only.spread.is_none() && matches!(only.expr.as_ref(), Expr::Ident(_)) {
+                    let value = self.lower_expr(&only.expr)?;
+                    let inner = self.infer_expr_type_inner(&value)?;
+                    if matches!(inner, HirType::TypedArray(_)) {
+                        return self.structured_clone_expr(value, HirType::F64);
+                    }
+                }
+            }
             let (arguments, bindings) =
                 self.lower_native_spread_values(&call.args, "structuredClone")?;
             // ponytail: the `{ transfer }` options argument is accepted and ignored (nothing is detached).

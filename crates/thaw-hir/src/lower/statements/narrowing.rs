@@ -64,6 +64,13 @@ impl Visit for OnlyIndexed<'_> {
         if self.allow_tag && is_object_tag_read_of(call, self.name) {
             return;
         }
+        // `structuredClone(name)`: a native copy of the same element kind.
+        if self.allow_methods
+            && matches!(&call.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Ident(f) if f.sym == "structuredClone"))
+            && matches!(call.args.as_slice(), [only] if only.spread.is_none() && matches!(only.expr.as_ref(), Expr::Ident(i) if i.sym == self.name))
+        {
+            return;
+        }
         // `f(name)` / `obj.method(name)`: user code gets a thaw-js typed array over the same store (no copy). Builtins that
         // would read the native record as bytes (`console.log`, `JSON.stringify`, `Object.keys`, ...) are not user code.
         if self.allow_escape
@@ -1088,7 +1095,12 @@ impl<'a> FnLowerer<'a> {
                     if let Expr::Member(member) = callee.as_ref() {
                         if let (Expr::Ident(class), swc_ecma_ast::MemberProp::Ident(property)) = (member.obj.as_ref(), &member.prop) {
                             let literal_source = match property.sym.as_ref() {
-                                "from" => matches!(call.args.as_slice(), [only] if only.spread.is_none() && matches!(only.expr.as_ref(), Expr::Array(_))),
+                                // An array literal, an array-like object literal, or any source with a map function.
+                                "from" => match call.args.as_slice() {
+                                    [only] => only.spread.is_none() && matches!(only.expr.as_ref(), Expr::Array(_) | Expr::Object(_)),
+                                    [source, mapper] => source.spread.is_none() && mapper.spread.is_none(),
+                                    _ => false,
+                                },
                                 "of" => !call.args.is_empty() && call.args.iter().all(|argument| argument.spread.is_none()),
                                 _ => false,
                             };
