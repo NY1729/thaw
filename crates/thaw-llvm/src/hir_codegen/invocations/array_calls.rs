@@ -124,6 +124,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 | "__thaw_typed_get"
                 | "__thaw_typed_set"
                 | "__thaw_typed_get_big"
+                | "__thaw_atomics"
                 | "__thaw_typed_set_big"
                 | "__thaw_arraybuffer_alloc"
                 | "__thaw_dataview_new"
@@ -1121,6 +1122,20 @@ impl<'ctx> HirCompiler<'ctx> {
                     .try_as_basic_value()
                     .basic()
                     .ok_or_else(|| format!("`{name}` returned no value"));
+            }
+            "__thaw_atomics" => {
+                let record = self.compile_bytes_record(&args[0])?;
+                let mut call_args = vec![record.into()];
+                for argument in &args[1..] {
+                    call_args.push(self.compile_expr(argument)?.into());
+                }
+                return self
+                    .builder
+                    .build_call(self.module.get_function("thaw_atomics").unwrap(), &call_args, "atomics")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "`__thaw_atomics` returned no value".to_string());
             }
             "__thaw_typed_get_big" | "__thaw_typed_set_big" => {
                 let record = self.compile_bytes_record(&args[0])?;
