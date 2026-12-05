@@ -190,7 +190,7 @@ impl Early {
                             "Class constructor may not be an accessor, generator or async",
                         );
                     }
-                    if !(key_is(&cm.key, "constructor") && !cm.is_static) {
+                    if !key_is(&cm.key, "constructor") || cm.is_static {
                         if let Some(b) = &cm.function.body {
                             if contains_super_call(b)
                                 || cm
@@ -220,12 +220,10 @@ impl Early {
                         );
                     }
                 }
-                ClassMember::Constructor(k) => {
-                    if c.super_class.is_none() {
-                        if let Some(b) = &k.body {
-                            if contains_super_call(b) {
-                                self.fail(k.span, "'super' keyword unexpected here");
-                            }
+                ClassMember::Constructor(k) if c.super_class.is_none() => {
+                    if let Some(b) = &k.body {
+                        if contains_super_call(b) {
+                            self.fail(k.span, "'super' keyword unexpected here");
                         }
                     }
                 }
