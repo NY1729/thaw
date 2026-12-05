@@ -425,13 +425,25 @@ impl<'a> FnLowerer<'a> {
         }
         let mut bindings = Vec::new();
         let array = self.bind_native_bytes_receiver(array, &mut bindings);
+        let big = kind.is_big();
         let mut operand = |this: &mut Self, position: usize| -> Result<HirExpr, String> {
             match call.args.get(position) {
+                Some(argument) if big && position >= 2 => {
+                    // BigInt arrays take bigint operands (a number is a TypeError).
+                    let value = this.lower_expr(&argument.expr)?;
+                    this.expect_type(&HirType::BigInt, &value, "Atomics operand")?;
+                    let name = format!("__thaw_atomics_big_operand_{}", this.next_binding);
+                    this.next_binding += 1;
+                    this.scope.insert(name.clone(), HirType::BigInt);
+                    bindings.push((name.clone(), HirType::BigInt, value));
+                    Ok(HirExpr::Var(name))
+                }
                 Some(argument) => {
                     let value = this.lower_expr(&argument.expr)?;
                     let value = this.coerce_primitive_to_number(value)?;
                     Ok(this.bind_bytes_number("__thaw_atomics_operand", value, &mut bindings))
                 }
+                None if big && position >= 2 => Ok(HirExpr::Lit(HirLit::BigInt("0".into()))),
                 None => Ok(HirExpr::Lit(HirLit::F64(0.0))),
             }
         };
@@ -464,7 +476,7 @@ impl<'a> FnLowerer<'a> {
             HirType::F64,
         );
         let access = HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_atomics".into())),
+            Box::new(HirExpr::Var(if big { "__thaw_atomics_big" } else { "__thaw_atomics" }.into())),
             vec![
                 array,
                 HirExpr::Lit(HirLit::F64(code)),
@@ -690,7 +702,8 @@ impl<'a> FnLowerer<'a> {
             format!("__thaw_bytes_generic_receiver_{id}"),
             format!("__thaw_bytes_generic_array_{id}"),
         );
-        let array_type = HirType::Array(Box::new(HirType::F64));
+        let element_type = if typed_kind.is_some_and(TypedKind::is_big) { HirType::BigInt } else { HirType::F64 };
+        let array_type = HirType::Array(Box::new(element_type.clone()));
         let receiver_type = typed_kind.map_or(HirType::Bytes, HirType::TypedArray);
         self.scope.insert(bytes_name.clone(), receiver_type.clone());
         self.scope.insert(array_name.clone(), array_type.clone());
@@ -720,7 +733,7 @@ impl<'a> FnLowerer<'a> {
         // `map` / `filter` / `toSorted` / `toReversed` / `with` give a buffer back, with the
         // elements wrapped modulo 256.
         let result = if matches!(name, "map" | "filter" | "toSorted" | "toReversed" | "with")
-            && self.infer_expr_type(&result)? == HirType::Array(Box::new(HirType::F64))
+            && self.infer_expr_type(&result)? == HirType::Array(Box::new(element_type.clone()))
         {
             match typed_kind {
                 Some(kind) => HirExpr::Call(
@@ -1839,6 +1852,7 @@ impl<'a> FnLowerer<'a> {
         };
         // A typed receiver converts every source element (a plain array, bytes or another typed array). Argument
         // lowering may have bound the source to a temporary: convert the bound expression in place.
+        let set_element = if typed_kind.is_some_and(TypedKind::is_big) { HirType::BigInt } else { HirType::F64 };
         let source = if typed_kind.is_some() {
             let slot = match &source {
                 HirExpr::Var(name) => bindings.iter().position(|(bound, _, _)| bound == name),
@@ -1857,8 +1871,8 @@ impl<'a> FnLowerer<'a> {
                     Some(HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_to_array".into())), vec![raw]))
                 }
                 // Elements that may be `undefined` (`[a[0], a[1]]` reads) have a wider slot: narrow them to numbers.
-                HirType::Array(element) if *element != HirType::F64 => {
-                    Some(self.coerce_to_declared(&HirType::Array(Box::new(HirType::F64)), raw)?)
+                HirType::Array(element) if *element != set_element => {
+                    Some(self.coerce_to_declared(&HirType::Array(Box::new(set_element.clone())), raw)?)
                 }
                 _ => None,
             };

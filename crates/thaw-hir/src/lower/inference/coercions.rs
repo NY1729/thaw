@@ -1459,7 +1459,7 @@ impl<'a> FnLowerer<'a> {
             if bytes_layout_eq(declared, &actual) {
                 let inner = self.infer_expr_type_inner(&value)?;
                 if let (HirType::Array(element), HirType::TypedArray(kind)) = (declared, &inner) {
-                    if **element == HirType::F64 {
+                    if **element == HirType::F64 && !kind.is_big() || **element == HirType::BigInt && kind.is_big() {
                         return Ok(HirExpr::Call(
                             Box::new(HirExpr::Var("__thaw_typed_to_array".into())),
                             vec![value, HirExpr::Lit(HirLit::F64(kind.code()))],

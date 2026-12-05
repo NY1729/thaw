@@ -212,7 +212,7 @@ impl TypedKind {
     pub fn supports_atomics(self) -> bool {
         matches!(
             self,
-            Self::I8 | Self::I16 | Self::U16 | Self::I32 | Self::U32
+            Self::I8 | Self::I16 | Self::U16 | Self::I32 | Self::U32 | Self::BigI64 | Self::BigU64
         )
     }
 

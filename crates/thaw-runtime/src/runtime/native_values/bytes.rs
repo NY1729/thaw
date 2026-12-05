@@ -1563,6 +1563,52 @@ pub unsafe extern "C" fn thaw_atomics(buffer: *const u8, op: f64, index: f64, va
     }
 }
 
+/// `thaw_atomics` for `BigInt64Array` / `BigUint64Array`: operands and the result are bigint handles.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record of a BigInt kind and `index` in range (the lowering checks both).
+#[no_mangle]
+pub unsafe extern "C" fn thaw_atomics_big(buffer: *const u8, op: f64, index: f64, value: i64, replacement: i64, kind: f64) -> i64 {
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::SeqCst};
+    let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else {
+        return thaw_bigint_from_i64(0);
+    };
+    if !(index >= 0.0 && index < view.len as f64) {
+        return thaw_bigint_from_i64(0);
+    }
+    let at = unsafe { view.base.add(index as usize * 8) };
+    let (v, r) = (thaw_bigint_to_i64_wrapping(value), thaw_bigint_to_i64_wrapping(replacement));
+    macro_rules! operate {
+        ($atomic:ty, $int:ty, $wrap:expr) => {{
+            let cell = unsafe { <$atomic>::from_ptr(at.cast::<$int>()) };
+            let (v, r) = (v as $int, r as $int);
+            let old = match op as u8 {
+                0 => cell.load(SeqCst),
+                1 => {
+                    cell.store(v, SeqCst);
+                    return value;
+                }
+                2 => cell.fetch_add(v, SeqCst),
+                3 => cell.fetch_sub(v, SeqCst),
+                4 => cell.fetch_and(v, SeqCst),
+                5 => cell.fetch_or(v, SeqCst),
+                6 => cell.fetch_xor(v, SeqCst),
+                7 => cell.swap(v, SeqCst),
+                _ => match cell.compare_exchange(v, r, SeqCst, SeqCst) {
+                    Ok(old) | Err(old) => old,
+                },
+            };
+            $wrap(old)
+        }};
+    }
+    if kind as u8 == 10 {
+        operate!(AtomicU64, u64, thaw_bigint_from_u64)
+    } else {
+        operate!(AtomicI64, i64, thaw_bigint_from_i64)
+    }
+}
+
 #[no_mangle]
 /// `bigIntTyped[i]`: the element as a bigint handle (0n for an out-of-range index; the lowering checks bounds first).
 ///
@@ -1617,8 +1663,16 @@ pub unsafe extern "C" fn thaw_typed_to_array(buffer: *const u8, kind: f64) -> *m
     }
     unsafe { output.cast::<u64>().write(view.len as u64) };
     for index in 0..view.len {
-        let value = unsafe { typed_read(view.base.add(index * width), kind as u8) };
-        unsafe { output.add(8 + index * 8).cast::<f64>().write_unaligned(value) };
+        let at = unsafe { view.base.add(index * width) };
+        if kind as u8 >= 9 && kind as u8 <= 10 {
+            // A BigInt element widens to a bigint handle in the 8-byte slot.
+            let raw = unsafe { at.cast::<u64>().read_unaligned() };
+            let handle = if kind as u8 == 10 { thaw_bigint_from_u64(raw) } else { thaw_bigint_from_i64(raw as i64) };
+            unsafe { output.add(8 + index * 8).cast::<i64>().write_unaligned(handle) };
+        } else {
+            let value = unsafe { typed_read(at, kind as u8) };
+            unsafe { output.add(8 + index * 8).cast::<f64>().write_unaligned(value) };
+        }
     }
     output
 }
@@ -1637,8 +1691,14 @@ pub unsafe extern "C" fn thaw_typed_store_array(buffer: *mut u8, array: *const u
     };
     let offset = if offset.is_finite() && offset > 0.0 { offset as usize } else { 0 };
     for index in 0..length.min(view.len.saturating_sub(offset)) {
-        let slot = unsafe { array.add(8 + index * 8).cast::<f64>().read_unaligned() };
-        unsafe { typed_write(view.base.add((offset + index) * width), kind as u8, slot) };
+        let at = unsafe { view.base.add((offset + index) * width) };
+        if kind as u8 >= 9 && kind as u8 <= 10 {
+            let handle = unsafe { array.add(8 + index * 8).cast::<i64>().read_unaligned() };
+            unsafe { at.cast::<i64>().write_unaligned(thaw_bigint_to_i64_wrapping(handle)) };
+        } else {
+            let slot = unsafe { array.add(8 + index * 8).cast::<f64>().read_unaligned() };
+            unsafe { typed_write(at, kind as u8, slot) };
+        }
     }
 }
 
@@ -1720,6 +1780,20 @@ pub unsafe extern "C" fn thaw_typed_reorder(buffer: *mut u8, order: f64, kind: f
     let (Some(view), Some(width)) = (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind)) else {
         return;
     };
+    if kind as u8 >= 9 && kind as u8 <= 10 {
+        let mut values: Vec<u64> = (0..view.len).map(|index| unsafe { view.base.add(index * 8).cast::<u64>().read_unaligned() }).collect();
+        if order == 0.0 {
+            values.reverse();
+        } else if kind as u8 == 10 {
+            values.sort_unstable();
+        } else {
+            values.sort_unstable_by_key(|raw| *raw as i64);
+        }
+        for (index, raw) in values.into_iter().enumerate() {
+            unsafe { view.base.add(index * 8).cast::<u64>().write_unaligned(raw) };
+        }
+        return;
+    }
     let mut values: Vec<f64> =
         (0..view.len).map(|index| unsafe { typed_read(view.base.add(index * width), kind as u8) }).collect();
     if order == 0.0 {
