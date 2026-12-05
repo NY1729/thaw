@@ -58,16 +58,6 @@ fn analyze_in(module: &Module, script: bool, check_private: bool) -> Analysis {
         })
         .collect();
     v.scope_refs(module.span, &stmts, script, &[]);
-    if script
-        && stmts
-            .iter()
-            .any(|s| matches!(s, Stmt::Decl(Decl::Using(_))))
-    {
-        v.fail(
-            module.span,
-            "'using' declarations are not allowed at the top level of a script",
-        );
-    }
     module.visit_with(&mut v);
     Analysis {
         error: v.err,
@@ -520,6 +510,10 @@ impl Visit for Early {
         if CHECKED_REGEX.with(|c| c.borrow().contains(&(exp.clone(), flags.clone()))) {
             return;
         }
+        if exp.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+            self.fail(r.span, "Unterminated regular expression literal");
+            return;
+        }
         if !valid_regex_flags(&flags) {
             self.fail(r.span, "Invalid regular expression flags");
             return;
@@ -531,6 +525,35 @@ impl Visit for Early {
             }),
             Err(e) => self.fail(r.span, &format!("Invalid regular expression: /{exp}/: {e}")),
         }
+    }
+
+    fn visit_bin_expr(&mut self, b: &BinExpr) {
+        if b.op == BinaryOp::In {
+            let nested_in = matches!(&*b.right, Expr::Bin(r) if r.op == BinaryOp::In);
+            if matches!(&*b.right, Expr::PrivateName(_))
+                || (matches!(&*b.left, Expr::PrivateName(_)) && nested_in)
+            {
+                self.fail(b.span, "Unexpected private name");
+            }
+        }
+        b.visit_children_with(self);
+    }
+
+    /// A tagged template may carry invalid escapes (its cooked value is `undefined`): only the tag and the
+    /// substitutions are checked.
+    fn visit_tagged_tpl(&mut self, t: &TaggedTpl) {
+        t.tag.visit_with(self);
+        t.tpl.exprs.visit_with(self);
+    }
+
+    fn visit_tpl(&mut self, t: &Tpl) {
+        if t.quasis
+            .iter()
+            .any(|q| q.cooked.is_none() || has_legacy_escape(&q.raw))
+        {
+            self.fail(t.span, "Invalid escape sequence in template");
+        }
+        t.visit_children_with(self);
     }
 
     fn visit_unary_expr(&mut self, u: &UnaryExpr) {
@@ -799,6 +822,18 @@ impl Visit for Early {
 
     fn visit_for_in_stmt(&mut self, n: &ForInStmt) {
         self.sub_statement(&n.body, false);
+        if let ForHead::VarDecl(v) = &n.left {
+            // Annex B: `for (var x = 0 in o)` is only allowed for a plain identifier in sloppy code
+            if v.decls
+                .iter()
+                .any(|d| d.init.is_some() && (self.strict || !matches!(d.name, Pat::Ident(_))))
+            {
+                self.fail(
+                    n.span,
+                    "for-in loop variable declaration may not have an initializer",
+                );
+            }
+        }
         if let ForHead::VarDecl(v) = &n.left {
             self.loop_head(v, &n.body, n.span);
         }
@@ -1100,6 +1135,21 @@ enum Kind {
     PlainFn,
 }
 
+/// `\8`, `\9`, `\1`..`\7` and `\0` followed by a digit are not valid escapes in an untagged template.
+fn has_legacy_escape(raw: &str) -> bool {
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('1'..='9') => return true,
+                Some('0') if chars.peek().is_some_and(|d| d.is_ascii_digit()) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// An expression statement may not begin with the tokens `let [` (they start a declaration).
 fn starts_with_let_bracket(e: &Expr) -> bool {
     match e {
@@ -1209,7 +1259,7 @@ fn collect_vars(s: &Stmt, out: &mut Vec<String>) {
 
 /// The redeclaration error of a statement list, if any. `top`: a function or script body (functions are var-scoped);
 /// `params`: the names the list's function binds.
-fn redeclaration(stmts: &[&Stmt], top: bool, params: &[String]) -> Option<String> {
+fn redeclaration(stmts: &[&Stmt], top: bool, params: &[String], strict: bool) -> Option<String> {
     let mut lex = Vec::new();
     for s in stmts {
         lexical_of(s, top, &mut lex);
@@ -1221,7 +1271,7 @@ fn redeclaration(stmts: &[&Stmt], top: bool, params: &[String]) -> Option<String
     let mut seen: std::collections::HashMap<&str, Kind> = std::collections::HashMap::new();
     for (n, k) in &lex {
         if let Some(prev) = seen.insert(n.as_str(), *k) {
-            if !(prev == Kind::PlainFn && *k == Kind::PlainFn) {
+            if strict || !(prev == Kind::PlainFn && *k == Kind::PlainFn) {
                 return Some(format!("Identifier '{n}' has already been declared"));
             }
         }
@@ -1253,7 +1303,7 @@ fn redeclaration(stmts: &[&Stmt], top: bool, params: &[String]) -> Option<String
 
 impl Early {
     fn scope_refs(&mut self, span: Span, stmts: &[&Stmt], top: bool, params: &[String]) {
-        if let Some(msg) = redeclaration(stmts, top, params) {
+        if let Some(msg) = redeclaration(stmts, top, params, self.strict) {
             self.fail(span, &msg);
         }
     }
@@ -1295,6 +1345,10 @@ mod statement_tests {
             "for (let a, a;;) {}",
             "for (let x of []) { var x; }",
             "class C { static { while (0) { class D { static { break; } } } } }",
+            "'use strict'; { function f() {} function f() {} }",
+            "for (var [a] = 0 in {}) {}",
+            "`\\8`",
+            "class C { #a; m() { #a in #a in this; } }",
             "class C { static { continue; } }",
             "switch (0) { case 0: using x = null; }",
             "using x = null;",
@@ -1312,6 +1366,9 @@ mod statement_tests {
             "a: while (0) { while (0) { continue a; } }",
             "class C { static { while (0) { break; continue; } } }",
             "for (let x of []) { let y; }",
+            "{ function f() {} function f() {} }",
+            "for (var a = 0 in {}) {}",
+            "tag`\\8`",
         ] {
             accepts(src);
         }
