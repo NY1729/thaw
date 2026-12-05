@@ -392,7 +392,9 @@ impl Interp {
             if pat.is_empty() {
                 pat.push(0);
             }
-            let end = end.min(n);
+            if end > n {
+                return Ok(Value::Undefined);
+            }
             if start < end {
                 let mut d = t.data.borrow_mut();
                 let w = &mut d[t.off + start..t.off + end];
@@ -627,7 +629,7 @@ const BUFFER_PRELUDE: &str = r#"
   function isAB(v) { return v instanceof ArrayBuffer || (v !== null && typeof v === 'object' && Object.prototype.toString.call(v) === '[object ArrayBuffer]'); }
   function wrap(u8) { Object.setPrototypeOf(u8, Buffer.prototype); return u8; }
   function normEnc(e) {
-    e = e === undefined || e === null ? 'utf8' : String(e).toLowerCase();
+    e = e === undefined || e === null || e === '' ? 'utf8' : String(e).toLowerCase();
     switch (e) {
       case 'utf8': case 'utf-8': return 'utf8';
       case 'hex': case 'base64': case 'base64url': case 'ascii': return e;
@@ -694,28 +696,53 @@ const BUFFER_PRELUDE: &str = r#"
   Object.defineProperty(Buffer, Symbol.species, { get() { return FastBuffer; }, configurable: true });
   def(Buffer, 'isBuffer', function (b) { return b instanceof Buffer; });
   def(Buffer, 'isEncoding', function (e) { try { normEnc(e); return typeof e === 'string'; } catch (x) { return false; } });
-  def(Buffer, 'byteLength', function (v, enc) {
-    if (typeof v === 'string') return fromString(v, enc).length;
-    return v.byteLength;
+  def(Buffer, 'byteLength', function byteLength(string, encoding) {
+    if (typeof string !== 'string') {
+      if (ArrayBuffer.isView(string) || isAB(string) || Object.prototype.toString.call(string) === '[object SharedArrayBuffer]') return string.byteLength;
+      throw argType('string', 'of type string or an instance of Buffer or ArrayBuffer', string);
+    }
+    var len = string.length;
+    if (len === 0) return 0;
+    if (!encoding || encoding === 'utf8') return enc8(string).length;
+    var ne;
+    try { ne = normEnc(encoding); } catch (err) { return enc8(string).length; }
+    if (ne === 'ascii' || ne === 'latin1') return len;
+    if (ne === 'utf16le') return len * 2;
+    if (ne === 'hex') return len >>> 1;
+    if (ne === 'base64' || ne === 'base64url') {
+      var bytes = len;
+      if (string.charCodeAt(len - 1) === 0x3d) bytes--;
+      if (bytes > 1 && string.charCodeAt(len - 2) === 0x3d) bytes--;
+      return (bytes * 3) >>> 2;
+    }
+    return enc8(string).length;
   });
-  def(Buffer, 'concat', function (list, total) {
+  def(Buffer, 'concat', function concat(list, length) {
+    if (!Array.isArray(list)) throw argType('list', 'an instance of Array', list);
     // Buffers inside an array argument cross the typed ABI as {type:'Buffer', data:[...]}: normalize first.
-    var items = [];
-    for (var i = 0; i < list.length; i++) {
+    var items = [], i;
+    for (i = 0; i < list.length; i++) {
       var it = list[i];
       if (!ArrayBuffer.isView(it) && it && typeof it === 'object' && it.type === 'Buffer' && Array.isArray(it.data)) it = Buffer.from(it.data);
       items.push(it);
     }
-    if (total === undefined || total !== total) { total = 0; for (var n = 0; n < items.length; n++) total += items[n].length; }
-    var out = Buffer.alloc(total), pos = 0;
-    for (var j = 0; j < items.length && pos < total; j++) {
-      var item = items[j], c = bufCopyInto(out, pos, item, total - pos);
-      if (c !== undefined) { pos += c; continue; }
-      for (var k = 0; k < item.length && pos < total; k++) out[pos++] = item[k];
+    if (items.length === 0) return Buffer.alloc(0);
+    if (length === undefined) {
+      length = 0;
+      for (i = 0; i < items.length; i++) if (items[i].length) length += items[i].length;
+    } else vOffset(length, 'length');
+    var out = Buffer.alloc(length), pos = 0;
+    for (i = 0; i < items.length; i++) {
+      var b = items[i];
+      if (!isU8(b)) throw argType('list[' + i + ']', BUF_OR_U8, b);
+      pos += copyActual(b, out, pos, 0, b.length);
     }
     return out;
   });
-  def(Buffer, 'compare', function (a, b) {
+  def(Buffer, 'compare', function compare(a, b) {
+    if (!isU8(a)) throw argType('buf1', BUF_OR_U8, a);
+    if (!isU8(b)) throw argType('buf2', BUF_OR_U8, b);
+    if (a === b) return 0;
     var r = bufCompare(a, b);
     if (r !== undefined) return r;
     var n = Math.min(a.length, b.length);
@@ -725,9 +752,11 @@ const BUFFER_PRELUDE: &str = r#"
   def(Buffer, 'poolSize', 8192);
 
   var P = Buffer.prototype;
-  def(P, 'toString', function (enc, start, end) {
-    start = start === undefined ? 0 : Math.max(0, start);
-    end = end === undefined ? this.length : Math.min(this.length, end);
+  def(P, 'toString', function toString(enc, start, end) {
+    if (arguments.length === 0) return dec8(this, 0, this.length);
+    var len = this.length;
+    if (start <= 0) start = 0; else if (start >= len) return ''; else start = Math.trunc(start) || 0;
+    if (end === undefined || end > len) end = len; else end = Math.trunc(end) || 0;
     if (end <= start) return '';
     enc = normEnc(enc);
     var i, s = '';
@@ -744,26 +773,118 @@ const BUFFER_PRELUDE: &str = r#"
     return latin1Dec(this, start, end, enc === 'ascii');
   });
   def(P, 'toJSON', function () { return { type: 'Buffer', data: Array.from(this) }; });
-  def(P, 'equals', function (o) { return Buffer.compare(this, o) === 0; });
-  def(P, 'compare', function (o) { return Buffer.compare(this, o); });
-  def(P, 'fill', function (v, start, end, enc) {
-    if (typeof start === 'string') { enc = start; start = 0; end = this.length; }
-    if (bufFill(this, v, start, end, enc) === true) return this;
-    start = start === undefined ? 0 : start; end = end === undefined ? this.length : end;
-    var pat = typeof v === 'string' ? fromString(v, enc) : (typeof v === 'number' ? [v & 255] : v);
-    if (pat.length === 0) pat = [0];
-    for (var i = start, j = 0; i < end; i++, j++) this[i] = pat[j % pat.length];
+  def(P, 'equals', function equals(o) {
+    if (!isU8(o)) throw argType('otherBuffer', BUF_OR_U8, o);
+    if (this === o) return true;
+    if (this.byteLength !== o.byteLength) return false;
+    return this.length === 0 || Buffer.compare(this, o) === 0;
+  });
+  def(P, 'compare', function compare(target, targetStart, targetEnd, sourceStart, sourceEnd) {
+    if (!isU8(target)) throw argType('target', BUF_OR_U8, target);
+    if (arguments.length === 1) return Buffer.compare(this, target);
+    if (targetStart === undefined) targetStart = 0; else vOffset(targetStart, 'targetStart');
+    if (targetEnd === undefined) targetEnd = target.length; else vOffset(targetEnd, 'targetEnd', 0, target.length);
+    if (sourceStart === undefined) sourceStart = 0; else vOffset(sourceStart, 'sourceStart');
+    if (sourceEnd === undefined) sourceEnd = this.length; else vOffset(sourceEnd, 'sourceEnd', 0, this.length);
+    if (sourceStart >= sourceEnd) return targetStart >= targetEnd ? 0 : -1;
+    if (targetStart >= targetEnd) return 1;
+    var bad = sourceStart > this.length ? 'sourceStart' : targetStart > target.length ? 'targetStart' : null;
+    if (bad) { var e = new RangeError('The value of "' + bad + '" is out of range.'); e.code = 'ERR_OUT_OF_RANGE'; throw e; }
+    return Buffer.compare(this.subarray(sourceStart, sourceEnd), target.subarray(targetStart, targetEnd));
+  });
+  function argType(name, expected, v) {
+    var e = new TypeError('The "' + name + '" argument must be ' + expected + '. ' + recv(v));
+    e.code = 'ERR_INVALID_ARG_TYPE';
+    return e;
+  }
+  var BUF_OR_U8 = 'an instance of Buffer or Uint8Array';
+  var KMAX = 9007199254740991;
+  function isU8(v) { return v instanceof U8 || Object.prototype.toString.call(v) === '[object Uint8Array]'; }
+  function asU8(v) { return isU8(v) ? v : new U8(v.buffer, v.byteOffset, v.byteLength); }
+  function vOffset(v, name, min, max) {
+    validateNumber(v, name);
+    min = min === undefined ? 0 : min; max = max === undefined ? KMAX : max;
+    if (!Number.isInteger(v)) throw outOfRange(name, 'an integer', v);
+    if (v < min || v > max) throw outOfRange(name, '>= ' + min + ' && <= ' + max, v);
+  }
+  function invalidValue(v) {
+    var shown = ArrayBuffer.isView(v) ? (v instanceof Buffer ? '<Buffer >' : v.constructor.name + '(' + v.length + ') []') : null;
+    var e = new TypeError("The argument 'value' is invalid. Received " + (shown !== null ? shown : typeof v === 'string' ? "'" + v.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'" : String(v)));
+    e.code = 'ERR_INVALID_ARG_VALUE';
+    return e;
+  }
+  // lib/buffer.js _fill
+  def(P, 'fill', function fill(value, offset, end, encoding) {
+    var ne;
+    if (typeof value === 'string') {
+      if (offset === undefined || typeof offset === 'string') { encoding = offset; offset = 0; end = this.length; }
+      else if (typeof end === 'string') { encoding = end; end = this.length; }
+      try { ne = normEnc(encoding); } catch (err) {
+        if (typeof encoding !== 'string') throw argType('encoding', 'of type string', encoding);
+        throw err;
+      }
+      if (value.length === 0) value = 0;
+      else if (value.length === 1) {
+        if (ne === 'utf8') { var code = value.charCodeAt(0); if (code < 128) value = code; }
+        else if (ne === 'latin1') value = value.charCodeAt(0);
+      }
+    }
+    if (offset === undefined) { offset = 0; end = this.length; }
+    else {
+      vOffset(offset, 'offset');
+      if (end === undefined) end = this.length; else vOffset(end, 'end', 0, this.length);
+      if (offset >= end) return this;
+    }
+    var i;
+    if (typeof value === 'number') {
+      if (bufFill(this, value, offset, end) !== true) for (i = offset; i < end; i++) this[i] = value;
+      return this;
+    }
+    var pat;
+    if (typeof value === 'string') pat = fromString(value, ne);
+    else if (ArrayBuffer.isView(value)) pat = asU8(value);
+    else pat = [(+value >>> 0) & 255];
+    if (pat.length === 0) throw invalidValue(value);
+    if (!(pat instanceof U8)) pat = new U8(pat);
+    if (bufFill(this, pat, offset, end) !== true) for (i = offset; i < end; i++) this[i] = pat[(i - offset) % pat.length];
     return this;
   });
-  def(P, 'copy', function (target, ts, ss, se) {
-    var fast = bufCopy(this, target, ts, ss, se);
-    if (fast !== undefined) return fast;
-    ts = ts || 0; ss = ss || 0; se = se === undefined ? this.length : se;
-    var n = Math.min(se - ss, target.length - ts);
-    if (n <= 0) return 0;
-    var tmp = Array.from(this.subarray(ss, ss + n));
-    for (var i = 0; i < n; i++) target[ts + i] = tmp[i];
-    return n;
+  function toInteger(n, d) {
+    n = +n;
+    if (n === n && n >= -KMAX && n <= KMAX) return n % 1 === 0 ? n : Math.floor(n);
+    return d;
+  }
+  function copyActual(source, target, ts, ss, se) {
+    if (se - ss > target.byteLength - ts) se = ss + target.byteLength - ts;
+    var nb = se - ss, sourceLen = source.byteLength - ss;
+    if (nb > sourceLen) nb = sourceLen;
+    if (nb <= 0) return 0;
+    var s8 = asU8(source), t8 = asU8(target);
+    if (bufCopy(s8, t8, ts, ss, ss + nb) === undefined) t8.set(s8.subarray(ss, ss + nb), ts);
+    return nb;
+  }
+  function rangeErr2(name, range, v) { return outOfRange(name, range, v); }
+  // lib/buffer.js copyImpl
+  def(P, 'copy', function copy(target, targetStart, sourceStart, sourceEnd) {
+    if (!ArrayBuffer.isView(this)) throw argType('source', BUF_OR_U8, this);
+    if (!ArrayBuffer.isView(target)) throw argType('target', BUF_OR_U8, target);
+    if (targetStart === undefined) targetStart = 0;
+    else {
+      targetStart = Number.isInteger(targetStart) ? targetStart : toInteger(targetStart, 0);
+      if (targetStart < 0) throw rangeErr2('targetStart', '>= 0', targetStart);
+    }
+    if (sourceStart === undefined) sourceStart = 0;
+    else {
+      sourceStart = Number.isInteger(sourceStart) ? sourceStart : toInteger(sourceStart, 0);
+      if (sourceStart < 0 || sourceStart > this.byteLength) throw rangeErr2('sourceStart', '>= 0 && <= ' + this.byteLength, sourceStart);
+    }
+    if (sourceEnd === undefined) sourceEnd = this.byteLength;
+    else {
+      sourceEnd = Number.isInteger(sourceEnd) ? sourceEnd : toInteger(sourceEnd, 0);
+      if (sourceEnd < 0) throw rangeErr2('sourceEnd', '>= 0', sourceEnd);
+    }
+    if (targetStart >= target.byteLength || sourceStart >= sourceEnd) return 0;
+    return copyActual(this, target, targetStart, sourceStart, sourceEnd);
   });
   def(P, 'slice', function (s, e) { return this.subarray(s, e); });
   def(P, 'swap16', function () {
@@ -786,22 +907,53 @@ const BUFFER_PRELUDE: &str = r#"
     }
     return this;
   });
-  function search(buf, v, from, enc, last) {
-    var needle = typeof v === 'number' ? [v & 255] : typeof v === 'string' ? fromString(v, enc) : v;
-    from = from === undefined ? (last ? buf.length : 0) : (from < 0 ? Math.max(buf.length + from, 0) : from);
-    if (needle.length === 0) return Math.min(from, buf.length);
-    var lo = last ? Math.min(from, buf.length - needle.length) : from, i, j;
-    var hit = bufSearch(buf, typeof v === 'number' ? (v & 255) : needle, lo, last);
-    if (hit !== undefined) return hit;
-    if (last) {
-      for (i = lo; i >= 0; i--) { for (j = 0; j < needle.length && buf[i + j] === needle[j]; j++); if (j === needle.length) return i; }
-    } else {
-      for (i = lo; i + needle.length <= buf.length; i++) { for (j = 0; j < needle.length && buf[i + j] === needle[j]; j++); if (j === needle.length) return i; }
+  // lib/buffer.js IndexOfOffset
+  function indexOfOffset(len, off, nl, fwd) {
+    if (off < 0) {
+      if (off + len >= 0) return len + off;
+      return fwd || nl === 0 ? 0 : -1;
     }
-    return -1;
+    if (off + nl <= len) return off;
+    if (nl === 0) return len;
+    return fwd ? -1 : len - 1;
   }
-  def(P, 'indexOf', function (v, from, enc) { return search(this, v, typeof from === 'string' ? undefined : from, typeof from === 'string' ? from : enc, false); });
-  def(P, 'lastIndexOf', function (v, from, enc) { return search(this, v, typeof from === 'string' ? undefined : from, typeof from === 'string' ? from : enc, true); });
+  function find(buf, needle, byteOffset, fwd, ucs2) {
+    var hl = buf.length, nl = needle.length, off = indexOfOffset(hl, Math.trunc(byteOffset), nl, fwd);
+    if (nl === 0) return off;
+    if (hl === 0 || off <= -1) return -1;
+    if (hl < nl || (fwd && nl + off > hl)) return -1;
+    if (ucs2 && (hl < 2 || nl < 2)) return -1;
+    var nd = needle instanceof U8 ? needle : new U8(needle), r, i, j;
+    for (;;) {
+      r = bufSearch(buf, nd, off, !fwd);
+      if (r === undefined) {
+        r = -1;
+        if (!fwd) { for (i = Math.min(off, hl - nl); i >= 0 && r < 0; i--) { for (j = 0; j < nl && buf[i + j] === nd[j]; j++); if (j === nl) r = i; } }
+        else { for (i = off; i + nl <= hl && r < 0; i++) { for (j = 0; j < nl && buf[i + j] === nd[j]; j++); if (j === nl) r = i; } }
+      }
+      if (!ucs2 || r < 0 || r % 2 === 0) return r;
+      off = fwd ? r + 1 : r - 1;
+      if (off < 0 && !fwd) return -1;
+    }
+  }
+  // lib/buffer.js bidirectionalIndexOf
+  function bidirectionalIndexOf(buf, val, byteOffset, encoding, fwd) {
+    if (!ArrayBuffer.isView(buf)) throw argType('buffer', 'an instance of Buffer, TypedArray, or DataView', buf);
+    if (typeof byteOffset === 'string') { encoding = byteOffset; byteOffset = undefined; }
+    else if (byteOffset > 0x7fffffff) byteOffset = 0x7fffffff;
+    else if (byteOffset < -0x80000000) byteOffset = -0x80000000;
+    byteOffset = +byteOffset;
+    if (byteOffset !== byteOffset) byteOffset = fwd ? 0 : (buf.length || buf.byteLength);
+    fwd = !!fwd;
+    if (typeof val === 'number') return find(buf, [(val >>> 0) & 255], byteOffset, fwd, false);
+    var ne, known = true;
+    try { ne = normEnc(encoding); } catch (err) { known = false; ne = 'utf8'; if (typeof val === 'string') throw err; }
+    if (typeof val === 'string') return find(buf, fromString(val, ne), byteOffset, fwd, ne === 'utf16le');
+    if (isU8(val)) return find(buf, val, byteOffset, fwd, known && ne === 'utf16le');
+    throw argType('value', 'one of type number or string or an instance of Buffer or Uint8Array', val);
+  }
+  def(P, 'indexOf', function indexOf(val, byteOffset, encoding) { return bidirectionalIndexOf(this, val, byteOffset, encoding, true); });
+  def(P, 'lastIndexOf', function lastIndexOf(val, byteOffset, encoding) { return bidirectionalIndexOf(this, val, byteOffset, encoding, false); });
   def(P, 'includes', function (v, from, enc) { return this.indexOf(v, from, enc) !== -1; });
 
   // fixed-width integer / float accessors
@@ -819,7 +971,7 @@ const BUFFER_PRELUDE: &str = r#"
       var fast = bufRead(this, off, code);
       if (fast !== undefined) return fast;
       off = off === undefined ? 0 : off;
-      if (typeof off !== 'number' || off < 0 || off + size > this.length || off !== Math.floor(off)) throw rangeErr(off, size, this);
+      checkBounds(this, off, size);
       var i;
       if (isFloat) {
         for (i = 0; i < size; i++) sb[i] = this[off + (little ? i : size - 1 - i)];
@@ -834,17 +986,17 @@ const BUFFER_PRELUDE: &str = r#"
       var fast = bufWrite(this, v, off, code);
       if (fast !== undefined) return fast;
       off = off === undefined ? 0 : off;
-      if (typeof off !== 'number' || off < 0 || off + size > this.length || off !== Math.floor(off)) throw rangeErr(off, size, this);
-      var i;
+      v = +v;
       if (isFloat) {
+        checkBounds(this, off, size);
         if (size === 4) f32[0] = v; else f64[0] = v;
-        for (i = 0; i < size; i++) this[off + (little ? i : size - 1 - i)] = sb[i];
+        for (var i = 0; i < size; i++) this[off + (little ? i : size - 1 - i)] = sb[i];
         return off + size;
       }
-      var bits = size * 8, lo = signed ? -Math.pow(2, bits - 1) : 0, hi = signed ? Math.pow(2, bits - 1) - 1 : Math.pow(2, bits) - 1;
-      if (v < lo || v > hi) { var e = new RangeError('The value of "value" is out of range. It must be >= ' + lo + ' and <= ' + hi + '. Received ' + v); e.code = 'ERR_OUT_OF_RANGE'; throw e; }
-      if (v < 0) v += Math.pow(2, bits);
-      for (i = 0; i < size; i++) { this[off + (little ? i : size - 1 - i)] = v % 256; v = Math.floor(v / 256); }
+      if (size === 1) validateNumber(off, 'offset');
+      checkIntValue(v, size, signed);
+      checkBounds(this, off, size);
+      putInt(this, v, off, size, little);
       return off + size;
     });
   }
