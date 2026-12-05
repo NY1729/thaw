@@ -333,6 +333,22 @@ pub enum Value {
 
 pub type Obj = Rc<ObjData>;
 
+impl Value {
+    /// Drops the values of `v`, calling the drop glue only for the variants that own something: most slots and
+    /// arguments hold numbers or `undefined`, and the glue is an out-of-line call per element.
+    #[inline]
+    pub(crate) fn clear_all(v: &mut Vec<Value>) {
+        while let Some(x) = v.pop() {
+            match x {
+                Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Hole => {
+                    std::mem::forget(x)
+                }
+                x => drop(x),
+            }
+        }
+    }
+}
+
 /// An array slot as seen by user code: holes read as `undefined`.
 pub(crate) fn unhole(v: Option<&Value>) -> Value {
     match v {
