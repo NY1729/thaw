@@ -201,7 +201,7 @@ impl Interp {
                         for (f, name, len) in [(get, g, 0.0), (set, s, 1.0)] {
                             if let (Some(Value::Object(f)), true) = (f.as_deref(), name != "-") {
                                 if is_function(f) {
-                                    set_fn_head(&f, name, len);
+                                    set_fn_head(f, name, len);
                                 }
                             }
                         }
