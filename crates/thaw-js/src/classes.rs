@@ -390,7 +390,7 @@ impl Interp {
                     if crate::is_anonymous_fn_def(e) {
                         let name = match key.strip_prefix("@@priv:") {
                             Some(n) => format!("#{}", crate::private_names::source_name(n)).into(),
-                            None => self.fn_name_of_key(&key),
+                            None => self.fn_name_of_key(key),
                         };
                         crate::name_anonymous_fn(&v, &name);
                     }
@@ -402,9 +402,9 @@ impl Interp {
                 return Ok(());
             };
             if key.starts_with("@@priv:") {
-                self.private_add(target, &key, v)?;
+                self.private_add(target, key, v)?;
             } else {
-                crate::put_rc(target, &key, v);
+                crate::put_rc(target, key, v);
             }
         }
         Ok(())
