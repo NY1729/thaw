@@ -2375,7 +2375,13 @@ fn storage_parameter_type(pattern: &Pat, source: HirType) -> HirType {
             return HirType::Optional(Box::new(storage_type(pattern.span(), *payload)));
         }
     }
-    storage_type(pattern.span(), source)
+    let widened = storage_type(pattern.span(), source);
+    // A rest parameter is always a packed array: widening it to `Json` would make a callback registered
+    // for the engine (`callable_aware_closure`) pass the first argument unpacked.
+    if matches!(pattern, Pat::Rest(_)) && !matches!(widened, HirType::Array(_)) {
+        return HirType::Array(Box::new(HirType::Json));
+    }
+    widened
 }
 fn storage_return_type(span: Span, source: HirType) -> HirType {
     remember_storage_source((span.lo.0, 0), &source);
