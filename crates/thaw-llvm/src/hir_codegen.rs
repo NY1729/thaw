@@ -626,6 +626,9 @@ pub struct HirCompiler<'ctx> {
     last_call_borrowed_jsvalue_args: Option<(*const HirExpr, usize, Vec<IntValue<'ctx>>)>,
     library_exports: Vec<LibraryExport>,
     pic: bool,
+    /// Every mutable global of the program is thread-local, so each thread running the program (a worker) has its own
+    /// module state, pending exception and stack limit.
+    thread_local_globals: bool,
 }
 
 // Prove that a generated typed thaw-js wrapper returns a newly retained
@@ -958,6 +961,7 @@ impl<'ctx> HirCompiler<'ctx> {
             codegen_opt: OptimizationLevel::Default,
             library_exports: Vec::new(),
             pic: false,
+            thread_local_globals: false,
         }
     }
 
@@ -1059,6 +1063,9 @@ impl<'ctx> HirCompiler<'ctx> {
                     function.set_linkage(Linkage::External);
                 }
             }
+        }
+        if self.thread_local_globals {
+            self.make_mutable_globals_thread_local();
         }
         // thaw-js is gone: a `thaw_js_*` runtime symbol still referenced here has no thaw-js definition.
         self.reject_unported_js_symbols()?;
@@ -2752,6 +2759,34 @@ impl<'ctx> HirCompiler<'ctx> {
         global.set_constant(true);
         global.set_section(Some(ARTIFACT_SECTION));
         Ok(())
+    }
+
+    /// Makes every mutable global of the program thread-local (a program that runs worker threads). Only valid where
+    /// compiled code never runs on a coroutine *thread* (the stack coroutine backend keeps one thread).
+    pub fn set_thread_local_globals(&mut self, enabled: bool) {
+        self.thread_local_globals = enabled;
+    }
+
+    /// Marks every internal, initialised, non-constant global thread-local. The local-exec model is a single
+    /// `%fs`-relative access in an executable; library mode (position independent) keeps the general model.
+    fn make_mutable_globals_thread_local(&self) {
+        let mode = if self.pic {
+            inkwell::ThreadLocalMode::GeneralDynamicTLSModel
+        } else {
+            inkwell::ThreadLocalMode::LocalExecTLSModel
+        };
+        let mut global = self.module.get_first_global();
+        while let Some(value) = global {
+            global = value.get_next_global();
+            if value.is_constant()
+                || value.get_initializer().is_none()
+                || value.get_linkage() != Linkage::Internal
+                || value.is_thread_local()
+            {
+                continue;
+            }
+            value.set_thread_local_mode(Some(mode));
+        }
     }
 
     /// Library mode (`thaw lib build`): no C `main`; each export gets a C wrapper, everything else

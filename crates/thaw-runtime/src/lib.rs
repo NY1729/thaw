@@ -1106,6 +1106,13 @@ static EXCEPTION_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 #[no_mangle]
 pub extern "C" fn thaw_runtime_register_exception_slot(slot: *const *const c_char) {
     EXCEPTION_SLOT.store(slot as usize, std::sync::atomic::Ordering::Release);
+    THREAD_EXCEPTION_SLOT.with(|cell| cell.set(slot as usize));
+}
+
+thread_local! {
+    /// The pending-exception slot of the program instance running on this thread (its own copy when the program's
+    /// globals are thread-local); 0 falls back to the process-wide registration.
+    static THREAD_EXCEPTION_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Called by native code right after it ran a user callback. When the callback left a pending exception this
@@ -1113,7 +1120,12 @@ pub extern "C" fn thaw_runtime_register_exception_slot(slot: *const *const c_cha
 /// an `uncaughtException` listener) instead of the loop serving on with the exception unseen. Returns whether it threw.
 #[no_mangle]
 pub extern "C" fn thaw_runtime_callback_exception_check() -> u8 {
-    let slot = EXCEPTION_SLOT.load(std::sync::atomic::Ordering::Acquire) as *const *const c_char;
+    let own = THREAD_EXCEPTION_SLOT.with(std::cell::Cell::get);
+    let slot = if own != 0 {
+        own
+    } else {
+        EXCEPTION_SLOT.load(std::sync::atomic::Ordering::Acquire)
+    } as *const *const c_char;
     if slot.is_null() || unsafe { slot.read_volatile() }.is_null() {
         return 0;
     }

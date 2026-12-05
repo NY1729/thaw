@@ -1233,6 +1233,7 @@ fn build_with_native_mode_routed(
         compiler.set_live_add_branch(live_add_branch);
         // The table is registered in shared-runtime programs too: a DLL cannot resolve executable symbols (no RTLD_DEFAULT on Windows).
         compiler.set_host_symbol_table(lib_mode.is_none());
+        compiler.set_thread_local_globals(std::env::var_os("THAW_THREAD_LOCAL_GLOBALS").is_some());
         compiler.set_jit_aot(match std::env::var("THAW_JIT_AOT").as_deref() {
             Ok("1") => Some(true),
             Ok("0") => Some(false),
