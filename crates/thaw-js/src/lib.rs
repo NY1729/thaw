@@ -2219,6 +2219,8 @@ impl Interp {
             it.install_esm_convert();
         }
         crate::mem_trace::mem_trace_report("after-core-preludes");
+        // the context natives (`ShadowRealm` is built on them); hidden again in a context realm once built
+        vm::install(&mut it);
         it.run_prelude(extras::EXTRAS).unwrap_or_else(|e| {
             let why = match &e {
                 Ctl::Throw(v) => {
@@ -2247,7 +2249,6 @@ impl Interp {
             crate::mem_trace::mem_trace_report("worker");
             dns::install(&mut it);
             crate::mem_trace::mem_trace_report("dns");
-            vm::install(&mut it);
             crate::mem_trace::mem_trace_report("vm");
             zlib::install(&mut it);
             crate::mem_trace::mem_trace_report("zlib");
@@ -2308,6 +2309,14 @@ impl Interp {
         web_console::install(&mut it);
         it.apply_builtin_table();
         it.mark_methods_non_constructors();
+        // Array.prototype methods are generic: a wrapper object (`new Boolean(true)` with `length`) is their receiver itself
+        for p in it.array_proto.raw_props.borrow().iter() {
+            if let Slot::Data(Value::Object(f)) = &p.slot {
+                if matches!(&*f.kind.borrow(), Kind::Native(_)) {
+                    f.raw_this.set(true);
+                }
+            }
+        }
         it.order_array_proto();
         // the preludes redefine `navigator`, `crypto` and `performance` as data; their Node form is an
         // accessor, so only a redefinition by user code counts (`node_accessor`)
@@ -4368,7 +4377,25 @@ impl Interp {
         match &def.body {
             Body::Expr(e) => self.eval(e, frame),
             Body::Block(stmts) => {
-                declare_hoisted(&def.hoisted, frame);
+                // a parameter list with expressions: the body's `var`s live in a scope of their own (starting from the
+                // same-named parameter's value), so closures made in the parameters never see them
+                let split = !def.hoisted.is_empty()
+                    && def.params.iter().any(|p| !matches!(p, a::Pat::Ident(_)));
+                let body_scope;
+                let frame = if split {
+                    let bf = Scope::new(Some(frame.clone()));
+                    bf.kind.set(frame.kind.get() & (SK_VAR | SK_FUNC));
+                    bf.strict.set(frame.strict.get());
+                    for name in &def.hoisted {
+                        let init = frame.vars.borrow().get(name).map(|b| b.value.clone());
+                        bf.declare(name, init.unwrap_or(Value::Undefined), true);
+                    }
+                    body_scope = bf;
+                    &body_scope
+                } else {
+                    declare_hoisted(&def.hoisted, frame);
+                    frame
+                };
                 match self.exec_stmts(stmts, frame) {
                     Ok(()) => Ok(Value::Undefined),
                     Err(Ctl::Return(v)) => Ok(v),
@@ -5846,6 +5873,7 @@ impl Interp {
             super_prop: self.lookup(scope, "%home").is_some(),
             class_field,
             super_call: eval_super_call(scope),
+            private_names: true,
         };
         let mut module = match thaw_parser::parse_javascript_eval(src, cx) {
             Ok(m) => m,
@@ -6315,6 +6343,8 @@ impl Interp {
     #[inline(never)]
     fn exec_switch(&mut self, sw: &a::SwitchStmt, scope: &Rc<Scope>) -> R<()> {
         let d = self.eval(&sw.discriminant, scope)?;
+        // UpdateEmpty(R, undefined): a switch that evaluates no value statement completes with undefined
+        self.reset_completion();
         let inner = Scope::new(Some(scope.clone()));
         let mut matched = None;
         for (i, case) in sw.cases.iter().enumerate() {
@@ -8581,6 +8611,15 @@ fn host_thread_stack_has_room(_sp: usize) -> bool {
 }
 
 pub(crate) fn put(o: &Obj, key: &str, value: Value) {
+    put_key(o, key, || key.into(), value);
+}
+
+/// `put` for a key that is already an `Rc<str>`: a new property shares it instead of copying the text.
+pub(crate) fn put_rc(o: &Obj, key: &Rc<str>, value: Value) {
+    put_key(o, key, || key.clone(), value);
+}
+
+fn put_key(o: &Obj, key: &str, new_key: impl FnOnce() -> Rc<str>, value: Value) {
     let pos = o.position(key);
     let mut props = o.raw_props.borrow_mut();
     match pos.map(|i| &mut props[i]) {
@@ -8589,7 +8628,7 @@ pub(crate) fn put(o: &Obj, key: &str, value: Value) {
             o,
             &mut props,
             Prop {
-                key: key.into(),
+                key: new_key(),
                 slot: Slot::Data(value),
                 enumerable: true,
                 writable: true,
@@ -8952,6 +8991,10 @@ fn hoist_info(stmts: &[a::Stmt], params: &[Rc<str>]) -> Hoist {
                 }
                 return;
             }
+            // B.3.3 covers plain function declarations only: a generator or async one stays block-scoped
+            if n.function.is_generator || n.function.is_async {
+                return;
+            }
             let outer = &self.stack[..self.stack.len() - 1];
             let conflict = self.top_lex.contains(&name)
                 || self.params.contains(&name)
@@ -9151,6 +9194,8 @@ mod registry_tests;
 mod resizable_buffer_tests;
 #[cfg(test)]
 mod sab_tests;
+#[cfg(test)]
+mod shadow_realm_tests;
 #[cfg(test)]
 mod size_tests;
 #[cfg(test)]

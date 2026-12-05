@@ -423,7 +423,7 @@ fn describe(o: &Obj) -> String {
 /// registered graph (a Rust value, a native closure, a root).
 fn heap_referrers(sig: &str) {
     use crate::gc::{obj_edges, scope_edges, Edge};
-    let (objs, scopes) = crate::gc_registry::snapshot();
+    let (objs, scopes) = crate::gc_registry::snapshot(false);
     let objs: Vec<Obj> = objs.into_iter().flatten().collect();
     let scopes: Vec<Rc<Scope>> = scopes.into_iter().flatten().collect();
     // node = (is_scope, index)

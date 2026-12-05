@@ -10234,8 +10234,8 @@ fn ident_hint_conditional_let_layout_drift() {
 #[test]
 fn ident_hint_mask_collision_resolves_both_names() {
     // Two names with the same filter bit, one bound in the outer scope and one in `f`. The read
-    // of the outer name walks through `f`'s scope, whose bit is set, so it must take the by-name
-    // path and still find the outer binding.
+    // of the outer name walks through `f`'s scope, whose bit is set, so it must look in that scope
+    // and still find the outer binding.
     let mut pair = None;
     'search: for i in 0..200 {
         for j in i + 1..200 {
@@ -10258,9 +10258,10 @@ fn ident_hint_mask_collision_resolves_both_names() {
         it.out,
         vec!["outer,inner,outer,inner,outer,inner outer,inner,outer,inner,outer,inner".to_string()]
     );
+    // the colliding scope is checked for the name, not given up on: the outer read still hits its hint
     assert!(
-        it.hint_stats.miss_mid_mask.get() > 0,
-        "the colliding scope was never walked: {}",
+        it.hint_stats.hit.get() > 0 && it.hint_stats.miss_mid_mask.get() == 0,
+        "{}",
         it.hint_stats.summary()
     );
     eprintln!("{}", it.hint_stats.summary());

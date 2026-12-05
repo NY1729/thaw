@@ -22,6 +22,30 @@ impl RtVariant {
     }
 }
 
+impl RtVariant {
+    /// File name of the runtime image: the soname on unix, `thaw_rt-<hash>.dll` on Windows.
+    pub(crate) fn image_name(self, abi_hash: &str) -> String {
+        if cfg!(windows) {
+            dll_name(self, abi_hash)
+        } else {
+            self.soname().to_string()
+        }
+    }
+
+    /// Inverse of `image_name` (the hash is not checked).
+    pub(crate) fn from_image_name(name: &str) -> Option<Self> {
+        if cfg!(windows) {
+            let stem = name.strip_suffix(".dll")?;
+            [RtVariant::Base, RtVariant::Intl].into_iter().find(|v| {
+                stem.strip_prefix(v.dll_stem())
+                    .is_some_and(|rest| rest.starts_with('-'))
+            })
+        } else {
+            Self::from_soname(name)
+        }
+    }
+}
+
 /// The hash is part of the file name: there is no soname/rpath, and versions live side by side.
 pub(crate) fn dll_name(variant: RtVariant, abi_hash: &str) -> String {
     format!("{}-{abi_hash}.dll", variant.dll_stem())
@@ -161,6 +185,99 @@ pub(crate) fn install(
     Ok(target)
 }
 
+fn shared_root_or_err() -> Result<PathBuf, String> {
+    shared_root(&|name| std::env::var(name).ok())
+        .ok_or_else(|| "neither THAW_RT_DIR nor LOCALAPPDATA is set".to_string())
+}
+
+/// Installed runtimes: `(abi hash, dir)`, sorted.
+pub(crate) fn installed(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().join("manifest.json").is_file())
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Removes every installed runtime whose hash is not in `keep`; returns the removed hashes.
+pub(crate) fn prune(root: &Path, keep: &[String]) -> Result<Vec<String>, String> {
+    let mut removed = Vec::new();
+    for (hash, dir) in installed(root) {
+        if !keep.contains(&hash) {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| format!("failed to remove `{}`: {e}", dir.display()))?;
+            removed.push(hash);
+        }
+    }
+    Ok(removed)
+}
+
+/// `thaw install-rt <abi-hash>`: install a runtime built earlier (`thaw build --shared-rt` leaves it in the cache).
+pub(crate) fn run_install_rt(args: &[String]) -> Result<(), String> {
+    let hash = args
+        .first()
+        .filter(|h| !h.starts_with("--"))
+        .ok_or("usage: thaw install-rt <abi-hash>")?;
+    if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("`{hash}` is not an ABI hash"));
+    }
+    let cache = crate::prepared_staticlib_root()?.join("cache");
+    for fingerprint in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
+        let dir = fingerprint.path().join("shared").join(hash);
+        for variant in [RtVariant::Base, RtVariant::Intl] {
+            let dll = dir.join(dll_name(variant, hash));
+            if dll.is_file() {
+                let installed = install(&shared_root_or_err()?, variant, hash, &dll)?;
+                println!("installed {}", installed.display());
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "no built runtime with ABI hash {hash} in `{}`; rebuild the program with --shared-rt",
+        cache.display()
+    ))
+}
+
+/// `thaw rt list` / `thaw rt prune --keep <hash>...`.
+pub(crate) fn run_rt(args: &[String]) -> Result<(), String> {
+    let usage =
+        "usage: thaw rt list\n       thaw rt prune --keep <abi-hash> [--keep <abi-hash>]...";
+    let root = shared_root_or_err()?;
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            for (hash, dir) in installed(&root) {
+                println!("{hash} {}", dir.display());
+            }
+            Ok(())
+        }
+        Some("prune") => {
+            let mut keep = Vec::new();
+            let mut rest = args[1..].iter();
+            while let Some(arg) = rest.next() {
+                match (arg.as_str(), rest.next()) {
+                    ("--keep", Some(hash)) => keep.push(hash.clone()),
+                    _ => return Err(usage.into()),
+                }
+            }
+            if keep.is_empty() {
+                return Err(format!(
+                    "prune needs at least one --keep (nothing is removed automatically)\n{usage}"
+                ));
+            }
+            for hash in prune(&root, &keep)? {
+                println!("removed {hash}");
+            }
+            Ok(())
+        }
+        _ => Err(usage.into()),
+    }
+}
+
 /// The delay-load notification hook linked into every `--shared-rt` Windows program. `thaw_rt_dll_name` and
 /// `thaw_rt_dll_hash` are passed as `-D` strings. Search order: `THAW_RT_DIR\<hash>`, `%LOCALAPPDATA%\thaw\rt\<hash>`,
 /// the executable's directory. A missing DLL, or one whose `thaw_rt_abi_hash` differs, ends the process with 127.
@@ -265,6 +382,26 @@ mod tests {
             Some(Path::new("/l").join("thaw").join("rt"))
         );
         assert_eq!(shared_root(&|_| None), None);
+    }
+
+    #[test]
+    fn prune_keeps_only_the_named_runtimes() {
+        let tmp = std::env::temp_dir().join(format!("thaw-rt-prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let built = tmp.join("built.dll");
+        std::fs::write(&built, b"x").unwrap();
+        let root = tmp.join("rt");
+        for hash in ["aaaa", "bbbb", "cccc"] {
+            install(&root, RtVariant::Base, hash, &built).unwrap();
+        }
+        assert_eq!(installed(&root).len(), 3);
+        assert_eq!(
+            prune(&root, &["bbbb".to_string()]).unwrap(),
+            ["aaaa", "cccc"]
+        );
+        assert_eq!(installed(&root)[0].0, "bbbb");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
