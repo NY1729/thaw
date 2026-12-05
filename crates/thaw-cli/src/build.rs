@@ -1395,10 +1395,14 @@ fn build_with_native_mode_routed(
     linker.arg(&obj_path);
     // thaw-jit is not linked here: libthaw_rt.so carries it (one copy of thaw-arena for all).
     if let Some(rt_lib) = &shared_rt_lib {
-        linker.arg(rt_lib).arg(format!(
-            "-Wl,-rpath,{}",
-            rt_lib.parent().unwrap_or(Path::new("/")).display()
-        ));
+        if cfg!(windows) {
+            linker.args(windows_shared_rt_link_args(rt_lib, &scratch.path)?);
+        } else {
+            linker.arg(rt_lib).arg(format!(
+                "-Wl,-rpath,{}",
+                rt_lib.parent().unwrap_or(Path::new("/")).display()
+            ));
+        }
     }
     if let Some((arena_lib, runtime_lib, std_lib, jit_lib)) = &static_rt_libs {
         linker.arg(arena_lib);
@@ -1519,6 +1523,15 @@ fn build_with_native_mode_routed(
     }
 
     publish_build_artifacts(&scratch, output, external_native_dirs.as_ref())?;
+
+    // `--bundle` (Windows): ship the shared runtime DLL beside the program so it also runs without the per-user copy.
+    if cfg!(windows) && std::env::var_os("THAW_BUNDLE_RT").is_some() {
+        if let Some(rt_lib) = &shared_rt_lib {
+            let dll = rt_lib.with_extension("dll");
+            let target = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).join(dll.file_name().unwrap_or_default());
+            std::fs::copy(&dll, &target).map_err(|e| format!("failed to copy `{}` next to the program: {e}", dll.display()))?;
+        }
+    }
 
     Ok(())
 }
@@ -2369,11 +2382,6 @@ fn cargo_build_staticlib(
 /// `--shared-rt`: the core runtime as `libthaw_rt.so.1` (crate `thaw-rt-dylib`), copied into
 /// `thaw-libs/cache/<fingerprint>/shared/<rt_abi_hash>/` so the program can `rpath` it.
 fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf, String> {
-    // ponytail: a DLL needs an export list (no wildcard version script), import libraries and a `.dll` naming
-    // scheme; until that is designed the Windows build links the runtime statically.
-    if cfg!(windows) {
-        return Err("unsupported on Windows: --shared-rt".into());
-    }
     // The crate is a staticlib: rustc's own cdylib version script would export every
     // `#[no_mangle]` symbol of the dependencies, so the shared object is linked here, with
     // `thaw_rt.map` as the only version script.
@@ -2389,7 +2397,6 @@ fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf,
     } else {
         build_staticlib_with_features("thaw-rt-dylib", &features)?
     };
-    let soname = variant.soname();
     let bytes = std::fs::read(&archive)
         .map_err(|e| format!("failed to read `{}`: {e}", archive.display()))?;
     let abi_hash = rt_abi_hash_of_bytes(&bytes)?;
@@ -2398,6 +2405,10 @@ fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf,
         .join(runtime_fingerprint())
         .join("shared")
         .join(&abi_hash);
+    if cfg!(windows) {
+        return build_rt_dll(&archive, &dir, variant, &abi_hash);
+    }
+    let soname = variant.soname();
     let lib = dir.join(soname);
     if !lib.is_file() {
         std::fs::create_dir_all(&dir)
@@ -2422,6 +2433,94 @@ fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf,
             .map_err(|e| format!("failed to install `{}`: {e}", lib.display()))?;
     }
     Ok(lib)
+}
+
+/// Windows `--shared-rt`: links `thaw_rt-<hash>.dll` + its import library from the runtime archive (exports from
+/// `llvm-nm`, written as a `.def`), installs the DLL into the per-user shared directory and returns the `.lib`.
+fn build_rt_dll(archive: &Path, dir: &Path, variant: RtVariant, abi_hash: &str) -> Result<PathBuf, String> {
+    let dll_name = crate::rt_dll::dll_name(variant, abi_hash);
+    let dll = dir.join(&dll_name);
+    let lib = dir.join(crate::rt_dll::import_lib_name(variant, abi_hash));
+    if !dll.is_file() || !lib.is_file() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("failed to create `{}`: {e}", dir.display()))?;
+        // Link in a private directory under the final name (the import library records the DLL's file name).
+        let work = dir.join(format!("tmp-{}-{}", std::process::id(), unique_suffix()));
+        std::fs::create_dir_all(&work).map_err(|e| format!("failed to create `{}`: {e}", work.display()))?;
+        let result = link_rt_dll(archive, &work, &dll_name, &crate::rt_dll::import_lib_name(variant, abi_hash))
+            .and_then(|()| {
+                std::fs::rename(work.join(&dll_name), &dll).map_err(|e| format!("failed to install `{}`: {e}", dll.display()))?;
+                let lib_name = crate::rt_dll::import_lib_name(variant, abi_hash);
+                std::fs::rename(work.join(&lib_name), &lib).map_err(|e| format!("failed to install `{}`: {e}", lib.display()))
+            });
+        let _ = std::fs::remove_dir_all(&work);
+        result?;
+    }
+    let root = crate::rt_dll::shared_root(&|name| std::env::var(name).ok())
+        .ok_or("--shared-rt: neither THAW_RT_DIR nor LOCALAPPDATA is set")?;
+    crate::rt_dll::install(&root, variant, abi_hash, &dll)?;
+    Ok(lib)
+}
+
+fn link_rt_dll(archive: &Path, work: &Path, dll_name: &str, lib_name: &str) -> Result<(), String> {
+    let nm = Command::new("llvm-nm")
+        .args(["--defined-only", "-g", "--format=posix"])
+        .arg(archive)
+        .output()
+        .map_err(|e| format!("failed to invoke llvm-nm: {e}"))?;
+    if !nm.status.success() {
+        return Err(format!("llvm-nm failed:\n{}", String::from_utf8_lossy(&nm.stderr)));
+    }
+    let names = crate::rt_dll::export_names(&String::from_utf8_lossy(&nm.stdout))?;
+    let def = work.join("exports.def");
+    std::fs::write(&def, crate::rt_dll::def_file(dll_name, &names))
+        .map_err(|e| format!("failed to write `{}`: {e}", def.display()))?;
+    let mut command = Command::new("clang");
+    #[cfg(windows)]
+    command.env("LIB", crate::msvc::lib_env(&|name| std::env::var(name).ok(), crate::msvc::lib_arch())?);
+    command
+        .args(["-fuse-ld=lld", "-shared", "-o"])
+        .arg(work.join(dll_name))
+        .arg(crate::msvc::whole_archive_arg(archive))
+        .arg(format!("-Wl,/DEF:{}", def.display()))
+        .arg(format!("-Wl,/IMPLIB:{}", work.join(lib_name).display()))
+        .args(["-Wl,/Brepro", "-Wl,/OPT:REF", "-Wl,/OPT:ICF"])
+        .args(crate::msvc::system_libs());
+    let output = command.output().map_err(|e| format!("failed to invoke clang for {dll_name}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("linking {dll_name} failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(())
+}
+
+/// Windows program side of `--shared-rt`: the delay-load stub object (finds the DLL, see `rt_dll::DELAY_LOAD_STUB`)
+/// and the linker arguments for it. `rt_lib` is `thaw_rt-<hash>.lib`.
+fn windows_shared_rt_link_args(rt_lib: &Path, scratch: &Path) -> Result<Vec<String>, String> {
+    let stem = rt_lib.file_stem().and_then(|s| s.to_str()).ok_or("bad runtime import library name")?;
+    let hash = stem.rsplit('-').next().unwrap_or_default();
+    let dll_name = format!("{stem}.dll");
+    let source = scratch.join("thaw_rt_stub.c");
+    let object = scratch.join("thaw_rt_stub.obj");
+    std::fs::write(&source, crate::rt_dll::DELAY_LOAD_STUB).map_err(|e| e.to_string())?;
+    let mut compile = Command::new("clang");
+    compile
+        .arg("-c")
+        .arg(&source)
+        .arg("-o")
+        .arg(&object)
+        .arg(format!("-DTHAW_RT_DLL_NAME=\"{dll_name}\""))
+        .arg(format!("-DTHAW_RT_DLL_HASH=\"{hash}\""));
+    #[cfg(windows)]
+    compile.env("LIB", crate::msvc::lib_env(&|name| std::env::var(name).ok(), crate::msvc::lib_arch())?);
+    let output = compile.output().map_err(|e| format!("failed to invoke clang for the runtime stub: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("compiling the runtime stub failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(vec![
+        object.display().to_string(),
+        rt_lib.display().to_string(),
+        format!("-Wl,/DELAYLOAD:{dll_name}"),
+        "-ldelayimp".to_string(),
+    ])
 }
 
 #[cfg(not(target_vendor = "apple"))]
