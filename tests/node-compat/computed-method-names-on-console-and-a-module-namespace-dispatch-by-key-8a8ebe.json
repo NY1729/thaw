@@ -1,0 +1,5 @@
+{
+  "name": "computed method names on console and a module namespace dispatch by key",
+  "expect": "matched",
+  "source": "import fs from 'node:fs';\nasync function main(): Promise<void> {\n  const method = 'log';\n  console[method]('via console key');\n  for (const name of ['existsSync']) console.log(fs[name]('/'));\n  const buffer = Buffer.alloc(8);\n  ['readUInt8', 'readInt8'].forEach((fn) => { console.log(buffer[fn](0)); });\n}\n"
+}

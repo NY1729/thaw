@@ -1,0 +1,5 @@
+{
+  "name": "untyped parameter receiving a Buffer keeps Buffer methods and computed method names",
+  "expect": "matched",
+  "source": "function read(buf, name) { return buf[name](0); }\nfunction readTpl(buf, kind) { return buf[`read${kind}`](0); }\nasync function main(): Promise<void> {\n  const buffer = Buffer.from([7, 8, 9, 10, 11, 12, 13, 14]);\n  console.log(read(buffer, 'readUInt8'), readTpl(buffer, 'UInt8'));\n  console.log(Buffer.alloc(2)['readUInt8'](1));\n}\n"
+}
