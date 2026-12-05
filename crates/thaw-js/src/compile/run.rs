@@ -13,7 +13,7 @@ pub(super) const ARG_POOL_CAP: usize = 64;
 
 /// Returns an argument buffer to the pool: its values are dropped now, and only the empty buffer is kept.
 pub(super) fn give_arg_buf(it: &mut Interp, mut buf: Vec<Value>) {
-    buf.clear();
+    Value::clear_all(&mut buf);
     if it.arg_pool.len() < ARG_POOL_CAP {
         it.arg_pool.push(buf);
     }
@@ -73,7 +73,10 @@ impl CompiledFn {
             _ => None,
         };
         let mut slots = it.frame_pool.pop().unwrap_or_default();
-        slots.resize(self.nslots as usize, Value::Undefined);
+        slots.reserve(self.nslots as usize);
+        for _ in 0..self.nslots {
+            slots.push(Value::Undefined);
+        }
         if let Some(k) = self.self_slot {
             slots[k as usize] = callee.clone();
         }
@@ -154,7 +157,7 @@ impl CompiledFn {
         // every exit path (return, throw, fallthrough) comes here: the values are dropped now, as the AST frame's
         // are at return, and only the empty buffer is kept
         let mut slots = std::mem::take(&mut frame.slots);
-        slots.clear();
+        Value::clear_all(&mut slots);
         if it.frame_pool.len() < FRAME_POOL_CAP {
             it.frame_pool.push(slots);
         }
