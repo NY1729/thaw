@@ -2235,7 +2235,12 @@ impl Interp {
                 let t = arg(args, 0);
                 it.require_object_coercible(&t)?;
                 let mut out = Vec::new();
+                let proxy = !matches!(&t, Value::Object(o) if !matches!(&*o.kind.borrow(), Kind::Proxy(_)) && !is_symbol_object(&t));
                 for k in it.own_keys_checked(&t)? {
+                    // a getter may have removed a later key or made it non-enumerable
+                    if !proxy && !it.own_enumerable(&t, &Value::Str(k.clone().into()))? {
+                        continue;
+                    }
                     out.push(it.get(&t, &k)?);
                 }
                 Ok(it.array(out))
@@ -2244,7 +2249,11 @@ impl Interp {
                 let t = arg(args, 0);
                 it.require_object_coercible(&t)?;
                 let mut out = Vec::new();
+                let proxy = !matches!(&t, Value::Object(o) if !matches!(&*o.kind.borrow(), Kind::Proxy(_)) && !is_symbol_object(&t));
                 for k in it.own_keys_checked(&t)? {
+                    if !proxy && !it.own_enumerable(&t, &Value::Str(k.clone().into()))? {
+                        continue;
+                    }
                     let v = it.get(&t, &k)?;
                     out.push(it.array(vec![Value::Str(k.into()), v]));
                 }
@@ -2323,6 +2332,16 @@ impl Interp {
                 _ => Ok(Value::Object(it.object_proto.clone())),
             });
             self.set_native(o, "setPrototypeOf", |it, _, args| {
+                it.require_object_coercible(&arg(args, 0))?;
+                if !matches!(arg(args, 1), Value::Null)
+                    && !matches!(arg(args, 1), v @ Value::Object(_) if !is_symbol_object(&v))
+                {
+                    let shown = it.to_str(&arg(args, 1));
+                    return it.throw_error(
+                        "TypeError",
+                        &format!("Object prototype may only be an Object or null: {shown}"),
+                    );
+                }
                 if let Value::Object(o) = arg(args, 0) {
                     let proto = arg(args, 1);
                     let by_proxy = it.proxy_set_prototype_of(&o, &proto)?;
@@ -2364,8 +2383,8 @@ impl Interp {
                 Ok(arg(args, 0))
             });
             self.set_native(o, "getOwnPropertyNames", |it, _, args| {
-                let t = arg(args, 0);
-                it.require_object_coercible(&t)?;
+                it.require_object_coercible(&arg(args, 0))?;
+                let t = it.coerce_object(&arg(args, 0));
                 if let Value::Object(po) = &t {
                     if let Some(keys) = it.proxy_own_keys(po, false)? {
                         let names = keys
@@ -2498,7 +2517,9 @@ impl Interp {
             self.set_native(o, "getOwnPropertyDescriptor", |it, _, args| {
                 let key = it.key_of(&arg(args, 1));
                 it.require_object_coercible(&arg(args, 0))?;
-                let Value::Object(o) = arg(args, 0) else {
+                // ToObject: a primitive (a symbol included) is boxed, so a String's indices are visible
+                let boxed = it.coerce_object(&arg(args, 0));
+                let Value::Object(o) = boxed else {
                     return Ok(Value::Undefined);
                 };
                 if matches!(&*o.kind.borrow(), Kind::Proxy(_)) {
@@ -2744,13 +2765,26 @@ impl Interp {
         }
         g.declare("Object", object, true);
         self.set_native(&op, "hasOwnProperty", |it, this, args| {
+            // ToPropertyKey (user code may run) comes before ToObject(this)
+            let key = match arg(args, 0) {
+                v @ Value::Object(_) if !is_symbol_object(&v) => {
+                    it.primitive_of(&v, crate::extras::Hint::String)?
+                }
+                v => v,
+            };
             it.require_object_coercible(this)?;
-            Ok(Value::Bool(it.has_own_property(this, &arg(args, 0))?))
+            Ok(Value::Bool(it.has_own_property(this, &key)?))
         });
         self.set_native(&op, "isPrototypeOf", |it, this, args| {
-            let Value::Object(o) = arg(args, 0) else {
+            let a0 = arg(args, 0);
+            let Value::Object(o) = &a0 else {
                 return Ok(Value::Bool(false));
             };
+            // a symbol is a primitive
+            if is_symbol_object(&a0) {
+                return Ok(Value::Bool(false));
+            }
+            let o = o.clone();
             it.require_object_coercible(this)?;
             let Value::Object(p) = this else {
                 return Ok(Value::Bool(false));
