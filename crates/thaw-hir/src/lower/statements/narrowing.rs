@@ -273,7 +273,7 @@ fn annotation_free_native_typed_declaration(stmt: &Stmt, later: &[Stmt]) -> Opti
             || reference.type_params.is_some()
             || TypedKind::from_class(&class.sym).is_none()
             || !(1..=3).contains(&arguments)
-            || !native_uses_ok(binding.id.sym.as_ref(), later, true, TypedKind::from_class(&class.sym).is_some_and(|kind| !kind.is_big()))
+            || !native_uses_ok(binding.id.sym.as_ref(), later, true, TypedKind::from_class(&class.sym).is_some())
         {
             continue;
         }
@@ -1009,7 +1009,7 @@ impl<'a> FnLowerer<'a> {
                             };
                             if TypedKind::from_class(&class.sym).is_some()
                                 && literal_source
-                                && TypedKind::from_class(&class.sym).is_some_and(|kind| !kind.is_big())
+                                && TypedKind::from_class(&class.sym).is_some()
                                 && native_uses_ok(binding.id.sym.as_ref(), later, true, true)
                             {
                                 self.native_u8_args.insert(call.args.as_ptr() as usize);
@@ -1051,7 +1051,7 @@ impl<'a> FnLowerer<'a> {
                 binding.id.sym.as_ref(),
                 later,
                 typed,
-                !kind.is_some_and(TypedKind::is_big),
+                true,
                 kind.is_some_and(TypedKind::supports_atomics),
                 true,
             );

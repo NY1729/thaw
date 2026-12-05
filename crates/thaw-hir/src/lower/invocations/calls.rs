@@ -2700,8 +2700,9 @@ impl<'a> FnLowerer<'a> {
                         } else {
                             *call.args[0].expr.clone()
                         };
-                        let source = self.lower_expr_with_expected_type(&elements, Some(&HirType::Array(Box::new(HirType::F64))))?;
-                        let source = self.coerce_to_declared(&HirType::Array(Box::new(HirType::F64)), source)?;
+                        let element = if kind.is_big() { HirType::BigInt } else { HirType::F64 };
+                        let source = self.lower_expr_with_expected_type(&elements, Some(&HirType::Array(Box::new(element.clone()))))?;
+                        let source = self.coerce_to_declared(&HirType::Array(Box::new(element)), source)?;
                         return Ok(HirExpr::Call(
                             Box::new(HirExpr::Var("__thaw_typed_from_array".into())),
                             vec![source, HirExpr::Lit(HirLit::F64(kind.code()))],

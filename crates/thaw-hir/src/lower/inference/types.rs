@@ -1135,9 +1135,12 @@ impl<'a> FnLowerer<'a> {
                     | "__thaw_object_array_to_string"
                     | "__thaw_object_to_string"
                     | "__thaw_bytes_to_string" => return Ok(HirType::Str),
-                    "__thaw_typed_get_big" | "__thaw_typed_set_big" => return Ok(HirType::BigInt),
+                    "__thaw_typed_get_big" | "__thaw_typed_set_big" | "__thaw_atomics_big" => return Ok(HirType::BigInt),
                     "__thaw_atomics" | "__thaw_typed_get" | "__thaw_typed_set" | "__thaw_typed_store_array" | "__thaw_typed_reorder" => return Ok(HirType::F64),
-                    "__thaw_typed_to_array" => return Ok(HirType::Array(Box::new(HirType::F64))),
+                    "__thaw_typed_to_array" => {
+                        let big = matches!(args.get(1), Some(HirExpr::Lit(HirLit::F64(code))) if TypedKind::from_code(*code).is_some_and(TypedKind::is_big));
+                        return Ok(HirType::Array(Box::new(if big { HirType::BigInt } else { HirType::F64 })));
+                    }
                     "__thaw_typed_alloc" | "__thaw_typed_view" | "__thaw_typed_from_array" | "__thaw_typed_subarray"
                     | "__thaw_typed_slice" => {
                         return match args.get(1) {

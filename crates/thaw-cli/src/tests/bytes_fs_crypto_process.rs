@@ -811,3 +811,72 @@ fn native_shared_array_buffer_and_atomics_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "16 4 4\n0 5 12\n12 10 2 11 8\n0 -4 100 100\n3 4294967297 3 1\n3 -123 -123\n1000\nRangeError Invalid atomic access index\nRangeError Invalid atomic access index\n0 4464\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_bigint_typed_array_methods_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_bigint_typed_array_methods_match_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = BigInt64Array.from([5n, -3n, 9223372036854775807n, 0n]);
+  const b = BigInt64Array.of(1n, 2n, 3n);
+  console.log(a.length, a.join(","), b.join(","));
+  a.sort();
+  console.log(a.join(","));
+  a.reverse();
+  console.log(a[0], a[3]);
+  let t = 0n;
+  for (const x of b) t += x * 2n;
+  console.log(t);
+  const m = b.map((x: bigint) => x * 3n);
+  console.log(m.join(","), m.length);
+  a.fill(7n, 1, 3);
+  console.log(a.join(","));
+  const s = a.slice(1, 3);
+  const q = a.subarray(2);
+  q[0] = 42n;
+  console.log(s.join(","), q.join(","), a[2]);
+  b.set([10n, 20n], 1);
+  console.log(b.join(","), b.reduce((p: bigint, x: bigint) => p + x, 0n));
+  const u = new BigUint64Array(2);
+  u[0] = 18446744073709551615n;
+  u.sort();
+  console.log(u.join(","));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "4 5,-3,9223372036854775807,0 1,2,3\n-3,0,5,9223372036854775807\n9223372036854775807n -3n\n12n\n3,6,9 3\n9223372036854775807,7,7,-3\n7,7 42,-3 42n\n1,10,20 31n\n0,18446744073709551615\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_bigint_atomics_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_bigint_atomics_match_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const sab = new SharedArrayBuffer(32);
+  const a = new BigInt64Array(sab);
+  console.log(Atomics.add(a, 0, 5n), Atomics.add(a, 0, 7n), Atomics.load(a, 0));
+  console.log(Atomics.sub(a, 0, 2n), Atomics.and(a, 0, 6n), Atomics.or(a, 0, 9n), Atomics.xor(a, 0, 3n), a[0]);
+  console.log(Atomics.exchange(a, 1, -4n), Atomics.compareExchange(a, 1, -4n, 100n), Atomics.compareExchange(a, 1, 1n, 7n), Atomics.load(a, 1));
+  console.log(Atomics.store(a, 2, 9223372036854775807n), a[2], Atomics.add(a, 2, 1n), a[2]);
+  const u = new BigUint64Array(2);
+  console.log(Atomics.store(u, 0, 18446744073709551615n), Atomics.add(u, 0, 2n), u[0]);
+  try { Atomics.load(a, 4); } catch (e) { console.log((e as Error).name, (e as Error).message); }
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "0n 5n 12n\n12n 10n 2n 11n 8n\n0n -4n 100n 100n\n9223372036854775807n 9223372036854775807n 9223372036854775807n -9223372036854775808n\n18446744073709551615n 18446744073709551615n 1n\nRangeError Invalid atomic access index\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
