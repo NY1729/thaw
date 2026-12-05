@@ -3540,8 +3540,8 @@ impl<'a> FnLowerer<'a> {
                 // A `Json` key is only taken for a non-identifier receiver (`this[k]()`); `arr[i]()` stays an element call.
                 let bytes_receiver = match self.peek_type_without_lowering(&member.obj) {
                     Some(ty) => ty.is_bytes(),
-                    // `Buffer.alloc(1)[name](..)`: a call/construction receiver has no peeked type; lower it to see.
-                    None if matches!(member.obj.as_ref(), Expr::Call(_) | Expr::New(_)) => self
+                    // `Buffer.alloc(1)[name](..)`, or a module-level `buffer` in a multi-module program: no peeked type; lower it to see.
+                    None if matches!(member.obj.as_ref(), Expr::Call(_) | Expr::New(_) | Expr::Ident(_)) => self
                         .lower_expr(&member.obj)
                         .ok()
                         .and_then(|value| self.infer_expr_type_inner(&value).ok())
@@ -3552,7 +3552,7 @@ impl<'a> FnLowerer<'a> {
                     && match if matches!(computed.expr.as_ref(), Expr::Tpl(_)) { Some(HirType::Str) } else { self.computed_key_type(&computed.expr) } {
                         Some(HirType::Str | HirType::StrLiteral(_)) => true,
                         Some(HirType::Optional(inner)) => bytes_receiver && *inner == HirType::Str,
-                        Some(HirType::Json) => bytes_receiver || !matches!(member.obj.as_ref(), Expr::Ident(_)),
+                        Some(HirType::Json | HirType::JsValue) => bytes_receiver || !matches!(member.obj.as_ref(), Expr::Ident(_)),
                         _ => false,
                     };
                 if named {
@@ -3585,8 +3585,30 @@ impl<'a> FnLowerer<'a> {
                         member.span.lo.0, member.span.hi.0
                     ));
                 };
-                let MemberProp::Ident(prop) = &member.prop else {
-                    return Err("unsupported member call property".into());
+                let prop = match &member.prop {
+                    MemberProp::Ident(prop) => prop,
+                    // `console[method](..)` / `fs[name](..)` / `Ns[`x${k}`](..)`: a runtime key on a namespace or
+                    // global object dispatches by name on its live value.
+                    MemberProp::Computed(computed) => {
+                        let key_ty = if matches!(computed.expr.as_ref(), Expr::Tpl(_)) {
+                            Some(HirType::Str)
+                        } else {
+                            self.computed_key_type(&computed.expr)
+                        };
+                        if matches!(key_ty, Some(HirType::Str | HirType::StrLiteral(_) | HirType::Json | HirType::JsValue)) {
+                            let key = self.lower_expr(&computed.expr)?;
+                            let key = self.coerce_to_declared(&HirType::Str, key)?;
+                            return self.lower_dynamic_value_method_call_named(
+                                &member.obj,
+                                "<computed>",
+                                Some(key),
+                                &call.args,
+                                expected_return_hint.as_ref(),
+                            );
+                        }
+                        return Err("unsupported member call property".into());
+                    }
+                    _ => return Err("unsupported member call property".into()),
                 };
                 format!("{}.{}", obj.sym, prop.sym)
             }
