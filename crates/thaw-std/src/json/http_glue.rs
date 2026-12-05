@@ -147,10 +147,23 @@ pub(crate) unsafe fn header_values_of(value: *const Value) -> Vec<String> {
 /// # Safety
 /// `value` must be null or a live Json value.
 pub(crate) unsafe fn odd_header_array(value: *const Value) -> Option<String> {
-    let Value::Array(items) = (unsafe { value.as_ref() })? else {
-        return None;
+    let items: Vec<Value> = match (unsafe { value.as_ref() })? {
+        Value::Array(items) => super::shared_array_ref(items).to_vec(),
+        // A JS array from the engine arrives as an object keyed `0`, `1`, ...
+        Value::Host(lease) => {
+            let entries = super::host_enumerable_entries(lease);
+            if entries.is_empty()
+                || !entries
+                    .iter()
+                    .enumerate()
+                    .all(|(position, (name, _))| name.as_slice() == position.to_string().as_bytes())
+            {
+                return None;
+            }
+            entries.into_iter().map(|(_, value)| value).collect()
+        }
+        _ => return None,
     };
-    let items = super::shared_array_ref(items);
     if items.len() % 2 == 0 || matches!(items.first(), Some(Value::Array(_))) {
         return None;
     }

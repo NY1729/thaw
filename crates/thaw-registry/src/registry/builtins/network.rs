@@ -25,6 +25,16 @@ macro_rules! emitter_surface_js {
       base.call(this, name, listener);
       var list = entries(this, key);
       if (prepend && before > 0 && list.length > before) list.unshift(list.pop());
+      var max = this.getMaxListeners();
+      if (max > 0 && list.length > max && !list.warned) {
+        list.warned = true;
+        var warning = new Error('Possible EventEmitter memory leak detected. ' + list.length + ' ' + String(name) + ' listeners added to [' + (this.constructor && this.constructor.name) + ']. MaxListeners is ' + max + '. Use emitter.setMaxListeners() to increase limit');
+        warning.name = 'MaxListenersExceededWarning';
+        warning.emitter = this;
+        warning.type = name;
+        warning.count = list.length;
+        process.emitWarning(warning);
+      }
       return this;
     };
   }
