@@ -3646,7 +3646,32 @@ impl<'a> FnLowerer<'a> {
                         if !(1..=3).contains(&arguments.len()) {
                             return Err("`JSON.stringify` expects one to three arguments".into());
                         }
-                        let value = arguments[0].clone();
+                        let mut value = arguments[0].clone();
+                        // A native (non-BigInt) typed array stringifies from its element kind (the argument may already
+                        // be bound to a temporary).
+                        let slot = match &value {
+                            HirExpr::Var(name) => bindings.iter().position(|(bound, _, _)| bound == name),
+                            _ => None,
+                        };
+                        let raw = slot.map_or_else(|| value.clone(), |at| bindings[at].2.clone());
+                        if let Ok(HirType::TypedArray(kind)) = self.infer_expr_type_inner(&raw) {
+                            if !kind.is_big() {
+                                let json = HirExpr::Call(
+                                    Box::new(HirExpr::Var("__thaw_json_from_typed".into())),
+                                    vec![raw, HirExpr::Lit(HirLit::F64(kind.code()))],
+                                );
+                                match slot {
+                                    Some(at) => {
+                                        bindings[at].1 = HirType::Json;
+                                        bindings[at].2 = json;
+                                        if let HirExpr::Var(name) = &value {
+                                            self.scope.insert(name.clone(), HirType::Json);
+                                        }
+                                    }
+                                    None => value = json,
+                                }
+                            }
+                        }
                         let value_type = self.infer_expr_type(&value)?;
                         let (value, value_type) = self
                             .apply_class_to_json(value.clone(), &value_type)?

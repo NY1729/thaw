@@ -396,6 +396,100 @@ impl<'a> FnLowerer<'a> {
         ))
     }
 
+    /// `Atomics.<operation>(ta, index, ...)` on a native integer typed array: bounds-checked, then one runtime call
+    /// that performs the sequentially consistent operation at the element width. `None` for anything else (the
+    /// dynamic `Atomics` stays in charge).
+    #[inline(never)]
+    fn lower_native_atomics(&mut self, operation: &str, call: &CallExpr) -> Result<Option<HirExpr>, String> {
+        let (code, operands): (f64, usize) = match operation {
+            "load" => (0.0, 2),
+            "store" => (1.0, 3),
+            "add" => (2.0, 3),
+            "sub" => (3.0, 3),
+            "and" => (4.0, 3),
+            "or" => (5.0, 3),
+            "xor" => (6.0, 3),
+            "exchange" => (7.0, 3),
+            "compareExchange" => (8.0, 4),
+            _ => return Ok(None),
+        };
+        if call.args.len() != operands {
+            return Ok(None);
+        }
+        let array = self.lower_expr(&call.args[0].expr)?;
+        let HirType::TypedArray(kind) = self.infer_expr_type_inner(&array)? else {
+            return Ok(None);
+        };
+        if !kind.supports_atomics() {
+            return Ok(None);
+        }
+        let mut bindings = Vec::new();
+        let array = self.bind_native_bytes_receiver(array, &mut bindings);
+        let big = kind.is_big();
+        let mut operand = |this: &mut Self, position: usize| -> Result<HirExpr, String> {
+            match call.args.get(position) {
+                Some(argument) if big && position >= 2 => {
+                    // BigInt arrays take bigint operands (a number is a TypeError).
+                    let value = this.lower_expr(&argument.expr)?;
+                    this.expect_type(&HirType::BigInt, &value, "Atomics operand")?;
+                    let name = format!("__thaw_atomics_big_operand_{}", this.next_binding);
+                    this.next_binding += 1;
+                    this.scope.insert(name.clone(), HirType::BigInt);
+                    bindings.push((name.clone(), HirType::BigInt, value));
+                    Ok(HirExpr::Var(name))
+                }
+                Some(argument) => {
+                    let value = this.lower_expr(&argument.expr)?;
+                    let value = this.coerce_primitive_to_number(value)?;
+                    Ok(this.bind_bytes_number("__thaw_atomics_operand", value, &mut bindings))
+                }
+                None if big && position >= 2 => Ok(HirExpr::Lit(HirLit::BigInt("0".into()))),
+                None => Ok(HirExpr::Lit(HirLit::F64(0.0))),
+            }
+        };
+        let index = operand(self, 1)?;
+        let value = operand(self, 2)?;
+        let replacement = operand(self, 3)?;
+        let invalid = HirExpr::Conditional(
+            Box::new(HirExpr::BinOp(
+                BinOp::EqEqEq,
+                Box::new(index.clone()),
+                Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_math_trunc".into())), vec![index.clone()])),
+            )),
+            Box::new(HirExpr::Conditional(
+                Box::new(HirExpr::BinOp(BinOp::GtEq, Box::new(index.clone()), Box::new(HirExpr::Lit(HirLit::F64(0.0))))),
+                Box::new(HirExpr::BinOp(
+                    BinOp::GtEq,
+                    Box::new(index.clone()),
+                    Box::new(HirExpr::ArrayLen(Box::new(array.clone()))),
+                )),
+                Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                HirType::Bool,
+            )),
+            Box::new(HirExpr::Lit(HirLit::Bool(true))),
+            HirType::Bool,
+        );
+        let check = HirExpr::Conditional(
+            Box::new(invalid),
+            Box::new(Self::bytes_range_throw(vec![HirExpr::Lit(HirLit::Str("Invalid atomic access index".into()))], "")),
+            Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+            HirType::F64,
+        );
+        let access = HirExpr::Call(
+            Box::new(HirExpr::Var(if big { "__thaw_atomics_big" } else { "__thaw_atomics" }.into())),
+            vec![
+                array,
+                HirExpr::Lit(HirLit::F64(code)),
+                index,
+                value,
+                replacement,
+                HirExpr::Lit(HirLit::F64(kind.code())),
+            ],
+        );
+        let result = HirExpr::EvalThen(Box::new(check), Box::new(access));
+        Ok(Some(self.wrap_call_argument_bindings(result, &bindings)?))
+    }
+
     /// `new Int32Array(buffer, offset, length)` with the spec's RangeError checks (alignment, bounds), then the view.
     #[inline(never)]
     fn typed_view_with_checks(
@@ -448,7 +542,20 @@ impl<'a> FnLowerer<'a> {
                 number(0.0),
             )),
             Box::new(branch(
-                compare(BinOp::EqEqEq, compare(BinOp::Mod, total.clone(), number(width)), number(0.0)),
+                // A resizable buffer's length-tracking view rounds down instead of rejecting a ragged length.
+                HirExpr::Conditional(
+                    Box::new(compare(
+                        BinOp::EqEqEq,
+                        HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
+                            vec![source.clone(), number(4.0)],
+                        ),
+                        number(1.0),
+                    )),
+                    Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                    Box::new(compare(BinOp::EqEqEq, compare(BinOp::Mod, total.clone(), number(width)), number(0.0))),
+                    HirType::Bool,
+                ),
                 branch(compare(BinOp::Gt, offset.clone(), total), start_error, number(0.0)),
                 ragged,
             )),
@@ -595,7 +702,8 @@ impl<'a> FnLowerer<'a> {
             format!("__thaw_bytes_generic_receiver_{id}"),
             format!("__thaw_bytes_generic_array_{id}"),
         );
-        let array_type = HirType::Array(Box::new(HirType::F64));
+        let element_type = if typed_kind.is_some_and(TypedKind::is_big) { HirType::BigInt } else { HirType::F64 };
+        let array_type = HirType::Array(Box::new(element_type.clone()));
         let receiver_type = typed_kind.map_or(HirType::Bytes, HirType::TypedArray);
         self.scope.insert(bytes_name.clone(), receiver_type.clone());
         self.scope.insert(array_name.clone(), array_type.clone());
@@ -625,7 +733,7 @@ impl<'a> FnLowerer<'a> {
         // `map` / `filter` / `toSorted` / `toReversed` / `with` give a buffer back, with the
         // elements wrapped modulo 256.
         let result = if matches!(name, "map" | "filter" | "toSorted" | "toReversed" | "with")
-            && self.infer_expr_type(&result)? == HirType::Array(Box::new(HirType::F64))
+            && self.infer_expr_type(&result)? == HirType::Array(Box::new(element_type.clone()))
         {
             match typed_kind {
                 Some(kind) => HirExpr::Call(
@@ -1086,6 +1194,17 @@ impl<'a> FnLowerer<'a> {
         };
         let branch = |cond: HirExpr, then: HirExpr, other: HirExpr| {
             HirExpr::Conditional(Box::new(cond), Box::new(then), Box::new(other), HirType::F64)
+        };
+        // A `SharedArrayBuffer` the declaration gate proved is only measured / viewed by native typed arrays is a
+        // plain native buffer (one thread: nothing can tell it from an `ArrayBuffer`).
+        let class = if class == "SharedArrayBuffer" {
+            if args.len() == 1 && self.native_u8_args.contains(&(args.as_ptr() as usize)) {
+                "ArrayBuffer"
+            } else {
+                return Ok(None);
+            }
+        } else {
+            class
         };
         let mut bindings = Vec::new();
         let result = match (class, args.len()) {
@@ -1733,6 +1852,7 @@ impl<'a> FnLowerer<'a> {
         };
         // A typed receiver converts every source element (a plain array, bytes or another typed array). Argument
         // lowering may have bound the source to a temporary: convert the bound expression in place.
+        let set_element = if typed_kind.is_some_and(TypedKind::is_big) { HirType::BigInt } else { HirType::F64 };
         let source = if typed_kind.is_some() {
             let slot = match &source {
                 HirExpr::Var(name) => bindings.iter().position(|(bound, _, _)| bound == name),
@@ -1751,8 +1871,8 @@ impl<'a> FnLowerer<'a> {
                     Some(HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_to_array".into())), vec![raw]))
                 }
                 // Elements that may be `undefined` (`[a[0], a[1]]` reads) have a wider slot: narrow them to numbers.
-                HirType::Array(element) if *element != HirType::F64 => {
-                    Some(self.coerce_to_declared(&HirType::Array(Box::new(HirType::F64)), raw)?)
+                HirType::Array(element) if *element != set_element => {
+                    Some(self.coerce_to_declared(&HirType::Array(Box::new(set_element.clone())), raw)?)
                 }
                 _ => None,
             };
