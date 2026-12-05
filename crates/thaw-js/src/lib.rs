@@ -40,6 +40,7 @@ mod cpu_profile;
 mod jsstr;
 pub mod mem_trace;
 mod profile;
+mod propic;
 mod regexp_statics;
 pub use jsstr::JsStr;
 
@@ -817,6 +818,9 @@ struct ArgMap {
     frame: Rc<Scope>,
     names: RefCell<Vec<Option<Rc<str>>>>,
 }
+
+/// A running closure: its definition, whether the call constructs, and the function object (for `caller`).
+pub(crate) type CallFrame = (Rc<FuncDef>, bool, Option<Obj>);
 
 type NativeFn = Rc<dyn Fn(&mut Interp, &Value, &[Value]) -> R<Value>>;
 
@@ -1800,7 +1804,7 @@ pub(crate) fn number_to_string(n: f64) -> String {
             _ => s,
         }
     } else if n.fract() == 0.0 && n.abs() < 9007199254740992.0 {
-        format!("{n:.0}")
+        (n as i64).to_string()
     } else if n.fract() == 0.0 {
         // large integers: the shortest round-trip digits, zero padded (not the exact binary value)
         let s = format!("{:e}", n.abs());
@@ -1954,9 +1958,12 @@ pub struct Interp {
     pub(crate) realm_id: usize,
     /// A `node:vm` context realm: its natives run on this realm's Interp whoever calls them.
     pub(crate) is_vm: bool,
+    /// A context realm's script scope (`scope -> with(sandbox) -> global`), once it has run a sandboxed script: code the
+    /// realm compiles at run time (the `Function` constructor) resolves free names through it.
+    pub(crate) vm_script: Option<Rc<Scope>>,
     depth: usize,
     /// Closures being run, innermost last, with whether the call constructs (`call_frames.rs`).
-    pub(crate) call_frames: Vec<(Rc<FuncDef>, bool)>,
+    pub(crate) call_frames: Vec<CallFrame>,
     /// Index in `call_frames` where the running coroutine's own segment starts (0 on the host). Marks
     /// taken by call sites are relative to it, so a coroutine resumed at another depth still truncates
     /// only its own frames (`call_frames.rs`).
@@ -2149,6 +2156,7 @@ impl Interp {
             arg_pool: Vec::new(),
             realm_id: next_realm_id(),
             is_vm: !host,
+            vm_script: None,
             depth: 0,
             call_frames: Vec::new(),
             frame_base: 0,
@@ -3564,6 +3572,7 @@ impl Interp {
                                 })
                         }
                     }
+                    Kind::Symbol { .. } => Fast::Symbol,
                     Kind::Typed(t) => match key {
                         "length" => Fast::Hit(Value::Number(t.cur_len() as f64)),
                         "byteLength" => {
@@ -3625,10 +3634,32 @@ impl Interp {
                         }
                     }
                     Fast::Chain => {}
+                    Fast::Symbol => {
+                        let sym = self.lookup(&self.global.clone(), "Symbol");
+                        if let Some(sym) = sym {
+                            if let Value::Object(p) = self.get(&sym, "prototype")? {
+                                holder = p;
+                                return self.get_from(&holder, key, target);
+                            }
+                        }
+                    }
                 }
                 o
             }
         };
+        match read_in_chain(start, key) {
+            None => Ok(Value::Undefined),
+            Some(Read::Data(v)) => Ok(v),
+            Some(Read::Getter(g)) => self.call(&g, target, &[]),
+            Some(Read::NoGetter) => Ok(Value::Undefined),
+            Some(Read::Proxy(p)) => {
+                Ok(self.proxy_get(&p, key, target)?.unwrap_or(Value::Undefined))
+            }
+        }
+    }
+
+    /// `[[Get]]` of `key` starting at `start` with `target` as the receiver.
+    fn get_from(&mut self, start: &Obj, key: &str, target: &Value) -> R<Value> {
         match read_in_chain(start, key) {
             None => Ok(Value::Undefined),
             Some(Read::Data(v)) => Ok(v),
@@ -3713,9 +3744,37 @@ impl Interp {
                     ),
                 );
             }
+            // OrdinarySet from the primitive's prototype: a setter or a Proxy on the chain answers, with the primitive as receiver
+            let own_str_key = matches!(target, Value::Str(s) if key == "length" || array_index(key).is_some_and(|i| i < s.len16()));
+            if !own_str_key {
+                let holder = match target {
+                    Value::Str(_) => Some(self.string_proto.clone()),
+                    Value::Number(_) => Some(self.number_proto.clone()),
+                    Value::Bool(_) => Some(self.bool_proto.clone()),
+                    Value::BigInt(_) => self.rt.bigint_proto.clone(),
+                    _ => None,
+                };
+                if let Some(h) = holder {
+                    let intr = reflect::intrinsics(self);
+                    if reflect::set(self, &h, key, value, target, &intr)? {
+                        return Ok(());
+                    }
+                    return self.refuse_primitive_write(strict, target, key);
+                }
+            }
             return self.refuse_primitive_write(strict, target, key);
         };
         if is_symbol_object(target) {
+            // OrdinarySet from this realm's Symbol.prototype, with the symbol as receiver
+            let global = self.global.clone();
+            if let Some(sym) = self.lookup(&global, "Symbol") {
+                if let Value::Object(h) = self.get(&sym, "prototype")? {
+                    let intr = reflect::intrinsics(self);
+                    if reflect::set(self, &h, key, value, target, &intr)? {
+                        return Ok(());
+                    }
+                }
+            }
             return self.refuse_primitive_write(strict, target, key);
         }
         if self.proxy_set(o, key, &value, target, strict)? {
@@ -4038,6 +4097,14 @@ impl Interp {
         if matches!(&*fo.kind.borrow(), Kind::Proxy(_)) {
             return self.proxy_call(fo, this, args);
         }
+        // a function of another context realm runs on that realm's Interp (its own hints, intrinsics and errors)
+        let tag = fo.realm_tag.get();
+        if tag != 0 && tag != self.own_tag() && matches!(&*fo.kind.borrow(), Kind::Closure { .. }) {
+            if let Some(r) = vm::on_realm(self, tag, |sub| sub.call_as(f, this, args, constructing))
+            {
+                return r;
+            }
+        }
         let callee = match &*fo.kind.borrow() {
             Kind::Native(n) => Callee::Native(n.clone()),
             Kind::Closure { def, .. } if def.class.is_some() => {
@@ -4068,7 +4135,8 @@ impl Interp {
             }
             Callee::Closure(def, scope) => {
                 let mark = self.frame_mark();
-                self.call_frames.push((def.clone(), constructing));
+                self.call_frames
+                    .push((def.clone(), constructing, Some(fo.clone())));
                 let r = self.call_closure(f, &def, &scope, this, args);
                 self.frame_truncate(mark);
                 r
@@ -4176,7 +4244,7 @@ impl Interp {
                 this.clone()
             } else {
                 match this {
-                    Value::Undefined | Value::Null => Value::Object(self.global_object.clone()),
+                    Value::Undefined | Value::Null => self.sloppy_this_global(),
                     // a sloppy function sees a primitive `this` as its wrapper object
                     Value::Str(_) | Value::Number(_) | Value::Bool(_) | Value::BigInt(_)
                         if def.uses_this =>
@@ -4356,7 +4424,7 @@ impl Interp {
     }
 
     /// The `prototype` of the constructor `f`'s counterpart in the realm of `new_target`, when that realm is another one.
-    fn realm_default_proto(&mut self, f: &Value, new_target: &Value) -> R<Option<Obj>> {
+    pub(crate) fn realm_default_proto(&mut self, f: &Value, new_target: &Value) -> R<Option<Obj>> {
         let (nt_realm, f_realm) = (
             vm::function_realm(self, new_target)?,
             vm::function_realm(self, f)?,
@@ -4405,6 +4473,26 @@ impl Interp {
         if matches!(&*fo.kind.borrow(), Kind::Proxy(p) if p.callable) {
             return self.proxy_construct(fo, args, new_target);
         }
+        // a constructor of another context realm constructs on that realm's Interp
+        let tag = fo.realm_tag.get();
+        if tag != 0 && tag != self.own_tag() && matches!(&*fo.kind.borrow(), Kind::Closure { .. }) {
+            // the checks after the body (a derived constructor's return value, an uninitialised `this`) throw
+            // errors of the realm that called `new`: the constructor's own context is gone by then
+            let global = self.global.clone();
+            let origin = (
+                self.lookup(&global, "TypeError"),
+                self.lookup(&global, "ReferenceError"),
+            );
+            let r = vm::on_realm(self, tag, |sub| {
+                sub.rt.origin_errors = Some(origin);
+                let r = sub.construct_with(f, args, new_target);
+                sub.rt.origin_errors = None;
+                r
+            });
+            if let Some(r) = r {
+                return r;
+            }
+        }
         // methods, accessors, async and generator functions have no [[Construct]]; arrows neither
         let is_closure = matches!(&*fo.kind.borrow(), Kind::Closure { def, .. } if !def.arrow && !def.is_async && !def.is_gen && !def.no_prototype);
         // a host callback is a native, but a compiled function: it takes the ordinary [[Construct]] path below
@@ -4424,7 +4512,15 @@ impl Interp {
             // ArrayBuffer constructors validate before GetPrototypeFromConstructor).
             self.rt.native_nt = Some(new_target.clone());
             self.rt.native_proto = None;
+            // a bound function constructs its target, which already took the prototype from the new target
+            let bound = self.rt.bound_target(fo).is_some();
             let r = self.call_as(f, &Value::Undefined, args, true);
+            if bound {
+                self.rt.constructing = false;
+                self.rt.native_nt = None;
+                self.rt.native_proto = None;
+                return r;
+            }
             self.rt.constructing = false;
             self.rt.native_nt = None;
             let early = self.rt.native_proto.take();
@@ -4487,7 +4583,7 @@ impl Interp {
                 && matches!(&r, Ok(v) if !matches!(v, Value::Object(_) | Value::Undefined))
             {
                 self.rt.pending_nt = None;
-                return self.throw_error(
+                return self.throw_origin(
                     "TypeError",
                     "Derived constructors may only return object or undefined",
                 );
@@ -4497,7 +4593,7 @@ impl Interp {
                 && self.rt.super_calls == super_calls
             {
                 self.rt.pending_nt = None;
-                return self.throw_error(
+                return self.throw_origin(
                     "ReferenceError",
                     "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
                 );
@@ -4514,6 +4610,46 @@ impl Interp {
         match result {
             r @ Value::Object(_) => Ok(r),
             _ => Ok(this),
+        }
+    }
+
+    /// A sloppy function's `this` when none is given: the realm's global object (a context's sandbox only when marked, see below).
+    pub(crate) fn sloppy_this_global(&self) -> Value {
+        // ponytail: a sandbox carrying the hidden `@@thisglobal` mark (the test262 harness's `realm.global`) stands for the
+        // realm's global object; a plain `vm.createContext` sandbox does not, as in Node
+        if self.is_vm {
+            if let Some(sb) = vm::sandbox_of(&self.global_object) {
+                if find_own(&sb, "@@thisglobal").is_some() {
+                    return Value::Object(sb);
+                }
+            }
+        }
+        Value::Object(self.global_object.clone())
+    }
+
+    /// The realm tag stored on this realm's functions: 0 for the host, `vm::tag_of` for a context.
+    pub(crate) fn own_tag(&self) -> u16 {
+        if self.is_vm {
+            vm::tag_of(self.realm_id)
+        } else {
+            0
+        }
+    }
+
+    /// Throws `name` ("TypeError" or "ReferenceError") from the realm that started the running cross-realm
+    /// construction, else from this one.
+    fn throw_origin<T>(&mut self, name: &str, msg: &str) -> R<T> {
+        let ctor = match (&self.rt.origin_errors, name) {
+            (Some((Some(t), _)), "TypeError") => Some(t.clone()),
+            (Some((_, Some(r))), "ReferenceError") => Some(r.clone()),
+            _ => None,
+        };
+        match ctor {
+            Some(c) => {
+                let e = self.construct(&c, &[Value::str(msg)])?;
+                Err(Ctl::Throw(e))
+            }
+            None => self.throw_error(name, msg),
         }
     }
 
@@ -4635,6 +4771,7 @@ impl Interp {
                 scope: scope.clone(),
             },
         );
+        f.realm_tag.set(self.own_tag());
         if is_gen {
             let parent = if is_async {
                 self.rt.async_generator_proto.clone()
@@ -5646,6 +5783,12 @@ impl Interp {
 
     /// Compile a function literal (`function (a, b) { ... }` expression source) in the global scope.
     pub fn eval_function(&mut self, source: &str) -> R<Value> {
+        if let (Some(script), Some(sb)) =
+            (self.vm_script.clone(), vm::sandbox_of(&self.global_object))
+        {
+            let src = format!("({source})");
+            return self.run_vm_script(&src, &script, &sb, &mut Vec::new(), &mut Vec::new());
+        }
         self.run_sloppy(&format!("({source})"))
     }
 
@@ -8138,6 +8281,8 @@ enum Fast {
     Hit(Value),
     Global,
     Proxy,
+    /// A symbol: its properties come from the running realm's `Symbol.prototype` (ToObject of a primitive).
+    Symbol,
     Chain,
 }
 

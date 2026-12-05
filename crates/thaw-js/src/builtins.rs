@@ -406,6 +406,21 @@ pub(crate) fn install_util_brand(it: &mut Interp) {
         Ok(Value::str(fixed.unwrap_or_else(|| plain_brand(&o))))
     });
     it.global.declare("__thaw_brand", brand, true);
+    // (newTarget, ctor): GetPrototypeFromConstructor for a builtin written in JS: `newTarget.prototype`, else the
+    // intrinsic prototype of newTarget's realm
+    let proto_from = it.native(|it, _, args| {
+        let (nt, ctor) = (arg(args, 0), arg(args, 1));
+        if let Value::Object(p) = it.get(&nt, "prototype")? {
+            if !crate::is_symbol_object(&Value::Object(p.clone())) {
+                return Ok(Value::Object(p));
+            }
+        }
+        if let Some(p) = it.realm_default_proto(&ctor, &nt)? {
+            return Ok(Value::Object(p));
+        }
+        it.get(&ctor, "prototype")
+    });
+    it.global.declare("__thaw_proto_from", proto_from, true);
     crate::weak::install(it);
     let mark = it.native(|_, _, args| {
         if let Value::Object(o) = arg(args, 0) {
@@ -984,6 +999,9 @@ impl Interp {
     pub(crate) fn new_regexp(&mut self, source: &str, flags: &str) -> R<Value> {
         let re = self.compile_regex(source, flags)?;
         let o = new_obj(Some(self.regexp_proto.clone()), Kind::RegExp(re));
+        if self.is_vm {
+            o.realm_tag.set(crate::vm::tag_of(self.realm_id));
+        }
         put_regexp_slots(&o, source, flags);
         Ok(Value::Object(o))
     }
@@ -2735,7 +2753,17 @@ impl Interp {
                 // `new bound(...)` constructs the target. ponytail: newTarget is the target itself, not the bound
                 // function, so `bound.prototype` is not consulted.
                 if std::mem::take(&mut it.rt.constructing) {
-                    return it.construct_with(&target, &all, &target);
+                    // newTarget is the bound function itself -> its target; any other newTarget is kept
+                    let nt = match (
+                        it.rt.native_nt.clone(),
+                        me_c.get().and_then(std::rc::Weak::upgrade),
+                    ) {
+                        (Some(Value::Object(n)), Some(m)) if !Rc::ptr_eq(&n, &m) => {
+                            Value::Object(n)
+                        }
+                        _ => target.clone(),
+                    };
+                    return it.construct_with(&target, &all, &nt);
                 }
                 it.call(&target, &bound_this, &all)
             });
@@ -2826,6 +2854,13 @@ impl Interp {
         // The indirect (global-scope) form; a direct call is recognised by the interpreter's Call arm.
         let eval = self.native(|it, _, args| match arg(args, 0) {
             Value::Str(src) => {
+                // a context realm evaluates in its sandboxed global (vars and functions land on the sandbox)
+                if let (Some(script), Some(sb)) = (
+                    it.vm_script.clone(),
+                    crate::vm::sandbox_of(&it.global_object),
+                ) {
+                    return it.run_vm_script(&src, &script, &sb, &mut Vec::new(), &mut Vec::new());
+                }
                 let global = it.global.clone();
                 it.direct_eval(&src, &global)
             }
@@ -3905,6 +3940,18 @@ impl Interp {
                     "Method RegExp.prototype.compile called on incompatible receiver",
                 );
             };
+            // legacy RegExp features: only a regexp of this realm can be recompiled
+            let own = if it.is_vm {
+                crate::vm::tag_of(it.realm_id)
+            } else {
+                0
+            };
+            if ro.realm_tag.get() != own {
+                return it.throw_error(
+                    "TypeError",
+                    "Method RegExp.prototype.compile called on a RegExp of another realm",
+                );
+            }
             let pattern = arg(args, 0);
             let (src, flags) = match it.regexp_of(&pattern) {
                 Some((po, _)) => {
@@ -5791,9 +5838,21 @@ impl Interp {
             return;
         };
         // one getter and one setter for both properties, as V8 shares %ThrowTypeError%
-        let get = self.native(|it, this, _| {
+        let get = self.native(|it, this, args_unused| {
+            let _ = args_unused;
             if sloppy_ordinary_fn(this) {
-                Ok(Value::Null)
+                // `caller`: the sloppy function whose frame sits right below the innermost active call of `this`
+                let Value::Object(me) = this else {
+                    return Ok(Value::Null);
+                };
+                let frames = &it.call_frames;
+                let caller = frames
+                    .iter()
+                    .rposition(|(_, _, f)| f.as_ref().is_some_and(|f| Rc::ptr_eq(f, me)))
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| frames[i].2.clone())
+                    .filter(sloppy_ordinary_obj);
+                Ok(caller.map_or(Value::Null, Value::Object))
             } else {
                 it.throw_error("TypeError", LEGACY_CALLER_MSG)
             }

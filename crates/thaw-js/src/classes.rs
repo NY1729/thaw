@@ -178,6 +178,7 @@ impl Interp {
                 scope: proto_scope.clone(),
             },
         );
+        ctor_obj.realm_tag.set(self.own_tag());
         let ctor = Value::Object(ctor_obj.clone());
         if let Some(Value::Object(p)) = &parent {
             if p.proto.borrow().is_some() {
@@ -503,7 +504,14 @@ impl Interp {
         }
         self.depth += 1;
         let mark = self.frame_mark();
-        self.call_frames.push((def.clone(), true));
+        self.call_frames.push((
+            def.clone(),
+            true,
+            match ctor {
+                Value::Object(o) => Some(o.clone()),
+                _ => None,
+            },
+        ));
         let result = (|| {
             if !info.derived {
                 self.run_fields(ctor, this)?;

@@ -100,8 +100,25 @@ impl Interp {
             .map(|(k, w)| (k.to_string(), *w))
             .chain(numbered);
         for (key, which) in all {
-            let get = self.native(move |it, _, _| Ok(it.legacy_value(which)));
-            let set = self.native(move |it, _, args| {
+            // the accessors only accept this realm's RegExp constructor as receiver (SameValue(C, thisValue))
+            let (c1, c2) = (Rc::downgrade(regexp), Rc::downgrade(regexp));
+            let is_c = |c: &std::rc::Weak<crate::ObjData>, this: &Value| matches!((this, c.upgrade()), (Value::Object(t), Some(c)) if Rc::ptr_eq(t, &c));
+            let get = self.native(move |it, this, _| {
+                if !is_c(&c1, this) {
+                    return it.throw_error(
+                        "TypeError",
+                        "RegExp legacy static accessor called on an incompatible receiver",
+                    );
+                }
+                Ok(it.legacy_value(which))
+            });
+            let set = self.native(move |it, this, args| {
+                if !is_c(&c2, this) {
+                    return it.throw_error(
+                        "TypeError",
+                        "RegExp legacy static accessor called on an incompatible receiver",
+                    );
+                }
                 if let Legacy::Input = which {
                     it.last_match.input = it.to_str(&arg(args, 0));
                 }

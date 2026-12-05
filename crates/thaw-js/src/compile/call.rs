@@ -96,10 +96,15 @@ pub(crate) fn call(g: &mut Gen, c: &a::CallExpr) -> CG<Ex> {
         other => Target::Plain(expr::compile(g, other)?),
     };
     let args = args_of(g, &c.args)?;
+    let hint = crate::propic::Hint::default();
     Ok(mk_ex(move |it, f| {
         let (fv, this) = match &target {
             Target::Plain(e) => (e(it, f)?, Value::Undefined),
             Target::Super(e) => (e(it, f)?, it.this_of(&f.scope)),
+            Target::Method(obj, PropKey::Name(name)) => {
+                let o = obj(it, f)?;
+                (bx(it.get_named(&o, name, &hint))?, o)
+            }
             Target::Method(obj, key) => {
                 let o = obj(it, f)?;
                 let k = member::callee_key(it, f, key)?;
@@ -175,7 +180,11 @@ impl Interp {
         };
         let hit = match &*fo.kind.borrow() {
             Kind::Closure { def, scope }
-                if def.class.is_none() && !def.is_gen && !def.is_async && !def.uses_new_target =>
+                if def.class.is_none()
+                    && !def.is_gen
+                    && !def.is_async
+                    && !def.uses_new_target
+                    && fo.realm_tag.get() == self.own_tag() =>
             {
                 match &*def.cstate.borrow() {
                     CState::Compiled(c) if !applies(self.compile_mode, c) => {
@@ -202,7 +211,7 @@ impl Interp {
         self.cstats.note_direct_call();
         let caller_run = std::mem::replace(&mut self.run_id, src_run);
         let mark = self.frame_mark();
-        self.call_frames.push((def, false));
+        self.call_frames.push((def, false, Some(fo.clone())));
         let r = c.run(self, f, scope, this, args);
         self.frame_truncate(mark);
         self.run_id = caller_run;
