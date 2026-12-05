@@ -1912,6 +1912,8 @@ pub struct Interp {
     function_proto: Obj,
     array_proto: Obj,
     string_proto: Obj,
+    /// `(property count, any array-index key)` of `Object.prototype`, refreshed when the count changes
+    op_index_cache: std::cell::Cell<(usize, bool)>,
     regexp_proto: Obj,
     number_proto: Obj,
     bool_proto: Obj,
@@ -2135,6 +2137,7 @@ impl Interp {
             function_proto,
             array_proto,
             string_proto,
+            op_index_cache: std::cell::Cell::new((usize::MAX, false)),
             regexp_proto,
             global_object: new_obj(Some(object_proto.clone()), Kind::Global),
             global_accessors: Vec::new(),
@@ -3755,6 +3758,19 @@ impl Interp {
         }
     }
 
+    /// Whether `Object.prototype` carries an array-index key (a setter or value there is reached by an absent
+    /// element write). Rescanned only when its property count changes.
+    fn object_proto_has_index(&self) -> bool {
+        let props = self.object_proto.raw_props.borrow();
+        let (n, has) = self.op_index_cache.get();
+        if n == props.len() {
+            return has;
+        }
+        let has = props.iter().any(|p| array_index(&p.key).is_some());
+        self.op_index_cache.set((props.len(), has));
+        has
+    }
+
     pub(crate) fn set_impl(
         &mut self,
         target: &Value,
@@ -3905,7 +3921,8 @@ impl Interp {
         // an absent element of an array whose `Array.prototype` holds an index accessor / read-only value: OrdinarySet
         // reaches that holder (a setter runs instead of the array gaining the element)
         if let Some(_i) = array_index(key).filter(|_i| {
-            array_has_elems(&self.array_proto) && matches!(&*o.kind.borrow(), Kind::Array(items) if array_elem(o, items, *_i).is_none())
+            (array_has_elems(&self.array_proto) || self.object_proto_has_index())
+                && matches!(&*o.kind.borrow(), Kind::Array(items) if array_elem(o, items, *_i).is_none())
         }) {
             match find_in_chain(o, key) {
                 Some(Slot::Accessor { set, .. }) => {
@@ -7982,7 +7999,7 @@ impl Interp {
                     .as_ref()
                     .is_some_and(|p| matches!(&*p.kind.borrow(), Kind::Proxy(_)));
                 // `Array.prototype` holding an index accessor makes every absent element a write the setter sees
-                let proto_idx = array_has_elems(&self.array_proto);
+                let proto_idx = array_has_elems(&self.array_proto) || self.object_proto_has_index();
                 if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
                     // a hole may be a side-table element (an accessor): the generic path decides
                     if i < items.len()

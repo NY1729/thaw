@@ -244,3 +244,12 @@ fn huge_array_like_lengths_and_string_object_receivers() {
         "true"
     );
 }
+
+#[test]
+fn sort_scratch_arrays_ignore_prototype_index_accessors_and_nonunicode_regex_sees_units() {
+    assert_eq!(
+        one("var logs = []; Object.defineProperty(Object.prototype, '2', { get() { logs.push('get'); return 4; }, set(v) { logs.push('set ' + v); }, configurable: true }); var a = [undefined, 3, , 2, undefined, , 1]; a.sort(); console.log(logs.join(), a[0], a[1], a[3], a[4]);"),
+        "get,set 3 1 2 4 undefined"
+    );
+    assert_eq!(one("console.log('\\u{20BB7}a'.match(/./g).length, '\\u{20BB7}a'.match(/./gu).length, new RegExp('\\u{20BB7}').test('x\\u{20BB7}'));"), "3 2 true");
+}

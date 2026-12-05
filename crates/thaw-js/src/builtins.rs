@@ -175,11 +175,11 @@ pub(crate) const PRELUDE: &str = r#"
     return o;
   });
   // native stable sort for plain dense arrays; it returns undefined (before touching anything) for any other receiver
-  var nativeSort = AP.sort;
+  var nativeSort = AP.sort, setProto = Object.setPrototypeOf;
   var slowSort = function (cmp) {
     'use strict';
     if (this === null || this === undefined) throw new TypeError('Array.prototype.sort called on null or undefined');
-    var a = Object(this), defined = [], undef = 0, len = arrLen(a);
+    var a = Object(this), defined = setProto([], null), undef = 0, len = arrLen(a); // null-prototype scratch arrays: an index accessor on a prototype must not see them
     if (len > 1 && Array.isArray(a) && Object.isFrozen(a)) throw new TypeError("Cannot assign to read only property '0' of object '[object Array]'");
     if (Array.isArray(a) && __thaw_array_has_tail(a)) throw new RangeError('Invalid array length');
     // SortIndexedProperties: live HasProperty/Get reads first (getters run now), then the comparator, then the writes
@@ -187,10 +187,10 @@ pub(crate) const PRELUDE: &str = r#"
     for (var i = 0; i < len; i++) {
       if (!(i in a)) continue;
       var v = a[i]; seen++;
-      if (v === undefined) undef++; else defined.push(v);
+      if (v === undefined) undef++; else defined[defined.length] = v;
     }
     var f = cmp === undefined ? function (x, y) { x = `${x}`; y = `${y}`; return x < y ? -1 : x > y ? 1 : 0; } : cmp;
-    var n = defined.length, src = defined, dst = new Array(n);
+    var n = defined.length, src = defined, dst = setProto(new Array(n), null);
     for (var w = 1; w < n; w *= 2) {
       for (var lo = 0; lo < n; lo += 2 * w) {
         var mid = Math.min(lo + w, n), hi = Math.min(lo + 2 * w, n), i1 = lo, j = mid, k = lo;
@@ -904,6 +904,115 @@ impl Interp {
     }
 }
 
+/// The text a non-unicode regexp matches over: `s` with astral characters split into their two surrogate halves
+/// (the pattern was compiled the same way); `s` itself when the regexp is unicode or there is nothing to split.
+fn rx_subject(ro: &Obj, s: &JsStr) -> JsStr {
+    let flags = regexp_flags(ro);
+    if flags.contains('u') || flags.contains('v') || s.is_ascii_cached() {
+        return s.clone();
+    }
+    match split_astral_pairs(s) {
+        Some(t) => t.as_str().into(),
+        None => s.clone(),
+    }
+}
+
+/// The stored lone-surrogate char of UTF-16 unit `u` (0xD800..=0xDFFF).
+fn stored_surrogate(u: u32) -> char {
+    char::from_u32(0x10F800 + (u - 0xD800)).unwrap_or('\u{FFFD}')
+}
+
+/// `s` with every astral character below U+10F800 written as its two stored surrogate halves; `None` when it has none.
+pub(crate) fn split_astral_pairs(s: &str) -> Option<String> {
+    if !s.chars().any(|c| ('\u{10000}'..'\u{10F800}').contains(&c)) {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len() * 2);
+    for c in s.chars() {
+        if ('\u{10000}'..'\u{10F800}').contains(&c) {
+            let v = c as u32 - 0x10000;
+            out.push(stored_surrogate(0xD800 + (v >> 10)));
+            out.push(stored_surrogate(0xDC00 + (v & 0x3FF)));
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// [`split_astral_pairs`] for a pattern source: group names (`(?<name>` and `\k<name>`) keep their characters whole.
+pub(crate) fn split_astral_pattern(src: &str) -> Option<String> {
+    if !src.chars().any(|c| ('\u{10000}'..'\u{10F800}').contains(&c)) {
+        return None;
+    }
+    let cs: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len() * 2);
+    let mut in_name = false;
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if in_name {
+            in_name = c != '>';
+            out.push(c);
+        } else if c == '\\' && cs.get(i + 1) == Some(&'k') && cs.get(i + 2) == Some(&'<') {
+            out.extend(&cs[i..i + 3]);
+            i += 3;
+            in_name = true;
+            continue;
+        } else if c == '(' && cs.get(i + 1) == Some(&'?') && cs.get(i + 2) == Some(&'<') && !matches!(cs.get(i + 3), Some('=') | Some('!')) {
+            out.extend(&cs[i..i + 3]);
+            i += 3;
+            in_name = true;
+            continue;
+        } else if ('\u{10000}'..'\u{10F800}').contains(&c) {
+            let v = c as u32 - 0x10000;
+            out.push(stored_surrogate(0xD800 + (v >> 10)));
+            out.push(stored_surrogate(0xDC00 + (v & 0x3FF)));
+        } else {
+            if c == '\\' {
+                // an escape keeps the next character with it (`\𠮷`)
+                if let Some(&n) = cs.get(i + 1) {
+                    if !('\u{10000}'..'\u{10F800}').contains(&n) {
+                        out.push(c);
+                        out.push(n);
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            out.push(c);
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The inverse of [`split_astral_pairs`]: an adjacent stored (high, low) pair below U+10F800 becomes one character.
+pub(crate) fn join_astral_pairs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        let cu = c as u32;
+        if (0x10F800..0x10FC00).contains(&cu) {
+            if let Some(&n) = it.peek() {
+                let nu = n as u32;
+                if (0x10FC00..0x110000).contains(&nu) {
+                    let cp = 0x10000 + ((cu - 0x10F800) << 10) + (nu - 0x10FC00);
+                    if cp < 0x10F800 {
+                        if let Some(j) = char::from_u32(cp) {
+                            out.push(j);
+                            it.next();
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn this_str(it: &mut Interp, this: &Value, name: &str) -> R<JsStr> {
     if matches!(this, Value::Undefined | Value::Null) {
         return it.throw_error(
@@ -1083,7 +1192,13 @@ impl Interp {
                 if nest > MAX_NEST {
                     return self.throw_error("RangeError", STACK_OVERFLOW);
                 }
-                let compiled = match regress::Regex::with_flags(source, engine_flags.as_str()) {
+                // without `u`/`v` an astral literal in the pattern is two UTF-16 units (matched against the split text)
+                let split_source = if engine_flags.contains('u') || engine_flags.contains('v') {
+                    None
+                } else {
+                    split_astral_pattern(source)
+                };
+                let compiled = match regress::Regex::with_flags(split_source.as_deref().unwrap_or(source), engine_flags.as_str()) {
                     Ok(r) => Rc::new(r),
                     Err(e) => {
                         return self.throw_error(
@@ -1155,6 +1270,27 @@ impl Interp {
 
     /// One `exec`: returns the match array (with `index`/`input`) and updates `lastIndex`.
     fn regexp_exec(&mut self, re_obj: &Obj, re: &regress::Regex, s: &JsStr) -> R<Value> {
+        // without `u`/`v` the pattern sees UTF-16 units: an astral character is matched as its two surrogate halves,
+        // so the text is matched in its split form (each half a stored lone-surrogate char) and results are re-joined
+        let flags = regexp_flags(re_obj);
+        if !flags.contains('u') && !flags.contains('v') && !s.is_ascii_cached() {
+            if let Some(split) = split_astral_pairs(s) {
+                let split: JsStr = split.as_str().into();
+                return self.regexp_exec_in(re_obj, re, &split, Some(s));
+            }
+        }
+        self.regexp_exec_in(re_obj, re, s, None)
+    }
+
+    /// `regexp_exec` over `s`; `orig` is the unsplit text (`input`) when `s` is its pair-split form.
+    fn regexp_exec_in(&mut self, re_obj: &Obj, re: &regress::Regex, s: &JsStr, orig: Option<&JsStr>) -> R<Value> {
+        let join = |x: &str| -> Value {
+            if orig.is_some() {
+                Value::str(&join_astral_pairs(x))
+            } else {
+                Value::str(x)
+            }
+        };
         let flags = regexp_flags(re_obj);
         let (global, sticky) = (flags.contains('g'), flags.contains('y'));
         // RegExpBuiltinExec always reads lastIndex (ToLength, which can run user code), but only g/y use it
@@ -1194,9 +1330,9 @@ impl Interp {
         if global || sticky {
             self.set_last_index(re_obj, byte_to_unit_with(s, ascii, m.end()) as f64)?;
         }
-        let mut items = vec![Value::str(&s[m.range()])];
+        let mut items = vec![join(&s[m.range()])];
         for g in m.groups().skip(1) {
-            items.push(g.map_or(Value::Undefined, |r| Value::str(&s[r])));
+            items.push(g.map_or(Value::Undefined, |r| join(&s[r])));
         }
         let arr = self.array(items);
         if let Value::Object(ao) = &arr {
@@ -1205,7 +1341,7 @@ impl Interp {
                 "index",
                 Value::Number(byte_to_unit_with(s, ascii, m.start()) as f64),
             );
-            put(ao, "input", Value::Str(s.clone()));
+            put(ao, "input", Value::Str(orig.unwrap_or(s).clone()));
             let named: Vec<(String, Option<std::ops::Range<usize>>)> =
                 m.named_groups().map(|(n, r)| (n.to_string(), r)).collect();
             if named.is_empty() {
@@ -1217,7 +1353,7 @@ impl Interp {
                     put(
                         &g,
                         n,
-                        r.clone().map_or(Value::Undefined, |r| Value::str(&s[r])),
+                        r.clone().map_or(Value::Undefined, |r| join(&s[r])),
                     );
                 }
                 put(ao, "groups", Value::Object(g));
@@ -3962,7 +4098,7 @@ impl Interp {
             if let Some(r) = it.invoke_created_regexp(&pat, &s, "search")? {
                 return Ok(r);
             }
-            let (_, re) = match it.regexp_of(&pat) {
+            let (ro, re) = match it.regexp_of(&pat) {
                 Some(x) => x,
                 None => {
                     let src: JsStr = if matches!(pat, Value::Undefined) {
@@ -3974,6 +4110,8 @@ impl Interp {
                     it.regexp_of(&r).unwrap()
                 }
             };
+            // a non-unicode pattern is compiled over UTF-16 units: search the pair-split text
+            let s = rx_subject(&ro, &s);
             let m = re.find(&s);
             if let Some(m) = &m {
                 it.record_match(&s, m);
@@ -3995,7 +4133,11 @@ impl Interp {
             };
             let sep = arg(args, 0);
             let mut parts: Vec<Value> = Vec::new();
-            if let Some((_, re)) = it.regexp_of(&sep) {
+            if let Some((ro, re)) = it.regexp_of(&sep) {
+                let orig = s.clone();
+                let s = rx_subject(&ro, &orig);
+                let joined = s.len() != orig.len();
+                let part = |x: &str| if joined { Value::str(&join_astral_pairs(x)) } else { Value::str(x) };
                 if s.is_empty() {
                     if re.find(&s).is_none() {
                         parts.push(Value::Str(s.clone()));
@@ -4015,15 +4157,15 @@ impl Interp {
                             continue;
                         }
                         it.record_match(&s, &m);
-                        parts.push(Value::str(&s[p..st]));
+                        parts.push(part(&s[p..st]));
                         for gr in m.groups().skip(1) {
-                            parts.push(gr.map_or(Value::Undefined, |r| Value::str(&s[r])));
+                            parts.push(gr.map_or(Value::Undefined, |r| part(&s[r])));
                         }
                         p = e;
                         q = e;
                     }
                     let last = p;
-                    parts.push(Value::str(&s[last..]));
+                    parts.push(part(&s[last..]));
                 }
             } else if matches!(sep, Value::Undefined) {
                 parts.push(Value::Str(s.clone()));
