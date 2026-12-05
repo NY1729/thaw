@@ -289,7 +289,22 @@ pub unsafe extern "C" fn thaw_promise_subscribe(
     resume: PromiseResumeFn,
     frame: *mut u8,
 ) -> u8 {
-    unsafe { subscribe_with_roots(promise, resume, frame, Vec::new(), 0, false) }
+    unsafe { subscribe_with_roots(promise, resume, frame, Vec::new(), 0, false, true) }
+}
+
+/// Like `thaw_promise_subscribe` but does not mark the promise handled: a pure settle hook (resource release)
+/// must not hide an unhandled rejection of the promise it watches.
+///
+/// # Safety
+///
+/// Same contract as `thaw_promise_subscribe`.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_promise_on_settle(
+    promise: *mut ThawPromise,
+    resume: PromiseResumeFn,
+    frame: *mut u8,
+) -> u8 {
+    unsafe { subscribe_with_roots(promise, resume, frame, Vec::new(), 0, false, false) }
 }
 
 /// Registers an `await` continuation on `promise`. With the async_hooks sink on, the continuation runs as
@@ -319,7 +334,7 @@ unsafe fn subscribe_reaction(
 ) -> u8 {
     let parent = unsafe { promise.as_ref() }.map_or(0, |promise| promise.hook_key);
     let reaction = async_hook_throwaway(parent);
-    unsafe { subscribe_with_roots(promise, resume, frame, payload_roots, reaction, true) }
+    unsafe { subscribe_with_roots(promise, resume, frame, payload_roots, reaction, true, true) }
 }
 
 unsafe fn subscribe_with_roots(
@@ -329,11 +344,14 @@ unsafe fn subscribe_with_roots(
     payload_roots: Vec<thaw_arena::ArenaRoot>,
     hook_key: u64,
     hook_settles: bool,
+    mark_handled: bool,
 ) -> u8 {
     let Some(promise) = (unsafe { promise.as_mut() }) else {
         return 0;
     };
-    unsafe { thaw_promise_mark_handled(promise) };
+    if mark_handled {
+        unsafe { thaw_promise_mark_handled(promise) };
+    }
     // The reaction runs later in its subscriber's context (AsyncLocalStorage): thaw-js captures it now, under
     // the reaction's key, and restores it around `resume` (kinds 1 and 2 in `thaw_runtime_poll_one`).
     if hook_key != 0 && crate::ASYNC_FRAMES_ON.load(std::sync::atomic::Ordering::Relaxed) {
@@ -896,7 +914,7 @@ unsafe fn promise_chain_with_handlers(
     }));
     let hook_key = unsafe { (*output).hook_key };
     unsafe {
-        subscribe_with_roots(input, resume_promise_chain, state.cast(), payload_roots, hook_key, false)
+        subscribe_with_roots(input, resume_promise_chain, state.cast(), payload_roots, hook_key, false, true)
     };
     output
 }
@@ -922,7 +940,7 @@ extern "C" fn resume_promise_adopt_job(frame: *mut u8, _result: *const u8) {
         input: state.input,
         derived,
     }));
-    unsafe { subscribe_with_roots(state.input, resume_promise_adopt, reaction.cast(), Vec::new(), hook_key, false) };
+    unsafe { subscribe_with_roots(state.input, resume_promise_adopt, reaction.cast(), Vec::new(), hook_key, false, true) };
 }
 
 extern "C" fn resume_promise_adopt(frame: *mut u8, result: *const u8) {
@@ -981,7 +999,7 @@ pub unsafe extern "C" fn thaw_promise_adopt(
             std::ptr::null(),
         );
     } else {
-        unsafe { subscribe_with_roots(input, resume_promise_adopt, state.cast(), Vec::new(), 0, false) };
+        unsafe { subscribe_with_roots(input, resume_promise_adopt, state.cast(), Vec::new(), 0, false, true) };
     }
     1
 }
@@ -1035,7 +1053,7 @@ pub unsafe extern "C" fn thaw_promise_finally(
     let payload_roots = vec![thaw_arena::ArenaRoot::new(context as usize)];
     let hook_key = unsafe { (*output).hook_key };
     unsafe {
-        subscribe_with_roots(input, resume_promise_finally, state.cast(), payload_roots, hook_key, false)
+        subscribe_with_roots(input, resume_promise_finally, state.cast(), payload_roots, hook_key, false, true)
     };
     output
 }

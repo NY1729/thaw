@@ -181,6 +181,9 @@ impl<'ctx> HirCompiler<'ctx> {
                         "retain_captured_js_handle",
                     )
                     .map_err(|error| error.to_string())?;
+                if let (BasicValueEnum::IntValue(handle), Some(function)) = (value, builder.get_insert_block().and_then(|b| b.get_parent())) {
+                    self.captured_js_retains.push((function, handle));
+                }
                 None
             }
         } else {

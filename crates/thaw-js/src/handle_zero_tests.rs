@@ -97,6 +97,7 @@ const TABLE: &[(&str, Policy)] = &[
     ("thaw_tjs_watch_handle", Policy::Lenient),
     ("thaw_tjs_watch_promise", Policy::Lenient),
     ("thaw_tjs_release_handle", Policy::NoReference),
+    ("thaw_tjs_release_after_decode", Policy::NoReference),
     ("thaw_tjs_retain_handle", Policy::NoReference),
     ("thaw_tjs_call", Policy::NotValueHandle),
     ("thaw_tjs_unload", Policy::NotValueHandle),
