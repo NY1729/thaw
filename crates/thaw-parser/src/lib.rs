@@ -216,6 +216,37 @@ pub fn parse_javascript_with_source_map(source: &str) -> Result<(Module, Lrc<Sou
     parse_javascript_with_source_map_named(source, FileName::Custom("input.js".into()))
 }
 
+/// [`parse_javascript`] for text this program ships (the engine's own preludes): no early-error pass and no `using`
+/// lowering, which together walk the whole tree again for text that is known to be valid and uses neither. A parse
+/// error still fails. Never for text that came from a user.
+pub fn parse_javascript_trusted(source: &str) -> Result<Module, String> {
+    let cm: Lrc<SourceMap> = Default::default();
+    let handler = Handler::with_emitter_writer(Box::new(std::io::stderr()), Some(cm.clone()));
+    let fm = cm.new_source_file(
+        Lrc::new(FileName::Custom("input.js".into())),
+        source.to_string(),
+    );
+    let lexer = Lexer::new(
+        Syntax::Es(es_syntax()),
+        Default::default(),
+        StringInput::from(&*fm),
+        None,
+    );
+    let mut parser = Parser::new_from(lexer);
+    let module = parser.parse_module().map_err(|err| {
+        err.into_diagnostic(&handler).emit();
+        "failed to parse JavaScript source".to_string()
+    })?;
+    if !parser.take_errors().is_empty() {
+        return Err("failed to parse JavaScript source".into());
+    }
+    debug_assert!(
+        early::first_error(&module, true).is_none(),
+        "a trusted source has an early error"
+    );
+    Ok(module)
+}
+
 fn es_syntax() -> EsSyntax {
     EsSyntax {
         explicit_resource_management: true,
