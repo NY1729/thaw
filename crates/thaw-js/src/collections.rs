@@ -69,7 +69,7 @@ pub(crate) struct MapData {
     index: Option<FxMap<HKey, usize>>,
     /// Positions of live iterators, kept in step with `delete`/`clear`.
     #[allow(clippy::box_collection)]
-    // one word instead of three keeps `Kind` at 80 bytes (size_tests)
+    // one word instead of three keeps `MapData` small (it is boxed in `Kind`)
     cursors: Box<Vec<Weak<Cell<usize>>>>,
     /// Deleted slots in `entries`.
     dead: usize,
@@ -163,7 +163,7 @@ pub(crate) struct SetData {
     index: Option<FxMap<HKey, usize>>,
     /// Positions of live iterators, kept in step with `delete`/`clear`.
     #[allow(clippy::box_collection)]
-    // one word instead of three keeps `Kind` at 80 bytes (size_tests)
+    // one word instead of three keeps `SetData` small (it is boxed in `Kind`)
     cursors: Box<Vec<Weak<Cell<usize>>>>,
     /// Deleted slots in `items`.
     dead: usize,

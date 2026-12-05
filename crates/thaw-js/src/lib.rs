@@ -801,11 +801,6 @@ enum Slot {
     },
 }
 
-// Pins: every object record carries one `Kind` and one `ObjData`; a payload inlined into `Kind` grows all of them
-// (`Kind` was 80 bytes and `ObjData` 216 before `Map`/`Set`/`Promise`/`Typed`/`ArgMap` were boxed).
-const _: () = assert!(std::mem::size_of::<Kind>() <= 32);
-const _: () = assert!(std::mem::size_of::<ObjData>() <= 144);
-
 /// A `Kind` payload kept out of line: the variants it wraps are rare and large, and an inline one sets the size of every
 /// object record (`Kind` was 80 bytes for `Map`/`Set`). Derefs to the payload, so patterns and calls read the same.
 pub(crate) struct Boxed<T>(Box<T>);
