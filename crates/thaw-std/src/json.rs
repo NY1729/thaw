@@ -6598,6 +6598,14 @@ fn host_inspect_node(lease: &Rc<HostLease>, stack: &mut Vec<usize>) -> crate::in
             .map(|time| unsafe { thaw_date_to_iso_string(time) });
         return Node::Date(text.filter(|text| !text.is_null()).map(to_str));
     }
+    // A host SharedArrayBuffer prints its contents (`SharedArrayBuffer { [Uint8Contents]: <00 00>, ... }`).
+    if host_query(lease, 32).as_deref() == Some("[object SharedArrayBuffer]") {
+        if let Some(contents) =
+            host_query(lease, 31).and_then(|json| serde_json::from_str::<Vec<u8>>(&json).ok())
+        {
+            return Node::Raw(crate::inspect::format_shared_array_buffer(&contents, 0));
+        }
+    }
     // A host typed array nested in a value prints `Uint8Array(2) [ 0, 0 ]`.
     if let Some(node) = host_query(lease, 27).and_then(|probe| typed_probe_node(&probe)) {
         return node;

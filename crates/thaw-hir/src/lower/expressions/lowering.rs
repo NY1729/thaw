@@ -2175,8 +2175,10 @@ impl<'a> FnLowerer<'a> {
                                 // instanceof_json_sentinel` entry, since
                                 // that helper's single-key check doesn't
                                 // fit this two-field shape.
-                                if matches!(class.sym.as_ref(), "Uint8Array" | "ArrayBuffer" | "DataView")
-                                    || TypedKind::from_class(class.sym.as_ref()).is_some()
+                                if matches!(
+                                    class.sym.as_ref(),
+                                    "Uint8Array" | "ArrayBuffer" | "SharedArrayBuffer" | "DataView"
+                                ) || TypedKind::from_class(class.sym.as_ref()).is_some()
                                 {
                                     // A real Buffer/Uint8Array crossing
                                     // into `any` via a *statically*-typed
