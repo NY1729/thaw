@@ -199,9 +199,9 @@ impl Interp {
                     Slot::Accessor { get, set } => {
                         let (g, s) = row.name.split_once('|').unwrap_or((row.name, "-"));
                         for (f, name, len) in [(get, g, 0.0), (set, s, 1.0)] {
-                            if let (Some(Value::Object(f)), true) = (f, name != "-") {
-                                if is_function(&f) {
-                                    set_fn_head(&f, name, len);
+                            if let (Some(Value::Object(f)), true) = (f.as_deref(), name != "-") {
+                                if is_function(f) {
+                                    set_fn_head(f, name, len);
                                 }
                             }
                         }
@@ -433,7 +433,7 @@ impl Interp {
                     }
                     Slot::Accessor { get, set } => {
                         for f in [get, set].into_iter().flatten() {
-                            if let Value::Object(f) = f {
+                            if let Value::Object(f) = *f {
                                 mark_closure(&f);
                                 stack.push(f);
                             }
