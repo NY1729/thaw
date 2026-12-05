@@ -1,0 +1,5 @@
+{
+  "name": "a hoisted function used as a listener reads this as the emitter",
+  "expect": "matched",
+  "source": "import http from 'node:http';\nconst server = http.createServer((req, res) => { res.end('ok'); });\nfunction onListening(): void {\n  console.log('this is the server', typeof this.address().port);\n  server.close();\n}\nasync function main(): Promise<void> {\n  server.listen(0, onListening);\n}\n"
+}
