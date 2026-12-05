@@ -1952,6 +1952,9 @@ pub struct Interp {
     pub(crate) realm_id: usize,
     /// A `node:vm` context realm: its natives run on this realm's Interp whoever calls them.
     pub(crate) is_vm: bool,
+    /// A context realm's script scope (`scope -> with(sandbox) -> global`), once it has run a sandboxed script: code the
+    /// realm compiles at run time (the `Function` constructor) resolves free names through it.
+    pub(crate) vm_script: Option<Rc<Scope>>,
     depth: usize,
     /// Closures being run, innermost last, with whether the call constructs (`call_frames.rs`).
     pub(crate) call_frames: Vec<(Rc<FuncDef>, bool)>,
@@ -2147,6 +2150,7 @@ impl Interp {
             arg_pool: Vec::new(),
             realm_id: next_realm_id(),
             is_vm: !host,
+            vm_script: None,
             depth: 0,
             call_frames: Vec::new(),
             frame_base: 0,
@@ -4354,7 +4358,7 @@ impl Interp {
     }
 
     /// The `prototype` of the constructor `f`'s counterpart in the realm of `new_target`, when that realm is another one.
-    fn realm_default_proto(&mut self, f: &Value, new_target: &Value) -> R<Option<Obj>> {
+    pub(crate) fn realm_default_proto(&mut self, f: &Value, new_target: &Value) -> R<Option<Obj>> {
         let (nt_realm, f_realm) = (
             vm::function_realm(self, new_target)?,
             vm::function_realm(self, f)?,
@@ -4422,7 +4426,15 @@ impl Interp {
             // ArrayBuffer constructors validate before GetPrototypeFromConstructor).
             self.rt.native_nt = Some(new_target.clone());
             self.rt.native_proto = None;
+            // a bound function constructs its target, which already took the prototype from the new target
+            let bound = self.rt.bound_target(fo).is_some();
             let r = self.call_as(f, &Value::Undefined, args, true);
+            if bound {
+                self.rt.constructing = false;
+                self.rt.native_nt = None;
+                self.rt.native_proto = None;
+                return r;
+            }
             self.rt.constructing = false;
             self.rt.native_nt = None;
             let early = self.rt.native_proto.take();
@@ -5644,6 +5656,12 @@ impl Interp {
 
     /// Compile a function literal (`function (a, b) { ... }` expression source) in the global scope.
     pub fn eval_function(&mut self, source: &str) -> R<Value> {
+        if let (Some(script), Some(sb)) =
+            (self.vm_script.clone(), vm::sandbox_of(&self.global_object))
+        {
+            let src = format!("({source})");
+            return self.run_vm_script(&src, &script, &sb, &mut Vec::new(), &mut Vec::new());
+        }
         self.run_sloppy(&format!("({source})"))
     }
 

@@ -3093,11 +3093,13 @@ const PROMISE_PRELUDE: &str = r#"
     Object.defineProperty(o, name, { value: f, writable: true, enumerable: false, configurable: true });
   }
   var P = Promise;
+  var markError = __thaw_mark_error;
   var AE = function (errors, message) {
     if (new.target === undefined && !(this instanceof AE)) return new AE(errors, message);
     if (message !== undefined) def(this, 'message', String(message));
     def(this, 'errors', errors);
     def(this, 'stack', 'AggregateError' + (message !== undefined ? ': ' + String(message) : ''));
+    markError(this);
   };
   AE.prototype = Object.create(Error.prototype);
   def(AE.prototype, 'constructor', AE);

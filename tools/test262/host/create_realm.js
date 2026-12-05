@@ -26,6 +26,7 @@
       agent: undefined,
       IsHTMLDDA: undefined
     };
+    __thaw_vm_run(id, '0', 'realm.js', 0, sandbox, undefined); // the realm's script scope exists from the start
     realm.createRealm = createRealm;
     sandbox.$262 = realm;
     return realm;

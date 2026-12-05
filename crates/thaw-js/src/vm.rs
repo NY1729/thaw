@@ -258,6 +258,7 @@ fn run_in_sandbox(realm: &mut VmRealm, sb: &Obj, code: &str) -> R<Value> {
             let script = Scope::new(Some(with));
             register_sandbox(&realm.interp.global_object, sb);
             realm.script = Some(script.clone());
+            realm.interp.vm_script = Some(script.clone());
             script
         }
     };
@@ -471,8 +472,17 @@ pub(crate) fn function_realm(it: &mut Interp, f: &Value) -> R<u16> {
         f => f.clone(),
     };
     let Value::Object(o) = &f else { return Ok(0) };
+    // a bound function has its target's realm
+    let tag = o.realm_tag.get();
+    let target = it
+        .rt
+        .bound_target(o)
+        .or_else(|| with_realm(it, tag, |i| i.rt.bound_target(o)).flatten());
+    if let Some(t) = target {
+        return function_realm(it, &t);
+    }
     let root = match &*o.kind.borrow() {
-        crate::Kind::Native(_) => return Ok(o.realm_tag.get()),
+        crate::Kind::Native(_) => return Ok(tag),
         crate::Kind::Closure { scope, .. } => {
             let mut s = scope.clone();
             while let Some(p) = s.parent.clone() {
