@@ -301,10 +301,10 @@ impl<'a> FnLowerer<'a> {
                     })
                     })
                     .or_else(|| {
-                        (matches!(
+                        matches!(
                             receiver.sym.as_ref(),
                             "Atomics" | "crypto" | "process" | "AbortSignal"
-                        ) || TypedKind::from_class(receiver.sym.as_ref()).is_some())
+                        )
                         .then_some(HirType::JsValue)
                     })
             }

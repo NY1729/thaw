@@ -2741,6 +2741,18 @@ impl<'a> FnLowerer<'a> {
                             vec![source, HirExpr::Lit(HirLit::F64(kind.code()))],
                         ));
                     }
+                    // A typed `from`/`of` the declaration gate did not take is the live thaw-js typed array.
+                    if TypedKind::from_class(object.sym.as_ref()).is_some()
+                        && matches!(property.sym.as_ref(), "from" | "of")
+                        && !self.scope.contains_key(object.sym.as_ref())
+                    {
+                        return self.lower_dynamic_value_method_call(
+                            member.obj.as_ref(),
+                            property.sym.as_ref(),
+                            &call.args,
+                            None,
+                        );
+                    }
                     if Self::is_static_builtin_call(object.sym.as_ref(), property.sym.as_ref()) {
                         return self.lower_static_builtin_call(object, property, call);
                     }
