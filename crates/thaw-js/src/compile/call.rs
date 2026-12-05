@@ -96,10 +96,15 @@ pub(crate) fn call(g: &mut Gen, c: &a::CallExpr) -> CG<Ex> {
         other => Target::Plain(expr::compile(g, other)?),
     };
     let args = args_of(g, &c.args)?;
+    let hint = crate::propic::Hint::default();
     Ok(mk_ex(move |it, f| {
         let (fv, this) = match &target {
             Target::Plain(e) => (e(it, f)?, Value::Undefined),
             Target::Super(e) => (e(it, f)?, it.this_of(&f.scope)),
+            Target::Method(obj, PropKey::Name(name)) => {
+                let o = obj(it, f)?;
+                (bx(it.get_named(&o, name, &hint))?, o)
+            }
             Target::Method(obj, key) => {
                 let o = obj(it, f)?;
                 let k = member::callee_key(it, f, key)?;
