@@ -1025,7 +1025,7 @@ fn host_enumerate_values(lease: &HostLease, operation: u8) -> Vec<Value> {
     let decoded = thaw_json_graph_decode(result.value);
     unsafe { thaw_arena::destroy_string(result.value.cast_mut()) };
     let invalid = thaw_json_take_graph_error() != 0;
-    let decoded = unsafe { Box::from_raw(decoded) };
+    let decoded = unsafe { consume_owned_json_value(decoded) };
     if invalid {
         set_host_error("Invalid host enumeration graph".into());
         return Vec::new();
