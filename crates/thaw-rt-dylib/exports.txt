@@ -656,6 +656,7 @@ thaw_runtime_callback_failed
 thaw_runtime_callback_failed_clear
 thaw_runtime_drain_detached
 thaw_runtime_exception_report_text
+thaw_runtime_fd_watcher_set_ref
 thaw_runtime_microtask_checkpoint
 thaw_runtime_park_ready
 thaw_runtime_poll_one
