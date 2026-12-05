@@ -718,3 +718,37 @@ fn native_typed_array_views_track_a_resizable_buffer_like_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "2 1 3 8\n4 1 7 16 77\n1 0 1 4 0\n5 1 10 0\n6 5 11\n1\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_bigint_typed_arrays_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_bigint_typed_arrays-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = new BigInt64Array(3);
+  const u = new BigUint64Array(2);
+  a[0] = 5n; a[1] = -9223372036854775808n; a[2] = 9223372036854775808n;
+  u[0] = 18446744073709551615n; u[1] = -1n;
+  console.log(a[0], a[1], a[2], a[3], a.length, a.byteLength);
+  console.log(u[0], u[1], u.byteLength);
+  let t = 0n;
+  for (let i = 0; i < a.length; i++) t += a[i] % 7n;
+  console.log(t);
+  a[0] += 10n;
+  console.log(a[0] + 1n, a[0] * 2n);
+  const ab = new ArrayBuffer(16);
+  const big = new BigInt64Array(ab);
+  const small = new Int32Array(ab);
+  big[1] = 4294967297n;
+  console.log(small[2], small[3], big.length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "5n -9223372036854775808n -9223372036854775808n undefined 3 24\n18446744073709551615n 18446744073709551615n 16\n3n\n16n 30n\n1 1 2\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

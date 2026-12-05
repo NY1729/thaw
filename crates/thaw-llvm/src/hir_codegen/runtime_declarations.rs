@@ -1558,6 +1558,19 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_typed_get_big",
+            self.context.i64_type().fn_type(&[i8_ptr.into(), f64_type.into(), f64_type.into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
+            "thaw_typed_set_big",
+            self.context.i64_type().fn_type(
+                &[i8_ptr.into(), f64_type.into(), self.context.i64_type().into(), f64_type.into()],
+                false,
+            ),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_typed_get",
             f64_type.fn_type(&[i8_ptr.into(), f64_type.into(), f64_type.into()], false),
             Some(Linkage::External),

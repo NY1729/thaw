@@ -46,6 +46,8 @@ struct OnlyIndexed<'a> {
     allow_tag: bool,
     /// `.byteLength` / `.byteOffset` / `.buffer` reads (typed arrays only).
     allow_props: bool,
+    /// Methods, iteration and `set` (typed arrays whose elements are numbers).
+    allow_methods: bool,
 }
 impl Visit for OnlyIndexed<'_> {
     fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
@@ -59,7 +61,7 @@ impl Visit for OnlyIndexed<'_> {
         // `name.set(source)`: only an array literal source is native (any other typed value would reach it unconverted).
         if let Callee::Expr(callee) = &call.callee {
             if let Expr::Member(member) = callee.as_ref() {
-                if self.allow_props
+                if self.allow_methods
                     && matches!(member.obj.as_ref(), Expr::Ident(r) if r.sym == self.name)
                     && matches!(&member.prop, swc_ecma_ast::MemberProp::Ident(p) if p.sym == "set")
                     && !call.args.first().is_some_and(|a| a.spread.is_none() && matches!(a.expr.as_ref(), Expr::Array(_)))
@@ -76,12 +78,12 @@ impl Visit for OnlyIndexed<'_> {
             swc_ecma_ast::MemberProp::Computed(_) => true,
             swc_ecma_ast::MemberProp::Ident(prop) => {
                 prop.sym == "length"
-                    || (self.allow_props
+                    || (self.allow_props && matches!(prop.sym.as_ref(), "byteLength" | "byteOffset" | "buffer"))
+                    || (self.allow_methods
                         && matches!(
                             prop.sym.as_ref(),
-                            "byteLength" | "byteOffset" | "buffer" | "set" | "forEach" | "reduce"
-                                | "reduceRight" | "some" | "every" | "find" | "findIndex" | "findLast"
-                                | "findLastIndex" | "join" | "at"
+                            "set" | "forEach" | "reduce" | "reduceRight" | "some" | "every" | "find" | "findIndex"
+                                | "findLast" | "findLastIndex" | "join" | "at"
                         ))
             }
             _ => false,
@@ -94,7 +96,7 @@ impl Visit for OnlyIndexed<'_> {
     }
     // `for (const x of name)` reads the elements natively (typed arrays only).
     fn visit_for_of_stmt(&mut self, statement: &swc_ecma_ast::ForOfStmt) {
-        if self.allow_props
+        if self.allow_methods
             && !statement.is_await
             && matches!(statement.right.as_ref(), Expr::Ident(id) if id.sym == self.name)
         {
@@ -131,10 +133,10 @@ fn method_of<'e>(name: &str, expr: &'e Expr, methods: &[&str]) -> Option<&'e swc
     (matches!(member.obj.as_ref(), Expr::Ident(id) if id.sym == name) && methods.contains(&prop.sym.as_ref())).then_some(call)
 }
 
-fn native_uses_ok(name: &str, stmts: &[Stmt], typed: bool) -> bool {
-    let mut uses = OnlyIndexed { name, ok: true, allow_tag: !typed, allow_props: typed };
+fn native_uses_ok(name: &str, stmts: &[Stmt], typed: bool, methods: bool) -> bool {
+    let mut uses = OnlyIndexed { name, ok: true, allow_tag: !typed, allow_props: typed, allow_methods: typed && methods };
     for (at, statement) in stmts.iter().enumerate() {
-        if typed {
+        if typed && methods {
             if let Stmt::Expr(expression) = statement {
                 if let Some(call) = method_of(name, &expression.expr, SELF_RETURNING_TYPED_METHODS) {
                     call.args.visit_with(&mut uses);
@@ -154,7 +156,7 @@ fn native_uses_ok(name: &str, stmts: &[Stmt], typed: bool) -> bool {
                         if let Some(call) = call {
                             call.args.visit_with(&mut uses);
                         }
-                        uses.ok &= native_uses_ok(binding.id.sym.as_ref(), &stmts[at + 1..], true);
+                        uses.ok &= native_uses_ok(binding.id.sym.as_ref(), &stmts[at + 1..], true, true);
                     }
                     continue;
                 }
@@ -187,7 +189,7 @@ fn annotation_free_native_typed_declaration(stmt: &Stmt, later: &[Stmt]) -> Opti
             || reference.type_params.is_some()
             || TypedKind::from_class(&class.sym).is_none()
             || !(1..=3).contains(&arguments)
-            || !native_uses_ok(binding.id.sym.as_ref(), later, true)
+            || !native_uses_ok(binding.id.sym.as_ref(), later, true, TypedKind::from_class(&class.sym).is_some_and(|kind| !kind.is_big()))
         {
             continue;
         }
@@ -923,7 +925,8 @@ impl<'a> FnLowerer<'a> {
                             };
                             if TypedKind::from_class(&class.sym).is_some()
                                 && literal_source
-                                && native_uses_ok(binding.id.sym.as_ref(), later, true)
+                                && TypedKind::from_class(&class.sym).is_some_and(|kind| !kind.is_big())
+                                && native_uses_ok(binding.id.sym.as_ref(), later, true, true)
                             {
                                 self.native_u8_args.insert(call.args.as_ptr() as usize);
                             }
@@ -948,7 +951,12 @@ impl<'a> FnLowerer<'a> {
             if typed && binding.type_ann.is_some() {
                 continue;
             }
-            let ok = native_uses_ok(binding.id.sym.as_ref(), later, typed);
+            let ok = native_uses_ok(
+                binding.id.sym.as_ref(),
+                later,
+                typed,
+                !construction.callee.as_ident().and_then(|class| TypedKind::from_class(&class.sym)).is_some_and(TypedKind::is_big),
+            );
             if ok {
                 self.native_u8_args.insert(arguments.as_ptr() as usize);
             }

@@ -2964,6 +2964,30 @@ impl<'a> FnLowerer<'a> {
                     bindings.push((rhs_name.clone(), rhs_type, rhs));
                     rhs = HirExpr::Var(rhs_name);
                 }
+                // A bigint array element read is `bigint | undefined`; against an arithmetic operator `undefined`
+                // is a TypeError, so the present value is used directly.
+                if matches!(
+                    bin.op,
+                    BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::Mod
+                        | BinaryOp::Exp
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::LShift
+                        | BinaryOp::RShift
+                ) {
+                    let optional_bigint = HirType::Optional(Box::new(HirType::BigInt));
+                    if self.infer_expr_type(&lhs)? == optional_bigint {
+                        lhs = self.coerce_primitive_to_number(lhs)?;
+                    }
+                    if self.infer_expr_type(&rhs)? == optional_bigint {
+                        rhs = self.coerce_primitive_to_number(rhs)?;
+                    }
+                }
                 if let Some(result) = self.lower_bigint_arithmetic(&lhs, &rhs, bin.op)? {
                     return self.wrap_call_argument_bindings(result, &bindings);
                 }

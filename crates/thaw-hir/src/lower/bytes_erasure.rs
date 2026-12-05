@@ -279,6 +279,7 @@ fn fold_to_back_edge(ty: &mut HirType) -> bool {
 
 fn erase_ty(ty: &mut HirType) {
     match ty {
+        HirType::TypedArray(kind) if kind.is_big() => *ty = HirType::Array(Box::new(HirType::BigInt)),
         HirType::Bytes | HirType::TypedArray(_) => *ty = HirType::Array(Box::new(HirType::F64)),
         HirType::Array(inner)
         | HirType::Promise(inner)
@@ -419,7 +420,7 @@ fn erase_bytes_element_access(expr: &mut HirExpr) {
             erase_expr(&mut index);
             match kind {
                 Some(kind) => HirExpr::Call(
-                    Box::new(HirExpr::Var("__thaw_typed_get".into())),
+                    Box::new(HirExpr::Var(if kind.is_big() { "__thaw_typed_get_big" } else { "__thaw_typed_get" }.into())),
                     vec![*object, *index, HirExpr::Lit(HirLit::F64(kind.code()))],
                 ),
                 None => HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_get_safe".into())), vec![*object, *index]),
@@ -432,7 +433,7 @@ fn erase_bytes_element_access(expr: &mut HirExpr) {
             erase_expr(&mut value);
             match kind {
                 Some(kind) => HirExpr::Call(
-                    Box::new(HirExpr::Var("__thaw_typed_set".into())),
+                    Box::new(HirExpr::Var(if kind.is_big() { "__thaw_typed_set_big" } else { "__thaw_typed_set" }.into())),
                     vec![*object, *index, *value, HirExpr::Lit(HirLit::F64(kind.code()))],
                 ),
                 None => HirExpr::Call(
@@ -675,7 +676,7 @@ fn erase_expr(expr: &mut HirExpr) {
 
         HirExpr::ArrayLit(items) => erase_exprs(items),
 
-        HirExpr::TypedIndex(object, _, ty) if *ty == HirType::F64 && is_bytes_expr(object) => {
+        HirExpr::TypedIndex(object, _, ty) if matches!(ty, HirType::F64 | HirType::BigInt) && is_bytes_expr(object) => {
             erase_bytes_element_access(expr)
         }
         HirExpr::TypedIndex(object, index, ty) => {
