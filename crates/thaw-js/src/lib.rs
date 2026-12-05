@@ -340,9 +340,11 @@ impl Value {
     pub(crate) fn clear_all(v: &mut Vec<Value>) {
         while let Some(x) = v.pop() {
             match x {
-                Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Hole => {
-                    std::mem::forget(x)
-                }
+                Value::Undefined
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::Hole => std::mem::forget(x),
                 x => drop(x),
             }
         }
