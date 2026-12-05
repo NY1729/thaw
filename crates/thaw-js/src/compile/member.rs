@@ -426,7 +426,7 @@ pub(crate) fn object(g: &mut Gen, o: &a::ObjectLit) -> CG<Ex> {
             if *name_it {
                 crate::name_anonymous_fn(&v, &it.fn_name_of_key(&k));
             }
-            put(&obj, &k, v);
+            crate::put_rc(&obj, &k, v);
         }
         Ok(Value::Object(obj))
     }))
