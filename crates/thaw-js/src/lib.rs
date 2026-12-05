@@ -2309,6 +2309,14 @@ impl Interp {
         web_console::install(&mut it);
         it.apply_builtin_table();
         it.mark_methods_non_constructors();
+        // Array.prototype methods are generic: a wrapper object (`new Boolean(true)` with `length`) is their receiver itself
+        for p in it.array_proto.raw_props.borrow().iter() {
+            if let Slot::Data(Value::Object(f)) = &p.slot {
+                if matches!(&*f.kind.borrow(), Kind::Native(_)) {
+                    f.raw_this.set(true);
+                }
+            }
+        }
         it.order_array_proto();
         // the preludes redefine `navigator`, `crypto` and `performance` as data; their Node form is an
         // accessor, so only a redefinition by user code counts (`node_accessor`)
