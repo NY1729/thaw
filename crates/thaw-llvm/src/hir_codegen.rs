@@ -2827,7 +2827,11 @@ impl<'ctx> HirCompiler<'ctx> {
             .set_data_layout(&target_machine.get_target_data().get_data_layout());
         // Win64 returns structs over 8 bytes through a hidden pointer, which is how the runtime archives are compiled.
         if triple.as_str().to_string_lossy().contains("windows") {
-            win_abi::lower_aggregate_returns(self.context, &self.module, &target_machine.get_target_data())?;
+            win_abi::lower_aggregate_returns(
+                self.context,
+                &self.module,
+                &target_machine.get_target_data(),
+            )?;
         }
         let started = std::time::Instant::now();
         self.module
