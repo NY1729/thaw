@@ -448,7 +448,20 @@ impl<'a> FnLowerer<'a> {
                 number(0.0),
             )),
             Box::new(branch(
-                compare(BinOp::EqEqEq, compare(BinOp::Mod, total.clone(), number(width)), number(0.0)),
+                // A resizable buffer's length-tracking view rounds down instead of rejecting a ragged length.
+                HirExpr::Conditional(
+                    Box::new(compare(
+                        BinOp::EqEqEq,
+                        HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
+                            vec![source.clone(), number(4.0)],
+                        ),
+                        number(1.0),
+                    )),
+                    Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                    Box::new(compare(BinOp::EqEqEq, compare(BinOp::Mod, total.clone(), number(width)), number(0.0))),
+                    HirType::Bool,
+                ),
                 branch(compare(BinOp::Gt, offset.clone(), total), start_error, number(0.0)),
                 ragged,
             )),

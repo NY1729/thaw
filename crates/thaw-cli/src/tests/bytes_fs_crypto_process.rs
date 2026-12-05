@@ -682,3 +682,39 @@ fn native_float_typed_arrays_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1.100000023841858 -Infinity 16777216 NaN undefined 4 16\n3.141592653589793 Infinity -2.5e-300 24\n-1,0,0,0.5,3,NaN -1 -Infinity\n1.5,2.25,Infinity 3,4.5,Infinity\n0 1072693248 2\n3 -0 8\nNaN\n0.10000000149011612 0.10000000149011612 1\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_typed_array_views_track_a_resizable_buffer_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_array_resizable-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const rab = new ArrayBuffer(8, { maxByteLength: 24 });
+  const a = new Int32Array(rab);
+  const b = new Int32Array(rab, 4, 1);
+  const c = new Uint16Array(rab, 2);
+  console.log(a.length, b.length, c.length, a.byteLength);
+  rab.resize(16);
+  a[3] = 77;
+  console.log(a.length, b.length, c.length, a.byteLength, a[3]);
+  rab.resize(5);
+  console.log(a.length, b.length, c.length, a.byteLength, b.byteOffset);
+  rab.resize(23);
+  console.log(a.length, b.length, c.length, a[4]);
+  const s = a.subarray(1);
+  rab.resize(24);
+  console.log(a.length, s.length, c.length);
+  const odd = new ArrayBuffer(7, { maxByteLength: 16 });
+  const o = new Int32Array(odd);
+  console.log(o.length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "2 1 3 8\n4 1 7 16 77\n1 0 1 4 0\n5 1 10 0\n6 5 11\n1\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
