@@ -2215,6 +2215,8 @@ impl Interp {
             it.install_esm_convert();
         }
         crate::mem_trace::mem_trace_report("after-core-preludes");
+        // the context natives (`ShadowRealm` is built on them); hidden again in a context realm once built
+        vm::install(&mut it);
         it.run_prelude(extras::EXTRAS).unwrap_or_else(|e| {
             let why = match &e {
                 Ctl::Throw(v) => {
@@ -2243,7 +2245,6 @@ impl Interp {
             crate::mem_trace::mem_trace_report("worker");
             dns::install(&mut it);
             crate::mem_trace::mem_trace_report("dns");
-            vm::install(&mut it);
             crate::mem_trace::mem_trace_report("vm");
             zlib::install(&mut it);
             crate::mem_trace::mem_trace_report("zlib");
@@ -9084,6 +9085,8 @@ mod registry_tests;
 mod resizable_buffer_tests;
 #[cfg(test)]
 mod sab_tests;
+#[cfg(test)]
+mod shadow_realm_tests;
 #[cfg(test)]
 mod size_tests;
 #[cfg(test)]

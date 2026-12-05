@@ -2146,5 +2146,102 @@ pub(crate) const EXTRAS_LATE: &str = r#"
     if (typeof globalThis.AsyncDisposableStack === 'undefined') stackClass('AsyncDisposableStack', true);
 
   })();
+
+  // ----- ShadowRealm (an inner node:vm realm; values cross as primitives or wrapped callables) -----
+  if (typeof __thaw_vm_create === 'function') {
+    var vmCreate = __thaw_vm_create, vmRun = __thaw_vm_run, vmSyntax = __thaw_vm_eval;
+    var HostTypeError = TypeError, HostSyntaxError = SyntaxError, HostPromise = Promise;
+    // a realm record: `evalIn(src)` runs indirect-eval code in it, `mk(invoke)` makes a wrapper function in it
+    var MAKER = '(function (invoke) { return ({ w() { \'use strict\'; return invoke(this, [].slice.call(arguments)); } }).w; })';
+    function hostRecord() {
+      return { TypeError: HostTypeError, mk: function (invoke) { return ({ w() { 'use strict'; return invoke(this, [].slice.call(arguments)); } }).w; } };
+    }
+    var HOST = hostRecord();
+    function innerRecord(id) {
+      function run(src) { return vmRun(id, src, 'shadow-realm.js', 0, undefined, undefined); }
+      return { id: id, run: run, TypeError: run('TypeError'), SyntaxErrorProto: run('SyntaxError.prototype'), mk: run(MAKER) };
+    }
+    function isObj(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
+    // GetWrappedValue: a primitive crosses as is, a callable gets a wrapper made in `dst`, anything else is a TypeError of `dst`
+    function wrapValue(v, src, dst) {
+      if (!isObj(v)) return v;
+      if (typeof v !== 'function') throw new dst.TypeError('Cannot wrap a non-callable object across realms');
+      return wrapFn(v, src, dst);
+    }
+    function wrapFn(target, src, dst) {
+      var w = dst.mk(function (thisArg, args) {
+        var res;
+        try {
+          var a = [];
+          for (var i = 0; i < args.length; i++) a.push(wrapValue(args[i], dst, src));
+          res = Reflect.apply(target, wrapValue(thisArg, dst, src), a);
+        } catch (e) {
+          throw new dst.TypeError('Wrapped function call failed');
+        }
+        return wrapValue(res, src, dst);
+      });
+      try {
+        var len = 0;
+        if (Object.prototype.hasOwnProperty.call(target, 'length')) {
+          var L = target.length;
+          if (typeof L === 'number') len = L === Infinity ? Infinity : L === -Infinity ? 0 : Math.max(0, Math.trunc(L) || 0);
+        }
+        var nm = target.name;
+        Object.defineProperty(w, 'length', { value: len, writable: false, enumerable: false, configurable: true });
+        Object.defineProperty(w, 'name', { value: typeof nm === 'string' ? nm : '', writable: false, enumerable: false, configurable: true });
+      } catch (e) {
+        throw new dst.TypeError('Cannot copy the name and length of the function');
+      }
+      return w;
+    }
+    function ShadowRealm() {
+      if (new.target === undefined) throw new TypeError("Constructor ShadowRealm requires 'new'");
+      var self = Reflect.construct(Object, [], new.target);
+      Object.setPrototypeOf(self, protoFrom(new.target, ShadowRealm));
+      // the record lives under a hidden `@@` key, so another realm's ShadowRealm methods accept this instance too
+      Object.defineProperty(self, '@@shadowrealm', { value: innerRecord(vmCreate()), writable: false, enumerable: false, configurable: false });
+      return self;
+    }
+    Object.defineProperty(ShadowRealm, 'name', { value: 'ShadowRealm', configurable: true });
+    function slotOf(o, what) {
+      var r = isObj(o) && Object.prototype.hasOwnProperty.call(o, '@@shadowrealm') ? o['@@shadowrealm'] : undefined;
+      if (r === undefined) throw new TypeError('ShadowRealm.prototype.' + what + ' called on incompatible receiver');
+      return r;
+    }
+    var SP = ShadowRealm.prototype;
+    var methods = {
+      evaluate(sourceText) {
+        var rec = slotOf(this, 'evaluate');
+        if (typeof sourceText !== 'string') throw new TypeError('ShadowRealm.prototype.evaluate requires a string');
+        var result;
+        vmSyntax(sourceText, 'shadow-realm.js', true);
+        try {
+          result = rec.run(sourceText);
+        } catch (e) {
+          throw new HostTypeError('ShadowRealm evaluation threw');
+        }
+        return wrapValue(result, rec, HOST);
+      },
+      importValue(specifier, exportName) {
+        var rec = slotOf(this, 'importValue');
+        var spec = String(specifier);
+        if (typeof exportName !== 'string') throw new TypeError('exportName must be a string');
+        return new HostPromise(function (resolve, reject) {
+          var p;
+          try { p = rec.run('(function (s) { return import(s); })')(spec); } catch (e) { reject(new HostTypeError('import failed')); return; }
+          p.then(function (ns) {
+            if (!Object.prototype.hasOwnProperty.call(ns, exportName)) throw 0;
+            resolve(wrapValue(ns[exportName], rec, HOST));
+          }).then(undefined, function () { reject(new HostTypeError('import failed')); });
+        });
+      }
+    };
+    def(SP, 'constructor', ShadowRealm);
+    def(SP, 'evaluate', methods.evaluate);
+    def(SP, 'importValue', methods.importValue);
+    Object.defineProperty(SP, Symbol.toStringTag, { value: 'ShadowRealm', writable: false, enumerable: false, configurable: true });
+    Object.defineProperty(ShadowRealm, 'prototype', { writable: false, enumerable: false, configurable: false });
+    def(globalThis, 'ShadowRealm', ShadowRealm);
+  }
 })();
 "#;
