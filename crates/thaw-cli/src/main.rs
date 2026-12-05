@@ -7,6 +7,7 @@ use thaw_llvm::HirCompiler;
 mod event_emitter_base;
 mod module_graph;
 mod msvc;
+mod rt_dll;
 // thaw-js calls thaw-std symbols that MSVC's linker wants defined even in this (non-program) binary.
 #[cfg(windows)]
 #[path = "../../thaw-js/src/win_link_stubs.rs"]
@@ -953,6 +954,8 @@ fn build_to_output(args: &[String]) -> Result<PathBuf, String> {
             // Backend without instruction-selection optimisation: faster to compile, slower code.
             "--fast-compile" => fast_compile = true,
             "--shared-rt" => shared_rt = true,
+            // Windows: also copy the shared runtime DLL next to the output (a self-contained program).
+            "--bundle" => std::env::set_var("THAW_BUNDLE_RT", "1"),
             // Declare npm bundles instead of loading them at startup; thaw-js loads one on first use.
             "--lazy-packages" => std::env::set_var("THAW_LAZY_PACKAGES", "1"),
             "--rt-variant" => {
