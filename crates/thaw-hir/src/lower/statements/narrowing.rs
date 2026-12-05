@@ -132,6 +132,16 @@ impl Visit for OnlyIndexed<'_> {
             member.visit_children_with(self);
         }
     }
+    // `[...name]` widens the elements (typed arrays whose elements are numbers).
+    fn visit_array_lit(&mut self, array: &swc_ecma_ast::ArrayLit) {
+        for element in array.elems.iter().flatten() {
+            let spread_of_self = element.spread.is_some()
+                && matches!(element.expr.as_ref(), Expr::Ident(id) if id.sym == self.name);
+            if !(self.allow_methods && spread_of_self) {
+                element.visit_with(self);
+            }
+        }
+    }
     // `for (const x of name)` reads the elements natively (typed arrays only).
     fn visit_for_of_stmt(&mut self, statement: &swc_ecma_ast::ForOfStmt) {
         if self.allow_methods
@@ -160,7 +170,7 @@ impl Visit for OnlyIndexed<'_> {
 /// Whether a call's callee is user code: a plain function name, or a method of an object that is not a builtin namespace.
 fn call_is_user_code(call: &swc_ecma_ast::CallExpr) -> bool {
     const BUILTINS: &[&str] = &[
-        "console", "JSON", "Object", "Array", "Buffer", "Math", "Atomics", "Number", "String", "Boolean", "Reflect",
+        "JSON", "Object", "Array", "Buffer", "Math", "Atomics", "Number", "String", "Boolean", "Reflect",
         "Promise", "Symbol", "BigInt", "Date", "Map", "Set", "WeakMap", "WeakSet", "ArrayBuffer", "SharedArrayBuffer",
         "DataView", "Uint8Array", "Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
         "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "process",

@@ -4898,6 +4898,15 @@ impl<'a> FnLowerer<'a> {
                 }
             };
             value = self.lower_storage_call_spread(argument, value)?;
+            // A native typed array printed by `console.*` is shown by the inspector from its element kind.
+            if callee_name.starts_with("console.") && argument.spread.is_none() {
+                if let Ok(HirType::TypedArray(kind)) = self.infer_expr_type_inner(&value) {
+                    value = HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_json_from_typed".into())),
+                        vec![value, HirExpr::Lit(HirLit::F64(kind.code()))],
+                    );
+                }
+            }
             // `f(xs[0])` for a generic `f` with a method-bearing element: the read only looks
             // optional, so `T` must be the element itself.
             if argument.spread.is_none()
