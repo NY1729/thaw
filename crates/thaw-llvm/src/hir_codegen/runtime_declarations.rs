@@ -1535,6 +1535,28 @@ impl<'ctx> HirCompiler<'ctx> {
             i8_ptr.fn_type(&[i8_ptr.into(), f64_type.into(), f64_type.into(), f64_type.into()], false),
             Some(Linkage::External),
         );
+        for (name, params) in [
+            ("thaw_typed_to_array", 2),
+            ("thaw_typed_from_array", 2),
+            ("thaw_typed_subarray", 4),
+            ("thaw_typed_slice", 4),
+        ] {
+            let mut types: Vec<inkwell::types::BasicMetadataTypeEnum> = vec![i8_ptr.into()];
+            for _ in 1..params {
+                types.push(f64_type.into());
+            }
+            self.module.add_function(name, i8_ptr.fn_type(&types, false), Some(Linkage::External));
+        }
+        self.module.add_function(
+            "thaw_typed_store_array",
+            self.context.void_type().fn_type(&[i8_ptr.into(), i8_ptr.into(), f64_type.into(), f64_type.into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
+            "thaw_typed_reorder",
+            self.context.void_type().fn_type(&[i8_ptr.into(), f64_type.into(), f64_type.into()], false),
+            Some(Linkage::External),
+        );
         self.module.add_function(
             "thaw_typed_get",
             f64_type.fn_type(&[i8_ptr.into(), f64_type.into(), f64_type.into()], false),

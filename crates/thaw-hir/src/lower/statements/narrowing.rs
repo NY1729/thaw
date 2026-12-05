@@ -39,6 +39,132 @@ fn collect_return_values<'a>(stmts: &'a [HirStmt], out: &mut Vec<&'a HirExpr>, b
 }
 
 
+struct OnlyIndexed<'a> {
+    name: &'a str,
+    ok: bool,
+    /// The static `Object.prototype.toString` tag is answered for `Uint8Array` only.
+    allow_tag: bool,
+    /// `.byteLength` / `.byteOffset` / `.buffer` reads (typed arrays only).
+    allow_props: bool,
+}
+impl Visit for OnlyIndexed<'_> {
+    fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+        self.ok &= ident.sym != self.name;
+    }
+    // `Object.prototype.toString.call(u)` reads only the static tag, which the native store answers.
+    fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
+        if self.allow_tag && is_object_tag_read_of(call, self.name) {
+            return;
+        }
+        // `name.set(source)`: only an array literal source is native (any other typed value would reach it unconverted).
+        if let Callee::Expr(callee) = &call.callee {
+            if let Expr::Member(member) = callee.as_ref() {
+                if self.allow_props
+                    && matches!(member.obj.as_ref(), Expr::Ident(r) if r.sym == self.name)
+                    && matches!(&member.prop, swc_ecma_ast::MemberProp::Ident(p) if p.sym == "set")
+                    && !call.args.first().is_some_and(|a| a.spread.is_none() && matches!(a.expr.as_ref(), Expr::Array(_)))
+                {
+                    self.ok = false;
+                }
+            }
+        }
+        call.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+        let own = matches!(member.obj.as_ref(), Expr::Ident(id) if id.sym == self.name);
+        let allowed = match &member.prop {
+            swc_ecma_ast::MemberProp::Computed(_) => true,
+            swc_ecma_ast::MemberProp::Ident(prop) => {
+                prop.sym == "length"
+                    || (self.allow_props
+                        && matches!(
+                            prop.sym.as_ref(),
+                            "byteLength" | "byteOffset" | "buffer" | "set" | "forEach" | "reduce"
+                                | "reduceRight" | "some" | "every" | "find" | "findIndex" | "findLast"
+                                | "findLastIndex" | "join" | "at"
+                        ))
+            }
+            _ => false,
+        };
+        if own && allowed {
+            member.prop.visit_with(self);
+        } else {
+            member.visit_children_with(self);
+        }
+    }
+    // `for (const x of name)` reads the elements natively (typed arrays only).
+    fn visit_for_of_stmt(&mut self, statement: &swc_ecma_ast::ForOfStmt) {
+        if self.allow_props
+            && !statement.is_await
+            && matches!(statement.right.as_ref(), Expr::Ident(id) if id.sym == self.name)
+        {
+            statement.left.visit_with(self);
+            statement.body.visit_with(self);
+        } else {
+            statement.visit_children_with(self);
+        }
+    }
+    // `u.length = n` is not an index write.
+    fn visit_assign_expr(&mut self, assign: &swc_ecma_ast::AssignExpr) {
+        if let Some(swc_ecma_ast::SimpleAssignTarget::Member(member)) = assign.left.as_simple() {
+            if matches!(member.obj.as_ref(), Expr::Ident(id) if id.sym == self.name)
+                && !matches!(member.prop, swc_ecma_ast::MemberProp::Computed(_))
+            {
+                self.ok = false;
+            }
+        }
+        assign.visit_children_with(self);
+    }
+}
+
+const SELF_RETURNING_TYPED_METHODS: &[&str] = &["fill", "reverse", "sort", "copyWithin"];
+const PRODUCING_TYPED_METHODS: &[&str] = &["subarray", "slice", "map", "filter", "toSorted", "toReversed", "with"];
+
+/// Whether every use of the native typed array `name` in `stmts` is one the native path implements. A self-returning
+/// mutator (`fill`, `sort`, ...) must be a bare expression statement; a producer (`subarray`, `map`, ...) must initialise
+/// a `const` whose own uses pass the same check (so no typed value reaches code that expects a plain array).
+fn method_of<'e>(name: &str, expr: &'e Expr, methods: &[&str]) -> Option<&'e swc_ecma_ast::CallExpr> {
+    let Expr::Call(call) = expr else { return None };
+    let Callee::Expr(callee) = &call.callee else { return None };
+    let Expr::Member(member) = callee.as_ref() else { return None };
+    let swc_ecma_ast::MemberProp::Ident(prop) = &member.prop else { return None };
+    (matches!(member.obj.as_ref(), Expr::Ident(id) if id.sym == name) && methods.contains(&prop.sym.as_ref())).then_some(call)
+}
+
+fn native_uses_ok(name: &str, stmts: &[Stmt], typed: bool) -> bool {
+    let mut uses = OnlyIndexed { name, ok: true, allow_tag: !typed, allow_props: typed };
+    for (at, statement) in stmts.iter().enumerate() {
+        if typed {
+            if let Stmt::Expr(expression) = statement {
+                if let Some(call) = method_of(name, &expression.expr, SELF_RETURNING_TYPED_METHODS) {
+                    call.args.visit_with(&mut uses);
+                    continue;
+                }
+            }
+            if let Stmt::Decl(Decl::Var(declaration)) = statement {
+                if declaration.kind == VarDeclKind::Const
+                    && declaration.decls.iter().all(|declarator| {
+                        matches!(&declarator.name, Pat::Ident(binding) if binding.type_ann.is_none())
+                            && declarator.init.as_deref().and_then(|init| method_of(name, init, PRODUCING_TYPED_METHODS)).is_some()
+                    })
+                {
+                    for declarator in &declaration.decls {
+                        let Pat::Ident(binding) = &declarator.name else { continue };
+                        let call = declarator.init.as_deref().and_then(|init| method_of(name, init, PRODUCING_TYPED_METHODS));
+                        if let Some(call) = call {
+                            call.args.visit_with(&mut uses);
+                        }
+                        uses.ok &= native_uses_ok(binding.id.sym.as_ref(), &stmts[at + 1..], true);
+                    }
+                    continue;
+                }
+            }
+        }
+        statement.visit_with(&mut uses);
+    }
+    uses.ok
+}
+
 impl<'a> FnLowerer<'a> {
     fn save_narrowings(&self) -> NarrowingSnapshot {
         NarrowingSnapshot {
@@ -746,53 +872,6 @@ impl<'a> FnLowerer<'a> {
     /// when `u` is only ever indexed (`u[i]`, `u[i] = v`) or measured (`u.length`) in `later`;
     /// any other use keeps the live typed array, which supports the full API.
     fn mark_native_uint8array_declarations(&mut self, declaration: &VarDecl, later: &[Stmt]) {
-        use swc_ecma_visit::{Visit, VisitWith};
-        struct OnlyIndexed<'a> {
-            name: &'a str,
-            ok: bool,
-            /// The static `Object.prototype.toString` tag is answered for `Uint8Array` only.
-            allow_tag: bool,
-            /// `.byteLength` / `.byteOffset` / `.buffer` reads (typed arrays only).
-            allow_props: bool,
-        }
-        impl Visit for OnlyIndexed<'_> {
-            fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
-                self.ok &= ident.sym != self.name;
-            }
-            // `Object.prototype.toString.call(u)` reads only the static tag, which the native store answers.
-            fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
-                if self.allow_tag && is_object_tag_read_of(call, self.name) {
-                    return;
-                }
-                call.visit_children_with(self);
-            }
-            fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
-                let own = matches!(member.obj.as_ref(), Expr::Ident(id) if id.sym == self.name);
-                let allowed = match &member.prop {
-                    swc_ecma_ast::MemberProp::Computed(_) => true,
-                    swc_ecma_ast::MemberProp::Ident(prop) => {
-                        prop.sym == "length" || (self.allow_props && matches!(prop.sym.as_ref(), "byteLength" | "byteOffset" | "buffer"))
-                    }
-                    _ => false,
-                };
-                if own && allowed {
-                    member.prop.visit_with(self);
-                } else {
-                    member.visit_children_with(self);
-                }
-            }
-            // `u.length = n` is not an index write.
-            fn visit_assign_expr(&mut self, assign: &swc_ecma_ast::AssignExpr) {
-                if let Some(swc_ecma_ast::SimpleAssignTarget::Member(member)) = assign.left.as_simple() {
-                    if matches!(member.obj.as_ref(), Expr::Ident(id) if id.sym == self.name)
-                        && !matches!(member.prop, swc_ecma_ast::MemberProp::Computed(_))
-                    {
-                        self.ok = false;
-                    }
-                }
-                assign.visit_children_with(self);
-            }
-        }
         if declaration.kind != VarDeclKind::Const {
             return;
         }
@@ -800,6 +879,27 @@ impl<'a> FnLowerer<'a> {
             let (Pat::Ident(binding), Some(init)) = (&declarator.name, declarator.init.as_deref()) else {
                 continue;
             };
+            // `const t = Int32Array.from([..])` / `Int32Array.of(..)`: native when `t` passes the same use check.
+            if let Expr::Call(call) = init {
+                if let (Callee::Expr(callee), false) = (&call.callee, binding.type_ann.is_some()) {
+                    if let Expr::Member(member) = callee.as_ref() {
+                        if let (Expr::Ident(class), swc_ecma_ast::MemberProp::Ident(property)) = (member.obj.as_ref(), &member.prop) {
+                            let literal_source = match property.sym.as_ref() {
+                                "from" => matches!(call.args.as_slice(), [only] if only.spread.is_none() && matches!(only.expr.as_ref(), Expr::Array(_))),
+                                "of" => !call.args.is_empty() && call.args.iter().all(|argument| argument.spread.is_none()),
+                                _ => false,
+                            };
+                            if TypedKind::from_class(&class.sym).is_some()
+                                && literal_source
+                                && native_uses_ok(binding.id.sym.as_ref(), later, true)
+                            {
+                                self.native_u8_args.insert(call.args.as_ptr() as usize);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let Expr::New(construction) = init else { continue };
             let Some(arguments) = construction.args.as_deref() else { continue };
             let typed_class = construction.callee.as_ident().is_some_and(|class| class.sym != "Uint8Array");
@@ -816,11 +916,8 @@ impl<'a> FnLowerer<'a> {
             if typed && binding.type_ann.is_some() {
                 continue;
             }
-            let mut uses = OnlyIndexed { name: binding.id.sym.as_ref(), ok: true, allow_tag: !typed, allow_props: typed };
-            for statement in later {
-                statement.visit_with(&mut uses);
-            }
-            if uses.ok {
+            let ok = native_uses_ok(binding.id.sym.as_ref(), later, typed);
+            if ok {
                 self.native_u8_args.insert(arguments.as_ptr() as usize);
             }
         }

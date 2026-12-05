@@ -43,7 +43,7 @@ fn note_bytes_name(name: &str, ty: &HirType) {
 fn typed_kind_of(expr: &HirExpr) -> Option<TypedKind> {
     match expr {
         HirExpr::Var(name) => TYPED_NAMES.with(|names| names.borrow().get(name).copied()),
-        HirExpr::Call(callee, args) if matches!(callee.as_ref(), HirExpr::Var(name) if name == "__thaw_typed_alloc" || name == "__thaw_typed_view") => {
+        HirExpr::Call(callee, args) if matches!(callee.as_ref(), HirExpr::Var(name) if matches!(name.as_str(), "__thaw_typed_alloc" | "__thaw_typed_view" | "__thaw_typed_from_array" | "__thaw_typed_subarray" | "__thaw_typed_slice")) => {
             match args.get(1) {
                 Some(HirExpr::Lit(HirLit::F64(code))) => TypedKind::from_code(*code),
                 _ => None,
@@ -82,6 +82,7 @@ fn is_bytes_expr(expr: &HirExpr) -> bool {
                         | "__thaw_bytes_subarray" | "__thaw_bytes_clone" | "__thaw_bytes_as_u8"
                         | "__thaw_bytes_narrow_list" | "__thaw_bytes_buffer"
                         | "__thaw_bytes_from_buffer_like" | "__thaw_typed_alloc" | "__thaw_typed_view"
+                        | "__thaw_typed_from_array" | "__thaw_typed_subarray" | "__thaw_typed_slice"
                 ) || BYTES_FUNCTIONS.with(|names| names.borrow().contains(name))
             }
             HirExpr::Lambda(_, _, ret, _) => ret.is_bytes(),

@@ -1426,6 +1426,35 @@ pub unsafe extern "C" fn thaw_typed_view(source: *const u8, byte_offset: f64, le
     created
 }
 
+/// Reads the element at `at` as a number.
+unsafe fn typed_read(at: *const u8, kind: u8) -> f64 {
+    unsafe {
+        match kind {
+            1 => f64::from(at.cast::<i8>().read_unaligned()),
+            2 => f64::from(at.read_unaligned()),
+            3 => f64::from(at.cast::<i16>().read_unaligned()),
+            4 => f64::from(at.cast::<u16>().read_unaligned()),
+            5 => f64::from(at.cast::<i32>().read_unaligned()),
+            _ => f64::from(at.cast::<u32>().read_unaligned()),
+        }
+    }
+}
+
+/// Writes `value` at `at` converting like the spec's `ToInt8/ToUint8Clamp/...` (modulo wrap, clamp for kind 2).
+unsafe fn typed_write(at: *mut u8, kind: u8, value: f64) {
+    // Every integer kind but Uint8Clamped is the value truncated and wrapped modulo 2^32, then narrowed.
+    let wrapped = if value.is_finite() { value.trunc().rem_euclid(4294967296.0) as u32 } else { 0 };
+    unsafe {
+        match kind {
+            1 => at.cast::<i8>().write_unaligned(wrapped as i8),
+            2 => at.write_unaligned(if value.is_nan() { 0 } else { value.clamp(0.0, 255.0).round_ties_even() as u8 }),
+            3 => at.cast::<i16>().write_unaligned(wrapped as i16),
+            4 => at.cast::<u16>().write_unaligned(wrapped as u16),
+            _ => at.cast::<u32>().write_unaligned(wrapped),
+        }
+    }
+}
+
 #[no_mangle]
 /// `typed[i]`: the element as a number, or NaN (the `undefined` sentinel) for an out-of-range or non-integer index.
 ///
@@ -1439,22 +1468,11 @@ pub unsafe extern "C" fn thaw_typed_get(buffer: *const u8, index: f64, kind: f64
     if !(index >= 0.0 && index.fract() == 0.0 && index < view.len as f64) {
         return f64::NAN;
     }
-    let at = unsafe { view.base.add(index as usize * width) };
-    unsafe {
-        match kind as u8 {
-            1 => f64::from(at.cast::<i8>().read_unaligned()),
-            2 => f64::from(at.read_unaligned()),
-            3 => f64::from(at.cast::<i16>().read_unaligned()),
-            4 => f64::from(at.cast::<u16>().read_unaligned()),
-            5 => f64::from(at.cast::<i32>().read_unaligned()),
-            _ => f64::from(at.cast::<u32>().read_unaligned()),
-        }
-    }
+    unsafe { typed_read(view.base.add(index as usize * width), kind as u8) }
 }
 
 #[no_mangle]
-/// `typed[i] = v`: converts like the spec's `ToInt8/ToUint8Clamp/...` (modulo wrap, clamp for `Uint8ClampedArray`);
-/// an out-of-range or non-integer index is ignored. Returns `v`.
+/// `typed[i] = v`; an out-of-range or non-integer index is ignored. Returns `v`.
 ///
 /// # Safety
 ///
@@ -1466,19 +1484,134 @@ pub unsafe extern "C" fn thaw_typed_set(buffer: *mut u8, index: f64, value: f64,
     if !(index >= 0.0 && index.fract() == 0.0 && index < view.len as f64) {
         return value;
     }
-    let at = unsafe { view.base.add(index as usize * width) };
-    // Every integer kind but Uint8Clamped is the value truncated and wrapped modulo 2^32, then narrowed.
-    let wrapped = if value.is_finite() { value.trunc().rem_euclid(4294967296.0) as u32 } else { 0 };
-    unsafe {
-        match kind as u8 {
-            1 => at.cast::<i8>().write_unaligned(wrapped as i8),
-            2 => at.write_unaligned(if value.is_nan() { 0 } else { value.clamp(0.0, 255.0).round_ties_even() as u8 }),
-            3 => at.cast::<i16>().write_unaligned(wrapped as i16),
-            4 => at.cast::<u16>().write_unaligned(wrapped as u16),
-            _ => at.cast::<u32>().write_unaligned(wrapped),
-        }
-    }
+    unsafe { typed_write(view.base.add(index as usize * width), kind as u8, value) };
     value
+}
+
+#[no_mangle]
+/// Widens a typed array into a fresh `[len][f64 slot...]` array (a copy).
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record.
+pub unsafe extern "C" fn thaw_typed_to_array(buffer: *const u8, kind: f64) -> *mut u8 {
+    let (Some(view), Some(width)) = (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind)) else {
+        return std::ptr::null_mut();
+    };
+    let output = thaw_arena::thaw_arena_alloc(8 + view.len * 8, 8);
+    if output.is_null() {
+        return output;
+    }
+    unsafe { output.cast::<u64>().write(view.len as u64) };
+    for index in 0..view.len {
+        let value = unsafe { typed_read(view.base.add(index * width), kind as u8) };
+        unsafe { output.add(8 + index * 8).cast::<f64>().write_unaligned(value) };
+    }
+    output
+}
+
+#[no_mangle]
+/// Narrows the first `min(len, array.len)` slots of an `f64` array back into a typed array, in place, from `offset`.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record, `array` an `f64`-slot array buffer.
+pub unsafe extern "C" fn thaw_typed_store_array(buffer: *mut u8, array: *const u8, offset: f64, kind: f64) {
+    let (Some(view), Some(width), Some(length)) =
+        (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind), unsafe { native_array_length(array) })
+    else {
+        return;
+    };
+    let offset = if offset.is_finite() && offset > 0.0 { offset as usize } else { 0 };
+    for index in 0..length.min(view.len.saturating_sub(offset)) {
+        let slot = unsafe { array.add(8 + index * 8).cast::<f64>().read_unaligned() };
+        unsafe { typed_write(view.base.add((offset + index) * width), kind as u8, slot) };
+    }
+}
+
+#[no_mangle]
+/// A new typed array holding the elements of an `f64` array, converted.
+///
+/// # Safety
+///
+/// `array` must be an `f64`-slot array buffer.
+pub unsafe extern "C" fn thaw_typed_from_array(array: *const u8, kind: f64) -> *mut u8 {
+    let Some(length) = (unsafe { native_array_length(array) }) else {
+        return std::ptr::null_mut();
+    };
+    let output = thaw_typed_alloc(length as f64, kind);
+    unsafe { thaw_typed_store_array(output, array, 0.0, kind) };
+    output
+}
+
+/// Resolves a relative `start`/`end` pair (negative counts from the end) against `len`, like `subarray`.
+fn typed_range(len: usize, start: f64, end: f64) -> (usize, usize) {
+    let resolve = |value: f64| -> usize {
+        let value = if value.is_nan() { 0.0 } else { value.trunc() };
+        if value < 0.0 { (len as f64 + value).max(0.0) as usize } else { value.min(len as f64) as usize }
+    };
+    let start = resolve(start);
+    let end = resolve(end);
+    (start, end.max(start))
+}
+
+#[no_mangle]
+/// `typed.subarray(start, end)`: a view sharing the memory.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record.
+pub unsafe extern "C" fn thaw_typed_subarray(buffer: *const u8, start: f64, end: f64, kind: f64) -> *mut u8 {
+    let (Some(view), Some(width)) = (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind)) else {
+        return std::ptr::null_mut();
+    };
+    let (from, to) = typed_range(view.len, start, end);
+    let created = unsafe { new_byte_view(buffer, from * width, (to - from) * width) };
+    if let Some(made) = unsafe { created.cast::<ByteView>().as_mut() } {
+        made.len = to - from;
+        made.fixed_len = to - from;
+    }
+    created
+}
+
+#[no_mangle]
+/// `typed.slice(start, end)`: a copy.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record.
+pub unsafe extern "C" fn thaw_typed_slice(buffer: *const u8, start: f64, end: f64, kind: f64) -> *mut u8 {
+    let (Some(view), Some(width)) = (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind)) else {
+        return std::ptr::null_mut();
+    };
+    let (from, to) = typed_range(view.len, start, end);
+    let output = thaw_typed_alloc((to - from) as f64, kind);
+    if let Some(target) = unsafe { coerce_view(output).as_ref() } {
+        unsafe { std::ptr::copy_nonoverlapping(view.base.add(from * width), target.base, (to - from) * width) };
+    }
+    output
+}
+
+#[no_mangle]
+/// In-place `reverse()` (order 0) or numeric `sort()` (order 1) of a typed array.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record.
+pub unsafe extern "C" fn thaw_typed_reorder(buffer: *mut u8, order: f64, kind: f64) {
+    let (Some(view), Some(width)) = (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind)) else {
+        return;
+    };
+    let mut values: Vec<f64> =
+        (0..view.len).map(|index| unsafe { typed_read(view.base.add(index * width), kind as u8) }).collect();
+    if order == 0.0 {
+        values.reverse();
+    } else {
+        values.sort_by(f64::total_cmp);
+    }
+    for (index, value) in values.into_iter().enumerate() {
+        unsafe { typed_write(view.base.add(index * width), kind as u8, value) };
+    }
 }
 
 #[no_mangle]

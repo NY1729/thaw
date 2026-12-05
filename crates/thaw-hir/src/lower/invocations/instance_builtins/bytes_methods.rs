@@ -396,6 +396,78 @@ impl<'a> FnLowerer<'a> {
         ))
     }
 
+    /// `new Int32Array(buffer, offset, length)` with the spec's RangeError checks (alignment, bounds), then the view.
+    #[inline(never)]
+    fn typed_view_with_checks(
+        &mut self,
+        class: &str,
+        source: HirExpr,
+        offset: HirExpr,
+        length: HirExpr,
+        bindings: &mut Vec<LoweredBinding>,
+    ) -> Result<HirExpr, String> {
+        let kind = TypedKind::from_class(class).ok_or("not a typed array class")?;
+        let width = kind.width() as f64;
+        let number = |value: f64| HirExpr::Lit(HirLit::F64(value));
+        let text = |value: &str| HirExpr::Lit(HirLit::Str(value.to_string()));
+        let to_text = |value: &HirExpr| {
+            HirExpr::Call(Box::new(HirExpr::Var("__thaw_number_to_string".into())), vec![value.clone()])
+        };
+        let compare = |op: BinOp, left: HirExpr, right: HirExpr| HirExpr::BinOp(op, Box::new(left), Box::new(right));
+        let branch = |cond: HirExpr, then: HirExpr, other: HirExpr| {
+            HirExpr::Conditional(Box::new(cond), Box::new(then), Box::new(other), HirType::F64)
+        };
+        let offset = self.bind_bytes_number("__thaw_view_offset", offset, bindings);
+        let length = self.bind_bytes_number("__thaw_view_length", length, bindings);
+        let source = self.bind_native_bytes_receiver(source, bindings);
+        let total = HirExpr::ArrayLen(Box::new(source.clone()));
+        let misaligned = Self::bytes_range_throw(
+            vec![text(&format!("start offset of {class} should be a multiple of {width}"))],
+            "",
+        );
+        let start_error = Self::bytes_range_throw(
+            vec![text("Start offset "), to_text(&offset), text(" is outside the bounds of the buffer")],
+            "",
+        );
+        let ragged = Self::bytes_range_throw(
+            vec![text(&format!("byte length of {class} should be a multiple of {width}"))],
+            "",
+        );
+        let length_error = Self::bytes_range_throw(vec![text("Invalid typed array length: "), to_text(&length)], "");
+        // `length` is NaN when omitted (NaN !== NaN).
+        let length_given = compare(BinOp::EqEqEq, length.clone(), length.clone());
+        let bounds = HirExpr::Conditional(
+            Box::new(length_given),
+            Box::new(branch(
+                compare(
+                    BinOp::Gt,
+                    compare(BinOp::Add, offset.clone(), compare(BinOp::Mul, length.clone(), number(width))),
+                    total.clone(),
+                ),
+                length_error,
+                number(0.0),
+            )),
+            Box::new(branch(
+                compare(BinOp::EqEqEq, compare(BinOp::Mod, total.clone(), number(width)), number(0.0)),
+                branch(compare(BinOp::Gt, offset.clone(), total), start_error, number(0.0)),
+                ragged,
+            )),
+            HirType::F64,
+        );
+        let check = branch(
+            compare(BinOp::EqEqEq, compare(BinOp::Mod, offset.clone(), number(width)), number(0.0)),
+            bounds,
+            misaligned,
+        );
+        Ok(HirExpr::EvalThen(
+            Box::new(check),
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_typed_view".into())),
+                vec![source, number(kind.code()), offset, length],
+            )),
+        ))
+    }
+
     /// A `Buffer` operand of `+` as its UTF-8 text; any other operand unchanged.
     #[inline(never)]
     fn bytes_operand_as_text(&self, value: HirExpr) -> Result<HirExpr, String> {
@@ -412,10 +484,13 @@ impl<'a> FnLowerer<'a> {
     /// `value` as an `f64`-slot array: a `Buffer` is widened (copied), any other
     /// array passes through.
     fn bytes_to_f64_array(&self, value: HirExpr) -> Result<HirExpr, String> {
-        Ok(if self.infer_expr_type_inner(&value)?.is_bytes() {
-            HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_to_array".into())), vec![value])
-        } else {
-            value
+        Ok(match self.infer_expr_type_inner(&value)? {
+            HirType::TypedArray(kind) => HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_typed_to_array".into())),
+                vec![value, HirExpr::Lit(HirLit::F64(kind.code()))],
+            ),
+            ty if ty.is_bytes() => HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_to_array".into())), vec![value]),
+            _ => value,
         })
     }
 
@@ -461,7 +536,7 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
             }
-            other => self.peek_type_without_lowering(other) == Some(HirType::Bytes),
+            other => self.peek_type_without_lowering(other).is_some_and(|ty| ty.is_bytes()),
         }
     }
 
@@ -489,7 +564,11 @@ impl<'a> FnLowerer<'a> {
         if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
             return Ok(None);
         }
-        if name == "fill" {
+        let typed_kind = match self.infer_expr_type_inner(&receiver)? {
+            HirType::TypedArray(kind) => Some(kind),
+            _ => None,
+        };
+        if name == "fill" && typed_kind.is_none() {
             return Ok(Some(self.lower_native_bytes_fill(receiver, call)?));
         }
         // `reverse()` and a comparator-less `sort()` (numeric on a typed array) run in place.
@@ -497,13 +576,17 @@ impl<'a> FnLowerer<'a> {
             let mut bindings = Vec::new();
             let receiver = self.bind_native_bytes_receiver(receiver, &mut bindings);
             let order = if name == "reverse" { 0.0 } else { 1.0 };
-            let result = HirExpr::Block(vec![
-                HirStmt::Expr(HirExpr::Call(
+            let reorder = match typed_kind {
+                Some(kind) => HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_typed_reorder".into())),
+                    vec![receiver.clone(), HirExpr::Lit(HirLit::F64(order)), HirExpr::Lit(HirLit::F64(kind.code()))],
+                ),
+                None => HirExpr::Call(
                     Box::new(HirExpr::Var("__thaw_bytes_reorder".into())),
                     vec![receiver.clone(), HirExpr::Lit(HirLit::F64(order))],
-                )),
-                HirStmt::Return(Some(receiver)),
-            ]);
+                ),
+            };
+            let result = HirExpr::Block(vec![HirStmt::Expr(reorder), HirStmt::Return(Some(receiver))]);
             return Ok(Some(self.wrap_call_argument_bindings(result, &bindings)?));
         }
         let id = self.next_binding;
@@ -513,7 +596,8 @@ impl<'a> FnLowerer<'a> {
             format!("__thaw_bytes_generic_array_{id}"),
         );
         let array_type = HirType::Array(Box::new(HirType::F64));
-        self.scope.insert(bytes_name.clone(), HirType::Bytes);
+        let receiver_type = typed_kind.map_or(HirType::Bytes, HirType::TypedArray);
+        self.scope.insert(bytes_name.clone(), receiver_type.clone());
         self.scope.insert(array_name.clone(), array_type.clone());
         let mut synthetic_member = member.clone();
         *synthetic_member.obj = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
@@ -523,12 +607,19 @@ impl<'a> FnLowerer<'a> {
         let mut synthetic_call = call.clone();
         synthetic_call.callee = Callee::Expr(Box::new(Expr::Member(synthetic_member.clone())));
         let result = self.lower_native_instance_builtin(&synthetic_member, property, &synthetic_call)?;
-        let widened = HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_bytes_to_array".into())),
-            vec![HirExpr::Var(bytes_name.clone())],
-        );
+        let kind_literal = |kind: TypedKind| HirExpr::Lit(HirLit::F64(kind.code()));
+        let widened = match typed_kind {
+            Some(kind) => HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_typed_to_array".into())),
+                vec![HirExpr::Var(bytes_name.clone()), kind_literal(kind)],
+            ),
+            None => HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_bytes_to_array".into())),
+                vec![HirExpr::Var(bytes_name.clone())],
+            ),
+        };
         let bindings = [
-            (bytes_name.clone(), HirType::Bytes, receiver),
+            (bytes_name.clone(), receiver_type.clone(), receiver),
             (array_name.clone(), array_type, widened),
         ];
         // `map` / `filter` / `toSorted` / `toReversed` / `with` give a buffer back, with the
@@ -536,17 +627,35 @@ impl<'a> FnLowerer<'a> {
         let result = if matches!(name, "map" | "filter" | "toSorted" | "toReversed" | "with")
             && self.infer_expr_type(&result)? == HirType::Array(Box::new(HirType::F64))
         {
-            HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_from_array".into())), vec![result])
+            match typed_kind {
+                Some(kind) => HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_typed_from_array".into())),
+                    vec![result, kind_literal(kind)],
+                ),
+                None => HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_from_array".into())), vec![result]),
+            }
         } else {
             result
         };
         let result = if matches!(name, "fill" | "reverse" | "sort" | "copyWithin") {
-            HirExpr::Block(vec![
-                HirStmt::Expr(result),
-                HirStmt::Expr(HirExpr::Call(
+            let store = match typed_kind {
+                Some(kind) => HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_typed_store_array".into())),
+                    vec![
+                        HirExpr::Var(bytes_name.clone()),
+                        HirExpr::Var(array_name),
+                        HirExpr::Lit(HirLit::F64(0.0)),
+                        kind_literal(kind),
+                    ],
+                ),
+                None => HirExpr::Call(
                     Box::new(HirExpr::Var("__thaw_bytes_store_array".into())),
                     vec![HirExpr::Var(bytes_name.clone()), HirExpr::Var(array_name)],
-                )),
+                ),
+            };
+            HirExpr::Block(vec![
+                HirStmt::Expr(result),
+                HirStmt::Expr(store),
                 HirStmt::Return(Some(HirExpr::Var(bytes_name))),
             ])
         } else {
@@ -1111,22 +1220,18 @@ impl<'a> FnLowerer<'a> {
                 if !matches!(self.infer_expr_type_inner(&source)?, HirType::Bytes) {
                     return Ok(None);
                 }
-                let kind = TypedKind::from_class(class).unwrap_or(TypedKind::I8);
-                let mut operand = |index: usize, this: &mut Self| -> Result<HirExpr, String> {
+                let operand = |index: usize, this: &mut Self| -> Result<HirExpr, String> {
                     match args.get(index) {
                         Some(argument) => {
                             let value = this.lower_expr(&argument.expr)?;
                             this.coerce_primitive_to_number(value)
                         }
-                        None => Ok(HirExpr::Lit(HirLit::F64(f64::NAN))),
+                        None => Ok(HirExpr::Lit(HirLit::F64(if index == 1 { 0.0 } else { f64::NAN }))),
                     }
                 };
                 let offset = operand(1, self)?;
                 let length = operand(2, self)?;
-                HirExpr::Call(
-                    Box::new(HirExpr::Var("__thaw_typed_view".into())),
-                    vec![source, number(kind.code()), offset, length],
-                )
+                self.typed_view_with_checks(class, source, offset, length, &mut bindings)?
             }
             (_, 1)
                 if (class == "Uint8Array" || TypedKind::from_class(class).is_some())
@@ -1161,14 +1266,13 @@ impl<'a> FnLowerer<'a> {
                             None => as_u8(alloc(size)),
                         }
                     }
-                    HirType::Bytes if TypedKind::from_class(class).is_some() => {
-                        let nan = HirExpr::Lit(HirLit::F64(f64::NAN));
-                        let kind = TypedKind::from_class(class).unwrap_or(TypedKind::I8);
-                        HirExpr::Call(
-                            Box::new(HirExpr::Var("__thaw_typed_view".into())),
-                            vec![value, number(kind.code()), nan.clone(), nan],
-                        )
-                    }
+                    HirType::Bytes if TypedKind::from_class(class).is_some() => self.typed_view_with_checks(
+                        class,
+                        value,
+                        HirExpr::Lit(HirLit::F64(0.0)),
+                        HirExpr::Lit(HirLit::F64(f64::NAN)),
+                        &mut bindings,
+                    )?,
                     _ => return Ok(None),
                 }
             }
@@ -1587,6 +1691,10 @@ impl<'a> FnLowerer<'a> {
     ) -> Result<HirExpr, String> {
         let (arguments, mut bindings) =
             self.lower_native_spread_values(&call.args, "Uint8Array.set")?;
+        let typed_kind = match self.infer_expr_type_inner(&receiver)? {
+            HirType::TypedArray(kind) => Some(kind),
+            _ => None,
+        };
         let receiver = self.bind_native_bytes_receiver(receiver, &mut bindings);
         let (source, offset) = match arguments.as_slice() {
             [source] => (source.clone(), HirExpr::Lit(HirLit::F64(0.0))),
@@ -1623,7 +1731,42 @@ impl<'a> FnLowerer<'a> {
             }
             _ => source,
         };
-        let source = self.as_bytes_value(source)?;
+        // A typed receiver converts every source element (a plain array, bytes or another typed array). Argument
+        // lowering may have bound the source to a temporary: convert the bound expression in place.
+        let source = if typed_kind.is_some() {
+            let slot = match &source {
+                HirExpr::Var(name) => bindings.iter().position(|(bound, _, _)| bound == name),
+                _ => None,
+            };
+            let raw = match slot {
+                Some(at) => bindings[at].2.clone(),
+                None => source.clone(),
+            };
+            let converted = match self.infer_expr_type_inner(&raw)? {
+                HirType::TypedArray(source_kind) => Some(HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_typed_to_array".into())),
+                    vec![raw, HirExpr::Lit(HirLit::F64(source_kind.code()))],
+                )),
+                ty if ty.is_bytes() => {
+                    Some(HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_to_array".into())), vec![raw]))
+                }
+                // Elements that may be `undefined` (`[a[0], a[1]]` reads) have a wider slot: narrow them to numbers.
+                HirType::Array(element) if *element != HirType::F64 => {
+                    Some(self.coerce_to_declared(&HirType::Array(Box::new(HirType::F64)), raw)?)
+                }
+                _ => None,
+            };
+            match (converted, slot) {
+                (Some(converted), Some(at)) => {
+                    bindings[at].2 = converted;
+                    source
+                }
+                (Some(converted), None) => converted,
+                (None, _) => source,
+            }
+        } else {
+            self.as_bytes_value(source)?
+        };
         // Source and offset are read twice (range check, then copy): bind both once.
         let source_type = self.infer_expr_type(&source)?;
         let source_name = format!("__thaw_bytes_set_source_{}", self.next_binding);
@@ -1670,16 +1813,22 @@ impl<'a> FnLowerer<'a> {
             Box::new(HirExpr::Lit(HirLit::F64(0.0))),
             HirType::F64,
         );
-        let copy = HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_bytes_copy".to_string())),
-            vec![
-                source,
-                receiver,
-                offset,
-                HirExpr::Lit(HirLit::F64(0.0)),
-                HirExpr::Lit(HirLit::F64(-1.0)),
-            ],
-        );
+        let copy = match typed_kind {
+            Some(kind) => HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_typed_store_array".to_string())),
+                vec![receiver, source, offset, HirExpr::Lit(HirLit::F64(kind.code()))],
+            ),
+            None => HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_bytes_copy".to_string())),
+                vec![
+                    source,
+                    receiver,
+                    offset,
+                    HirExpr::Lit(HirLit::F64(0.0)),
+                    HirExpr::Lit(HirLit::F64(-1.0)),
+                ],
+            ),
+        };
         // `Uint8Array.prototype.set` mutates the receiver but returns undefined.
         // Keep `__thaw_bytes_copy`'s numeric result for Buffer.copy callers.
         let result = HirExpr::EvalThen(

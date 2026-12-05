@@ -115,6 +115,12 @@ impl<'ctx> HirCompiler<'ctx> {
                 | "__thaw_bytes_alloc"
                 | "__thaw_typed_alloc"
                 | "__thaw_typed_view"
+                | "__thaw_typed_to_array"
+                | "__thaw_typed_store_array"
+                | "__thaw_typed_from_array"
+                | "__thaw_typed_subarray"
+                | "__thaw_typed_slice"
+                | "__thaw_typed_reorder"
                 | "__thaw_typed_get"
                 | "__thaw_typed_set"
                 | "__thaw_arraybuffer_alloc"
@@ -308,6 +314,171 @@ impl<'ctx> HirCompiler<'ctx> {
                 .build_in_bounds_gep(self.context.i8_type(), base, &[index], "bytes_slot")
                 .map_err(|error| error.to_string())
         }
+    }
+
+    /// The element integer type of a typed array kind code (`TypedKind` in thaw-hir).
+    fn typed_element_type(&self, kind: u8) -> inkwell::types::IntType<'ctx> {
+        match kind {
+            1 | 2 => self.context.i8_type(),
+            3 | 4 => self.context.i16_type(),
+            _ => self.context.i32_type(),
+        }
+    }
+
+    fn compile_typed_base(&mut self, record: PointerValue<'ctx>) -> Result<PointerValue<'ctx>, String> {
+        let base_slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(
+                    self.context.i8_type(),
+                    record,
+                    &[self.context.i64_type().const_int(16, false)],
+                    "typed_base_slot",
+                )
+                .map_err(|error| error.to_string())?
+        };
+        Ok(self
+            .builder
+            .build_load(self.context.ptr_type(AddressSpace::default()), base_slot, "typed_base")
+            .map_err(|error| error.to_string())?
+            .into_pointer_value())
+    }
+
+    /// `typed[i]` inline: bounds and integer-index checks, then a load and an int-to-float conversion; NaN
+    /// (the `undefined` sentinel) otherwise.
+    fn compile_typed_inline_get(
+        &mut self,
+        record: PointerValue<'ctx>,
+        index: inkwell::values::FloatValue<'ctx>,
+        kind: u8,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let f64_type = self.context.f64_type();
+        let element = self.typed_element_type(kind);
+        let in_range = self.compile_bytes_index_in_range(record, index)?;
+        let function = self.current_function();
+        let read = self.context.append_basic_block(function, "typed_get_read");
+        let done = self.context.append_basic_block(function, "typed_get_done");
+        let start = self.builder.get_insert_block().ok_or("no insert block")?;
+        self.builder.build_conditional_branch(in_range, read, done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(read);
+        let slot_index = self
+            .builder
+            .build_float_to_unsigned_int(index, self.context.i64_type(), "typed_index")
+            .map_err(|error| error.to_string())?;
+        let base = self.compile_typed_base(record)?;
+        let slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(element, base, &[slot_index], "typed_slot")
+                .map_err(|error| error.to_string())?
+        };
+        let raw = self.builder.build_load(element, slot, "typed_raw").map_err(|error| error.to_string())?.into_int_value();
+        let signed = matches!(kind, 1 | 3 | 5);
+        let value = if signed {
+            self.builder.build_signed_int_to_float(raw, f64_type, "typed_f64")
+        } else {
+            self.builder.build_unsigned_int_to_float(raw, f64_type, "typed_f64")
+        }
+        .map_err(|error| error.to_string())?;
+        let back = self
+            .builder
+            .build_unsigned_int_to_float(slot_index, f64_type, "typed_index_back")
+            .map_err(|error| error.to_string())?;
+        let whole = self
+            .builder
+            .build_float_compare(inkwell::FloatPredicate::OEQ, back, index, "typed_index_whole")
+            .map_err(|error| error.to_string())?;
+        let selected = self
+            .builder
+            .build_select(whole, value, f64_type.const_float(f64::NAN), "typed_get_value")
+            .map_err(|error| error.to_string())?
+            .into_float_value();
+        let read_end = self.builder.get_insert_block().ok_or("no insert block")?;
+        self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(f64_type, "typed_get_result").map_err(|error| error.to_string())?;
+        phi.add_incoming(&[(&selected, read_end), (&f64_type.const_float(f64::NAN), start)]);
+        Ok(phi.as_basic_value())
+    }
+
+    /// `typed[i] = v` inline for the wrapping kinds when the value fits an `i64`; the runtime handles the rest
+    /// (clamping, huge values, NaN, out-of-range and fractional indices).
+    fn compile_typed_inline_set(
+        &mut self,
+        record: PointerValue<'ctx>,
+        index: inkwell::values::FloatValue<'ctx>,
+        value: inkwell::values::FloatValue<'ctx>,
+        kind: u8,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let f64_type = self.context.f64_type();
+        let slow_only = kind == 2;
+        let runtime_call = |this: &mut Self| -> Result<(), String> {
+            this.builder
+                .build_call(
+                    this.module.get_function("thaw_typed_set").unwrap(),
+                    &[record.into(), index.into(), value.into(), f64_type.const_float(f64::from(kind)).into()],
+                    "typed_set_slow",
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        };
+        if slow_only {
+            runtime_call(self)?;
+            return Ok(value.into());
+        }
+        let element = self.typed_element_type(kind);
+        let function = self.current_function();
+        let in_range = self.compile_bytes_index_in_range(record, index)?;
+        let check = self.context.append_basic_block(function, "typed_set_check");
+        let fast = self.context.append_basic_block(function, "typed_set_fast");
+        let slow = self.context.append_basic_block(function, "typed_set_slow");
+        let done = self.context.append_basic_block(function, "typed_set_done");
+        self.builder.build_conditional_branch(in_range, check, done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(check);
+        let slot_index = self
+            .builder
+            .build_float_to_unsigned_int(index, self.context.i64_type(), "typed_index")
+            .map_err(|error| error.to_string())?;
+        let back = self
+            .builder
+            .build_unsigned_int_to_float(slot_index, f64_type, "typed_index_back")
+            .map_err(|error| error.to_string())?;
+        let whole = self
+            .builder
+            .build_float_compare(inkwell::FloatPredicate::OEQ, back, index, "typed_index_whole")
+            .map_err(|error| error.to_string())?;
+        let above = self
+            .builder
+            .build_float_compare(inkwell::FloatPredicate::OGT, value, f64_type.const_float(-9.2e18), "typed_value_above")
+            .map_err(|error| error.to_string())?;
+        let below = self
+            .builder
+            .build_float_compare(inkwell::FloatPredicate::OLT, value, f64_type.const_float(9.2e18), "typed_value_below")
+            .map_err(|error| error.to_string())?;
+        let small = self.builder.build_and(above, below, "typed_value_small").map_err(|error| error.to_string())?;
+        let simple = self.builder.build_and(small, whole, "typed_set_simple").map_err(|error| error.to_string())?;
+        self.builder.build_conditional_branch(simple, fast, slow).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(fast);
+        let wide = self
+            .builder
+            .build_float_to_signed_int(value, self.context.i64_type(), "typed_wide")
+            .map_err(|error| error.to_string())?;
+        let narrow = if element.get_bit_width() < 64 {
+            self.builder.build_int_truncate(wide, element, "typed_narrow").map_err(|error| error.to_string())?
+        } else {
+            wide
+        };
+        let base = self.compile_typed_base(record)?;
+        let slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(element, base, &[slot_index], "typed_slot")
+                .map_err(|error| error.to_string())?
+        };
+        self.builder.build_store(slot, narrow).map_err(|error| error.to_string())?;
+        self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(slow);
+        runtime_call(self)?;
+        self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(done);
+        Ok(value.into())
     }
 
     fn compile_array_call(
@@ -894,6 +1065,101 @@ impl<'ctx> HirCompiler<'ctx> {
                     .basic();
                 return Ok(result.unwrap_or_else(|| self.context.f64_type().const_zero().into()));
             }
+            "__thaw_typed_get" | "__thaw_typed_set" => {
+                let record = self.compile_bytes_record(&args[0])?;
+                let literal_kind = match args.last() {
+                    Some(HirExpr::Lit(HirLit::F64(code))) if (1.0..=6.0).contains(code) => Some(*code as u8),
+                    _ => None,
+                };
+                if let Some(kind) = literal_kind {
+                    let index = self.compile_expr(&args[1])?.into_float_value();
+                    if name == "__thaw_typed_get" {
+                        return self.compile_typed_inline_get(record, index, kind);
+                    }
+                    let value = self.compile_expr(&args[2])?.into_float_value();
+                    return self.compile_typed_inline_set(record, index, value, kind);
+                }
+                let mut call_args = vec![record.into()];
+                for argument in &args[1..] {
+                    call_args.push(self.compile_expr(argument)?.into());
+                }
+                let runtime = if name == "__thaw_typed_get" { "thaw_typed_get" } else { "thaw_typed_set" };
+                return self
+                    .builder
+                    .build_call(self.module.get_function(runtime).unwrap(), &call_args, "typed_access")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| format!("`{name}` returned no value"));
+            }
+            "__thaw_typed_to_array" | "__thaw_typed_from_array" | "__thaw_typed_subarray" | "__thaw_typed_slice" => {
+                let (runtime, expected) = match name {
+                    "__thaw_typed_to_array" => ("thaw_typed_to_array", 2),
+                    "__thaw_typed_from_array" => ("thaw_typed_from_array", 2),
+                    "__thaw_typed_subarray" => ("thaw_typed_subarray", 4),
+                    _ => ("thaw_typed_slice", 4),
+                };
+                if args.len() != expected {
+                    return Err(format!("`{name}` expects {expected} operands"));
+                }
+                let first = if name == "__thaw_typed_from_array" {
+                    let array = self.compile_expr(&args[0])?.into_pointer_value();
+                    self.compile_array_data(array)?
+                } else {
+                    self.compile_bytes_record(&args[0])?
+                };
+                let kind = self.compile_expr(&args[1])?;
+                let call_args: Vec<inkwell::values::BasicMetadataValueEnum> = if expected == 2 {
+                    vec![first.into(), kind.into()]
+                } else {
+                    let start = self.compile_expr(&args[2])?;
+                    let end = self.compile_expr(&args[3])?;
+                    vec![first.into(), start.into(), end.into(), kind.into()]
+                };
+                let result = self
+                    .builder
+                    .build_call(self.module.get_function(runtime).unwrap(), &call_args, "typed_convert")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| format!("`{name}` returned no value"))?
+                    .into_pointer_value();
+                return Ok(self.compile_array_wrap(result)?.into());
+            }
+            "__thaw_typed_store_array" => {
+                let [receiver, array, offset, kind] = args else {
+                    return Err("`__thaw_typed_store_array` expects a receiver, an array, an offset and a kind".into());
+                };
+                let record = self.compile_bytes_record(receiver)?;
+                let array = self.compile_expr(array)?.into_pointer_value();
+                let array = self.compile_array_data(array)?;
+                let offset = self.compile_expr(offset)?;
+                let kind = self.compile_expr(kind)?;
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_typed_store_array").unwrap(),
+                        &[record.into(), array.into(), offset.into(), kind.into()],
+                        "typed_store_array",
+                    )
+                    .map_err(|error| error.to_string())?;
+                return Ok(self.context.f64_type().const_zero().into());
+            }
+            "__thaw_typed_reorder" => {
+                let [receiver, order, kind] = args else {
+                    return Err("`__thaw_typed_reorder` expects a receiver, an order and a kind".into());
+                };
+                let record = self.compile_bytes_record(receiver)?;
+                let order = self.compile_expr(order)?;
+                let kind = self.compile_expr(kind)?;
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_typed_reorder").unwrap(),
+                        &[record.into(), order.into(), kind.into()],
+                        "typed_reorder",
+                    )
+                    .map_err(|error| error.to_string())?;
+                return Ok(self.context.f64_type().const_zero().into());
+            }
             "__thaw_typed_view" => {
                 let [source, kind, offset, length] = args else {
                     return Err("`__thaw_typed_view` expects a source, a kind, an offset and a length".into());
@@ -931,21 +1197,6 @@ impl<'ctx> HirCompiler<'ctx> {
                     .ok_or("typed alloc returned no value")?
                     .into_pointer_value();
                 return Ok(self.compile_array_wrap(result)?.into());
-            }
-            "__thaw_typed_get" | "__thaw_typed_set" => {
-                let record = self.compile_bytes_record(&args[0])?;
-                let mut call_args = vec![record.into()];
-                for argument in &args[1..] {
-                    call_args.push(self.compile_expr(argument)?.into());
-                }
-                let runtime = if name == "__thaw_typed_get" { "thaw_typed_get" } else { "thaw_typed_set" };
-                return self
-                    .builder
-                    .build_call(self.module.get_function(runtime).unwrap(), &call_args, "typed_access")
-                    .map_err(|error| error.to_string())?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| format!("`{name}` returned no value"));
             }
             "__thaw_bytes_alloc" => {
                 let [size] = args else {
