@@ -463,8 +463,11 @@ fn worker_forward_uncaught(text: &str) -> bool {
 }
 
 /// Reports an uncaught error of this worker to its parent (`worker.on('error')`).
+///
+/// # Safety
+/// `text` must be null or point to a valid NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn thaw_worker_report_error(text: *const c_char) {
+pub unsafe extern "C" fn thaw_worker_report_error(text: *const c_char) {
     if text.is_null() {
         return;
     }

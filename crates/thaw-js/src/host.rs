@@ -3304,7 +3304,7 @@ fn deep_special_node(
                 .ok_or_else(|| HostError::Unsupported("Array".into()))?;
             let from = it.get(&array, "from").map_err(|c| classify(it, c))?;
             let items = it
-                .call(&from, &array, &[v.clone()])
+                .call(&from, &array, std::slice::from_ref(v))
                 .map_err(|c| classify(it, c))?;
             // Keep the temporary array alive for the whole copy: `seen` is keyed by address, and a freed one is reused.
             DEEP_KEEPALIVE.with(|keep| keep.borrow_mut().push(items.clone()));

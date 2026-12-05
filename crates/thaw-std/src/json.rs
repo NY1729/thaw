@@ -1379,11 +1379,6 @@ fn release_external_views(tracing: bool) {
     }
 }
 
-/// A fresh native `Buffer` holding a copy of `bytes`, as a `Value::Bytes`.
-fn native_buffer_from_bytes(bytes: &[u8]) -> Option<Value> {
-    native_bytes_of_kind(bytes, None)
-}
-
 /// A fresh native byte value holding `bytes`: a Buffer, or the `ArrayBuffer` / `Uint8Array` named by a wire `k`.
 fn native_bytes_of_kind(bytes: &[u8], kind: Option<&str>) -> Option<Value> {
     let record = unsafe {

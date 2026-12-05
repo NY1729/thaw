@@ -1196,9 +1196,9 @@ pub extern "C" fn thaw_runtime_callback_failed_clear() {
     CALLBACK_FAILED.with(|failed| failed.set(false));
 }
 
-/// Set once a native-called user callback threw (see `thaw_runtime_callback_exception_check`): a host event loop that
-/// interleaves its own work (thaw-js) stops on it so the terminal checkpoint can report the uncaught error.
 thread_local! {
+    // Set once a native-called user callback threw (see `thaw_runtime_callback_exception_check`): a host event loop that
+    // interleaves its own work (thaw-js) stops on it so the terminal checkpoint can report the uncaught error.
     // Per thread: a worker's failed callback must not stop another thread's loop.
     static CALLBACK_FAILED: Cell<bool> = const { Cell::new(false) };
 }
