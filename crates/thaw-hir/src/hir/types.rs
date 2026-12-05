@@ -161,6 +161,8 @@ pub enum TypedKind {
     U16 = 4,
     I32 = 5,
     U32 = 6,
+    F32 = 7,
+    F64 = 8,
 }
 
 impl TypedKind {
@@ -172,6 +174,8 @@ impl TypedKind {
             "Uint16Array" => Self::U16,
             "Int32Array" => Self::I32,
             "Uint32Array" => Self::U32,
+            "Float32Array" => Self::F32,
+            "Float64Array" => Self::F64,
             _ => return None,
         })
     }
@@ -184,6 +188,8 @@ impl TypedKind {
             4 => Self::U16,
             5 => Self::I32,
             6 => Self::U32,
+            7 => Self::F32,
+            8 => Self::F64,
             _ => return None,
         })
     }
@@ -193,7 +199,8 @@ impl TypedKind {
         match self {
             Self::I8 | Self::U8Clamped => 1,
             Self::I16 | Self::U16 => 2,
-            Self::I32 | Self::U32 => 4,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::F64 => 8,
         }
     }
 
