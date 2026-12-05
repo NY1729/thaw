@@ -200,8 +200,17 @@ mod tests {
     fn real_readobj_output_is_parsed() {
         let text = "File: a.node\nFormat: COFF-x86-64\nArch: x86_64\nAddressSize: 64bit\nImport {\n  Name: thaw_napi.dll\n  ImportLookupTableRVA: 0x2080\n  ImportAddressTableRVA: 0x2090\n  Symbol: napi_create_object (0)\n}\n";
         let imports = coff_imports(text);
-        assert_eq!(imports, [("thaw_napi.dll".to_string(), "napi_create_object".to_string())]);
-        assert_eq!(addon_napi_imports("a.node", &imports).unwrap(), ["napi_create_object"]);
+        assert_eq!(
+            imports,
+            [(
+                "thaw_napi.dll".to_string(),
+                "napi_create_object".to_string()
+            )]
+        );
+        assert_eq!(
+            addon_napi_imports("a.node", &imports).unwrap(),
+            ["napi_create_object"]
+        );
     }
 
     #[test]
