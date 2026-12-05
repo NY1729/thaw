@@ -1,0 +1,5 @@
+{
+  "name": "stream options read method this is the stream",
+  "expect": "matched",
+  "source": "import { Readable, Writable } from 'node:stream';\nasync function main(): Promise<void> {\n  const chunks: string[] = [];\n  const r = new Readable({ read() { this.push('foo'); this.push(null); } });\n  r.on('data', (d: any) => chunks.push(String(d)));\n  await new Promise<void>((resolve) => r.on('end', () => resolve()));\n  console.log(chunks.join(','));\n}\n"
+}

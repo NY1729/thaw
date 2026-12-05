@@ -1345,6 +1345,11 @@ impl<'a> FnLowerer<'a> {
                 if property.sym == *"push" || property.sym == *"unshift" {
                     let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
                     let receiver_type = self.infer_expr_type(&receiver)?;
+                    // A callback's explicit `this: any` receiver (`new Readable({ read() { this.push(..) } })`) is a live host
+                    // value, not a Json array: call the method on it dynamically.
+                    if receiver_type == HirType::Json && matches!(member.obj.as_ref(), Expr::This(_)) {
+                        return self.lower_json_dynamic_method_call_with_receiver(receiver, member.span, property.sym.as_ref(), &call.args);
+                    }
                     let element_types = match &receiver_type {
                         HirType::Array(element) => vec![element.as_ref().clone()],
                         HirType::Union(members) if members.iter().all(|member| matches!(member, HirType::Array(_))) => members.iter().map(|member| {

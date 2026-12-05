@@ -675,6 +675,75 @@ fn constructor_assignment_target(expr: &Expr) -> Option<(Symbol, bool, Symbol, &
     }
 }
 
+/// `new Readable({ read() { this.push(..) } })` (and Writable/Duplex/Transform/PassThrough): Node calls the option
+/// methods with the stream as `this`. Give a method that reads `this` an explicit `this: any` parameter so the
+/// thaw-js call passes the receiver (graph callback) instead of the options object.
+pub fn normalize_stream_option_this(module: &Module) -> Module {
+    use swc_ecma_ast::*;
+    use swc_ecma_visit::{Visit, VisitMutWith, VisitWith};
+    struct UsesThis(bool);
+    impl Visit for UsesThis {
+        fn visit_this_expr(&mut self, _: &ThisExpr) {
+            self.0 = true;
+        }
+    }
+    struct Rewriter;
+    impl swc_ecma_visit::VisitMut for Rewriter {
+        fn visit_mut_new_expr(&mut self, new_expr: &mut NewExpr) {
+            new_expr.visit_mut_children_with(self);
+            let stream_class = |name: &str| {
+                matches!(name, "Readable" | "Writable" | "Duplex" | "Transform" | "PassThrough")
+            };
+            let named = match new_expr.callee.as_ref() {
+                Expr::Ident(id) => stream_class(id.sym.as_ref()),
+                Expr::Member(member) => matches!(&member.prop, MemberProp::Ident(id) if stream_class(id.sym.as_ref())),
+                _ => false,
+            };
+            if !named {
+                return;
+            }
+            let Some(Expr::Object(object)) = new_expr
+                .args
+                .as_mut()
+                .and_then(|args| args.first_mut())
+                .filter(|arg| arg.spread.is_none())
+                .map(|arg| arg.expr.as_mut())
+            else {
+                return;
+            };
+            for prop in &mut object.props {
+                let PropOrSpread::Prop(prop) = prop else { continue };
+                let Prop::Method(method) = prop.as_mut() else { continue };
+                if method.function.this_param.is_some() || method.function.body.is_none() {
+                    continue;
+                }
+                let mut uses = UsesThis(false);
+                method.function.body.visit_with(&mut uses);
+                if !uses.0 {
+                    continue;
+                }
+                let mut function = method.function.clone();
+                function.this_param = Some(Box::new(TsThisParam {
+                    span: swc_common::DUMMY_SP,
+                    this_span: swc_common::DUMMY_SP,
+                    type_ann: Some(Box::new(TsTypeAnn {
+                        span: swc_common::DUMMY_SP,
+                        type_ann: Box::new(ts_any_type()),
+                    })),
+                }));
+                let key = method.key.clone();
+                **prop = Prop::KeyValue(KeyValueProp {
+                    key,
+                    value: Box::new(Expr::Fn(FnExpr { ident: None, function })),
+                });
+            }
+        }
+    }
+    let mut module = module.clone();
+    module.visit_mut_with(&mut Rewriter);
+    module
+}
+
 fn ts_any_type() -> swc_ecma_ast::TsType {
     use swc_ecma_ast::*;
     TsType::TsKeywordType(TsKeywordType {
