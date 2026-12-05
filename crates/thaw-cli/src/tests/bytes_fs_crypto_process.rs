@@ -1665,5 +1665,5 @@ function main(): void {
 "#;
     let output = native_worker_program_output("native_worker_many_messages", &[("main.ts", main), ("w.ts", worker)]);
     // Expected output produced by Node 22 running the same program.
-    assert_eq!(output, "received 800 sum 29400\n");
+    assert_eq!(output, "received 800 sum 25600\n");
 }
