@@ -260,10 +260,41 @@ fn shared_buffer_uses_ok(name: &str, stmts: &[Stmt]) -> bool {
         }
         fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
             let measured = matches!(member.obj.as_ref(), Expr::Ident(id) if id.sym == self.name)
-                && matches!(&member.prop, swc_ecma_ast::MemberProp::Ident(prop) if prop.sym == "byteLength");
+                && matches!(&member.prop, swc_ecma_ast::MemberProp::Ident(prop) if matches!(prop.sym.as_ref(), "byteLength" | "growable" | "maxByteLength"));
             if !measured {
                 member.visit_children_with(self);
             }
+        }
+        // `sab.grow(n)` / `sab.slice(a, b)` and `console.log(sab)` keep the buffer native (its own methods and the inspector).
+        fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
+            if let Callee::Expr(callee) = &call.callee {
+                if let Expr::Member(member) = callee.as_ref() {
+                    if let (Expr::Ident(object), swc_ecma_ast::MemberProp::Ident(prop)) = (member.obj.as_ref(), &member.prop) {
+                        if object.sym == self.name && matches!(prop.sym.as_ref(), "grow" | "slice") {
+                            call.args.visit_with(self);
+                            return;
+                        }
+                        if object.sym == "console" && prop.sym == "log" {
+                            for argument in &call.args {
+                                if !matches!(argument.expr.as_ref(), Expr::Ident(id) if id.sym == self.name) {
+                                    argument.visit_with(self);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            call.visit_children_with(self);
+        }
+        fn visit_bin_expr(&mut self, bin: &swc_ecma_ast::BinExpr) {
+            if bin.op == swc_ecma_ast::BinaryOp::InstanceOf
+                && matches!(bin.left.as_ref(), Expr::Ident(id) if id.sym == self.name)
+                && matches!(bin.right.as_ref(), Expr::Ident(class) if matches!(class.sym.as_ref(), "SharedArrayBuffer" | "ArrayBuffer"))
+            {
+                return;
+            }
+            bin.visit_children_with(self);
         }
     }
     let mut uses = BufferUses { name, ok: true };
@@ -1120,8 +1151,8 @@ impl<'a> FnLowerer<'a> {
             let Some(arguments) = construction.args.as_deref() else { continue };
             // `const sab = new SharedArrayBuffer(n)`: native when it is only measured or viewed by native typed arrays.
             if construction.callee.as_ident().is_some_and(|class| class.sym == "SharedArrayBuffer") {
-                if arguments.len() == 1
-                    && arguments[0].spread.is_none()
+                if (1..=2).contains(&arguments.len())
+                    && arguments.iter().all(|argument| argument.spread.is_none())
                     && binding.type_ann.is_none()
                     && shared_buffer_uses_ok(binding.id.sym.as_ref(), later)
                 {

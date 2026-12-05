@@ -991,13 +991,23 @@ impl<'ctx> HirCompiler<'ctx> {
                     .ok_or("Buffer.byteLength returned no value".to_string());
             }
             "__thaw_arraybuffer_alloc" => {
-                let (size, max) = match args {
-                    [size] => (size, None),
-                    [size, max] => (size, Some(max)),
+                let (size, max, shared) = match args {
+                    [size] => (size, None, false),
+                    [size, max] => (size, Some(max), false),
+                    // `SharedArrayBuffer`: the third operand is a marker; a NaN max means a fixed length.
+                    [size, max, _] => (size, Some(max), true),
                     _ => return Err("`__thaw_arraybuffer_alloc` expects a size and an optional maxByteLength".into()),
                 };
                 let size = self.compile_expr(size)?;
                 let call = match max {
+                    Some(max) if shared => {
+                        let max = self.compile_expr(max)?;
+                        self.builder.build_call(
+                            self.module.get_function("thaw_sab_alloc_local").unwrap(),
+                            &[size.into(), max.into()],
+                            "sab_alloc",
+                        )
+                    }
                     Some(max) => {
                         let max = self.compile_expr(max)?;
                         self.builder.build_call(

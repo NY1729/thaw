@@ -1197,8 +1197,9 @@ impl<'a> FnLowerer<'a> {
         };
         // A `SharedArrayBuffer` the declaration gate proved is only measured / viewed by native typed arrays is a
         // plain native buffer (one thread: nothing can tell it from an `ArrayBuffer`).
-        let class = if class == "SharedArrayBuffer" {
-            if args.len() == 1 && self.native_u8_args.contains(&(args.as_ptr() as usize)) {
+        let shared = class == "SharedArrayBuffer";
+        let class = if shared {
+            if (1..=2).contains(&args.len()) && self.native_u8_args.contains(&(args.as_ptr() as usize)) {
                 "ArrayBuffer"
             } else {
                 return Ok(None);
@@ -1224,7 +1225,10 @@ impl<'a> FnLowerer<'a> {
                 );
                 HirExpr::EvalThen(
                     Box::new(check),
-                    Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_arraybuffer_alloc".into())), vec![size])),
+                    Box::new(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_arraybuffer_alloc".into())),
+                        if shared { vec![size, number(f64::NAN), number(1.0)] } else { vec![size] },
+                    )),
                 )
             }
             ("ArrayBuffer", 2) => {
@@ -1272,7 +1276,10 @@ impl<'a> FnLowerer<'a> {
                     Box::new(invalid_length),
                     Box::new(HirExpr::EvalThen(
                         Box::new(invalid_max),
-                        Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_arraybuffer_alloc".into())), vec![size, max])),
+                        Box::new(HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_arraybuffer_alloc".into())),
+                            if shared { vec![size, max, number(1.0)] } else { vec![size, max] },
+                        )),
                     )),
                 )
             }
@@ -1454,7 +1461,7 @@ impl<'a> FnLowerer<'a> {
 
     /// Methods only a native `ArrayBuffer` / `DataView` has, so only claimed for a `Bytes` receiver.
     fn is_native_view_only_method(property: &str) -> bool {
-        Self::dataview_accessor(property).is_some() || matches!(property, "transfer" | "transferToFixedLength" | "resize" | "write")
+        Self::dataview_accessor(property).is_some() || matches!(property, "transfer" | "transferToFixedLength" | "resize" | "grow" | "write")
     }
 
     /// `ab.transfer(newLength?)` / `ab.transferToFixedLength(newLength?)`.
@@ -1492,6 +1499,8 @@ impl<'a> FnLowerer<'a> {
         let length = self.coerce_primitive_to_number(length.clone())?;
         let status = HirExpr::Call(Box::new(HirExpr::Var("__thaw_arraybuffer_resize".into())), vec![receiver, length]);
         let status = self.bind_bytes_number("__thaw_arraybuffer_resize_status", status, &mut bindings);
+        let name = property.sym.as_ref();
+        let class = if name == "grow" { "SharedArrayBuffer" } else { "ArrayBuffer" };
         let throw = |class: &str, message: &str| {
             HirExpr::ThrowValue(
                 Box::new(HirExpr::Lit(HirLit::Str(format!("\u{1}{class}\u{1}{message}")))),
@@ -1501,10 +1510,10 @@ impl<'a> FnLowerer<'a> {
         let is = |code: f64| HirExpr::BinOp(BinOp::EqEqEq, Box::new(status.clone()), Box::new(HirExpr::Lit(HirLit::F64(code))));
         let check = HirExpr::Conditional(
             Box::new(is(1.0)),
-            Box::new(throw("TypeError", "Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>")),
+            Box::new(throw("TypeError", &format!("Method {class}.prototype.{name} called on incompatible receiver #<{class}>"))),
             Box::new(HirExpr::Conditional(
                 Box::new(is(2.0)),
-                Box::new(throw("RangeError", "ArrayBuffer.prototype.resize: Invalid length parameter")),
+                Box::new(throw("RangeError", &format!("{class}.prototype.{name}: Invalid length parameter"))),
                 Box::new(HirExpr::Lit(HirLit::F64(0.0))),
                 HirType::F64,
             )),

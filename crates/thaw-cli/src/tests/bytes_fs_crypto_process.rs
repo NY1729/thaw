@@ -813,6 +813,44 @@ fn native_shared_array_buffer_and_atomics_match_node() {
 }
 
 #[test]
+fn native_shared_array_buffer_grow_slice_and_inspect_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_sab_grow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const sab = new SharedArrayBuffer(8);
+  const i32 = new Int32Array(sab);
+  Atomics.add(i32, 0, 5);
+  console.log(sab, i32);
+  console.log(sab instanceof SharedArrayBuffer, sab instanceof ArrayBuffer);
+  const ab = new ArrayBuffer(4);
+  console.log(ab instanceof SharedArrayBuffer, ab instanceof ArrayBuffer, ab);
+  const g = new SharedArrayBuffer(2, { maxByteLength: 8 });
+  console.log(g.growable, g.maxByteLength, g.byteLength);
+  g.grow(6);
+  console.log(g.byteLength);
+  try { g.grow(3); } catch (e) { console.log((e as Error).name); }
+  try { g.grow(9); } catch (e) { console.log((e as Error).name); }
+  const f = new SharedArrayBuffer(4);
+  console.log(f.growable, f.maxByteLength);
+  try { f.grow(5); } catch (e) { console.log((e as Error).name); }
+  const t = new Uint8Array(g);
+  console.log(t.length);
+  g.grow(8);
+  console.log(t.length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "SharedArrayBuffer {\n  [Uint8Contents]: <05 00 00 00 00 00 00 00>,\n  [byteLength]: 8\n} Int32Array(2) [ 5, 0 ]\ntrue false\nfalse true ArrayBuffer { [Uint8Contents]: <00 00 00 00>, [byteLength]: 4 }\ntrue 8 2\n6\nRangeError\nRangeError\nfalse 4\nTypeError\n6\n8\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn native_bigint_typed_array_methods_match_node() {
     let dir = std::env::temp_dir().join(format!("thaw-cli-native_bigint_typed_array_methods_match_node-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

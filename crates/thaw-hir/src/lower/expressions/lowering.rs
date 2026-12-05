@@ -2411,7 +2411,7 @@ impl<'a> FnLowerer<'a> {
                     // path, above), handled by the ordinary dynamic-
                     // value dispatch below; only `Uint8Array`/`Array`
                     // need this dedicated native-shape check.
-                    if matches!(class.sym.as_ref(), "Uint8Array" | "Array" | "ArrayBuffer" | "DataView")
+                    if matches!(class.sym.as_ref(), "Uint8Array" | "Array" | "ArrayBuffer" | "SharedArrayBuffer" | "DataView")
                         && self.infer_expr_type_inner(&value)?.is_bytes()
                     {
                         let name = format!("__thaw_instanceof_value_{}", self.next_binding);
@@ -2431,8 +2431,28 @@ impl<'a> FnLowerer<'a> {
                                         Box::new(HirExpr::Lit(HirLit::F64(kind))),
                                     )
                                 };
+                                // A `SharedArrayBuffer` is an `ArrayBuffer` store flagged shared (`__thaw_bytes_kind(x, 8)`).
+                                let shared_flag = |want: f64| {
+                                    HirExpr::BinOp(
+                                        BinOp::EqEqEq,
+                                        Box::new(HirExpr::Call(
+                                            Box::new(HirExpr::Var("__thaw_bytes_kind".into())),
+                                            vec![HirExpr::Var(name.clone()), HirExpr::Lit(HirLit::F64(8.0))],
+                                        )),
+                                        Box::new(HirExpr::Lit(HirLit::F64(want))),
+                                    )
+                                };
+                                let shared_is = |want: bool| {
+                                    HirExpr::Conditional(
+                                        Box::new(is_kind(1.0)),
+                                        Box::new(shared_flag(if want { 1.0 } else { 0.0 })),
+                                        Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                                        HirType::Bool,
+                                    )
+                                };
                                 match other {
-                                    "ArrayBuffer" => is_kind(1.0),
+                                    "ArrayBuffer" => shared_is(false),
+                                    "SharedArrayBuffer" => shared_is(true),
                                     "DataView" => is_kind(2.0),
                                     // A `Buffer` (kind 0) and a plain `Uint8Array` (kind 3) are both Uint8Arrays.
                                     _ => HirExpr::Conditional(

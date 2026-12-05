@@ -1406,6 +1406,10 @@ impl BytesRef {
     fn kind(&self) -> u8 {
         unsafe { thaw_bytes_console_info(self.record, 0.0) as u8 }
     }
+    /// A `SharedArrayBuffer` (kind 1 with the shared store flag).
+    fn is_shared(&self) -> bool {
+        unsafe { thaw_bytes_console_info(self.record, 8.0) != 0.0 }
+    }
     #[allow(clippy::mut_from_ref)]
     fn bytes(&self) -> &mut [u8] {
         let (data, len) = (
@@ -6817,6 +6821,9 @@ fn inspect_node(value: &Value, stack: &mut Vec<usize>) -> crate::inspect::Node {
         let data = bytes.bytes().to_vec();
         return match bytes.kind() {
             0 => Node::Buffer(data),
+            1 if bytes.is_shared() => {
+                Node::Raw(crate::inspect::format_shared_array_buffer(&data, 0))
+            }
             1 => Node::Raw(crate::inspect::format_array_buffer(&data, 0)),
             // A DataView prints its own range over the whole backing store.
             2 => {
@@ -7399,6 +7406,7 @@ pub extern "C" fn thaw_json_buffer_inspect(
         .unwrap_or_default();
     thaw_arena::owned_string(match kind as u8 {
         1 => crate::inspect::format_array_buffer(&bytes, 0),
+        4 => crate::inspect::format_shared_array_buffer(&bytes, 0),
         2 => crate::inspect::format_data_view(&bytes, offset as usize, length as usize),
         3 => crate::inspect::inspect(
             &crate::inspect::Node::Typed {
@@ -9106,6 +9114,7 @@ pub extern "C" fn thaw_json_as_string(value: *mut Value) -> *const c_char {
         other @ Value::Object(_) if is_native_iterator(other) => "[object Generator]".to_string(),
         Value::Bytes(bytes) => match bytes.kind() {
             0 => String::from_utf8_lossy(bytes.bytes()).into_owned(),
+            1 if bytes.is_shared() => "[object SharedArrayBuffer]".to_string(),
             1 => "[object ArrayBuffer]".to_string(),
             2 => "[object DataView]".to_string(),
             _ => bytes
@@ -9210,6 +9219,7 @@ fn json_object_tag(value: &Value) -> String {
         }
         Value::Bytes(bytes) if bytes.typed != 0 => bytes.typed_name(),
         Value::Bytes(bytes) => match bytes.kind() {
+            1 if bytes.is_shared() => "SharedArrayBuffer",
             1 => "ArrayBuffer",
             2 => "DataView",
             _ => "Uint8Array",

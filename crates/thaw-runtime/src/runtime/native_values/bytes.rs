@@ -140,6 +140,8 @@ const STORE_DETACHED: u64 = 1;
 const STORE_TRACKED: u64 = 2;
 /// A resizable `ArrayBuffer` (`ByteStore::max` is its `maxByteLength`, possibly 0).
 const STORE_RESIZABLE: u64 = 4;
+/// A single-thread `SharedArrayBuffer` store: it grows but never shrinks or detaches; `console_info` field 8 answers 1 for it.
+const STORE_SAB: u64 = 32;
 /// A view without an explicit length over a resizable store follows the store's length (`new Uint8Array(rab)`).
 const BYTE_VIEW_TRACKING: u64 = 16;
 /// A fixed-length view that a shrunk resizable store no longer covers: it reads length 0 until the store grows back.
@@ -904,6 +906,12 @@ pub unsafe extern "C" fn thaw_bytes_slice_copy(buffer: *const u8, start: f64, en
     let output = unsafe { alloc_byte_owner(end - start, flags) };
     if let Some(target) = unsafe { view_bytes_mut(output) } {
         target.copy_from_slice(&bytes[start..end]);
+    }
+    // `sab.slice()` is a `SharedArrayBuffer` again.
+    if unsafe { coerce_view(buffer).as_ref() }.is_some_and(|view| flags & BYTE_VIEW_ARRAY_BUFFER != 0 && unsafe { (*view.store).flags } & STORE_SAB != 0) {
+        if let Some(view) = unsafe { coerce_view(output).as_ref() } {
+            unsafe { (*view.store).flags |= STORE_SAB };
+        }
     }
     output
 }
@@ -2001,6 +2009,10 @@ pub unsafe extern "C" fn thaw_bytes_console_info(buffer: *const u8, field: f64) 
     if field == 6.0 {
         return f64::from(u8::from(view.tag & (BYTE_VIEW_DETACHED | BYTE_VIEW_OUT_OF_BOUNDS) != 0));
     }
+    // Field 8: 1 for a single-thread `SharedArrayBuffer` (an `ArrayBuffer` store flagged `STORE_SAB`; its inspect kind stays 1).
+    if field == 8.0 {
+        return f64::from(u8::from(view_flags(view) & BYTE_VIEW_ARRAY_BUFFER != 0 && unsafe { (*view.store).flags } & STORE_SAB != 0));
+    }
     // Fields 4 / 5: `ArrayBuffer.prototype.resizable` / `maxByteLength`.
     if field == 4.0 || field == 5.0 {
         let store = unsafe { &*view.store };
@@ -2093,6 +2105,16 @@ pub extern "C" fn thaw_arraybuffer_alloc_resizable(len: f64, max: f64) -> *mut u
 }
 
 #[no_mangle]
+/// `new SharedArrayBuffer(len[, { maxByteLength }])` (`max` NaN: fixed length, not growable). Null on an invalid length.
+pub extern "C" fn thaw_sab_alloc_local(len: f64, max: f64) -> *mut u8 {
+    let output = if max.is_nan() { thaw_arraybuffer_alloc(len) } else { thaw_arraybuffer_alloc_resizable(len, max) };
+    if let Some(view) = unsafe { coerce_view(output).as_ref() } {
+        unsafe { (*view.store).flags |= STORE_SAB };
+    }
+    output
+}
+
+#[no_mangle]
 /// `ab.resize(newLength)`: `0` done, `1` not resizable (or detached; the caller throws a TypeError), `2` a length
 /// beyond `maxByteLength` (RangeError). Every view of the store is updated: the `ArrayBuffer` view and
 /// length-tracking views follow the new length, fixed-length views go out of bounds (length 0) when the store no
@@ -2109,7 +2131,7 @@ pub unsafe extern "C" fn thaw_arraybuffer_resize(buffer: *const u8, length: f64)
     if store.flags & STORE_RESIZABLE == 0 || store.flags & STORE_DETACHED != 0 {
         return 1.0;
     }
-    if !(length >= 0.0 && length.is_finite()) || length > store.max as f64 {
+    if !(length >= 0.0 && length.is_finite()) || length > store.max as f64 || (store.flags & STORE_SAB != 0 && length < store.len as f64) {
         return 2.0;
     }
     let new_len = length as usize;
