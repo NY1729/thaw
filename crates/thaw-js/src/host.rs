@@ -2596,7 +2596,13 @@ fn graph_node(
                 number("k") as u8,
                 number("pin") as u64,
             );
-            if off.checked_add(len).is_none_or(|end| end > store_len) {
+            // A typed array node (`k` >= 16) counts `l` in elements, not bytes.
+            let typed = crate::typed::Ty::from_wire_kind(kind);
+            let byte_len = len.checked_mul(typed.map_or(1, crate::typed::Ty::size));
+            if byte_len
+                .and_then(|bytes| off.checked_add(bytes))
+                .is_none_or(|end| end > store_len)
+            {
                 return Err("malformed byte store node".into());
             }
             // `u` is the address of the program's `thaw_bytes_unpin` (carried on the wire so this crate needs no link
@@ -2611,6 +2617,10 @@ fn graph_node(
             });
             // SAFETY: the compiled program's store is valid for `store_len` bytes and stays pinned until `release`.
             match kind {
+                16.. => match typed {
+                    Some(ty) => unsafe { it.typed_external(ptr, store_len, off, len, ty, release) },
+                    None => return Err("malformed byte store node".into()),
+                },
                 1 | 2 => {
                     let ab = unsafe { it.array_buffer_external(ptr, store_len, release) };
                     if kind == 2 {
@@ -3291,17 +3301,17 @@ impl WireOut {
             // store stays pinned until the program's view record is reclaimed.
             let external = match &v {
                 Value::Object(o) => match &*o.kind.borrow() {
-                    Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8) && !t.track && !t.rz => {
+                    Kind::Typed(t) if !t.track && !t.rz => {
                         let len = t.view_len().unwrap_or(0);
                         (len > 0 && crate::typed::bytes_is_plain_owned(&t.data))
-                            .then(|| (t.data.clone(), t.off, len))
+                            .then(|| ((t.data.clone(), t.off, len), t.ty.wire_kind().unwrap_or(0)))
                     }
                     _ => None,
                 },
                 _ => None,
             };
             // An `ArrayBuffer` result is the whole store (`k` 1); a growable, shared, aliased or detached one stays a lease.
-            let external = external.map(|found| (found, 0)).or_else(|| match &v {
+            let external = external.or_else(|| match &v {
                 Value::Object(o) => match &*o.kind.borrow() {
                     Kind::ArrayBuffer(data) if crate::typed::bytes_is_plain_owned(data) => {
                         let len = crate::typed::bytes_raw(data).1;

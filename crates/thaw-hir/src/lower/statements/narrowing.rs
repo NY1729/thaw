@@ -52,6 +52,8 @@ struct OnlyIndexed<'a> {
     allow_atomics: bool,
     /// `.buffer` reads (a view over a native `SharedArrayBuffer` must not expose the buffer).
     allow_buffer: bool,
+    /// The array itself as an argument of a call to user code, which receives a thaw-js typed array aliasing it.
+    allow_escape: bool,
 }
 impl Visit for OnlyIndexed<'_> {
     fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
@@ -60,6 +62,20 @@ impl Visit for OnlyIndexed<'_> {
     // `Object.prototype.toString.call(u)` reads only the static tag, which the native store answers.
     fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
         if self.allow_tag && is_object_tag_read_of(call, self.name) {
+            return;
+        }
+        // `f(name)` / `obj.method(name)`: user code gets a thaw-js typed array over the same store (no copy). Builtins that
+        // would read the native record as bytes (`console.log`, `JSON.stringify`, `Object.keys`, ...) are not user code.
+        if self.allow_escape
+            && call.args.iter().any(|a| a.spread.is_none() && matches!(a.expr.as_ref(), Expr::Ident(i) if i.sym == self.name))
+            && call_is_user_code(call)
+        {
+            call.callee.visit_with(self);
+            for argument in &call.args {
+                if !matches!(argument.expr.as_ref(), Expr::Ident(i) if i.sym == self.name) || argument.spread.is_some() {
+                    argument.visit_with(self);
+                }
+            }
             return;
         }
         // `Atomics.add(name, i, v)`: the typed array operand is read natively.
@@ -141,6 +157,27 @@ impl Visit for OnlyIndexed<'_> {
     }
 }
 
+/// Whether a call's callee is user code: a plain function name, or a method of an object that is not a builtin namespace.
+fn call_is_user_code(call: &swc_ecma_ast::CallExpr) -> bool {
+    const BUILTINS: &[&str] = &[
+        "console", "JSON", "Object", "Array", "Buffer", "Math", "Atomics", "Number", "String", "Boolean", "Reflect",
+        "Promise", "Symbol", "BigInt", "Date", "Map", "Set", "WeakMap", "WeakSet", "ArrayBuffer", "SharedArrayBuffer",
+        "DataView", "Uint8Array", "Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+        "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "process",
+        "util", "assert", "structuredClone", "queueMicrotask", "setTimeout", "setInterval", "setImmediate", "require",
+        "String", "parseInt", "parseFloat", "isNaN", "isFinite", "Error", "TextEncoder", "TextDecoder", "URL", "fetch",
+    ];
+    let Callee::Expr(callee) = &call.callee else { return false };
+    match callee.as_ref() {
+        Expr::Ident(name) => !BUILTINS.contains(&name.sym.as_ref()),
+        Expr::Member(member) => match member.obj.as_ref() {
+            Expr::Ident(object) => !BUILTINS.contains(&object.sym.as_ref()),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 const ATOMICS_OPERATIONS: &[&str] = &["load", "store", "add", "sub", "and", "or", "xor", "exchange", "compareExchange"];
 const SELF_RETURNING_TYPED_METHODS: &[&str] = &["fill", "reverse", "sort", "copyWithin"];
 const PRODUCING_TYPED_METHODS: &[&str] = &["subarray", "slice", "map", "filter", "toSorted", "toReversed", "with"];
@@ -218,6 +255,7 @@ fn native_uses_ok_with(name: &str, stmts: &[Stmt], typed: bool, methods: bool, a
         allow_methods: typed && methods,
         allow_atomics: typed && atomics,
         allow_buffer: buffer_ok,
+        allow_escape: typed,
     };
     for (at, statement) in stmts.iter().enumerate() {
         if typed && methods {

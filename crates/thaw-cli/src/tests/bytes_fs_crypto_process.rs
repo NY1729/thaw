@@ -880,3 +880,67 @@ fn native_bigint_atomics_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "0n 5n 12n\n12n 10n 2n 11n 8n\n0n -4n 100n 100n\n9223372036854775807n 9223372036854775807n 9223372036854775807n -9223372036854775808n\n18446744073709551615n 18446744073709551615n 1n\nRangeError Invalid atomic access index\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_typed_arrays_escape_to_user_code_without_a_copy() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_arrays_escape_to_user_code_without_a_copy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function fill(a: any, v: number): void {
+  for (let i = 0; i < a.length; i++) a[i] = v + i;
+}
+function total(a: any): number {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i];
+  return s;
+}
+function main(): void {
+  const a = new Int32Array(6);
+  fill(a, 10);
+  console.log(a[0], a[5], total(a), a.length);
+  a[1] = 100;
+  console.log(total(a));
+  const f = new Float64Array(3);
+  fill(f, 0.5);
+  console.log(f[2], total(f));
+  const b = new BigInt64Array(2);
+  b[0] = 5n;
+  const h = (x: any) => x[0];
+  console.log(h(b));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "10 15 75 6\n164\n2.5 4.5\n5n\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_typed_array_written_by_user_code_stays_native() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_array_written_by_user_code_stays_native-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function touch(a: any): void { a[0] = 7; a[1] = 9; }
+function main(): void {
+  const n = 1000000;
+  const a = new Int32Array(n);
+  touch(a);
+  for (let i = 2; i < n; i++) a[i] = i;
+  let s = 0;
+  for (let r = 0; r < 5; r++) for (let i = 0; i < n; i++) s += a[i];
+  console.log(s, a[0], a[1]);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "2499997500075 7 9\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

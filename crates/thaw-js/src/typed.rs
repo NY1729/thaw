@@ -71,6 +71,44 @@ pub(crate) fn f64_to_f16(v: f64) -> u16 {
 }
 
 impl Ty {
+    /// The wire kind (`16 + code`) a native program uses for this element type in `{"x":..}` / `{"xj":..}` byte store
+    /// nodes; `Uint8Array` keeps its older kind 3. The codes are the compiler's `TypedKind` codes.
+    pub(crate) fn wire_kind(self) -> Option<u8> {
+        Some(
+            16 + match self {
+                Ty::I8 => 1,
+                Ty::U8C => 2,
+                Ty::I16 => 3,
+                Ty::U16 => 4,
+                Ty::I32 => 5,
+                Ty::U32 => 6,
+                Ty::F32 => 7,
+                Ty::F64 => 8,
+                Ty::I64 => 9,
+                Ty::U64 => 10,
+                Ty::F16 => 11,
+                Ty::U8 => return None,
+            },
+        )
+    }
+
+    pub(crate) fn from_wire_kind(kind: u8) -> Option<Ty> {
+        Some(match kind.checked_sub(16)? {
+            1 => Ty::I8,
+            2 => Ty::U8C,
+            3 => Ty::I16,
+            4 => Ty::U16,
+            5 => Ty::I32,
+            6 => Ty::U32,
+            7 => Ty::F32,
+            8 => Ty::F64,
+            9 => Ty::I64,
+            10 => Ty::U64,
+            11 => Ty::F16,
+            _ => return None,
+        })
+    }
+
     pub(crate) fn size(self) -> usize {
         match self {
             Ty::I8 | Ty::U8 | Ty::U8C => 1,
@@ -1034,6 +1072,26 @@ impl Interp {
         let data: Bytes = unsafe { new_external_bytes(ptr, store_len, release) };
         let abuf = self.new_array_buffer(data.clone());
         self.new_typed(Ty::U8, abuf, data, off, len, false)
+    }
+
+    /// A typed array of type `ty` over `len` elements at byte offset `off` of the `store_len`-byte store at `ptr` that the
+    /// caller's program owns (no copy); see `new_external_bytes`.
+    ///
+    /// # Safety
+    ///
+    /// As `new_external_bytes`; `off + len * ty.size() <= store_len`.
+    pub(crate) unsafe fn typed_external(
+        &self,
+        ptr: *mut u8,
+        store_len: usize,
+        off: usize,
+        len: usize,
+        ty: Ty,
+        release: Box<dyn FnOnce()>,
+    ) -> Value {
+        let data: Bytes = unsafe { new_external_bytes(ptr, store_len, release) };
+        let abuf = self.new_array_buffer(data.clone());
+        self.new_typed(ty, abuf, data, off, len, false)
     }
 
     /// A `Uint8Array` over a copy of `bytes`.

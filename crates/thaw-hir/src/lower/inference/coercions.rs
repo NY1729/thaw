@@ -1148,6 +1148,23 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn coerce_to_declared_expanded(&mut self, declared: &HirType, value: HirExpr) -> Result<HirExpr, String> {
+        // A native typed array handed to a dynamic slot crosses to thaw-js as a typed array over the same store (no
+        // copy); an `any` slot holds that live value.
+        if matches!(declared, HirType::Json | HirType::JsValue) {
+            if let HirType::TypedArray(kind) = self.infer_expr_type_inner(&value)? {
+                let json = HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_json_from_typed".into())),
+                    vec![value, HirExpr::Lit(HirLit::F64(kind.code()))],
+                );
+                let handle =
+                    HirExpr::Call(Box::new(HirExpr::Var("retainDynamicJson".to_string())), vec![json]);
+                return if *declared == HirType::JsValue {
+                    Ok(handle)
+                } else {
+                    self.coerce_to_declared(&HirType::Json, handle)
+                };
+            }
+        }
         // A call that returns nothing, handed to a dynamic slot (`any`/`unknown` is `Json`):
         // JS evaluates the call and the expression is `undefined`, so run it, then yield the
         // dynamic `undefined` (`(call, undefined)`). Every slot that reaches here gets the same.
@@ -1437,7 +1454,7 @@ impl<'a> FnLowerer<'a> {
         }
         if matches!(
             declared,
-            HirType::Array(_) | HirType::Tuple(_) | HirType::Object(_) | HirType::Bytes
+            HirType::Array(_) | HirType::Tuple(_) | HirType::Object(_) | HirType::Bytes | HirType::TypedArray(_)
         ) {
             let actual = self.infer_expr_type(&value)?;
             // Object.values/entries expose every runtime own value through
