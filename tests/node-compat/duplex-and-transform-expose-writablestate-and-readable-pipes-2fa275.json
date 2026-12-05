@@ -1,0 +1,5 @@
+{
+  "name": "Duplex and Transform expose _writableState and readable pipes",
+  "expect": "matched",
+  "source": "import { Readable, Transform, PassThrough, Writable } from 'node:stream';\nasync function main(): Promise<void> {\n  const t: any = new Transform({ transform(c, e, cb) { cb(null, c); } });\n  console.log(typeof t._writableState, t._writableState.needDrain, t._readableState.pipes.length);\n  const source: any = new PassThrough();\n  const sink: any = new Writable({ write(c, e, cb) { cb(); } });\n  source.pipe(sink);\n  console.log(source._readableState.pipes.length, source._readableState.pipes[0] === sink);\n}\n"
+}
