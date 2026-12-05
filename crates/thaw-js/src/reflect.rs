@@ -254,7 +254,8 @@ pub(crate) fn set(
         put(&d, "value", v);
         return define(it, r, key, &Value::Object(d));
     }
-    if !is_extensible(it, r)? {
+    // a proxy receiver answers through its `defineProperty` trap (and its invariants), not an extensibility pre-check
+    if !is_proxy(r) && !is_extensible(it, r)? {
         return Ok(false);
     }
     let d = it.plain();

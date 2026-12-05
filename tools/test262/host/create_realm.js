@@ -18,6 +18,8 @@
       Object.defineProperty(sandbox, name, { value: v, writable: name !== 'Infinity' && name !== 'NaN' && name !== 'undefined', configurable: name !== 'Infinity' && name !== 'NaN' && name !== 'undefined', enumerable: false });
     });
     Object.defineProperty(sandbox, 'globalThis', { value: sandbox, writable: true, configurable: true, enumerable: false });
+    // `global` stands for the realm's global object: a sloppy function called without `this` sees it
+    Object.defineProperty(sandbox, '@@thisglobal', { value: true });
     var realm = {
       global: sandbox,
       evalScript: function (src) { return __thaw_vm_run(id, String(src), 'realm.js', 0, sandbox, undefined); },
@@ -26,6 +28,7 @@
       agent: undefined,
       IsHTMLDDA: undefined
     };
+    __thaw_vm_run(id, '0', 'realm.js', 0, sandbox, undefined); // the realm's script scope exists from the start
     realm.createRealm = createRealm;
     sandbox.$262 = realm;
     return realm;
