@@ -942,6 +942,8 @@ enum Origin {
     /// created by `Object.defineProperty(globalThis, ...)` with an explicit `(enumerable, configurable)`
     /// pair other than the `Defined` one.
     Attrs(bool, bool),
+    /// the immutable self binding of a named function expression (a sloppy write is dropped, a strict one throws)
+    SelfName,
 }
 
 /// Node 22's `globalThis` own properties, as `(name, e/w/c flags)` from the recorded surface (`-` where
@@ -1168,7 +1170,7 @@ fn global_view_flags(name: &str, b: &Binding) -> Option<(bool, bool, bool)> {
         return Some((f[0] == b'e', writable, f[2] == b'c'));
     }
     match b.origin {
-        Origin::Lexical => None,
+        Origin::Lexical | Origin::SelfName => None,
         Origin::Decl | Origin::Defined => Some((false, b.mutable, true)),
         Origin::Var => Some((true, b.mutable, false)),
         Origin::Prop => Some((true, b.mutable, true)),
@@ -1594,6 +1596,17 @@ impl Scope {
     fn declare_if_absent(&self, name: &Rc<str>) {
         let bit = name_bit(name);
         if self.mask.get() & bit != 0 && self.vars.borrow().contains_key(name) {
+            // a `var` of the function expression's own name is a fresh binding that shadows the self binding
+            if let Some(b) = self.vars.borrow_mut().get_mut(name) {
+                if b.origin == Origin::SelfName {
+                    *b = Binding {
+                        value: Value::Undefined,
+                        mutable: true,
+                        origin: Origin::Decl,
+                        redefined: false,
+                    };
+                }
+            }
             return;
         }
         self.mask.set(self.mask.get() | bit);
@@ -4407,7 +4420,7 @@ impl Interp {
                 frame.set_this(this);
             }
             if let Some(name) = def.name.as_ref().filter(|_| def.bind_self) {
-                frame.declare(name, f.clone(), true);
+                frame.declare_with(name.clone(), f.clone(), false, Origin::SelfName);
             }
             if def.class.as_ref().is_some_and(|c| c.parent.is_some()) {
                 frame.declare("%superctor", Value::Bool(true), false);
@@ -5148,7 +5161,7 @@ impl Interp {
                 self.unpublish_global(name);
                 Some(true)
             }
-            Origin::Decl | Origin::Lexical => None,
+            Origin::Decl | Origin::Lexical | Origin::SelfName => None,
             Origin::Var | Origin::Attrs(_, false) => Some(false),
             Origin::Prop => {
                 g.vars.borrow_mut().remove(name);
@@ -5238,7 +5251,13 @@ impl Interp {
                     return Ok(());
                 }
                 Some(Some(false)) => {
-                    return self.throw_error("TypeError", "Assignment to constant variable.")
+                    // a sloppy write to a function expression's own name is silently dropped
+                    if !strict
+                        && s.vars.borrow().get(name).is_some_and(|b| b.origin == Origin::SelfName)
+                    {
+                        return Ok(());
+                    }
+                    return self.throw_error("TypeError", "Assignment to constant variable.");
                 }
                 Some(None) => {
                     return self.throw_error(
@@ -5995,6 +6014,14 @@ impl Interp {
         }
     }
 
+    /// The completion value of the direct eval running at this call depth (`undefined` outside one).
+    fn current_completion(&self) -> Value {
+        match &self.eval_completion {
+            Some((d, v)) if *d == self.depth => v.clone(),
+            _ => Value::Undefined,
+        }
+    }
+
     /// An `if` or loop statement's completion starts `undefined` (ECMA-262 UpdateEmpty).
     fn reset_completion(&mut self) {
         let depth = self.depth;
@@ -6056,6 +6083,21 @@ impl Interp {
                 "SyntaxError",
                 "Identifier 'arguments' has already been declared",
             );
+        }
+        // an eval in a parameter expression may not redeclare a parameter (the function's own name is shadowable)
+        if !strict && var_scope.kind.get() & SK_PARAMS != 0 {
+            let clash = names.iter().find(|n| {
+                var_scope
+                    .vars
+                    .borrow()
+                    .get(&***n)
+                    .is_some_and(|b| b.origin != Origin::SelfName)
+            });
+            if let Some(name) = clash {
+                let msg = format!("Identifier '{name}' has already been declared");
+                self.run_id = saved_run;
+                return self.throw_error("SyntaxError", &msg);
+            }
         }
         if !strict {
             let early = names
@@ -6593,13 +6635,20 @@ impl Interp {
             }
             a::Stmt::Switch(sw) => self.exec_switch(sw, scope),
             a::Stmt::Try(t) => {
+                // UpdateEmpty(C, undefined): a try/catch statement with no value of its own completes `undefined`
+                self.reset_completion();
                 let mut result = self.exec_block(&t.block.stmts, scope);
                 // a `node:vm` timeout cannot be caught by the script
                 if let (Err(Ctl::Throw(v)), Some(h), false) = (&result, &t.handler, self.dl_hit) {
+                    self.reset_completion();
                     result = self.exec_catch(h, v, scope);
                 }
                 if let Some(f) = &t.finalizer {
+                    // a normally completing finally block leaves the try/catch value as the completion value
+                    let kept = self.current_completion();
+                    self.reset_completion();
                     self.exec_block(&f.stmts, scope)?; // an abrupt finalizer overrides, as in JS
+                    self.note_completion(kept);
                 }
                 result
             }
@@ -6614,6 +6663,7 @@ impl Interp {
                     }
                     prim => self.box_primitive(prim),
                 };
+                self.reset_completion();
                 self.exec(&w.body, &Scope::new_with(scope.clone(), o))
             }
         }
@@ -7453,10 +7503,33 @@ impl Interp {
                     Ok(Value::Bool(true))
                 }
                 a::Expr::Ident(i) => Ok(Value::Bool(self.delete_ident(scope, &i.sym)?)),
+                // `delete super.x` / `delete super[expr]`: the key expression runs (no ToPropertyKey), then it is a ReferenceError
+                a::Expr::SuperProp(sp) => {
+                    // GetThisBinding comes first: an uninitialised `this` (before `super()`) is its own ReferenceError
+                    if matches!(self.this_of(scope), Value::Hole) {
+                        return self.throw_error(
+                            "ReferenceError",
+                            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+                        );
+                    }
+                    if let a::SuperProp::Computed(c) = &sp.prop {
+                        self.eval(&c.expr, scope)?;
+                    }
+                    self.throw_error("ReferenceError", "Unsupported reference to 'super'")
+                }
                 _ => Ok(Value::Bool(true)),
             },
             _ => {
                 let v = self.eval(&u.arg, scope)?;
+                // `-`, `+` and `~` convert an object operand through ToPrimitive first (`-Object(1n)` is a BigInt negation)
+                let v = match (&v, u.op) {
+                    (Value::Object(_), a::UnaryOp::Minus | a::UnaryOp::Plus | a::UnaryOp::Tilde)
+                        if !is_symbol_object(&v) =>
+                    {
+                        self.primitive_of(&v, extras::Hint::Number)?
+                    }
+                    _ => v,
+                };
                 Ok(match u.op {
                     a::UnaryOp::Bang => Value::Bool(!v.truthy()),
                     a::UnaryOp::Minus => match &v {
@@ -8110,8 +8183,34 @@ impl Interp {
         self.write_loc(&loc, value, scope)
     }
 
+    /// ToNumeric(v) for an operand: ToPrimitive (a Symbol is a TypeError), then a Number or BigInt.
+    fn to_numeric_value(&mut self, v: &Value) -> R<Value> {
+        let p = if matches!(v, Value::Object(_)) && !is_symbol_object(v) {
+            self.primitive_of(v, extras::Hint::Number)?
+        } else {
+            v.clone()
+        };
+        if is_symbol_object(&p) {
+            return self.throw_error("TypeError", "Cannot convert a Symbol value to a number");
+        }
+        Ok(match p {
+            Value::BigInt(_) => p,
+            other => Value::Number(self.tonum_numeric(&other)?),
+        })
+    }
+
     fn binary(&mut self, op: a::BinaryOp, l: &Value, r: &Value) -> R<Value> {
         use a::BinaryOp as B;
+        // numeric operators convert the left operand completely (ToPrimitive, Symbol check) before the right one
+        if matches!(
+            op,
+            B::Sub | B::Mul | B::Div | B::Mod | B::Exp | B::BitAnd | B::BitOr | B::BitXor | B::LShift | B::RShift | B::ZeroFillRShift
+        ) && (matches!(l, Value::Object(_)) || matches!(r, Value::Object(_)))
+        {
+            let ln = self.to_numeric_value(l)?;
+            let rn = self.to_numeric_value(r)?;
+            return self.binary(op, &ln, &rn);
+        }
         // `+` converts a Symbol operand before ToPrimitive could turn it into its `toString` text
         if matches!(op, B::Add) {
             self.reject_symbol_operand(l)?;
@@ -8195,7 +8294,8 @@ impl Interp {
             }
             B::Exp => {
                 let (x, y) = num(self)?;
-                Value::Number(x.powf(y))
+                // `powf` differs from Number::exponentiate when |x| is 1 and y is infinite (NaN in JS)
+                Value::Number(if x.abs() == 1.0 && y.is_infinite() { f64::NAN } else { x.powf(y) })
             }
             B::BitAnd => {
                 let (x, y) = num(self)?;
@@ -8227,8 +8327,7 @@ impl Interp {
             B::NotEq => Value::Bool(!self.loose_equals(l, r)),
             B::Lt | B::LtEq | B::Gt | B::GtEq => {
                 if let (Value::Str(x), Value::Str(y)) = (l, r) {
-                    // ponytail: compares by code point; JS compares UTF-16 code units
-                    let ord = x.cmp(y);
+                    let ord = builtins::cmp_utf16(x, y);
                     return Ok(Value::Bool(match op {
                         B::Lt => ord.is_lt(),
                         B::LtEq => ord.is_le(),

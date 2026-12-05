@@ -487,7 +487,8 @@ impl Token {
             Token::Await => {
                 ctx.contains(Context::InAsync)
                     || ctx.contains(Context::InStaticBlock)
-                    || ctx.contains(Context::Strict)
+                    // thaw: `await` is an identifier in strict scripts (only module code reserves it)
+                    || ctx.contains(Context::Module)
             }
             Token::Yield => ctx.contains(Context::InGenerator) || ctx.contains(Context::Strict),
 
