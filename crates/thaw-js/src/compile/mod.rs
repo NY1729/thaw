@@ -18,6 +18,8 @@ mod diff_tests;
 #[cfg(test)]
 mod diff_tests_args;
 #[cfg(test)]
+mod diff_tests_async;
+#[cfg(test)]
 mod diff_tests_calls;
 #[cfg(test)]
 mod diff_tests_class;
