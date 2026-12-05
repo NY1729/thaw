@@ -151,3 +151,45 @@ fn primitive_receivers() {
         "#,
     );
 }
+
+#[test]
+fn private_members_compile_and_match() {
+    let out = same(
+        r#"
+        class Counter {
+          #n = 0; static #made = 0; #log = [];
+          constructor(start) { this.#n = start; Counter.#made++; }
+          inc(by) { this.#n += by; this.#log.push(this.#n); return this.#n; }
+          bump() { return ++this.#n + this.#n++; }
+          get #double() { return this.#n * 2; }
+          set #double(v) { this.#n = v / 2; }
+          #helper(x) { return x + this.#n; }
+          run(x) { this.#double = x * 2; return this.#double + this.#helper(1); }
+          peek(o) { return o?.#n; }
+          static made() { return Counter.#made; }
+          static has(o) { return #n in o; }
+          history() { return this.#log.join(); }
+        }
+        var c = new Counter(5);
+        for (var i = 0; i < 3; i++) console.log(c.inc(i), c.bump(), c.run(i));
+        console.log(c.peek(c), c.peek(null), Counter.made(), Counter.has(c), Counter.has({}), c.history());
+        try { c.peek({}); } catch (e) { console.log(e.constructor.name); }
+        try { Counter.prototype.inc.call({}, 1); } catch (e) { console.log(e.constructor.name); }
+        "#,
+    );
+    assert!(out.len() >= 5);
+}
+
+#[test]
+fn private_keys_differ_per_class_evaluation() {
+    same(
+        r#"
+        function make() { return class { #v = 1; static get(o) { return o.#v; } set(o) { o.#v = 2; return o.#v; } }; }
+        var A = make(), B = make();
+        var a = new A(), b = new B();
+        for (var i = 0; i < 3; i++) console.log(A.get(a), B.get(b));
+        try { A.get(b); } catch (e) { console.log(e.constructor.name); }
+        try { new B().set(a); } catch (e) { console.log(e.constructor.name); }
+        "#,
+    );
+}
