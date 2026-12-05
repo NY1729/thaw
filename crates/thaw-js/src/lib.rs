@@ -8598,6 +8598,15 @@ fn host_thread_stack_has_room(_sp: usize) -> bool {
 }
 
 pub(crate) fn put(o: &Obj, key: &str, value: Value) {
+    put_key(o, key, || key.into(), value);
+}
+
+/// `put` for a key that is already an `Rc<str>`: a new property shares it instead of copying the text.
+pub(crate) fn put_rc(o: &Obj, key: &Rc<str>, value: Value) {
+    put_key(o, key, || key.clone(), value);
+}
+
+fn put_key(o: &Obj, key: &str, new_key: impl FnOnce() -> Rc<str>, value: Value) {
     let pos = o.position(key);
     let mut props = o.raw_props.borrow_mut();
     match pos.map(|i| &mut props[i]) {
@@ -8606,7 +8615,7 @@ pub(crate) fn put(o: &Obj, key: &str, value: Value) {
             o,
             &mut props,
             Prop {
-                key: key.into(),
+                key: new_key(),
                 slot: Slot::Data(value),
                 enumerable: true,
                 writable: true,
