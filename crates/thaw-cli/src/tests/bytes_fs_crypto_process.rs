@@ -944,3 +944,46 @@ function main(): void {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "2499997500075 7 9\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_typed_array_parameters_stay_native() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_array_parameters_stay_native-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function sum(a: Int32Array): number {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i];
+  return s;
+}
+function bump(a: Float64Array, by: number): void {
+  for (let i = 0; i < a.length; i++) a[i] += by;
+}
+function fillBig(a: BigInt64Array): bigint {
+  a.fill(3n);
+  return a[0] + a[a.length - 1];
+}
+function main(): void {
+  const n = 2000000;
+  const a = new Int32Array(n);
+  for (let i = 0; i < n; i++) a[i] = i % 7;
+  console.log(sum(a), sum(a));
+  const f = new Float64Array(4);
+  bump(f, 0.5); bump(f, 1);
+  console.log(f[0], f[3]);
+  const b = new BigInt64Array(3);
+  console.log(fillBig(b), b[1]);
+  const raw = new Int32Array(3);
+  raw[2] = 9;
+  const slice = raw.subarray(1);
+  console.log(sum(slice), sum(raw));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "5999995 5999995\n1.5 1.5\n6n 3n\n9 9\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

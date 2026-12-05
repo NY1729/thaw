@@ -232,6 +232,7 @@ fn lower_module_once(module: &Module) -> Result<HirProgram, String> {
     FN_LOCS.with(|locs| locs.borrow_mut().clear());
     CALLBACK_VIA.with(|via| via.borrow_mut().clear());
     let mut normalized = normalize_module_for_lowering(module)?;
+    native_typed_parameters(&mut normalized);
     delay_top_level_closures(&mut normalized);
     let mut program = lower_normalized_module(&normalized)?;
     program.fn_locs = FnLocs(FN_LOCS.with(|locs| std::mem::take(&mut *locs.borrow_mut())));
