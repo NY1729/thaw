@@ -46,6 +46,8 @@ fn normalize(lines: &[String]) -> Vec<String> {
 /// way. Each entry must still mismatch, or the test fails until the entry is removed.
 enum Gap {
     Message(&'static str, &'static str),
+    // no gap needs it today; the hook stays for a future probe line that differs in more than wording
+    #[allow(dead_code)]
     Divergence(&'static str, &'static str),
 }
 
@@ -91,10 +93,6 @@ const ERRORS_GAPS: &[Gap] = &[
     Message(
         "SyntaxError: Illegal break statement",
         "parser message text",
-    ),
-    Divergence(
-        "SyntaxError: Duplicate __proto__ fields are not allowed in object literals",
-        "a duplicate __proto__ is not an early error in script code (SWC parse_script)",
     ),
     Message(
         "SyntaxError: Strict mode code may not include a with statement",
