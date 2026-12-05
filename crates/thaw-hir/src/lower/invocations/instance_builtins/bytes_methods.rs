@@ -396,6 +396,88 @@ impl<'a> FnLowerer<'a> {
         ))
     }
 
+    /// `Atomics.<operation>(ta, index, ...)` on a native integer typed array: bounds-checked, then one runtime call
+    /// that performs the sequentially consistent operation at the element width. `None` for anything else (the
+    /// dynamic `Atomics` stays in charge).
+    #[inline(never)]
+    fn lower_native_atomics(&mut self, operation: &str, call: &CallExpr) -> Result<Option<HirExpr>, String> {
+        let (code, operands): (f64, usize) = match operation {
+            "load" => (0.0, 2),
+            "store" => (1.0, 3),
+            "add" => (2.0, 3),
+            "sub" => (3.0, 3),
+            "and" => (4.0, 3),
+            "or" => (5.0, 3),
+            "xor" => (6.0, 3),
+            "exchange" => (7.0, 3),
+            "compareExchange" => (8.0, 4),
+            _ => return Ok(None),
+        };
+        if call.args.len() != operands {
+            return Ok(None);
+        }
+        let array = self.lower_expr(&call.args[0].expr)?;
+        let HirType::TypedArray(kind) = self.infer_expr_type_inner(&array)? else {
+            return Ok(None);
+        };
+        if !kind.supports_atomics() {
+            return Ok(None);
+        }
+        let mut bindings = Vec::new();
+        let array = self.bind_native_bytes_receiver(array, &mut bindings);
+        let mut operand = |this: &mut Self, position: usize| -> Result<HirExpr, String> {
+            match call.args.get(position) {
+                Some(argument) => {
+                    let value = this.lower_expr(&argument.expr)?;
+                    let value = this.coerce_primitive_to_number(value)?;
+                    Ok(this.bind_bytes_number("__thaw_atomics_operand", value, &mut bindings))
+                }
+                None => Ok(HirExpr::Lit(HirLit::F64(0.0))),
+            }
+        };
+        let index = operand(self, 1)?;
+        let value = operand(self, 2)?;
+        let replacement = operand(self, 3)?;
+        let invalid = HirExpr::Conditional(
+            Box::new(HirExpr::BinOp(
+                BinOp::EqEqEq,
+                Box::new(index.clone()),
+                Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_math_trunc".into())), vec![index.clone()])),
+            )),
+            Box::new(HirExpr::Conditional(
+                Box::new(HirExpr::BinOp(BinOp::GtEq, Box::new(index.clone()), Box::new(HirExpr::Lit(HirLit::F64(0.0))))),
+                Box::new(HirExpr::BinOp(
+                    BinOp::GtEq,
+                    Box::new(index.clone()),
+                    Box::new(HirExpr::ArrayLen(Box::new(array.clone()))),
+                )),
+                Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                HirType::Bool,
+            )),
+            Box::new(HirExpr::Lit(HirLit::Bool(true))),
+            HirType::Bool,
+        );
+        let check = HirExpr::Conditional(
+            Box::new(invalid),
+            Box::new(Self::bytes_range_throw(vec![HirExpr::Lit(HirLit::Str("Invalid atomic access index".into()))], "")),
+            Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+            HirType::F64,
+        );
+        let access = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_atomics".into())),
+            vec![
+                array,
+                HirExpr::Lit(HirLit::F64(code)),
+                index,
+                value,
+                replacement,
+                HirExpr::Lit(HirLit::F64(kind.code())),
+            ],
+        );
+        let result = HirExpr::EvalThen(Box::new(check), Box::new(access));
+        Ok(Some(self.wrap_call_argument_bindings(result, &bindings)?))
+    }
+
     /// `new Int32Array(buffer, offset, length)` with the spec's RangeError checks (alignment, bounds), then the view.
     #[inline(never)]
     fn typed_view_with_checks(
@@ -1099,6 +1181,17 @@ impl<'a> FnLowerer<'a> {
         };
         let branch = |cond: HirExpr, then: HirExpr, other: HirExpr| {
             HirExpr::Conditional(Box::new(cond), Box::new(then), Box::new(other), HirType::F64)
+        };
+        // A `SharedArrayBuffer` the declaration gate proved is only measured / viewed by native typed arrays is a
+        // plain native buffer (one thread: nothing can tell it from an `ArrayBuffer`).
+        let class = if class == "SharedArrayBuffer" {
+            if args.len() == 1 && self.native_u8_args.contains(&(args.as_ptr() as usize)) {
+                "ArrayBuffer"
+            } else {
+                return Ok(None);
+            }
+        } else {
+            class
         };
         let mut bindings = Vec::new();
         let result = match (class, args.len()) {

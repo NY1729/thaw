@@ -48,6 +48,10 @@ struct OnlyIndexed<'a> {
     allow_props: bool,
     /// Methods, iteration and `set` (typed arrays whose elements are numbers).
     allow_methods: bool,
+    /// `Atomics.op(name, ...)` calls (integer typed arrays).
+    allow_atomics: bool,
+    /// `.buffer` reads (a view over a native `SharedArrayBuffer` must not expose the buffer).
+    allow_buffer: bool,
 }
 impl Visit for OnlyIndexed<'_> {
     fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
@@ -57,6 +61,23 @@ impl Visit for OnlyIndexed<'_> {
     fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
         if self.allow_tag && is_object_tag_read_of(call, self.name) {
             return;
+        }
+        // `Atomics.add(name, i, v)`: the typed array operand is read natively.
+        if self.allow_atomics {
+            if let Callee::Expr(callee) = &call.callee {
+                if let Expr::Member(member) = callee.as_ref() {
+                    if matches!(member.obj.as_ref(), Expr::Ident(a) if a.sym == "Atomics")
+                        && matches!(&member.prop, swc_ecma_ast::MemberProp::Ident(p) if ATOMICS_OPERATIONS.contains(&p.sym.as_ref()))
+                        && matches!(call.args.first(), Some(first) if first.spread.is_none() && matches!(first.expr.as_ref(), Expr::Ident(i) if i.sym == self.name))
+                        && call.args.iter().all(|argument| argument.spread.is_none())
+                    {
+                        for argument in &call.args[1..] {
+                            argument.visit_with(self);
+                        }
+                        return;
+                    }
+                }
+            }
         }
         // `name.set(source)`: only an array literal source is native (any other typed value would reach it unconverted).
         if let Callee::Expr(callee) = &call.callee {
@@ -78,7 +99,8 @@ impl Visit for OnlyIndexed<'_> {
             swc_ecma_ast::MemberProp::Computed(_) => true,
             swc_ecma_ast::MemberProp::Ident(prop) => {
                 prop.sym == "length"
-                    || (self.allow_props && matches!(prop.sym.as_ref(), "byteLength" | "byteOffset" | "buffer"))
+                    || (self.allow_props && matches!(prop.sym.as_ref(), "byteLength" | "byteOffset"))
+                    || (self.allow_props && self.allow_buffer && prop.sym == "buffer")
                     || (self.allow_methods
                         && matches!(
                             prop.sym.as_ref(),
@@ -119,6 +141,7 @@ impl Visit for OnlyIndexed<'_> {
     }
 }
 
+const ATOMICS_OPERATIONS: &[&str] = &["load", "store", "add", "sub", "and", "or", "xor", "exchange", "compareExchange"];
 const SELF_RETURNING_TYPED_METHODS: &[&str] = &["fill", "reverse", "sort", "copyWithin"];
 const PRODUCING_TYPED_METHODS: &[&str] = &["subarray", "slice", "map", "filter", "toSorted", "toReversed", "with"];
 
@@ -133,8 +156,69 @@ fn method_of<'e>(name: &str, expr: &'e Expr, methods: &[&str]) -> Option<&'e swc
     (matches!(member.obj.as_ref(), Expr::Ident(id) if id.sym == name) && methods.contains(&prop.sym.as_ref())).then_some(call)
 }
 
+/// Whether a `SharedArrayBuffer` binding is used only through `.byteLength` and as the buffer of integer typed arrays
+/// that are themselves native and never expose `.buffer` (so the buffer is never observable as a value).
+fn shared_buffer_uses_ok(name: &str, stmts: &[Stmt]) -> bool {
+    struct BufferUses<'a> {
+        name: &'a str,
+        ok: bool,
+    }
+    impl Visit for BufferUses<'_> {
+        fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+            self.ok &= ident.sym != self.name;
+        }
+        fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+            let measured = matches!(member.obj.as_ref(), Expr::Ident(id) if id.sym == self.name)
+                && matches!(&member.prop, swc_ecma_ast::MemberProp::Ident(prop) if prop.sym == "byteLength");
+            if !measured {
+                member.visit_children_with(self);
+            }
+        }
+    }
+    let mut uses = BufferUses { name, ok: true };
+    for (at, statement) in stmts.iter().enumerate() {
+        if let Stmt::Decl(Decl::Var(declaration)) = statement {
+            let views = declaration.kind == VarDeclKind::Const
+                && declaration.decls.iter().all(|declarator| {
+                    matches!(&declarator.name, Pat::Ident(binding) if binding.type_ann.is_none())
+                        && matches!(declarator.init.as_deref(), Some(Expr::New(construction))
+                            if construction.callee.as_ident().and_then(|class| TypedKind::from_class(&class.sym)).is_some_and(TypedKind::supports_atomics)
+                                && construction.args.as_deref().is_some_and(|args| (1..=3).contains(&args.len())
+                                    && matches!(args[0].expr.as_ref(), Expr::Ident(first) if first.sym == name)
+                                    && args.iter().all(|argument| argument.spread.is_none())))
+                });
+            if views {
+                for declarator in &declaration.decls {
+                    let (Pat::Ident(binding), Some(Expr::New(construction))) = (&declarator.name, declarator.init.as_deref()) else {
+                        continue;
+                    };
+                    for argument in &construction.args.as_deref().unwrap_or_default()[1..] {
+                        argument.visit_with(&mut uses);
+                    }
+                    uses.ok &= native_uses_ok_with(binding.id.sym.as_ref(), &stmts[at + 1..], true, true, true, false);
+                }
+                continue;
+            }
+        }
+        statement.visit_with(&mut uses);
+    }
+    uses.ok
+}
+
 fn native_uses_ok(name: &str, stmts: &[Stmt], typed: bool, methods: bool) -> bool {
-    let mut uses = OnlyIndexed { name, ok: true, allow_tag: !typed, allow_props: typed, allow_methods: typed && methods };
+    native_uses_ok_with(name, stmts, typed, methods, false, true)
+}
+
+fn native_uses_ok_with(name: &str, stmts: &[Stmt], typed: bool, methods: bool, atomics: bool, buffer_ok: bool) -> bool {
+    let mut uses = OnlyIndexed {
+        name,
+        ok: true,
+        allow_tag: !typed,
+        allow_props: typed,
+        allow_methods: typed && methods,
+        allow_atomics: typed && atomics,
+        allow_buffer: buffer_ok,
+    };
     for (at, statement) in stmts.iter().enumerate() {
         if typed && methods {
             if let Stmt::Expr(expression) = statement {
@@ -156,7 +240,7 @@ fn native_uses_ok(name: &str, stmts: &[Stmt], typed: bool, methods: bool) -> boo
                         if let Some(call) = call {
                             call.args.visit_with(&mut uses);
                         }
-                        uses.ok &= native_uses_ok(binding.id.sym.as_ref(), &stmts[at + 1..], true, true);
+                        uses.ok &= native_uses_ok_with(binding.id.sym.as_ref(), &stmts[at + 1..], true, true, atomics, buffer_ok);
                     }
                     continue;
                 }
@@ -937,6 +1021,17 @@ impl<'a> FnLowerer<'a> {
             }
             let Expr::New(construction) = init else { continue };
             let Some(arguments) = construction.args.as_deref() else { continue };
+            // `const sab = new SharedArrayBuffer(n)`: native when it is only measured or viewed by native typed arrays.
+            if construction.callee.as_ident().is_some_and(|class| class.sym == "SharedArrayBuffer") {
+                if arguments.len() == 1
+                    && arguments[0].spread.is_none()
+                    && binding.type_ann.is_none()
+                    && shared_buffer_uses_ok(binding.id.sym.as_ref(), later)
+                {
+                    self.native_u8_args.insert(arguments.as_ptr() as usize);
+                }
+                continue;
+            }
             let typed_class = construction.callee.as_ident().is_some_and(|class| class.sym != "Uint8Array");
             if !(arguments.len() == 1 || (typed_class && arguments.len() <= 3))
                 || construction
@@ -951,11 +1046,14 @@ impl<'a> FnLowerer<'a> {
             if typed && binding.type_ann.is_some() {
                 continue;
             }
-            let ok = native_uses_ok(
+            let kind = construction.callee.as_ident().and_then(|class| TypedKind::from_class(&class.sym));
+            let ok = native_uses_ok_with(
                 binding.id.sym.as_ref(),
                 later,
                 typed,
-                !construction.callee.as_ident().and_then(|class| TypedKind::from_class(&class.sym)).is_some_and(TypedKind::is_big),
+                !kind.is_some_and(TypedKind::is_big),
+                kind.is_some_and(TypedKind::supports_atomics),
+                true,
             );
             if ok {
                 self.native_u8_args.insert(arguments.as_ptr() as usize);

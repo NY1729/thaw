@@ -1509,6 +1509,60 @@ pub unsafe extern "C" fn thaw_typed_set(buffer: *mut u8, index: f64, value: f64,
     value
 }
 
+/// One `Atomics` operation at element `index` of an integer typed array, sequentially consistent. `op`: 0 load,
+/// 1 store (returns the stored integer), 2 add, 3 sub, 4 and, 5 or, 6 xor, 7 exchange, 8 compareExchange
+/// (`value` expected, `replacement` new); the others return the previous value.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record of an integer kind and `index` in range (the lowering checks both).
+#[no_mangle]
+pub unsafe extern "C" fn thaw_atomics(buffer: *const u8, op: f64, index: f64, value: f64, replacement: f64, kind: f64) -> f64 {
+    use std::sync::atomic::{AtomicI16, AtomicI32, AtomicI8, AtomicU16, AtomicU32, Ordering::SeqCst};
+    let (Some(view), Some(width)) = (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind)) else {
+        return f64::NAN;
+    };
+    if !(index >= 0.0 && index < view.len as f64) {
+        return f64::NAN;
+    }
+    let at = unsafe { view.base.add(index as usize * width) };
+    // ToIntegerOrInfinity then the element conversion: truncate, wrap modulo 2^64 (enough for every width).
+    // (Beyond 2^100 every double is a multiple of 2^48, so the low 32 bits are zero.)
+    let wrap = |v: f64| -> i64 { if v.is_finite() && v.abs() < 1.2676506002282294e30 { (v.trunc() as i128) as i64 } else { 0 } };
+    let (operand, replace) = (wrap(value), wrap(replacement));
+    let stored = if value.is_nan() { 0.0 } else { value.trunc() };
+    macro_rules! operate {
+        ($atomic:ty, $int:ty) => {{
+            let cell = unsafe { <$atomic>::from_ptr(at.cast::<$int>()) };
+            let (v, r) = (operand as $int, replace as $int);
+            let old = match op as u8 {
+                0 => cell.load(SeqCst),
+                1 => {
+                    cell.store(v, SeqCst);
+                    return stored;
+                }
+                2 => cell.fetch_add(v, SeqCst),
+                3 => cell.fetch_sub(v, SeqCst),
+                4 => cell.fetch_and(v, SeqCst),
+                5 => cell.fetch_or(v, SeqCst),
+                6 => cell.fetch_xor(v, SeqCst),
+                7 => cell.swap(v, SeqCst),
+                _ => match cell.compare_exchange(v, r, SeqCst, SeqCst) {
+                    Ok(old) | Err(old) => old,
+                },
+            };
+            f64::from(old)
+        }};
+    }
+    match kind as u8 {
+        1 => operate!(AtomicI8, i8),
+        3 => operate!(AtomicI16, i16),
+        4 => operate!(AtomicU16, u16),
+        5 => operate!(AtomicI32, i32),
+        _ => operate!(AtomicU32, u32),
+    }
+}
+
 #[no_mangle]
 /// `bigIntTyped[i]`: the element as a bigint handle (0n for an out-of-range index; the lowering checks bounds first).
 ///

@@ -592,6 +592,21 @@ impl<'a> FnLowerer<'a> {
         if let Some(rejected) = self.try_lower_executor_reject(call)? {
             return Ok(rejected);
         }
+        // `Atomics.add(nativeIntegerTypedArray, i, v)` and friends.
+        if let Callee::Expr(callee) = &call.callee {
+            if let Expr::Member(member) = callee.as_ref() {
+                if let (Expr::Ident(object), MemberProp::Ident(property)) = (member.obj.as_ref(), &member.prop) {
+                    if object.sym == *"Atomics"
+                        && !self.scope.contains_key("Atomics")
+                        && call.args.iter().all(|argument| argument.spread.is_none())
+                    {
+                        if let Some(native) = self.lower_native_atomics(property.sym.as_ref(), call)? {
+                            return Ok(native);
+                        }
+                    }
+                }
+            }
+        }
         let event_method = matches!(&call.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Member(member)
             if matches!(&member.prop, MemberProp::Ident(name)
                 if matches!(name.sym.as_ref(), "on" | "once" | "off" | "emit" | "addListener" | "removeListener" | "listenerCount"))));

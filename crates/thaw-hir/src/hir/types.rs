@@ -208,6 +208,14 @@ impl TypedKind {
         matches!(self, Self::BigI64 | Self::BigU64)
     }
 
+    /// The integer kinds `Atomics` accepts (not clamped, float or BigInt).
+    pub fn supports_atomics(self) -> bool {
+        matches!(
+            self,
+            Self::I8 | Self::I16 | Self::U16 | Self::I32 | Self::U32
+        )
+    }
+
     /// Bytes per element.
     pub fn width(self) -> usize {
         match self {

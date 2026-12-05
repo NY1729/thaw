@@ -778,3 +778,36 @@ fn native_float16_typed_arrays_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1.5 65504 65504 Infinity 0 5.960464477539063e-8 0.0999755859375 -Infinity 8 16\n2048,2052,0.300048828125,NaN,-Infinity,0.00006103515625,0.00006097555160522461\n2 2 3.140625\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_shared_array_buffer_and_atomics_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_sab_atomics-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const sab = new SharedArrayBuffer(16);
+  const ia = new Int32Array(sab);
+  const u8 = new Int8Array(sab, 8, 4);
+  console.log(sab.byteLength, ia.length, u8.length);
+  console.log(Atomics.add(ia, 0, 5), Atomics.add(ia, 0, 7), Atomics.load(ia, 0));
+  console.log(Atomics.sub(ia, 0, 2), Atomics.and(ia, 0, 6), Atomics.or(ia, 0, 9), Atomics.xor(ia, 0, 3), ia[0]);
+  console.log(Atomics.exchange(ia, 1, -4), Atomics.compareExchange(ia, 1, -4, 100), Atomics.compareExchange(ia, 1, 1, 7), Atomics.load(ia, 1));
+  console.log(Atomics.store(ia, 2, 3.9), Atomics.store(ia, 3, 4294967297), ia[2], ia[3]);
+  console.log(Atomics.add(u8, 0, 130), Atomics.load(u8, 0), Atomics.add(u8, 0, 1));
+  ia[2] = 1000;
+  console.log(Atomics.load(ia, 2));
+  try { Atomics.load(ia, 4); } catch (e) { console.log((e as Error).name, (e as Error).message); }
+  try { Atomics.add(ia, -1, 1); } catch (e) { console.log((e as Error).name, (e as Error).message); }
+  const plain = new Uint16Array(2);
+  console.log(Atomics.add(plain, 1, 70000), plain[1]);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "16 4 4\n0 5 12\n12 10 2 11 8\n0 -4 100 100\n3 4294967297 3 1\n3 -123 -123\n1000\nRangeError Invalid atomic access index\nRangeError Invalid atomic access index\n0 4464\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
