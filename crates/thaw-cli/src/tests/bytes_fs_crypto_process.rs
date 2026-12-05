@@ -1118,3 +1118,34 @@ if (isMainThread) {
     // Expected output produced by Node 22 running the same program.
     assert_eq!(output, "sync local true\nworker got ping\nmain port got 1\nmain port got 2\nmain port got 3\nmain port closed\nworker port closed\nexit 0\n");
 }
+
+#[test]
+fn native_worker_threads_sixteen_workers_post_many_messages() {
+    let worker = r#"import { parentPort, workerData } from "node:worker_threads";
+function run(): void {
+  for (let i = 0; i < 50; i++) parentPort!.postMessage({ id: workerData.id, i });
+}
+run();
+"#;
+    let main = r#"import { Worker } from "node:worker_threads";
+function main(): void {
+  let received = 0;
+  let sum = 0;
+  let exited = 0;
+  for (let t = 0; t < 16; t++) {
+    const worker = new Worker(new URL("./w.ts", import.meta.url), { workerData: { id: t } });
+    worker.on("message", (message: { id: number; i: number }) => {
+      received++;
+      sum += message.id + message.i;
+    });
+    worker.on("exit", () => {
+      exited++;
+      if (exited === 16) console.log("received", received, "sum", sum);
+    });
+  }
+}
+"#;
+    let output = native_worker_program_output("native_worker_many_messages", &[("main.ts", main), ("w.ts", worker)]);
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(output, "received 800 sum 25600\n");
+}
