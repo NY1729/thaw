@@ -1282,6 +1282,60 @@ unsafe extern "C" {
 }
 
 impl BytesRef {
+    /// The inspector node of a native typed array (`Int32Array(3) [ 1, 2, 3 ]`), read from its element kind.
+    fn typed_node(&self) -> crate::inspect::Node {
+        let (name, width) = match self.typed {
+            1 => ("Int8Array", 1),
+            2 => ("Uint8ClampedArray", 1),
+            3 => ("Int16Array", 2),
+            4 => ("Uint16Array", 2),
+            5 => ("Int32Array", 4),
+            6 => ("Uint32Array", 4),
+            7 => ("Float32Array", 4),
+            8 => ("Float64Array", 8),
+            9 => ("BigInt64Array", 8),
+            10 => ("BigUint64Array", 8),
+            _ => ("Float16Array", 2),
+        };
+        let data = unsafe { thaw_bytes_data(self.record) };
+        let count = self.len();
+        let read = |index: usize| -> crate::inspect::Node {
+            // SAFETY: `index < count` elements of `width` bytes lie inside the view.
+            let at = unsafe { data.add(index * width) };
+            unsafe {
+                match self.typed {
+                    1 => crate::inspect::Node::Number(f64::from(at.cast::<i8>().read_unaligned())),
+                    2 => crate::inspect::Node::Number(f64::from(at.read_unaligned())),
+                    3 => crate::inspect::Node::Number(f64::from(at.cast::<i16>().read_unaligned())),
+                    4 => crate::inspect::Node::Number(f64::from(at.cast::<u16>().read_unaligned())),
+                    5 => crate::inspect::Node::Number(f64::from(at.cast::<i32>().read_unaligned())),
+                    6 => crate::inspect::Node::Number(f64::from(at.cast::<u32>().read_unaligned())),
+                    7 => crate::inspect::Node::Number(f64::from(at.cast::<f32>().read_unaligned())),
+                    8 => crate::inspect::Node::Number(at.cast::<f64>().read_unaligned()),
+                    9 => {
+                        crate::inspect::Node::BigInt(at.cast::<i64>().read_unaligned().to_string())
+                    }
+                    10 => {
+                        crate::inspect::Node::BigInt(at.cast::<u64>().read_unaligned().to_string())
+                    }
+                    _ => crate::inspect::Node::Number(half_bits_to_f64(
+                        at.cast::<u16>().read_unaligned(),
+                    )),
+                }
+            }
+        };
+        let items = if data.is_null() {
+            Vec::new()
+        } else {
+            (0..count).map(read).collect()
+        };
+        crate::inspect::Node::Typed {
+            name: name.into(),
+            items,
+            extra: Vec::new(),
+        }
+    }
+
     fn len(&self) -> usize {
         unsafe { thaw_bytes_console_info(self.record, 1.0) as usize }
     }
@@ -6588,6 +6642,9 @@ fn inspect_node(value: &Value, stack: &mut Vec<usize>) -> crate::inspect::Node {
         return host_inspect_node(lease, stack);
     }
     if let Value::Bytes(bytes) = value {
+        if bytes.typed != 0 {
+            return bytes.typed_node();
+        }
         let data = bytes.bytes().to_vec();
         return match bytes.kind() {
             0 => Node::Buffer(data),
@@ -18249,5 +18306,18 @@ mod bytes_pin_tests {
         thaw_bytes_unpin(second);
         assert_eq!(thaw_bytes_pin_count(), before);
         assert_eq!(Rc::strong_count(&bytes), 1);
+    }
+}
+
+/// IEEE half precision bits as a number.
+fn half_bits_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 31);
+    let mantissa = f64::from(bits & 1023);
+    sign * match exponent {
+        0 => mantissa * 2f64.powi(-24),
+        31 if mantissa == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        _ => (1.0 + mantissa / 1024.0) * 2f64.powi(exponent - 15),
     }
 }

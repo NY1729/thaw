@@ -987,3 +987,36 @@ function main(): void {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "5999995 5999995\n1.5 1.5\n6n 3n\n9 9\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_typed_arrays_print_and_spread_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_arrays_print_and_spread_like_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = new Int32Array(5);
+  for (let i = 0; i < 5; i++) a[i] = i * i - 3;
+  console.log(a);
+  console.log("typed", a, a.length);
+  const f = new Float32Array(3);
+  f[0] = 1.5; f[2] = -2;
+  console.log(f, [...f, 9]);
+  const b = new BigInt64Array(2);
+  b[1] = -7n;
+  console.log(b);
+  const u = new Uint8ClampedArray(2);
+  u[0] = 300;
+  console.error(u);
+  const sp = [...a];
+  console.log(sp, Math.max(...sp));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected stdout produced by Node 22 running the same program (the console.error line goes to stderr).
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "Int32Array(5) [ -3, -2, 1, 6, 13 ]\ntyped Int32Array(5) [ -3, -2, 1, 6, 13 ] 5\nFloat32Array(3) [ 1.5, 0, -2 ] [ 1.5, 0, -2, 9 ]\nBigInt64Array(2) [ 0n, -7n ]\n[ -3, -2, 1, 6, 13 ] 13\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
