@@ -75,14 +75,16 @@ pub(crate) const PRELUDE: &str = r#"
   function mkError(name, Parent) {
     var C = function (message, options) {
       if (new.target === undefined && !(this instanceof C)) return new C(message, options);
-      if (message !== undefined) def(this, 'message', String(message));
+      // ToString (a Symbol throws): the template literal converts exactly once
+      var msgText = message !== undefined ? `${message}` : undefined;
+      if (message !== undefined) def(this, 'message', msgText);
       if (options !== null && typeof options === 'object' && 'cause' in options) def(this, 'cause', options.cause);
       var hook = usableHook();
       var file = scriptFile();
       // ponytail: one fake frame at 1:1 naming the script; no call-site tracking yet
       def(this, 'stack', typeof hook === 'function'
         ? formatStack(this, hook, __thaw_call_frames(C, E.stackTraceLimit, undefined))
-        : name + (message !== undefined ? ': ' + String(message) : '') + (file === undefined ? '' : '\n    at <anonymous> (' + file + ':1:1)'));
+        : name + (message !== undefined ? ': ' + msgText : '') + (file === undefined ? '' : '\n    at <anonymous> (' + file + ':1:1)'));
       markError(this);
     };
     def(C, 'name', name);

@@ -3570,8 +3570,14 @@ impl Interp {
                     &format!("Cannot read properties of {what} (reading '{key}')"),
                 );
             }
-            // a symbol reads through its record's prototype (the shared Symbol.prototype)
-            Value::Symbol(o) => &**o,
+            // a symbol reads through this realm's Symbol.prototype (not the first realm's the record was made with)
+            Value::Symbol(o) => {
+                holder = match self.symbol_ctor.as_ref().and_then(|c| find_own(c, "prototype")) {
+                    Some((Slot::Data(Value::Object(p)), _)) => p,
+                    _ => o.clone(),
+                };
+                &holder
+            }
             Value::Str(s) => {
                 if key == "length" {
                     return Ok(Value::Number(s.len16() as f64));

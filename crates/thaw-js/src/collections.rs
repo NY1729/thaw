@@ -756,7 +756,7 @@ impl Interp {
                 }
                 let desc = match arg(args, 0) {
                     Value::Undefined => None,
-                    v => Some(it.to_str(&v).into_rc()),
+                    v => Some(it.tostr(&v)?.into_rc()),
                 };
                 let (id, o) = symbol_table::new_symbol(sp.clone(), desc);
                 it.symbols_made.push(id);
@@ -776,7 +776,7 @@ impl Interp {
                     .map_or(Value::Undefined, |k| Value::Str(k.into())))
             });
             self.set_native(s, "for", move |it, _, args| {
-                let key = it.to_str(&arg(args, 0)).into_rc();
+                let key = it.tostr(&arg(args, 0))?.into_rc();
                 it.symbol_for(key)
             });
             // the same symbol objects in every realm of the thread
