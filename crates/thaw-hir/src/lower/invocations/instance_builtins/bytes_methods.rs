@@ -613,8 +613,12 @@ impl<'a> FnLowerer<'a> {
 
     /// `throw new RangeError(<parts>)` carrying a Node `code`.
     fn bytes_range_throw(parts: Vec<HirExpr>, code: &str) -> HirExpr {
+        Self::bytes_error_throw("RangeError", parts, code)
+    }
+
+    fn bytes_error_throw(error: &str, parts: Vec<HirExpr>, code: &str) -> HirExpr {
         let text = |value: &str| HirExpr::Lit(HirLit::Str(value.to_string()));
-        let mut all = vec![text("\u{1}RangeError\u{1}")];
+        let mut all = vec![text(&format!("\u{1}{error}\u{1}"))];
         all.extend(parts);
         if !code.is_empty() {
             all.push(text(&format!("\u{3}{code}")));
@@ -672,6 +676,49 @@ impl<'a> FnLowerer<'a> {
             Box::new(HirExpr::Lit(HirLit::F64(0.0))),
             HirType::F64,
         )
+    }
+
+    /// Node's `validateNumber(offset, "offset")` for a Buffer read/write: a statically non-number or dynamic argument that
+    /// is neither `undefined` nor a number throws `ERR_INVALID_ARG_TYPE`. `None` when the argument is a plain number.
+    /// ponytail: the "Received ..." tail distinguishes string/boolean only; null/array/object report their typeof.
+    fn bytes_offset_type_check(&mut self, argument: &HirExpr) -> Result<Option<HirExpr>, String> {
+        if !matches!(argument, HirExpr::Var(_) | HirExpr::Lit(_)) {
+            return Ok(None);
+        }
+        let text = |value: &str| HirExpr::Lit(HirLit::Str(value.to_string()));
+        let head = "The \"offset\" argument must be of type number. Received ";
+        let throw = |tail: Vec<HirExpr>| {
+            let mut parts = vec![text(head)];
+            parts.extend(tail);
+            Self::bytes_error_throw("TypeError", parts, "ERR_INVALID_ARG_TYPE")
+        };
+        match self.infer_expr_type(argument)? {
+            HirType::Str | HirType::StrLiteral(_) => Ok(Some(throw(vec![text("type string ('"), argument.clone(), text("')")]))),
+            HirType::Bool => Ok(Some(throw(vec![
+                text("type boolean ("),
+                HirExpr::Call(Box::new(HirExpr::Var("__thaw_bool_to_string".into())), vec![argument.clone()]),
+                text(")"),
+            ]))),
+            HirType::Json => {
+                let kind = HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_typeof".into())), vec![argument.clone()]);
+                let is = |name: &str| {
+                    HirExpr::BinOp(BinOp::EqEqEq, Box::new(kind.clone()), Box::new(text(name)))
+                };
+                let invalid = HirExpr::Conditional(
+                    Box::new(is("number")),
+                    Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+                    Box::new(HirExpr::Conditional(
+                        Box::new(is("undefined")),
+                        Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+                        Box::new(throw(vec![text("type "), kind.clone()])),
+                        HirType::F64,
+                    )),
+                    HirType::F64,
+                );
+                Ok(Some(invalid))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Node's `byteLength` check for the 1-6 byte `readUInt*`/`writeInt*` forms.
@@ -743,7 +790,11 @@ impl<'a> FnLowerer<'a> {
             ),
         );
         let integer = branch(
-            binary(BinOp::EqEqEq, &binary(BinOp::Mod, offset, number(1.0)), number(0.0)),
+            binary(
+                BinOp::EqEqEq,
+                &HirExpr::Call(Box::new(HirExpr::Var("__thaw_math_trunc".into())), vec![offset.clone()]),
+                offset.clone(),
+            ),
             bounds,
             Self::bytes_range_throw(
                 vec![
@@ -837,6 +888,7 @@ impl<'a> FnLowerer<'a> {
                     property.sym
                 ));
             };
+            let type_check = self.bytes_offset_type_check(offset)?;
             let value = number(self, value.clone())?;
             let offset = number(self, offset.clone())?;
             let value = self.bind_bytes_number("__thaw_bytes_write_value", value, &mut bindings);
@@ -856,6 +908,10 @@ impl<'a> FnLowerer<'a> {
                 &width_lit,
                 value_range.as_ref().map(|(min, max)| (&value, *min, *max)),
             );
+            let check = match type_check {
+                Some(first) => HirExpr::EvalThen(Box::new(first), Box::new(check)),
+                None => check,
+            };
             HirExpr::EvalThen(
                 Box::new(check),
                 Box::new(HirExpr::Call(
@@ -870,9 +926,14 @@ impl<'a> FnLowerer<'a> {
                     property.sym
                 ));
             };
+            let type_check = self.bytes_offset_type_check(offset)?;
             let offset = number(self, offset.clone())?;
             let offset = self.bind_bytes_number("__thaw_bytes_read_offset", offset, &mut bindings);
             let check = Self::bytes_access_check(&receiver, &offset, &width_lit, None);
+            let check = match type_check {
+                Some(first) => HirExpr::EvalThen(Box::new(first), Box::new(check)),
+                None => check,
+            };
             HirExpr::EvalThen(
                 Box::new(check),
                 Box::new(HirExpr::Call(
