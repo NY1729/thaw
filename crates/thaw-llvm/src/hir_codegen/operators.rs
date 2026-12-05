@@ -313,7 +313,12 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "__thaw_bytes_as_u8"
                         | "__thaw_bytes_buffer"
                         | "__thaw_bytes_from_buffer_like"
-                        | "__thaw_typed_alloc" => {
+                        | "__thaw_typed_alloc"
+                        | "__thaw_typed_view"
+                        | "__thaw_typed_to_array"
+                        | "__thaw_typed_from_array"
+                        | "__thaw_typed_subarray"
+                        | "__thaw_typed_slice" => {
                             return Some(HirType::Array(Box::new(HirType::F64)))
                         }
                         "__thaw_bytes_widen_list" | "__thaw_bytes_narrow_list" => {

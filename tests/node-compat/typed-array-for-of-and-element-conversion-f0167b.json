@@ -1,0 +1,5 @@
+{
+  "name": "typed array for-of and element conversion",
+  "expect": "matched",
+  "source": "function main(): void {\n  const a = new Uint16Array(5);\n  for (let i = 0; i < a.length; i++) a[i] = i * 20000;\n  let t = 0;\n  for (const x of a) t += x;\n  console.log(t);\n  const b = new Int8Array(3);\n  b[0] = 200; b[1] = 5; b[2] = -7;\n  for (const x of b) console.log(x);\n  const s = b.slice(1);\n  for (const x of s) console.log(x * 2);\n}\n"
+}

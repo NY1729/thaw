@@ -1,0 +1,5 @@
+{
+  "name": "typed array views share an ArrayBuffer",
+  "expect": "matched",
+  "source": "function main(): void {\n  const ab = new ArrayBuffer(16);\n  const a = new Int32Array(ab);\n  const b = new Int16Array(ab, 4, 4);\n  const c = new Uint8ClampedArray(ab, 8);\n  a[0] = -2; a[1] = 0x12345678; a[2] = 1000;\n  console.log(a.length, a.byteLength, a.byteOffset, b.length, b.byteLength, b.byteOffset, c.length, c.byteLength, c.byteOffset);\n  console.log(b[0], b[1], b[2], b[3], b[4]);\n  b[0] = 70000;\n  console.log(a[1], c[0], c[1]);\n  console.log(a.buffer === ab, a.buffer.byteLength);\n  const d = new Uint16Array(ab, 2);\n  console.log(d.length, d[0], d[1]);\n}\n"
+}
