@@ -84,6 +84,7 @@ extern "C" fn worker_terminate_watch(_context: *mut u8, _events: i16) {
     unsafe { libc::read(inbox.wake, counter.as_mut_ptr().cast(), 8) };
     let terminate = inbox.queue.lock().expect("mailbox lock").iter().any(|event| matches!(event, WorkerEvent::Terminate));
     if terminate {
+        STOP_REQUESTED.with(|stop| stop.set(true));
         WORKER_SELF.with(|state| {
             if let Some(worker) = state.borrow_mut().as_mut() {
                 worker.exit_code = 1;
@@ -174,6 +175,7 @@ extern "C" fn parent_mailbox_ready(context: *mut u8, _events: i16) {
 
 /// The worker has exited and its `exit` event was delivered: stop watching, join the thread, forget the handle.
 fn finish_worker_handle(handle: u64) {
+    remove_closure_watch(handle);
     let removed = WORKER_HANDLES.with(|handles| handles.borrow_mut().remove(&handle));
     if let Some(mut worker) = removed {
         if let Some(watcher) = worker.watcher.take() {
@@ -442,6 +444,7 @@ pub extern "C" fn thaw_worker_parent_set_ref(referenced: f64) {
 #[no_mangle]
 pub extern "C" fn thaw_worker_exit(code: f64) {
     let code = code as i32;
+    STOP_REQUESTED.with(|stop| stop.set(true));
     WORKER_SELF.with(|state| {
         if let Some(worker) = state.borrow_mut().as_mut() {
             worker.exit_code = code;
@@ -451,6 +454,94 @@ pub extern "C" fn thaw_worker_exit(code: f64) {
         }
     });
     thaw_runtime_abort_pending_work();
+}
+
+/// A compiled closure that pumps a mailbox: `() => void`, run on the owning thread's event loop when the mailbox wakes.
+struct ClosureWatch {
+    watcher: u64,
+    closure: usize,
+    _root: Option<thaw_arena::ArenaRoot>,
+}
+
+thread_local! {
+    /// Mailbox pump closures by worker handle (0 is this worker's own parent port).
+    static CLOSURE_WATCHES: RefCell<HashMap<u64, ClosureWatch>> = RefCell::new(HashMap::new());
+}
+
+extern "C" fn closure_watch_ready(context: *mut u8, _events: i16) {
+    let closure = context as usize as *const std::ffi::c_void;
+    // SAFETY: a compiled closure is `[code pointer][captures...]` and its code takes the closure address first.
+    unsafe {
+        let code = *(closure as *const *const std::ffi::c_void);
+        let call: unsafe extern "C" fn(*const std::ffi::c_void) = std::mem::transmute(code);
+        call(closure);
+    }
+    thaw_runtime_callback_exception_check();
+}
+
+fn mailbox_wake(handle: u64) -> Option<libc::c_int> {
+    if handle == 0 {
+        WORKER_SELF.with(|state| state.borrow().as_ref().map(|worker| worker.inbox.wake))
+    } else {
+        WORKER_HANDLES.with(|handles| handles.borrow().get(&handle).map(|worker| worker.inbox.wake))
+    }
+}
+
+fn register_closure_watch(handle: u64, closure: usize, referenced: bool) -> bool {
+    let Some(wake) = mailbox_wake(handle) else {
+        return false;
+    };
+    let context = closure as *mut u8;
+    let watcher = if referenced {
+        thaw_runtime_watch_fd(wake, THAW_FD_READABLE, closure_watch_ready, context)
+    } else {
+        thaw_runtime_watch_fd_unref(wake, THAW_FD_READABLE, closure_watch_ready, context)
+    };
+    if watcher == 0 {
+        return false;
+    }
+    let root = thaw_arena::contains_allocation(closure).then(|| thaw_arena::ArenaRoot::new(closure));
+    CLOSURE_WATCHES.with(|watches| watches.borrow_mut().insert(handle, ClosureWatch { watcher, closure, _root: root }));
+    true
+}
+
+fn remove_closure_watch(handle: u64) -> Option<usize> {
+    let watch = CLOSURE_WATCHES.with(|watches| watches.borrow_mut().remove(&handle))?;
+    thaw_runtime_unwatch_fd(watch.watcher);
+    Some(watch.closure)
+}
+
+/// Runs `closure` (a `() => void` that polls the mailbox) whenever mailbox `handle` wakes (0 is this worker's own
+/// parent port); `referenced` keeps the event loop alive until `thaw_worker_unwatch` or the worker's exit.
+#[no_mangle]
+pub extern "C" fn thaw_worker_watch(handle: f64, closure: *const std::ffi::c_void, referenced: f64) -> f64 {
+    let handle = handle as u64;
+    remove_closure_watch(handle);
+    f64::from(u8::from(!closure.is_null() && register_closure_watch(handle, closure as usize, referenced != 0.0)))
+}
+
+#[no_mangle]
+pub extern "C" fn thaw_worker_unwatch(handle: f64) {
+    remove_closure_watch(handle as u64);
+}
+
+/// `worker.ref()` / `worker.unref()` (and the `parentPort` equivalents) for a watched mailbox.
+#[no_mangle]
+pub extern "C" fn thaw_worker_watch_set_ref(handle: f64, referenced: f64) {
+    let handle = handle as u64;
+    if let Some(closure) = remove_closure_watch(handle) {
+        register_closure_watch(handle, closure, referenced != 0.0);
+    }
+}
+
+thread_local! {
+    /// This worker was asked to stop (`terminate()` / `process.exit()`): host loops that interleave their own work (thaw-js)
+    /// see it through `thaw_runtime_callback_failed` and return.
+    static STOP_REQUESTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn thread_stop_requested() -> bool {
+    STOP_REQUESTED.with(Cell::get)
 }
 
 thread_local! {
@@ -502,6 +593,7 @@ pub extern "C" fn thaw_worker_poll(handle: f64) -> f64 {
     }
     if kind == WORKER_POLL_TERMINATE {
         // `worker.terminate()` ends the worker with exit code 1 once its loop winds down.
+        STOP_REQUESTED.with(|stop| stop.set(true));
         WORKER_SELF.with(|state| {
             if let Some(worker) = state.borrow_mut().as_mut() {
                 worker.exit_code = 1;

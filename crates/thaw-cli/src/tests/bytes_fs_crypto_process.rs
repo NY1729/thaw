@@ -827,3 +827,58 @@ if (isMainThread) {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "true 4 3 4\nsender unchanged 42 99\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_worker_threads_process_exit_ends_only_the_worker() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_process_exit_ends_only_the_worker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("message", (m: any) => { console.log("worker says", m); });
+  worker.on("exit", (code: number) => { console.log("exit event", code); });
+} else {
+  parentPort!.postMessage("before exit");
+  setTimeout(() => { console.log("never printed"); }, 200);
+  process.exit(3);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "worker says before exit\nexit event 3\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_worker_threads_unref_lets_the_main_thread_exit() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_unref_lets_the_main_thread_exit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("exit", () => { console.log("exit event"); });
+  worker.unref();
+  console.log("main done");
+} else {
+  parentPort!.on("message", () => {});
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "main done\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -35,6 +35,10 @@ declare function thaw_worker_poll(handle: number): number;
 declare function thaw_worker_event_text(): string;
 declare function thaw_worker_event_code(): number;
 declare function thaw_worker_terminate(handle: number): void;
+declare function thaw_worker_watch(handle: number, pump: () => void, referenced: number): number;
+declare function thaw_worker_unwatch(handle: number): void;
+declare function thaw_worker_watch_set_ref(handle: number, referenced: number): void;
+declare function thaw_worker_exit(code: number): void;
 declare function __thaw_worker_encode_ts(value: any): string;
 declare function __thaw_worker_decode_ts(text: string): any;
 
@@ -64,11 +68,19 @@ class __ThawParentPort {
   }
   close(): void {
     this.closed = true;
+    thaw_worker_unwatch(0);
+  }
+  ref(): void {
+    thaw_worker_watch_set_ref(0, 1);
+  }
+  unref(): void {
+    thaw_worker_watch_set_ref(0, 0);
   }
   private start(): void {
     if (this.polling) return;
     this.polling = true;
-    this.pump();
+    const port: __ThawParentPort = this;
+    thaw_worker_watch(0, (): void => port.pump(), 1);
   }
   private pump(): void {
     if (this.closed) return;
@@ -79,12 +91,17 @@ class __ThawParentPort {
         for (const listener of __thawPortListeners) listener(value);
       } else if (kind === 5) {
         this.closed = true;
+        thaw_worker_unwatch(0);
         return;
       }
       kind = thaw_worker_poll(0);
     }
-    setTimeout(() => this.pump(), 1);
   }
+}
+
+function __thawProcessExit(code?: number): void {
+  if (isMainThread) process.exit(code);
+  else thaw_worker_exit(code === undefined ? 0 : code);
 }
 
 // Always an object: the null tests of the source were rewritten to `isMainThread` tests (see `UseScan`).
@@ -103,7 +120,14 @@ class Worker {
   constructor(filename: string, options?: { workerData?: any }) {
     const data = options === undefined || options.workerData === undefined ? "" : __thaw_worker_encode_ts(options.workerData);
     this.handle = thaw_worker_spawn_self(data);
-    this.pump();
+    const worker: Worker = this;
+    thaw_worker_watch(this.handle, (): void => worker.pump(), 1);
+  }
+  ref(): void {
+    thaw_worker_watch_set_ref(this.handle, 1);
+  }
+  unref(): void {
+    thaw_worker_watch_set_ref(this.handle, 0);
   }
   on(event: string, listener: any): Worker {
     if (event === "message") this.messageListeners.push(listener);
@@ -151,7 +175,6 @@ class Worker {
       }
       kind = thaw_worker_poll(this.handle);
     }
-    setTimeout(() => this.pump(), 1);
   }
 }
 "#;
@@ -366,6 +389,25 @@ impl Visit for UseScan<'_> {
             return;
         }
         statement.visit_children_with(self);
+    }
+
+    /// `process.exit(code)` ends the calling thread's program: in a worker, only that worker.
+    fn visit_call_expr(&mut self, call: &thaw_parser::ast::CallExpr) {
+        if let thaw_parser::ast::Callee::Expr(callee) = &call.callee {
+            if let Expr::Member(member) = callee.as_ref() {
+                if matches!(member.obj.as_ref(), Expr::Ident(name) if name.sym == *"process")
+                    && matches!(&member.prop, thaw_parser::ast::MemberProp::Ident(name) if name.sym == *"exit")
+                {
+                    self.edits
+                        .push((member.span.lo, member.span.hi, "__thawProcessExit"));
+                    for argument in &call.args {
+                        argument.visit_with(self);
+                    }
+                    return;
+                }
+            }
+        }
+        call.visit_children_with(self);
     }
 
     fn visit_new_expr(&mut self, construction: &NewExpr) {

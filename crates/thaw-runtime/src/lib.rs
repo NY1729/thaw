@@ -1162,23 +1162,26 @@ pub extern "C" fn thaw_runtime_callback_exception_check() -> u8 {
     }
     // No abort here: the terminal checkpoint first offers the error to `process.on('uncaughtException')`
     // listeners and only aborts pending work when none handled it.
-    CALLBACK_FAILED.store(true, std::sync::atomic::Ordering::Release);
+    CALLBACK_FAILED.with(|failed| failed.set(true));
     1
 }
 
 /// The terminal checkpoint handled the callback's error (an `uncaughtException` listener ran): loops resume.
 #[no_mangle]
 pub extern "C" fn thaw_runtime_callback_failed_clear() {
-    CALLBACK_FAILED.store(false, std::sync::atomic::Ordering::Release);
+    CALLBACK_FAILED.with(|failed| failed.set(false));
 }
 
 /// Set once a native-called user callback threw (see `thaw_runtime_callback_exception_check`): a host event loop that
 /// interleaves its own work (thaw-js) stops on it so the terminal checkpoint can report the uncaught error.
-static CALLBACK_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    // Per thread: a worker's failed callback must not stop another thread's loop.
+    static CALLBACK_FAILED: Cell<bool> = const { Cell::new(false) };
+}
 
 #[no_mangle]
 pub extern "C" fn thaw_runtime_callback_failed() -> u8 {
-    u8::from(CALLBACK_FAILED.load(std::sync::atomic::Ordering::Acquire))
+    u8::from(CALLBACK_FAILED.with(Cell::get) || thread_stop_requested())
 }
 
 #[no_mangle]
