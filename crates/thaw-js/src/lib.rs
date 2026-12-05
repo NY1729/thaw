@@ -4377,7 +4377,25 @@ impl Interp {
         match &def.body {
             Body::Expr(e) => self.eval(e, frame),
             Body::Block(stmts) => {
-                declare_hoisted(&def.hoisted, frame);
+                // a parameter list with expressions: the body's `var`s live in a scope of their own (starting from the
+                // same-named parameter's value), so closures made in the parameters never see them
+                let split = !def.hoisted.is_empty()
+                    && def.params.iter().any(|p| !matches!(p, a::Pat::Ident(_)));
+                let body_scope;
+                let frame = if split {
+                    let bf = Scope::new(Some(frame.clone()));
+                    bf.kind.set(frame.kind.get() & (SK_VAR | SK_FUNC));
+                    bf.strict.set(frame.strict.get());
+                    for name in &def.hoisted {
+                        let init = frame.vars.borrow().get(name).map(|b| b.value.clone());
+                        bf.declare(name, init.unwrap_or(Value::Undefined), true);
+                    }
+                    body_scope = bf;
+                    &body_scope
+                } else {
+                    declare_hoisted(&def.hoisted, frame);
+                    frame
+                };
                 match self.exec_stmts(stmts, frame) {
                     Ok(()) => Ok(Value::Undefined),
                     Err(Ctl::Return(v)) => Ok(v),
@@ -6325,6 +6343,8 @@ impl Interp {
     #[inline(never)]
     fn exec_switch(&mut self, sw: &a::SwitchStmt, scope: &Rc<Scope>) -> R<()> {
         let d = self.eval(&sw.discriminant, scope)?;
+        // UpdateEmpty(R, undefined): a switch that evaluates no value statement completes with undefined
+        self.reset_completion();
         let inner = Scope::new(Some(scope.clone()));
         let mut matched = None;
         for (i, case) in sw.cases.iter().enumerate() {
@@ -8960,6 +8980,10 @@ fn hoist_info(stmts: &[a::Stmt], params: &[Rc<str>]) -> Hoist {
                     self.out.annexb.retain(|k| *k != name);
                     self.out.vars.push(name);
                 }
+                return;
+            }
+            // B.3.3 covers plain function declarations only: a generator or async one stays block-scoped
+            if n.function.is_generator || n.function.is_async {
                 return;
             }
             let outer = &self.stack[..self.stack.len() - 1];
