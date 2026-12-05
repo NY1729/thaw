@@ -275,6 +275,8 @@ pub struct EvalContext {
     pub class_field: bool,
     /// The caller is a derived class constructor (or an arrow function inside one): `super()` is allowed.
     pub super_call: bool,
+    /// The text runs inside a class body: it may name the private names of the classes around it.
+    pub private_names: bool,
 }
 
 /// Parse JavaScript as a sloppy-mode *script* (`with`, legacy octals, ... allowed unless the
@@ -411,7 +413,7 @@ pub fn parse_javascript_eval_located(
                 ));
             }
             // one walk: early errors, `import.meta` and `super()`
-            let analysis = early::analyze(&module, true);
+            let analysis = early::analyze(&module, true, !cx.private_names);
             if let Some((span, msg)) = analysis.error {
                 return Err(failure(&cm, span, msg));
             }
@@ -623,6 +625,62 @@ mod tests {
             "var implements = 1; var o = { let }; delete x; 010; '\\1';",
             "function f() { 'use strict'; return {static: 1}.static; }",
             "function f() { 'not use strict'; var public; }",
+        ];
+        for src in good {
+            assert!(parse_javascript_script(src).is_ok(), "{src}");
+        }
+    }
+
+    #[test]
+    fn regex_literals_are_checked_at_parse_time() {
+        for src in [
+            "var r = /(?<a>.)(?<a>.)/;",
+            "var r = /\\p{ASCII=F}/u;",
+            "var r = /a/gg;",
+            "var r = /a/uv;",
+            "var r = /a/x;",
+        ] {
+            assert!(parse_javascript_script(src).is_err(), "{src}");
+        }
+        for src in [
+            "var r = /(?<a>.)|(?<a>.)/;",
+            "var r = /\\p{Lu}/u;",
+            "var r = /a/dgimsvy;",
+            "var r = /[/]/;",
+        ] {
+            assert!(parse_javascript_script(src).is_ok(), "{src}");
+        }
+    }
+
+    #[test]
+    fn class_and_super_early_errors() {
+        let bad = [
+            "class C { #a; #a; }",
+            "class C { get #a() {} get #a() {} }",
+            "class C { static get #a() {} set #a(v) {} }",
+            "class C { m() { this.#b; } }",
+            "class C extends (class { m() { this.#b; } }) { #b; }",
+            "this.#x;",
+            "class C { #constructor; }",
+            "class C { static prototype() {} }",
+            "class C { constructor() { super(); } }",
+            "class C extends Object { m() { super(); } }",
+            "({ m() { super(); } })",
+            "function f() { super(); }",
+            "super();",
+            "class C { static { return; } }",
+            "class C { static { await 1; } }",
+            "var o = { __proto__: 1, __proto__: 2 };",
+        ];
+        for src in bad {
+            assert!(parse_javascript_script(src).is_err(), "{src}");
+        }
+        let good = [
+            "class C { get #a() {} set #a(v) {} m() { return #a in this; } }",
+            "class C { #a; m() { class D { n(o) { return o.#a; } } } }",
+            "class C extends Object { constructor() { (() => super())(); } }",
+            "var o = { __proto__: 1, ['__proto__']: 2, __proto__() {} };",
+            "class C { static { function f() { return 1; } } }",
         ];
         for src in good {
             assert!(parse_javascript_script(src).is_ok(), "{src}");
