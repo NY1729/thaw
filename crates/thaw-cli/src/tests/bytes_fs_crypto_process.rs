@@ -639,3 +639,44 @@ fn native_typed_array_from_and_of_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "4 1 -2 3 1\n4 255 0 2 4\n3 1,-2,3,1\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_worker_threads_run_a_program_that_spawns_itself_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_self-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { base: 100 } });
+  worker.on("message", (message: { sum: number; label: string }) => {
+    console.log("main got", message.sum, message.label);
+    worker.postMessage({ stop: true });
+  });
+  worker.on("exit", (code: number) => {
+    console.log("worker exit", code);
+  });
+  worker.postMessage({ add: [1, 2, 3] });
+} else {
+  parentPort!.on("message", (message: { add?: number[]; stop?: boolean }) => {
+    if (message.stop) {
+      parentPort!.close();
+      return;
+    }
+    let sum = (workerData as { base: number }).base;
+    const values: number[] = message.add as number[];
+    for (let i = 0; i < values.length; i++) sum += values[i];
+    parentPort!.postMessage({ sum, label: "from worker" });
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "main got 106 from worker\nworker exit 0\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

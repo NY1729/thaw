@@ -82,7 +82,7 @@ class __ThawParentPort {
   }
 }
 
-const parentPort: __ThawParentPort | null = isMainThread ? null : new __ThawParentPort();
+const parentPort: __ThawParentPort = new __ThawParentPort();
 
 class Worker {
   threadId: number = 0;
