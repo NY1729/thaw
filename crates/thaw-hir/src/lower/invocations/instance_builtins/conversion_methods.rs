@@ -319,6 +319,11 @@ impl<'a> FnLowerer<'a> {
                     } else {
                         other
                     };
+                    if let Some(thrown) = self.bytes_invalid_arg_type("otherBuffer", "an instance of Buffer or Uint8Array", &other)? {
+                        // (a `boolean`-typed throw: the unreachable fallback is `false`)
+                        let HirExpr::ThrowValue(message, _) = thrown else { unreachable!("bytes_error_throw builds a ThrowValue") };
+                        return Ok(HirExpr::ThrowValue(message, Box::new(HirExpr::Lit(HirLit::Bool(false)))));
+                    }
                     self.expect_type(
                         &HirType::Array(Box::new(HirType::F64)),
                         &other,

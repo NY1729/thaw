@@ -105,6 +105,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 | "__thaw_bytes_from_array"
                 | "__thaw_bytes_concat"
                 | "__thaw_bytes_equals"
+                | "__thaw_bytes_compare"
                 | "__thaw_bytes_read"
                 | "__thaw_bytes_write"
                 | "__thaw_bytes_read_i64"
@@ -623,6 +624,29 @@ impl<'ctx> HirCompiler<'ctx> {
                     .ok_or("Buffer.concat returned no value".to_string())?
                     .into_pointer_value();
                 return Ok(self.compile_array_wrap(result)?.into());
+            }
+            "__thaw_bytes_compare" => {
+                let [source, target, rest @ ..] = args else {
+                    return Err("Buffer compare expects two buffers and four offsets".into());
+                };
+                if rest.len() != 4 {
+                    return Err("Buffer compare expects two buffers and four offsets".into());
+                }
+                let source = self.compile_expr(source)?.into_pointer_value();
+                let source = self.compile_array_data(source)?;
+                let target = self.compile_expr(target)?.into_pointer_value();
+                let target = self.compile_array_data(target)?;
+                let mut operands: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = vec![source.into(), target.into()];
+                for offset in rest {
+                    operands.push(self.compile_expr(offset)?.into());
+                }
+                return self
+                    .builder
+                    .build_call(self.module.get_function("thaw_bytes_compare").unwrap(), &operands, "bytes_compare")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("Buffer compare returned no value".to_string());
             }
             "__thaw_bytes_equals" => {
                 let [left, right] = args else {

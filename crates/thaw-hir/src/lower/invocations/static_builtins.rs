@@ -1045,7 +1045,7 @@ impl<'a> FnLowerer<'a> {
             ("Array", "of" | "from" | "isArray" | "fromAsync")
                 | (
                     "Buffer",
-                    "from" | "alloc" | "allocUnsafe" | "allocUnsafeSlow" | "concat" | "byteLength" | "isBuffer"
+                    "from" | "alloc" | "allocUnsafe" | "allocUnsafeSlow" | "concat" | "byteLength" | "isBuffer" | "compare"
                 )
                 | ("Uint8Array", "fromHex" | "fromBase64" | "from")
                 | ("ArrayBuffer", "isView")
@@ -3156,6 +3156,24 @@ impl<'a> FnLowerer<'a> {
                                 ),
                                 &bindings,
                             );
+                        }
+                        if property.sym == *"compare" {
+                            // `Buffer.compare(a, b)`: the same ordering `a.compare(b)` gives.
+                            let (arguments, mut bindings) = self.lower_native_spread_values(&call.args, "Buffer.compare")?;
+                            let [left, right] = arguments.as_slice() else {
+                                return Err("`Buffer.compare` expects two buffers".into());
+                            };
+                            let left = self.live_bytes_argument(left.clone())?;
+                            let right = self.live_bytes_argument(right.clone())?;
+                            for (name, value) in [("buf1", &left), ("buf2", &right)] {
+                                if let Some(thrown) = self.bytes_invalid_arg_type(name, "an instance of Buffer or Uint8Array", value)? {
+                                    return self.wrap_call_argument_bindings(thrown, &bindings);
+                                }
+                            }
+                            let left = self.as_bytes_value(left)?;
+                            let right = self.as_bytes_value(right)?;
+                            let result = self.bytes_compare_values(left, right, Vec::new(), &mut bindings)?;
+                            return self.wrap_call_argument_bindings(result, &bindings);
                         }
                         if property.sym == *"concat" {
                             // `Buffer.concat(list, totalLength?)` -- flatten

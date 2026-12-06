@@ -372,10 +372,21 @@ const BUFFER_PRELUDE: &str = r#"
     }
     return out;
   });
+  function argType(name, expected, v) {
+    var e = new TypeError('The "' + name + '" argument must be ' + expected + '. ' + recv(v));
+    e.code = 'ERR_INVALID_ARG_TYPE';
+    return e;
+  }
+  function cmpBytes(a, b, ts, te, ss, se) {
+    // Node's compareOffset over a[ss, se) and b[ts, te)
+    var sl = se - ss, tl = te - ts, n = Math.min(sl, tl, a.length - ss, b.length - ts);
+    for (var i = 0; i < n; i++) if (a[ss + i] !== b[ts + i]) return a[ss + i] < b[ts + i] ? -1 : 1;
+    return sl < tl ? -1 : sl > tl ? 1 : 0;
+  }
   def(Buffer, 'compare', function (a, b) {
-    var n = Math.min(a.length, b.length);
-    for (var i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-    return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+    if (!(a instanceof Uint8Array)) throw argType('buf1', 'an instance of Buffer or Uint8Array', a);
+    if (!(b instanceof Uint8Array)) throw argType('buf2', 'an instance of Buffer or Uint8Array', b);
+    return cmpBytes(a, b, 0, b.length, 0, a.length);
   });
   def(Buffer, 'poolSize', 8192);
 
@@ -393,8 +404,28 @@ const BUFFER_PRELUDE: &str = r#"
     return latin1Dec(this, start, end, enc === 'ascii');
   });
   def(P, 'toJSON', function () { return { type: 'Buffer', data: Array.from(this) }; });
-  def(P, 'equals', function (o) { return Buffer.compare(this, o) === 0; });
-  def(P, 'compare', function (o) { return Buffer.compare(this, o); });
+  def(P, 'equals', function (o) {
+    if (!(o instanceof Uint8Array)) throw argType('otherBuffer', 'an instance of Buffer or Uint8Array', o);
+    return cmpBytes(this, o, 0, o.length, 0, this.length) === 0;
+  });
+  function cmpOffset(v, name, max) {
+    if (typeof v !== 'number') throw argType(name, 'of type number', v);
+    if (!Number.isInteger(v)) throw outOfRange(name, 'an integer', v);
+    var hi = max === undefined ? 9007199254740991 : max;
+    if (v < 0 || v > hi) throw outOfRange(name, '>= 0 && <= ' + hi, v);
+    return v;
+  }
+  def(P, 'compare', function (target, targetStart, targetEnd, sourceStart, sourceEnd) {
+    if (!(target instanceof Uint8Array)) throw argType('target', 'an instance of Buffer or Uint8Array', target);
+    if (arguments.length === 1) return cmpBytes(this, target, 0, target.length, 0, this.length);
+    targetStart = targetStart === undefined ? 0 : cmpOffset(targetStart, 'targetStart');
+    targetEnd = targetEnd === undefined ? target.length : cmpOffset(targetEnd, 'targetEnd', target.length);
+    sourceStart = sourceStart === undefined ? 0 : cmpOffset(sourceStart, 'sourceStart');
+    sourceEnd = sourceEnd === undefined ? this.length : cmpOffset(sourceEnd, 'sourceEnd', this.length);
+    if (sourceStart >= sourceEnd) return targetStart >= targetEnd ? 0 : -1;
+    if (targetStart >= targetEnd) return 1;
+    return cmpBytes(this, target, targetStart, targetEnd, sourceStart, sourceEnd);
+  });
   def(P, 'fill', function (v, start, end, enc) {
     if (typeof start === 'string') { enc = start; start = 0; end = this.length; }
     start = start === undefined ? 0 : start; end = end === undefined ? this.length : end;
@@ -452,7 +483,8 @@ const BUFFER_PRELUDE: &str = r#"
   var scratch = new ArrayBuffer(8), sb = new Uint8Array(scratch), f32 = new Float32Array(scratch), f64 = new Float64Array(scratch);
   function rangeErr(off, len, buf) {
     var e;
-    if (typeof off !== 'number' || off !== Math.floor(off)) { e = new TypeError('The "offset" argument must be of type number. Received ' + (off === undefined ? 'undefined' : typeof off)); e.code = 'ERR_INVALID_ARG_TYPE'; return e; }
+    if (typeof off !== 'number') { e = new TypeError('The "offset" argument must be of type number. ' + recv(off)); e.code = 'ERR_INVALID_ARG_TYPE'; return e; }
+    if (off !== Math.floor(off)) { e = new RangeError('The value of "offset" is out of range. It must be an integer. Received ' + off); e.code = 'ERR_OUT_OF_RANGE'; return e; }
     e = new RangeError(buf.length - len < 0 ? 'Attempt to access memory outside buffer bounds' : 'The value of "offset" is out of range. It must be >= 0 and <= ' + (buf.length - len) + '. Received ' + off);
     e.code = buf.length - len < 0 ? 'ERR_BUFFER_OUT_OF_BOUNDS' : 'ERR_OUT_OF_RANGE';
     return e;
