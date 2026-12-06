@@ -92,6 +92,10 @@ fn local_to_utc(local_ms: f64) -> f64 {
         return f64::NAN;
     }
     let c = civil(local_ms);
+    // the zone database ends at year 9999: beyond it the zone's last known offset applies (a bare `as i16` would wrap the year)
+    if c[0].abs() > 9999 {
+        return local_ms - offset_at(local_ms);
+    }
     let dt = jiff::civil::DateTime::new(
         c[0] as i16,
         c[1] as i8 + 1,
@@ -189,7 +193,14 @@ fn parse_iso(s: &str) -> Option<f64> {
         _ => None,
     };
     let y = match sign {
-        Some(sg) => sg * digits(b, &mut i, 6, 6)?,
+        Some(sg) => {
+            let y = digits(b, &mut i, 6, 6)?;
+            // "-000000" is not a year
+            if y == 0.0 && sg < 0.0 {
+                return None;
+            }
+            sg * y
+        }
         None => digits(b, &mut i, 4, 4)?,
     };
     let (mut mo, mut d) = (1.0, 1.0);
@@ -422,7 +433,7 @@ fn parse_legacy(s: &str) -> Option<f64> {
 
 fn year_str(y: i64) -> String {
     if y < 0 {
-        format!("-{:06}", -y)
+        format!("-{:04}", -y)
     } else {
         format!("{y:04}")
     }
