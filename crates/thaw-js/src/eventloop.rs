@@ -3105,8 +3105,8 @@ const PROMISE_PRELUDE: &str = r#"
   var P = Promise;
   var markError = __thaw_mark_error;
   // CreateDataProperty on a result array (an index setter on Array.prototype must not see it)
-  var defProp = Object.defineProperty;
-  function cdp(a, i) { defProp(a, i, { value: undefined, writable: true, enumerable: true, configurable: true }); }
+  var createDataIndex = __thaw_create_data_index;
+  function cdp(a, i) { createDataIndex(a, i, undefined); }
   var AE = function (errors, message) {
     if (new.target === undefined && !(this instanceof AE)) return new AE(errors, message);
     if (message !== undefined) def(this, 'message', String(message));

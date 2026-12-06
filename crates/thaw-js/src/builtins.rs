@@ -432,6 +432,13 @@ pub(crate) fn install_util_brand(it: &mut Interp) {
         Ok(Value::Undefined)
     });
     it.global.declare("__thaw_mark_error", mark, true);
+    // CreateDataPropertyOrThrow(array, index, value) without a descriptor object: the prelude's result arrays
+    let cdp = it.native(|it, _, args| {
+        let (a, i) = (arg(args, 0), it.num(&arg(args, 1)) as usize);
+        it.create_data_index(&a, i, arg(args, 2))?;
+        Ok(Value::Undefined)
+    });
+    it.global.declare("__thaw_create_data_index", cdp, true);
 }
 
 /// Brand of a plain object: the hidden (non-enumerable) own slots the builtins define. A user object cannot

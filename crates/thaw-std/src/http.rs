@@ -700,6 +700,14 @@ struct IncomingMessage {
     socket: *const NativeSocket,
     /// `request.resume()` -- returns the request itself.
     resume: *const NativeClosure,
+    /// `once` / `off` / `addListener` / `removeListener` / `listenerCount` / `removeAllListeners` over the
+    /// `data` / `end` / `close` listener lists (`addListener` and `removeListener` reuse `on` / `off`).
+    once: *const NativeClosure,
+    off: *const NativeClosure,
+    add_listener: *const NativeClosure,
+    remove_listener: *const NativeClosure,
+    listener_count: *const NativeClosure,
+    remove_all_listeners: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -747,6 +755,10 @@ struct ServerResponse {
     set_max_listeners: *const NativeClosure,
     get_max_listeners: *const NativeClosure,
     socket: *const NativeSocket,
+    /// `writeEarlyHints(hints)` / `writeContinue()` / `writeProcessing()`: 1xx heads written ahead of the final response.
+    write_early_hints: *const NativeClosure,
+    write_continue: *const NativeClosure,
+    write_processing: *const NativeClosure,
 }
 
 #[derive(Clone)]
@@ -815,6 +827,9 @@ struct RequestContext {
     request_body_bytes: NativeClosure,
     request_get_header: NativeClosure,
     request_resume: NativeClosure,
+    request_emitter: [NativeClosure; 4],
+    /// Callbacks of `request.once('data', ...)` listeners: dropped after the chunk that reaches them.
+    request_once_callbacks: Vec<usize>,
     write_bytes: NativeClosure,
     end_bytes: NativeClosure,
     /// The request body received so far, appended to as more arrives
@@ -873,12 +888,15 @@ struct RequestContext {
     res_off: NativeClosure,
     res_destroy: NativeClosure,
     res_emitter: [NativeClosure; 8],
+    res_informational: [NativeClosure; 3],
     /// Lowercased names whose last `setHeader` value was a number.
     numeric_headers: Vec<String>,
     /// `res.on/once("close" | "finish" | "drain", cb)`, in registration order.
     response_listeners: Vec<ResponseListener>,
     /// `req.on("close", cb)`: fired together with the response's `close`.
     request_close_listeners: Vec<RequestListener>,
+    /// `req.on("aborted", cb)`: fired when the client went away before the response finished.
+    request_aborted_listeners: Vec<RequestListener>,
     /// Owned Json values and strings the `IncomingMessage` pointers borrow from.
     _request_json: Vec<*mut Value>,
     _http_version: CString,
@@ -953,6 +971,9 @@ impl RequestContext {
                 set_max_listeners: std::ptr::null(),
                 get_max_listeners: std::ptr::null(),
                 socket: std::ptr::null(),
+                write_early_hints: std::ptr::null(),
+                write_continue: std::ptr::null(),
+                write_processing: std::ptr::null(),
             },
             request: IncomingMessage {
                 method: std::ptr::null(),
@@ -974,6 +995,12 @@ impl RequestContext {
                 aborted: 0,
                 socket: std::ptr::null(),
                 resume: std::ptr::null(),
+                once: std::ptr::null(),
+                off: std::ptr::null(),
+                add_listener: std::ptr::null(),
+                remove_listener: std::ptr::null(),
+                listener_count: std::ptr::null(),
+                remove_all_listeners: std::ptr::null(),
             },
             request_on: NativeClosure::new(
                 request_add_listener as *const c_void,
@@ -999,6 +1026,19 @@ impl RequestContext {
                 request_resume as *const c_void,
                 std::ptr::null_mut(),
             ),
+            request_emitter: [
+                NativeClosure::new(request_once_listener as *const c_void, std::ptr::null_mut()),
+                NativeClosure::new(request_off_listener as *const c_void, std::ptr::null_mut()),
+                NativeClosure::new(
+                    request_listener_count as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+                NativeClosure::new(
+                    request_remove_all_listeners as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+            ],
+            request_once_callbacks: Vec::new(),
             write_bytes: NativeClosure::new(
                 response_write_bytes as *const c_void,
                 std::ptr::null_mut(),
@@ -1082,9 +1122,24 @@ impl RequestContext {
                     std::ptr::null_mut(),
                 ),
             ],
+            res_informational: [
+                NativeClosure::new(
+                    response_write_early_hints as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+                NativeClosure::new(
+                    response_write_continue as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+                NativeClosure::new(
+                    response_write_processing as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+            ],
             numeric_headers: Vec::new(),
             response_listeners: Vec::new(),
             request_close_listeners: Vec::new(),
+            request_aborted_listeners: Vec::new(),
             _request_json: Vec::new(),
             socket_object: None,
             _http_version: CString::new("1.1").unwrap_or_default(),
@@ -1130,6 +1185,15 @@ impl RequestContext {
         context.request.body_bytes = &context.request_body_bytes;
         context.request.get_header = &context.request_get_header;
         context.request.resume = &context.request_resume;
+        for closure in &mut context.request_emitter {
+            closure.context = context_ptr.cast();
+        }
+        context.request.once = &context.request_emitter[0];
+        context.request.off = &context.request_emitter[1];
+        context.request.add_listener = &context.request_on;
+        context.request.remove_listener = &context.request_emitter[1];
+        context.request.listener_count = &context.request_emitter[2];
+        context.request.remove_all_listeners = &context.request_emitter[3];
         for closure in [
             &mut context.res_get_header,
             &mut context.res_get_headers,
@@ -1172,6 +1236,12 @@ impl RequestContext {
         context.response.event_names = &context.res_emitter[5];
         context.response.set_max_listeners = &context.res_emitter[6];
         context.response.get_max_listeners = &context.res_emitter[7];
+        for closure in &mut context.res_informational {
+            closure.context = context_ptr.cast();
+        }
+        context.response.write_early_hints = &context.res_informational[0];
+        context.response.write_continue = &context.res_informational[1];
+        context.response.write_processing = &context.res_informational[2];
         // Node-shaped request values: built once per request, owned by the Json box registry.
         let raw_flat: Vec<String> = raw_headers
             .iter()
@@ -1509,6 +1579,80 @@ unsafe extern "C" fn request_add_listener(
             .request_end_listeners
             .push(RequestListener::new(callback as usize)),
         "close" => request_add_close_listener(context, callback),
+        "aborted" => context
+            .request_aborted_listeners
+            .push(RequestListener::new(callback as usize)),
+        _ => {}
+    }
+    true
+}
+
+/// `request.once(event, callback)`: `on`, except a `data` listener is dropped after its first chunk.
+unsafe extern "C" fn request_once_listener(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> bool {
+    if string_from_ptr(event) == "data" && !callback.is_null() {
+        request_context(environment)
+            .request_once_callbacks
+            .push(callback as usize);
+    }
+    request_add_listener(environment, event, callback)
+}
+
+/// `request.off(event, callback)` / `removeListener`.
+unsafe extern "C" fn request_off_listener(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> bool {
+    let context = request_context(environment);
+    let callback = callback as usize;
+    match string_from_ptr(event).as_str() {
+        "data" => context
+            .request_data_listeners
+            .retain(|listener| listener.callback != callback),
+        "end" => context
+            .request_end_listeners
+            .retain(|listener| listener.callback != callback),
+        "close" => context
+            .request_close_listeners
+            .retain(|listener| listener.callback != callback),
+        "aborted" => context
+            .request_aborted_listeners
+            .retain(|listener| listener.callback != callback),
+        _ => {}
+    }
+    true
+}
+
+/// `request.listenerCount(event)`.
+unsafe extern "C" fn request_listener_count(
+    environment: *const c_void,
+    event: *const c_char,
+) -> f64 {
+    let context = request_context(environment);
+    (match string_from_ptr(event).as_str() {
+        "data" => context.request_data_listeners.len(),
+        "end" => context.request_end_listeners.len(),
+        "close" => context.request_close_listeners.len(),
+        "aborted" => context.request_aborted_listeners.len(),
+        _ => 0,
+    }) as f64
+}
+
+/// `request.removeAllListeners(event)`.
+unsafe extern "C" fn request_remove_all_listeners(
+    environment: *const c_void,
+    event: *const c_char,
+) -> bool {
+    let context = request_context(environment);
+    match string_from_ptr(event).as_str() {
+        "data" => context.request_data_listeners.clear(),
+        "end" => context.request_end_listeners.clear(),
+        "close" => context.request_close_listeners.clear(),
+        "aborted" => context.request_aborted_listeners.clear(),
         _ => {}
     }
     true
@@ -1655,6 +1799,13 @@ fn deliver_request_body_listeners(body_complete: bool, context_ptr: *mut Request
     };
     if !new_bytes.is_empty() && !data_listeners.is_empty() {
         let chunk = native_bytes_from_slice(&new_bytes);
+        // A `once('data')` listener is gone before it runs, like Node's wrapper removing itself first.
+        unsafe {
+            let once = std::mem::take(&mut (*context_ptr).request_once_callbacks);
+            (*context_ptr)
+                .request_data_listeners
+                .retain(|listener| !once.contains(&listener.callback));
+        }
         for listener in data_listeners {
             let callback = listener.callback as *const c_void;
             unsafe {
@@ -1842,10 +1993,17 @@ fn mark_response_ended(context: &mut RequestContext) {
 
 /// The connection went away before the response finished: `close` only, with `writableFinished` still false.
 fn mark_response_aborted(context: &mut RequestContext) {
-    if context.response.writable_ended != 0 || context.response.writable_finished != 0 {
+    if context.response.writable_ended != 0
+        || context.response.writable_finished != 0
+        || context.request.aborted != 0
+    {
         return;
     }
     context.request.aborted = 1;
+    let aborted = std::mem::take(&mut context.request_aborted_listeners);
+    if !aborted.is_empty() {
+        PENDING_RESPONSE_EVENTS.with(|queue| queue.borrow_mut().extend(aborted));
+    }
     queue_response_event(context, ResponseEvent::Close);
 }
 
@@ -1853,13 +2011,16 @@ fn mark_response_aborted(context: &mut RequestContext) {
 fn deliver_pending_response_events() -> bool {
     let batch = PENDING_RESPONSE_EVENTS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
     let ran = !batch.is_empty();
+    // A request-side listener is declared `(chunk) => void` (dynamic `req.on('aborted' | 'close', ...)` thunks read it
+    // and crash on a missing argument): every listener gets an empty chunk, like `end`; a zero-parameter one ignores it.
+    let empty_chunk = native_bytes_from_slice(&[]);
     for listener in batch {
         let callback = listener.callback as *const c_void;
         unsafe {
-            type Callback = unsafe extern "C" fn(*const c_void);
+            type Callback = unsafe extern "C" fn(*const c_void, *mut u8);
             let code = *(callback as *const *const c_void);
             let callback_fn: Callback = std::mem::transmute(code);
-            callback_fn(callback);
+            callback_fn(callback, empty_chunk);
             thaw_runtime_callback_exception_check();
         }
     }
@@ -2065,13 +2226,18 @@ unsafe extern "C" fn response_set_header(
     value: *const Value,
 ) -> *const c_void {
     let context = request_context(environment);
-    if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
+    let name = string_from_ptr(name);
+    if !crate::coded_error::is_http_token(&name) {
+        crate::coded_error::invalid_http_token("Header name", &name);
         return response_record(environment);
     }
-    let name = string_from_ptr(name);
     let values = crate::http_glue::header_values_of(value);
     if values.is_empty() {
-        // `setHeader(name, undefined)` is an error in Node (ERR_HTTP_INVALID_HEADER_VALUE); never write a bogus header.
+        crate::coded_error::invalid_header_value(&name, "undefined");
+        return response_record(environment);
+    }
+    if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
+        crate::coded_error::headers_sent("set");
         return response_record(environment);
     }
     let lower = name.to_ascii_lowercase();
@@ -2174,11 +2340,25 @@ unsafe extern "C" fn response_write_head(
 ) -> bool {
     let context = request_context(environment);
     if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
+        crate::coded_error::headers_sent("write");
+        return false;
+    }
+    if let Some(shown) = crate::http_glue::odd_header_array(headers) {
+        crate::coded_error::throw_coded_error(
+            "TypeError",
+            "ERR_INVALID_ARG_VALUE",
+            &format!("The argument 'headers' is invalid. Received {shown}"),
+        );
         return false;
     }
     context.response.status_code = status;
     if !message.is_null() && *message != 0 {
         context._status_message = std::ffi::CStr::from_ptr(message).to_owned();
+        context.response.status_message = context._status_message.as_ptr();
+    } else if context.response.status_message.is_null() && status_reason(status as u16) == "unknown"
+    {
+        // Node: a status code without a standard reason phrase reads back as `res.statusMessage === 'unknown'`.
+        context._status_message = CString::new("unknown").unwrap_or_default();
         context.response.status_message = context._status_message.as_ptr();
     }
     for (name, values) in crate::http_glue::header_entries_of(headers) {
@@ -2222,6 +2402,76 @@ fn frame_as_stream_unless_sized(context: &mut RequestContext) {
     {
         context.state.wrote = true;
     }
+}
+
+/// Writes a 1xx head on the connection right away, ahead of whatever final response follows; bytes the socket
+/// cannot take yet wait in `informational` and go out first with the next write.
+fn send_informational(context: &mut RequestContext, head: Vec<u8>) {
+    if context.connection.is_null()
+        || context.abandoned
+        || context.headers_sent
+        || context.response.headers_sent != 0
+    {
+        return;
+    }
+    let connection = unsafe { &mut *context.connection };
+    connection.informational.extend(head);
+    if connection.response.is_empty() {
+        if let Some(stream) = connection.stream.as_mut() {
+            while !connection.informational.is_empty() {
+                match stream.write(&connection.informational) {
+                    Ok(0) | Err(_) => break,
+                    Ok(length) => {
+                        connection.informational.drain(..length);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `response.writeEarlyHints({ link, ... })`: a `103 Early Hints` head; nothing is sent without a `link`.
+unsafe extern "C" fn response_write_early_hints(
+    environment: *const c_void,
+    hints: *const Value,
+) -> bool {
+    let context = request_context(environment);
+    let entries = crate::http_glue::header_entries_of(hints);
+    let link: Vec<String> = entries
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+        .flat_map(|(_, values)| values.clone())
+        .collect();
+    if link.is_empty() {
+        return true;
+    }
+    let mut head = format!("HTTP/1.1 103 Early Hints\r\nLink: {}\r\n", link.join(", "));
+    for (name, values) in &entries {
+        if !name.eq_ignore_ascii_case("link") {
+            for value in values {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+    }
+    head.push_str("\r\n");
+    send_informational(context, head.into_bytes());
+    true
+}
+
+unsafe extern "C" fn response_write_continue(environment: *const c_void) -> bool {
+    send_informational(
+        request_context(environment),
+        b"HTTP/1.1 100 Continue\r\n\r\n".to_vec(),
+    );
+    true
+}
+
+unsafe extern "C" fn response_write_processing(environment: *const c_void) -> bool {
+    send_informational(
+        request_context(environment),
+        b"HTTP/1.1 102 Processing\r\n\r\n".to_vec(),
+    );
+    true
 }
 
 /// `response.flushHeaders()`: the head goes out now (chunked) instead of with the first body bytes.
@@ -2518,7 +2768,15 @@ fn client_hung_up(connection: &mut ConnectionState) -> bool {
             // read by a half-closed peer, so that case is preserved.
             Ok(0) => {
                 connection.peer_read_closed = true;
-                connection.awaiting_handler && !connection.streaming
+                // Node (httpAllowHalfOpen=false) emits the request's `aborted`/`close` and the response's
+                // `close` on the client's FIN even while a response is streaming, then ends the socket.
+                if connection.streaming
+                    && !connection.response_ended
+                    && !connection.response_ctx.is_null()
+                {
+                    mark_response_aborted(unsafe { &mut *connection.response_ctx });
+                }
+                connection.awaiting_handler || (connection.streaming && !connection.response_ended)
             }
             Ok(_) => false,
             Err(error)
@@ -2816,6 +3074,8 @@ struct ConnectionState {
     server: *const ServerState,
     request: Vec<u8>,
     response: Vec<u8>,
+    /// 1xx heads (`writeEarlyHints`, ...) the socket could not take yet: they precede the next response bytes.
+    informational: Vec<u8>,
     written: usize,
     watcher: u64,
     /// Decided once per request, right after the head is parsed
@@ -3491,6 +3751,7 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
         server,
         request: Vec::new(),
         response: Vec::new(),
+        informational: Vec::new(),
         written: 0,
         watcher: 0,
         keep_alive: false,
@@ -3955,7 +4216,7 @@ fn is_token_byte(byte: u8) -> bool {
 
 /// Scans the buffered request head. `Ok(Some(end))` is a complete, acceptable head ending at `end`; `Ok(None)` needs
 /// more bytes; `Err` is a reason to answer with an error and close, found as early as the bytes allow.
-fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
+fn scan_head(buffer: &[u8], require_host: bool) -> Result<Option<usize>, Reject> {
     let mut start = 0;
     let mut first = true;
     let mut content_lengths = 0;
@@ -4005,7 +4266,7 @@ fn scan_head(buffer: &[u8]) -> Result<Option<usize>, Reject> {
             if content_lengths > 1 || (has_te && (content_lengths > 0 || !te_chunked_last)) {
                 return Err(Reject::BadRequest);
             }
-            if http11 && !has_host {
+            if http11 && require_host && !has_host {
                 return Err(Reject::MissingHost);
             }
             if connect {
@@ -4092,7 +4353,10 @@ fn try_buffered_request(connection_ptr: *mut ConnectionState) -> Option<bool> {
                 .count()
                 * 2;
             connection.request.drain(..blank);
-            match scan_head(&connection.request) {
+            // `createServer({ requireHostHeader: false })` accepts an HTTP/1.1 request without `Host`.
+            let require_host = connection.server.is_null()
+                || !server_option_is_off(connection.server as usize, "requireHostHeader");
+            match scan_head(&connection.request, require_host) {
                 Ok(Some(end)) => connection.head_end = end,
                 Ok(None) => return None,
                 Err(reject) => return reject_request(connection, &reject),
@@ -4409,6 +4673,14 @@ enum FlushResult {
 }
 
 fn write_response(connection: &mut ConnectionState) -> FlushResult {
+    if connection.written == 0
+        && !connection.informational.is_empty()
+        && !connection.response.is_empty()
+    {
+        let mut head = std::mem::take(&mut connection.informational);
+        head.append(&mut connection.response);
+        connection.response = head;
+    }
     while connection.written < connection.response.len() {
         let Some(stream) = connection.stream.as_mut() else {
             finish_connection(connection);
@@ -4949,6 +5221,20 @@ unsafe extern "C" fn server_unref(environment: *const c_void) -> *const c_void {
 /// The timeouts take effect now; every option is kept in `SERVER_OPTIONS` (keyed by `ServerState` address).
 // ponytail: options without behaviour yet (maxHeaderSize, noDelay, ...) are only retained here.
 static SERVER_OPTIONS: Mutex<Vec<(usize, String, f64)>> = Mutex::new(Vec::new());
+
+/// Whether `createServer({ name: false })` was given explicitly for the server whose state is at `state`.
+fn server_option_is_off(state: usize, name: &str) -> bool {
+    SERVER_OPTIONS
+        .lock()
+        .map(|table| {
+            table
+                .iter()
+                .rev()
+                .find(|(owner, key, _)| *owner == state && key == name)
+                .is_some_and(|(_, _, value)| *value == 0.0)
+        })
+        .unwrap_or(false)
+}
 
 /// Whether `createServer({ name: true })` was given for the server whose state is at `state`.
 fn server_flag_option(state: usize, name: &str) -> bool {
@@ -6080,6 +6366,7 @@ mod tests {
             server: &*server,
             request,
             response: Vec::new(),
+            informational: Vec::new(),
             written: 0,
             watcher: 0,
             keep_alive: false,
@@ -6471,6 +6758,7 @@ mod tests {
             server: &*server,
             request: Vec::new(),
             response: Vec::new(),
+            informational: Vec::new(),
             written: 0,
             watcher: 0,
             keep_alive: false,
@@ -6543,18 +6831,12 @@ mod tests {
         assert!(thaw_arena::was_reclaimed(callback as usize));
     }
 
-    // Unrun regression: a peer can finish sending and still receive delayed chunks.
+    // Node (httpAllowHalfOpen=false): a peer that finishes sending aborts the request even while a response streams.
     #[test]
-    fn peer_send_eof_preserves_pending_streamed_response() {
+    fn peer_send_eof_aborts_pending_streamed_response() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         client.shutdown(Shutdown::Write).unwrap();
         let mut connection = ConnectionState {
             stream: Some(stream),
@@ -6562,6 +6844,7 @@ mod tests {
             server: std::ptr::null(),
             request: Vec::new(),
             response: Vec::new(),
+            informational: Vec::new(),
             written: 0,
             watcher: 0,
             keep_alive: false,
@@ -6587,49 +6870,12 @@ mod tests {
             socket_timeout_cbs: Vec::new(),
             deferred_box_free: false,
         };
-        assert!(!client_hung_up(&mut connection));
-        assert!(connection.peer_read_closed);
-        assert!(!connection.client_gone);
-        // EOF can follow the last body bytes already buffered by a prior read.
-        let mut context = RequestContext::new("POST", "/", &[], &[], std::ptr::null_mut());
+        let mut context = RequestContext::new("GET", "/", &[], &[], std::ptr::null_mut());
         connection.response_ctx = &mut *context;
-        connection.request.extend_from_slice(b"abc");
-        connection.body_plan = BodyPlan::Fixed(3);
-        connection.body_complete = false;
-        assert!(matches!(
-            feed_parked_request_body(&mut connection),
-            ParkedBodyFeed::Fed
-        ));
-        assert!(connection.body_complete);
-        assert_eq!(context._raw_body, b"abc");
+        assert!(client_hung_up(&mut connection));
+        assert!(connection.peer_read_closed);
+        assert_eq!(context.request.aborted, 1);
         connection.response_ctx = std::ptr::null_mut();
-        connection.request.clear();
-        // The parked async handler may resume and produce multiple chunks.
-        for chunk in [b"first".as_slice(), b"second".as_slice()] {
-            connection.response.extend_from_slice(chunk);
-            assert!(matches!(
-                write_response(&mut connection),
-                FlushResult::Pending
-            ));
-            assert!(connection.stream.is_some());
-            assert_eq!(connection.watcher, 0);
-            let mut received = vec![0; chunk.len()];
-            client.read_exact(&mut received).unwrap();
-            assert_eq!(received, chunk);
-        }
-        // Already buffered pipeline requests survive peer send EOF too.
-        connection.streaming = false;
-        connection.keep_alive = true;
-        connection
-            .request
-            .extend_from_slice(b"GET /next HTTP/1.1\r\nHost: local\r\n\r\n");
-        connection.consumed = 0;
-        assert!(matches!(
-            write_response(&mut connection),
-            FlushResult::KeptAlive
-        ));
-        assert!(connection.request.starts_with(b"GET /next"));
-        assert_eq!(connection.watcher, 0);
     }
 
     /// Drops the (time-dependent) `Date:` header line from a rendered head.
@@ -6713,9 +6959,15 @@ mod tests {
 
     #[test]
     fn scan_head_refuses_what_llhttp_refuses() {
-        let ok = |head: &str| scan_head(head.as_bytes());
+        let ok = |head: &str| scan_head(head.as_bytes(), true);
         assert_eq!(ok("GET / HTTP/1.1\r\nHost: x\r\n\r\n"), Ok(Some(27)));
         assert_eq!(ok("GET / HTTP/1.1\r\nHost: x\r\n"), Ok(None));
+        // `requireHostHeader: false` lets an HTTP/1.1 request without Host through.
+        assert_eq!(scan_head(b"GET / HTTP/1.1\r\n\r\n", false), Ok(Some(18)));
+        assert_eq!(
+            scan_head(b"GET / HTTP/1.1\r\n\r\n", true),
+            Err(Reject::MissingHost)
+        );
         for bad in [
             "GET\r\n\r\n",
             "GET / HTTP/9.9\r\nHost: x\r\n\r\n",
@@ -6738,7 +6990,7 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: x\r\nX: {}\r\n\r\n",
             "a".repeat(20000)
         );
-        assert_eq!(scan_head(big.as_bytes()), Err(Reject::HeaderTooLarge));
+        assert_eq!(scan_head(big.as_bytes(), true), Err(Reject::HeaderTooLarge));
         assert!(ok("POST / HTTP/1.1\r\nHost: x\r\nExpect: foo\r\n\r\n").is_ok());
     }
 
