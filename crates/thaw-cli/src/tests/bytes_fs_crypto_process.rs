@@ -1247,3 +1247,37 @@ function main(): void {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "client response\nserver aborted\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn buffer_from_a_live_array_buffer_shares_its_memory_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-buffer_from_live_ab-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    // `show(x)` hands the buffers to a live value, so `Buffer.from(sab)` reads an engine-owned store.
+    let source = r#"function show(x: any): void { console.log(x.byteLength); }
+function main(): void {
+  const sab = new SharedArrayBuffer(8);
+  const v = new Uint16Array(sab);
+  v[0] = 5000;
+  const ab = new ArrayBuffer(4);
+  const w = new Uint8Array(ab);
+  show(sab);
+  show(ab);
+  const b1 = Buffer.from(sab);
+  const b2 = Buffer.from(ab);
+  v[1] = 6000;
+  w[1] = 9;
+  console.log(b1.length, b1[2], b1[3], b2.length, b2[1], b1 instanceof Buffer, w instanceof Buffer, Buffer.byteLength(sab));
+  b2[2] = 7;
+  console.log(w[2]);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "8\n4\n8 112 23 4 9 true false 8\n7\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

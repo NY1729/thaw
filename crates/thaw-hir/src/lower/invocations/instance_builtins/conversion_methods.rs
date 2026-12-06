@@ -312,6 +312,13 @@ impl<'a> FnLowerer<'a> {
                         return Err("`Buffer.prototype.equals` expects exactly one argument".into());
                     };
                     let other = self.lower_expr(&argument.expr)?;
+                    // A live typed array / ArrayBuffer is read once as a byte view over the engine's store (no copy).
+                    let other = if self.infer_expr_type(&other)? == HirType::JsValue {
+                        let read = HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![other]);
+                        self.coerce_to_declared(&HirType::Bytes, read)?
+                    } else {
+                        other
+                    };
                     self.expect_type(
                         &HirType::Array(Box::new(HirType::F64)),
                         &other,
