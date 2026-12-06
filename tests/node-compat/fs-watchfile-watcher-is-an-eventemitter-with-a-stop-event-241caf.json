@@ -1,0 +1,5 @@
+{
+  "name": "fs.watchFile watcher is an EventEmitter with a stop event",
+  "expect": "matched",
+  "source": "import * as fs from 'node:fs';\nfunction main(): void {\n  const w: any = fs.watchFile('/etc/passwd', (): void => {});\n  console.log(typeof w.once, w.listenerCount('change'));\n  const w2: any = fs.watchFile('/etc/passwd', (): void => {});\n  console.log(w2 === w, w.listenerCount('change'));\n  let stops = 0;\n  w.once('stop', (): void => { stops++; });\n  fs.unwatchFile('/etc/passwd');\n  console.log('before tick', stops);\n  setImmediate((): void => { console.log('after tick', stops, w.listenerCount('stop')); });\n}"
+}

@@ -1,0 +1,5 @@
+{
+  "name": "http response setHeader and writeHead throw Node coded errors",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nfunction show(label: string, fn: () => void): void {\n  try { fn(); console.log(label, 'no error'); } catch (e: any) { console.log(label, e.name, e.code, e.message); }\n}\nfunction main(): void {\n  const server = http.createServer((req: any, res: any) => {\n    show('bad-name', () => res.setHeader('bad name', 'x'));\n    show('undefined', () => res.setHeader('foo', undefined));\n    show('odd-array', () => res.writeHead(200, ['invalid', 'headers', 'args']));\n    res.writeHead(200, { Test: '2' });\n    show('again', () => res.writeHead(100, {}));\n    show('late-set', () => res.setHeader('x', 'y'));\n    res.end();\n  });\n  server.listen(0, () => {\n    http.get({ port: (server.address() as any).port }, (r: any) => {\n      r.resume();\n      r.on('end', () => { console.log('test', r.headers.test); server.close(); });\n    });\n  });\n}"
+}

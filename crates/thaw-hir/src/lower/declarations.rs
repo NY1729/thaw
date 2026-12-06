@@ -1761,6 +1761,11 @@ fn lower_param(
         if allow_inference && has_dynamic_storage(rest.span) {
             parameter.ty = HirType::Array(Box::new(HirType::Json));
         }
+        // A rest parameter is always a packed array: the widening of the inner binding's storage slot must not
+        // turn it into `Json` (a callback registered for the engine would then get the first argument unpacked).
+        if !matches!(parameter.ty, HirType::Array(_)) {
+            parameter.ty = HirType::Array(Box::new(HirType::Json));
+        }
         return Ok(parameter);
     }
     let (name, type_ann, optional) = match pat {

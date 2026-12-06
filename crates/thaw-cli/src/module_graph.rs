@@ -1245,6 +1245,37 @@ struct BareNamespaces {
     targets: HashMap<String, String>,
     /// Locals a bare use has named in the module being rewritten.
     used: RefCell<BTreeSet<String>>,
+    /// `(namespace local, member)` pairs this module assigns (`fs.openSync = f`). A value read of such a
+    /// member stays a dynamic property read of the module object (the current function, as Node), instead
+    /// of the compiled export alias, which would resolve the engine function by name and re-enter the patch.
+    patched_members: HashSet<(String, String)>,
+    /// The member expression that is the callee of the call being visited: a direct call keeps the alias.
+    callee_member: std::cell::Cell<Option<(u32, u32)>>,
+}
+
+/// The `ns.member = ...` assignments of a module.
+fn patched_namespace_members(module: &Module) -> HashSet<(String, String)> {
+    #[derive(Default)]
+    struct Patched(HashSet<(String, String)>);
+    impl Visit for Patched {
+        fn visit_assign_expr(&mut self, assignment: &thaw_parser::ast::AssignExpr) {
+            if let thaw_parser::ast::AssignTarget::Simple(
+                thaw_parser::ast::SimpleAssignTarget::Member(member),
+            ) = &assignment.left
+            {
+                if let (Expr::Ident(namespace), MemberProp::Ident(property)) =
+                    (member.obj.as_ref(), &member.prop)
+                {
+                    self.0
+                        .insert((namespace.sym.to_string(), property.sym.to_string()));
+                }
+            }
+            assignment.visit_children_with(self);
+        }
+    }
+    let mut patched = Patched::default();
+    module.visit_with(&mut patched);
+    patched.0
 }
 
 struct RenameReferences<'a> {
@@ -1284,6 +1315,15 @@ impl RenameReferences<'_> {
             return None;
         }
         self.namespaces.get(namespace)?.get(member)
+    }
+
+    /// Whether this module assigns `namespace.member`; the namespace may already be renamed to its value alias.
+    fn is_patched_member(&self, namespace: &str, member: &str) -> bool {
+        let patched = &self.bare_namespaces.patched_members;
+        patched.contains(&(namespace.to_string(), member.to_string()))
+            || self.names.iter().any(|(original, renamed)| {
+                renamed == namespace && patched.contains(&(original.clone(), member.to_string()))
+            })
     }
 
     /// The module-level object a bare value use of `ident` reads, or `None` when `ident` is
@@ -1679,6 +1719,40 @@ impl VisitMut for RenameReferences<'_> {
                     if meta.kind == thaw_parser::ast::MetaPropKind::ImportMeta)
                 && matches!(&member.prop, thaw_parser::ast::MemberProp::Ident(property)
                     if property.sym == *"resolve"))));
+        // `http.Server(listener)` (called without `new`) is `http.createServer(listener)`.
+        if let Expr::Call(call) = expr {
+            if let Callee::Expr(callee) = &mut call.callee {
+                if let Expr::Member(member) = callee.as_ref() {
+                    if let (Expr::Ident(namespace), MemberProp::Ident(property)) =
+                        (member.obj.as_ref(), &member.prop)
+                    {
+                        let create = self
+                            .namespaces
+                            .get(namespace.sym.as_ref())
+                            .filter(|members| {
+                                property.sym == *"Server"
+                                    && !call.args.is_empty()
+                                    && !self.shadowed.contains(namespace.sym.as_ref())
+                                    && members.contains_key("__thaw_createServerOnce")
+                            })
+                            .and_then(|members| members.get("createServer"));
+                        if let Some(create) = create {
+                            let span = member.span;
+                            **callee = Expr::Ident(Ident::new_no_ctxt(create.clone().into(), span));
+                        }
+                    }
+                }
+            }
+        }
+        if let Expr::Call(call) = &*expr {
+            if let Callee::Expr(callee) = &call.callee {
+                if let Expr::Member(member) = callee.as_ref() {
+                    self.bare_namespaces
+                        .callee_member
+                        .set(Some((member.span.lo.0, member.span.hi.0)));
+                }
+            }
+        }
         if resolve_call {
             if let Expr::Call(call) = expr {
                 call.args.visit_mut_with(self);
@@ -1804,6 +1878,13 @@ impl VisitMut for RenameReferences<'_> {
         if let (Expr::Ident(namespace), thaw_parser::ast::MemberProp::Ident(property)) =
             (member.obj.as_ref(), &member.prop)
         {
+            if self.bare_namespaces.callee_member.get()
+                != Some((member.span.lo.0, member.span.hi.0))
+                && self.is_patched_member(namespace.sym.as_ref(), property.sym.as_ref())
+            {
+                member.obj.visit_mut_with(self);
+                return;
+            }
             if let Some(target) =
                 self.namespace_member_target(namespace.sym.as_ref(), property.sym.as_ref())
             {
@@ -2647,7 +2728,10 @@ pub(crate) fn bundle_with_named_source_transform(
         let mut names = HashMap::new();
         let mut namespaces = HashMap::new();
         let mut nested_namespaces = HashMap::new();
-        let mut bare_namespaces = BareNamespaces::default();
+        let mut bare_namespaces = BareNamespaces {
+            patched_members: patched_namespace_members(&modules[index].module),
+            ..BareNamespaces::default()
+        };
         // Local binding names that come from an *external* (npm/registry)
         // import, as opposed to a local declaration or a relative-module
         // import. Only these are deliberately left unrenamed on an

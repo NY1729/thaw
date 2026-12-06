@@ -5,6 +5,7 @@
 //! programs as a static archive by thaw-cli, the same way thaw-arena and
 //! thaw-runtime are.
 
+mod coded_error;
 mod fetch;
 mod fs;
 mod http;

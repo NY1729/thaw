@@ -83,7 +83,7 @@ fn net_builtin_validates_addresses_and_block_lists() {
     let empty_node_modules = temp_registry("builtin_net_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 3);
+    assert_eq!(file_count, 5);
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -145,7 +145,7 @@ fn net_socket_exchanges_bytes_with_a_real_tcp_peer() {
     let empty_node_modules = temp_registry("builtin_net_socket_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 3);
+    assert_eq!(file_count, 5);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -185,7 +185,7 @@ fn net_socket_end_delivers_bytes_received_before_a_reset() {
     let empty_node_modules = temp_registry("builtin_net_socket_partial_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 3);
+    assert_eq!(file_count, 5);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     // Same sequence as node 22 against a half-open server that resets.
     assert_eq!(result, r#"["connect","data:par","error:ECONNRESET","close:true"]"#);
@@ -358,7 +358,7 @@ fn http_client_requests_and_parses_a_real_chunked_response() {
     let empty_node_modules = temp_registry("builtin_http_client_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 6);
+    assert_eq!(file_count, 7);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -806,7 +806,7 @@ fn http_client_emits_informational_responses_and_parses_trailers() {
     let empty_node_modules = temp_registry("builtin_http_information_trailers_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 6);
+    assert_eq!(file_count, 7);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -975,7 +975,7 @@ fn global_fetch_sends_requests_follows_redirects_and_returns_responses() {
     let empty_node_modules = temp_registry("global_fetch_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 8);
+    assert_eq!(file_count, 9);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -1055,7 +1055,7 @@ fn http_agents_and_header_validators_share_across_https() {
     let empty_node_modules = temp_registry("builtin_http_agents_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 8);
+    assert_eq!(file_count, 9);
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -1202,7 +1202,7 @@ fn http_server_parses_and_replies_to_a_real_tcp_client() {
     let empty_node_modules = temp_registry("builtin_http_server_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 6);
+    assert_eq!(file_count, 7);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -1944,7 +1944,7 @@ fn https_client_verifies_a_custom_ca_and_parses_http() {
     let empty_node_modules = temp_registry("builtin_https_client_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 8);
+    assert_eq!(file_count, 9);
     let ca = fs::read_to_string(&cert_pem).unwrap();
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64), thaw_js::host::Native::Str(ca.clone())]);
     assert_eq!(
@@ -1977,7 +1977,7 @@ fn https_client_verifies_a_custom_ca_and_parses_http() {
     let (direct_bundle, _, direct_file_count, _) =
         bundle_commonjs_package(&direct_node_modules, "tls-pkg", &direct_dir, "index.js")
             .unwrap();
-    assert_eq!(direct_file_count, 2);
+    assert_eq!(direct_file_count, 4);
     let direct_result = run_js_with_args(&direct_bundle, vec![thaw_js::host::Native::Number(greeting_port as f64), thaw_js::host::Native::Str(ca.clone())]);
     assert_eq!(direct_result, r#"[0,"greeting",true,1,1,1]"#);
     greeting_server.join().unwrap();
@@ -2049,7 +2049,7 @@ fn https_client_verifies_a_custom_ca_and_parses_http() {
     let (server_bundle, _, server_file_count, _) =
         bundle_commonjs_package(&server_node_modules, "secure-pkg", &server_dir, "index.js")
             .unwrap();
-    assert_eq!(server_file_count, 8);
+    assert_eq!(server_file_count, 9);
     let server_result = run_js_with_args(
         &server_bundle,
         vec![
@@ -2113,7 +2113,7 @@ fn net_server_accepts_and_replies_to_a_real_tcp_client() {
     let empty_node_modules = temp_registry("builtin_net_server_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 3);
+    assert_eq!(file_count, 5);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
