@@ -1827,6 +1827,11 @@ fn has_top_level_await(module: &a::Module) -> bool {
             self.0 |= n.is_await;
             n.visit_children_with(self);
         }
+        // `await using x = e;` awaits the disposal at the end of the module
+        fn visit_using_decl(&mut self, n: &a::UsingDecl) {
+            self.0 |= n.is_await;
+            n.visit_children_with(self);
+        }
         fn visit_function(&mut self, _: &a::Function) {}
         fn visit_arrow_expr(&mut self, _: &a::ArrowExpr) {}
     }
@@ -2054,6 +2059,10 @@ pub(crate) fn convert_record_json(source: &str) -> Result<String, String> {
                         a::Decl::Fn(f) => ns.push(f.ident.sym.to_string()),
                         a::Decl::Var(v) => {
                             v.decls.iter().for_each(|d| binding_names(&d.name, &mut ns))
+                        }
+                        // a module-level `using x = e` binds `x` like a const
+                        a::Decl::Using(u) => {
+                            u.decls.iter().for_each(|d| binding_names(&d.name, &mut ns))
                         }
                         _ => {}
                     }

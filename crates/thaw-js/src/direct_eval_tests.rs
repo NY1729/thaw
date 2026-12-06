@@ -272,3 +272,45 @@ fn update_delete_typeof_and_symbol_addition_leftovers() {
         "3,TypeError,true,true,false,number,1,1,2"
     );
 }
+
+// A "use strict" script's let/const/class is a lexical global: a later indirect eval and script see it, and an
+// indirect eval `var` of the same name is a SyntaxError; deleting a defineProperty'd global removes it entirely.
+#[test]
+fn strict_script_lexicals_are_global_and_delete_removes_defined_globals() {
+    let mut it = Interp::new();
+    it.install_eval_script();
+    it.run_sloppy("__thaw_eval_script(\"'use strict'; let sx = 1; const sc = 2;\");")
+        .expect("strict script runs");
+    let v = it
+        .run_sloppy(
+            "var r = [(0, eval)('sx + sc')]; (0, eval)('sx = 5'); r.push(sx);\
+             try { (0, eval)('var sx;'); } catch (e) { r.push(e.constructor.name); }\
+             Object.defineProperty(this, 'gf', { enumerable: false, writable: false, configurable: true });\
+             eval('function gf() {}'); r.push(delete this.gf, Object.getOwnPropertyDescriptor(this, 'gf')); r.join()",
+        )
+        .expect("runs");
+    assert_eq!(it.to_str(&v).to_string(), "3,5,SyntaxError,true,");
+}
+
+// A module-level `using` binds its name for `export { x }`, and `await using` makes the module asynchronous.
+#[test]
+fn module_level_using_is_exportable_and_await_using_is_top_level_await() {
+    let e = crate::esm::convert_entry("export let d = false; using r = null; export { r };")
+        .expect("converts");
+    assert!(!e.tla);
+    let e = crate::esm::convert_entry("await using a = null; export { a };").expect("converts");
+    assert!(e.tla);
+}
+
+// `for (using x of E)`: E sees the loop's own `x` in its temporal dead zone.
+#[test]
+fn for_of_using_head_expression_sees_the_binding_in_its_tdz() {
+    let mut it = Interp::new();
+    let v = it
+        .run_sloppy(
+            "var r = []; try { let x = { [Symbol.dispose]() { } }; for (using x of [x]) { } r.push('no'); } catch (e) { r.push(e.constructor.name); }\
+             var ok = 0; for (using y of [{ [Symbol.dispose]() { ok++; } }, null]) { } r.push(ok); r.join()",
+        )
+        .expect("runs");
+    assert_eq!(it.to_str(&v).to_string(), "ReferenceError,1");
+}

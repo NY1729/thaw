@@ -2083,6 +2083,9 @@ pub struct Interp {
     /// top-level lexical names of strict scripts (their bindings live in a throwaway child scope, so the global
     /// scope cannot see them); only `check_global_declarations` reads it
     strict_script_lex: HashSet<Rc<str>>,
+    /// The child scopes of "use strict" scripts that declare let/const/class: their lexical names belong to the
+    /// global lexical environment, so a later script or indirect eval resolves them here (`strict_script_slot`).
+    strict_script_scopes: Vec<Rc<Scope>>,
 }
 
 /// Finds a free use of `arguments` in a function body (not crossing non-arrow functions).
@@ -2242,6 +2245,7 @@ impl Interp {
             eval_completion: None,
             annexb_ok: HashSet::new(),
             strict_script_lex: HashSet::new(),
+            strict_script_scopes: Vec::new(),
         };
         it.global.kind.set(SK_VAR);
         // a top-level script's `this` is globalThis (vm realms do the same in `vm::sub_realm`)
@@ -5335,6 +5339,10 @@ impl Interp {
                 None => cur = s.parent.as_deref(),
             }
         }
+        // a lexical global of an earlier "use strict" script
+        if let Some(sc) = self.strict_script_slot(name) {
+            return self.assign_var(&sc, name, value, strict);
+        }
         // a property of the global object itself: its [[Set]] decides (an accessor's setter, a data write)
         if self.global_own_slot(name).is_some() {
             let g = Value::Object(self.global_object.clone());
@@ -5820,6 +5828,11 @@ impl Interp {
             sc
         });
         self.declare_tdz(stmts, strict.as_ref().unwrap_or(&global));
+        if let Some(sc) = &strict {
+            if script && !lexical_names(stmts).is_empty() {
+                self.strict_script_scopes.push(sc.clone());
+            }
+        }
         match &strict {
             None => self.hoist_functions(stmts, &global)?,
             Some(sc) => {
@@ -6176,7 +6189,10 @@ impl Interp {
         if !strict {
             let early = names
                 .iter()
-                .find(|n| lexical_between(scope, &var_scope, n))
+                .find(|n| {
+                    lexical_between(scope, &var_scope, n)
+                        || (at_global && self.strict_script_lex.contains(*n))
+                })
                 .map(|name| {
                     (
                         "SyntaxError",
@@ -7557,6 +7573,9 @@ impl Interp {
                             )
                         }
                         Some(v) => v,
+                        None if self.strict_script_slot(&i.sym).is_some() => {
+                            self.eval_ident(i, scope)?
+                        }
                         // a property of the global object itself (an accessor): its getter runs once
                         None => match self.global_own_slot(&i.sym) {
                             Some(Slot::Data(v)) => v,
@@ -7843,6 +7862,18 @@ impl Interp {
             Some(v) => Ok(v),
             // a property of the global object itself (an accessor from `Object.defineProperty(globalThis, ..)`)
             None => {
+                // a lexical global of an earlier "use strict" script
+                if let Some(sc) = self.strict_script_slot(&i.sym) {
+                    let v = sc.vars.borrow().get(&i.sym).map(|b| b.value.clone());
+                    return match v {
+                        Some(Value::Hole) => self.throw_error(
+                            "ReferenceError",
+                            &format!("Cannot access '{}' before initialization", &*i.sym),
+                        ),
+                        Some(v) => Ok(v),
+                        None => Ok(Value::Undefined),
+                    };
+                }
                 if let Some(slot) = self.global_own_slot(&i.sym) {
                     return match slot {
                         Slot::Data(v) => Ok(v),
@@ -7860,6 +7891,15 @@ impl Interp {
                 }
             }
         }
+    }
+
+    /// The scope of an earlier "use strict" script that declared the lexical global `name` (a let/const/class there
+    /// is part of the global lexical environment, but its script runs in a strict child scope).
+    fn strict_script_slot(&self, name: &str) -> Option<Rc<Scope>> {
+        self.strict_script_scopes
+            .iter()
+            .find(|s| s.vars.borrow().contains_key(name))
+            .cloned()
     }
 
     /// The slot of a property that lives on the global object itself rather than in a scope binding.

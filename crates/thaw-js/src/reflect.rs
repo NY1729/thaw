@@ -312,6 +312,10 @@ fn delete_own_ord(it: &mut Interp, o: &Obj, key: &str) -> R<bool> {
             }
         }
         if let Some(deleted) = it.delete_global_binding(key) {
+            // a property made with `Object.defineProperty(globalThis, ..)` also lives on the global object itself
+            if deleted {
+                o.remove_prop_if(key, true);
+            }
             return Ok(deleted);
         }
         // a non-configurable builtin (`NaN`, `undefined`, `Infinity`) refuses the delete, as in Node
