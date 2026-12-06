@@ -3,6 +3,7 @@ function quote(text) { var q = text.indexOf("'") < 0 ? "'" : text.indexOf('"') <
 function isObj(value) { return value !== null && typeof value === 'object'; }
 function fmt(value, pad, seen) {
 if (typeof value === 'string') return quote(value);
+if (value === 0 && 1 / value < 0) return '-0';
 // Date, Map and Set are printed inline: the dynamic inspect require below is unavailable in the AOT bundle.
 if (value instanceof Date) return isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
 if (!isObj(value) || value instanceof RegExp || value instanceof Error || ArrayBuffer.isView(value)) { try { return require(['node', 'util'].join(':')).inspect(value); } catch (_) { return String(value); } }
@@ -15,7 +16,8 @@ return entries.length ? head + '{\n' + entries.join(',\n') + '\n' + pad + '}' : 
 }
 var parts = isArray ? Array.prototype.map.call(value, function(item) { return inner + fmt(item, inner, seen); }) : Object.keys(value).sort().map(function(key) { return inner + (/^[A-Za-z_$][\w$]*$/.test(key) ? key : quote(key)) + ': ' + fmt(value[key], inner, seen); });
 var open = isArray ? '[' : '{', close = isArray ? ']' : '}';
-return parts.length ? open + '\n' + parts.join(',\n') + '\n' + pad + close : open + close;
+var named = !isArray && Object.getPrototypeOf(value) !== null && value.constructor && typeof value.constructor.name === 'string' && value.constructor.name !== '' && value.constructor.name !== 'Object' ? value.constructor.name + ' ' : '';
+return parts.length ? named + open + '\n' + parts.join(',\n') + '\n' + pad + close : named + open + close;
 }
 function show(value) { return fmt(value, ''); }
 // ponytail: plain LCS line diff without Node's "..." elision of long unchanged runs.
@@ -31,10 +33,11 @@ else out.push('- ' + e[j++]);
 }
 return '+ actual - expected\n\n' + out.join('\n') + '\n';
 }
-function plain(left, right) { return !isObj(left) && !isObj(right) && typeof left !== 'function' && typeof right !== 'function'; }
+function plain(left, right) { return !(left === 0 && right === 0) && !isObj(left) && !isObj(right) && typeof left !== 'function' && typeof right !== 'function'; }
 function strictText(actual, expected) {
 var left = show(actual), right = show(expected);
 if (left === right && isObj(actual)) return 'Values have same structure but are not reference-equal:\n\n' + left + '\n';
+if (actual === 0 && expected === 0) return 'Expected values to be strictly equal:\n' + diff(actual, expected);
 if (plain(actual, expected)) return 'Expected values to be strictly equal:\n\n' + left + ' !== ' + right + '\n';
 return 'Expected "actual" to be reference-equal to "expected":\n' + diff(actual, expected);
 }
@@ -73,7 +76,15 @@ var left = Object.keys(actual); var right = Object.keys(expected); if (left.leng
 for (var index = 0; index < left.length; index++) { var key = left[index]; if (!Object.prototype.hasOwnProperty.call(expected, key) || !deep(actual[key], expected[key], seen)) return false; }
 return true;
 }
-function ok(value, message) { if (!value) failure(value, true, message, '==', ok, arguments.length ? show(value) + ' == true' : 'No value argument passed to `assert.ok()`'); }
+function ok(value, message) {
+if (value) return;
+// The compiler appends the rendered call (`assert.ok(0)`) as a marker-prefixed message when none was given (Node reads the call's source).
+if (typeof message === 'string' && message.charCodeAt(0) === 0xE000 && message.indexOf('THAW_ASSERT_SRC') === 1) {
+var source = message.slice(message.indexOf('\uE000', 1) + 1), noArg = source.charCodeAt(0) === 0xE001;
+failure(value, true, undefined, '==', ok, noArg ? 'No value argument passed to `assert.ok()`' : 'The expression evaluated to a falsy value:\n\n  ' + source + '\n');
+}
+failure(value, true, message, '==', ok, arguments.length ? show(value) + ' == true' : 'No value argument passed to `assert.ok()`');
+}
 function equal(actual, expected, message) { if (actual != expected) failure(actual, expected, message, '==', equal, show(actual) + ' == ' + show(expected)); }
 function notEqual(actual, expected, message) { if (actual == expected) failure(actual, expected, message, '!=', notEqual, show(actual) + ' != ' + show(expected)); }
 // Node 22 appends the diff body (generated text minus its header line) to a custom string message for the strict-equal family only.
@@ -90,9 +101,11 @@ if (typeof expected === 'function') { if (expected.prototype !== undefined && er
 if (expected !== null && typeof expected === 'object') { if (error === null || typeof error !== 'object') return false; var keys = Object.keys(expected); if (expected instanceof Error) keys.push('name', 'message'); return keys.every(function(key) { if (!(key in error)) return false; var want = expected[key]; if (want instanceof RegExp && typeof error[key] === 'string') return want.test(error[key]); return deep(error[key], want); }); }
 return true;
 }
+function Comparison(source, keys) { keys.forEach(function(key) { if (key in source) this[key] = source[key]; }, this); }
 function mismatchText(caught, expected, message) {
 var text;
 if (message !== undefined) text = undefined;
+else if (expected !== null && typeof expected === 'object' && !(expected instanceof RegExp) && !(expected instanceof Error)) { var keys = Object.keys(expected); text = deepText(new Comparison(caught, keys), new Comparison(expected, keys)); }
 else if (expected instanceof RegExp) text = 'The input did not match the regular expression ' + String(expected) + '. Input:\n\n' + show(String(caught)) + '\n';
 else if (typeof expected === 'function' && expected.prototype !== undefined && Error.isPrototypeOf(expected)) text = 'The error is expected to be an instance of "' + expected.name + '". Received "' + (caught && caught.constructor && caught.constructor.name) + '"\n\nError message:\n\n' + (caught && caught.message);
 return text;

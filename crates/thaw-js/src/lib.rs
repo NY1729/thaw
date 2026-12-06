@@ -942,6 +942,8 @@ enum Origin {
     /// created by `Object.defineProperty(globalThis, ...)` with an explicit `(enumerable, configurable)`
     /// pair other than the `Defined` one.
     Attrs(bool, bool),
+    /// the immutable self binding of a named function expression (a sloppy write is dropped, a strict one throws)
+    SelfName,
 }
 
 /// Node 22's `globalThis` own properties, as `(name, e/w/c flags)` from the recorded surface (`-` where
@@ -1168,7 +1170,7 @@ fn global_view_flags(name: &str, b: &Binding) -> Option<(bool, bool, bool)> {
         return Some((f[0] == b'e', writable, f[2] == b'c'));
     }
     match b.origin {
-        Origin::Lexical => None,
+        Origin::Lexical | Origin::SelfName => None,
         Origin::Decl | Origin::Defined => Some((false, b.mutable, true)),
         Origin::Var => Some((true, b.mutable, false)),
         Origin::Prop => Some((true, b.mutable, true)),
@@ -1594,6 +1596,17 @@ impl Scope {
     fn declare_if_absent(&self, name: &Rc<str>) {
         let bit = name_bit(name);
         if self.mask.get() & bit != 0 && self.vars.borrow().contains_key(name) {
+            // a `var` of the function expression's own name is a fresh binding that shadows the self binding
+            if let Some(b) = self.vars.borrow_mut().get_mut(name) {
+                if b.origin == Origin::SelfName {
+                    *b = Binding {
+                        value: Value::Undefined,
+                        mutable: true,
+                        origin: Origin::Decl,
+                        redefined: false,
+                    };
+                }
+            }
             return;
         }
         self.mask.set(self.mask.get() | bit);
@@ -1912,6 +1925,8 @@ pub struct Interp {
     function_proto: Obj,
     array_proto: Obj,
     string_proto: Obj,
+    /// `(property count, any array-index key)` of `Object.prototype`, refreshed when the count changes
+    op_index_cache: std::cell::Cell<(usize, bool)>,
     regexp_proto: Obj,
     number_proto: Obj,
     bool_proto: Obj,
@@ -2126,9 +2141,10 @@ impl Interp {
         );
         // Array.prototype is itself an Array exotic object (`Array.isArray` true, length 0)
         let array_proto = new_obj(Some(object_proto.clone()), Kind::Array(vec![]));
-        let (string_proto, regexp_proto) = (mk(&object_proto), mk(&object_proto));
-        // Number/Boolean.prototype are themselves wrapper objects (+0, false)
+        let regexp_proto = mk(&object_proto);
+        // String/Number/Boolean.prototype are themselves wrapper objects ("", +0, false)
         let wrap = |v: Value| new_obj(Some(object_proto.clone()), Kind::Wrapper(v));
+        let string_proto = wrap(Value::Str("".into()));
         let (number_proto, bool_proto) = (wrap(Value::Number(0.0)), wrap(Value::Bool(false)));
         let mut it = Interp {
             global: Scope::new(None),
@@ -2136,6 +2152,7 @@ impl Interp {
             function_proto,
             array_proto,
             string_proto,
+            op_index_cache: std::cell::Cell::new((usize::MAX, false)),
             regexp_proto,
             global_object: new_obj(Some(object_proto.clone()), Kind::Global),
             global_accessors: Vec::new(),
@@ -2477,7 +2494,15 @@ impl Interp {
     ) {
         let v = self.native(f);
         if let Value::Object(fo) = &v {
-            if Rc::ptr_eq(target, &self.object_proto) {
+            // the String methods that dispatch to a `Symbol.*` method pass the receiver object itself (a String
+            // object stays an object there; ToString runs afterwards)
+            if Rc::ptr_eq(target, &self.object_proto)
+                || (Rc::ptr_eq(target, &self.string_proto)
+                    && matches!(
+                        name,
+                        "replace" | "replaceAll" | "match" | "search" | "split"
+                    ))
+            {
                 fo.raw_this.set(true);
             }
         }
@@ -2991,7 +3016,9 @@ impl Interp {
         if let Some(items) = self.proxy_array_elements(this)? {
             return self.join_items(&items, sep).map(Into::into);
         }
-        if !matches!(&*o.kind.borrow(), Kind::Array(_)) {
+        // a hole reads through `Array.prototype` / `Object.prototype` when they carry an index
+        let hole_through_chain = builtins::hole_reads_chain(self, this);
+        if hole_through_chain || !matches!(&*o.kind.borrow(), Kind::Array(_)) {
             // a generic array-like: `length` (ToLength), then each index through [[Get]]
             if !self.enter_walk(o) {
                 return Ok("".into());
@@ -3193,6 +3220,7 @@ impl Interp {
                         K::Bytes("ArrayBuffer { (detached), [byteLength]: 0 }".into())
                     }
                     Kind::ArrayBuffer(b) => {
+                        let shared = typed::bytes_is_shared(b);
                         let b = b.borrow();
                         let shown: Vec<String> =
                             b.iter().take(50).map(|x| format!("{x:02x}")).collect();
@@ -3206,7 +3234,12 @@ impl Interp {
                             String::new()
                         };
                         K::Bytes(format!(
-                            "ArrayBuffer {{ [Uint8Contents]: <{}{more}>, [byteLength]: {} }}",
+                            "{} {{ [Uint8Contents]: <{}{more}>, [byteLength]: {} }}",
+                            if shared {
+                                "SharedArrayBuffer"
+                            } else {
+                                "ArrayBuffer"
+                            },
                             shown.join(" "),
                             b.len()
                         ))
@@ -3399,6 +3432,31 @@ impl Interp {
             Value::BigInt(b) => format!("{b}n"),
             other => (*self.to_str(other)).to_string(),
         }
+    }
+
+    /// ToObject for an already-coercible value: an object stays, any primitive (a symbol too) is boxed.
+    pub(crate) fn coerce_object(&mut self, v: &Value) -> Value {
+        match v {
+            Value::Object(_) if !is_symbol_object(v) => v.clone(),
+            Value::Undefined | Value::Null => v.clone(),
+            _ => Value::Object(self.box_primitive(v.clone())),
+        }
+    }
+
+    /// SetIntegrityLevel / TestIntegrityLevel over a Proxy, run key by key through its traps (self-hosted in extras).
+    pub(crate) fn proxy_integrity_helper(
+        &mut self,
+        name: &str,
+        target: &Value,
+        frozen: bool,
+    ) -> R<Value> {
+        let g = self.global.clone();
+        let f = self.lookup(&g, name).unwrap_or(Value::Undefined);
+        self.call(
+            &f,
+            &Value::Undefined,
+            &[target.clone(), Value::Bool(frozen)],
+        )
     }
 
     /// Own enumerable string keys (array indices first).
@@ -3764,6 +3822,19 @@ impl Interp {
         }
     }
 
+    /// Whether `Object.prototype` carries an array-index key (a setter or value there is reached by an absent
+    /// element write). Rescanned only when its property count changes.
+    fn object_proto_has_index(&self) -> bool {
+        let props = self.object_proto.raw_props.borrow();
+        let (n, has) = self.op_index_cache.get();
+        if n == props.len() {
+            return has;
+        }
+        let has = props.iter().any(|p| array_index(&p.key).is_some());
+        self.op_index_cache.set((props.len(), has));
+        has
+    }
+
     pub(crate) fn set_impl(
         &mut self,
         target: &Value,
@@ -3861,7 +3932,6 @@ impl Interp {
             }
         }
         let not_ext = frozen || o.ext.get() != 0;
-        let len_ro = o.len_ro.get();
         // fast path: an existing dense data element takes the write. A non-hole dense slot never has a side-table
         // entry, and only a frozen array refuses writing one, so this is the whole check for an ordinary array.
         if !frozen {
@@ -3927,10 +3997,42 @@ impl Interp {
             && !matches!(value, Value::Number(_))
             && matches!(&*o.kind.borrow(), Kind::Array(_))
         {
+            // ToUint32 then ToNumber: the value's conversion runs twice (and may make `length` read-only)
+            self.tonum(&value)?;
             Value::Number(self.tonum(&value)?)
         } else {
             value
         };
+        let len_ro = o.len_ro.get();
+        // an absent element of an array whose `Array.prototype` holds an index accessor / read-only value: OrdinarySet
+        // reaches that holder (a setter runs instead of the array gaining the element)
+        if let Some(_i) = array_index(key).filter(|_i| {
+            (array_has_elems(&self.array_proto) || self.object_proto_has_index())
+                && matches!(&*o.kind.borrow(), Kind::Array(items) if array_elem(o, items, *_i).is_none())
+        }) {
+            match find_in_chain(o, key) {
+                Some(Slot::Accessor { set, .. }) => {
+                    let Some(s) = set else {
+                        return self.refuse_write(strict, o, key, Refusal::GetterOnly);
+                    };
+                    self.call(&s, target, &[value])?;
+                    return Ok(());
+                }
+                Some(Slot::Data(_)) => {
+                    let mut cur = o.proto.borrow().clone();
+                    while let Some(c) = cur {
+                        if let Some(w) = c.position(key).map(|i| c.raw_props.borrow()[i].writable) {
+                            if !w {
+                                return self.refuse_write(strict, o, key, Refusal::ReadOnly);
+                            }
+                            break;
+                        }
+                        cur = c.proto.borrow().clone();
+                    }
+                }
+                _ => {}
+            }
+        }
         // set when a new array length is not a uint32 (a RangeError below)
         let mut bad_len = false;
         let refused = {
@@ -4351,7 +4453,7 @@ impl Interp {
                 frame.set_this(this);
             }
             if let Some(name) = def.name.as_ref().filter(|_| def.bind_self) {
-                frame.declare(name, f.clone(), true);
+                frame.declare_with(name.clone(), f.clone(), false, Origin::SelfName);
             }
             if def.class.as_ref().is_some_and(|c| c.parent.is_some()) {
                 frame.declare("%superctor", Value::Bool(true), false);
@@ -5058,7 +5160,16 @@ impl Interp {
     ) -> R<Option<(Value, Option<Obj>)>> {
         match self.find_binding(scope, name)? {
             Some(Resolved::Object(o, vm_global)) => {
-                let v = self.get(&Value::Object(o.clone()), name)?;
+                // GetBindingValue: HasProperty again (the binding may have vanished since ResolveBinding)
+                let ov = Value::Object(o.clone());
+                if !self.has_property(&ov, name)? {
+                    if scope.strict.get() {
+                        return self
+                            .throw_error("ReferenceError", &format!("{name} is not defined"));
+                    }
+                    return Ok(Some((Value::Undefined, (!vm_global).then_some(o))));
+                }
+                let v = self.get(&ov, name)?;
                 // a vm sandbox is a global record: a call through it has `undefined` as its `this`
                 Ok(Some((v, (!vm_global).then_some(o))))
             }
@@ -5092,7 +5203,7 @@ impl Interp {
                 self.unpublish_global(name);
                 Some(true)
             }
-            Origin::Decl | Origin::Lexical => None,
+            Origin::Decl | Origin::Lexical | Origin::SelfName => None,
             Origin::Var | Origin::Attrs(_, false) => Some(false),
             Origin::Prop => {
                 g.vars.borrow_mut().remove(name);
@@ -5151,6 +5262,11 @@ impl Interp {
             if let Some(o) = &s.with {
                 if self.with_has(o, name)? {
                     let o = Value::Object(o.clone());
+                    // SetMutableBinding: HasProperty again; a strict write to a vanished binding is a ReferenceError
+                    if !self.has_property(&o, name)? && strict {
+                        return self
+                            .throw_error("ReferenceError", &format!("{name} is not defined"));
+                    }
                     return self.set_impl(&o, name, value, strict);
                 }
                 if s.kind.get() & SK_VMGLOBAL != 0 {
@@ -5182,7 +5298,16 @@ impl Interp {
                     return Ok(());
                 }
                 Some(Some(false)) => {
-                    return self.throw_error("TypeError", "Assignment to constant variable.")
+                    // a sloppy write to a function expression's own name is silently dropped
+                    if !strict
+                        && s.vars
+                            .borrow()
+                            .get(name)
+                            .is_some_and(|b| b.origin == Origin::SelfName)
+                    {
+                        return Ok(());
+                    }
+                    return self.throw_error("TypeError", "Assignment to constant variable.");
                 }
                 Some(None) => {
                     return self.throw_error(
@@ -5521,8 +5646,15 @@ impl Interp {
         if too_nested(source) {
             return self.throw_error("RangeError", STACK_OVERFLOW);
         }
-        let parsed = thaw_parser::parse_javascript_script(source)
-            .or_else(|_| thaw_parser::parse_javascript(source));
+        // like `node`, text that is not a valid script is retried as an ES module (syntax detection);
+        // THAW_JS_GOAL=script (the test262 runner) pins the script goal, so module-only syntax is a SyntaxError
+        let parsed = thaw_parser::parse_javascript_script(source).or_else(|e| {
+            if std::env::var_os("THAW_JS_GOAL").is_some_and(|g| g == "script") {
+                Err(e)
+            } else {
+                thaw_parser::parse_javascript(source)
+            }
+        });
         self.run_parsed(source, parsed, true)
     }
 
@@ -5939,6 +6071,14 @@ impl Interp {
         }
     }
 
+    /// The completion value of the direct eval running at this call depth (`undefined` outside one).
+    fn current_completion(&self) -> Value {
+        match &self.eval_completion {
+            Some((d, v)) if *d == self.depth => v.clone(),
+            _ => Value::Undefined,
+        }
+    }
+
     /// An `if` or loop statement's completion starts `undefined` (ECMA-262 UpdateEmpty).
     fn reset_completion(&mut self) {
         let depth = self.depth;
@@ -6000,6 +6140,21 @@ impl Interp {
                 "SyntaxError",
                 "Identifier 'arguments' has already been declared",
             );
+        }
+        // an eval in a parameter expression may not redeclare a parameter (the function's own name is shadowable)
+        if !strict && var_scope.kind.get() & SK_PARAMS != 0 {
+            let clash = names.iter().find(|n| {
+                var_scope
+                    .vars
+                    .borrow()
+                    .get(n)
+                    .is_some_and(|b| b.origin != Origin::SelfName)
+            });
+            if let Some(name) = clash {
+                let msg = format!("Identifier '{name}' has already been declared");
+                self.run_id = saved_run;
+                return self.throw_error("SyntaxError", &msg);
+            }
         }
         if !strict {
             let early = names
@@ -6111,6 +6266,8 @@ impl Interp {
                 }
             }
         }
+        // `let`/`const`/class of the eval text are in their temporal dead zone until declared
+        self.declare_tdz(stmts, lex);
         for s in stmts {
             self.exec(s, lex)?;
         }
@@ -6537,13 +6694,20 @@ impl Interp {
             }
             a::Stmt::Switch(sw) => self.exec_switch(sw, scope),
             a::Stmt::Try(t) => {
+                // UpdateEmpty(C, undefined): a try/catch statement with no value of its own completes `undefined`
+                self.reset_completion();
                 let mut result = self.exec_block(&t.block.stmts, scope);
                 // a `node:vm` timeout cannot be caught by the script
                 if let (Err(Ctl::Throw(v)), Some(h), false) = (&result, &t.handler, self.dl_hit) {
+                    self.reset_completion();
                     result = self.exec_catch(h, v, scope);
                 }
                 if let Some(f) = &t.finalizer {
+                    // a normally completing finally block leaves the try/catch value as the completion value
+                    let kept = self.current_completion();
+                    self.reset_completion();
                     self.exec_block(&f.stmts, scope)?; // an abrupt finalizer overrides, as in JS
+                    self.note_completion(kept);
                 }
                 result
             }
@@ -6558,6 +6722,7 @@ impl Interp {
                     }
                     prim => self.box_primitive(prim),
                 };
+                self.reset_completion();
                 self.exec(&w.body, &Scope::new_with(scope.clone(), o))
             }
         }
@@ -7397,10 +7562,32 @@ impl Interp {
                     Ok(Value::Bool(true))
                 }
                 a::Expr::Ident(i) => Ok(Value::Bool(self.delete_ident(scope, &i.sym)?)),
+                // `delete super.x` / `delete super[expr]`: the key expression runs (no ToPropertyKey), then it is a ReferenceError
+                a::Expr::SuperProp(sp) => {
+                    // GetThisBinding comes first: an uninitialised `this` (before `super()`) is its own ReferenceError
+                    if matches!(self.this_of(scope), Value::Hole) {
+                        return self.throw_error(
+                            "ReferenceError",
+                            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+                        );
+                    }
+                    if let a::SuperProp::Computed(c) = &sp.prop {
+                        self.eval(&c.expr, scope)?;
+                    }
+                    self.throw_error("ReferenceError", "Unsupported reference to 'super'")
+                }
                 _ => Ok(Value::Bool(true)),
             },
             _ => {
                 let v = self.eval(&u.arg, scope)?;
+                // `-`, `+` and `~` convert an object operand through ToPrimitive first (`-Object(1n)` is a BigInt negation)
+                let v = match (&v, u.op) {
+                    (
+                        Value::Object(_),
+                        a::UnaryOp::Minus | a::UnaryOp::Plus | a::UnaryOp::Tilde,
+                    ) if !is_symbol_object(&v) => self.primitive_of(&v, extras::Hint::Number)?,
+                    _ => v,
+                };
                 Ok(match u.op {
                     a::UnaryOp::Bang => Value::Bool(!v.truthy()),
                     a::UnaryOp::Minus => match &v {
@@ -7855,7 +8042,9 @@ impl Interp {
         match r {
             IdRef::Obj(o) => {
                 let ov = Value::Object(o.clone());
-                if strict && !self.has_property(&ov, &id.sym)? {
+                // SetMutableBinding always asks HasProperty (observable through a Proxy); only a strict write
+                // to a vanished binding fails
+                if !self.has_property(&ov, &id.sym)? && strict {
                     return self
                         .throw_error("ReferenceError", &format!("{} is not defined", &*id.sym));
                 }
@@ -7903,6 +8092,10 @@ impl Interp {
                 self.member_loc_raw(obj, &m.prop, scope)
             }
             a::Expr::SuperProp(sp) => self.super_loc(sp, scope),
+            a::Expr::Call(_) => {
+                self.eval(target, scope)?;
+                self.throw_error("ReferenceError", "Invalid left-hand side in assignment")
+            }
             _ => unsupported("assignment target"),
         }
     }
@@ -7919,6 +8112,11 @@ impl Interp {
                 self.settle_loc(loc)
             }
             a::Expr::Paren(p) => self.loc_of(&p.expr, scope),
+            // Annex B: a call as an assignment target runs the call, then fails (the right side never runs)
+            a::Expr::Call(_) => {
+                self.eval(target, scope)?;
+                self.throw_error("ReferenceError", "Invalid left-hand side in assignment")
+            }
             _ => unsupported("assignment target"),
         }
     }
@@ -8024,17 +8222,20 @@ impl Interp {
                     .borrow()
                     .as_ref()
                     .is_some_and(|p| matches!(&*p.kind.borrow(), Kind::Proxy(_)));
+                // `Array.prototype` holding an index accessor makes every absent element a write the setter sees
+                let proto_idx = array_has_elems(&self.array_proto) || self.object_proto_has_index();
                 if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
                     // a hole may be a side-table element (an accessor): the generic path decides
                     if i < items.len()
                         && (!o.is_exotic() || !matches!(items[i], Value::Hole))
                         && (!proxy_proto || !matches!(items[i], Value::Hole))
+                        && (!proto_idx || !matches!(items[i], Value::Hole))
                     {
                         items[i] = value;
                         return Ok(());
                     }
                     // an exotic array takes its appends through `set_impl` (its tail may hold sparse entries)
-                    if i == items.len() && !o.is_exotic() && !proxy_proto {
+                    if i == items.len() && !o.is_exotic() && !proxy_proto && !proto_idx {
                         let cap = items.capacity();
                         items.push(value);
                         grow_slots(o, std::mem::size_of::<Value>(), cap, items.capacity());
@@ -8051,8 +8252,44 @@ impl Interp {
         self.write_loc(&loc, value, scope)
     }
 
+    /// ToNumeric(v) for an operand: ToPrimitive (a Symbol is a TypeError), then a Number or BigInt.
+    fn numeric_operand(&mut self, v: &Value) -> R<Value> {
+        let p = if matches!(v, Value::Object(_)) && !is_symbol_object(v) {
+            self.primitive_of(v, extras::Hint::Number)?
+        } else {
+            v.clone()
+        };
+        if is_symbol_object(&p) {
+            return self.throw_error("TypeError", "Cannot convert a Symbol value to a number");
+        }
+        Ok(match p {
+            Value::BigInt(_) => p,
+            other => Value::Number(self.tonum_numeric(&other)?),
+        })
+    }
+
     fn binary(&mut self, op: a::BinaryOp, l: &Value, r: &Value) -> R<Value> {
         use a::BinaryOp as B;
+        // numeric operators convert the left operand completely (ToPrimitive, Symbol check) before the right one
+        if matches!(
+            op,
+            B::Sub
+                | B::Mul
+                | B::Div
+                | B::Mod
+                | B::Exp
+                | B::BitAnd
+                | B::BitOr
+                | B::BitXor
+                | B::LShift
+                | B::RShift
+                | B::ZeroFillRShift
+        ) && (matches!(l, Value::Object(_)) || matches!(r, Value::Object(_)))
+        {
+            let ln = self.numeric_operand(l)?;
+            let rn = self.numeric_operand(r)?;
+            return self.binary(op, &ln, &rn);
+        }
         // `+` converts a Symbol operand before ToPrimitive could turn it into its `toString` text
         if matches!(op, B::Add) {
             self.reject_symbol_operand(l)?;
@@ -8136,7 +8373,12 @@ impl Interp {
             }
             B::Exp => {
                 let (x, y) = num(self)?;
-                Value::Number(x.powf(y))
+                // `powf` differs from Number::exponentiate when |x| is 1 and y is infinite (NaN in JS)
+                Value::Number(if x.abs() == 1.0 && y.is_infinite() {
+                    f64::NAN
+                } else {
+                    x.powf(y)
+                })
             }
             B::BitAnd => {
                 let (x, y) = num(self)?;
@@ -8164,12 +8406,11 @@ impl Interp {
             }
             B::EqEqEq => Value::Bool(strict_equals(l, r)),
             B::NotEqEq => Value::Bool(!strict_equals(l, r)),
-            B::EqEq => Value::Bool(self.loose_equals(l, r)),
-            B::NotEq => Value::Bool(!self.loose_equals(l, r)),
+            B::EqEq => Value::Bool(self.loose_equals(l, r)?),
+            B::NotEq => Value::Bool(!self.loose_equals(l, r)?),
             B::Lt | B::LtEq | B::Gt | B::GtEq => {
                 if let (Value::Str(x), Value::Str(y)) = (l, r) {
-                    // ponytail: compares by code point; JS compares UTF-16 code units
-                    let ord = x.cmp(y);
+                    let ord = builtins::cmp_utf16(x, y);
                     return Ok(Value::Bool(match op {
                         B::Lt => ord.is_lt(),
                         B::LtEq => ord.is_le(),
@@ -8281,35 +8522,37 @@ impl Interp {
         Ok(o.proto.borrow().clone())
     }
 
-    fn loose_equals(&mut self, l: &Value, r: &Value) -> bool {
+    fn loose_equals(&mut self, l: &Value, r: &Value) -> R<bool> {
         match (l, r) {
-            (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
-            (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => false,
+            (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => Ok(true),
+            (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => Ok(false),
             (Value::Object(_), Value::Object(_)) if is_symbol_object(l) == is_symbol_object(r) => {
-                strict_equals(l, r)
+                Ok(strict_equals(l, r))
             }
-            (Value::Str(_), Value::Str(_)) => strict_equals(l, r),
-            (Value::BigInt(x), Value::BigInt(y)) => x == y,
+            (Value::Str(_), Value::Str(_)) => Ok(strict_equals(l, r)),
+            (Value::BigInt(x), Value::BigInt(y)) => Ok(x == y),
             (Value::BigInt(x), Value::Str(s)) | (Value::Str(s), Value::BigInt(x)) => {
-                bigint::parse_bigint(s).is_some_and(|y| **x == y)
+                Ok(bigint::parse_bigint(s).is_some_and(|y| **x == y))
             }
             (Value::BigInt(x), o) | (o, Value::BigInt(x)) if !matches!(o, Value::Object(_)) => {
                 let n = self.num(o);
-                bigint::cmp_big_num(x, n) == Some(std::cmp::Ordering::Equal)
+                Ok(bigint::cmp_big_num(x, n) == Some(std::cmp::Ordering::Equal))
             }
+            // an object operand against a primitive: ToPrimitive(default) of the object (errors propagate)
             (Value::Object(_), _) | (_, Value::Object(_)) => {
-                let (lp, rp) = match (
-                    self.primitive_of(l, extras::Hint::Default),
-                    self.primitive_of(r, extras::Hint::Default),
-                ) {
-                    (Ok(x), Ok(y)) => (x, y),
-                    _ => return false,
+                let (lp, rp) = if matches!(l, Value::Object(_)) && !is_symbol_object(l) {
+                    (self.primitive_of(l, extras::Hint::Default)?, r.clone())
+                } else if matches!(r, Value::Object(_)) && !is_symbol_object(r) {
+                    (l.clone(), self.primitive_of(r, extras::Hint::Default)?)
+                } else {
+                    // a Symbol against a non-Symbol primitive (or the like): never equal
+                    return Ok(false);
                 };
                 self.loose_equals(&lp, &rp)
             }
             _ => {
                 let (x, y) = (self.num(l), self.num(r));
-                x == y
+                Ok(x == y)
             }
         }
     }

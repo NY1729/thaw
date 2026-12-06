@@ -1172,6 +1172,18 @@ thread_local! {
     static THREAD_EXCEPTION_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Native code raises a JavaScript exception: `text` is an error text from `thaw_error_frame` (with any
+/// `code` set through `thaw_error_set_prop`). The compiled caller of a native closure sees the pending
+/// exception right after the call returns and unwinds to its `catch`, exactly as for a thrown user error.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // `text` is only stored, never dereferenced
+pub extern "C" fn thaw_runtime_set_pending_exception(text: *const c_char) {
+    let slot = EXCEPTION_SLOT.load(std::sync::atomic::Ordering::Acquire) as *mut *const c_char;
+    if !slot.is_null() {
+        unsafe { slot.write_volatile(text) };
+    }
+}
+
 /// Called by native code right after it ran a user callback. When the callback left a pending exception this
 /// flags the failure so the host loops return to the terminal checkpoint, which reports the uncaught error (or hands it to
 /// an `uncaughtException` listener) instead of the loop serving on with the exception unseen. Returns whether it threw.

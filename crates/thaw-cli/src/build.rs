@@ -1258,6 +1258,10 @@ fn build_with_native_mode_routed(
         if let Some(lib) = lib_mode {
             compiler.set_library_mode(lib.exports.clone());
         }
+        // THAW_HIR_DUMP_FILE=<file> writes the lowered HIR (debug aid).
+        if let Some(path) = std::env::var_os("THAW_HIR_DUMP_FILE") {
+            let _ = std::fs::write(path, format!("{program:#?}"));
+        }
         compiler.compile_program(&program)?;
         if live_add_branch || !compiler.uses_thaw_js() {
             break compiler;

@@ -34,6 +34,8 @@ pub(crate) struct HintSlot {
     packed: Cell<u32>,
     pub(crate) bit: u64,
     name: RefCell<Option<Rc<str>>>,
+    /// Address of the identifier text this hint was recorded for: the same text address needs no string compare.
+    sym_ptr: Cell<usize>,
 }
 
 impl HintSlot {
@@ -42,6 +44,7 @@ impl HintSlot {
             packed: Cell::new(0),
             bit,
             name: RefCell::new(None),
+            sym_ptr: Cell::new(0),
         }
     }
 
@@ -236,7 +239,7 @@ impl Interp {
             st.bump(&st.miss_key);
             return None;
         };
-        if **name != *sym {
+        if slot.sym_ptr.get() != sym.as_ptr() as usize && **name != *sym {
             st.bump(&st.miss_key);
             return None;
         }
@@ -268,7 +271,7 @@ impl Interp {
     }
 
     /// Stores a hint for the identifier at `ctxt`: `key` is the vars key it was found under.
-    fn record_hint(&self, ctxt: SyntaxContext, hops: u32, idx: u32, key: &Rc<str>) {
+    fn record_hint(&self, ctxt: SyntaxContext, hops: u32, idx: u32, key: &Rc<str>, sym: &str) {
         let id = ctxt.as_u32() as usize;
         if id == 0 || hops >= 255 || idx > HINT_IDX_MASK {
             return;
@@ -286,6 +289,11 @@ impl Interp {
             st.bump(&st.record_changed);
         }
         slot.packed.set(new);
+        slot.sym_ptr.set(if **key == *sym {
+            sym.as_ptr() as usize
+        } else {
+            0
+        });
         let mut stored = slot.name.borrow_mut();
         if !matches!(stored.as_ref(), Some(n) if Rc::ptr_eq(n, key)) {
             *stored = Some(key.clone());
@@ -334,7 +342,7 @@ impl Interp {
         }
         let (v, loc) = self.lookup_at(scope, &i.sym)?;
         match loc {
-            Some((hops, idx, key)) => self.record_hint(i.ctxt, hops, idx, &key),
+            Some((hops, idx, key)) => self.record_hint(i.ctxt, hops, idx, &key, &i.sym),
             None => st.bump(&st.unrecorded_with),
         }
         Some(v)

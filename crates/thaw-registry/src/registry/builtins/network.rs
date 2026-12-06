@@ -1,6 +1,96 @@
+/// The EventEmitter members the hand-rolled `{ listener, once }` emitters of `net`, `tls` and `dgram` lacked, installed over
+/// each class's own `on`/`once`/`emit` so the surface matches Node's (one shared definition for every native-backed emitter).
+macro_rules! emitter_surface_js {
+    () => {
+        r#"function installEmitterSurface(proto) {
+  var baseOn = proto.on, baseOnce = proto.once;
+  function describe(value) {
+    if (value === null || value === undefined) return String(value);
+    if (typeof value === 'function') return 'function ' + value.name;
+    if (typeof value === 'object') return value.constructor && value.constructor.name ? 'an instance of ' + value.constructor.name : require('node:util').inspect(value, { depth: -1 });
+    return 'type ' + typeof value + ' (' + (typeof value === 'string' ? "'" + value + "'" : String(value)) + ')';
+  }
+  function checkListener(listener) {
+    if (typeof listener === 'function') return;
+    var error = new TypeError('The "listener" argument must be of type function. Received ' + describe(listener));
+    error.code = 'ERR_INVALID_ARG_TYPE';
+    throw error;
+  }
+  function entries(self, name) { return (self._events && self._events[String(name)]) || []; }
+  function adder(base, prepend) {
+    return function(name, listener) {
+      checkListener(listener);
+      if (entries(this, 'newListener').length) this.emit('newListener', name, listener);
+      var key = String(name), before = entries(this, key).length;
+      base.call(this, name, listener);
+      var list = entries(this, key);
+      if (prepend && before > 0 && list.length > before) list.unshift(list.pop());
+      var max = this.getMaxListeners();
+      if (max > 0 && list.length > max && !list.warned) {
+        list.warned = true;
+        var warning = new Error('Possible EventEmitter memory leak detected. ' + list.length + ' ' + String(name) + ' listeners added to [' + (this.constructor && this.constructor.name) + ']. MaxListeners is ' + max + '. Use emitter.setMaxListeners() to increase limit');
+        warning.name = 'MaxListenersExceededWarning';
+        warning.emitter = this;
+        warning.type = name;
+        warning.count = list.length;
+        process.emitWarning(warning);
+      }
+      return this;
+    };
+  }
+  proto.on = proto.addListener = adder(baseOn, false);
+  proto.once = adder(baseOnce, false);
+  proto.prependListener = adder(baseOn, true);
+  proto.prependOnceListener = adder(baseOnce, true);
+  proto.off = proto.removeListener = function(name, listener) {
+    checkListener(listener);
+    var key = String(name), list = entries(this, key);
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (list[i].listener !== listener) continue;
+      this._events[key] = list.slice(0, i).concat(list.slice(i + 1));
+      if (entries(this, 'removeListener').length) this.emit('removeListener', name, listener);
+      break;
+    }
+    return this;
+  };
+  proto.removeAllListeners = function(name) {
+    if (arguments.length === 0) {
+      var keys = Object.keys(this._events);
+      for (var i = 0; i < keys.length; i++) if (keys[i] !== 'removeListener') this.removeAllListeners(keys[i]);
+      this.removeAllListeners('removeListener');
+      this._events = Object.create(null);
+      return this;
+    }
+    var list = entries(this, name).slice();
+    for (var j = list.length - 1; j >= 0; j--) this.removeListener(name, list[j].listener);
+    delete this._events[String(name)];
+    return this;
+  };
+  proto.listeners = proto.rawListeners = function(name) { return entries(this, name).map(function(entry) { return entry.listener; }); };
+  proto.listenerCount = function(name, listener) {
+    var list = entries(this, name);
+    if (listener === undefined) return list.length;
+    return list.filter(function(entry) { return entry.listener === listener; }).length;
+  };
+  proto.eventNames = function() { var events = this._events; return Object.keys(events).filter(function(key) { return events[key].length > 0; }); };
+  proto.setMaxListeners = function(count) {
+    if (typeof count !== 'number' || count < 0 || count !== count) {
+      var error = new RangeError('The value of "n" is out of range. It must be a non-negative number. Received ' + describe(count).replace(/^type \w+ \((.*)\)$/, '$1'));
+      error.code = 'ERR_OUT_OF_RANGE';
+      throw error;
+    }
+    this._maxListeners = count;
+    return this;
+  };
+  proto.getMaxListeners = function() { return this._maxListeners === undefined ? require('node:events').defaultMaxListeners : this._maxListeners; };
+}
+"#
+    };
+}
+
 pub(super) fn source(name: &str) -> Option<&'static str> {
     match name {
-        "dgram" => Some(
+        "dgram" => Some(concat!(
             r#"function Socket(type, listener) {
   if (!(this instanceof Socket)) return new Socket(type, listener);
   var options = typeof type === 'object' ? type : { type: type };
@@ -195,7 +285,9 @@ module.exports = { Socket: Socket, createSocket: createSocket, _createSocketHand
 module.exports.default = module.exports;
 module.exports.__esModule = true;
 "#,
-        ),
+            emitter_surface_js!(),
+            "installEmitterSurface(Socket.prototype);\n",
+        )),
         "dns" => Some(
             r#"function isIPv4(value) { if (typeof value !== 'string' || !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(value)) return false; return value.split('.').every(function(part) { return String(Number(part)) === part && Number(part) <= 255; }); } function ipv6Words(value) { if (typeof value !== 'string') return null; var address = value, zone = address.indexOf('%'); if (zone >= 0) { if (zone === address.length - 1 || address.indexOf('%', zone + 1) >= 0 || !/^[A-Za-z0-9_.-]+$/.test(address.slice(zone + 1))) return null; address = address.slice(0, zone); } if (address.indexOf(':') < 0 || address.indexOf(':::') >= 0) return null; var marker = address.indexOf('::'), compressed = marker >= 0; if (compressed && address.indexOf('::', marker + 2) >= 0) return null; var leftText = compressed ? address.slice(0, marker) : address, rightText = compressed ? address.slice(marker + 2) : '', left = leftText ? leftText.split(':') : [], right = rightText ? rightText.split(':') : [], groups = left.concat(right), words = [];  for (var i = 0; i < groups.length; i++) { var group = groups[i]; if (group.indexOf('.') >= 0) { if (i !== groups.length - 1 || address.slice(-group.length) !== group || !isIPv4(group)) return null; var octets = group.split('.').map(Number); words.push(octets[0] * 256 + octets[1], octets[2] * 256 + octets[3]); } else { if (!/^[0-9a-fA-F]{1,4}$/.test(group)) return null; words.push(parseInt(group, 16)); } } if (compressed) { var missing = 8 - words.length; if (missing < 1) return null; var leftCount = 0; for (var j = 0; j < left.length; j++) leftCount += left[j].indexOf('.') >= 0 ? 2 : 1; words = words.slice(0, leftCount).concat(Array(missing).fill(0), words.slice(leftCount)); } return words.length === 8 ? words : null; } function isIPv6(value) { return ipv6Words(value) !== null; } function isIP(value) { return isIPv4(value) ? 4 : isIPv6(value) ? 6 : 0; }
 var ORDERS = ['verbatim', 'ipv4first', 'ipv6first'];
@@ -550,6 +642,20 @@ Socket.prototype.setKeepAlive = function(enable, initialDelay) { this._keepAlive
              globalThis.__thaw_adopt_head = function(hex) { return Buffer.from(hex, 'hex'); };
              module.exports.__thaw_adopt_socket = globalThis.__thaw_adopt_socket = function(fd) { var accepted = __thaw_net_adopt_fd(fd); if (accepted.indexOf('ok:') !== 0) throw new Error(accepted.substring(4)); var peer = acceptedPeer(accepted), socket = new Socket(); socket._handle = Number(peer[1]); socket.pending = false; socket.readable = true; socket.writable = true; socket._isServer = true; socket.remoteAddress = peer[2]; socket.remotePort = Number(peer[3]); socket.remoteFamily = isIPv6(peer[2]) ? 'IPv6' : 'IPv4'; socket._startRead(); return socket; };
 "#,
+            emitter_surface_js!(),
+            "installEmitterSurface(Socket.prototype); installEmitterSurface(Server.prototype);\n",
+            r#"Socket.prototype.pipe = function(destination, options) {
+  var source = this, ending = !options || options.end !== false;
+  function onData(chunk) {
+    if (destination.write(chunk) === false) { source.pause(); destination.once('drain', function() { source.resume(); }); }
+  }
+  this.on('data', onData);
+  if (ending) this.once('end', function() { destination.end(); });
+  destination.once('close', function() { source.removeListener('data', onData); });
+  destination.emit('pipe', source);
+  return destination;
+};
+"#,
         )),
         "tls" => Some(concat!(
             r#"function tlsCredentialHex(name, value) { if (value === undefined) return ''; if (typeof value !== 'string' && !ArrayBuffer.isView(value)) { var error = new TypeError('The "options.' + name + '" property must be of type string or an instance of Buffer, TypedArray, or DataView'); error.code = 'ERR_INVALID_ARG_TYPE'; throw error; } return Buffer.from(value).toString('hex'); }
@@ -651,6 +757,8 @@ var tlsPreparedConnectKey = Symbol('thawTlsPreparedConnect'); function getCipher
              var emitWithoutCertificates = Server.prototype.emit; Server.prototype.emit = function(name) { if (name === 'secureConnection') rememberCertificates(arguments[1]); return emitWithoutCertificates.apply(this, arguments); };
              module.exports.Server = Server; module.exports.createServer = createServer;
 "#,
+            emitter_surface_js!(),
+            "installEmitterSurface(TLSSocket.prototype); installEmitterSurface(Server.prototype);\n",
         )),
         _ => None,
     }

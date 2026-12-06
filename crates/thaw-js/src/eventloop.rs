@@ -858,6 +858,10 @@ impl Interp {
                 Ok(Value::Undefined)
             })
         };
+        // GetCapabilitiesExecutor functions have `length` 2 and an empty `name`
+        if let Value::Object(e) = &exec {
+            crate::builtin_table::set_fn_head(e, "", 2.0);
+        }
         let promise = self.construct(c, &[exec])?;
         let (res, rej) = slot.borrow().clone();
         if !res.is_callable() || !rej.is_callable() {
@@ -3100,6 +3104,9 @@ const PROMISE_PRELUDE: &str = r#"
   }
   var P = Promise;
   var markError = __thaw_mark_error;
+  // CreateDataProperty on a result array (an index setter on Array.prototype must not see it)
+  var createDataIndex = __thaw_create_data_index;
+  function cdp(a, i) { createDataIndex(a, i, undefined); }
   var AE = function (errors, message) {
     if (new.target === undefined && !(this instanceof AE)) return new AE(errors, message);
     if (message !== undefined) def(this, 'message', String(message));
@@ -3153,7 +3160,7 @@ const PROMISE_PRELUDE: &str = r#"
       var out = [], left = 1, i = 0;
       for (var x of it) {
         let idx = i++, done = false;
-        out.push(undefined);
+        cdp(out, idx);
         left++;
         resolve(x).then((v) => { if (done) return; done = true; out[idx] = v; if (--left === 0) res(out); }, rej);
       }
@@ -3165,7 +3172,7 @@ const PROMISE_PRELUDE: &str = r#"
       var out = [], left = 1, i = 0;
       for (var x of it) {
         let idx = i++, done = false;
-        out.push(undefined);
+        cdp(out, idx);
         left++;
         resolve(x).then(
           (v) => { if (done) return; done = true; out[idx] = { status: 'fulfilled', value: v }; if (--left === 0) res(out); },
@@ -3184,7 +3191,7 @@ const PROMISE_PRELUDE: &str = r#"
       var errs = [], left = 1, i = 0;
       for (var x of it) {
         let idx = i++, done = false;
-        errs.push(undefined);
+        cdp(errs, idx);
         left++;
         resolve(x).then(res, (e) => {
           if (done) return;

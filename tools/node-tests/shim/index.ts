@@ -107,7 +107,44 @@ function platformTimeout(ms: any): any {
   return ms;
 }
 
-// expectWarning: omitted (dispatch through a dynamic table of callbacks is not expressible in AOT); select.py excludes users.
+// expectWarning: upstream contract (one mustCall'd checker per warning name, dispatched from a single 'warning' listener).
+let catchWarning: any;
+function _expectWarning(name: string, expected: any, code?: any): any {
+  if (typeof expected === 'string') {
+    expected = [[expected, code]];
+  } else if (!Array.isArray(expected)) {
+    expected = Object.entries(expected).map(([a, b]: any) => [b, a]);
+  } else if (expected.length !== 0 && !Array.isArray(expected[0])) {
+    expected = [[expected[0], expected[1]]];
+  }
+  if (name === 'DeprecationWarning') expected.forEach(([_, c]: any) => assert(c, expected));
+  return mustCall((warning: any) => {
+    const [message, c] = expected.shift();
+    assert.strictEqual(warning.name, name);
+    if (typeof message === 'string') assert.strictEqual(warning.message, message);
+    else assert.match(warning.message, message);
+    assert.strictEqual(warning.code, c);
+  }, expected.length);
+}
+
+function expectWarning(nameOrMap: any, expected?: any, code?: any) {
+  if (catchWarning === undefined) {
+    catchWarning = {};
+    process.on('warning', (warning: any) => {
+      if (!catchWarning[warning.name]) {
+        throw new TypeError(`"${warning.name}" was triggered without being expected.\n` + inspect(warning));
+      }
+      catchWarning[warning.name](warning);
+    });
+  }
+  if (typeof nameOrMap === 'string') {
+    catchWarning[nameOrMap] = _expectWarning(nameOrMap, expected, code);
+  } else {
+    Object.keys(nameOrMap).forEach((n) => {
+      catchWarning[n] = _expectWarning(n, nameOrMap[n]);
+    });
+  }
+}
 
 function expectsError(validator: any, exact?: any): any {
   return mustCall((...args: any[]) => {
@@ -163,7 +200,7 @@ function invalidArgTypeHelper(input: any): string {
 const PIPE = path.join(path.relative(process.cwd(), `${process.env.TMPDIR || '/tmp'}/`), `node-test.${process.pid}.sock`);
 
 const common: any = {
-  expectsError, getArrayBufferViews, getBufferSources, hasIntl, hasCrypto,
+  expectsError, expectWarning, getArrayBufferViews, getBufferSources, hasIntl, hasCrypto,
   invalidArgTypeHelper, isDebug, isLinux, isMacOS, isWindows, mustCall, mustCallAtLeast, mustNotCall,
   mustSucceed, PIPE, platformTimeout, printSkipMessage, skip, skipIf32Bits, allowGlobals,
   isFreeBSD: false, isOpenBSD: false, isSunOS: false, isAIX: false, isIBMi: false, isASan: false,

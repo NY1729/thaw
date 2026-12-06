@@ -1,0 +1,5 @@
+{
+  "name": "JSON.stringify of native typed arrays",
+  "expect": "matched",
+  "source": "function main(): void {\n  const a = new Int32Array(3);\n  a[0] = 5; a[2] = -7;\n  console.log(JSON.stringify(a));\n  const f = new Float64Array(3);\n  f[0] = 1.5; f[1] = NaN; f[2] = 1e21;\n  console.log(JSON.stringify(f));\n  const e = new Uint8ClampedArray(0);\n  console.log(JSON.stringify(e), JSON.stringify(a).length);\n}\n"
+}

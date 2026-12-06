@@ -176,3 +176,77 @@ fn direct_eval_misc_golden() {
 fn direct_eval_varenv_golden() {
     check_golden(VARENV_JS, VARENV_TXT, &[]);
 }
+
+// A named function expression's own name is an immutable binding: a sloppy write is dropped, a strict one throws;
+// a `var`, parameter or function declaration of the same name shadows it.
+#[test]
+fn function_expression_self_name_is_immutable_and_shadowable() {
+    let mut it = Interp::new();
+    it.run("var out = []; var f = function g() { g = 1; return typeof g; }; out.push(f());\
+        var h = function g2() { 'use strict'; try { g2 = 1; } catch (e) { return e.constructor.name; } return 'no'; }; out.push(h());\
+        out.push((function g3() { var g3 = 5; return g3; })(), (function g4(g4) { return g4; })(3), (function g5() { function g5() { return 7; } return g5(); })(), (function g6() { var g6; return typeof g6; })());")
+        .expect("runs");
+    let v = it.run("out.join()").expect("joins");
+    assert_eq!(
+        it.to_str(&v).to_string(),
+        "function,TypeError,5,3,7,undefined"
+    );
+}
+
+// Completion values of try/catch/finally and with (ECMA-262 UpdateEmpty).
+#[test]
+fn try_and_with_completion_values() {
+    let mut it = Interp::new();
+    let v = it
+        .run(
+            "[eval('1; try { } catch (e) { }'), eval('2; try { 3; } catch (e) { }'), eval('6; try { 7; } catch (e) { 8; }'), \
+             eval('1; try { throw null; } catch (e) { } finally { }'), eval('6; try { throw null; } catch (e) { 7; } finally { 8; }'), \
+             eval('99; do { -99; try { 39 } catch (e) { -1 } finally { 42; break; -2 }; } while (false);'), \
+             eval('99; do { -99; try { 39 } catch (e) { -1 } finally { break; -2 }; } while (false);'), \
+             eval('1; with({}) { }'), eval('2; with({}) { 3; }')].join()",
+        )
+        .expect("runs");
+    assert_eq!(it.to_str(&v).to_string(), ",3,7,,7,42,,,3");
+}
+
+// Annex B: a call expression as an assignment target runs the call, then throws a ReferenceError (strict: SyntaxError);
+// eval code's let/const are in their temporal dead zone from the start.
+#[test]
+fn call_assignment_targets_and_eval_tdz() {
+    let mut it = Interp::new();
+    let v = it
+        .run_sloppy(
+            "var log = []; function f() { log.push('f'); return {}; } function g() { log.push('g'); return 1; }\
+             var r = [];\
+             try { f() = g(); } catch (e) { r.push(e.constructor.name); }\
+             try { f() += g(); } catch (e) { r.push(e.constructor.name); }\
+             try { f()++; } catch (e) { r.push(e.constructor.name); }\
+             try { for (f() in [1]) {} } catch (e) { r.push(e.constructor.name); }\
+             try { (0, eval)('\"use strict\"; f() = 1'); } catch (e) { r.push(e.constructor.name); }\
+             try { eval('typeof x; let x;'); } catch (e) { r.push(e.constructor.name); }\
+             r.join() + '|' + log.join()",
+        )
+        .expect("runs");
+    assert_eq!(it.to_str(&v).to_string(), "ReferenceError,ReferenceError,ReferenceError,ReferenceError,SyntaxError,ReferenceError|f,f,f,f");
+}
+
+// `with` environment records ask HasProperty again for GetBindingValue / SetMutableBinding (observable through a
+// Proxy), and `==` propagates errors from an object operand's ToPrimitive.
+#[test]
+fn with_proxy_environment_trap_order_and_loose_equals_errors() {
+    let mut it = Interp::new();
+    let v = it
+        .run_sloppy(
+            "var log = []; var proxy = new Proxy({ p: 0 }, { has(t, k) { log.push('has:' + String(k)); return Reflect.has(t, k); },\
+               get(t, k, r) { log.push('get:' + String(k)); return Reflect.get(t, k, r); },\
+               set(t, k, v, r) { log.push('set:' + String(k)); return Reflect.set(t, k, v, r); } });\
+             with (proxy) { p = 1; }\
+             var y = {}; y[Symbol.toPrimitive] = function () { throw new RangeError('x'); };\
+             var out = log.join(); try { 0 == y; } catch (e) { out += '|' + e.constructor.name; } out",
+        )
+        .expect("runs");
+    assert_eq!(
+        it.to_str(&v).to_string(),
+        "has:p,get:Symbol(Symbol.unscopables),has:p,set:p|RangeError"
+    );
+}

@@ -107,13 +107,13 @@ fn regexp_static_descriptors_like_node() {
     assert_eq!(
         run_loop(
             r#"const keys = ['input','$_','lastMatch','$&','lastParen','$+','leftContext','$`','rightContext',"$'",'$1','$2','$3','$4','$5','$6','$7','$8','$9'];
-console.log(keys.map(k => { const d = Object.getOwnPropertyDescriptor(RegExp, k); return [typeof d.get, typeof d.set, d.enumerable, d.configurable, d.get.name, d.get.length, d.set.name, d.set.length].join(';'); }).join('|'));
+console.log(keys.map(k => { const d = Object.getOwnPropertyDescriptor(RegExp, k); return [typeof d.get, typeof d.set, d.enumerable, d.configurable, d.get.name, d.get.length, d.set && d.set.name, d.set && d.set.length].join(';'); }).join('|'));
 console.log(Object.keys(RegExp).length);
 class X extends RegExp {}
 /(q)/.exec("q"); const t = f => { try { return f(); } catch (e) { return e.name; } };
 console.log(t(() => X.$1), globalThis.RegExp.$1, t(() => Object.getOwnPropertyDescriptor(RegExp,'$1').get.call({})));"#
         ),
-        "function;function;false;true;get input;0;set input;1|function;function;false;true;get $_;0;set $_;1|function;function;false;true;get lastMatch;0;set lastMatch;1|function;function;false;true;get $&;0;set $&;1|function;function;false;true;get lastParen;0;set lastParen;1|function;function;false;true;get $+;0;set $+;1|function;function;false;true;get leftContext;0;set leftContext;1|function;function;false;true;get $`;0;set $`;1|function;function;false;true;get rightContext;0;set rightContext;1|function;function;false;true;get $';0;set $';1|function;function;false;true;get $1;0;set $1;1|function;function;false;true;get $2;0;set $2;1|function;function;false;true;get $3;0;set $3;1|function;function;false;true;get $4;0;set $4;1|function;function;false;true;get $5;0;set $5;1|function;function;false;true;get $6;0;set $6;1|function;function;false;true;get $7;0;set $7;1|function;function;false;true;get $8;0;set $8;1|function;function;false;true;get $9;0;set $9;1|0|TypeError q TypeError"
+        "function;function;false;true;get input;0;set input;1|function;function;false;true;get $_;0;set $_;1|function;undefined;false;true;get lastMatch;0;;|function;undefined;false;true;get $&;0;;|function;undefined;false;true;get lastParen;0;;|function;undefined;false;true;get $+;0;;|function;undefined;false;true;get leftContext;0;;|function;undefined;false;true;get $`;0;;|function;undefined;false;true;get rightContext;0;;|function;undefined;false;true;get $';0;;|function;undefined;false;true;get $1;0;;|function;undefined;false;true;get $2;0;;|function;undefined;false;true;get $3;0;;|function;undefined;false;true;get $4;0;;|function;undefined;false;true;get $5;0;;|function;undefined;false;true;get $6;0;;|function;undefined;false;true;get $7;0;;|function;undefined;false;true;get $8;0;;|function;undefined;false;true;get $9;0;;|0|TypeError q TypeError"
     );
 }
 
