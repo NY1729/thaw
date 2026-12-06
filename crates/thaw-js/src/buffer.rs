@@ -452,7 +452,8 @@ const BUFFER_PRELUDE: &str = r#"
   var scratch = new ArrayBuffer(8), sb = new Uint8Array(scratch), f32 = new Float32Array(scratch), f64 = new Float64Array(scratch);
   function rangeErr(off, len, buf) {
     var e;
-    if (typeof off !== 'number' || off !== Math.floor(off)) { e = new TypeError('The "offset" argument must be of type number. Received ' + (off === undefined ? 'undefined' : typeof off)); e.code = 'ERR_INVALID_ARG_TYPE'; return e; }
+    if (typeof off !== 'number') { e = new TypeError('The "offset" argument must be of type number. ' + recv(off)); e.code = 'ERR_INVALID_ARG_TYPE'; return e; }
+    if (off !== Math.floor(off)) { e = new RangeError('The value of "offset" is out of range. It must be an integer. Received ' + off); e.code = 'ERR_OUT_OF_RANGE'; return e; }
     e = new RangeError(buf.length - len < 0 ? 'Attempt to access memory outside buffer bounds' : 'The value of "offset" is out of range. It must be >= 0 and <= ' + (buf.length - len) + '. Received ' + off);
     e.code = buf.length - len < 0 ? 'ERR_BUFFER_OUT_OF_BOUNDS' : 'ERR_OUT_OF_RANGE';
     return e;
