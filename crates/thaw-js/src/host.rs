@@ -3315,7 +3315,11 @@ impl WireOut {
             // An `ArrayBuffer` result is the whole store (`k` 1); a growable, shared, aliased or detached one stays a lease.
             let external = external.or_else(|| match &v {
                 Value::Object(o) => match &*o.kind.borrow() {
-                    Kind::ArrayBuffer(data) if crate::typed::bytes_is_plain_owned(data) => {
+                    // (a fixed-length SharedArrayBuffer crosses too: its block never moves, the pin keeps it alive)
+                    Kind::ArrayBuffer(data)
+                        if crate::typed::bytes_is_plain_owned(data)
+                            || crate::typed::bytes_is_fixed_shared(data) =>
+                    {
                         let len = crate::typed::bytes_raw(data).1;
                         (len > 0).then(|| ((data.clone(), 0, len), 1))
                     }
