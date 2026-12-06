@@ -1377,3 +1377,31 @@ function main(): void {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "8\n4\n8 112 23 4 9 true false 8\n7\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_buffer_errors_keep_name_message_and_code_inside_a_js_callback() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_error_in_js_callback-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    // `assert.throws` is thaw-js code calling the native arrows: the thrown native error must arrive intact.
+    let source = r#"import assert from "assert";
+function main(): void {
+  const a = Buffer.from([1, 2, 3]);
+  assert.throws(() => a.readUInt8(10), {
+    code: "ERR_OUT_OF_RANGE",
+    name: "RangeError",
+    message: 'The value of "offset" is out of range. It must be >= 0 and <= 2. Received 10',
+  });
+  assert.throws(() => a.writeUInt8(300, 0), { code: "ERR_OUT_OF_RANGE", name: "RangeError" });
+  console.log("ok");
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Same program under Node 22 prints the same line.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "ok\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
