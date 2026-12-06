@@ -3276,10 +3276,14 @@ impl<'a> FnLowerer<'a> {
                             .ok_or("`Buffer.from` expects a value")?
                             .clone();
                         let source_type = self.infer_expr_type(&source)?;
-                        if source_type == HirType::JsValue {
-                            return Err("`Buffer.from` of a typed array / ArrayBuffer held as a live JavaScript value is not supported yet; \
-                                copy it into a `number[]` or `Buffer` first".into());
-                        }
+                        // A live value is read once (a typed array / ArrayBuffer comes back as a byte view over the
+                        // engine's own store, no copy) and takes the `any` path below.
+                        let (source, source_type) = if source_type == HirType::JsValue {
+                            let read = HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![source]);
+                            (read, HirType::Json)
+                        } else {
+                            (source, source_type)
+                        };
                         if let Some(invalid) = self.buffer_from_invalid_argument(source.clone(), &source_type)? {
                             return self.wrap_call_argument_bindings(invalid, &bindings);
                         }
@@ -3415,6 +3419,23 @@ impl<'a> FnLowerer<'a> {
                                         HirType::Bytes,
                                     )
                                 }),
+                                HirType::Bytes,
+                            );
+                            // A byte value held as `any` (an ArrayBuffer / typed array read from a live value arrives as an
+                            // aliasing byte view): `Buffer.from(arrayBuffer)` shares its memory, `Buffer.from(view)` copies.
+                            let bytes = self.coerce_to_declared(&HirType::Bytes, HirExpr::Var(name.clone()))?;
+                            let mut operands = vec![bytes];
+                            for position in 1..=2 {
+                                operands.push(match arguments.get(position) {
+                                    Some(value) => self.coerce_primitive_to_number(value.clone())?,
+                                    None => HirExpr::Lit(HirLit::F64(f64::NAN)),
+                                });
+                            }
+                            operands.push(HirExpr::Lit(HirLit::F64(1.0)));
+                            let body = HirExpr::Conditional(
+                                Box::new(call("__thaw_json_is_bytes", vec![HirExpr::Var(name.clone())])),
+                                Box::new(call("__thaw_bytes_from_buffer_like", operands)),
+                                Box::new(body),
                                 HirType::Bytes,
                             );
                             let mut bindings = bindings;
