@@ -877,7 +877,49 @@ impl<'a> FnLowerer<'a> {
                                 Some(HirType::Union(elements)) => elements.contains(&HirType::Undefined),
                                 _ => false,
                             };
+                        // `write(chunk, [encoding,] callback)` / `end([chunk,] [encoding,] callback)`: the native entry points
+                        // take `(chunk, callback)`; the encoding is dropped (utf8 text only).
+                        let is_callback = |this: &Self, argument: &swc_ecma_ast::ExprOrSpread| match argument.expr.as_ref() {
+                            Expr::Arrow(_) | Expr::Fn(_) => true,
+                            Expr::Lit(_) | Expr::Tpl(_) => false,
+                            // `end(x)` alone is a chunk unless `x` is known to be a function.
+                            other if call.args.len() == 1 => matches!(
+                                this.peek_type_without_lowering(other),
+                                Some(HirType::Function(..)) | Some(HirType::CallableFunction(..))
+                            ),
+                            other => !matches!(
+                                this.peek_type_without_lowering(other),
+                                Some(HirType::Str) | Some(HirType::StrLiteral(_)) | Some(HirType::Bytes) | Some(HirType::Undefined)
+                            ),
+                        };
+                        let has_callback_entry = matches!(self.peek_type_without_lowering(receiver), Some(HirType::Object(fields))
+                            if fields.iter().any(|(field, _)| field == "__thaw_writeWithCallback"));
+                        let callback_routed = if has_callback_entry
+                            && !first_is_bytes
+                            && (1..=3).contains(&call.args.len())
+                            && is_callback(self, call.args.last().unwrap())
+                            && !(method_name == "write" && call.args.len() == 1)
+                        {
+                            let mut routed = call.clone();
+                            let callback = call.args.last().unwrap().clone();
+                            let chunk = if call.args.len() == 1 {
+                                swc_ecma_ast::ExprOrSpread { spread: None, expr: empty_chunk() }
+                            } else {
+                                call.args[0].clone()
+                            };
+                            routed.args = vec![chunk, callback];
+                            if let Callee::Expr(callee) = &mut routed.callee {
+                                if let Expr::Member(member) = callee.as_mut() {
+                                    let name = if method_name == "write" { "__thaw_writeWithCallback" } else { "__thaw_endWithCallback" };
+                                    member.prop = MemberProp::Ident(swc_ecma_ast::IdentName::new(name.into(), method.span));
+                                }
+                            }
+                            Some(routed)
+                        } else {
+                            None
+                        };
                         let routed = match (method_name, call.args.len(), first_type) {
+                            _ if callback_routed.is_some() => callback_routed,
                             ("end", 1, _) if chunk_is_nothing => {
                                 let mut routed = call.clone();
                                 routed.args = vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: empty_chunk() }];

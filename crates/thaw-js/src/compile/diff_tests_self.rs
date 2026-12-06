@@ -164,7 +164,8 @@ fn self_named_function_expression_recurses() {
 
 #[test]
 fn self_name_assignment_matches_off() {
-    // the interpreter writes the call-local binding only; the outer name is not changed (pinned as Off behaviour)
+    // a function declaration's inner write goes to the call-local binding; a named function expression's own name is
+    // immutable (sloppy write dropped, strict write a TypeError)
     same(
         r#"
         function f(n) { f = 5; return typeof f }
@@ -188,7 +189,7 @@ fn self_name_assignment_matches_off() {
         console.log(x());
         console.log(x());
         "#,
-        1,
+        0, // a write to the self binding stays on the AST (sloppy: dropped, strict: TypeError)
     );
     same(
         r#"
@@ -196,7 +197,7 @@ fn self_name_assignment_matches_off() {
         console.log(y());
         console.log(y());
         "#,
-        1,
+        0,
     );
 }
 
