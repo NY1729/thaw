@@ -722,6 +722,9 @@ impl<'a> FnLowerer<'a> {
         if let Some(rejects) = self.try_lower_assert_rejects_promise(call)? {
             return Ok(rejects);
         }
+        if let Some(checked) = self.try_lower_assert_ok_source(call)? {
+            return Ok(checked);
+        }
         if let Some(timer) = self.try_lower_native_timer(call)? {
             return Ok(timer);
         }
@@ -7085,6 +7088,85 @@ enum HrtimeKind {
 }
 
 impl<'a> FnLowerer<'a> {
+    /// `assert(value)` / `assert.ok(value)` without a message: Node builds the failure text from the call's source
+    /// (`The expression evaluated to a falsy value:\n\n  assert.ok(0)\n`). The call has no source text here, so the
+    /// call is re-rendered (`assert.ok(<args>)`) and passed as the message behind a marker the assert bundle recognises.
+    /// ponytail: the rendering normalises spacing/quotes and cannot tell `assert(x)` from `assert.ok(x)` apart from the
+    /// resolved export name; multi-line expressions print on one line.
+    fn try_lower_assert_ok_source(&mut self, call: &CallExpr) -> Result<Option<HirExpr>, String> {
+        let Callee::Expr(callee) = &call.callee else { return Ok(None) };
+        let Expr::Ident(name) = callee.as_ref() else { return Ok(None) };
+        let Some(hex) = name.sym.strip_prefix("__thaw_typed_tjs_").or_else(|| name.sym.strip_prefix("__thaw_typed_wrapper_tjs_")) else {
+            return Ok(None);
+        };
+        let encode = |text: &str| text.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let is_ok = ["node:assert", "node:assert/strict"].iter().any(|module| {
+            hex.strip_prefix(encode(&format!("{module}::ok")).as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
+        });
+        if !is_ok
+            || call.type_args.is_some()
+            || call.args.len() > 1
+            || call.args.iter().any(|argument| argument.spread.is_some())
+        {
+            return Ok(None);
+        }
+        // Node prints the call as written: slice it from the shared source map, falling back to a re-rendering.
+        let snippet = swc_common::SourceMapper::span_to_snippet(&*thaw_parser::shared_source_map(), call.span).ok().filter(|text| !text.trim().is_empty());
+        let rendered = if let Some(text) = snippet {
+            // Node 22 prints only the first line of a multi-line call (`assert.ok(`).
+            text.trim().lines().next().unwrap_or_default().trim_end().to_string()
+        } else {
+            use swc_common::sync::Lrc;
+            use swc_ecma_codegen::{text_writer::JsWriter, Config, Emitter};
+            let mut printed = call.clone();
+            printed.callee = Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                span: call.span,
+                obj: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("assert".into(), call.span))),
+                prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("ok".into(), call.span)),
+            })));
+            let module = swc_ecma_ast::Module {
+                span: call.span,
+                body: vec![swc_ecma_ast::ModuleItem::Stmt(swc_ecma_ast::Stmt::Expr(swc_ecma_ast::ExprStmt {
+                    span: call.span,
+                    expr: Box::new(Expr::Call(printed)),
+                }))],
+                shebang: None,
+            };
+            let source_map: Lrc<swc_common::SourceMap> = Default::default();
+            let mut buffer = Vec::new();
+            {
+                let writer = JsWriter::new(source_map.clone(), "\n", &mut buffer, None);
+                let mut emitter = Emitter { cfg: Config::default(), cm: source_map, comments: None, wr: writer };
+                if emitter.emit_module(&module).is_err() {
+                    return Ok(None);
+                }
+            }
+            String::from_utf8(buffer).unwrap_or_default().trim().trim_end_matches(';').to_string()
+        };
+        if rendered.is_empty() {
+            return Ok(None);
+        }
+        let marker = format!("\u{E000}THAW_ASSERT_SRC\u{E000}{}{rendered}", if call.args.is_empty() { "\u{E001}" } else { "" });
+        let mut rewritten = call.clone();
+        // The arity-specialised shim (`..__arity_1`) takes exactly the written arguments; the full declaration takes the message.
+        if let Some(position) = name.sym.find("__arity_") {
+            let widened = format!("{}__arity_2", &name.sym[..position]);
+            rewritten.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(widened.as_str().into(), name.span))));
+        }
+        if rewritten.args.is_empty() {
+            rewritten.args.push(swc_ecma_ast::ExprOrSpread {
+                spread: None,
+                expr: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span))),
+            });
+        }
+        rewritten.args.push(swc_ecma_ast::ExprOrSpread {
+            spread: None,
+            expr: Box::new(Expr::Lit(Lit::Str(swc_ecma_ast::Str { span: call.span, value: marker.as_str().into(), raw: None }))),
+        });
+        self.lower_call_unread(&rewritten).map(Some)
+    }
+
     /// `assert.rejects(promise, ...)` / `doesNotReject`: Node takes a promise or a function returning one,
     /// but the ambient declaration only has the function form (a native Promise cannot cross into the
     /// engine as a value), so a promise argument becomes `() => promise`.

@@ -1,0 +1,5 @@
+{
+  "name": "assert.ok failure message prints the call as written",
+  "expect": "matched",
+  "source": "import assert from 'node:assert';\nimport { ok } from 'node:assert';\nfunction run(k: string, f: () => void): void { try { f(); console.log(k, 'no throw'); } catch (e: any) { console.log(k, e.generatedMessage); console.log(e.message); } }\nasync function main(): Promise<void> {\n  run('a1', () => assert.ok(0));\n  run('a2', () => assert(false));\n  run('a3', () => assert.ok(typeof 123 === 'string'));\n  run('a4', () => ok(null));\n  run('a5', () => { assert.ok( 1 === 2 ); });\n  run('a7', () => assert.ok());\n  run('a8', () => assert.ok(0, 'custom'));\n}\n"
+}
