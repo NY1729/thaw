@@ -1280,8 +1280,21 @@ fn build_with_native_mode_routed(
         report_thaw_js_mixed(&compiler.print_to_string());
     }
     runtime_features.extend(module_graph::runtime_features(input, &user_source)?);
-    runtime_features.extend(thaw_bridge::required_runtime_features(&shim_source));
+    // The shim holds the bundles as escaped string literals, which the gating scan cannot read: the bundles' own
+    // `needs-*` markers come from `runtime_features` above (scanned raw in `generate_registry_shims`).
+    runtime_features.extend(
+        thaw_bridge::required_runtime_features(&shim_source)
+            .into_iter()
+            .filter(|f| !f.starts_with(GATE_PREFIX)),
+    );
     if icu4c { runtime_features.extend(["intl", "icu4c"]); }
+    // The gated thaw-js native groups (zlib, tls, node-crypto) the program may reach; a native addon can run any code.
+    let gated_needed: std::collections::BTreeSet<&str> = runtime_features
+        .iter()
+        .copied()
+        .filter(|f| f.starts_with(GATE_PREFIX))
+        .collect();
+    runtime_features.retain(|f| !f.starts_with(GATE_PREFIX));
     // `--shared-rt` links `libthaw_rt.so.1`: the core runtime, or with thaw-js too (one image,
     // one arena) when the program uses the JS engine. Default features only; napi and
     // runtime features fall back to the static archives, with a notice.
@@ -1357,7 +1370,7 @@ fn build_with_native_mode_routed(
     let thaw_js_sqlite = compiler.uses_thaw_js() && runtime_features.contains("sqlite");
     // `node:zlib` zstd programs get thaw-js's `zstd` feature (C libzstd); other programs link none of it.
     let thaw_js_zstd = compiler.uses_thaw_js() && runtime_features.contains("zstd");
-    let thaw_js_features: Vec<&str> = [
+    let mut thaw_js_features: Vec<&str> = [
         (thaw_js_intl, "intl"),
         (thaw_js_wasm, "wasi"),
         (thaw_js_sqlite, "sqlite"),
@@ -1366,11 +1379,16 @@ fn build_with_native_mode_routed(
         .into_iter()
         .filter_map(|(on, feature)| on.then_some(feature))
         .collect();
+    let gates = thaw_js_gate_features(&gated_needed, uses_napi, thaw_js_zstd);
+    // every gated group kept and nothing else asked for: the default feature set, the prepared archive
+    let default_build = thaw_js_features.is_empty() && gates.len() == THAW_JS_GATES.len();
+    thaw_js_features.extend(gates);
     let thaw_js_lib = (compiler.uses_thaw_js() && !shared_rt_js)
         .then(|| {
-            if thaw_js_features.is_empty() {
+            if default_build {
                 build_staticlib("thaw-js")
             } else {
+                // without default features: the gated groups are exactly the ones in the list
                 build_staticlib_with_features("thaw-js", &thaw_js_features)
             }
         })
@@ -2085,6 +2103,30 @@ fn zstd_marker_selects_the_zstd_feature_only_for_zstd_users() {
 }
 
 #[test]
+fn thaw_js_gate_features_follow_the_scan_and_keep_everything_for_addons() {
+    let scan = |source: &str| -> std::collections::BTreeSet<&'static str> {
+        thaw_bridge::required_runtime_features(source)
+            .into_iter()
+            .filter(|f| f.starts_with(GATE_PREFIX))
+            .collect()
+    };
+    // not gated: a pure program links none of the three groups
+    assert!(thaw_js_gate_features(&scan("module.exports = v => v + 1"), false, false).is_empty());
+    // gated per group
+    assert_eq!(
+        thaw_js_gate_features(&scan("require('node:crypto').randomBytes(8)"), false, false),
+        ["node-crypto"]
+    );
+    assert_eq!(thaw_js_gate_features(&scan("fetch(u)"), false, false), ["zlib", "tls"]);
+    // zstd is a zlib mode
+    assert_eq!(thaw_js_gate_features(&scan("1"), false, true), ["zlib"]);
+    // not gated away: unseen code, native addons
+    let all = ["zlib", "tls", "node-crypto"];
+    assert_eq!(thaw_js_gate_features(&scan("require(x)"), false, false), all);
+    assert_eq!(thaw_js_gate_features(&scan("1"), true, false), all);
+}
+
+#[test]
 fn legacy_engine_callbacks_export_only_their_runtime_poll_symbols() {
     assert_eq!(
         js_callback_export_args(),
@@ -2199,6 +2241,31 @@ fn thaw_js_eligibility(registry_dir: &Path, packages: &[String]) -> serde_json::
         })
     });
     serde_json::Value::Array(entries.collect())
+}
+
+/// Marker prefix `thaw_bridge::gated_natives` reports a possibly-reached thaw-js native group with.
+const GATE_PREFIX: &str = "needs-";
+
+/// The gated thaw-js native groups: the marker the source scan reports and the thaw-js cargo feature it keeps.
+const THAW_JS_GATES: [(&str, &str); 3] = [
+    ("needs-zlib", "zlib"),
+    ("needs-tls", "tls"),
+    ("needs-crypto", "node-crypto"),
+];
+
+/// The thaw-js cargo features for the gated groups the program may reach. Everything stays on when a native addon
+/// is linked (it can run any code), for zstd (a zlib mode) and with `THAW_NO_GATING=1`.
+fn thaw_js_gate_features(
+    needed: &std::collections::BTreeSet<&str>,
+    uses_napi: bool,
+    zstd: bool,
+) -> Vec<&'static str> {
+    let keep_all = uses_napi || std::env::var_os("THAW_NO_GATING").is_some_and(|v| v == "1");
+    THAW_JS_GATES
+        .iter()
+        .filter(|(marker, feature)| keep_all || needed.contains(marker) || (zstd && *feature == "zlib"))
+        .map(|(_, feature)| *feature)
+        .collect()
 }
 
 #[cfg(test)]
@@ -2726,6 +2793,8 @@ fn run_prepare(args: &[String]) -> Result<(), String> {
     ] {
         store_prepared_staticlib(package, false, &[])?;
     }
+    // the program that provably reaches none of the gated groups (`thaw_js_gate_features`)
+    store_prepared_staticlib("thaw-js", true, &[])?;
     store_prepared_staticlib("thaw-napi", true, &[])?;
     store_prepared_staticlib("thaw-napi", true, &["engine-thaw-js"])?;
     let root = prepared_staticlib_root()?;
@@ -2796,6 +2865,7 @@ fn prepared_runtime_is_current() -> bool {
         prepared_staticlib_path("thaw-std", false, &[]),
         prepared_staticlib_path("thaw-jit", false, &[]),
         prepared_staticlib_path("thaw-js", false, &[]),
+        prepared_staticlib_path("thaw-js", true, &[]),
         prepared_staticlib_path("thaw-napi", true, &[]),
         prepared_staticlib_path("thaw-napi", true, &["engine-thaw-js"]),
     ]
