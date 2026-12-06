@@ -2026,3 +2026,33 @@ fn buffer_default_offsets_and_computed_method_on_a_call_receiver_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "-92 253 1 23\nreadDoubleBE ERR_BUFFER_OUT_OF_BOUNDS RangeError Attempt to access memory outside buffer bounds\nreadUInt16LE ERR_BUFFER_OUT_OF_BOUNDS RangeError Attempt to access memory outside buffer bounds\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn for_of_and_for_in_assign_to_module_level_variables_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-for_of_module_targets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    // `let b;` / `let k = 0;` are module bindings: the loop head assigns to them (it does not declare them).
+    let source = r#"import assert from "assert";
+const buffer = Buffer.from([1, 2, 3, 4, 5]);
+let arr;
+let b;
+arr = [];
+for (b of buffer) arr.push(b);
+assert.deepStrictEqual(arr, [1, 2, 3, 4, 5]);
+let sum = 0;
+let k = 0;
+for (k of [1, 2, 3]) sum += k;
+let key;
+for (key in { x: 1, y: 2 }) arr.push(key);
+console.log(arr.join(","), sum, k, b, key);
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "1,2,3,4,5,x,y 6 3 5 y\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
