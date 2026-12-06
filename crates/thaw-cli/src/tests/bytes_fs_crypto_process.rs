@@ -1333,3 +1333,13 @@ function main(): void {
   u8[5] = 9;
   console.log(+u8[5], +u8.length);
 }
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "4\n3\n2\nNaN -Infinity Infinity 1.5 NaN\n44 255 7 3 255 0\nNaN 3\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
