@@ -4675,12 +4675,26 @@ impl<'a> FnLowerer<'a> {
                 ))),
                 Box::new(HirExpr::Lit(HirLit::Str(String::new()))),
             );
-            HirExpr::Conditional(
-                Box::new(symbol),
-                Box::new(invalid_symbol),
-                Box::new(concat),
-                HirType::Str,
-            )
+            // Operands whose types cannot be a Symbol (strings, numbers) give a constant-false test: leave the
+            // throw out, so the chain stays a plain value and its binding lambdas inline instead of allocating.
+            let never_symbol = |test: &HirExpr| match test {
+                HirExpr::Lit(HirLit::Bool(false)) => true,
+                HirExpr::Conditional(cond, _, alt, _) => {
+                    matches!(cond.as_ref(), HirExpr::Lit(HirLit::Bool(false)))
+                        && matches!(alt.as_ref(), HirExpr::Lit(HirLit::Bool(false)))
+                }
+                _ => false,
+            };
+            if never_symbol(&symbol) {
+                concat
+            } else {
+                HirExpr::Conditional(
+                    Box::new(symbol),
+                    Box::new(invalid_symbol),
+                    Box::new(concat),
+                    HirType::Str,
+                )
+            }
         } else {
             let lhs_is_string = self.add_operand_has_primitive_type(
                 HirExpr::Var(lhs_name.clone()),

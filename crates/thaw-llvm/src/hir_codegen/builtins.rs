@@ -80,7 +80,106 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|error| error.to_string())
     }
 
+    /// The operands of a nested `__thaw_string_concat` tree, in evaluation order.
+    fn string_concat_leaves<'a>(expr: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
+        match expr {
+            HirExpr::Call(callee, args)
+                if matches!(callee.as_ref(), HirExpr::Var(f) if f == "__thaw_string_concat")
+                    && args.len() == 2 =>
+            {
+                for arg in args {
+                    Self::string_concat_leaves(arg, out);
+                }
+            }
+            leaf => out.push(leaf),
+        }
+    }
+
+    /// `a + b + c ...`: one allocation and one length registration for the whole chain instead of one per `+`
+    /// (operands still evaluate left to right; a string is immutable, so evaluating the later ones before the
+    /// join changes nothing).
     fn compile_string_concat(&mut self, args: &[HirExpr]) -> Result<BasicValueEnum<'ctx>, String> {
+        let [left, right] = args else {
+            return Err("string concatenation expects two operands".to_string());
+        };
+        let mut leaves = Vec::new();
+        Self::string_concat_leaves(left, &mut leaves);
+        Self::string_concat_leaves(right, &mut leaves);
+        if leaves.len() == 2 {
+            return self.compile_string_concat_pair(args);
+        }
+        let strlen = self.module.get_function("thaw_string_byte_length").unwrap();
+        let mut parts = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            let pointer = self.compile_expr(leaf)?.into_pointer_value();
+            let length = self
+                .builder
+                .build_call(strlen, &[pointer.into()], "part_len")
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("strlen returned no value")?
+                .into_int_value();
+            parts.push((pointer, length));
+        }
+        let mut total = parts[0].1;
+        for (_, length) in &parts[1..] {
+            total = self
+                .builder
+                .build_int_add(total, *length, "concat_len")
+                .map_err(|error| error.to_string())?;
+        }
+        let size = self
+            .builder
+            .build_int_add(total, self.context.i64_type().const_int(1, false), "concat_size")
+            .map_err(|error| error.to_string())?;
+        let allocation = self
+            .builder
+            .build_call(
+                self.module.get_function("thaw_arena_alloc").unwrap(),
+                &[size.into(), self.context.i64_type().const_int(1, false).into()],
+                "string_concat",
+            )
+            .map_err(|error| error.to_string())?
+            .try_as_basic_value()
+            .basic()
+            .ok_or("arena allocator returned no string")?
+            .into_pointer_value();
+        let memcpy = self.module.get_function("memcpy").unwrap();
+        let mut offset = self.context.i64_type().const_zero();
+        for (pointer, length) in &parts {
+            let destination = unsafe {
+                self.builder
+                    .build_in_bounds_gep(self.context.i8_type(), allocation, &[offset], "part_destination")
+                    .map_err(|error| error.to_string())?
+            };
+            self.builder
+                .build_call(memcpy, &[destination.into(), (*pointer).into(), (*length).into()], "copy_part")
+                .map_err(|error| error.to_string())?;
+            offset = self
+                .builder
+                .build_int_add(offset, *length, "part_offset")
+                .map_err(|error| error.to_string())?;
+        }
+        let terminator = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.context.i8_type(), allocation, &[total], "concat_terminator")
+                .map_err(|error| error.to_string())?
+        };
+        self.builder
+            .build_store(terminator, self.context.i8_type().const_zero())
+            .map_err(|error| error.to_string())?;
+        self.builder
+            .build_call(
+                self.module.get_function("thaw_string_register").unwrap(),
+                &[allocation.into(), total.into()],
+                "register_concat_length",
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(allocation.into())
+    }
+
+    fn compile_string_concat_pair(&mut self, args: &[HirExpr]) -> Result<BasicValueEnum<'ctx>, String> {
         let [left, right] = args else {
             return Err("string concatenation expects two operands".to_string());
         };
