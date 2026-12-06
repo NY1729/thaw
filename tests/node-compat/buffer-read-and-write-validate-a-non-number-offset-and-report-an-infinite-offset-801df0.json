@@ -1,0 +1,5 @@
+{
+  "name": "Buffer read and write validate a non-number offset and report an infinite offset as out of range",
+  "expect": "matched",
+  "source": "async function main(): Promise<void> {\n  const buffer = Buffer.allocUnsafe(8);\n  const offs: any[] = ['', '0', null, {}, [], true, Infinity, -1, 1, NaN, 1.01];\n  for (const off of offs) {\n    try { buffer.readDoubleLE(off); console.log('no throw'); } catch (e: any) { console.log(e.name, e.code); }\n    try { buffer.writeUInt8(1, off); console.log('no throw'); } catch (e: any) { console.log(e.name, e.code); }\n  }\n}\n"
+}
