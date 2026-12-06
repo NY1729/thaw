@@ -1943,7 +1943,14 @@ impl<'a> FnLowerer<'a> {
 
     /// A live typed array / ArrayBuffer argument (a thaw-js value) read once as a byte view over the engine's store.
     fn live_bytes_argument(&mut self, value: HirExpr) -> Result<HirExpr, String> {
-        if self.infer_expr_type(&value)? != HirType::JsValue {
+        let ty = self.infer_expr_type(&value)?;
+        // An element read out of a tuple / array pattern is `Optional(Bytes)`: unwrap it (a TypeError when absent).
+        if let HirType::Optional(payload) | HirType::Nullable(payload) | HirType::Nullish(payload) = &ty {
+            if payload.is_bytes() || matches!(payload.as_ref(), HirType::Array(element) if **element == HirType::F64) {
+                return Ok(self.unwrap_required_optional_member(value, ty, "compare", false)?.0);
+            }
+        }
+        if ty != HirType::JsValue {
             return Ok(value);
         }
         let read = HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![value]);

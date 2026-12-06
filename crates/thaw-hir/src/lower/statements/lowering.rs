@@ -2694,16 +2694,21 @@ impl<'a> FnLowerer<'a> {
                                 let item_ty = self.scope.get(&item_name).cloned().ok_or_else(|| {
                                     format!("unknown `for...of` assignment target `{item_name}`")
                                 })?;
-                                if item_ty != item_type {
-                                    return Err(format!(
-                                        "`for...of` assignment target has type {item_ty:?}, expected {:?}",
-                                        item_type
-                                    ));
-                                }
+                                // An `any` / wider target (`let b; for (b of buffer)`) takes the item through the usual coercion.
+                                let value = if item_ty == item_type {
+                                    item_value()
+                                } else {
+                                    self.coerce_to_declared(&item_ty, item_value()).map_err(|_| {
+                                        format!(
+                                            "`for...of` assignment target has type {item_ty:?}, expected {:?}",
+                                            item_type
+                                        )
+                                    })?
+                                };
                                 self.record_binding_write(&item_name);
                                 vec![HirStmt::Expr(HirExpr::Assign(
                                     item_name,
-                                    Box::new(item_value()),
+                                    Box::new(value),
                                 ))]
                             } else if matches!(pattern.as_ref(), Pat::Object(_) | Pat::Array(_)) {
                                 let temporary =
@@ -3168,19 +3173,19 @@ impl<'a> FnLowerer<'a> {
                                 );
                             };
                             let binding_name = self.resolve_binding(binding.id.sym.as_ref());
-                            let binding_type = self.scope.get(&binding_name).ok_or_else(|| {
+                            let binding_type = self.scope.get(&binding_name).cloned().ok_or_else(|| {
                                 format!("unknown `for...in` assignment target `{binding_name}`")
                             })?;
-                            if binding_type != &HirType::Str {
-                                return Err(format!(
-                                    "`for...in` assignment target must be Str, got {binding_type:?}"
-                                ));
-                            }
+                            // An `any` target (`let key; for (key in o)`) takes the key through the usual coercion.
+                            let key = if binding_type == HirType::Str {
+                                key_value()
+                            } else {
+                                self.coerce_to_declared(&binding_type, key_value()).map_err(|_| {
+                                    format!("`for...in` assignment target must be Str, got {binding_type:?}")
+                                })?
+                            };
                             self.record_binding_write(&binding_name);
-                            HirStmt::Expr(HirExpr::Assign(
-                                binding_name,
-                                Box::new(key_value()),
-                            ))
+                            HirStmt::Expr(HirExpr::Assign(binding_name, Box::new(key)))
                         }
                         ForHead::UsingDecl(_) => {
                             return Err("`using` bindings in `for...in` are not supported".into())
