@@ -1247,3 +1247,68 @@ function main(): void {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "client response\nserver aborted\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_response_write_and_end_run_their_callbacks() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_response_callbacks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import * as http from "node:http";
+function main(): void {
+  let served = 0;
+  const server: any = http.createServer((req: any, res: any) => {
+    served++;
+    if (served === 1) {
+      res.write("a", () => console.log("write cb"));
+      res.write("b", "utf8", () => console.log("write(enc) cb"));
+      res.end("c", () => console.log("end cb"));
+    } else {
+      res.end(() => { console.log("end(cb) cb"); server.close(); });
+    }
+  });
+  server.listen(0, () => {
+    const port = server.address().port;
+    http.get({ port }, (res: any) => {
+      res.resume();
+      res.on("end", () => { console.log("client 1"); http.get({ port }, (r: any) => { r.resume(); }); });
+    });
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "write cb\nwrite(enc) cb\nend cb\nclient 1\nend(cb) cb\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_request_error_listener_sees_the_aborted_connection_reset() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_request_error-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import * as http from "node:http";
+function main(): void {
+  const server: any = http.createServer((req: any, res: any) => {
+    req.on("aborted", () => console.log("server: aborted"));
+    req.on("error", (err: any) => { console.log("server: error", err.code, err.message); server.close(); });
+    res.write("hello");
+  });
+  server.listen(0, () => {
+    const req: any = http.get({ port: server.address().port }, (res: any) => { req.abort(); });
+    req.on("error", () => {});
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "server: aborted\nserver: error ECONNRESET aborted\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
