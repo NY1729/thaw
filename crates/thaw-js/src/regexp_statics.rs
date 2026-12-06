@@ -124,7 +124,9 @@ impl Interp {
                 }
                 Ok(Value::Undefined)
             });
-            define_accessor(regexp, &key, Some(get), Some(set), false);
+            // only `input` / `$_` are writable
+            let setter = matches!(which, Legacy::Input).then_some(set);
+            define_accessor(regexp, &key, Some(get), setter, false);
         }
     }
 
@@ -161,7 +163,7 @@ impl Interp {
         });
         define_accessor(rp, "source", Some(source), None, false);
         let flags = self.native(|it, this, _| {
-            if !matches!(this, Value::Object(_)) {
+            if !matches!(this, Value::Object(_)) || crate::is_symbol_object(this) {
                 let shown = it.to_str(this);
                 return it.throw_error(
                     "TypeError",
