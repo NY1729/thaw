@@ -5160,7 +5160,16 @@ impl Interp {
     ) -> R<Option<(Value, Option<Obj>)>> {
         match self.find_binding(scope, name)? {
             Some(Resolved::Object(o, vm_global)) => {
-                let v = self.get(&Value::Object(o.clone()), name)?;
+                // GetBindingValue: HasProperty again (the binding may have vanished since ResolveBinding)
+                let ov = Value::Object(o.clone());
+                if !self.has_property(&ov, name)? {
+                    if scope.strict.get() {
+                        return self
+                            .throw_error("ReferenceError", &format!("{name} is not defined"));
+                    }
+                    return Ok(Some((Value::Undefined, (!vm_global).then_some(o))));
+                }
+                let v = self.get(&ov, name)?;
                 // a vm sandbox is a global record: a call through it has `undefined` as its `this`
                 Ok(Some((v, (!vm_global).then_some(o))))
             }
@@ -5253,6 +5262,11 @@ impl Interp {
             if let Some(o) = &s.with {
                 if self.with_has(o, name)? {
                     let o = Value::Object(o.clone());
+                    // SetMutableBinding: HasProperty again; a strict write to a vanished binding is a ReferenceError
+                    if !self.has_property(&o, name)? && strict {
+                        return self
+                            .throw_error("ReferenceError", &format!("{name} is not defined"));
+                    }
                     return self.set_impl(&o, name, value, strict);
                 }
                 if s.kind.get() & SK_VMGLOBAL != 0 {
@@ -6252,6 +6266,8 @@ impl Interp {
                 }
             }
         }
+        // `let`/`const`/class of the eval text are in their temporal dead zone until declared
+        self.declare_tdz(stmts, lex);
         for s in stmts {
             self.exec(s, lex)?;
         }
@@ -8026,7 +8042,9 @@ impl Interp {
         match r {
             IdRef::Obj(o) => {
                 let ov = Value::Object(o.clone());
-                if strict && !self.has_property(&ov, &id.sym)? {
+                // SetMutableBinding always asks HasProperty (observable through a Proxy); only a strict write
+                // to a vanished binding fails
+                if !self.has_property(&ov, &id.sym)? && strict {
                     return self
                         .throw_error("ReferenceError", &format!("{} is not defined", &*id.sym));
                 }
@@ -8074,6 +8092,10 @@ impl Interp {
                 self.member_loc_raw(obj, &m.prop, scope)
             }
             a::Expr::SuperProp(sp) => self.super_loc(sp, scope),
+            a::Expr::Call(_) => {
+                self.eval(target, scope)?;
+                self.throw_error("ReferenceError", "Invalid left-hand side in assignment")
+            }
             _ => unsupported("assignment target"),
         }
     }
@@ -8090,6 +8112,11 @@ impl Interp {
                 self.settle_loc(loc)
             }
             a::Expr::Paren(p) => self.loc_of(&p.expr, scope),
+            // Annex B: a call as an assignment target runs the call, then fails (the right side never runs)
+            a::Expr::Call(_) => {
+                self.eval(target, scope)?;
+                self.throw_error("ReferenceError", "Invalid left-hand side in assignment")
+            }
             _ => unsupported("assignment target"),
         }
     }
@@ -8379,8 +8406,8 @@ impl Interp {
             }
             B::EqEqEq => Value::Bool(strict_equals(l, r)),
             B::NotEqEq => Value::Bool(!strict_equals(l, r)),
-            B::EqEq => Value::Bool(self.loose_equals(l, r)),
-            B::NotEq => Value::Bool(!self.loose_equals(l, r)),
+            B::EqEq => Value::Bool(self.loose_equals(l, r)?),
+            B::NotEq => Value::Bool(!self.loose_equals(l, r)?),
             B::Lt | B::LtEq | B::Gt | B::GtEq => {
                 if let (Value::Str(x), Value::Str(y)) = (l, r) {
                     let ord = builtins::cmp_utf16(x, y);
@@ -8495,35 +8522,37 @@ impl Interp {
         Ok(o.proto.borrow().clone())
     }
 
-    fn loose_equals(&mut self, l: &Value, r: &Value) -> bool {
+    fn loose_equals(&mut self, l: &Value, r: &Value) -> R<bool> {
         match (l, r) {
-            (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
-            (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => false,
+            (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => Ok(true),
+            (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => Ok(false),
             (Value::Object(_), Value::Object(_)) if is_symbol_object(l) == is_symbol_object(r) => {
-                strict_equals(l, r)
+                Ok(strict_equals(l, r))
             }
-            (Value::Str(_), Value::Str(_)) => strict_equals(l, r),
-            (Value::BigInt(x), Value::BigInt(y)) => x == y,
+            (Value::Str(_), Value::Str(_)) => Ok(strict_equals(l, r)),
+            (Value::BigInt(x), Value::BigInt(y)) => Ok(x == y),
             (Value::BigInt(x), Value::Str(s)) | (Value::Str(s), Value::BigInt(x)) => {
-                bigint::parse_bigint(s).is_some_and(|y| **x == y)
+                Ok(bigint::parse_bigint(s).is_some_and(|y| **x == y))
             }
             (Value::BigInt(x), o) | (o, Value::BigInt(x)) if !matches!(o, Value::Object(_)) => {
                 let n = self.num(o);
-                bigint::cmp_big_num(x, n) == Some(std::cmp::Ordering::Equal)
+                Ok(bigint::cmp_big_num(x, n) == Some(std::cmp::Ordering::Equal))
             }
+            // an object operand against a primitive: ToPrimitive(default) of the object (errors propagate)
             (Value::Object(_), _) | (_, Value::Object(_)) => {
-                let (lp, rp) = match (
-                    self.primitive_of(l, extras::Hint::Default),
-                    self.primitive_of(r, extras::Hint::Default),
-                ) {
-                    (Ok(x), Ok(y)) => (x, y),
-                    _ => return false,
+                let (lp, rp) = if matches!(l, Value::Object(_)) && !is_symbol_object(l) {
+                    (self.primitive_of(l, extras::Hint::Default)?, r.clone())
+                } else if matches!(r, Value::Object(_)) && !is_symbol_object(r) {
+                    (l.clone(), self.primitive_of(r, extras::Hint::Default)?)
+                } else {
+                    // a Symbol against a non-Symbol primitive (or the like): never equal
+                    return Ok(false);
                 };
                 self.loose_equals(&lp, &rp)
             }
             _ => {
                 let (x, y) = (self.num(l), self.num(r));
-                x == y
+                Ok(x == y)
             }
         }
     }

@@ -3899,14 +3899,15 @@ fn with_probe_prim() {
 
 #[test]
 fn with_probe_proxyhas() {
-    assert_eq!(one_sloppy("const out=[];const log=(...a)=>out.push(a.join(' '));\nvar seen=[]; var p=new Proxy({x:1},{has(t,k){seen.push(String(k));return k in t}, get(t,k){ if(k===Symbol.unscopables) return undefined; return t[k]}}); with(p){ log(x); log(typeof nope); } log(seen.join());\nconsole.log(out.join('\\n'));"), "1|undefined|log,x,log,nope");
+    assert_eq!(one_sloppy("const out=[];const log=(...a)=>out.push(a.join(' '));\nvar seen=[]; var p=new Proxy({x:1},{has(t,k){seen.push(String(k));return k in t}, get(t,k){ if(k===Symbol.unscopables) return undefined; return t[k]}}); with(p){ log(x); log(typeof nope); } log(seen.join());\nconsole.log(out.join('\\n'));"), "1|undefined|log,x,x,log,nope");
 }
 
 // Known divergence from Node 22 (see crates/thaw-js/tests/differential/KNOWN_NODE_DIVERGENCES.md): V8 resolves the
-// name again at the store for `p = p + 1`; the spec and test262 resolve the reference before the right-hand side.
+// name again at the store for `p = p + 1`; the spec and test262 resolve the reference before the right-hand side, and
+// GetBindingValue / SetMutableBinding each ask HasProperty again (test262 `with/*-with-proxy-env`).
 #[test]
 fn with_probe_proxyorder() {
-    assert_eq!(one_sloppy("const out=[];const log=(...a)=>out.push(a.join(' '));\nvar order=[]; var o10=new Proxy({},{has(t,k){order.push('has:'+String(k)); return k==='p'}, get(t,k){order.push('get:'+String(k)); return 3}, set(t,k,v){order.push('set:'+String(k)+v); return true}}); with(o10){ p=p+1; } log(order.join('|'));\nconsole.log(out.join('\\n'));"), "has:p|get:Symbol(Symbol.unscopables)|has:p|get:Symbol(Symbol.unscopables)|get:p|set:p4");
+    assert_eq!(one_sloppy("const out=[];const log=(...a)=>out.push(a.join(' '));\nvar order=[]; var o10=new Proxy({},{has(t,k){order.push('has:'+String(k)); return k==='p'}, get(t,k){order.push('get:'+String(k)); return 3}, set(t,k,v){order.push('set:'+String(k)+v); return true}}); with(o10){ p=p+1; } log(order.join('|'));\nconsole.log(out.join('\\n'));"), "has:p|get:Symbol(Symbol.unscopables)|has:p|get:Symbol(Symbol.unscopables)|has:p|get:p|has:p|set:p4");
 }
 
 #[test]

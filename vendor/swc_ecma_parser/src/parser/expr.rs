@@ -1097,7 +1097,17 @@ impl<I: Tokens> Parser<I> {
         trace_cur!(self, finish_assignment_expr);
 
         if let Some(op) = self.input().cur().as_assign_op() {
-            let left = if op == AssignOp::Assign {
+            // thaw (Annex B): `f() = x` in sloppy code parses; the interpreter throws a ReferenceError at runtime
+            let sloppy_call = !self.ctx().contains(Context::Strict)
+                && !self.input().syntax().typescript()
+                && !matches!(op, AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign)
+                && matches!(&*cond, Expr::Call(CallExpr { callee, .. }) if !matches!(callee, Callee::Import(..)));
+            let left = if sloppy_call {
+                AssignTarget::Simple(SimpleAssignTarget::Paren(ParenExpr {
+                    span: cond.span(),
+                    expr: cond,
+                }))
+            } else if op == AssignOp::Assign {
                 match AssignTarget::try_from(self.reparse_expr_as_pat(PatType::AssignPat, cond)?) {
                     Ok(pat) => pat,
                     Err(expr) => {
