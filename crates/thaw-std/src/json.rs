@@ -13129,6 +13129,45 @@ mod tests {
         }
     }
 
+    extern "C" fn enumerate_test_text(_handle: u64, _operation: u8) -> HostTextResult {
+        HostTextResult {
+            value: thaw_arena::owned_string(
+                r#"{"root":{"r":0},"nodes":[{"a":[{"v":"a"},{"v":"b"}]}],"leases":[],"napiLeases":[]}"#,
+            ),
+            error: std::ptr::null(),
+        }
+    }
+
+    /// With arena reclaim armed the decoded graph root is arena-owned: enumerating a host value must untrack it
+    /// rather than free it behind the arena's back (the reset would free it a second time).
+    #[test]
+    fn host_enumeration_does_not_leave_a_dangling_arena_owned_root() {
+        thaw_arena::thaw_arena_enable_tracing();
+        thaw_arena::arm_reclaim();
+        HOST_OPERATIONS.with(|slot| {
+            slot.set(Some(HostOperations {
+                retain: cause_test_retain,
+                release: factory_test_release,
+                get: cause_test_get,
+                query: cause_test_query,
+                date_set: unused_typed_scope_date,
+                set: unused_typed_scope_set,
+                predicate: unused_typed_scope_predicate,
+                enumerate: enumerate_test_text,
+            }))
+        });
+        let lease = HostLease {
+            handle: 5,
+            release: factory_test_release,
+        };
+        let before = ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().len());
+        let items = host_enumerate_values(&lease, 4);
+        assert_eq!(items.len(), 2);
+        let after = ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().len());
+        assert_eq!(before, after, "the consumed root must not stay registered");
+        std::mem::forget(lease);
+    }
+
     fn install_cause_test_host_operations() {
         HOST_OPERATIONS.with(|slot| {
             slot.set(Some(HostOperations {

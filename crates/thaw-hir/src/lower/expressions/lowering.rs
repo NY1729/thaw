@@ -2428,7 +2428,7 @@ impl<'a> FnLowerer<'a> {
                     // path, above), handled by the ordinary dynamic-
                     // value dispatch below; only `Uint8Array`/`Array`
                     // need this dedicated native-shape check.
-                    if matches!(class.sym.as_ref(), "Uint8Array" | "Array" | "ArrayBuffer" | "SharedArrayBuffer" | "DataView")
+                    if matches!(class.sym.as_ref(), "Uint8Array" | "Array" | "ArrayBuffer" | "SharedArrayBuffer" | "DataView" | "Buffer")
                         && self.infer_expr_type_inner(&value)?.is_bytes()
                     {
                         let name = format!("__thaw_instanceof_value_{}", self.next_binding);
@@ -2471,6 +2471,8 @@ impl<'a> FnLowerer<'a> {
                                     "ArrayBuffer" => shared_is(false),
                                     "SharedArrayBuffer" => shared_is(true),
                                     "DataView" => is_kind(2.0),
+                                    // Only a `Buffer` (kind 0); a plain `Uint8Array` (kind 3) is not one.
+                                    "Buffer" => is_kind(0.0),
                                     // A `Buffer` (kind 0) and a plain `Uint8Array` (kind 3) are both Uint8Arrays.
                                     _ => HirExpr::Conditional(
                                         Box::new(is_kind(0.0)),

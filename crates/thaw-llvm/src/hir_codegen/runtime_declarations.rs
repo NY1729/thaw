@@ -1641,6 +1641,12 @@ impl<'ctx> HirCompiler<'ctx> {
             i8_type.fn_type(&[i8_ptr.into(), i8_ptr.into()], false),
             Some(Linkage::External),
         );
+        // `a.compare(b, ts, te, ss, se)` -- two byte views and four offsets to -1 / 0 / 1 (2 / 3: a start beyond its buffer).
+        self.module.add_function(
+            "thaw_bytes_compare",
+            f64_type.fn_type(&[i8_ptr.into(), i8_ptr.into(), f64_type.into(), f64_type.into(), f64_type.into(), f64_type.into()], false),
+            Some(Linkage::External),
+        );
         // `buf.readUInt16BE(offset)` -- (buffer, offset, width, kind, le)
         // -> value; `buf.writeUInt16BE(value, offset)` -- (buffer, offset,
         // value, width, kind, le) -> offset + width.
@@ -3418,6 +3424,21 @@ impl<'ctx> HirCompiler<'ctx> {
         self.module.add_function(
             "thaw_tjs_get_global",
             self.context.i64_type().fn_type(&[i8_ptr.into()], false),
+            Some(Linkage::External),
+        );
+        for name in ["thaw_tjs_handle_is_number", "thaw_tjs_handle_number_value", "thaw_tjs_typed_length"] {
+            self.module.add_function(name, self.context.f64_type().fn_type(&[self.context.i64_type().into()], false), Some(Linkage::External));
+        }
+        for name in ["thaw_tjs_typed_element_is_number", "thaw_tjs_typed_element_number"] {
+            self.module.add_function(
+                name,
+                self.context.f64_type().fn_type(&[self.context.i64_type().into(), self.context.f64_type().into()], false),
+                Some(Linkage::External),
+            );
+        }
+        self.module.add_function(
+            "thaw_tjs_typed_element_set_number",
+            self.context.f64_type().fn_type(&[self.context.i64_type().into(), self.context.f64_type().into(), self.context.f64_type().into()], false),
             Some(Linkage::External),
         );
         self.module.add_function(

@@ -1419,6 +1419,45 @@ pub unsafe extern "C" fn thaw_bytes_equals(a: *const u8, b: *const u8) -> bool {
 }
 
 #[no_mangle]
+/// `source.compare(target, targetStart, targetEnd, sourceStart, sourceEnd)` after the JS-side argument validation: `-1`, `0` or
+/// `1` like Node's `compareOffset`; `2` when `sourceStart` lies beyond the source and `3` when `targetStart` lies beyond the
+/// target (both `ERR_OUT_OF_RANGE`).
+///
+/// # Safety
+///
+/// `source` / `target` must be null or byte view records.
+pub unsafe extern "C" fn thaw_bytes_compare(source: *const u8, target: *const u8, target_start: f64, target_end: f64, source_start: f64, source_end: f64) -> f64 {
+    let left = unsafe { view_bytes(source) }.unwrap_or_default();
+    let right = unsafe { view_bytes(target) }.unwrap_or_default();
+    // sourceStart >= sourceEnd (and then targetStart >= targetEnd) never reads either side.
+    if source_start >= source_end {
+        return if target_start >= target_end { 0.0 } else { -1.0 };
+    }
+    if target_start >= target_end {
+        return 1.0;
+    }
+    if source_start > left.len() as f64 {
+        return 2.0;
+    }
+    if target_start > right.len() as f64 {
+        return 3.0;
+    }
+    let (ss, ts) = (source_start as usize, target_start as usize);
+    let source_span = (source_end as usize).saturating_sub(ss);
+    let target_span = (target_end as usize).saturating_sub(ts);
+    let count = source_span.min(target_span).min(left.len() - ss).min(right.len() - ts);
+    match left[ss..ss + count].cmp(&right[ts..ts + count]) {
+        std::cmp::Ordering::Less => -1.0,
+        std::cmp::Ordering::Greater => 1.0,
+        std::cmp::Ordering::Equal => match source_span.cmp(&target_span) {
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Greater => 1.0,
+            std::cmp::Ordering::Equal => 0.0,
+        },
+    }
+}
+
+#[no_mangle]
 /// A view over a store the caller owns (a thaw-js `ArrayBuffer`), no copy: the store is `store_len` bytes at
 /// `store_data`, the view covers `len` bytes at `offset` in it, `kind` is 0 `Buffer`, 1 `ArrayBuffer` (the whole
 /// store), 2 `DataView`, 3 plain `Uint8Array`, and `js` is the owner's pin id (kept in `ByteStore::js`). Only the

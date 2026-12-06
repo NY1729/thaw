@@ -524,6 +524,15 @@ pub(crate) fn bytes_is_plain_owned(b: &Bytes) -> bool {
         && !b.detached.get()
 }
 
+/// A fixed-length SharedArrayBuffer store (its block is never moved or freed while the store is alive).
+pub(crate) fn bytes_is_fixed_shared(b: &Bytes) -> bool {
+    b.sab.is_some()
+        && b.max.is_none()
+        && b.shared.is_none()
+        && b.external.borrow().is_none()
+        && !b.detached.get()
+}
+
 /// The address of the store's bytes and their length.
 pub(crate) fn bytes_raw(b: &Bytes) -> (*mut u8, usize) {
     let mut v = b.cell.borrow_mut();

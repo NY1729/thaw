@@ -1553,7 +1553,7 @@ impl<'a> FnLowerer<'a> {
 
     /// Methods only a native `ArrayBuffer` / `DataView` has, so only claimed for a `Bytes` receiver.
     fn is_native_view_only_method(property: &str) -> bool {
-        Self::dataview_accessor(property).is_some() || matches!(property, "transfer" | "transferToFixedLength" | "resize" | "grow" | "write")
+        Self::dataview_accessor(property).is_some() || matches!(property, "transfer" | "transferToFixedLength" | "resize" | "grow" | "write" | "compare")
     }
 
     /// `ab.transfer(newLength?)` / `ab.transferToFixedLength(newLength?)`.
@@ -1897,6 +1897,147 @@ impl<'a> FnLowerer<'a> {
             vec![receiver, target, target_start, source_start, source_end],
         );
         self.wrap_call_argument_bindings(result, &bindings)
+    }
+
+    /// Node's `ERR_INVALID_ARG_TYPE` for an argument whose static type can never satisfy `expected` (`None` when it might:
+    /// a byte value, a number, or something only known at run time).
+    fn bytes_invalid_arg_type(&mut self, name: &str, expected: &str, argument: &HirExpr) -> Result<Option<HirExpr>, String> {
+        let text = |value: &str| HirExpr::Lit(HirLit::Str(value.to_string()));
+        let tail = match self.infer_expr_type(argument)? {
+            HirType::Str | HirType::StrLiteral(_) => vec![text("type string ('"), argument.clone(), text("')")],
+            HirType::Bool => vec![
+                text("type boolean ("),
+                HirExpr::Call(Box::new(HirExpr::Var("__thaw_bool_to_string".into())), vec![argument.clone()]),
+                text(")"),
+            ],
+            HirType::Null => vec![text("null")],
+            HirType::Undefined => vec![text("undefined")],
+            HirType::Object(_) => vec![text("an instance of Object")],
+            HirType::F64 if expected != "of type number" => vec![text("type number ("), HirExpr::Call(Box::new(HirExpr::Var("__thaw_number_to_string".into())), vec![argument.clone()]), text(")")],
+            _ => return Ok(None),
+        };
+        let mut parts = vec![text(&format!("The \"{name}\" argument must be {expected}. Received "))];
+        parts.extend(tail);
+        Ok(Some(Self::bytes_error_throw("TypeError", parts, "ERR_INVALID_ARG_TYPE")))
+    }
+
+    /// A live typed array / ArrayBuffer argument (a thaw-js value) read once as a byte view over the engine's store.
+    fn live_bytes_argument(&mut self, value: HirExpr) -> Result<HirExpr, String> {
+        if self.infer_expr_type(&value)? != HirType::JsValue {
+            return Ok(value);
+        }
+        let read = HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![value]);
+        self.coerce_to_declared(&HirType::Bytes, read)
+    }
+
+    /// `source.compare(target, targetStart?, targetEnd?, sourceStart?, sourceEnd?)` (Node's `Buffer.prototype.compare`).
+    fn lower_native_bytes_compare(&mut self, member: &MemberExpr, call: &CallExpr) -> Result<HirExpr, String> {
+        let receiver = self.lower_required_member_receiver(&member.obj, "compare")?;
+        if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
+            return Err("`.compare()` is only supported on a Buffer / Uint8Array".into());
+        }
+        let (arguments, mut bindings) = self.lower_native_spread_values(&call.args, "Buffer.compare")?;
+        if arguments.len() > 5 {
+            return Err("`Buffer.prototype.compare` expects a target and up to four offsets".into());
+        }
+        let Some(target) = arguments.first() else {
+            let thrown = Self::bytes_error_throw(
+                "TypeError",
+                vec![HirExpr::Lit(HirLit::Str("The \"target\" argument must be an instance of Buffer or Uint8Array. Received undefined".into()))],
+                "ERR_INVALID_ARG_TYPE",
+            );
+            return self.wrap_call_argument_bindings(thrown, &bindings);
+        };
+        let target = self.live_bytes_argument(target.clone())?;
+        if let Some(thrown) = self.bytes_invalid_arg_type("target", "an instance of Buffer or Uint8Array", &target)? {
+            return self.wrap_call_argument_bindings(thrown, &bindings);
+        }
+        let target = self.as_bytes_value(target)?;
+        let mut offsets = Vec::new();
+        for (index, value) in arguments[1..].iter().enumerate() {
+            let name = ["targetStart", "targetEnd", "sourceStart", "sourceEnd"][index];
+            match self.infer_expr_type(value)? {
+                HirType::Undefined => offsets.push(None),
+                HirType::F64 | HirType::Json | HirType::JsValue => offsets.push(Some(self.coerce_primitive_to_number(value.clone())?)),
+                _ => {
+                    let thrown = self.bytes_invalid_arg_type(name, "of type number", value)?.expect("a non-number offset has a type error");
+                    return self.wrap_call_argument_bindings(thrown, &bindings);
+                }
+            }
+        }
+        let receiver = self.bind_native_bytes_receiver(receiver, &mut bindings);
+        let result = self.bytes_compare_values(receiver, target, offsets, &mut bindings)?;
+        self.wrap_call_argument_bindings(result, &bindings)
+    }
+
+    /// The compare of two byte values with the optional `(targetStart, targetEnd, sourceStart, sourceEnd)` offsets: Node's
+    /// `validateOffset` checks (`ERR_OUT_OF_RANGE`), then `compareOffset`. Values are bound so each is evaluated once.
+    fn bytes_compare_values(
+        &mut self,
+        source: HirExpr,
+        target: HirExpr,
+        offsets: Vec<Option<HirExpr>>,
+        bindings: &mut Vec<LoweredBinding>,
+    ) -> Result<HirExpr, String> {
+        let number = |value: f64| HirExpr::Lit(HirLit::F64(value));
+        let text = |value: &str| HirExpr::Lit(HirLit::Str(value.to_string()));
+        let to_text = |value: &HirExpr| HirExpr::Call(Box::new(HirExpr::Var("__thaw_number_to_string".into())), vec![value.clone()]);
+        let binary = |op: BinOp, left: &HirExpr, right: HirExpr| HirExpr::BinOp(op, Box::new(left.clone()), Box::new(right));
+        let branch = |cond: HirExpr, then: HirExpr, other: HirExpr| HirExpr::Conditional(Box::new(cond), Box::new(then), Box::new(other), HirType::F64);
+        // `Buffer.prototype.compare(target)` with a single argument skips every offset check.
+        // (appended after the argument bindings the operands may refer to)
+        let mut bind = |lowerer: &mut Self, value: HirExpr| {
+            let name = format!("__thaw_compare_bytes_{}", lowerer.next_binding);
+            lowerer.next_binding += 1;
+            lowerer.scope.insert(name.clone(), HirType::Bytes);
+            bindings.push((name.clone(), HirType::Bytes, value));
+            HirExpr::Var(name)
+        };
+        let target = bind(self, target);
+        let source = bind(self, source);
+        let source_len = HirExpr::ArrayLen(Box::new(source.clone()));
+        let target_len = HirExpr::ArrayLen(Box::new(target.clone()));
+        let names = ["targetStart", "targetEnd", "sourceStart", "sourceEnd"];
+        // (default, maximum) per offset
+        let defaults = [(number(0.0), None), (target_len.clone(), Some(target_len.clone())), (number(0.0), None), (source_len.clone(), Some(source_len.clone()))];
+        let mut values = Vec::new();
+        let mut checks = Vec::new();
+        for (index, (default, maximum)) in defaults.into_iter().enumerate() {
+            let Some(Some(given)) = offsets.get(index) else {
+                values.push(default);
+                continue;
+            };
+            let value = self.bind_bytes_number("__thaw_compare_offset", given.clone(), bindings);
+            let max_text = maximum.as_ref().map_or_else(|| text("9007199254740991"), &to_text);
+            let head = format!("The value of \"{}\" is out of range. It must be ", names[index]);
+            let not_integer = Self::bytes_range_throw(vec![text(&format!("{head}an integer. Received ")), to_text(&value)], "ERR_OUT_OF_RANGE");
+            let out_of_range = Self::bytes_range_throw(
+                vec![text(&format!("{head}>= 0 && <= ")), max_text, text(". Received "), to_text(&value)],
+                "ERR_OUT_OF_RANGE",
+            );
+            let upper = match &maximum {
+                Some(max) => binary(BinOp::LtEq, &value, max.clone()),
+                None => binary(BinOp::LtEq, &value, number(9007199254740991.0)),
+            };
+            let integer = binary(BinOp::EqEqEq, &binary(BinOp::Mod, &value, number(1.0)), number(0.0));
+            let in_range = branch(binary(BinOp::GtEq, &value, number(0.0)), branch(upper, number(0.0), out_of_range.clone()), out_of_range);
+            checks.push(branch(integer, in_range, not_integer));
+            values.push(value);
+        }
+        let [target_start, target_end, source_start, source_end] = <[HirExpr; 4]>::try_from(values).map_err(|_| "compare offsets".to_string())?;
+        let status = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_bytes_compare".into())),
+            vec![source, target, target_start, target_end, source_start, source_end],
+        );
+        let status = self.bind_bytes_number("__thaw_compare_status", status, bindings);
+        let is = |code: f64| binary(BinOp::EqEqEq, &status, number(code));
+        let beyond = |name: &str| Self::bytes_range_throw(vec![text(&format!("The value of \"{name}\" is out of range."))], "ERR_OUT_OF_RANGE");
+        let mut result = branch(is(2.0), beyond("sourceStart"), branch(is(3.0), beyond("targetStart"), status.clone()));
+        // The offset checks run first, in argument order (the status binding is only evaluated after them).
+        for check in checks.into_iter().rev() {
+            result = HirExpr::EvalThen(Box::new(check), Box::new(result));
+        }
+        Ok(result)
     }
 
     /// `Uint8Array.prototype.set(source, offset?)` -- copies `source`

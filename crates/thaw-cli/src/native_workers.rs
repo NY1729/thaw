@@ -211,9 +211,12 @@ function __thawPortObject(id: number): any {
       __thawPortStart(id);
     },
     close: (): void => {
-      thaw_port_close(id);
       thaw_worker_unwatch(id);
-      Promise.resolve().then((): void => __thawPortFinish(id));
+      // The local `close` event runs before the peer is told, so the two ports report in a fixed order (as in Node).
+      Promise.resolve().then((): void => {
+        __thawPortFinish(id);
+        thaw_port_close(id);
+      });
     },
     ref: (): void => {
       thaw_worker_watch_set_ref(id, 1);
