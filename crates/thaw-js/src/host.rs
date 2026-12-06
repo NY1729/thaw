@@ -750,9 +750,9 @@ fn load_module(loader: &Rc<Loader>, it: &mut Interp, key: &str) -> R<Value> {
     else {
         // ponytail: only the crypto stand-in is a builtin module; add others as packages need them
         if matches!(key, "node:crypto" | "crypto") {
-            return Ok(it
-                .lookup(&it.global.clone(), "__thaw_crypto_module")
-                .unwrap_or(Value::Undefined));
+            // an accessor until first read (node_crypto/mod.rs): read it as a property so the load runs
+            let global = Value::Object(it.global_object.clone());
+            return it.get(&global, "__thaw_crypto_module");
         }
         let ctor = it
             .lookup(&it.global.clone(), "Error")

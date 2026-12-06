@@ -1370,7 +1370,9 @@ fn scan_bundle_with(source: &str, addon: bool, ctx: &ScanContext) -> Result<Repo
         factories_total: parts.factories.len(),
         ..Default::default()
     };
-    let interp = crate::Interp::new();
+    let mut interp = crate::Interp::new();
+    // the census below reads global values, so the lazily loaded node:crypto methods must exist first
+    interp.force_node_crypto();
     let mut globals: HashSet<String> = interp.global_names().into_iter().collect();
     globals.extend(SQLITE_NATIVE_GLOBALS.iter().map(|g| g.to_string()));
     // the loader globals host.rs installs for node:module (see install_module_loader)
