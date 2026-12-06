@@ -187,6 +187,45 @@ impl VisitMut for Lower {
     // `for (using x = e; t; u) body` is `{ using x = e; for (; t; u) body }` (a using binding is const, so one
     // scope for the whole loop is equivalent); the parser marks it as a `declare` const (await: let) VarDecl
     fn visit_mut_stmt(&mut self, s: &mut Stmt) {
+        // `for (using x of E) body`: E is evaluated with `x` in its temporal dead zone, so it is evaluated first in a
+        // block that also declares `x`: `{ const it = E; const x = void 0; for (using x of it) body }`
+        if let Stmt::ForOf(f) = s {
+            let wrapped = matches!(&*f.right, Expr::Ident(i) if i.sym.starts_with("__thaw_uit_"));
+            if let (ForHead::UsingDecl(u), false) = (&f.left, wrapped) {
+                let names: Vec<String> = u
+                    .decls
+                    .iter()
+                    .filter_map(|d| match &d.name {
+                        Pat::Ident(b) => Some(b.id.sym.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                if !names.is_empty() {
+                    let n = self.next;
+                    self.next += 1;
+                    let it = format!("__thaw_uit_{n}");
+                    let mut block = parse_stmts(&format!("const {it} = 0;"));
+                    for name in &names {
+                        block.extend(parse_stmts(&format!("const {name} = 0;")));
+                    }
+                    let right = std::mem::replace(
+                        &mut f.right,
+                        Box::new(Expr::Ident(Ident::new_no_ctxt(it.clone().into(), f.span))),
+                    );
+                    if let Some(Stmt::Decl(Decl::Var(v))) = block.first_mut() {
+                        v.decls[0].init = Some(right);
+                    }
+                    let span = f.span;
+                    let inner = std::mem::replace(s, Stmt::Empty(EmptyStmt { span }));
+                    block.push(inner);
+                    *s = Stmt::Block(BlockStmt {
+                        span,
+                        stmts: block,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         if let Stmt::For(f) = s {
             if let Some(VarDeclOrExpr::VarDecl(v)) = &f.init {
                 if v.declare {
