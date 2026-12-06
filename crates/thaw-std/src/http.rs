@@ -708,6 +708,8 @@ struct IncomingMessage {
     remove_listener: *const NativeClosure,
     listener_count: *const NativeClosure,
     remove_all_listeners: *const NativeClosure,
+    /// `request.on("error", cb)`: `cb` receives `{ message, code, .. }` (`ECONNRESET` / `aborted` when the client went away).
+    on_error: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -759,12 +761,17 @@ struct ServerResponse {
     write_early_hints: *const NativeClosure,
     write_continue: *const NativeClosure,
     write_processing: *const NativeClosure,
+    /// `write(chunk, callback)` / `end(chunk, callback)`: the callback runs on a later turn (`end`: with `finish`).
+    write_with_callback: *const NativeClosure,
+    end_with_callback: *const NativeClosure,
 }
 
 #[derive(Clone)]
 struct RequestListener {
     callback: usize,
     _root: Option<thaw_arena::ArenaRoot>,
+    /// Called with the native error record `{ message, code, .. }` instead of an empty chunk.
+    error: bool,
 }
 
 impl RequestListener {
@@ -774,6 +781,14 @@ impl RequestListener {
         Self {
             callback,
             _root: root,
+            error: false,
+        }
+    }
+
+    fn error(callback: usize) -> Self {
+        Self {
+            error: true,
+            ..Self::new(callback)
         }
     }
 }
@@ -828,6 +843,8 @@ struct RequestContext {
     request_get_header: NativeClosure,
     request_resume: NativeClosure,
     request_emitter: [NativeClosure; 4],
+    request_on_error: NativeClosure,
+    request_error_listeners: Vec<RequestListener>,
     /// Callbacks of `request.once('data', ...)` listeners: dropped after the chunk that reaches them.
     request_once_callbacks: Vec<usize>,
     write_bytes: NativeClosure,
@@ -889,6 +906,7 @@ struct RequestContext {
     res_destroy: NativeClosure,
     res_emitter: [NativeClosure; 8],
     res_informational: [NativeClosure; 3],
+    res_callbacks: [NativeClosure; 2],
     /// Lowercased names whose last `setHeader` value was a number.
     numeric_headers: Vec<String>,
     /// `res.on/once("close" | "finish" | "drain", cb)`, in registration order.
@@ -974,6 +992,8 @@ impl RequestContext {
                 write_early_hints: std::ptr::null(),
                 write_continue: std::ptr::null(),
                 write_processing: std::ptr::null(),
+                write_with_callback: std::ptr::null(),
+                end_with_callback: std::ptr::null(),
             },
             request: IncomingMessage {
                 method: std::ptr::null(),
@@ -1001,7 +1021,13 @@ impl RequestContext {
                 remove_listener: std::ptr::null(),
                 listener_count: std::ptr::null(),
                 remove_all_listeners: std::ptr::null(),
+                on_error: std::ptr::null(),
             },
+            request_on_error: NativeClosure::new(
+                request_on_error as *const c_void,
+                std::ptr::null_mut(),
+            ),
+            request_error_listeners: Vec::new(),
             request_on: NativeClosure::new(
                 request_add_listener as *const c_void,
                 std::ptr::null_mut(),
@@ -1136,6 +1162,16 @@ impl RequestContext {
                     std::ptr::null_mut(),
                 ),
             ],
+            res_callbacks: [
+                NativeClosure::new(
+                    response_write_with_callback as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+                NativeClosure::new(
+                    response_end_with_callback as *const c_void,
+                    std::ptr::null_mut(),
+                ),
+            ],
             numeric_headers: Vec::new(),
             response_listeners: Vec::new(),
             request_close_listeners: Vec::new(),
@@ -1194,6 +1230,8 @@ impl RequestContext {
         context.request.remove_listener = &context.request_emitter[1];
         context.request.listener_count = &context.request_emitter[2];
         context.request.remove_all_listeners = &context.request_emitter[3];
+        context.request_on_error.context = context_ptr.cast();
+        context.request.on_error = &context.request_on_error;
         for closure in [
             &mut context.res_get_header,
             &mut context.res_get_headers,
@@ -1242,6 +1280,11 @@ impl RequestContext {
         context.response.write_early_hints = &context.res_informational[0];
         context.response.write_continue = &context.res_informational[1];
         context.response.write_processing = &context.res_informational[2];
+        for closure in &mut context.res_callbacks {
+            closure.context = context_ptr.cast();
+        }
+        context.response.write_with_callback = &context.res_callbacks[0];
+        context.response.end_with_callback = &context.res_callbacks[1];
         // Node-shaped request values: built once per request, owned by the Json box registry.
         let raw_flat: Vec<String> = raw_headers
             .iter()
@@ -1835,6 +1878,21 @@ fn deliver_request_body_listeners(body_complete: bool, context_ptr: *mut Request
     }
 }
 
+/// `request.on("error", cb)` (the compiler routes the `"error"` event here).
+unsafe extern "C" fn request_on_error(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> bool {
+    if callback.is_null() || string_from_ptr(event) != "error" {
+        return false;
+    }
+    request_context(environment)
+        .request_error_listeners
+        .push(RequestListener::error(callback as usize));
+    true
+}
+
 unsafe extern "C" fn request_resume(environment: *const c_void) -> *const c_void {
     std::ptr::from_ref(&request_context(environment).request).cast()
 }
@@ -2004,6 +2062,10 @@ fn mark_response_aborted(context: &mut RequestContext) {
     if !aborted.is_empty() {
         PENDING_RESPONSE_EVENTS.with(|queue| queue.borrow_mut().extend(aborted));
     }
+    let errors = std::mem::take(&mut context.request_error_listeners);
+    if !errors.is_empty() {
+        PENDING_RESPONSE_EVENTS.with(|queue| queue.borrow_mut().extend(errors));
+    }
     queue_response_event(context, ResponseEvent::Close);
 }
 
@@ -2014,8 +2076,28 @@ fn deliver_pending_response_events() -> bool {
     // A request-side listener is declared `(chunk) => void` (dynamic `req.on('aborted' | 'close', ...)` thunks read it
     // and crash on a missing argument): every listener gets an empty chunk, like `end`; a zero-parameter one ignores it.
     let empty_chunk = native_bytes_from_slice(&[]);
+    let message = c"aborted";
+    let code = c"ECONNRESET";
+    let empty = c"";
+    let aborted_error = NativeServerError {
+        message: message.as_ptr(),
+        code: code.as_ptr(),
+        syscall: empty.as_ptr(),
+        address: empty.as_ptr(),
+        port: 0.0,
+    };
     for listener in batch {
         let callback = listener.callback as *const c_void;
+        if listener.error {
+            unsafe {
+                type ErrorCallback = unsafe extern "C" fn(*const c_void, *const NativeServerError);
+                let code = *(callback as *const *const c_void);
+                let callback_fn: ErrorCallback = std::mem::transmute(code);
+                callback_fn(callback, &aborted_error);
+                thaw_runtime_callback_exception_check();
+            }
+            continue;
+        }
         unsafe {
             type Callback = unsafe extern "C" fn(*const c_void, *mut u8);
             let code = *(callback as *const *const c_void);
@@ -2527,6 +2609,35 @@ unsafe extern "C" fn response_end_encoded(
     };
     stream_or_buffer_end(context, decoded);
     true
+}
+
+/// `response.write(chunk, callback)`: the callback is queued like a listener, so it runs on a later turn.
+unsafe extern "C" fn response_write_with_callback(
+    environment: *const c_void,
+    chunk: *const c_char,
+    callback: *const c_void,
+) -> bool {
+    let written = response_write(environment, chunk);
+    if !callback.is_null() {
+        PENDING_RESPONSE_EVENTS.with(|queue| {
+            queue
+                .borrow_mut()
+                .push(RequestListener::new(callback as usize))
+        });
+    }
+    written
+}
+
+/// `response.end(chunk, callback)`: the callback is a once `finish` listener, as in Node.
+unsafe extern "C" fn response_end_with_callback(
+    environment: *const c_void,
+    chunk: *const c_char,
+    callback: *const c_void,
+) -> bool {
+    if !callback.is_null() {
+        add_response_listener(environment, c"finish".as_ptr(), callback, true);
+    }
+    response_end(environment, chunk)
 }
 
 unsafe extern "C" fn response_end(environment: *const c_void, chunk: *const c_char) -> bool {
