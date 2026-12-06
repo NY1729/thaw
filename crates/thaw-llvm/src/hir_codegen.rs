@@ -57,6 +57,8 @@ struct ExplicitFfiField {
 /// `main` so we can wrap it in a proper `i32 main(void)` C entry point
 /// rather than exposing a `void`-returning function as the process entry.
 const USER_MAIN_SYMBOL: &str = "thaw_user_main";
+/// The thread-local byte a worker's stop request raises (see `HirCompiler::worker_stop_polls`).
+const WORKER_STOP_SYMBOL: &str = "__thaw_worker_stop";
 /// Section holding every compiled function (the linker brackets it with `__start_`/`__stop_`).
 #[cfg(not(target_vendor = "apple"))]
 const STACK_FRAME_SECTION: &str = "thaw_user_fns";
@@ -626,6 +628,17 @@ pub struct HirCompiler<'ctx> {
     last_call_borrowed_jsvalue_args: Option<(*const HirExpr, usize, Vec<IntValue<'ctx>>)>,
     library_exports: Vec<LibraryExport>,
     pic: bool,
+    /// Every mutable global of the program is thread-local, so each thread running the program (a worker) has its own
+    /// module state, pending exception and stack limit.
+    thread_local_globals: bool,
+    /// The program declares `thaw_worker_spawn_entry`: its C `main` registers itself as the worker entry.
+    spawns_self_workers: bool,
+    /// The generated `__thawWorkerBoot(id)` function of a program with separate worker files: a worker thread whose
+    /// entry id is not 0 skips the eager module bodies and the user `main`, and runs this instead.
+    worker_boot: Option<String>,
+    /// Loop back-edges and `catch` entries poll the thread's stop byte (`__thaw_worker_stop`): a program that interrupts
+    /// synchronous code of a worker (`process.exit`, `terminate`, `resourceLimits`).
+    worker_stop_polls: bool,
 }
 
 // Prove that a generated typed thaw-js wrapper returns a newly retained
@@ -958,12 +971,33 @@ impl<'ctx> HirCompiler<'ctx> {
             codegen_opt: OptimizationLevel::Default,
             library_exports: Vec::new(),
             pic: false,
+            thread_local_globals: false,
+            spawns_self_workers: false,
+            worker_boot: None,
+            worker_stop_polls: false,
         }
     }
 
     pub fn compile_program(&mut self, program: &HirProgram) -> Result<(), String> {
         self.share_error_setter = true;
         self.stack_guard = true;
+        // A program that spawns copies of itself as worker threads gives every thread its own module state.
+        self.spawns_self_workers = program
+            .extern_functions
+            .iter()
+            .any(|sig| sig.symbol == "thaw_worker_spawn_entry");
+        if self.spawns_self_workers && cfg!(target_os = "linux") {
+            self.thread_local_globals = true;
+            self.worker_stop_polls = program
+                .extern_functions
+                .iter()
+                .any(|sig| sig.symbol == "thaw_worker_stop_polls");
+            self.worker_boot = program
+                .functions
+                .iter()
+                .find(|function| function.name.ends_with("__thawWorkerBoot"))
+                .map(|function| function.name.clone());
+        }
         self.fn_locs = program.fn_locs.0.clone();
         self.class_layouts = program.class_layouts.clone();
         self.projects_native_objects =
@@ -975,6 +1009,13 @@ impl<'ctx> HirCompiler<'ctx> {
             hir_contains_named_call(program, "__thaw_object_set_state_and_return");
         self.declare_runtime_builtins();
         self.declare_exception_state();
+        if self.worker_stop_polls {
+            let flag = self
+                .module
+                .add_global(self.context.i8_type(), None, WORKER_STOP_SYMBOL);
+            flag.set_linkage(Linkage::Internal);
+            flag.set_initializer(&self.context.i8_type().const_zero());
+        }
         self.declare_globals(program)?;
         self.discover_frame_async_functions(program);
         self.function_return_types = program
@@ -1059,6 +1100,9 @@ impl<'ctx> HirCompiler<'ctx> {
                     function.set_linkage(Linkage::External);
                 }
             }
+        }
+        if self.thread_local_globals {
+            self.make_mutable_globals_thread_local();
         }
         // thaw-js is gone: a `thaw_js_*` runtime symbol still referenced here has no thaw-js definition.
         self.reject_unported_js_symbols()?;
@@ -1280,6 +1324,28 @@ impl<'ctx> HirCompiler<'ctx> {
         }
     }
 
+    /// `thaw_worker_entry_id()`: 0 on the main thread and for the program's own entry.
+    fn worker_entry_id(&mut self) -> Result<inkwell::values::FloatValue<'ctx>, String> {
+        let function = self
+            .module
+            .get_function("thaw_worker_entry_id")
+            .unwrap_or_else(|| {
+                self.module.add_function(
+                    "thaw_worker_entry_id",
+                    self.context.f64_type().fn_type(&[], false),
+                    Some(Linkage::External),
+                )
+            });
+        Ok(self
+            .builder
+            .build_call(function, &[], "worker_entry_id")
+            .map_err(|error| error.to_string())?
+            .try_as_basic_value()
+            .basic()
+            .ok_or("thaw_worker_entry_id returned nothing")?
+            .into_float_value())
+    }
+
     fn emit_top_level_init(&mut self, program: &HirProgram) -> Result<(), String> {
         if program.initializers.is_empty() {
             return Ok(());
@@ -1374,6 +1440,8 @@ impl<'ctx> HirCompiler<'ctx> {
                 }
             }
         }
+        // The last group holds the generated namespace objects every worker needs.
+        let last_group = groups.iter().map(|group| group.0).max();
         for (index, eager, runtime, _, _) in &groups {
             if self
                 .builder
@@ -1385,6 +1453,31 @@ impl<'ctx> HirCompiler<'ctx> {
             if !eager || !runtime {
                 continue;
             }
+            // A worker running a separate worker file does not execute the entry's eager module bodies:
+            // only what the worker file imports initialises (on demand).
+            let skip_join = if self.worker_boot.is_some() && Some(*index) != last_group {
+                let id = self.worker_entry_id()?;
+                let separate = self
+                    .builder
+                    .build_float_compare(
+                        inkwell::FloatPredicate::OGT,
+                        id,
+                        self.context.f64_type().const_zero(),
+                        "separate_worker_entry",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let run = self.context.append_basic_block(init, "run_eager_module");
+                let join = self
+                    .context
+                    .append_basic_block(init, "skipped_eager_module");
+                self.builder
+                    .build_conditional_branch(separate, join, run)
+                    .map_err(|error| error.to_string())?;
+                self.builder.position_at_end(run);
+                Some(join)
+            } else {
+                None
+            };
             let function = self
                 .module
                 .get_function(&format!("__thaw_lazy_module_{index}"))
@@ -1410,6 +1503,12 @@ impl<'ctx> HirCompiler<'ctx> {
                 .build_conditional_branch(failed, done, next)
                 .map_err(|error| error.to_string())?;
             self.builder.position_at_end(next);
+            if let Some(join) = skip_join {
+                self.builder
+                    .build_unconditional_branch(join)
+                    .map_err(|error| error.to_string())?;
+                self.builder.position_at_end(join);
+            }
         }
         if self
             .builder
@@ -2418,6 +2517,15 @@ impl<'ctx> HirCompiler<'ctx> {
     /// Checks the module exception slot immediately after a generated Thaw
     /// function call. FFI and runtime calls do not participate in this ABI.
     fn branch_on_pending_exception(&mut self) -> Result<(), String> {
+        self.branch_on_exception_condition(None)
+    }
+
+    /// Propagates the pending exception like `branch_on_pending_exception` when `condition` holds (default: a pending
+    /// exception exists). A stop poll passes its flag test; the pending slot then holds the stop sentinel.
+    fn branch_on_exception_condition(
+        &mut self,
+        condition: Option<IntValue<'ctx>>,
+    ) -> Result<(), String> {
         let function = self.current_function();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let pending = self
@@ -2429,10 +2537,13 @@ impl<'ctx> HirCompiler<'ctx> {
             )
             .map_err(|e| e.to_string())?
             .into_pointer_value();
-        let has_exception = self
-            .builder
-            .build_is_not_null(pending, "has_pending_exception")
-            .map_err(|e| e.to_string())?;
+        let has_exception = match condition {
+            Some(condition) => condition,
+            None => self
+                .builder
+                .build_is_not_null(pending, "has_pending_exception")
+                .map_err(|e| e.to_string())?,
+        };
         let continue_bb = self.context.append_basic_block(function, "call_ok");
 
         if let Some(catch) = self.catch_stack.last().cloned() {
@@ -2791,6 +2902,34 @@ impl<'ctx> HirCompiler<'ctx> {
         global.set_constant(true);
         global.set_section(Some(ARTIFACT_SECTION));
         Ok(())
+    }
+
+    /// Makes every mutable global of the program thread-local (a program that runs worker threads). Only valid where
+    /// compiled code never runs on a coroutine *thread* (the stack coroutine backend keeps one thread).
+    pub fn set_thread_local_globals(&mut self, enabled: bool) {
+        self.thread_local_globals = enabled;
+    }
+
+    /// Marks every internal, initialised, non-constant global thread-local. The local-exec model is a single
+    /// `%fs`-relative access in an executable; library mode (position independent) keeps the general model.
+    fn make_mutable_globals_thread_local(&self) {
+        let mode = if self.pic {
+            inkwell::ThreadLocalMode::GeneralDynamicTLSModel
+        } else {
+            inkwell::ThreadLocalMode::LocalExecTLSModel
+        };
+        let mut global = self.module.get_first_global();
+        while let Some(value) = global {
+            global = value.get_next_global();
+            if value.is_constant()
+                || value.get_initializer().is_none()
+                || value.get_linkage() != Linkage::Internal
+                || value.is_thread_local()
+            {
+                continue;
+            }
+            value.set_thread_local_mode(Some(mode));
+        }
     }
 
     /// Library mode (`thaw lib build`): no C `main`; each export gets a C wrapper, everything else
