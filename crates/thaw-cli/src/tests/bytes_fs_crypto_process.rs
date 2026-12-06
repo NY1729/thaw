@@ -1249,6 +1249,102 @@ function main(): void {
 }
 
 #[test]
+fn native_response_write_and_end_run_their_callbacks() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_response_callbacks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import * as http from "node:http";
+function main(): void {
+  let served = 0;
+  const server: any = http.createServer((req: any, res: any) => {
+    served++;
+    if (served === 1) {
+      res.write("a", () => console.log("write cb"));
+      res.write("b", "utf8", () => console.log("write(enc) cb"));
+      res.end("c", () => console.log("end cb"));
+    } else {
+      res.end(() => { console.log("end(cb) cb"); server.close(); });
+    }
+  });
+  server.listen(0, () => {
+    const port = server.address().port;
+    http.get({ port }, (res: any) => {
+      res.resume();
+      res.on("end", () => { console.log("client 1"); http.get({ port }, (r: any) => { r.resume(); }); });
+    });
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "write cb\nwrite(enc) cb\nend cb\nclient 1\nend(cb) cb\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_request_error_listener_sees_the_aborted_connection_reset() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_request_error-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import * as http from "node:http";
+function main(): void {
+  const server: any = http.createServer((req: any, res: any) => {
+    req.on("aborted", () => console.log("server: aborted"));
+    req.on("error", (err: any) => { console.log("server: error", err.code, err.message); server.close(); });
+    res.write("hello");
+  });
+  server.listen(0, () => {
+    const req: any = http.get({ port: server.address().port }, (res: any) => { req.abort(); });
+    req.on("error", () => {});
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "server: aborted\nserver: error ECONNRESET aborted\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn jsvalue_number_fast_paths_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-jsvalue_number_fast-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    // `show(x)` hands each array to a live value, so `+x[i]`, `x[i] = n` and `+x.length` run on JsValue handles.
+    let source = r#"function show(x: any): void { console.log(x.length); }
+function main(): void {
+  const f = new Float64Array(4);
+  f[0] = NaN; f[1] = -0; f[2] = Infinity; f[3] = 1.5;
+  const u8 = new Uint8Array(3);
+  u8[0] = 300; u8[1] = -1; u8[2] = 7;
+  const c = new Uint8ClampedArray(2);
+  c[0] = 300; c[1] = -5;
+  show(f); show(u8); show(c);
+  console.log(+f[0], 1 / +f[1], +f[2], +f[3], +f[9]);
+  console.log(+u8[0], +u8[1], +u8[2], +u8.length, +c[0], +c[1]);
+  u8[5] = 9;
+  console.log(+u8[5], +u8.length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "4\n3\n2\nNaN -Infinity Infinity 1.5 NaN\n44 255 7 3 255 0\nNaN 3\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn buffer_from_a_live_array_buffer_shares_its_memory_like_node() {
     let dir = std::env::temp_dir().join(format!("thaw-cli-buffer_from_live_ab-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
