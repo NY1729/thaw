@@ -1508,7 +1508,7 @@ impl<'a> FnLowerer<'a> {
         let receiver = HirExpr::Var(receiver_name.clone());
         let index = HirExpr::Var(index_name.clone());
         // A byte buffer reads `u8` storage through `__thaw_bytes_get`; it has no holes.
-        let is_bytes = element_type == HirType::F64
+        let is_bytes = matches!(element_type, HirType::F64 | HirType::BigInt)
             && self.infer_expr_type_inner(&source).is_ok_and(|ty| ty.is_bytes());
         let typed_kind = match self.infer_expr_type_inner(&source) {
             Ok(HirType::TypedArray(kind)) if is_bytes => Some(kind),
@@ -1516,7 +1516,7 @@ impl<'a> FnLowerer<'a> {
         };
         let read = if let Some(kind) = typed_kind {
             HirExpr::Call(
-                Box::new(HirExpr::Var("__thaw_typed_get".into())),
+                Box::new(HirExpr::Var(if kind.is_big() { "__thaw_typed_get_big" } else { "__thaw_typed_get" }.into())),
                 vec![receiver.clone(), index.clone(), HirExpr::Lit(HirLit::F64(kind.code()))],
             )
         } else if is_bytes {

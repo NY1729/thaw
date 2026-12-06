@@ -41,7 +41,7 @@ fn dgram_socket_exchanges_real_udp_datagrams() {
     let empty_node_modules = temp_registry("builtin_dgram_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 2);
+    assert_eq!(file_count, 4);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -103,7 +103,7 @@ fn dgram_receives_multiple_packets_after_send_auto_bind_without_blocking_timers(
     let empty_node_modules = temp_registry("builtin_dgram_lifecycle_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 2);
+    assert_eq!(file_count, 4);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[["first","second"],["timer","reply1","reply2"],1,true,true]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -165,7 +165,7 @@ fn dgram_bind_retry_and_connect_errors_settle_once_with_native_codes() {
     let empty_node_modules = temp_registry("builtin_dgram_errors_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 2);
+    assert_eq!(file_count, 4);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[0,1,1,0,["EADDRINUSE","EAFNOSUPPORT"],"EADDRNOTAVAIL"]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -518,7 +518,7 @@ fn tls_client_verifies_custom_ca_and_exchanges_encrypted_bytes() {
     let empty_node_modules = temp_registry("builtin_tls_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 2);
+    assert_eq!(file_count, 4);
     let result = run_js_with_args(
         &bundle,
         vec![
@@ -693,7 +693,7 @@ fn tls_server_accepts_verified_clients_and_exchanges_encrypted_bytes() {
     let empty_node_modules = temp_registry("builtin_tls_server_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 2);
+    assert_eq!(file_count, 4);
     let result = run_js_with_args(
         &bundle,
         vec![

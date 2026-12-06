@@ -684,6 +684,571 @@ fn native_float_typed_arrays_match_node() {
 }
 
 #[test]
+fn native_typed_array_views_track_a_resizable_buffer_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_array_resizable-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const rab = new ArrayBuffer(8, { maxByteLength: 24 });
+  const a = new Int32Array(rab);
+  const b = new Int32Array(rab, 4, 1);
+  const c = new Uint16Array(rab, 2);
+  console.log(a.length, b.length, c.length, a.byteLength);
+  rab.resize(16);
+  a[3] = 77;
+  console.log(a.length, b.length, c.length, a.byteLength, a[3]);
+  rab.resize(5);
+  console.log(a.length, b.length, c.length, a.byteLength, b.byteOffset);
+  rab.resize(23);
+  console.log(a.length, b.length, c.length, a[4]);
+  const s = a.subarray(1);
+  rab.resize(24);
+  console.log(a.length, s.length, c.length);
+  const odd = new ArrayBuffer(7, { maxByteLength: 16 });
+  const o = new Int32Array(odd);
+  console.log(o.length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "2 1 3 8\n4 1 7 16 77\n1 0 1 4 0\n5 1 10 0\n6 5 11\n1\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_bigint_typed_arrays_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_bigint_typed_arrays-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = new BigInt64Array(3);
+  const u = new BigUint64Array(2);
+  a[0] = 5n; a[1] = -9223372036854775808n; a[2] = 9223372036854775808n;
+  u[0] = 18446744073709551615n; u[1] = -1n;
+  console.log(a[0], a[1], a[2], a[3], a.length, a.byteLength);
+  console.log(u[0], u[1], u.byteLength);
+  let t = 0n;
+  for (let i = 0; i < a.length; i++) t += a[i] % 7n;
+  console.log(t);
+  a[0] += 10n;
+  console.log(a[0] + 1n, a[0] * 2n);
+  const ab = new ArrayBuffer(16);
+  const big = new BigInt64Array(ab);
+  const small = new Int32Array(ab);
+  big[1] = 4294967297n;
+  console.log(small[2], small[3], big.length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "5n -9223372036854775808n -9223372036854775808n undefined 3 24\n18446744073709551615n 18446744073709551615n 16\n3n\n16n 30n\n1 1 2\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_float16_typed_arrays_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_float16_typed_arrays-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = new Float16Array(8);
+  a[0] = 1.5; a[1] = 65504; a[2] = 65519.99; a[3] = 65520; a[4] = 1e-8; a[5] = 5.960464477539063e-8; a[6] = 0.1; a[7] = -0;
+  console.log(a[0], a[1], a[2], a[3], a[4], a[5], a[6], 1 / a[7], a.length, a.byteLength);
+  const b = Float16Array.from([2049, 2051, 0.30000001192092896, NaN, -Infinity, 6.103515625e-5, 6.097555160522461e-5]);
+  console.log(b.join(","));
+  const c = new Float16Array(new ArrayBuffer(8), 2, 2);
+  c[1] = 3.140625;
+  console.log(c.byteOffset, c.length, c[1]);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 with --js-float16array running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "1.5 65504 65504 Infinity 0 5.960464477539063e-8 0.0999755859375 -Infinity 8 16\n2048,2052,0.300048828125,NaN,-Infinity,0.00006103515625,0.00006097555160522461\n2 2 3.140625\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_shared_array_buffer_and_atomics_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_sab_atomics-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const sab = new SharedArrayBuffer(16);
+  const ia = new Int32Array(sab);
+  const u8 = new Int8Array(sab, 8, 4);
+  console.log(sab.byteLength, ia.length, u8.length);
+  console.log(Atomics.add(ia, 0, 5), Atomics.add(ia, 0, 7), Atomics.load(ia, 0));
+  console.log(Atomics.sub(ia, 0, 2), Atomics.and(ia, 0, 6), Atomics.or(ia, 0, 9), Atomics.xor(ia, 0, 3), ia[0]);
+  console.log(Atomics.exchange(ia, 1, -4), Atomics.compareExchange(ia, 1, -4, 100), Atomics.compareExchange(ia, 1, 1, 7), Atomics.load(ia, 1));
+  console.log(Atomics.store(ia, 2, 3.9), Atomics.store(ia, 3, 4294967297), ia[2], ia[3]);
+  console.log(Atomics.add(u8, 0, 130), Atomics.load(u8, 0), Atomics.add(u8, 0, 1));
+  ia[2] = 1000;
+  console.log(Atomics.load(ia, 2));
+  try { Atomics.load(ia, 4); } catch (e) { console.log((e as Error).name, (e as Error).message); }
+  try { Atomics.add(ia, -1, 1); } catch (e) { console.log((e as Error).name, (e as Error).message); }
+  const plain = new Uint16Array(2);
+  console.log(Atomics.add(plain, 1, 70000), plain[1]);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "16 4 4\n0 5 12\n12 10 2 11 8\n0 -4 100 100\n3 4294967297 3 1\n3 -123 -123\n1000\nRangeError Invalid atomic access index\nRangeError Invalid atomic access index\n0 4464\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_shared_array_buffer_grow_slice_and_inspect_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_sab_grow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const sab = new SharedArrayBuffer(8);
+  const i32 = new Int32Array(sab);
+  Atomics.add(i32, 0, 5);
+  console.log(sab, i32);
+  console.log(sab instanceof SharedArrayBuffer, sab instanceof ArrayBuffer);
+  const ab = new ArrayBuffer(4);
+  console.log(ab instanceof SharedArrayBuffer, ab instanceof ArrayBuffer, ab);
+  const g = new SharedArrayBuffer(2, { maxByteLength: 8 });
+  console.log(g.growable, g.maxByteLength, g.byteLength);
+  g.grow(6);
+  console.log(g.byteLength);
+  try { g.grow(3); } catch (e) { console.log((e as Error).name); }
+  try { g.grow(9); } catch (e) { console.log((e as Error).name); }
+  const f = new SharedArrayBuffer(4);
+  console.log(f.growable, f.maxByteLength);
+  try { f.grow(5); } catch (e) { console.log((e as Error).name); }
+  const t = new Uint8Array(g);
+  console.log(t.length);
+  g.grow(8);
+  console.log(t.length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "SharedArrayBuffer {\n  [Uint8Contents]: <05 00 00 00 00 00 00 00>,\n  [byteLength]: 8\n} Int32Array(2) [ 5, 0 ]\ntrue false\nfalse true ArrayBuffer { [Uint8Contents]: <00 00 00 00>, [byteLength]: 4 }\ntrue 8 2\n6\nRangeError\nRangeError\nfalse 4\nTypeError\n6\n8\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_bigint_typed_array_methods_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_bigint_typed_array_methods_match_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = BigInt64Array.from([5n, -3n, 9223372036854775807n, 0n]);
+  const b = BigInt64Array.of(1n, 2n, 3n);
+  console.log(a.length, a.join(","), b.join(","));
+  a.sort();
+  console.log(a.join(","));
+  a.reverse();
+  console.log(a[0], a[3]);
+  let t = 0n;
+  for (const x of b) t += x * 2n;
+  console.log(t);
+  const m = b.map((x: bigint) => x * 3n);
+  console.log(m.join(","), m.length);
+  a.fill(7n, 1, 3);
+  console.log(a.join(","));
+  const s = a.slice(1, 3);
+  const q = a.subarray(2);
+  q[0] = 42n;
+  console.log(s.join(","), q.join(","), a[2]);
+  b.set([10n, 20n], 1);
+  console.log(b.join(","), b.reduce((p: bigint, x: bigint) => p + x, 0n));
+  const u = new BigUint64Array(2);
+  u[0] = 18446744073709551615n;
+  u.sort();
+  console.log(u.join(","));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "4 5,-3,9223372036854775807,0 1,2,3\n-3,0,5,9223372036854775807\n9223372036854775807n -3n\n12n\n3,6,9 3\n9223372036854775807,7,7,-3\n7,7 42,-3 42n\n1,10,20 31n\n0,18446744073709551615\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_bigint_atomics_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_bigint_atomics_match_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const sab = new SharedArrayBuffer(32);
+  const a = new BigInt64Array(sab);
+  console.log(Atomics.add(a, 0, 5n), Atomics.add(a, 0, 7n), Atomics.load(a, 0));
+  console.log(Atomics.sub(a, 0, 2n), Atomics.and(a, 0, 6n), Atomics.or(a, 0, 9n), Atomics.xor(a, 0, 3n), a[0]);
+  console.log(Atomics.exchange(a, 1, -4n), Atomics.compareExchange(a, 1, -4n, 100n), Atomics.compareExchange(a, 1, 1n, 7n), Atomics.load(a, 1));
+  console.log(Atomics.store(a, 2, 9223372036854775807n), a[2], Atomics.add(a, 2, 1n), a[2]);
+  const u = new BigUint64Array(2);
+  console.log(Atomics.store(u, 0, 18446744073709551615n), Atomics.add(u, 0, 2n), u[0]);
+  try { Atomics.load(a, 4); } catch (e) { console.log((e as Error).name, (e as Error).message); }
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "0n 5n 12n\n12n 10n 2n 11n 8n\n0n -4n 100n 100n\n9223372036854775807n 9223372036854775807n 9223372036854775807n -9223372036854775808n\n18446744073709551615n 18446744073709551615n 1n\nRangeError Invalid atomic access index\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_typed_arrays_escape_to_user_code_without_a_copy() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_arrays_escape_to_user_code_without_a_copy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function fill(a: any, v: number): void {
+  for (let i = 0; i < a.length; i++) a[i] = v + i;
+}
+function total(a: any): number {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i];
+  return s;
+}
+function main(): void {
+  const a = new Int32Array(6);
+  fill(a, 10);
+  console.log(a[0], a[5], total(a), a.length);
+  a[1] = 100;
+  console.log(total(a));
+  const f = new Float64Array(3);
+  fill(f, 0.5);
+  console.log(f[2], total(f));
+  const b = new BigInt64Array(2);
+  b[0] = 5n;
+  const h = (x: any) => x[0];
+  console.log(h(b));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "10 15 75 6\n164\n2.5 4.5\n5n\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_typed_array_written_by_user_code_stays_native() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_array_written_by_user_code_stays_native-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function touch(a: any): void { a[0] = 7; a[1] = 9; }
+function main(): void {
+  const n = 1000000;
+  const a = new Int32Array(n);
+  touch(a);
+  for (let i = 2; i < n; i++) a[i] = i;
+  let s = 0;
+  for (let r = 0; r < 5; r++) for (let i = 0; i < n; i++) s += a[i];
+  console.log(s, a[0], a[1]);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "2499997500075 7 9\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_typed_array_parameters_stay_native() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_array_parameters_stay_native-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function sum(a: Int32Array): number {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i];
+  return s;
+}
+function bump(a: Float64Array, by: number): void {
+  for (let i = 0; i < a.length; i++) a[i] += by;
+}
+function fillBig(a: BigInt64Array): bigint {
+  a.fill(3n);
+  return a[0] + a[a.length - 1];
+}
+function main(): void {
+  const n = 2000000;
+  const a = new Int32Array(n);
+  for (let i = 0; i < n; i++) a[i] = i % 7;
+  console.log(sum(a), sum(a));
+  const f = new Float64Array(4);
+  bump(f, 0.5); bump(f, 1);
+  console.log(f[0], f[3]);
+  const b = new BigInt64Array(3);
+  console.log(fillBig(b), b[1]);
+  const raw = new Int32Array(3);
+  raw[2] = 9;
+  const slice = raw.subarray(1);
+  console.log(sum(slice), sum(raw));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "5999995 5999995\n1.5 1.5\n6n 3n\n9 9\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_typed_arrays_print_and_spread_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_arrays_print_and_spread_like_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = new Int32Array(5);
+  for (let i = 0; i < 5; i++) a[i] = i * i - 3;
+  console.log(a);
+  console.log("typed", a, a.length);
+  const f = new Float32Array(3);
+  f[0] = 1.5; f[2] = -2;
+  console.log(f, [...f, 9]);
+  const b = new BigInt64Array(2);
+  b[1] = -7n;
+  console.log(b);
+  const u = new Uint8ClampedArray(2);
+  u[0] = 300;
+  console.error(u);
+  const sp = [...a];
+  console.log(sp, Math.max(...sp));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected stdout produced by Node 22 running the same program (the console.error line goes to stderr).
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "Int32Array(5) [ -3, -2, 1, 6, 13 ]\ntyped Int32Array(5) [ -3, -2, 1, 6, 13 ] 5\nFloat32Array(3) [ 1.5, 0, -2 ] [ 1.5, 0, -2, 9 ]\nBigInt64Array(2) [ 0n, -7n ]\n[ -3, -2, 1, 6, 13 ] 13\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_typed_arrays_stringify_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_arrays_stringify_like_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const a = new Int32Array(3);
+  a[0] = 5; a[2] = -7;
+  console.log(JSON.stringify(a));
+  const f = new Float64Array(3);
+  f[0] = 1.5; f[1] = NaN; f[2] = 1e21;
+  console.log(JSON.stringify(f));
+  const e = new Uint8ClampedArray(0);
+  console.log(JSON.stringify(e), JSON.stringify(a).length);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "{\"0\":5,\"1\":0,\"2\":-7}\n{\"0\":1.5,\"1\":null,\"2\":1e+21}\n{} 20\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn thawjs_typed_arrays_keep_kind_across_the_boundary() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-thawjs_typed_arrays_keep_kind-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const C: any = Float64Array;
+  const t: any = new C(3);
+  t[0] = 1.5; t[2] = -4;
+  console.log(t.length, t[0], t[1], t[2], t.byteLength);
+  t[1] = 7;
+  console.log(t);
+  const I: any = Int16Array;
+  const u: any = new I(2);
+  u[0] = 70000; u[1] = -1;
+  console.log(u[0], u[1], u.length, u.byteLength);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "3 1.5 0 -4 24\nFloat64Array(3) [ 1.5, 7, -4 ]\n4464 -1 2 4\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_typed_array_statics_search_and_instanceof_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_typed_array_statics_search-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const f = new Float64Array([3, 1, 2, 1]);
+  console.log(f.indexOf(1), f.lastIndexOf(1), f.includes(2), f.includes(9));
+  console.log([...f.entries()], [...f.keys()], [...f.values()]);
+  console.log(f.toString(), String(f), f.join("-"));
+  console.log(Array.from(f), Array.from(f, (x) => x * 2));
+  console.log(Object.keys(f), Object.entries(f));
+  const a = new Int32Array(3);
+  a.set(new Int32Array([1, 2]), 1);
+  console.log(a);
+  const b = new Float64Array([1.5, 2.5, 3.5]);
+  a.set(b);
+  console.log(a);
+  console.log(Float64Array.from([1, 2, 3], (x) => x + 1), Int32Array.of(4, 5, 6));
+  console.log(Int32Array.from({ length: 3 }, (_, i) => i * i));
+  const i32 = new Int32Array([5, 6, 7]);
+  const o: any = { a: i32 };
+  console.log(o.a instanceof Int32Array, o.a instanceof Float64Array, o.a.length, o.a[1]);
+  const t = Int16Array.from([1, 2, 3], (x) => x * 2);
+  console.log(t, t instanceof Int16Array);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "1 3 true false\n[ [ 0, 3 ], [ 1, 1 ], [ 2, 2 ], [ 3, 1 ] ] [ 0, 1, 2, 3 ] [ 3, 1, 2, 1 ]\n3,1,2,1 3,1,2,1 3-1-2-1\n[ 3, 1, 2, 1 ] [ 6, 2, 4, 2 ]\n[ '0', '1', '2', '3' ] [ [ '0', 3 ], [ '1', 1 ], [ '2', 2 ], [ '3', 1 ] ]\nInt32Array(3) [ 0, 1, 2 ]\nInt32Array(3) [ 1, 2, 3 ]\nFloat64Array(3) [ 2, 3, 4 ] Int32Array(3) [ 4, 5, 6 ]\nInt32Array(3) [ 0, 1, 4 ]\ntrue false 3 6\nInt16Array(3) [ 2, 4, 6 ] true\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn structured_clone_copies_thawjs_typed_arrays_and_from_takes_iterables() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-structured_clone_copies_typed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const C: any = Float64Array;
+  const live: any = new C([3, 1, 2]);
+  const copy = structuredClone(live);
+  copy[0] = 99;
+  console.log(live[0], copy[0], copy.length, copy instanceof Float64Array, copy);
+  const big: any = new BigInt64Array(2);
+  big[1] = -5n;
+  const bigCopy = structuredClone(big);
+  console.log(bigCopy, bigCopy[1]);
+  console.log(Float64Array.from("123"), Int8Array.from(new Set([1, 2, 3])));
+  console.log(Uint16Array.from("45", (x) => Number(x) * 2));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "3 99 3 true Float64Array(3) [ 99, 1, 2 ]\nBigInt64Array(2) [ 0n, -5n ] -5n\nFloat64Array(3) [ 1, 2, 3 ] Int8Array(3) [ 1, 2, 3 ]\nUint16Array(2) [ 8, 10 ]\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn patched_node_fs_member_reads_see_the_current_function_but_direct_calls_stay_live() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-patched_fs_member_reads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import fs from "fs";
+let opens = 0;
+const orig = fs.openSync; // alias
+fs._closeSync = fs.closeSync; // assignment right-hand side
+function keep(f: any): any { return f; }
+const viaArgument = keep(fs.fstatSync); // argument
+function patchedOpen(): number {
+  opens++;
+  return orig.apply(fs, arguments);
+}
+function patchedClose(fd: number): void {
+  opens--;
+  fs._closeSync(fd);
+}
+fs.openSync = patchedOpen;
+fs.closeSync = patchedClose;
+function main(): void {
+  console.log(orig === fs.openSync, typeof viaArgument);
+  const fd = fs.openSync("/etc/hostname", "r");
+  console.log(opens, typeof fd);
+  fs.closeSync(fd);
+  console.log(opens);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "false function\n1 number\n0\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn http_server_called_without_new_is_create_server_and_sees_client_aborts() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-http_server_without_new-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import http from "http";
+function main(): void {
+  const server: any = http.Server((req: any, res: any) => {
+    res.writeHead(200);
+    res.write("working");
+    req.on("aborted", () => { console.log("server aborted"); server.close(); });
+  });
+  server.listen(0, () => {
+    const request: any = http.get({ port: server.address().port }, (res: any) => {
+      res.resume();
+      console.log("client response");
+      request.abort();
+    });
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "client response\nserver aborted\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn jsvalue_number_fast_paths_match_node() {
     let dir = std::env::temp_dir().join(format!("thaw-cli-jsvalue_number_fast-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

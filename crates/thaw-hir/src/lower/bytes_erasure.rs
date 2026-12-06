@@ -43,7 +43,7 @@ fn note_bytes_name(name: &str, ty: &HirType) {
 fn typed_kind_of(expr: &HirExpr) -> Option<TypedKind> {
     match expr {
         HirExpr::Var(name) => TYPED_NAMES.with(|names| names.borrow().get(name).copied()),
-        HirExpr::Call(callee, args) if matches!(callee.as_ref(), HirExpr::Var(name) if matches!(name.as_str(), "__thaw_typed_alloc" | "__thaw_typed_view" | "__thaw_typed_from_array" | "__thaw_typed_subarray" | "__thaw_typed_slice")) => {
+        HirExpr::Call(callee, args) if matches!(callee.as_ref(), HirExpr::Var(name) if matches!(name.as_str(), "__thaw_typed_alloc" | "__thaw_typed_view" | "__thaw_typed_from_array" | "__thaw_typed_subarray" | "__thaw_typed_slice" | "__thaw_json_as_typed")) => {
             match args.get(1) {
                 Some(HirExpr::Lit(HirLit::F64(code))) => TypedKind::from_code(*code),
                 _ => None,
@@ -81,7 +81,7 @@ fn is_bytes_expr(expr: &HirExpr) -> bool {
                         | "__thaw_bytes_from_array" | "__thaw_bytes_concat" | "__thaw_bytes_slice"
                         | "__thaw_bytes_subarray" | "__thaw_bytes_clone" | "__thaw_bytes_as_u8"
                         | "__thaw_bytes_narrow_list" | "__thaw_bytes_buffer"
-                        | "__thaw_bytes_from_buffer_like" | "__thaw_typed_alloc" | "__thaw_typed_view"
+                        | "__thaw_bytes_from_buffer_like" | "__thaw_typed_alloc" | "__thaw_typed_view" | "__thaw_json_as_typed"
                         | "__thaw_typed_from_array" | "__thaw_typed_subarray" | "__thaw_typed_slice"
                 ) || BYTES_FUNCTIONS.with(|names| names.borrow().contains(name))
             }
@@ -279,6 +279,7 @@ fn fold_to_back_edge(ty: &mut HirType) -> bool {
 
 fn erase_ty(ty: &mut HirType) {
     match ty {
+        HirType::TypedArray(kind) if kind.is_big() => *ty = HirType::Array(Box::new(HirType::BigInt)),
         HirType::Bytes | HirType::TypedArray(_) => *ty = HirType::Array(Box::new(HirType::F64)),
         HirType::Array(inner)
         | HirType::Promise(inner)
@@ -419,7 +420,7 @@ fn erase_bytes_element_access(expr: &mut HirExpr) {
             erase_expr(&mut index);
             match kind {
                 Some(kind) => HirExpr::Call(
-                    Box::new(HirExpr::Var("__thaw_typed_get".into())),
+                    Box::new(HirExpr::Var(if kind.is_big() { "__thaw_typed_get_big" } else { "__thaw_typed_get" }.into())),
                     vec![*object, *index, HirExpr::Lit(HirLit::F64(kind.code()))],
                 ),
                 None => HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_get_safe".into())), vec![*object, *index]),
@@ -432,7 +433,7 @@ fn erase_bytes_element_access(expr: &mut HirExpr) {
             erase_expr(&mut value);
             match kind {
                 Some(kind) => HirExpr::Call(
-                    Box::new(HirExpr::Var("__thaw_typed_set".into())),
+                    Box::new(HirExpr::Var(if kind.is_big() { "__thaw_typed_set_big" } else { "__thaw_typed_set" }.into())),
                     vec![*object, *index, *value, HirExpr::Lit(HirLit::F64(kind.code()))],
                 ),
                 None => HirExpr::Call(
@@ -453,6 +454,15 @@ fn erase_json_as_native(expr: &mut HirExpr) {
         return;
     };
     erase_expr(value);
+    // A native typed array comes back from thaw-js as a view over the same store, or not at all.
+    if let HirType::TypedArray(kind) = ty.clone() {
+        let json = std::mem::replace(value.as_mut(), HirExpr::Lit(HirLit::Undefined));
+        *expr = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_json_as_typed".into())),
+            vec![json, HirExpr::Lit(HirLit::F64(kind.code()))],
+        );
+        return;
+    }
     let narrow = ty.is_bytes();
     erase_ty(ty);
     if narrow {
@@ -675,7 +685,7 @@ fn erase_expr(expr: &mut HirExpr) {
 
         HirExpr::ArrayLit(items) => erase_exprs(items),
 
-        HirExpr::TypedIndex(object, _, ty) if *ty == HirType::F64 && is_bytes_expr(object) => {
+        HirExpr::TypedIndex(object, _, ty) if matches!(ty, HirType::F64 | HirType::BigInt) && is_bytes_expr(object) => {
             erase_bytes_element_access(expr)
         }
         HirExpr::TypedIndex(object, index, ty) => {

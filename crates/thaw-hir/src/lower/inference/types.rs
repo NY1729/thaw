@@ -383,6 +383,7 @@ impl<'a> FnLowerer<'a> {
         // `Array(F64)` for them. Method *dispatch* that must tell them
         // apart (`buf.toString`) reads the receiver's type from `scope`.
         Ok(match self.infer_expr_type_inner(expr)? {
+            HirType::TypedArray(kind) if kind.is_big() => HirType::Array(Box::new(HirType::BigInt)),
             HirType::Bytes | HirType::TypedArray(_) => HirType::Array(Box::new(HirType::F64)),
             other => other,
         })
@@ -1134,9 +1135,13 @@ impl<'a> FnLowerer<'a> {
                     | "__thaw_object_array_to_string"
                     | "__thaw_object_to_string"
                     | "__thaw_bytes_to_string" => return Ok(HirType::Str),
-                    "__thaw_typed_get" | "__thaw_typed_set" | "__thaw_typed_store_array" | "__thaw_typed_reorder" => return Ok(HirType::F64),
-                    "__thaw_typed_to_array" => return Ok(HirType::Array(Box::new(HirType::F64))),
-                    "__thaw_typed_alloc" | "__thaw_typed_view" | "__thaw_typed_from_array" | "__thaw_typed_subarray"
+                    "__thaw_typed_get_big" | "__thaw_typed_set_big" | "__thaw_atomics_big" => return Ok(HirType::BigInt),
+                    "__thaw_atomics" | "__thaw_typed_get" | "__thaw_typed_set" | "__thaw_typed_store_array" | "__thaw_typed_reorder" => return Ok(HirType::F64),
+                    "__thaw_typed_to_array" => {
+                        let big = matches!(args.get(1), Some(HirExpr::Lit(HirLit::F64(code))) if TypedKind::from_code(*code).is_some_and(TypedKind::is_big));
+                        return Ok(HirType::Array(Box::new(if big { HirType::BigInt } else { HirType::F64 })));
+                    }
+                    "__thaw_typed_alloc" | "__thaw_typed_view" | "__thaw_json_as_typed" | "__thaw_typed_from_array" | "__thaw_typed_subarray"
                     | "__thaw_typed_slice" => {
                         return match args.get(1) {
                             Some(HirExpr::Lit(HirLit::F64(code))) => TypedKind::from_code(*code)
@@ -2558,7 +2563,7 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::F64, index, "nested JSON assignment index")?;
                         return Ok(HirType::Json);
                     }
-                    "__thaw_json_from_bytes" => return Ok(HirType::Json),
+                    "__thaw_json_from_bytes" | "__thaw_json_from_typed" => return Ok(HirType::Json),
                     "__thaw_json_as_bytes" => {
                         let [value] = args.as_slice() else {
                             return Err("`__thaw_json_as_bytes` expects one operand".into());
