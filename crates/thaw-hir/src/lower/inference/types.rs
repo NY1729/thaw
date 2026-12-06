@@ -1826,6 +1826,21 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::Str, error, "JSON.stringify receiver")?;
                         return Ok(HirType::Str);
                     }
+                    "__thaw_js_typed_element_is_number" | "__thaw_js_typed_element_number" | "__thaw_js_typed_element_set_number" | "__thaw_js_typed_length" => {
+                        let expected = if name == "__thaw_js_typed_element_set_number" { 3 } else if name == "__thaw_js_typed_length" { 1 } else { 2 };
+                        if args.len() != expected {
+                            return Err(format!("{name} expects {expected} operands"));
+                        }
+                        self.expect_type(&HirType::JsValue, &args[0], "typed array receiver")?;
+                        return Ok(HirType::F64);
+                    }
+                    "__thaw_js_is_number" | "__thaw_js_number_value" => {
+                        let [argument] = args.as_slice() else {
+                            return Err(format!("{name} expects one operand"));
+                        };
+                        self.expect_type(&HirType::JsValue, argument, "JsValue number read")?;
+                        return Ok(HirType::F64);
+                    }
                     "__thaw_js_handle_to_string" => {
                         let [argument] = args.as_slice() else {
                             return Err("JsValue string conversion expects one operand".into());

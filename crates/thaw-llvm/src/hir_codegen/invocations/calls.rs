@@ -2119,6 +2119,39 @@ impl<'ctx> HirCompiler<'ctx> {
                     .basic()
                     .ok_or("symbol call returned no value".into());
             }
+            "__thaw_js_typed_element_is_number" | "__thaw_js_typed_element_number" | "__thaw_js_typed_element_set_number" | "__thaw_js_typed_length" => {
+                let function = match name.as_str() {
+                    "__thaw_js_typed_element_is_number" => "thaw_tjs_typed_element_is_number",
+                    "__thaw_js_typed_element_number" => "thaw_tjs_typed_element_number",
+                    "__thaw_js_typed_element_set_number" => "thaw_tjs_typed_element_set_number",
+                    _ => "thaw_tjs_typed_length",
+                };
+                let mut operands = Vec::new();
+                for argument in args {
+                    operands.push(self.compile_expr(argument)?.into());
+                }
+                return self
+                    .builder
+                    .build_call(self.module.get_function(function).unwrap(), &operands, "js_typed_element")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("typed element read returned no value".into());
+            }
+            "__thaw_js_is_number" | "__thaw_js_number_value" => {
+                let [value] = args else {
+                    return Err(format!("{name} expects one operand"));
+                };
+                let value = self.compile_expr(value)?;
+                let function = if name == "__thaw_js_is_number" { "thaw_tjs_handle_is_number" } else { "thaw_tjs_handle_number_value" };
+                return self
+                    .builder
+                    .build_call(self.module.get_function(function).unwrap(), &[value.into()], "js_value_number")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("JsValue number read returned no value".into());
+            }
             "__thaw_js_handle_to_string" => {
                 let [value] = args else {
                     return Err("JsValue string conversion expects one operand".into());
