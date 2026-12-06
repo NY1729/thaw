@@ -858,6 +858,10 @@ impl Interp {
                 Ok(Value::Undefined)
             })
         };
+        // GetCapabilitiesExecutor functions have `length` 2 and an empty `name`
+        if let Value::Object(e) = &exec {
+            crate::builtin_table::set_fn_head(e, "", 2.0);
+        }
         let promise = self.construct(c, &[exec])?;
         let (res, rej) = slot.borrow().clone();
         if !res.is_callable() || !rej.is_callable() {

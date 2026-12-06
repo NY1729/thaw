@@ -256,7 +256,9 @@ impl Interp {
                     return it
                         .throw_error("TypeError", "Cannot convert a BigInt value to a number");
                 }
-                let bits = it.num(&bits);
+                let bits = it.tonum(&bits)?;
+                // ToIntegerOrInfinity: NaN is 0, the fraction is dropped
+                let bits = if bits.is_nan() { 0.0 } else { bits.trunc() };
                 let Some(bits) = (bits.is_finite() && (0.0..=9007199254740991.0).contains(&bits))
                     .then_some(bits as u64)
                 else {
@@ -265,7 +267,17 @@ impl Interp {
                         "Invalid value: not (convertible to) a safe integer",
                     );
                 };
-                let x = it.bigint_of(&arg(args, 1))?;
+                // ToBigInt: unlike `BigInt(x)`, a Number is a TypeError
+                let raw = arg(args, 1);
+                let prim = if matches!(&raw, Value::Object(_)) && !is_symbol_object(&raw) {
+                    it.primitive_of(&raw, extras::Hint::Number)?
+                } else {
+                    raw
+                };
+                if let Value::Number(n) = &prim {
+                    return it.throw_error("TypeError", &format!("Cannot convert {n} to a BigInt"));
+                }
+                let x = it.bigint_of(&prim)?;
                 if bits == 0 {
                     return Ok(big(BigInt::zero()));
                 }

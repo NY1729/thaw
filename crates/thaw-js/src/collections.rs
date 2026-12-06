@@ -841,6 +841,9 @@ impl Interp {
         let map = self.native({
             let mp = mp.clone();
             move |it, _, args| {
+                if !std::mem::take(&mut it.rt.constructing) && it.rt.pending_nt.is_none() {
+                    return it.throw_error("TypeError", "Constructor Map requires 'new'");
+                }
                 let obj = Value::Object(new_obj(Some(mp.clone()), Kind::Map(MapData::default())));
                 it.fill_collection(&obj, &arg(args, 0), "set", true)?;
                 Ok(obj)
@@ -921,6 +924,12 @@ impl Interp {
             with_map!(this, it, |e| e.set(k, v.clone()));
             Ok(v)
         });
+        // Node 22 has no table rows for the upsert methods: their own `length` / `name` are set here
+        for name in ["getOrInsert", "getOrInsertComputed"] {
+            if let Some((Slot::Data(Value::Object(f)), _)) = find_own(&mp, name) {
+                crate::builtin_table::set_fn_head(&f, name, 2.0);
+            }
+        }
         self.set_native(&mp, "delete", |it, this, args| {
             let k = arg(args, 0);
             Ok(Value::Bool(with_map!(this, it, |e| e.delete(&k))))
@@ -940,6 +949,9 @@ impl Interp {
                 );
             };
             with_map!(this, it, |_e| ());
+            if !arg(args, 0).is_callable() {
+                return it.throw_error("TypeError", "callback is not a function");
+            }
             let cursor = live_cursor(src);
             while let Some((next, k, v)) = entry_at(src, cursor.get()) {
                 cursor.set(next);
@@ -964,6 +976,9 @@ impl Interp {
         let set = self.native({
             let sp = sp.clone();
             move |it, _, args| {
+                if !std::mem::take(&mut it.rt.constructing) && it.rt.pending_nt.is_none() {
+                    return it.throw_error("TypeError", "Constructor Set requires 'new'");
+                }
                 let obj = Value::Object(new_obj(Some(sp.clone()), Kind::Set(SetData::default())));
                 it.fill_collection(&obj, &arg(args, 0), "add", false)?;
                 Ok(obj)
@@ -1023,6 +1038,9 @@ impl Interp {
                 );
             };
             with_set!(this, it, |_e| ());
+            if !arg(args, 0).is_callable() {
+                return it.throw_error("TypeError", "callback is not a function");
+            }
             let cursor = live_cursor(src);
             while let Some((next, v, _)) = entry_at(src, cursor.get()) {
                 cursor.set(next);
