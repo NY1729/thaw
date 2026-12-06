@@ -609,6 +609,7 @@ fn net_poll_read_stream(handle: u32, retain_on_eof: bool) -> String {
 
 /// Hands the connected stream behind `handle` to the caller (STARTTLS). The socket's writer thread
 /// drains what is already queued and exits when its channel closes.
+#[cfg(feature = "tls")]
 pub(crate) fn net_take_stream(handle: u32) -> Option<TcpStream> {
     NET_WRITERS.with(|writers| writers.borrow_mut().remove(&handle));
     NET_STREAMS.with(|streams| streams.borrow_mut().1.remove(&handle))

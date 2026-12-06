@@ -9,6 +9,19 @@ description = "EXPERIMENTAL Thaw-native JavaScript runtime (prototype of milesto
 crate-type = ["staticlib", "rlib"]
 
 [features]
+# On by default so every Rust consumer keeps the whole engine; the CLI builds the archive of a program whose source
+# scan proves one of these unused without it (thaw-bridge `gated_natives`).
+default = ["zlib", "tls", "node-crypto"]
+# node:zlib / CompressionStream natives (brotli, flate2 streams).
+zlib = ["dep:brotli"]
+# TLS client/server natives (rustls, webpki roots, x509).
+tls = ["dep:rustls", "dep:webpki-roots", "dep:x509-parser"]
+# node:crypto natives (RSA, EC, EdDSA, ciphers, KDFs); the web `crypto` digests stay always.
+node-crypto = [
+    "dep:scrypt", "dep:aes", "dep:cbc", "dep:des", "dep:ecdsa", "dep:ed25519-dalek", "dep:ed448-goldilocks",
+    "dep:elliptic-curve", "dep:p256", "dep:p384", "dep:p521", "dep:pkcs1", "dep:pkcs8", "dep:rand_core", "dep:rsa",
+    "dep:sec1", "dep:signature", "dep:x25519-dalek", "dep:pbkdf2",
+]
 intl = ["dep:thaw-intl"]
 # WebAssembly natives (web/wasm.rs); `wasi` adds node:wasi preview1 support on top.
 wasm = ["dep:thaw-wasm"]
@@ -16,7 +29,7 @@ wasi = ["wasm", "thaw-wasm/wasi"]
 # node:sqlite natives (sqlite/); off by default, so programs without it link no SQLite.
 sqlite = ["dep:thaw-sqlite"]
 # node:zlib zstd natives (zlib/zstd.rs): C libzstd 1.5.7, the version Node 22 links, multithreaded (`zstdmt`, nbWorkers); off by default.
-zstd = ["dep:zstd-safe", "zstd-safe/zstdmt"]
+zstd = ["zlib", "dep:zstd-safe", "zstd-safe/zstdmt"]
 
 [dependencies]
 thaw-intl = { path = "../thaw-intl", optional = true }
@@ -40,33 +53,34 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bun
 sha1 = { version = "0.10", features = ["oid"] }
 sha2 = { version = "0.10", features = ["oid"] }
 md-5 = { version = "0.10", features = ["oid"] }
-scrypt = "0.11"
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
-des = "0.8"
-ecdsa = "0.16"
-ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core", "signature", "alloc"] }
-ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["std", "signing"] }
-elliptic-curve = { version = "0.13", features = ["sec1", "pem", "arithmetic", "ecdh"] }
-p256 = { version = "0.13", features = ["ecdsa", "pem", "ecdh"] }
-p384 = { version = "0.13", features = ["ecdsa", "pem", "ecdh"] }
-p521 = { version = "0.13", features = ["ecdsa", "pem", "ecdh"] }
-pkcs1 = { version = "0.7", features = ["pem"] }
-pkcs8 = { version = "0.10", features = ["pem", "encryption"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
-rsa = { version = "0.9", features = ["sha2", "pem", "getrandom"] }
-sec1 = { version = "0.7", features = ["pem"] }
-signature = "2"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-pbkdf2 = "0.12"
+scrypt = { version = "0.11", optional = true }
+aes = { version = "0.8", optional = true }
+cbc = { version = "0.1", features = ["alloc"], optional = true }
+des = { version = "0.8", optional = true }
+ecdsa = { version = "0.16", optional = true }
+ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core", "signature", "alloc"], optional = true }
+ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["std", "signing"], optional = true }
+elliptic-curve = { version = "0.13", features = ["sec1", "pem", "arithmetic", "ecdh"], optional = true }
+p256 = { version = "0.13", features = ["ecdsa", "pem", "ecdh"], optional = true }
+p384 = { version = "0.13", features = ["ecdsa", "pem", "ecdh"], optional = true }
+p521 = { version = "0.13", features = ["ecdsa", "pem", "ecdh"], optional = true }
+pkcs1 = { version = "0.7", features = ["pem"], optional = true }
+pkcs8 = { version = "0.10", features = ["pem", "encryption"], optional = true }
+rand_core = { version = "0.6", features = ["getrandom"], optional = true }
+rsa = { version = "0.9", features = ["sha2", "pem", "getrandom"], optional = true }
+sec1 = { version = "0.7", features = ["pem"], optional = true }
+signature = { version = "2", optional = true }
+x25519-dalek = { version = "2", features = ["static_secrets"], optional = true }
+pbkdf2 = { version = "0.12", optional = true }
 libc = "0.2"
+# flate2 stays: `napi_eval` inflates the `gz:` embedded sources with it
 flate2 = { version = "1", features = ["zlib-rs"] }
-brotli = "8"
+brotli = { version = "8", optional = true }
 httlib-huffman = "0.3.4"
 base64 = "0.22"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "1.0"
-x509-parser = "0.18"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1.0", optional = true }
+x509-parser = { version = "0.18", optional = true }
 serde_json = "1"
 
 [dev-dependencies]
