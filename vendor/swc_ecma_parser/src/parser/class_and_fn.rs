@@ -377,7 +377,7 @@ impl<I: Tokens> Parser<I> {
 
             let (this_param, params) = p.without_async_arrow_param_await_collection(|p| {
                 p.do_inside_of_context(Context::InParameters, |p| {
-                    p.do_outside_of_context(Context::InFunction, |p| {
+                    p.do_outside_of_context(Context::InFunction.union(Context::InStaticBlock), |p| {
                         if is_async {
                             p.do_inside_of_context(Context::InAsync, parse_args_with_generator_ctx)
                         } else {
@@ -461,11 +461,14 @@ impl<I: Tokens> Parser<I> {
             }
         };
 
-        if is_async {
-            self.do_inside_of_context(Context::InAsync, f_with_generator_ctx)
-        } else {
-            self.do_outside_of_context(Context::InAsync, f_with_generator_ctx)
-        }
+        // `await` is an ordinary identifier again inside a function nested in a class static block
+        self.do_outside_of_context(Context::InStaticBlock, |p| {
+            if is_async {
+                p.do_inside_of_context(Context::InAsync, f_with_generator_ctx)
+            } else {
+                p.do_outside_of_context(Context::InAsync, f_with_generator_ctx)
+            }
+        })
     }
 
     pub(crate) fn parse_async_fn_expr(&mut self) -> PResult<Box<Expr>> {
@@ -535,7 +538,9 @@ impl<I: Tokens> Parser<I> {
             };
 
             self.do_outside_of_context(
-                Context::AllowDirectSuper.union(Context::InClassField),
+                Context::AllowDirectSuper
+                    .union(Context::InClassField)
+                    .union(Context::InStaticBlock),
                 |p| {
                     if is_async {
                         p.do_inside_of_context(Context::InAsync, f_with_generator_context)
