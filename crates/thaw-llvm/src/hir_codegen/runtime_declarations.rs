@@ -1641,6 +1641,12 @@ impl<'ctx> HirCompiler<'ctx> {
             i8_type.fn_type(&[i8_ptr.into(), i8_ptr.into()], false),
             Some(Linkage::External),
         );
+        // `a.compare(b, ts, te, ss, se)` -- two byte views and four offsets to -1 / 0 / 1 (2 / 3: a start beyond its buffer).
+        self.module.add_function(
+            "thaw_bytes_compare",
+            f64_type.fn_type(&[i8_ptr.into(), i8_ptr.into(), f64_type.into(), f64_type.into(), f64_type.into(), f64_type.into()], false),
+            Some(Linkage::External),
+        );
         // `buf.readUInt16BE(offset)` -- (buffer, offset, width, kind, le)
         // -> value; `buf.writeUInt16BE(value, offset)` -- (buffer, offset,
         // value, width, kind, le) -> offset + width.

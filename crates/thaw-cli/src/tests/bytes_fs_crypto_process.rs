@@ -1343,3 +1343,33 @@ function main(): void {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "4\n3\n2\nNaN -Infinity Infinity 1.5 NaN\n44 255 7 3 255 0\nNaN 3\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn buffer_compare_matches_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-buffer_compare-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function show(e: unknown): void { console.log((e as { code: string }).code, (e as Error).message); }
+function main(): void {
+  const a = Buffer.from([1, 2, 3, 4]);
+  const b = Buffer.from([1, 2, 4]);
+  const c = Buffer.from([1, 2, 3, 4]);
+  console.log(a.compare(b), b.compare(a), a.compare(c), Buffer.compare(a, b), Buffer.compare(c, a));
+  console.log(a.compare(b, 0, 2, 0, 2), a.compare(b, 2, 3, 2, 3), a.compare(b, 1, 1, 0, 2), a.compare(b, 0, 3, 3, 3), a.compare(b, 0, 3, 2, 2));
+  console.log(a.compare(b, 0, 3, 0, 3), a.compare(b, 4), a.compare(b, 0, 3, 4, 4), a.compare(new Uint8Array([1, 2, 3, 4])));
+  try { a.compare(b, -1); } catch (e) { show(e); }
+  try { a.compare(b, 0, 4); } catch (e) { show(e); }
+  try { a.compare(b, 0, 3, 5); } catch (e) { show(e); }
+  try { a.compare(b, 0, 3, 0, 9); } catch (e) { show(e); }
+  try { a.compare(b, 1.5); } catch (e) { show(e); }
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "-1 1 0 -1 0\n0 -1 1 -1 -1\n-1 1 -1 0\nERR_OUT_OF_RANGE The value of \"targetStart\" is out of range. It must be >= 0 && <= 9007199254740991. Received -1\nERR_OUT_OF_RANGE The value of \"targetEnd\" is out of range. It must be >= 0 && <= 3. Received 4\nERR_OUT_OF_RANGE The value of \"sourceEnd\" is out of range. It must be >= 0 && <= 4. Received 9\nERR_OUT_OF_RANGE The value of \"targetStart\" is out of range. It must be an integer. Received 1.5\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
