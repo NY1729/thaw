@@ -523,6 +523,10 @@ impl<'a> FnLowerer<'a> {
         } else {
             self.lower_expr_with_expected_type(receiver_expr, Some(&HirType::JsValue))?
         };
+        // A receiver only known to be a byte buffer once lowered (`Buffer.alloc(1)[name](..)`) is held dynamically the same way.
+        if property == "<computed>" && !bytes_receiver && self.infer_expr_type_inner(&receiver)?.is_bytes() {
+            receiver = self.coerce_to_declared(&HirType::Json, receiver)?;
+        }
         if let HirType::NonArrowReceiver(inner) = self.infer_expr_type(&receiver)? {
             receiver = HirExpr::NonArrowThis {
                 payload: Box::new(receiver),
