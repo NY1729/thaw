@@ -24,7 +24,24 @@ impl<'a> FnLowerer<'a> {
         };
         let property = match first_type {
             Some(HirType::F64) if args.len() == 1 => "alloc",
-            Some(HirType::F64) => return Err("`Buffer(number, ...)` takes only a size".into()),
+            // `new Buffer(42, 'utf8')`: Node reads the first argument as the string to encode and rejects the number.
+            Some(HirType::F64) => {
+                let number = self.lower_expr(&first.expr)?;
+                let text = |value: &str| HirExpr::Lit(HirLit::Str(value.to_string()));
+                let thrown = Self::bytes_error_throw(
+                    "TypeError",
+                    vec![
+                        text("The \"string\" argument must be of type string. Received type number ("),
+                        HirExpr::Call(Box::new(HirExpr::Var("__thaw_number_to_string".into())), vec![number]),
+                        text(")"),
+                    ],
+                    "ERR_INVALID_ARG_TYPE",
+                );
+                // (a `Buffer`-typed throw: the unreachable fallback is an empty buffer)
+                let HirExpr::ThrowValue(message, _) = thrown else { unreachable!("bytes_error_throw builds a ThrowValue") };
+                let empty = HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_alloc".into())), vec![HirExpr::Lit(HirLit::F64(0.0))]);
+                return Ok(HirExpr::ThrowValue(message, Box::new(empty)));
+            }
             Some(_) => "from",
             None => return Err("`Buffer(...)` needs a first argument of known static type".into()),
         };
@@ -1367,10 +1384,6 @@ impl<'a> FnLowerer<'a> {
                 match name {
                     "isEncoding" => (
                         "(e: any): boolean => ['utf8','utf-8','hex','base64','base64url','ascii','latin1','binary','ucs2','ucs-2','utf16le','utf-16le'].includes(String(e).toLowerCase())".to_string(),
-                        false,
-                    ),
-                    "compare" => (
-                        "(a: Buffer, b: Buffer): number => { const n = Math.min(a.length, b.length); for (let i = 0; i < n; i++) { if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1; } return a.length < b.length ? -1 : a.length > b.length ? 1 : 0; }".to_string(),
                         false,
                     ),
                     _ => return Ok(None),

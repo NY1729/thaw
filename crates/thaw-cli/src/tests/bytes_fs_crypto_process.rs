@@ -1435,3 +1435,25 @@ function main(): void {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "-1 1 0 -1 0\n0 -1 1 -1 -1\n-1 1 -1 0\nERR_OUT_OF_RANGE The value of \"targetStart\" is out of range. It must be >= 0 && <= 9007199254740991. Received -1\nERR_OUT_OF_RANGE The value of \"targetEnd\" is out of range. It must be >= 0 && <= 3. Received 4\nERR_OUT_OF_RANGE The value of \"sourceEnd\" is out of range. It must be >= 0 && <= 4. Received 9\nERR_OUT_OF_RANGE The value of \"targetStart\" is out of range. It must be an integer. Received 1.5\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn legacy_buffer_number_and_static_compare_errors_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-buffer_legacy_compare_errors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  try { new Buffer(42, "utf8"); } catch (e) { console.log((e as { code?: string }).code, (e as Error).name, (e as Error).message); }
+  try { Buffer.compare(Buffer.alloc(1), "abc" as unknown as Buffer); } catch (e) { console.log((e as { code?: string }).code, (e as Error).message); }
+  try { Buffer.compare("abc" as unknown as Buffer, Buffer.alloc(1)); } catch (e) { console.log((e as { code?: string }).code, (e as Error).message); }
+  console.log(Buffer.compare(Buffer.from("a"), Buffer.from("b")), Buffer.compare(Buffer.alloc(0), Buffer.alloc(1)));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program (its DEP0005 warning goes to stderr).
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "ERR_INVALID_ARG_TYPE TypeError The \"string\" argument must be of type string. Received type number (42)\nERR_INVALID_ARG_TYPE The \"buf2\" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')\nERR_INVALID_ARG_TYPE The \"buf1\" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')\n-1 -1\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
