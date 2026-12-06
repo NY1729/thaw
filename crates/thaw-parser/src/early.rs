@@ -624,7 +624,8 @@ impl Visit for Early<'_> {
 
     fn visit_named_export(&mut self, n: &NamedExport) {
         // `export { a }` ends its statement: another token on the same line (not `;`, a comment or `}`) has no ASI
-        if n.src.is_none() {
+        // (the node's span already includes a terminating `;` when there is one)
+        if n.src.is_none() && !self.text(n.span.lo, n.span.hi).trim_end().ends_with(';') {
             let from = n.span.hi.0.saturating_sub(self.base) as usize;
             if let Some(rest) = self.src.get(from..) {
                 let line = rest
@@ -1527,6 +1528,11 @@ mod export_asi_tests {
         assert!(crate::parse_javascript_module_located("var a = 1; export { a } null;").is_err());
         for ok in [
             "var a = 1; export { a };",
+            "var a = 1; export { a }; export { a as b };",
+            "var a = 1;export{a as b};export default a",
+            "var a = 1; export { a as default }",
+            "var a = 1; export { a }",
+            "export {} from 'm'; export * as ns from 'm'; export { x as default } from 'm'",
             "var a = 1; export { a }\nnull;",
             "var a = 1; export { a } // c",
             "export {}",
