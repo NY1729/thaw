@@ -23,6 +23,12 @@ enum Policy {
 /// Every thaw-js extern that takes a handle-like parameter, with its policy for 0.
 const TABLE: &[(&str, Policy)] = &[
     ("thaw_tjs_call_handle_graph_result", Policy::Lenient),
+    ("thaw_tjs_handle_is_number", Policy::Lenient),
+    ("thaw_tjs_typed_element_is_number", Policy::Lenient),
+    ("thaw_tjs_typed_element_number", Policy::Lenient),
+    ("thaw_tjs_typed_element_set_number", Policy::Lenient),
+    ("thaw_tjs_typed_length", Policy::Lenient),
+    ("thaw_tjs_handle_number_value", Policy::Lenient),
     (
         "thaw_tjs_call_handle_handle_graph_args_result",
         Policy::Lenient,

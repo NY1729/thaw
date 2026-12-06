@@ -5730,6 +5730,96 @@ pub(crate) fn console_custom_text(it: &mut Interp, v: &Value) -> R<Option<String
     })
 }
 
+/// The numeric element `index` of the typed array behind `handle`: `Some` only for an in-range element of a
+/// non-BigInt typed array (every other value takes the generic property path).
+fn typed_element(handle: u64, index: f64) -> Option<f64> {
+    if index.is_nan() || index < 0.0 || index.fract() != 0.0 || index > 4294967295.0 {
+        return None;
+    }
+    on_handle(handle, |_, _, v| {
+        Ok(match &v {
+            Value::Object(o) => match &*o.kind.borrow() {
+                Kind::Typed(t) => t.get(index as usize),
+                _ => None,
+            },
+            _ => None,
+        })
+    })
+    .ok()
+    .flatten()
+}
+
+/// 1 when `handle` is a typed array whose element `index` is a number (`get`), see [`typed_element`].
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_element_is_number(handle: u64, index: f64) -> f64 {
+    f64::from(u8::from(typed_element(handle, index).is_some()))
+}
+
+/// The numeric element `index` of the typed array behind `handle` (NaN when `thaw_tjs_typed_element_is_number` is 0).
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_element_number(handle: u64, index: f64) -> f64 {
+    typed_element(handle, index).unwrap_or(f64::NAN)
+}
+
+/// `typed[index] = value` for an in-range element of a mutable non-BigInt typed array: 1 when stored, 0 when the
+/// generic property write must run (anything else, including an out-of-range index).
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_element_set_number(handle: u64, index: f64, value: f64) -> f64 {
+    if typed_element(handle, index).is_none() {
+        return 0.0;
+    }
+    on_handle(handle, |_, _, v| {
+        Ok(match &v {
+            Value::Object(o) => match &*o.kind.borrow() {
+                Kind::Typed(t) if !crate::typed::is_immutable(&t.data) => {
+                    t.set(index as usize, value);
+                    1.0
+                }
+                _ => 0.0,
+            },
+            _ => 0.0,
+        })
+    })
+    .unwrap_or(0.0)
+}
+
+/// The length of the typed array behind `handle`, or -1 for any other value.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_typed_length(handle: u64) -> f64 {
+    on_handle(handle, |_, _, v| {
+        Ok(match &v {
+            Value::Object(o) => match &*o.kind.borrow() {
+                Kind::Typed(t) => t.cur_len() as f64,
+                _ => -1.0,
+            },
+            _ => -1.0,
+        })
+    })
+    .unwrap_or(-1.0)
+}
+
+/// 1 when the value behind `handle` is a primitive number (so `+value` is the value itself), else 0.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_handle_is_number(handle: u64) -> f64 {
+    on_handle(handle, |_, _, v| {
+        Ok(f64::from(u8::from(matches!(v, Value::Number(_)))))
+    })
+    .unwrap_or(0.0)
+}
+
+/// The primitive number behind `handle` (NaN for any other value; check `thaw_tjs_handle_is_number` first).
+#[no_mangle]
+pub extern "C" fn thaw_tjs_handle_number_value(handle: u64) -> f64 {
+    on_handle(handle, |_, _, v| {
+        Ok(if let Value::Number(n) = v {
+            n
+        } else {
+            f64::NAN
+        })
+    })
+    .unwrap_or(f64::NAN)
+}
+
 /// `String(value)` of the value behind `handle`.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_handle_to_string(handle: u64) -> *const c_char {
