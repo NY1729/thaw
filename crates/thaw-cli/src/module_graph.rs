@@ -1527,18 +1527,30 @@ impl VisitMut for RenameReferences<'_> {
 
     fn visit_mut_for_in_stmt(&mut self, statement: &mut thaw_parser::ast::ForInStmt) {
         let saved = self.shadowed.clone();
-        statement
-            .left
-            .visit_with(&mut PatternBindingCollector(&mut self.shadowed));
+        // `for (x of xs)` assigns to an existing binding: only a declaration head shadows a name.
+        if !matches!(statement.left, thaw_parser::ast::ForHead::Pat(_)) {
+            statement
+                .left
+                .visit_with(&mut PatternBindingCollector(&mut self.shadowed));
+        }
+        if let thaw_parser::ast::ForHead::Pat(pattern) = &mut statement.left {
+            self.rename_assignment_pattern(pattern);
+        }
         statement.visit_mut_children_with(self);
         self.shadowed = saved;
     }
 
     fn visit_mut_for_of_stmt(&mut self, statement: &mut thaw_parser::ast::ForOfStmt) {
         let saved = self.shadowed.clone();
-        statement
-            .left
-            .visit_with(&mut PatternBindingCollector(&mut self.shadowed));
+        // `for (x of xs)` assigns to an existing binding: only a declaration head shadows a name.
+        if !matches!(statement.left, thaw_parser::ast::ForHead::Pat(_)) {
+            statement
+                .left
+                .visit_with(&mut PatternBindingCollector(&mut self.shadowed));
+        }
+        if let thaw_parser::ast::ForHead::Pat(pattern) = &mut statement.left {
+            self.rename_assignment_pattern(pattern);
+        }
         statement.visit_mut_children_with(self);
         self.shadowed = saved;
     }
