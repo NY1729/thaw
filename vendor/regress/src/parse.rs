@@ -430,6 +430,9 @@ where
     /// See <https://github.com/tc39/proposal-duplicate-named-capturing-groups>
     named_group_indices: HashMap<CaptureGroupName, Vec<u32>>,
 
+    /// thaw: set while a group name is parsed (a surrogate pair escape there is one code point, whatever the flags).
+    in_group_name: bool,
+
     /// Whether a lookbehind was encountered.
     has_lookbehind: bool,
 }
@@ -1780,7 +1783,9 @@ where
             }
             match u16::from_str_radix(&s, 16) {
                 Ok(u) => {
-                    if (0xD800..=0xDBFF).contains(&u) && !(self.flags.unicode || self.flags.unicode_sets) {
+                    if (0xD800..=0xDBFF).contains(&u)
+                        && !(self.flags.unicode || self.flags.unicode_sets || self.in_group_name)
+                    {
                         // thaw: without u/v a surrogate pair escape is two units, matched as two stored halves
                         return Some(stored_unit(u));
                     }
@@ -1828,6 +1833,13 @@ where
     }
 
     fn try_consume_named_capture_group_name(&mut self) -> Option<String> {
+        self.in_group_name = true;
+        let r = self.consume_named_capture_group_name_inner();
+        self.in_group_name = false;
+        r
+    }
+
+    fn consume_named_capture_group_name_inner(&mut self) -> Option<String> {
         if !self.try_consume('<') {
             return None;
         }
@@ -2087,6 +2099,7 @@ where
         group_count: 0,
         named_group_indices: HashMap::new(),
         group_count_max: 0,
+        in_group_name: false,
         has_lookbehind: false,
     };
     p.try_parse()
