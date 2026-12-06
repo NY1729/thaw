@@ -1451,3 +1451,14 @@ fn the_js_half_loads_on_first_read_by_every_path_and_only_once() {
         "string"
     );
 }
+
+#[test]
+fn the_scanners_method_census_sees_the_lazy_modules_methods() {
+    // `pg` calls createHash/createHmac/pbkdf2Sync/update: the scan flags a method call the engine does not know
+    let mut it = Interp::new();
+    it.force_node_crypto();
+    let known = it.known_method_names();
+    for m in ["createHash", "createHmac", "pbkdf2Sync", "update", "digest"] {
+        assert!(known.iter().any(|k| k == m), "{m} missing from the census");
+    }
+}

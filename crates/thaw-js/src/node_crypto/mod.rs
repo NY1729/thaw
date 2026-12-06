@@ -338,6 +338,15 @@ pub(crate) fn install(interp: &mut Interp) {
         .unwrap_or_else(|_| panic!("node:crypto lazy hook must evaluate"));
 }
 
+impl Interp {
+    /// Runs the lazy JS half now. The scanner's method-name census (`known_method_names`) reads the realm's global
+    /// values directly, which sees none of the module's methods while the globals are still accessors.
+    pub(crate) fn force_node_crypto(&mut self) {
+        self.run_builtin("globalThis.__thaw_crypto_module;")
+            .unwrap_or_else(|_| panic!("node:crypto prelude must evaluate"));
+    }
+}
+
 /// The hidden globals `web/node_crypto.js` defines (builtin-module JS and `host.rs` read them).
 const LAZY_HOOK: &str = "(function () {
   ['__thaw_crypto_module', '__thaw_Hash', '__thaw_Hmac', '__thaw_Cipheriv'].forEach(function (n) {
