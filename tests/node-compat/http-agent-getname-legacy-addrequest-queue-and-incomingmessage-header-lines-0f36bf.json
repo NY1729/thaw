@@ -1,0 +1,5 @@
+{
+  "name": "http Agent getName, legacy addRequest queue and IncomingMessage header lines",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nfunction main(): void {\n  const agent: any = new http.Agent();\n  console.log(agent.getName({ host: 'localhost', port: 80, localAddress: '192.168.1.1' }));\n  console.log(agent.getName({ host: 'localhost', port: 80, family: 6 }));\n  console.log(agent.getName({}));\n  const stub: any = { getHeader: (): void => {} };\n  const queued: any = new http.Agent();\n  queued.maxSockets = 0;\n  queued.addRequest(stub, 'localhost', 8080, '127.0.0.1');\n  console.log(Object.keys(queued.requests).join('|'));\n  const im: any = new (http as any).IncomingMessage(null);\n  const dest: any = {};\n  for (const [k, v] of [['Content-Type', 'a'], ['content-type', 'b'], ['X-Foo', '1'], ['x-foo', '2'], ['Set-Cookie', 'p'], ['set-cookie', 'q'], ['Cookie', 'c1'], ['cookie', 'c2']]) im._addHeaderLine(k, v, dest);\n  console.log(JSON.stringify(dest));\n}"
+}

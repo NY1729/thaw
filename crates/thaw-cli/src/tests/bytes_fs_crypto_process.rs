@@ -1177,3 +1177,73 @@ fn structured_clone_copies_thawjs_typed_arrays_and_from_takes_iterables() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "3 99 3 true Float64Array(3) [ 99, 1, 2 ]\nBigInt64Array(2) [ 0n, -5n ] -5n\nFloat64Array(3) [ 1, 2, 3 ] Int8Array(3) [ 1, 2, 3 ]\nUint16Array(2) [ 8, 10 ]\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn patched_node_fs_member_reads_see_the_current_function_but_direct_calls_stay_live() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-patched_fs_member_reads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import fs from "fs";
+let opens = 0;
+const orig = fs.openSync; // alias
+fs._closeSync = fs.closeSync; // assignment right-hand side
+function keep(f: any): any { return f; }
+const viaArgument = keep(fs.fstatSync); // argument
+function patchedOpen(): number {
+  opens++;
+  return orig.apply(fs, arguments);
+}
+function patchedClose(fd: number): void {
+  opens--;
+  fs._closeSync(fd);
+}
+fs.openSync = patchedOpen;
+fs.closeSync = patchedClose;
+function main(): void {
+  console.log(orig === fs.openSync, typeof viaArgument);
+  const fd = fs.openSync("/etc/hostname", "r");
+  console.log(opens, typeof fd);
+  fs.closeSync(fd);
+  console.log(opens);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "false function\n1 number\n0\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn http_server_called_without_new_is_create_server_and_sees_client_aborts() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-http_server_without_new-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import http from "http";
+function main(): void {
+  const server: any = http.Server((req: any, res: any) => {
+    res.writeHead(200);
+    res.write("working");
+    req.on("aborted", () => { console.log("server aborted"); server.close(); });
+  });
+  server.listen(0, () => {
+    const request: any = http.get({ port: server.address().port }, (res: any) => {
+      res.resume();
+      console.log("client response");
+      request.abort();
+    });
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "client response\nserver aborted\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

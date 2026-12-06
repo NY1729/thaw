@@ -1,0 +1,5 @@
+{
+  "name": "rest parameters of object methods stay packed when a module function is passed as a value",
+  "expect": "matched",
+  "source": "import assert from 'node:assert';\nimport * as fs from 'node:fs';\nconst o: any = {\n  f(...p: string[]): string { return typeof p + ':' + p.length; },\n  g: (...p: string[]): string => typeof p + ':' + p.length,\n};\nfunction never(): void { fs.rmdir(o.f('a', 'b'), assert.ifError); }\nfunction main(): void {\n  console.log(o.f('a', 'b'), o.g('a', 'b', 'c'));\n}"
+}

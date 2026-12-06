@@ -864,7 +864,7 @@ fn internal_http_and_tls_modules_share_public_implementations() {
     let empty_node_modules = temp_registry("builtin_internal_http_tls_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 15);
+    assert_eq!(file_count, 16);
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -885,7 +885,7 @@ fn http2_h2c_sessions_exchange_real_frames_over_tcp() {
     let empty_node_modules = temp_registry("builtin_http2_h2c_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -986,7 +986,7 @@ module.exports = function () {
     let empty_node_modules = temp_registry("builtin_http2_zero_window_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, "[0,false,1,0,0,0,1,97,0,false,1,1,0,0,2,98,0]");
     let _ = fs::remove_dir_all(&dir);
@@ -1023,7 +1023,7 @@ module.exports = function () {
     let empty_node_modules = temp_registry("builtin_http2_local_window_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[65535,0,0,true,2,2,"ab",2,2]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -1041,7 +1041,7 @@ fn http2_flow_control_resumes_large_bidirectional_bodies() {
     let empty_node_modules = temp_registry("builtin_http2_flow_control_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[false,true,201,"100000",120000,122,122]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -1059,7 +1059,7 @@ fn http2_hpack_reuses_dynamic_entries_across_streams() {
     let empty_node_modules = temp_registry("builtin_http2_hpack_dynamic_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -1102,7 +1102,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_hpack_zero_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[[true,0,0,true],[false,1,1,true],[false,1,1,true],"HPACK table size exceeds SETTINGS limit",["200",0],["200",1],["200",1]]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -1159,7 +1159,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_hpack_wire_size_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[[[4,1,1],["2082","82"],0],[[4,4,1,1],["203f6182","82"],0],[[4,4,1,1],["2082","82"],0],[[4,4,4,1,1],["3f213f6182","82"],0],[[4,1,1],["203f6182","82"],0],[[4,""],[1,"2088"],[1,"88"]],[4,1],[4],[[4,0,1],true,true]]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -1247,7 +1247,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_hpack_wire_reentry_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[[true,0,0,1],["2082",null],[true,"ERR_HTTP2_ERROR",[4]],[true,"ERR_HTTP2_ERROR",[1]],[false,1,3,[1,3],true,1],[false,[3,1],true,"88be",null,1],["Response has already been initiated",1,204,0],[1,3,[[1,4],[3,5]],1,true],["Response has already been initiated",[[1,4]],1,204,false],[false,false,null,1,[[4,1],[1,4]]],[false,true,null,0,[[4,1],[1,0]]]]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -1441,7 +1441,7 @@ fn http2_tls_sessions_negotiate_h2_with_alpn() {
     let empty_node_modules = temp_registry("builtin_http2_tls_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[true,true,"h2","h2",200,"encrypted"]"#);
     peer.join().unwrap();
@@ -1577,7 +1577,7 @@ fn http2_secure_server_accepts_an_alpn_h2_peer() {
     let empty_node_modules = temp_registry("builtin_http2_secure_server_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[true,[true,"h2","h2",false,"TLS client authentication was not requested"],"https"]"#);
     let (alpn, body) = peer.join().unwrap();
@@ -2061,7 +2061,7 @@ fn http2_failed_host_write_does_not_complete_queued_data() {
     let empty_node_modules = temp_registry("builtin_http2_failed_write_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -2107,7 +2107,7 @@ module.exports = function () {
     let empty_node_modules = temp_registry("builtin_http2_failed_write_reentry_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -2155,7 +2155,7 @@ module.exports = function () {
     let empty_node_modules = temp_registry("builtin_http2_failed_controls_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -2213,7 +2213,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_failed_ack_parse_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[[true,0,10,["error","close"]],[true,0,["connect","close"]],[true,0,["stream"]]]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -2246,7 +2246,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_ping_remove_throw_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[true,1,false,1,1]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -2288,7 +2288,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_pending_ack_destroy_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[[true,0,0,0,false],[2,0,0,0,0],["error","close","settings-failed","ping-failed"]]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -2347,7 +2347,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_ack_fifo_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[[["settings:3","reentry:4","ping1:12345678","ping2:12345678"],[[2,0],[1,0],[1,1],[0,2],[2,2],[1,3],[0,4]],[4,4,4,4,6,6,6,4],0,1,true,["settings:true","ping:abcdefgh"],0,[4,4],[7],0],["settings:3","reentry:4","ping1:12345678","ping2:12345678","failed:true:true"],0]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -2405,7 +2405,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_finish_throw_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, r#"[[[true,true,false,0],["finish","close","callback:ok"]],[[true,true,false,0],["finish","close","callback:ok"]],[true,true,false,["finish","close"]],[true,true,false,["finish","close"]]]"#);
     let _ = fs::remove_dir_all(&dir);
@@ -2441,7 +2441,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_rst_error_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -2491,7 +2491,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_protocol_boundaries_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, "[[1,3],[3,\"opaque\",3],[[false,false,7],true,1],[[true,65535],[true,0]],false]");
     let _ = fs::remove_dir_all(&dir);
@@ -2653,7 +2653,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_http2_goaway_boundaries_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 5);
+    assert_eq!(file_count, 6);
     let result = run_js(&bundle);
     assert_eq!(result, "true");
     let _ = fs::remove_dir_all(&dir);
