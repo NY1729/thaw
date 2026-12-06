@@ -379,3 +379,42 @@ fn thaw_js_bundles_are_loaded_by_load_thaw_js() {
     assert!(init.contains("loadThawJs(\"ms\", \"module.exports = function ms() {};\")"), "{init}");
     assert!(!init.contains("loadScript("), "{init}");
 }
+
+#[test]
+fn gated_natives_leaves_out_groups_a_pure_bundle_cannot_reach() {
+    let pure = "module.exports = function ms(v) { return require('./util')(v) * 2; };";
+    assert!(gated_natives(pure).is_empty(), "{:?}", gated_natives(pure));
+    // `magnet`/`internet` are not the `net` module
+    assert!(gated_natives("var magnet = 1, internet = 2;").is_empty());
+    assert_eq!(gated_natives("const c = require('node:crypto');"), ["needs-crypto"]);
+    assert_eq!(gated_natives("require(\"zlib\").gzipSync(x)"), ["needs-zlib"]);
+}
+
+#[test]
+fn gated_natives_keeps_every_group_for_anything_that_reaches_the_network_or_unseen_code() {
+    let all = ["needs-zlib", "needs-tls", "needs-crypto"];
+    // network: content decoding (zlib) and `https` (tls); crypto stays out
+    assert_eq!(gated_natives("await fetch(url)"), ["needs-zlib", "needs-tls"]);
+    assert_eq!(gated_natives("require('http').get(u)"), ["needs-zlib", "needs-tls"]);
+    assert_eq!(gated_natives("new WebSocket(u)"), ["needs-zlib", "needs-tls"]);
+    // code the scan cannot read
+    for unseen in [
+        "require(name)",
+        "require( ('z' + 'lib') )",
+        "await import(spec)",
+        "eval(code)",
+        "new Function('return 1')",
+        "module.require(x)",
+        "new Worker('w.js')",
+        "require('child_process').spawn(x)",
+        "process.binding('zlib2')",
+        "loadScript(path)",
+    ] {
+        assert_eq!(gated_natives(unseen), all, "{unseen}");
+    }
+    // a literal specifier is visible
+    assert!(gated_natives("import('./a.js'); require(\"./b\")").is_empty());
+    // the markers travel with the runtime-feature scan
+    assert!(required_runtime_features("fetch(u)").contains("needs-tls"));
+    assert!(!required_runtime_features("1 + 1").contains("needs-tls"));
+}

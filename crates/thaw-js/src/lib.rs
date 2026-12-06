@@ -68,6 +68,7 @@ mod gc_registry;
 mod generators;
 mod heap_limit;
 mod heapsnap;
+mod hexcodec;
 mod hints;
 pub mod host;
 #[cfg(feature = "intl")]
@@ -82,6 +83,10 @@ mod napi_props;
 mod napi_symbols;
 mod napi_weak;
 mod net;
+#[cfg(feature = "node-crypto")]
+mod node_crypto;
+#[cfg(not(feature = "node-crypto"))]
+#[path = "node_crypto_off.rs"]
 mod node_crypto;
 mod numfmt;
 mod private_names;
@@ -99,6 +104,10 @@ mod symbol_table;
 mod sys;
 mod sysio;
 mod temporal;
+#[cfg(feature = "tls")]
+mod tls;
+#[cfg(not(feature = "tls"))]
+#[path = "tls_off.rs"]
 mod tls;
 mod typed;
 mod weak;
@@ -155,6 +164,10 @@ mod web_worker_threads;
 #[path = "web/worker_wire.rs"]
 mod web_worker_wire;
 mod worker;
+#[cfg(feature = "zlib")]
+mod zlib;
+#[cfg(not(feature = "zlib"))]
+#[path = "zlib_off.rs"]
 mod zlib;
 
 /// Feature names (as reported by [`scan`] and [`Ctl::Unsupported`]) the evaluator runs.

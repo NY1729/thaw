@@ -17,24 +17,7 @@ use crate::*;
 #[cfg(feature = "zstd")]
 mod zstd;
 
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
-}
-
-pub(crate) fn hex_decode(s: &str) -> Vec<u8> {
-    s.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .filter_map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
-        .collect()
-}
+pub(crate) use crate::hexcodec::{hex_decode, hex_encode};
 
 /// Options accepted by the zlib built-in (`level`, `dictionary`, `maxOutputLength`), decoded from the JSON the JS side passes.
 #[derive(Default, Clone)]
