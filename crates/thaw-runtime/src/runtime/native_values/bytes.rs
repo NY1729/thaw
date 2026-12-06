@@ -312,7 +312,7 @@ unsafe fn alloc_shared_record(id: u64) -> *mut u8 {
             data,
             len,
             js: id,
-            flags: STORE_TRACKED | STORE_SHARED,
+            flags: STORE_TRACKED | STORE_SHARED | STORE_SAB,
             ab_view: view,
             views: view,
             max: 0,
@@ -2209,10 +2209,6 @@ fn f16_bits_to_f64(bits: u16) -> f64 {
 /// `new ArrayBuffer(len, { maxByteLength })`: a zero-filled resizable `ArrayBuffer` whose `max` bytes are reserved
 /// inline. Null (the caller throws a RangeError) when `len > max` or `max` is beyond the inline limit.
 pub extern "C" fn thaw_arraybuffer_alloc_resizable(len: f64, max: f64) -> *mut u8 {
-    if max == -1.0 {
-        // The compiler's marker for `new SharedArrayBuffer(len)`.
-        return thaw_sab_alloc(len);
-    }
     let (len, max) = (if len.is_finite() && len > 0.0 { len as usize } else { 0 }, if max.is_finite() && max > 0.0 { max as usize } else { 0 });
     if len > max || max > MAX_RESIZABLE_BYTES {
         return std::ptr::null_mut();
@@ -2223,7 +2219,8 @@ pub extern "C" fn thaw_arraybuffer_alloc_resizable(len: f64, max: f64) -> *mut u
 #[no_mangle]
 /// `new SharedArrayBuffer(len[, { maxByteLength }])` (`max` NaN: fixed length, not growable). Null on an invalid length.
 pub extern "C" fn thaw_sab_alloc_local(len: f64, max: f64) -> *mut u8 {
-    let output = if max.is_nan() { thaw_arraybuffer_alloc(len) } else { thaw_arraybuffer_alloc_resizable(len, max) };
+    // A fixed-length buffer lives in a refcounted block other threads can share; a growable one stays thread-local.
+    let output = if max.is_nan() { thaw_sab_alloc(len) } else { thaw_arraybuffer_alloc_resizable(len, max) };
     if let Some(view) = unsafe { coerce_view(output).as_ref() } {
         unsafe { (*view.store).flags |= STORE_SAB };
     }
