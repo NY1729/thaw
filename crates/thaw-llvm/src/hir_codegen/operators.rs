@@ -256,6 +256,7 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "__thaw_json_clone"
                         | "__thaw_json_from_bytes"
                         | "__thaw_json_from_typed"
+                        | "__thaw_json_worker_decode"
                         | "__thaw_json_get_mut"
                         | "__thaw_json_index_get_mut"
                         | "__thaw_json_get_prototype"

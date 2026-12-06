@@ -1,4 +1,46 @@
 impl<'ctx> HirCompiler<'ctx> {
+    /// `thaw_worker_stop != 0`: this worker thread was asked to stop (`process.exit`, `terminate`, a memory limit).
+    fn worker_stop_requested(&self) -> Result<IntValue<'ctx>, String> {
+        let flag = self.module.get_global(WORKER_STOP_SYMBOL).ok_or("missing worker stop flag")?;
+        let byte = self
+            .builder
+            .build_load(self.context.i8_type(), flag.as_pointer_value(), "worker_stop_byte")
+            .map_err(|e| e.to_string())?
+            .into_int_value();
+        self.builder
+            .build_int_compare(IntPredicate::NE, byte, self.context.i8_type().const_zero(), "worker_stop_requested")
+            .map_err(|e| e.to_string())
+    }
+
+    /// A loop back-edge in a program that interrupts worker code: when the stop byte is raised, throw the stop sentinel
+    /// (no `catch` handles it, see `emit_stop_check_before_catch`) so the worker's stack unwinds to its entry.
+    fn emit_worker_stop_poll(&mut self) -> Result<(), String> {
+        let function = self.current_function();
+        let stop_bb = self.context.append_basic_block(function, "worker_stop");
+        let go_bb = self.context.append_basic_block(function, "worker_go");
+        let stopping = self.worker_stop_requested()?;
+        self.builder.build_conditional_branch(stopping, stop_bb, go_bb).map_err(|e| e.to_string())?;
+        self.builder.position_at_end(stop_bb);
+        let sentinel = self
+            .builder
+            .build_global_string_ptr("worker stopped", "worker_stop_sentinel")
+            .map_err(|e| e.to_string())?;
+        self.builder
+            .build_store(self.pending_exception().as_pointer_value(), sentinel.as_pointer_value())
+            .map_err(|e| e.to_string())?;
+        self.branch_on_pending_exception()?;
+        // Unreachable continuation of the propagate branch: the stop path always leaves.
+        self.builder.build_unconditional_branch(go_bb).map_err(|e| e.to_string())?;
+        self.builder.position_at_end(go_bb);
+        Ok(())
+    }
+
+    /// First thing in a `catch` entry: a stopped worker's exception is not catchable, it propagates outwards.
+    fn emit_stop_check_before_catch(&mut self) -> Result<(), String> {
+        let stopping = self.worker_stop_requested()?;
+        self.branch_on_exception_condition(Some(stopping))
+    }
+
     /// Emits a `thaw_arena_poll()` call at the top of a loop header. Whether it survives is decided
     /// once the call graph is known (`prune_arena_polls`).
     fn emit_arena_poll(&mut self) -> Result<usize, String> {
