@@ -140,6 +140,8 @@ const STORE_DETACHED: u64 = 1;
 const STORE_TRACKED: u64 = 2;
 /// A resizable `ArrayBuffer` (`ByteStore::max` is its `maxByteLength`, possibly 0).
 const STORE_RESIZABLE: u64 = 4;
+/// A single-thread `SharedArrayBuffer` store: it grows but never shrinks or detaches; `console_info` field 8 answers 1 for it.
+const STORE_SAB: u64 = 32;
 /// A view without an explicit length over a resizable store follows the store's length (`new Uint8Array(rab)`).
 const BYTE_VIEW_TRACKING: u64 = 16;
 /// A fixed-length view that a shrunk resizable store no longer covers: it reads length 0 until the store grows back.
@@ -180,6 +182,17 @@ unsafe fn register_view(view: *mut ByteView) {
 
 const BYTE_VIEW_MAGIC: u64 = 0x7FF8_5EED_B17E_B100;
 const BYTE_VIEW_FLAG_MASK: u64 = 0xFF;
+/// Bits 6-7 of a typed array view's tag hold log2 of its element width (a view's `len` counts elements, so a
+/// resize needs the width to recompute it).
+const BYTE_VIEW_WIDTH_SHIFT: u32 = 6;
+
+fn view_width(view: &ByteView) -> usize {
+    1 << ((view.tag >> BYTE_VIEW_WIDTH_SHIFT) & 3)
+}
+
+fn width_tag(width: usize) -> u64 {
+    u64::from(width.trailing_zeros() & 3) << BYTE_VIEW_WIDTH_SHIFT
+}
 /// A `Buffer` (as opposed to a plain `Uint8Array`): `slice` shares.
 const BYTE_VIEW_BUFFER: u64 = 1;
 /// The whole backing store as an `ArrayBuffer` (`buf.buffer`): `slice` copies and
@@ -894,6 +907,12 @@ pub unsafe extern "C" fn thaw_bytes_slice_copy(buffer: *const u8, start: f64, en
     if let Some(target) = unsafe { view_bytes_mut(output) } {
         target.copy_from_slice(&bytes[start..end]);
     }
+    // `sab.slice()` is a `SharedArrayBuffer` again.
+    if unsafe { coerce_view(buffer).as_ref() }.is_some_and(|view| flags & BYTE_VIEW_ARRAY_BUFFER != 0 && unsafe { (*view.store).flags } & STORE_SAB != 0) {
+        if let Some(view) = unsafe { coerce_view(output).as_ref() } {
+            unsafe { (*view.store).flags |= STORE_SAB };
+        }
+    }
     output
 }
 
@@ -1326,7 +1345,13 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
     kind: u8,
     js: u64,
 ) -> *mut u8 {
-    if offset.checked_add(len).is_none_or(|end| end > store_len) {
+    // Kinds from 16 are typed arrays (`16 + TypedKind`): `len` counts elements, `offset` is in bytes.
+    let typed = if kind >= 16 { typed_width(f64::from(kind - 16)) } else { None };
+    if kind >= 16 && typed.is_none() {
+        return std::ptr::null_mut();
+    }
+    let byte_len = len.checked_mul(typed.unwrap_or(1));
+    if byte_len.and_then(|bytes| offset.checked_add(bytes)).is_none_or(|end| end > store_len) {
         return std::ptr::null_mut();
     }
     let header = std::mem::size_of::<ByteView>() + std::mem::size_of::<ByteStore>();
@@ -1338,6 +1363,7 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
         0 => (BYTE_VIEW_BUFFER, len, offset),
         1 => (BYTE_VIEW_ARRAY_BUFFER, store_len, 0),
         2 => (BYTE_VIEW_DATAVIEW, len, offset),
+        16.. => (typed.map_or(0, width_tag), len, offset),
         _ => (0, len, offset),
     };
     let view = block.cast::<ByteView>();
@@ -1369,9 +1395,9 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
 fn typed_width(kind: f64) -> Option<usize> {
     match kind as u8 {
         1 | 2 => Some(1),
-        3 | 4 => Some(2),
+        3 | 4 | 11 => Some(2),
         5..=7 => Some(4),
-        8 => Some(8),
+        8..=10 => Some(8),
         _ => None,
     }
 }
@@ -1391,6 +1417,7 @@ pub extern "C" fn thaw_typed_alloc(n: f64, kind: f64) -> *mut u8 {
     if let Some(view) = unsafe { block.cast::<ByteView>().as_mut() } {
         view.len = n;
         view.fixed_len = n;
+        view.tag |= width_tag(width);
     }
     block
 }
@@ -1418,9 +1445,11 @@ pub unsafe extern "C" fn thaw_typed_view(source: *const u8, byte_offset: f64, le
     let start = start - start % width;
     let available = (view.len - start) / width;
     let count = if length.is_nan() { available } else { (length.max(0.0) as usize).min(available) };
+    // No explicit length over a resizable buffer: the view follows the buffer's length.
+    let tracking = length.is_nan() && unsafe { (*view.store).flags } & STORE_RESIZABLE != 0;
     let created = unsafe { new_byte_view(source, start, count * width) };
     if let Some(made) = unsafe { created.cast::<ByteView>().as_mut() } {
-        made.tag = BYTE_VIEW_MAGIC;
+        made.tag = BYTE_VIEW_MAGIC | width_tag(width) | if tracking { BYTE_VIEW_TRACKING } else { 0 };
         made.len = count;
         made.fixed_len = count;
     }
@@ -1438,6 +1467,7 @@ unsafe fn typed_read(at: *const u8, kind: u8) -> f64 {
             5 => f64::from(at.cast::<i32>().read_unaligned()),
             6 => f64::from(at.cast::<u32>().read_unaligned()),
             7 => f64::from(at.cast::<f32>().read_unaligned()),
+            11 => f16_bits_to_f64(at.cast::<u16>().read_unaligned()),
             _ => at.cast::<f64>().read_unaligned(),
         }
     }
@@ -1454,6 +1484,7 @@ unsafe fn typed_write(at: *mut u8, kind: u8, value: f64) {
             3 => at.cast::<i16>().write_unaligned(wrapped as i16),
             4 => at.cast::<u16>().write_unaligned(wrapped as u16),
             7 => at.cast::<f32>().write_unaligned(value as f32),
+            11 => at.cast::<u16>().write_unaligned(f64_to_f16_bits(value)),
             8 => at.cast::<f64>().write_unaligned(value),
             _ => at.cast::<u32>().write_unaligned(wrapped),
         }
@@ -1493,6 +1524,144 @@ pub unsafe extern "C" fn thaw_typed_set(buffer: *mut u8, index: f64, value: f64,
     value
 }
 
+/// One `Atomics` operation at element `index` of an integer typed array, sequentially consistent. `op`: 0 load,
+/// 1 store (returns the stored integer), 2 add, 3 sub, 4 and, 5 or, 6 xor, 7 exchange, 8 compareExchange
+/// (`value` expected, `replacement` new); the others return the previous value.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record of an integer kind and `index` in range (the lowering checks both).
+#[no_mangle]
+pub unsafe extern "C" fn thaw_atomics(buffer: *const u8, op: f64, index: f64, value: f64, replacement: f64, kind: f64) -> f64 {
+    use std::sync::atomic::{AtomicI16, AtomicI32, AtomicI8, AtomicU16, AtomicU32, Ordering::SeqCst};
+    let (Some(view), Some(width)) = (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind)) else {
+        return f64::NAN;
+    };
+    if !(index >= 0.0 && index < view.len as f64) {
+        return f64::NAN;
+    }
+    let at = unsafe { view.base.add(index as usize * width) };
+    // ToIntegerOrInfinity then the element conversion: truncate, wrap modulo 2^64 (enough for every width).
+    // (Beyond 2^100 every double is a multiple of 2^48, so the low 32 bits are zero.)
+    let wrap = |v: f64| -> i64 { if v.is_finite() && v.abs() < 1.2676506002282294e30 { (v.trunc() as i128) as i64 } else { 0 } };
+    let (operand, replace) = (wrap(value), wrap(replacement));
+    let stored = if value.is_nan() { 0.0 } else { value.trunc() };
+    macro_rules! operate {
+        ($atomic:ty, $int:ty) => {{
+            let cell = unsafe { <$atomic>::from_ptr(at.cast::<$int>()) };
+            let (v, r) = (operand as $int, replace as $int);
+            let old = match op as u8 {
+                0 => cell.load(SeqCst),
+                1 => {
+                    cell.store(v, SeqCst);
+                    return stored;
+                }
+                2 => cell.fetch_add(v, SeqCst),
+                3 => cell.fetch_sub(v, SeqCst),
+                4 => cell.fetch_and(v, SeqCst),
+                5 => cell.fetch_or(v, SeqCst),
+                6 => cell.fetch_xor(v, SeqCst),
+                7 => cell.swap(v, SeqCst),
+                _ => match cell.compare_exchange(v, r, SeqCst, SeqCst) {
+                    Ok(old) | Err(old) => old,
+                },
+            };
+            f64::from(old)
+        }};
+    }
+    match kind as u8 {
+        1 => operate!(AtomicI8, i8),
+        3 => operate!(AtomicI16, i16),
+        4 => operate!(AtomicU16, u16),
+        5 => operate!(AtomicI32, i32),
+        _ => operate!(AtomicU32, u32),
+    }
+}
+
+/// `thaw_atomics` for `BigInt64Array` / `BigUint64Array`: operands and the result are bigint handles.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record of a BigInt kind and `index` in range (the lowering checks both).
+#[no_mangle]
+pub unsafe extern "C" fn thaw_atomics_big(buffer: *const u8, op: f64, index: f64, value: i64, replacement: i64, kind: f64) -> i64 {
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::SeqCst};
+    let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else {
+        return thaw_bigint_from_i64(0);
+    };
+    if !(index >= 0.0 && index < view.len as f64) {
+        return thaw_bigint_from_i64(0);
+    }
+    let at = unsafe { view.base.add(index as usize * 8) };
+    let (v, r) = (thaw_bigint_to_i64_wrapping(value), thaw_bigint_to_i64_wrapping(replacement));
+    macro_rules! operate {
+        ($atomic:ty, $int:ty, $wrap:expr) => {{
+            let cell = unsafe { <$atomic>::from_ptr(at.cast::<$int>()) };
+            let (v, r) = (v as $int, r as $int);
+            let old = match op as u8 {
+                0 => cell.load(SeqCst),
+                1 => {
+                    cell.store(v, SeqCst);
+                    return value;
+                }
+                2 => cell.fetch_add(v, SeqCst),
+                3 => cell.fetch_sub(v, SeqCst),
+                4 => cell.fetch_and(v, SeqCst),
+                5 => cell.fetch_or(v, SeqCst),
+                6 => cell.fetch_xor(v, SeqCst),
+                7 => cell.swap(v, SeqCst),
+                _ => match cell.compare_exchange(v, r, SeqCst, SeqCst) {
+                    Ok(old) | Err(old) => old,
+                },
+            };
+            $wrap(old)
+        }};
+    }
+    if kind as u8 == 10 {
+        operate!(AtomicU64, u64, thaw_bigint_from_u64)
+    } else {
+        operate!(AtomicI64, i64, thaw_bigint_from_i64)
+    }
+}
+
+#[no_mangle]
+/// `bigIntTyped[i]`: the element as a bigint handle (0n for an out-of-range index; the lowering checks bounds first).
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record of a BigInt kind.
+pub unsafe extern "C" fn thaw_typed_get_big(buffer: *const u8, index: f64, kind: f64) -> i64 {
+    let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else {
+        return thaw_bigint_from_i64(0);
+    };
+    if !(index >= 0.0 && index.fract() == 0.0 && index < view.len as f64) {
+        return thaw_bigint_from_i64(0);
+    }
+    let raw = unsafe { view.base.add(index as usize * 8).cast::<u64>().read_unaligned() };
+    if kind as u8 == 10 {
+        thaw_bigint_from_u64(raw)
+    } else {
+        thaw_bigint_from_i64(raw as i64)
+    }
+}
+
+#[no_mangle]
+/// `bigIntTyped[i] = v`: wraps modulo 2^64; an out-of-range index is ignored. Returns `v`.
+///
+/// # Safety
+///
+/// `buffer` must be a typed array record of a BigInt kind.
+pub unsafe extern "C" fn thaw_typed_set_big(buffer: *mut u8, index: f64, value: i64, _kind: f64) -> i64 {
+    let Some(view) = (unsafe { coerce_view(buffer).as_ref() }) else {
+        return value;
+    };
+    if index >= 0.0 && index.fract() == 0.0 && index < view.len as f64 {
+        let wrapped = thaw_bigint_to_i64_wrapping(value);
+        unsafe { view.base.add(index as usize * 8).cast::<i64>().write_unaligned(wrapped) };
+    }
+    value
+}
+
 #[no_mangle]
 /// Widens a typed array into a fresh `[len][f64 slot...]` array (a copy).
 ///
@@ -1509,8 +1678,16 @@ pub unsafe extern "C" fn thaw_typed_to_array(buffer: *const u8, kind: f64) -> *m
     }
     unsafe { output.cast::<u64>().write(view.len as u64) };
     for index in 0..view.len {
-        let value = unsafe { typed_read(view.base.add(index * width), kind as u8) };
-        unsafe { output.add(8 + index * 8).cast::<f64>().write_unaligned(value) };
+        let at = unsafe { view.base.add(index * width) };
+        if kind as u8 >= 9 && kind as u8 <= 10 {
+            // A BigInt element widens to a bigint handle in the 8-byte slot.
+            let raw = unsafe { at.cast::<u64>().read_unaligned() };
+            let handle = if kind as u8 == 10 { thaw_bigint_from_u64(raw) } else { thaw_bigint_from_i64(raw as i64) };
+            unsafe { output.add(8 + index * 8).cast::<i64>().write_unaligned(handle) };
+        } else {
+            let value = unsafe { typed_read(at, kind as u8) };
+            unsafe { output.add(8 + index * 8).cast::<f64>().write_unaligned(value) };
+        }
     }
     output
 }
@@ -1529,8 +1706,14 @@ pub unsafe extern "C" fn thaw_typed_store_array(buffer: *mut u8, array: *const u
     };
     let offset = if offset.is_finite() && offset > 0.0 { offset as usize } else { 0 };
     for index in 0..length.min(view.len.saturating_sub(offset)) {
-        let slot = unsafe { array.add(8 + index * 8).cast::<f64>().read_unaligned() };
-        unsafe { typed_write(view.base.add((offset + index) * width), kind as u8, slot) };
+        let at = unsafe { view.base.add((offset + index) * width) };
+        if kind as u8 >= 9 && kind as u8 <= 10 {
+            let handle = unsafe { array.add(8 + index * 8).cast::<i64>().read_unaligned() };
+            unsafe { at.cast::<i64>().write_unaligned(thaw_bigint_to_i64_wrapping(handle)) };
+        } else {
+            let slot = unsafe { array.add(8 + index * 8).cast::<f64>().read_unaligned() };
+            unsafe { typed_write(at, kind as u8, slot) };
+        }
     }
 }
 
@@ -1575,6 +1758,11 @@ pub unsafe extern "C" fn thaw_typed_subarray(buffer: *const u8, start: f64, end:
     if let Some(made) = unsafe { created.cast::<ByteView>().as_mut() } {
         made.len = to - from;
         made.fixed_len = to - from;
+        // An explicit end fixes the length; an open-ended sub-range of a length-tracking view keeps following it.
+        made.tag &= !BYTE_VIEW_OUT_OF_BOUNDS;
+        if end != f64::INFINITY {
+            made.tag &= !BYTE_VIEW_TRACKING;
+        }
     }
     created
 }
@@ -1607,6 +1795,20 @@ pub unsafe extern "C" fn thaw_typed_reorder(buffer: *mut u8, order: f64, kind: f
     let (Some(view), Some(width)) = (unsafe { coerce_view(buffer).as_ref() }, typed_width(kind)) else {
         return;
     };
+    if kind as u8 >= 9 && kind as u8 <= 10 {
+        let mut values: Vec<u64> = (0..view.len).map(|index| unsafe { view.base.add(index * 8).cast::<u64>().read_unaligned() }).collect();
+        if order == 0.0 {
+            values.reverse();
+        } else if kind as u8 == 10 {
+            values.sort_unstable();
+        } else {
+            values.sort_unstable_by_key(|raw| *raw as i64);
+        }
+        for (index, raw) in values.into_iter().enumerate() {
+            unsafe { view.base.add(index * 8).cast::<u64>().write_unaligned(raw) };
+        }
+        return;
+    }
     let mut values: Vec<f64> =
         (0..view.len).map(|index| unsafe { typed_read(view.base.add(index * width), kind as u8) }).collect();
     if order == 0.0 {
@@ -1807,6 +2009,10 @@ pub unsafe extern "C" fn thaw_bytes_console_info(buffer: *const u8, field: f64) 
     if field == 6.0 {
         return f64::from(u8::from(view.tag & (BYTE_VIEW_DETACHED | BYTE_VIEW_OUT_OF_BOUNDS) != 0));
     }
+    // Field 8: 1 for a single-thread `SharedArrayBuffer` (an `ArrayBuffer` store flagged `STORE_SAB`; its inspect kind stays 1).
+    if field == 8.0 {
+        return f64::from(u8::from(view_flags(view) & BYTE_VIEW_ARRAY_BUFFER != 0 && unsafe { (*view.store).flags } & STORE_SAB != 0));
+    }
     // Fields 4 / 5: `ArrayBuffer.prototype.resizable` / `maxByteLength`.
     if field == 4.0 || field == 5.0 {
         let store = unsafe { &*view.store };
@@ -1899,6 +2105,16 @@ pub extern "C" fn thaw_arraybuffer_alloc_resizable(len: f64, max: f64) -> *mut u
 }
 
 #[no_mangle]
+/// `new SharedArrayBuffer(len[, { maxByteLength }])` (`max` NaN: fixed length, not growable). Null on an invalid length.
+pub extern "C" fn thaw_sab_alloc_local(len: f64, max: f64) -> *mut u8 {
+    let output = if max.is_nan() { thaw_arraybuffer_alloc(len) } else { thaw_arraybuffer_alloc_resizable(len, max) };
+    if let Some(view) = unsafe { coerce_view(output).as_ref() } {
+        unsafe { (*view.store).flags |= STORE_SAB };
+    }
+    output
+}
+
+#[no_mangle]
 /// `ab.resize(newLength)`: `0` done, `1` not resizable (or detached; the caller throws a TypeError), `2` a length
 /// beyond `maxByteLength` (RangeError). Every view of the store is updated: the `ArrayBuffer` view and
 /// length-tracking views follow the new length, fixed-length views go out of bounds (length 0) when the store no
@@ -1915,7 +2131,7 @@ pub unsafe extern "C" fn thaw_arraybuffer_resize(buffer: *const u8, length: f64)
     if store.flags & STORE_RESIZABLE == 0 || store.flags & STORE_DETACHED != 0 {
         return 1.0;
     }
-    if !(length >= 0.0 && length.is_finite()) || length > store.max as f64 {
+    if !(length >= 0.0 && length.is_finite()) || length > store.max as f64 || (store.flags & STORE_SAB != 0 && length < store.len as f64) {
         return 2.0;
     }
     let new_len = length as usize;
@@ -1932,13 +2148,13 @@ pub unsafe extern "C" fn thaw_arraybuffer_resize(buffer: *const u8, length: f64)
                 v.len = new_len;
             } else if v.tag & BYTE_VIEW_TRACKING != 0 {
                 if offset <= new_len {
-                    v.len = new_len - offset;
+                    v.len = (new_len - offset) / view_width(v);
                     v.tag &= !BYTE_VIEW_OUT_OF_BOUNDS;
                 } else {
                     v.len = 0;
                     v.tag |= BYTE_VIEW_OUT_OF_BOUNDS;
                 }
-            } else if offset + v.fixed_len <= new_len {
+            } else if offset + v.fixed_len * view_width(v) <= new_len {
                 v.len = v.fixed_len;
                 v.tag &= !BYTE_VIEW_OUT_OF_BOUNDS;
             } else {

@@ -3193,6 +3193,7 @@ impl Interp {
                         K::Bytes("ArrayBuffer { (detached), [byteLength]: 0 }".into())
                     }
                     Kind::ArrayBuffer(b) => {
+                        let shared = typed::bytes_is_shared(b);
                         let b = b.borrow();
                         let shown: Vec<String> =
                             b.iter().take(50).map(|x| format!("{x:02x}")).collect();
@@ -3206,7 +3207,12 @@ impl Interp {
                             String::new()
                         };
                         K::Bytes(format!(
-                            "ArrayBuffer {{ [Uint8Contents]: <{}{more}>, [byteLength]: {} }}",
+                            "{} {{ [Uint8Contents]: <{}{more}>, [byteLength]: {} }}",
+                            if shared {
+                                "SharedArrayBuffer"
+                            } else {
+                                "ArrayBuffer"
+                            },
                             shown.join(" "),
                             b.len()
                         ))
@@ -3399,6 +3405,31 @@ impl Interp {
             Value::BigInt(b) => format!("{b}n"),
             other => (*self.to_str(other)).to_string(),
         }
+    }
+
+    /// ToObject for an already-coercible value: an object stays, any primitive (a symbol too) is boxed.
+    pub(crate) fn coerce_object(&mut self, v: &Value) -> Value {
+        match v {
+            Value::Object(_) if !is_symbol_object(v) => v.clone(),
+            Value::Undefined | Value::Null => v.clone(),
+            _ => Value::Object(self.box_primitive(v.clone())),
+        }
+    }
+
+    /// SetIntegrityLevel / TestIntegrityLevel over a Proxy, run key by key through its traps (self-hosted in extras).
+    pub(crate) fn proxy_integrity_helper(
+        &mut self,
+        name: &str,
+        target: &Value,
+        frozen: bool,
+    ) -> R<Value> {
+        let g = self.global.clone();
+        let f = self.lookup(&g, name).unwrap_or(Value::Undefined);
+        self.call(
+            &f,
+            &Value::Undefined,
+            &[target.clone(), Value::Bool(frozen)],
+        )
     }
 
     /// Own enumerable string keys (array indices first).
@@ -5535,8 +5566,15 @@ impl Interp {
         if too_nested(source) {
             return self.throw_error("RangeError", STACK_OVERFLOW);
         }
-        let parsed = thaw_parser::parse_javascript_script(source)
-            .or_else(|_| thaw_parser::parse_javascript(source));
+        // like `node`, text that is not a valid script is retried as an ES module (syntax detection);
+        // THAW_JS_GOAL=script (the test262 runner) pins the script goal, so module-only syntax is a SyntaxError
+        let parsed = thaw_parser::parse_javascript_script(source).or_else(|e| {
+            if std::env::var_os("THAW_JS_GOAL").is_some_and(|g| g == "script") {
+                Err(e)
+            } else {
+                thaw_parser::parse_javascript(source)
+            }
+        });
         self.run_parsed(source, parsed, true)
     }
 

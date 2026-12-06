@@ -592,6 +592,21 @@ impl<'a> FnLowerer<'a> {
         if let Some(rejected) = self.try_lower_executor_reject(call)? {
             return Ok(rejected);
         }
+        // `Atomics.add(nativeIntegerTypedArray, i, v)` and friends.
+        if let Callee::Expr(callee) = &call.callee {
+            if let Expr::Member(member) = callee.as_ref() {
+                if let (Expr::Ident(object), MemberProp::Ident(property)) = (member.obj.as_ref(), &member.prop) {
+                    if object.sym == *"Atomics"
+                        && !self.scope.contains_key("Atomics")
+                        && call.args.iter().all(|argument| argument.spread.is_none())
+                    {
+                        if let Some(native) = self.lower_native_atomics(property.sym.as_ref(), call)? {
+                            return Ok(native);
+                        }
+                    }
+                }
+            }
+        }
         let event_method = matches!(&call.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Member(member)
             if matches!(&member.prop, MemberProp::Ident(name)
                 if matches!(name.sym.as_ref(), "on" | "once" | "off" | "emit" | "addListener" | "removeListener" | "listenerCount"))));
@@ -706,6 +721,9 @@ impl<'a> FnLowerer<'a> {
         }
         if let Some(rejects) = self.try_lower_assert_rejects_promise(call)? {
             return Ok(rejects);
+        }
+        if let Some(checked) = self.try_lower_assert_ok_source(call)? {
+            return Ok(checked);
         }
         if let Some(timer) = self.try_lower_native_timer(call)? {
             return Ok(timer);
@@ -1903,6 +1921,30 @@ impl<'a> FnLowerer<'a> {
         ) {
             return Err("typed-wrapper JSON ownership marker is compiler-private".into());
         }
+        // `console.log(Int32Array.of(1, 2))`: a typed `from`/`of` printed in place is a native typed array.
+        if let Callee::Expr(callee) = &call.callee {
+            if let Expr::Member(member) = callee.as_ref() {
+                if matches!(member.obj.as_ref(), Expr::Ident(object) if object.sym == "console") {
+                    for argument in &call.args {
+                        let Expr::Call(inner) = argument.expr.as_ref() else { continue };
+                        let Callee::Expr(inner_callee) = &inner.callee else { continue };
+                        let Expr::Member(inner_member) = inner_callee.as_ref() else { continue };
+                        if matches!((inner_member.obj.as_ref(), &inner_member.prop),
+                            (Expr::Ident(class), MemberProp::Ident(property))
+                                if TypedKind::from_class(class.sym.as_ref()).is_some()
+                                    && matches!(property.sym.as_ref(), "from" | "of")
+                                    && inner.args.iter().all(|a| a.spread.is_none())
+                                    && (property.sym == *"of" && !inner.args.is_empty()
+                                        || property.sym == *"from"
+                                            && (inner.args.len() == 2
+                                                || matches!(inner.args.as_slice(), [only] if matches!(only.expr.as_ref(), Expr::Array(_) | Expr::Object(_))))))
+                        {
+                            self.native_u8_args.insert(inner.args.as_ptr() as usize);
+                        }
+                    }
+                }
+            }
+        }
         // `Stack.from(..)` / `Stack.of(..)` / `Stack.isArray(..)` / `Counter.groupBy(..)`: statics
         // inherited from `Array` / `Map` (through any number of subclasses). `from`/`of` produce
         // an instance of the class (see `wrap_native_species`); `Map.groupBy` is a plain `Map`.
@@ -2682,15 +2724,37 @@ impl<'a> FnLowerer<'a> {
                     ) {
                         let elements = if property.sym == *"of" {
                             Expr::Array(swc_ecma_ast::ArrayLit { span: call.span, elems: call.args.iter().cloned().map(Some).collect() })
-                        } else {
+                        } else if call.args.len() == 1 && matches!(call.args[0].expr.as_ref(), Expr::Array(_)) {
                             *call.args[0].expr.clone()
+                        } else {
+                            // `from(arrayLike)` / `from(source, mapFn)`: the same elements `Array.from` produces.
+                            let mut array_from = call.clone();
+                            array_from.callee = Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                                span: call.span,
+                                obj: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("Array".into(), call.span))),
+                                prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("from".into(), call.span)),
+                            })));
+                            Expr::Call(array_from)
                         };
-                        let source = self.lower_expr_with_expected_type(&elements, Some(&HirType::Array(Box::new(HirType::F64))))?;
-                        let source = self.coerce_to_declared(&HirType::Array(Box::new(HirType::F64)), source)?;
+                        let element = if kind.is_big() { HirType::BigInt } else { HirType::F64 };
+                        let source = self.lower_expr_with_expected_type(&elements, Some(&HirType::Array(Box::new(element.clone()))))?;
+                        let source = self.coerce_to_declared(&HirType::Array(Box::new(element)), source)?;
                         return Ok(HirExpr::Call(
                             Box::new(HirExpr::Var("__thaw_typed_from_array".into())),
                             vec![source, HirExpr::Lit(HirLit::F64(kind.code()))],
                         ));
+                    }
+                    // A typed `from`/`of` the declaration gate did not take is the live thaw-js typed array.
+                    if TypedKind::from_class(object.sym.as_ref()).is_some()
+                        && matches!(property.sym.as_ref(), "from" | "of")
+                        && !self.scope.contains_key(object.sym.as_ref())
+                    {
+                        return self.lower_dynamic_value_method_call(
+                            member.obj.as_ref(),
+                            property.sym.as_ref(),
+                            &call.args,
+                            None,
+                        );
                     }
                     if Self::is_static_builtin_call(object.sym.as_ref(), property.sym.as_ref()) {
                         return self.lower_static_builtin_call(object, property, call);
@@ -3877,6 +3941,16 @@ impl<'a> FnLowerer<'a> {
         }
 
         if callee_name == "structuredClone" {
+            // A native typed array is cloned natively (the generic argument lowering would hand user code a thaw-js alias).
+            if let [only] = call.args.as_slice() {
+                if only.spread.is_none() && matches!(only.expr.as_ref(), Expr::Ident(_)) {
+                    let value = self.lower_expr(&only.expr)?;
+                    let inner = self.infer_expr_type_inner(&value)?;
+                    if matches!(inner, HirType::TypedArray(_)) {
+                        return self.structured_clone_expr(value, HirType::F64);
+                    }
+                }
+            }
             let (arguments, bindings) =
                 self.lower_native_spread_values(&call.args, "structuredClone")?;
             // ponytail: the `{ transfer }` options argument is accepted and ignored (nothing is detached).
@@ -4913,6 +4987,15 @@ impl<'a> FnLowerer<'a> {
                 }
             };
             value = self.lower_storage_call_spread(argument, value)?;
+            // A native typed array printed by `console.*` is shown by the inspector from its element kind.
+            if callee_name.starts_with("console.") && argument.spread.is_none() {
+                if let Ok(HirType::TypedArray(kind)) = self.infer_expr_type_inner(&value) {
+                    value = HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_json_from_typed".into())),
+                        vec![value, HirExpr::Lit(HirLit::F64(kind.code()))],
+                    );
+                }
+            }
             // `f(xs[0])` for a generic `f` with a method-bearing element: the read only looks
             // optional, so `T` must be the element itself.
             if argument.spread.is_none()
@@ -7005,6 +7088,85 @@ enum HrtimeKind {
 }
 
 impl<'a> FnLowerer<'a> {
+    /// `assert(value)` / `assert.ok(value)` without a message: Node builds the failure text from the call's source
+    /// (`The expression evaluated to a falsy value:\n\n  assert.ok(0)\n`). The call has no source text here, so the
+    /// call is re-rendered (`assert.ok(<args>)`) and passed as the message behind a marker the assert bundle recognises.
+    /// ponytail: the rendering normalises spacing/quotes and cannot tell `assert(x)` from `assert.ok(x)` apart from the
+    /// resolved export name; multi-line expressions print on one line.
+    fn try_lower_assert_ok_source(&mut self, call: &CallExpr) -> Result<Option<HirExpr>, String> {
+        let Callee::Expr(callee) = &call.callee else { return Ok(None) };
+        let Expr::Ident(name) = callee.as_ref() else { return Ok(None) };
+        let Some(hex) = name.sym.strip_prefix("__thaw_typed_tjs_").or_else(|| name.sym.strip_prefix("__thaw_typed_wrapper_tjs_")) else {
+            return Ok(None);
+        };
+        let encode = |text: &str| text.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let is_ok = ["node:assert", "node:assert/strict"].iter().any(|module| {
+            hex.strip_prefix(encode(&format!("{module}::ok")).as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
+        });
+        if !is_ok
+            || call.type_args.is_some()
+            || call.args.len() > 1
+            || call.args.iter().any(|argument| argument.spread.is_some())
+        {
+            return Ok(None);
+        }
+        // Node prints the call as written: slice it from the shared source map, falling back to a re-rendering.
+        let snippet = swc_common::SourceMapper::span_to_snippet(&*thaw_parser::shared_source_map(), call.span).ok().filter(|text| !text.trim().is_empty());
+        let rendered = if let Some(text) = snippet {
+            // Node 22 prints only the first line of a multi-line call (`assert.ok(`).
+            text.trim().lines().next().unwrap_or_default().trim_end().to_string()
+        } else {
+            use swc_common::sync::Lrc;
+            use swc_ecma_codegen::{text_writer::JsWriter, Config, Emitter};
+            let mut printed = call.clone();
+            printed.callee = Callee::Expr(Box::new(Expr::Member(swc_ecma_ast::MemberExpr {
+                span: call.span,
+                obj: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("assert".into(), call.span))),
+                prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("ok".into(), call.span)),
+            })));
+            let module = swc_ecma_ast::Module {
+                span: call.span,
+                body: vec![swc_ecma_ast::ModuleItem::Stmt(swc_ecma_ast::Stmt::Expr(swc_ecma_ast::ExprStmt {
+                    span: call.span,
+                    expr: Box::new(Expr::Call(printed)),
+                }))],
+                shebang: None,
+            };
+            let source_map: Lrc<swc_common::SourceMap> = Default::default();
+            let mut buffer = Vec::new();
+            {
+                let writer = JsWriter::new(source_map.clone(), "\n", &mut buffer, None);
+                let mut emitter = Emitter { cfg: Config::default(), cm: source_map, comments: None, wr: writer };
+                if emitter.emit_module(&module).is_err() {
+                    return Ok(None);
+                }
+            }
+            String::from_utf8(buffer).unwrap_or_default().trim().trim_end_matches(';').to_string()
+        };
+        if rendered.is_empty() {
+            return Ok(None);
+        }
+        let marker = format!("\u{E000}THAW_ASSERT_SRC\u{E000}{}{rendered}", if call.args.is_empty() { "\u{E001}" } else { "" });
+        let mut rewritten = call.clone();
+        // The arity-specialised shim (`..__arity_1`) takes exactly the written arguments; the full declaration takes the message.
+        if let Some(position) = name.sym.find("__arity_") {
+            let widened = format!("{}__arity_2", &name.sym[..position]);
+            rewritten.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(widened.as_str().into(), name.span))));
+        }
+        if rewritten.args.is_empty() {
+            rewritten.args.push(swc_ecma_ast::ExprOrSpread {
+                spread: None,
+                expr: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span))),
+            });
+        }
+        rewritten.args.push(swc_ecma_ast::ExprOrSpread {
+            spread: None,
+            expr: Box::new(Expr::Lit(Lit::Str(swc_ecma_ast::Str { span: call.span, value: marker.as_str().into(), raw: None }))),
+        });
+        self.lower_call_unread(&rewritten).map(Some)
+    }
+
     /// `assert.rejects(promise, ...)` / `doesNotReject`: Node takes a promise or a function returning one,
     /// but the ambient declaration only has the function form (a native Promise cannot cross into the
     /// engine as a value), so a promise argument becomes `() => promise`.
