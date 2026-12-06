@@ -40,7 +40,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              module.exports.default = module.exports; module.exports.__esModule = true;\n",
         ),
         "timers" => Some(
-            "var timers = {}; ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate'].forEach(function (name) { var original = globalThis[name]; Object.defineProperty(timers, name, { enumerable: true, get: function () { return original || globalThis[name]; } }); });\n\
+            "var timers = {}; ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate'].forEach(function (name) { var original = globalThis[name]; Object.defineProperty(timers, name, { enumerable: true, get: function () { var current = globalThis[name]; return current === undefined ? original : current; } }); });\n\
              function unenroll(item) { if (item._idleTimer) { globalThis.clearTimeout(item._idleTimer); item._idleTimer = null; } item._idleTimeout = -1; }\n\
              function enroll(item, msecs) { if (typeof msecs !== 'number' || msecs < 0 || msecs !== msecs) { var e = new RangeError('The value of \"msecs\" is out of range. It must be a non-negative finite number. Received ' + String(msecs)); e.code = 'ERR_OUT_OF_RANGE'; throw e; } unenroll(item); item._idleTimeout = msecs; }\n\
              function active(item) { var msecs = item._idleTimeout; if (msecs >= 0) item._idleTimer = globalThis.setTimeout(function() { item._idleTimer = null; if (typeof item._onTimeout === 'function') item._onTimeout(); }, msecs); }\n\
