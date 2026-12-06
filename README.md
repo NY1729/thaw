@@ -19,7 +19,7 @@ fast builds. It is not yet a drop-in replacement for Node.js or `tsc`.
 | Platform | Status |
 |---|---|
 | Linux x86_64 | Primary target; everything in this document is tested here in CI. |
-| macOS (Apple Silicon) | `thaw build` produces a runnable Mach-O executable (`thaw inspect` reports the format). Compiling the whole workspace is checked on a real Mac and by the manual `macos-check` workflow. Not yet supported: programs served by thaw-js, `--shared-rt`/`thaw lib`, N-API `.node` add-ons, `Error.stack` frames, stack-overflow detection, `os.*` values that Linux reads from `/proc`, and `--static` (rejected with an error, as there is no static libSystem). |
+| macOS (Apple Silicon) | `thaw build` produces a runnable Mach-O executable (`thaw inspect` reports the format). Compiling the whole workspace is checked on a real Mac and by the `macos-check` workflow (release build, `tools/macos-smoke`, and the `lib_`, typed-array and arena tests). Checked on a real Mac: `thaw lib` (the `lib_` tests, including a C caller), `Error.stack` frames with function names, the `node:path`/`node:os`/`node:fs` host symbols, and a 63-case Node-compat subset (console, path, JSON, Date, Buffer, String, Array, Math, Number, RegExp, Map, Set, plus worker/thread/Atomics cases) that matches Node. Scalar thaw-jit programs are lowered through LLVM on arm64 (there is no arm64 thaw-jit backend). Not yet supported: `--shared-rt`, N-API `.node` add-ons, stack-overflow detection, `os.*` values that Linux reads from `/proc`, and `--static` (rejected with an error, as there is no static libSystem). |
 | Windows | `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` are checked by the `windows-check` workflow (compile, link, shared runtime, N-API smoke). See [Windows runtime DLL and N-API](#windows-runtime-dll-and-n-api). Not everything in this document is verified there. |
 
 Building the `thaw` binary itself on macOS needs an LLVM 22 whose static libraries are readable by the linker you use; the
@@ -111,12 +111,22 @@ into every executable. The hash is part of the file name, so runtimes from diffe
 - **`thaw lib build <package>`** builds `thaw_pkg_<name>.dll` plus its import library into the library store, with the runtime
   DLL and import library copied beside it.
 
-**N-API addons.** Add-ons must be rebuilt against Thaw's import library; prebuilt binaries that import the Node-API from
-`node.exe` are rejected at `thaw build` with a message saying so. `thaw napi-lib` makes `thaw_napi.lib` / `thaw_napi.dll`
-current in `<root>\napi\` and prints the `.lib` path. Link the addon with it, for example
-`clang -fuse-ld=lld -shared -o addon.node addon.c <that .lib>` (add `-nostdlib -Wl,/noentry` if the addon uses no C runtime) or `libraries: ["<path>"]` in `binding.gyp`. The addon then
-imports from `thaw_napi.dll`, whose entry points resolve to the program's own `napi_*` exports. Load-time import patching of
-prebuilt `node.exe` addons is not implemented; `tools/win-addon-survey/survey.py` measures how many popular npm packages need it.
+**N-API addons.** Programs that use N-API export every `napi_*` function by name. Three kinds of addon work:
+
+- **Prebuilt node-gyp addons** (for example `bcrypt`, `better-sqlite3`, `argon2`, `sharp`, `node-pty`). They import the Node-API from
+  `node.exe` through a delay-load hook, which resolves to the host executable, so they load without any patching. CI runs the
+  unmodified prebuilt `bcrypt.node`.
+- **Prebuilt napi-rs addons** (for example `@node-rs/bcrypt`, `@swc/core`, `lightningcss`). They resolve `napi_*` from the host
+  module at run time.
+- **Addons you build yourself.** `thaw napi-lib` makes `thaw_napi.lib` / `thaw_napi.dll` current in `<root>\napi\` and prints
+  the `.lib` path. Link the addon with it, for example `clang -fuse-ld=lld -shared -o addon.node addon.c <that .lib>` (add
+  `-nostdlib -Wl,/noentry` if the addon uses no C runtime) or `libraries: ["<path>"]` in `binding.gyp`. The addon then imports
+  from `thaw_napi.dll`, whose entry points resolve to the program's own `napi_*` exports.
+
+`thaw build` checks the addon's PE import table: an addon that imports a `napi_*` function from `node.exe` as a normal
+(non-delay-load) import, or that imports V8 or `node::` symbols, is rejected with a message saying so (rebuild it against
+`thaw_napi.lib`). Load-time import patching is not implemented and, per `tools/win-addon-survey/survey.py` (24 prebuilt
+binaries from npm; 14 import `napi_*` from `node.exe`, all delay-loaded), is not needed for these packages.
 
 ## Projects and npm packages
 
@@ -313,19 +323,20 @@ The routed Node built-in modules are `node:events`, `node:module`, `node:path` (
 `inspector/promises`), `node:string_decoder`, `node:tty`, `node:dgram`, `node:tls`,
 `node:buffer`, `node:process`, `node:http`, `node:https`, `node:http2`, `node:child_process`,
 `node:perf_hooks`, `node:zlib`, `node:net`, `node:crypto`, `node:sys` (an alias of `node:util`),
-`node:sea`, and `node:sqlite` (SQLite is linked only into programs that import it). Other `node:*`
-modules, including
-`node:cluster`, are refused (the build fails).
+`node:sea`, `node:sqlite` (SQLite is linked only into programs that import it), `node:console`,
+`node:v8`, `node:wasi`, `node:stream/consumers`, `node:stream/promises`, `node:diagnostics_channel`,
+`node:trace_events`, `node:repl`, `node:punycode`, `node:domain`, `node:test` (with
+`test/reporters`) and `node:cluster` (the allowlist is `THAW_JS_BUILTIN_MODULES` in
+`crates/thaw-cli/src/registry_integration/thaw_js_routing.rs`). Other `node:*` modules are refused
+(the build fails).
 
-Some routed modules are still refused (the build fails) when the program uses specific names:
-
-- `node:async_hooks`: the program names `createHook` (object-literal callbacks are not marshalled yet).
-- `node:perf_hooks`: the program names `mark`, `measure`, `PerformanceObserver`, `timerify`,
-  `getEntries`, `PerformanceEntry` or `clearMarks`.
-- `node:child_process`: the program also uses `node:http`.
-- `node:worker_threads`: the program names an unsupported option (`resourceLimits`,
-  `SharedArrayBuffer`, `Atomics`, `transferList`, `postMessageToThread`, `SHARE_ENV`, ...), or uses
-  `process.stdin` without constructing a `Worker`.
+`node:worker_threads` has two implementations. A program that spawns its own file
+(`new Worker(fileURLToPath(import.meta.url), { workerData })` with the `parentPort`, `isMainThread`,
+`workerData` and `threadId` bindings) runs its workers as native OS threads that re-run the compiled
+program (`crates/thaw-cli/src/native_workers.rs`). `MessageChannel`/`MessagePort`, `transferList`,
+`resourceLimits.maxOldGenerationSizeMb` and a `SharedArrayBuffer` shared across those threads with
+`Atomics.wait`/`notify` are covered by tests in `crates/thaw-cli/src/tests/`. Any other use of the
+module is served by thaw-js.
 
 The program's own `eval`/`new Function` is served on thaw-js. `THAW_JS_RUNTIME_DEBUG=1` names the
 compiled functions that a refused build could not serve. `thaw inspect <executable>` prints
@@ -334,12 +345,28 @@ a `thaw-js-routed:` list of packages served by thaw-js, `thaw-js-blocker:` lines
 Known thaw-js limitations on current main:
 
 - Packages with a native N-API add-on are refused (the build fails with `unsupported on thaw-js`).
-- `node:cluster` is not routed and is refused (the build fails with `unsupported on thaw-js`).
 - `node:crypto` covers hashing, HMAC, random bytes and AES-CBC/ECB/CTR/GCM ciphers. Other
   ciphers, including those listed by `getCiphers()` (CCM, OCB, ChaCha20), are rejected with
   `ERR_CRYPTO_UNKNOWN_CIPHER`. Cipher streams (the Transform API) are missing, KeyObject
   export is PEM only, `crypto.subtle` provides only `digest`, and `generatePrime` and `X509`
   are not implemented.
+
+## Performance and memory
+
+Measured on 2026-12-06 with release builds on a busy 16-core host, so wall-clock times are noisy; the numbers below are
+retired-instruction counts and resident set sizes, which are stable (`tools/perf`, `tools/perf/icount.sh`).
+
+- **Natively compiled programs are small.** A `console.log("hello")` executable is 1.5 MB with about 3 MB RSS (Node: about 53 MB
+  RSS). An import-only `lodash` program is 19 MB with about 53 MB RSS (Node: about 72 MB).
+- **Code served by thaw-js is slower than Node and uses less memory.** `thaw-js-node` on an empty script uses about 45 MB RSS
+  (Node: 52 MB). Across the `tools/perf` workloads the RSS ratio to Node has a geometric mean of 0.77. In instructions the
+  hono app is about 6 times Node; the loop-only instruction ratio ranges from about 1.8 times (semver) to about 14 times (lodash),
+  and micro-benchmarks that V8 reduces to almost nothing (property access, method calls, `new` in a loop) are much worse.
+  There is no JIT beyond the scalar numeric one; the compiled tier is a closure tree.
+- **Peak RSS of the Hono example stays flat** across thousands of requests (73 MB at 6,000 iterations after the arena is
+  reclaimed between turns).
+
+Where the time goes and what was tried is recorded in `tools/perf` and the design notes referenced from the pull requests.
 
 ## Conformance
 
@@ -348,8 +375,8 @@ used to pass now fails. Each tool has its own README with the exact commands.
 
 | Tool | What it measures |
 |---|---|
-| `tools/test262` | The tc39/test262 suite against `thaw-js-node` (`built-ins`, `language`, `annexB`). The committed baseline passes 38,403 of the 41,628 tests that are run (92.3%); 7,175 are skipped (mainly Temporal, Atomics agents, cross-realm and a few module/import features) and are being brought into scope. |
-| `tools/node-tests` | Node's own `test/parallel` suite, rewritten to ESM and compiled with `thaw build`. 203 of the 1,151 eligible tests pass in the committed baseline. |
+| `tools/test262` | The tc39/test262 suite against `thaw-js-node` (`built-ins`, `language`, `annexB`). The committed baseline passes 47,105 of the 48,688 tests that are run (96.7%); 115 are skipped (see `SKIP` in `tools/test262/run.py`). Temporal and cross-realm tests are in scope. |
+| `tools/node-tests` | Node's own `test/parallel` suite, rewritten to ESM and compiled with `thaw build`. 356 of the 1,151 eligible tests pass in the committed baseline (30.9%); most of the rest fail on missing Node API surface (argument validation, `EventEmitter` methods on native objects, `http` details) rather than in the compiler. |
 | `tests/node-compat` | One case per `tests/node-compat/<slug>.json`; each must print exactly what real Node prints. |
 | `tools/parity-aot` | A surface matrix of the Node module APIs against Node (every export, arity and shape). |
 | `tools/wire-diff` | HTTP wire-level comparison of the native server against Node. |
