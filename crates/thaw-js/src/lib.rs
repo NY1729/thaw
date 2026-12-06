@@ -5062,7 +5062,8 @@ impl Interp {
                 let ov = Value::Object(o.clone());
                 if !self.has_property(&ov, name)? {
                     if scope.strict.get() {
-                        return self.throw_error("ReferenceError", &format!("{name} is not defined"));
+                        return self
+                            .throw_error("ReferenceError", &format!("{name} is not defined"));
                     }
                     return Ok(Some((Value::Undefined, (!vm_global).then_some(o))));
                 }
@@ -5161,7 +5162,8 @@ impl Interp {
                     let o = Value::Object(o.clone());
                     // SetMutableBinding: HasProperty again; a strict write to a vanished binding is a ReferenceError
                     if !self.has_property(&o, name)? && strict {
-                        return self.throw_error("ReferenceError", &format!("{name} is not defined"));
+                        return self
+                            .throw_error("ReferenceError", &format!("{name} is not defined"));
                     }
                     return self.set_impl(&o, name, value, strict);
                 }
