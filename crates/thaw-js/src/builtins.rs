@@ -248,6 +248,9 @@ pub(crate) const PRELUDE: &str = r#"
   Object.defineProperty(Function.prototype, Symbol.hasInstance, { value: function (v) {
     'use strict';
     if (typeof this !== 'function') return false;
+    // a bound function asks its target (InstanceofOperator)
+    var bt = typeof __thaw_bound_target === 'function' ? __thaw_bound_target(this) : undefined;
+    if (bt !== undefined) return v instanceof bt;
     if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return false;
     var p = this.prototype;
     if (p === null || (typeof p !== 'object' && typeof p !== 'function')) throw new TypeError("Function has non-object prototype '" + String(p) + "' in instanceof check");
@@ -488,15 +491,18 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 /// `Date.UTC`-style arguments: year, month (0-based), day, hours, minutes, seconds, ms.
 pub(crate) fn civil_to_ms(n: &[f64]) -> f64 {
-    if n.iter().any(|x| x.is_nan()) || n.is_empty() {
+    // MakeDay / MakeTime / MakeDate: every component goes through ToIntegerOrInfinity, and a non-finite one makes NaN
+    if n.is_empty() || n.iter().any(|x| !x.is_finite()) {
         return f64::NAN;
     }
-    let get = |i: usize, d: f64| n.get(i).copied().unwrap_or(d);
-    let (y, mo) = (
-        get(0, 1970.0) as i64 + (get(1, 0.0) as i64).div_euclid(12),
-        (get(1, 0.0) as i64).rem_euclid(12),
-    );
-    let days = days_from_civil(y, mo + 1, 1) as f64 + get(2, 1.0) - 1.0;
+    let get = |i: usize, d: f64| n.get(i).map_or(d, |x| x.trunc());
+    let ym = get(0, 1970.0) + (get(1, 0.0) / 12.0).floor();
+    // a year this far out is past any time value, whatever the day count
+    if ym.abs() > 1.0e9 {
+        return f64::NAN;
+    }
+    let mo = get(1, 0.0).rem_euclid(12.0) as i64;
+    let days = days_from_civil(ym as i64, mo + 1, 1) as f64 + get(2, 1.0) - 1.0;
     days * 86_400_000.0
         + get(3, 0.0) * 3_600_000.0
         + get(4, 0.0) * 60_000.0
@@ -2423,7 +2429,12 @@ impl Interp {
                 let t = arg(args, 0);
                 it.require_object_coercible(&t)?;
                 let mut out = Vec::new();
+                let proxy = !matches!(&t, Value::Object(o) if !matches!(&*o.kind.borrow(), Kind::Proxy(_)) && !is_symbol_object(&t));
                 for k in it.own_keys_checked(&t)? {
+                    // a getter may have removed a later key or made it non-enumerable
+                    if !proxy && !it.own_enumerable(&t, &Value::Str(k.clone().into()))? {
+                        continue;
+                    }
                     out.push(it.get(&t, &k)?);
                 }
                 Ok(it.array(out))
@@ -2432,7 +2443,11 @@ impl Interp {
                 let t = arg(args, 0);
                 it.require_object_coercible(&t)?;
                 let mut out = Vec::new();
+                let proxy = !matches!(&t, Value::Object(o) if !matches!(&*o.kind.borrow(), Kind::Proxy(_)) && !is_symbol_object(&t));
                 for k in it.own_keys_checked(&t)? {
+                    if !proxy && !it.own_enumerable(&t, &Value::Str(k.clone().into()))? {
+                        continue;
+                    }
                     let v = it.get(&t, &k)?;
                     out.push(it.array(vec![Value::Str(k.into()), v]));
                 }
@@ -2511,6 +2526,16 @@ impl Interp {
                 _ => Ok(Value::Object(it.object_proto.clone())),
             });
             self.set_native(o, "setPrototypeOf", |it, _, args| {
+                it.require_object_coercible(&arg(args, 0))?;
+                if !matches!(arg(args, 1), Value::Null)
+                    && !matches!(arg(args, 1), v @ Value::Object(_) if !is_symbol_object(&v))
+                {
+                    let shown = it.to_str(&arg(args, 1));
+                    return it.throw_error(
+                        "TypeError",
+                        &format!("Object prototype may only be an Object or null: {shown}"),
+                    );
+                }
                 if let Value::Object(o) = arg(args, 0) {
                     let proto = arg(args, 1);
                     let by_proxy = it.proxy_set_prototype_of(&o, &proto)?;
@@ -2552,8 +2577,8 @@ impl Interp {
                 Ok(arg(args, 0))
             });
             self.set_native(o, "getOwnPropertyNames", |it, _, args| {
-                let t = arg(args, 0);
-                it.require_object_coercible(&t)?;
+                it.require_object_coercible(&arg(args, 0))?;
+                let t = it.coerce_object(&arg(args, 0));
                 if let Value::Object(po) = &t {
                     if let Some(keys) = it.proxy_own_keys(po, false)? {
                         let names = keys
@@ -2686,7 +2711,9 @@ impl Interp {
             self.set_native(o, "getOwnPropertyDescriptor", |it, _, args| {
                 let key = it.key_of(&arg(args, 1));
                 it.require_object_coercible(&arg(args, 0))?;
-                let Value::Object(o) = arg(args, 0) else {
+                // ToObject: a primitive (a symbol included) is boxed, so a String's indices are visible
+                let boxed = it.coerce_object(&arg(args, 0));
+                let Value::Object(o) = boxed else {
                     return Ok(Value::Undefined);
                 };
                 if matches!(&*o.kind.borrow(), Kind::Proxy(_)) {
@@ -2847,7 +2874,6 @@ impl Interp {
             self.set_native(o, "freeze", |it, _, args| {
                 if let Value::Object(o) = arg(args, 0) {
                     // a Proxy: its `preventExtensions` trap, then the target takes the integrity level
-                    // ponytail: the `defineProperty` / `getOwnPropertyDescriptor` traps of the per-key steps are not run
                     if let Some(prevented) = it.proxy_prevent_extensions(&o)? {
                         if !prevented {
                             return it.throw_error(
@@ -2855,10 +2881,7 @@ impl Interp {
                                 "'preventExtensions' on proxy: trap returned falsish",
                             );
                         }
-                        let target = it.proxy_unwrap(&arg(args, 0), "freeze")?;
-                        if let Value::Object(t) = target {
-                            freeze_obj(&t);
-                        }
+                        it.proxy_integrity_helper("__thaw_proxy_integrity", &arg(args, 0), true)?;
                         return Ok(arg(args, 0));
                     }
                     if matches!(&*o.kind.borrow(), Kind::Typed(t) if t.cur_len() > 0) {
@@ -2872,6 +2895,9 @@ impl Interp {
                 Ok(arg(args, 0))
             });
             self.set_native(o, "isFrozen", |it, _, args| {
+                if matches!(arg(args, 0), Value::Object(p) if matches!(&*p.kind.borrow(), Kind::Proxy(_))) {
+                    return it.proxy_integrity_helper("__thaw_proxy_test_integrity", &arg(args, 0), true);
+                }
                 let subject = it.proxy_unwrap(&arg(args, 0), "isFrozen")?;
                 Ok(Value::Bool(match subject {
                     Value::Object(o) => test_integrity(&o, true),
@@ -2903,10 +2929,7 @@ impl Interp {
                                 "'preventExtensions' on proxy: trap returned falsish",
                             );
                         }
-                        let target = it.proxy_unwrap(&arg(args, 0), "seal")?;
-                        if let Value::Object(t) = target {
-                            seal_obj(&t);
-                        }
+                        it.proxy_integrity_helper("__thaw_proxy_integrity", &arg(args, 0), false)?;
                         return Ok(arg(args, 0));
                     }
                     seal_obj(&o);
@@ -2923,6 +2946,9 @@ impl Interp {
                 }))
             });
             self.set_native(o, "isSealed", |it, _, args| {
+                if matches!(arg(args, 0), Value::Object(p) if matches!(&*p.kind.borrow(), Kind::Proxy(_))) {
+                    return it.proxy_integrity_helper("__thaw_proxy_test_integrity", &arg(args, 0), false);
+                }
                 let subject = it.proxy_unwrap(&arg(args, 0), "isSealed")?;
                 Ok(Value::Bool(match subject {
                     Value::Object(o) => test_integrity(&o, false),
@@ -2932,13 +2958,26 @@ impl Interp {
         }
         g.declare("Object", object, true);
         self.set_native(&op, "hasOwnProperty", |it, this, args| {
+            // ToPropertyKey (user code may run) comes before ToObject(this)
+            let key = match arg(args, 0) {
+                v @ Value::Object(_) if !is_symbol_object(&v) => {
+                    it.primitive_of(&v, crate::extras::Hint::String)?
+                }
+                v => v,
+            };
             it.require_object_coercible(this)?;
-            Ok(Value::Bool(it.has_own_property(this, &arg(args, 0))?))
+            Ok(Value::Bool(it.has_own_property(this, &key)?))
         });
         self.set_native(&op, "isPrototypeOf", |it, this, args| {
-            let Value::Object(o) = arg(args, 0) else {
+            let a0 = arg(args, 0);
+            let Value::Object(o) = &a0 else {
                 return Ok(Value::Bool(false));
             };
+            // a symbol is a primitive
+            if is_symbol_object(&a0) {
+                return Ok(Value::Bool(false));
+            }
+            let o = o.clone();
             it.require_object_coercible(this)?;
             let Value::Object(p) = this else {
                 return Ok(Value::Bool(false));
@@ -2985,6 +3024,16 @@ impl Interp {
             };
             it.call(this, &arg(args, 0), &list)
         });
+        // the target of a bound function (for OrdinaryHasInstance), or undefined
+        let bound_target = self.native(|it, _, a| {
+            Ok(match arg(a, 0) {
+                Value::Object(o) => it.rt.bound_target(&o).unwrap_or(Value::Undefined),
+                _ => Value::Undefined,
+            })
+        });
+        self.global
+            .clone()
+            .declare("__thaw_bound_target", bound_target, true);
         self.set_native(&fp, "bind", |it, this, args| {
             if !this.is_callable() {
                 return it.throw_error("TypeError", "Bind must be called on a function");
@@ -4111,7 +4160,9 @@ impl Interp {
             };
             // a non-unicode pattern is compiled over UTF-16 units: search the pair-split text
             let s = rx_subject(&ro, &s);
-            let m = re.find(&s);
+            // a sticky regexp only matches at index 0
+            let sticky = regexp_flags(&ro).contains('y');
+            let m = re.find(&s).filter(|m| !sticky || m.start() == 0);
             if let Some(m) = &m {
                 it.record_match(&s, m);
             }
@@ -4255,17 +4306,18 @@ impl Interp {
         }
         g.declare("RegExp", regexp, true);
         self.set_native(&rp, "exec", |it, this, args| {
-            let s = it.to_str(&arg(args, 0));
             let Some((ro, re)) = it.regexp_of(this) else {
                 return it.throw_error("TypeError", "exec called on incompatible receiver");
             };
+            // ToString runs user code and comes after the receiver check
+            let s = it.tostr(&arg(args, 0))?;
             it.regexp_exec(&ro, &re, &s)
         });
         self.set_native(&rp, "test", |it, this, args| {
-            let s = it.to_str(&arg(args, 0));
             let Some((ro, re)) = it.regexp_of(this) else {
                 return it.throw_error("TypeError", "test called on incompatible receiver");
             };
+            let s = it.tostr(&arg(args, 0))?;
             Ok(Value::Bool(!matches!(
                 it.regexp_exec(&ro, &re, &s)?,
                 Value::Null
@@ -4297,6 +4349,13 @@ impl Interp {
                     "Method RegExp.prototype.compile called on a RegExp of another realm",
                 );
             }
+            // a subclass instance has no legacy features: only the realm's own RegExp.prototype counts
+            if !matches!(&*ro.proto.borrow(), Some(p) if Rc::ptr_eq(p, &it.regexp_proto)) {
+                return it.throw_error(
+                    "TypeError",
+                    "Method RegExp.prototype.compile called on a RegExp subclass instance",
+                );
+            }
             let pattern = arg(args, 0);
             let (src, flags) = match it.regexp_of(&pattern) {
                 Some((po, _)) => {
@@ -4312,11 +4371,11 @@ impl Interp {
                 None => {
                     let src = match pattern {
                         Value::Undefined => "(?:)".to_string(),
-                        v => it.to_str(&v).to_string(),
+                        v => it.tostr(&v)?.to_string(),
                     };
                     let flags = match arg(args, 1) {
                         Value::Undefined => "".to_string(),
-                        v => it.to_str(&v).to_string(),
+                        v => it.tostr(&v)?.to_string(),
                     };
                     (src, flags)
                 }
@@ -4576,7 +4635,7 @@ impl Interp {
             let dp = dp.clone();
             move |it, this, args| {
                 // `Date()` without `new` is the current time as a string
-                if !std::mem::take(&mut it.rt.constructing) && matches!(this, Value::Undefined) {
+                if !std::mem::take(&mut it.rt.constructing) && it.rt.pending_nt.is_none() {
                     let o = new_obj(Some(dp.clone()), Kind::Plain);
                     put_hidden(&o, "__time", Value::Number(now_ms()));
                     let f = it.get(&Value::Object(o.clone()), "toString")?;
@@ -4682,9 +4741,15 @@ impl Interp {
             let days = (t / 86_400_000.0).floor();
             let r = t - days * 86_400_000.0;
             let (y, m, d) = civil_from_days(days as i64);
+            // years outside 0..=9999 are signed six-digit years
+            let ys = if (0..=9999).contains(&y) {
+                format!("{y:04}")
+            } else {
+                format!("{}{:06}", if y < 0 { '-' } else { '+' }, y.abs())
+            };
             Ok(Value::Str(
                 format!(
-                    "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+                    "{ys}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
                     (r / 3_600_000.0).floor(),
                     ((r / 60_000.0).floor()) % 60.0,
                     ((r / 1000.0).floor()) % 60.0,
@@ -4736,7 +4801,11 @@ impl Interp {
     }
 
     fn define_through_proxy(&mut self, target: &Value, key: &Value, desc: &Value) -> R<()> {
-        let key_text = self.key_of(key);
+        if !matches!(target, Value::Object(_)) {
+            return self.throw_error("TypeError", "Object.defineProperty called on non-object");
+        }
+        // ToPropertyKey: an object key runs its toString / valueOf
+        let key_text = self.prop_key(key)?;
         if let Value::Object(po) = target {
             if matches!(&*po.kind.borrow(), Kind::Proxy(_)) {
                 if !self.proxy_define(po, &key_text, desc)? {

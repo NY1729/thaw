@@ -204,8 +204,59 @@ pub(crate) const EXTRAS: &str = r#"
       });
     })(HTML[hi][0], HTML[hi][1], HTML[hi][2]);
   }
-  def(Object, 'hasOwn', function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); });
+  def(Object, 'hasOwn', function hasOwn(o, k) {
+    if (o === undefined || o === null) throw new TypeError('Cannot convert undefined or null to object');
+    return Object.prototype.hasOwnProperty.call(Object(o), k);
+  });
+  def(Object, 'fromEntries', function fromEntries(iterable) {
+    if (iterable === undefined || iterable === null) throw new TypeError(String(iterable) + ' is not iterable');
+    var method = iterable[Symbol.iterator];
+    if (typeof method !== 'function') throw new TypeError('object is not iterable');
+    var iter = Reflect.apply(method, iterable, []);
+    if (iter === null || (typeof iter !== 'object' && typeof iter !== 'function')) throw new TypeError('Result of the Symbol.iterator method is not an object');
+    var next = iter.next, obj = {};
+    for (;;) {
+      var r = Reflect.apply(next, iter, []);
+      if (r === null || (typeof r !== 'object' && typeof r !== 'function')) throw new TypeError('Iterator result ' + String(r) + ' is not an object');
+      if (r.done) return obj;
+      var item = r.value;
+      try {
+        if (item === null || (typeof item !== 'object' && typeof item !== 'function')) throw new TypeError('Iterator value ' + String(item) + ' is not an entry object');
+        Object.defineProperty(obj, item[0], { value: item[1], writable: true, enumerable: true, configurable: true });
+      } catch (e) {
+        try { var ret = iter.return; if (ret !== undefined && ret !== null) Reflect.apply(ret, iter, []); } catch (_) {}
+        throw e;
+      }
+    }
+  });
+  // SetIntegrityLevel / TestIntegrityLevel for a Proxy: every key goes through the traps, in [[OwnPropertyKeys]] order
+  var rOwnKeys = Reflect.ownKeys, oGopd = Object.getOwnPropertyDescriptor, oDefine = Object.defineProperty, oIsExt = Object.isExtensible;
+  def(globalThis, '__thaw_proxy_integrity', function (o, frozen) {
+    var keys = rOwnKeys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var nd = { configurable: false };
+      if (frozen) {
+        var d = oGopd(o, keys[i]);
+        if (d === undefined) continue;
+        if (!('get' in d) && !('set' in d)) nd.writable = false;
+      }
+      oDefine(o, keys[i], nd);
+    }
+  });
+  def(globalThis, '__thaw_proxy_test_integrity', function (o, frozen) {
+    if (oIsExt(o)) return false;
+    var keys = rOwnKeys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var d = oGopd(o, keys[i]);
+      if (d === undefined) continue;
+      if (d.configurable) return false;
+      if (frozen && 'value' in d && d.writable) return false;
+    }
+    return true;
+  });
   def(Object, 'groupBy', function (items, f) {
+    if (items === undefined || items === null) throw new TypeError('Object.groupBy called on non-iterable');
+    if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function');
     var out = Object.create(null), i = 0;
     for (var x of items) { var k = f(x, i++); (out[k] = out[k] || []).push(x); }
     return out;
@@ -336,9 +387,14 @@ pub(crate) const EXTRAS: &str = r#"
     if (a === 0 && b === 0) return 1 / a === 1 / b;
     return a === b;
   });
+  var reflectOwnKeys = Reflect.ownKeys, defineProp = Object.defineProperty, toObjectFn = Object;
   def(Object, 'getOwnPropertyDescriptors', function (o) {
-    var out = {}, names = objectGetOwnPropertyNames(o);
-    for (var i = 0; i < names.length; i++) out[names[i]] = objectGetOwnPropertyDescriptor(o, names[i]);
+    if (o === undefined || o === null) throw new TypeError('Cannot convert undefined or null to object');
+    var obj = toObjectFn(o), keys = reflectOwnKeys(obj), out = {};
+    for (var i = 0; i < keys.length; i++) {
+      var d = objectGetOwnPropertyDescriptor(obj, keys[i]);
+      if (d !== undefined) defineProp(out, keys[i], { value: d, writable: true, enumerable: true, configurable: true });
+    }
     return out;
   });
   var SR = {
@@ -556,8 +612,15 @@ pub(crate) const EXTRAS: &str = r#"
   Object.defineProperty(AP, Symbol.unscopables, { value: unscopables, writable: false, enumerable: false, configurable: true });
   def(SP, Symbol.iterator, function () { 'use strict'; return makeIter(Array.from(thisStr(this, '[Symbol.iterator]')), 'String Iterator'); });
   Object.defineProperty(Object.prototype, '__proto__', {
-    get: function () { return Object.getPrototypeOf(this); },
-    set: function (p) { Object.setPrototypeOf(this, p); },
+    get: function () { 'use strict'; return Object.getPrototypeOf(this); },
+    set: function (p) {
+      'use strict';
+      if (this === undefined || this === null) throw new TypeError('Object.prototype.__proto__ called on null or undefined');
+      // a non-object value, or a primitive receiver, is ignored
+      if (p !== null && typeof p !== 'object' && typeof p !== 'function') return;
+      if (typeof this !== 'object' && typeof this !== 'function') return;
+      Object.setPrototypeOf(this, p);
+    },
     enumerable: false, configurable: true
   });
   def(Map.prototype, Symbol.iterator, Map.prototype.entries);
@@ -833,6 +896,8 @@ pub(crate) const EXTRAS: &str = r#"
   def(Math, 'fround', function (x) { return new Float32Array([x])[0]; });
   def(Math, 'f16round', function f16round(x) { return new Float16Array([x])[0]; });
   def(Map, 'groupBy', function (items, f) {
+    if (items === undefined || items === null) throw new TypeError('Map.groupBy called on non-iterable');
+    if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function');
     var out = new Map(), i = 0;
     for (var x of items) { var k = f(x, i++); if (out.has(k)) out.get(k).push(x); else out.set(k, [x]); }
     return out;

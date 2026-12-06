@@ -671,8 +671,16 @@ impl<'ctx> HirCompiler<'ctx> {
                         .basic()
                         .ok_or_else(|| format!("`{name}` returned no value"))
                 };
+                // A `SharedArrayBuffer` is inspect kind 4 (1 + 3 * the shared flag).
+                let kind = info("thaw_bytes_console_info", Some(0.0))?.into_float_value();
+                let shared = info("thaw_bytes_console_info", Some(8.0))?.into_float_value();
+                let boosted = self
+                    .builder
+                    .build_float_mul(shared, f64_type.const_float(3.0), "console_shared_boost")
+                    .map_err(|error| error.to_string())?;
+                let kind = self.builder.build_float_add(kind, boosted, "console_bytes_kind").map_err(|error| error.to_string())?;
                 bytes_info = Some([
-                    info("thaw_bytes_console_info", Some(0.0))?,
+                    kind.into(),
                     info("thaw_bytes_byte_offset", None)?,
                     info("thaw_bytes_console_info", Some(1.0))?,
                 ]);
