@@ -109,6 +109,11 @@ pub unsafe extern "C" fn thaw_runtime_report_uncaught(error: *const c_char) {
         } else {
             unsafe { CStr::from_ptr(rendered) }.to_string_lossy()
         };
+        // A worker thread hands its uncaught error to the parent's `error` event instead of printing it.
+        #[cfg(unix)]
+        if worker_forward_uncaught(&text) {
+            return;
+        }
         eprint_line(&text);
     }
 }
@@ -514,7 +519,7 @@ pub extern "C" fn thaw_runtime_fd_watcher_set_ref(id: u64, referenced: bool) -> 
 
 fn has_fd_waits() -> bool {
     FD_WAITS.with(|waits| !waits.borrow().is_empty())
-        || FD_WATCHERS.with(|watchers| !watchers.borrow().is_empty())
+        || FD_WATCHERS.with(|watchers| watchers.borrow().iter().any(|watcher| !watcher.unref))
 }
 
 fn poll_events(interests: u8) -> i16 {
@@ -536,6 +541,27 @@ pub extern "C" fn thaw_runtime_watch_fd(
     callback: FdWatcherFn,
     context: *mut u8,
 ) -> u64 {
+    watch_fd(fd, interests, callback, context, false)
+}
+
+/// Like `thaw_runtime_watch_fd`, but the watcher does not keep the event loop alive (Node's `unref`).
+#[no_mangle]
+pub extern "C" fn thaw_runtime_watch_fd_unref(
+    fd: libc::c_int,
+    interests: u8,
+    callback: FdWatcherFn,
+    context: *mut u8,
+) -> u64 {
+    watch_fd(fd, interests, callback, context, true)
+}
+
+fn watch_fd(
+    fd: libc::c_int,
+    interests: u8,
+    callback: FdWatcherFn,
+    context: *mut u8,
+    unref: bool,
+) -> u64 {
     if fd < 0 || interests == 0 || interests & !(THAW_FD_READABLE | THAW_FD_WRITABLE) != 0 {
         return 0;
     }
@@ -547,11 +573,11 @@ pub extern "C" fn thaw_runtime_watch_fd(
     FD_WATCHERS.with(|watchers| {
         watchers.borrow_mut().push(FdWatcher {
             id,
-            unref: false,
             fd,
             interests,
             callback,
             context,
+            unref,
             _root: thaw_arena::ArenaRoot::new(context as usize),
         });
     });
@@ -1074,6 +1100,10 @@ fn thaw_runtime_wait_fd_until(
 
 include!("runtime/http.rs");
 include!("runtime/timers.rs");
+#[cfg(unix)]
+include!("runtime/workers.rs");
+#[cfg(unix)]
+include!("runtime/shared_store.rs");
 
 /// Drains all continuations which are ready now and returns how many ran.
 /// Callbacks may enqueue more work; that work is included in the same drain.
@@ -1133,6 +1163,13 @@ static EXCEPTION_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 #[no_mangle]
 pub extern "C" fn thaw_runtime_register_exception_slot(slot: *const *const c_char) {
     EXCEPTION_SLOT.store(slot as usize, std::sync::atomic::Ordering::Release);
+    THREAD_EXCEPTION_SLOT.with(|cell| cell.set(slot as usize));
+}
+
+thread_local! {
+    /// The pending-exception slot of the program instance running on this thread (its own copy when the program's
+    /// globals are thread-local); 0 falls back to the process-wide registration.
+    static THREAD_EXCEPTION_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Native code raises a JavaScript exception: `text` is an error text from `thaw_error_frame` (with any
@@ -1152,29 +1189,37 @@ pub extern "C" fn thaw_runtime_set_pending_exception(text: *const c_char) {
 /// an `uncaughtException` listener) instead of the loop serving on with the exception unseen. Returns whether it threw.
 #[no_mangle]
 pub extern "C" fn thaw_runtime_callback_exception_check() -> u8 {
-    let slot = EXCEPTION_SLOT.load(std::sync::atomic::Ordering::Acquire) as *const *const c_char;
+    let own = THREAD_EXCEPTION_SLOT.with(std::cell::Cell::get);
+    let slot = if own != 0 {
+        own
+    } else {
+        EXCEPTION_SLOT.load(std::sync::atomic::Ordering::Acquire)
+    } as *const *const c_char;
     if slot.is_null() || unsafe { slot.read_volatile() }.is_null() {
         return 0;
     }
     // No abort here: the terminal checkpoint first offers the error to `process.on('uncaughtException')`
     // listeners and only aborts pending work when none handled it.
-    CALLBACK_FAILED.store(true, std::sync::atomic::Ordering::Release);
+    CALLBACK_FAILED.with(|failed| failed.set(true));
     1
 }
 
 /// The terminal checkpoint handled the callback's error (an `uncaughtException` listener ran): loops resume.
 #[no_mangle]
 pub extern "C" fn thaw_runtime_callback_failed_clear() {
-    CALLBACK_FAILED.store(false, std::sync::atomic::Ordering::Release);
+    CALLBACK_FAILED.with(|failed| failed.set(false));
 }
 
-/// Set once a native-called user callback threw (see `thaw_runtime_callback_exception_check`): a host event loop that
-/// interleaves its own work (thaw-js) stops on it so the terminal checkpoint can report the uncaught error.
-static CALLBACK_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    // Set once a native-called user callback threw (see `thaw_runtime_callback_exception_check`): a host event loop that
+    // interleaves its own work (thaw-js) stops on it so the terminal checkpoint can report the uncaught error.
+    // Per thread: a worker's failed callback must not stop another thread's loop.
+    static CALLBACK_FAILED: Cell<bool> = const { Cell::new(false) };
+}
 
 #[no_mangle]
 pub extern "C" fn thaw_runtime_callback_failed() -> u8 {
-    u8::from(CALLBACK_FAILED.load(std::sync::atomic::Ordering::Acquire))
+    u8::from(CALLBACK_FAILED.with(Cell::get) || thread_stop_requested())
 }
 
 #[no_mangle]
