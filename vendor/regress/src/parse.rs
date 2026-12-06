@@ -430,6 +430,9 @@ where
     /// See <https://github.com/tc39/proposal-duplicate-named-capturing-groups>
     named_group_indices: HashMap<CaptureGroupName, Vec<u32>>,
 
+    /// thaw: set while a group name is parsed (a surrogate pair escape there is one code point, whatever the flags).
+    in_group_name: bool,
+
     /// Whether a lookbehind was encountered.
     has_lookbehind: bool,
 }
@@ -1780,12 +1783,18 @@ where
             }
             match u16::from_str_radix(&s, 16) {
                 Ok(u) => {
+                    if (0xD800..=0xDBFF).contains(&u)
+                        && !(self.flags.unicode || self.flags.unicode_sets || self.in_group_name)
+                    {
+                        // thaw: without u/v a surrogate pair escape is two units, matched as two stored halves
+                        return Some(stored_unit(u));
+                    }
                     if (0xD800..=0xDBFF).contains(&u) {
                         // Found a high surrogate. Try to parse a low surrogate next
                         // to see if we can rebuild the original `char`
 
                         if !self.try_consume_str("\\u") {
-                            return Some(u as u32);
+                            return Some(stored_unit(u));
                         }
                         orig_input = self.input.clone();
 
@@ -1807,12 +1816,12 @@ where
 
                         result.or_else(|| {
                             self.input = orig_input;
-                            Some(u as u32)
+                            Some(stored_unit(u))
                         })
                     } else {
                         // If `u` is not a surrogate or is a low surrogate we can directly return it,
                         // since all paired low surrogates should have been handled above.
-                        Some(u as u32)
+                        Some(stored_unit(u))
                     }
                 }
                 _ => {
@@ -1824,6 +1833,13 @@ where
     }
 
     fn try_consume_named_capture_group_name(&mut self) -> Option<String> {
+        self.in_group_name = true;
+        let r = self.consume_named_capture_group_name_inner();
+        self.in_group_name = false;
+        r
+    }
+
+    fn consume_named_capture_group_name_inner(&mut self) -> Option<String> {
         if !self.try_consume('<') {
             return None;
         }
@@ -2083,7 +2099,18 @@ where
         group_count: 0,
         named_group_indices: HashMap::new(),
         group_count_max: 0,
+        in_group_name: false,
         has_lookbehind: false,
     };
     p.try_parse()
+}
+
+/// thaw: a lone surrogate unit is stored in text as the char U+10F800 + (unit - 0xD800); a lone-surrogate escape
+/// in a pattern must name that same char to match it.
+fn stored_unit(u: u16) -> u32 {
+    if (0xD800..=0xDFFF).contains(&u) {
+        0x10F800 + (u as u32 - 0xD800)
+    } else {
+        u as u32
+    }
 }
