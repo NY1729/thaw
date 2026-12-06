@@ -1719,6 +1719,31 @@ impl VisitMut for RenameReferences<'_> {
                     if meta.kind == thaw_parser::ast::MetaPropKind::ImportMeta)
                 && matches!(&member.prop, thaw_parser::ast::MemberProp::Ident(property)
                     if property.sym == *"resolve"))));
+        // `http.Server(listener)` (called without `new`) is `http.createServer(listener)`.
+        if let Expr::Call(call) = expr {
+            if let Callee::Expr(callee) = &mut call.callee {
+                if let Expr::Member(member) = callee.as_ref() {
+                    if let (Expr::Ident(namespace), MemberProp::Ident(property)) =
+                        (member.obj.as_ref(), &member.prop)
+                    {
+                        let create = self
+                            .namespaces
+                            .get(namespace.sym.as_ref())
+                            .filter(|members| {
+                                property.sym == *"Server"
+                                    && !call.args.is_empty()
+                                    && !self.shadowed.contains(namespace.sym.as_ref())
+                                    && members.contains_key("__thaw_createServerOnce")
+                            })
+                            .and_then(|members| members.get("createServer"));
+                        if let Some(create) = create {
+                            let span = member.span;
+                            **callee = Expr::Ident(Ident::new_no_ctxt(create.clone().into(), span));
+                        }
+                    }
+                }
+            }
+        }
         if let Expr::Call(call) = &*expr {
             if let Callee::Expr(callee) = &call.callee {
                 if let Expr::Member(member) = callee.as_ref() {

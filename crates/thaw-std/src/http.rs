@@ -2011,13 +2011,16 @@ fn mark_response_aborted(context: &mut RequestContext) {
 fn deliver_pending_response_events() -> bool {
     let batch = PENDING_RESPONSE_EVENTS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
     let ran = !batch.is_empty();
+    // A request-side listener is declared `(chunk) => void` (dynamic `req.on('aborted' | 'close', ...)` thunks read it
+    // and crash on a missing argument): every listener gets an empty chunk, like `end`; a zero-parameter one ignores it.
+    let empty_chunk = native_bytes_from_slice(&[]);
     for listener in batch {
         let callback = listener.callback as *const c_void;
         unsafe {
-            type Callback = unsafe extern "C" fn(*const c_void);
+            type Callback = unsafe extern "C" fn(*const c_void, *mut u8);
             let code = *(callback as *const *const c_void);
             let callback_fn: Callback = std::mem::transmute(code);
-            callback_fn(callback);
+            callback_fn(callback, empty_chunk);
             thaw_runtime_callback_exception_check();
         }
     }
