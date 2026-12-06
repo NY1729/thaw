@@ -1378,17 +1378,10 @@ impl<'a> FnLowerer<'a> {
             )
         };
         let (source, receiver_arg) = match (member.obj.as_ref(), property.sym.as_ref()) {
-            (Expr::Ident(object), name)
-                if object.sym == *"Buffer" && !self.scope.contains_key("Buffer") =>
-            {
-                match name {
-                    "isEncoding" => (
-                        "(e: any): boolean => ['utf8','utf-8','hex','base64','base64url','ascii','latin1','binary','ucs2','ucs-2','utf16le','utf-16le'].includes(String(e).toLowerCase())".to_string(),
-                        false,
-                    ),
-                    _ => return Ok(None),
-                }
-            }
+            (Expr::Ident(object), "isEncoding") if object.sym == *"Buffer" && !self.scope.contains_key("Buffer") => (
+                "(e: any): boolean => ['utf8','utf-8','hex','base64','base64url','ascii','latin1','binary','ucs2','ucs-2','utf16le','utf-16le'].includes(String(e).toLowerCase())".to_string(),
+                false,
+            ),
             (Expr::Ident(object), "canParse")
                 if object.sym == *"URL" && !self.scope.contains_key("URL") =>
             {
