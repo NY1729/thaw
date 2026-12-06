@@ -1525,7 +1525,13 @@ mod export_asi_tests {
     #[test]
     fn export_list_needs_a_terminator_on_its_line() {
         assert!(crate::parse_javascript_module_located("var a = 1; export { a } null;").is_err());
-        for ok in ["var a = 1; export { a };", "var a = 1; export { a }\nnull;", "var a = 1; export { a } // c", "export {}", "var a; export { a } from 'x';"] {
+        for ok in [
+            "var a = 1; export { a };",
+            "var a = 1; export { a }\nnull;",
+            "var a = 1; export { a } // c",
+            "export {}",
+            "var a; export { a } from 'x';",
+        ] {
             assert!(crate::parse_javascript_module_located(ok).is_ok(), "{ok}");
         }
     }
