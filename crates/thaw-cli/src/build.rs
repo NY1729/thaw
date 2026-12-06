@@ -726,10 +726,21 @@ fn build_with_thaw_js_routing_inner(
     shared_rt: bool,
     lib_mode: Option<&LibBuildMode>,
 ) -> Result<(), String> {
-    let result = build_with_native_mode_routed(
+    let mut result = build_with_native_mode_routed(
         input, output, extra_links, bridge_dts, ffi_metadata, registry_dir, use_packages,
         static_link, assets, embed_native_addons, install_missing, icu4c, shared_rt, lib_mode,
     );
+    // A native `worker_threads` build that fails is retried once on thaw-js workers.
+    if result.is_err() && crate::native_workers::retry_without_native() {
+        if std::env::var_os("THAW_NATIVE_WORKERS_DEBUG").is_some() {
+            eprintln!("native worker_threads build failed, retrying on thaw-js: {:?}", result.as_ref().err());
+        }
+        result = build_with_native_mode_routed(
+            input, output, extra_links, bridge_dts, ffi_metadata, registry_dir, use_packages,
+            static_link, assets, embed_native_addons, install_missing, icu4c, shared_rt, lib_mode,
+        );
+    }
+    crate::native_workers::reset();
     match result {
         // A refusal or routed failure is a build error: thaw-js is the only engine, there is no retry.
         Err(error) if routed_failure_falls_back(&error) => {
@@ -793,6 +804,11 @@ fn build_with_native_mode_routed(
     phase_mark("start");
     let user_source = std::fs::read_to_string(input)
         .map_err(|e| format!("failed to read `{}`: {e}", input.display()))?;
+    // A program that spawns itself as a worker thread runs `node:worker_threads` natively.
+    let (user_source, _native_workers) = match crate::native_workers::install(input, &user_source) {
+        Some((source, guard)) => (source, Some(guard)),
+        None => (user_source, None),
+    };
     let scratch = BuildScratch::new(output)?;
     let external_native_dirs = (!embed_native_addons)
         .then(|| external_native_directories(output, &scratch))
@@ -1233,6 +1249,7 @@ fn build_with_native_mode_routed(
         compiler.set_live_add_branch(live_add_branch);
         // The table is registered in shared-runtime programs too: a DLL cannot resolve executable symbols (no RTLD_DEFAULT on Windows).
         compiler.set_host_symbol_table(lib_mode.is_none());
+        compiler.set_thread_local_globals(std::env::var_os("THAW_THREAD_LOCAL_GLOBALS").is_some());
         compiler.set_jit_aot(match std::env::var("THAW_JIT_AOT").as_deref() {
             Ok("1") => Some(true),
             Ok("0") => Some(false),

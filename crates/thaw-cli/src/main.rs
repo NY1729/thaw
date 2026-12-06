@@ -8,6 +8,7 @@ mod event_emitter_base;
 mod module_graph;
 mod msvc;
 mod napi_win;
+mod native_workers;
 mod rt_dll;
 // thaw-js calls thaw-std symbols that MSVC's linker wants defined even in this (non-program) binary.
 #[cfg(windows)]
