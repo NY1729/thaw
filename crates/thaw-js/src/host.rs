@@ -2596,7 +2596,13 @@ fn graph_node(
                 number("k") as u8,
                 number("pin") as u64,
             );
-            if off.checked_add(len).is_none_or(|end| end > store_len) {
+            // A typed array node (`k` >= 16) counts `l` in elements, not bytes.
+            let typed = crate::typed::Ty::from_wire_kind(kind);
+            let byte_len = len.checked_mul(typed.map_or(1, crate::typed::Ty::size));
+            if byte_len
+                .and_then(|bytes| off.checked_add(bytes))
+                .is_none_or(|end| end > store_len)
+            {
                 return Err("malformed byte store node".into());
             }
             // `u` is the address of the program's `thaw_bytes_unpin` (carried on the wire so this crate needs no link
@@ -2611,6 +2617,10 @@ fn graph_node(
             });
             // SAFETY: the compiled program's store is valid for `store_len` bytes and stays pinned until `release`.
             match kind {
+                16.. => match typed {
+                    Some(ty) => unsafe { it.typed_external(ptr, store_len, off, len, ty, release) },
+                    None => return Err("malformed byte store node".into()),
+                },
                 1 | 2 => {
                     let ab = unsafe { it.array_buffer_external(ptr, store_len, release) };
                     if kind == 2 {
@@ -3291,17 +3301,19 @@ impl WireOut {
             // store stays pinned until the program's view record is reclaimed.
             let external = match &v {
                 Value::Object(o) => match &*o.kind.borrow() {
-                    Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8) && !t.track && !t.rz => {
+                    // A fixed typed array crosses back by reference with its element kind (`k` 16 + code, `l` in
+                    // elements); a `Uint8Array` keeps kind 0.
+                    Kind::Typed(t) if !t.track && !t.rz => {
                         let len = t.view_len().unwrap_or(0);
                         (len > 0 && crate::typed::bytes_is_plain_owned(&t.data))
-                            .then(|| (t.data.clone(), t.off, len))
+                            .then(|| ((t.data.clone(), t.off, len), t.ty.wire_kind().unwrap_or(0)))
                     }
                     _ => None,
                 },
                 _ => None,
             };
             // An `ArrayBuffer` result is the whole store (`k` 1); a growable, shared, aliased or detached one stays a lease.
-            let external = external.map(|found| (found, 0)).or_else(|| match &v {
+            let external = external.or_else(|| match &v {
                 Value::Object(o) => match &*o.kind.borrow() {
                     Kind::ArrayBuffer(data) if crate::typed::bytes_is_plain_owned(data) => {
                         let len = crate::typed::bytes_raw(data).1;
@@ -3625,8 +3637,25 @@ fn typed_probe_text(it: &mut Interp, v: &Value) -> String {
     };
     // a Buffer answers its own name, so the console prints `<Buffer 61>` for one nested in a value
     let buffer = is_buffer_value(v);
-    let (name, len) = match &*o.kind.borrow() {
-        Kind::Typed(t) => (if buffer { "Buffer" } else { t.ty.name() }, t.cur_len()),
+    let (name, len, shared) = match &*o.kind.borrow() {
+        Kind::Typed(t) => (
+            if buffer { "Buffer" } else { t.ty.name() },
+            t.cur_len(),
+            !crate::typed::bytes_is_plain_owned(&t.data),
+        ),
+        // a SharedArrayBuffer prints its bytes (`{"n":"SharedArrayBuffer","b":[..]}`)
+        Kind::ArrayBuffer(_) => {
+            let is_shared = matches!(
+                crate::builtins::object_prototype_to_string(it, v),
+                Ok(Value::Str(tag)) if &*tag == "[object SharedArrayBuffer]"
+            );
+            return match array_buffer_bytes_json(v) {
+                bytes if is_shared && bytes != "null" => {
+                    format!(r#"{{"n":"SharedArrayBuffer","b":{bytes}}}"#)
+                }
+                _ => String::new(),
+            };
+        }
         _ => return String::new(),
     };
     let mut items = Vec::with_capacity(len);
@@ -3642,8 +3671,9 @@ fn typed_probe_text(it: &mut Interp, v: &Value) -> String {
         });
     }
     format!(
-        r#"{{"n":"{name}","v":[{}]{}}}"#,
+        r#"{{"n":"{name}","v":[{}]{}{}}}"#,
         items.join(","),
+        if shared { r#","sab":1"# } else { "" },
         typed_probe_extra(it, v)
     )
 }
