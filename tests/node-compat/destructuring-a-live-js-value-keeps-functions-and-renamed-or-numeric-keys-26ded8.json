@@ -1,0 +1,5 @@
+{
+  "name": "destructuring a live JS value keeps functions and renamed or numeric keys",
+  "expect": "matched",
+  "source": "import { Readable } from 'node:stream';\nasync function main(): Promise<void> {\n  const r: any = new Readable({ read() {} });\n  const ac = new AbortController();\n  const { signal } = ac;\n  console.log(typeof signal, signal.aborted);\n  const { push: p, readable: ok } = r;\n  console.log(typeof p, ok);\n  const { 0: first, 1: second } = [10, 20] as any;\n  console.log(first, second);\n}\n"
+}
