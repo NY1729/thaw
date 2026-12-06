@@ -445,6 +445,7 @@ pub(crate) fn install(entry: &Path, entry_source: &str) -> Option<(String, PlanG
     let mut roots = vec![entry.clone()];
     let mut next_root = 0;
     let mut any = false;
+    let mut spawns = false;
     let mut interrupts = false;
     while next_root < roots.len() {
         let root = roots[next_root].clone();
@@ -466,6 +467,7 @@ pub(crate) fn install(entry: &Path, entry_source: &str) -> Option<(String, PlanG
             }
             let (edited, spawned) = rewrite_module(&raw, &path, &entry, &mut worker_files)?;
             any |= spawned.imports;
+            spawns |= spawned.spawns;
             interrupts |= spawned.interrupts;
             sources.insert(path, edited);
             for file in &worker_files {
@@ -475,7 +477,8 @@ pub(crate) fn install(entry: &Path, entry_source: &str) -> Option<(String, PlanG
             }
         }
     }
-    if !any {
+    // Without a `new Worker(...)` nothing needs real threads: MessageChannel / MessagePort alone keep the thaw-js semantics.
+    if !any || !spawns {
         return None;
     }
     if !worker_files.is_empty() {
@@ -534,6 +537,8 @@ fn relative_specifier(dir: &Path, file: &Path) -> String {
 
 struct ModuleScan {
     imports: bool,
+    /// The module spawns at least one `new Worker(...)`.
+    spawns: bool,
     /// `process.exit`, `terminate()` or `resourceLimits`: code of a worker must be interruptible.
     interrupts: bool,
 }
@@ -559,6 +564,7 @@ fn rewrite_module(
                 source.to_string(),
                 ModuleScan {
                     imports: false,
+                    spawns: false,
                     interrupts: false,
                 },
             ))
@@ -611,6 +617,7 @@ fn rewrite_module(
         result,
         ModuleScan {
             imports: true,
+            spawns: scan.total > 0,
             interrupts,
         },
     ))
