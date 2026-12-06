@@ -1,0 +1,5 @@
+{
+  "name": "assert failure messages for 0 versus -0 and throws with an object validator",
+  "expect": "matched",
+  "source": "import assert from 'node:assert';\nfunction run(label: string, f: () => void): void { try { f(); console.log(label, 'no throw'); } catch (e: any) { console.log(label); console.log(e.message); } }\nasync function main(): Promise<void> {\n  run('zero', () => assert.strictEqual(0, -0));\n  run('one-two', () => assert.strictEqual(1, 2));\n  run('throws', () => assert.throws(() => { throw new Error('x'); }, { message: 'y' }));\n}\n"
+}
