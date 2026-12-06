@@ -213,5 +213,8 @@ fn with_proxy_environment_trap_order_and_loose_equals_errors() {
              var out = log.join(); try { 0 == y; } catch (e) { out += '|' + e.constructor.name; } out",
         )
         .expect("runs");
-    assert_eq!(it.to_str(&v).to_string(), "has:p,get:Symbol(Symbol.unscopables),has:p,set:p|RangeError");
+    assert_eq!(
+        it.to_str(&v).to_string(),
+        "has:p,get:Symbol(Symbol.unscopables),has:p,set:p|RangeError"
+    );
 }
