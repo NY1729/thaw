@@ -5632,8 +5632,15 @@ impl Interp {
         if too_nested(source) {
             return self.throw_error("RangeError", STACK_OVERFLOW);
         }
-        let parsed = thaw_parser::parse_javascript_script(source)
-            .or_else(|_| thaw_parser::parse_javascript(source));
+        // like `node`, text that is not a valid script is retried as an ES module (syntax detection);
+        // THAW_JS_GOAL=script (the test262 runner) pins the script goal, so module-only syntax is a SyntaxError
+        let parsed = thaw_parser::parse_javascript_script(source).or_else(|e| {
+            if std::env::var_os("THAW_JS_GOAL").is_some_and(|g| g == "script") {
+                Err(e)
+            } else {
+                thaw_parser::parse_javascript(source)
+            }
+        });
         self.run_parsed(source, parsed, true)
     }
 

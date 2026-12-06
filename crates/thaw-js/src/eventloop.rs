@@ -3104,6 +3104,9 @@ const PROMISE_PRELUDE: &str = r#"
   }
   var P = Promise;
   var markError = __thaw_mark_error;
+  // CreateDataProperty on a result array (an index setter on Array.prototype must not see it)
+  var defProp = Object.defineProperty;
+  function cdp(a, i) { defProp(a, i, { value: undefined, writable: true, enumerable: true, configurable: true }); }
   var AE = function (errors, message) {
     if (new.target === undefined && !(this instanceof AE)) return new AE(errors, message);
     if (message !== undefined) def(this, 'message', String(message));
@@ -3157,7 +3160,7 @@ const PROMISE_PRELUDE: &str = r#"
       var out = [], left = 1, i = 0;
       for (var x of it) {
         let idx = i++, done = false;
-        out.push(undefined);
+        cdp(out, idx);
         left++;
         resolve(x).then((v) => { if (done) return; done = true; out[idx] = v; if (--left === 0) res(out); }, rej);
       }
@@ -3169,7 +3172,7 @@ const PROMISE_PRELUDE: &str = r#"
       var out = [], left = 1, i = 0;
       for (var x of it) {
         let idx = i++, done = false;
-        out.push(undefined);
+        cdp(out, idx);
         left++;
         resolve(x).then(
           (v) => { if (done) return; done = true; out[idx] = { status: 'fulfilled', value: v }; if (--left === 0) res(out); },
@@ -3188,7 +3191,7 @@ const PROMISE_PRELUDE: &str = r#"
       var errs = [], left = 1, i = 0;
       for (var x of it) {
         let idx = i++, done = false;
-        errs.push(undefined);
+        cdp(errs, idx);
         left++;
         resolve(x).then(res, (e) => {
           if (done) return;

@@ -246,7 +246,12 @@ impl Walk {
 
     /// A function-level name; a name declared earlier (parameter, `var`, function) keeps its record.
     fn declare_fn_level(&mut self, name: &str, kind: DeclKind) {
-        if self.frames[0].iter().any(|&i| self.decls[i].name == name) {
+        if let Some(&i) = self.frames[0].iter().find(|&&i| self.decls[i].name == name) {
+            // a `var` of the function expression's own name is a fresh binding that shadows the self binding:
+            // the interpreter replaces it, so the function stays on the AST
+            if kind == DeclKind::Var && self.decls[i].kind == DeclKind::SelfName {
+                self.block(FallbackReason::SelfBinding);
+            }
             return;
         }
         self.declare(0, name, kind, 0, false);

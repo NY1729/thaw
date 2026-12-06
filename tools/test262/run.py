@@ -33,6 +33,10 @@ PENDING_REALM = set(open(os.path.join(os.path.dirname(os.path.abspath(__file__))
 def harness(n):
     if n not in HC:
         HC[n] = open(f'{T}/harness/{n}', encoding='utf-8').read() + '\n'
+        if n == 'propertyHelper.js':
+            # harness workaround: verifyProperty(this, "String", ...) deletes the global `String`, and this harness revision
+            # then calls it in _isCanonicalNumericIndexString (Node/V8 throw the same ReferenceError); use a captured primordial
+            HC[n] = 'var __String = String;\n' + HC[n].replace('return String(n) === value;', 'return __String(n) === value;')
     return HC[n]
 
 
@@ -98,7 +102,7 @@ def run_once(p, eng, tmp):
         try:
             r = subprocess.run(eng + [fn], capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=lim,
                                stdin=subprocess.DEVNULL, errors='replace',
-                               env=dict(os.environ, THAW_JS_REFERRER=os.path.abspath(p), THAW_JS_EXPOSE='durationformat'))
+                               env=dict(os.environ, THAW_JS_REFERRER=os.path.abspath(p), THAW_JS_EXPOSE='durationformat', THAW_JS_GOAL='script'))
         except subprocess.TimeoutExpired:
             os.unlink(fn)
             return dict(path=rel, status='timeout', message=mode)
