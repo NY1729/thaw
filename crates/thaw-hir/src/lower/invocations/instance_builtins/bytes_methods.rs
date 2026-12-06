@@ -938,6 +938,25 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// The numeric offset of a Buffer read/write: an explicit `undefined` (static, or an `any` that holds it) is the default `0`,
+    /// not `NaN`.
+    fn bytes_offset_number(&mut self, offset: HirExpr) -> Result<HirExpr, String> {
+        match self.infer_expr_type(&offset)? {
+            HirType::Undefined => Ok(HirExpr::Lit(HirLit::F64(0.0))),
+            HirType::Json if matches!(offset, HirExpr::Var(_) | HirExpr::Lit(_)) => {
+                let is_undefined = HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_is_undefined".into())), vec![offset.clone()]);
+                let value = self.coerce_primitive_to_number(offset)?;
+                Ok(HirExpr::Conditional(
+                    Box::new(is_undefined),
+                    Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+                    Box::new(value),
+                    HirType::F64,
+                ))
+            }
+            _ => self.coerce_primitive_to_number(offset),
+        }
+    }
+
     /// Node's `byteLength` check for the 1-6 byte `readUInt*`/`writeInt*` forms.
     fn bytes_byte_length_check(byte_length: &HirExpr) -> HirExpr {
         let number = |value: f64| HirExpr::Lit(HirLit::F64(value));
@@ -1099,7 +1118,8 @@ impl<'a> FnLowerer<'a> {
         let le_lit = HirExpr::Lit(HirLit::F64(if big_endian { 0.0 } else { 1.0 }));
         let number = |lowerer: &mut Self, value: HirExpr| lowerer.coerce_primitive_to_number(value);
         let result = if write {
-            let [value, offset] = arguments.as_slice() else {
+            // (extra arguments are ignored, as in Node)
+            let [value, offset, ..] = arguments.as_slice() else {
                 return Err(format!(
                     "`Buffer.prototype.{}` expects a value and an offset",
                     property.sym
@@ -1107,7 +1127,7 @@ impl<'a> FnLowerer<'a> {
             };
             let type_check = self.bytes_offset_type_check(offset)?;
             let value = number(self, value.clone())?;
-            let offset = number(self, offset.clone())?;
+            let offset = self.bytes_offset_number(offset.clone())?;
             let value = self.bind_bytes_number("__thaw_bytes_write_value", value, &mut bindings);
             let offset = self.bind_bytes_number("__thaw_bytes_write_offset", offset, &mut bindings);
             // Integer writes also reject a value outside the type's range.
@@ -1137,14 +1157,14 @@ impl<'a> FnLowerer<'a> {
                 )),
             )
         } else {
-            let [offset] = arguments.as_slice() else {
+            let [offset, ..] = arguments.as_slice() else {
                 return Err(format!(
                     "`Buffer.prototype.{}` expects an offset",
                     property.sym
                 ));
             };
             let type_check = self.bytes_offset_type_check(offset)?;
-            let offset = number(self, offset.clone())?;
+            let offset = self.bytes_offset_number(offset.clone())?;
             let offset = self.bind_bytes_number("__thaw_bytes_read_offset", offset, &mut bindings);
             let check = Self::bytes_access_check(&receiver, &offset, &width_lit, None);
             let check = match type_check {

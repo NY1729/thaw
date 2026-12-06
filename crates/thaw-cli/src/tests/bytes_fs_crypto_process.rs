@@ -1457,3 +1457,29 @@ fn legacy_buffer_number_and_static_compare_errors_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "ERR_INVALID_ARG_TYPE TypeError The \"string\" argument must be of type string. Received type number (42)\nERR_INVALID_ARG_TYPE The \"buf2\" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')\nERR_INVALID_ARG_TYPE The \"buf1\" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')\n-1 -1\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn buffer_default_offsets_and_computed_method_on_a_call_receiver_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-buffer_default_offsets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const buf = Buffer.from([0xa4, 0xfd, 0x48, 0xea, 0xcf, 0xff, 0xd9, 0x01, 0xde]);
+  console.log(buf.readInt8(undefined), buf.readUInt8(1, undefined), buf.writeInt8(23, undefined), buf[0]);
+  const names = ["readDoubleBE", "readUInt16LE"];
+  names.forEach((name) => {
+    try { (Buffer.alloc(1) as unknown as Record<string, (o: number) => number>)[name](1); } catch (e) {
+      console.log(name, (e as { code?: string }).code, (e as Error).name, (e as Error).message);
+    }
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "-92 253 1 23\nreadDoubleBE ERR_BUFFER_OUT_OF_BOUNDS RangeError Attempt to access memory outside buffer bounds\nreadUInt16LE ERR_BUFFER_OUT_OF_BOUNDS RangeError Attempt to access memory outside buffer bounds\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
