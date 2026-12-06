@@ -8,6 +8,32 @@ impl<'ctx> HirCompiler<'ctx> {
         let (main_fn, entry) = self.new_c_main();
         self.builder.position_at_end(entry);
         self.emit_stack_table_registration().unwrap();
+        if self.spawns_self_workers {
+            // Lets `thaw_worker_spawn_entry` start another thread that re-runs this program.
+            let register = self.module.get_function("thaw_worker_register_entry").unwrap_or_else(|| {
+                self.module.add_function(
+                    "thaw_worker_register_entry",
+                    self.context.void_type().fn_type(&[self.context.ptr_type(AddressSpace::default()).into()], false),
+                    Some(Linkage::External),
+                )
+            });
+            self.builder
+                .build_call(register, &[main_fn.as_global_value().as_pointer_value().into()], "register_worker_entry")
+                .unwrap();
+        }
+        if self.worker_stop_polls {
+            // The stop byte is thread-local: each thread running the program tells the runtime where its own is.
+            let pointer = self.context.ptr_type(AddressSpace::default());
+            let register = self.module.get_function("thaw_worker_register_stop_flag").unwrap_or_else(|| {
+                self.module.add_function(
+                    "thaw_worker_register_stop_flag",
+                    self.context.void_type().fn_type(&[pointer.into()], false),
+                    Some(Linkage::External),
+                )
+            });
+            let flag = self.module.get_global(WORKER_STOP_SYMBOL).unwrap();
+            self.builder.build_call(register, &[flag.as_pointer_value().into()], "register_worker_stop").unwrap();
+        }
         let cleanup = self.context.append_basic_block(main_fn, "entry_cleanup");
         self.builder.position_at_end(entry);
         // Live JS handles reaching a graph encoder or reader on the main thread
@@ -94,6 +120,26 @@ impl<'ctx> HirCompiler<'ctx> {
         }
         let main_returns_promise = self.frame_async_functions.contains_key("main")
             || self.promise_returning_functions.contains("main");
+        // A worker thread started for a separate worker file runs the boot dispatch instead of the user's main.
+        let after_user_main = match self.worker_boot.clone().and_then(|name| self.module.get_function(&name)) {
+            Some(boot) => {
+                let id = self.worker_entry_id().unwrap();
+                let separate = self
+                    .builder
+                    .build_float_compare(FloatPredicate::OGT, id, self.context.f64_type().const_zero(), "separate_worker_entry")
+                    .unwrap();
+                let boot_block = self.context.append_basic_block(main_fn, "worker_boot");
+                let main_block = self.context.append_basic_block(main_fn, "run_user_main");
+                let after_block = self.context.append_basic_block(main_fn, "after_user_main");
+                self.builder.build_conditional_branch(separate, boot_block, main_block).unwrap();
+                self.builder.position_at_end(boot_block);
+                self.builder.build_call(boot, &[id.into()], "call_worker_boot").unwrap();
+                self.builder.build_unconditional_branch(after_block).unwrap();
+                self.builder.position_at_end(main_block);
+                Some(after_block)
+            }
+            None => None,
+        };
         let completion = user_main.and_then(|user_main| {
             self.builder
                 .build_call(user_main, &[], "call_thaw_user_main")
@@ -263,6 +309,10 @@ impl<'ctx> HirCompiler<'ctx> {
                 )
                 .unwrap();
         }
+        if let Some(after_block) = after_user_main {
+            self.builder.build_unconditional_branch(after_block).unwrap();
+            self.builder.position_at_end(after_block);
+        }
         self.builder
             .build_call(
                 self.module
@@ -311,6 +361,19 @@ impl<'ctx> HirCompiler<'ctx> {
         }
         self.builder.build_unconditional_branch(cleanup).unwrap();
         self.builder.position_at_end(cleanup);
+        if self.worker_stop_polls {
+            // A stopped worker unwound through the stop sentinel: that is not an uncaught error.
+            let stopping = self.worker_stop_requested().unwrap();
+            let clear = self.context.append_basic_block(main_fn, "clear_stop_sentinel");
+            let proceed = self.context.append_basic_block(main_fn, "cleanup_after_stop");
+            self.builder.build_conditional_branch(stopping, clear, proceed).unwrap();
+            self.builder.position_at_end(clear);
+            let null = self.context.ptr_type(AddressSpace::default()).const_null();
+            self.builder.build_store(self.pending_exception().as_pointer_value(), null).unwrap();
+            self.clear_pending_native_text().unwrap();
+            self.builder.build_unconditional_branch(proceed).unwrap();
+            self.builder.position_at_end(proceed);
+        }
         self.finish_c_main(Some(js_status_slot));
     }
 

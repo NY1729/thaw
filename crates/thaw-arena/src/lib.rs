@@ -137,6 +137,8 @@ thread_local! {
     /// Bytes handed out since the last reset, and the amount after which
     /// `reset_if_grown` reclaims again.
     static BYTES_SINCE_RESET: Cell<usize> = const { Cell::new(0) };
+    /// A worker's `resourceLimits`: bytes handed out since the last reset after which the hook runs (once).
+    static MEMORY_LIMIT: Cell<Option<(usize, extern "C" fn())>> = const { Cell::new(None) };
     static NEXT_AUTO_RESET: Cell<usize> = const { Cell::new(AUTO_RESET_FLOOR) };
     /// Extra mark roots for one reset: the words of the stack scanned by `thaw_arena_poll`.
     static STACK_ROOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -690,6 +692,13 @@ fn run_metadata_reset_hooks(tracing: bool) {
     }
 }
 
+/// Runs `hook` once, on this thread, when the arena has handed out more than `max_bytes` since its last reset
+/// (a worker's `maxOldGenerationSizeMb`; an approximation of live memory, not V8's heap).
+#[no_mangle]
+pub extern "C" fn thaw_arena_set_memory_limit(max_bytes: usize, hook: extern "C" fn()) {
+    MEMORY_LIMIT.with(|limit| limit.set(Some((max_bytes, hook))));
+}
+
 /// Allocates `size` bytes aligned to `align` from the thread-local arena.
 /// Returns a null pointer if `align` isn't a valid alignment (a power of
 /// two) or the underlying allocation fails.
@@ -710,7 +719,19 @@ pub extern "C" fn thaw_arena_alloc(size: usize, align: usize) -> *mut u8 {
     let Ok(pointer) = pointer else {
         return std::ptr::null_mut();
     };
-    BYTES_SINCE_RESET.with(|bytes| bytes.set(bytes.get().saturating_add(size)));
+    let since = BYTES_SINCE_RESET.with(|bytes| {
+        bytes.set(bytes.get().saturating_add(size));
+        bytes.get()
+    });
+    MEMORY_LIMIT.with(|limit| {
+        if let Some((max, hook)) = limit.get() {
+            if since > max {
+                // One shot: the hook runs once per limit.
+                limit.set(None);
+                hook();
+            }
+        }
+    });
     stats::ALLOCS.with(|c| c.set(c.get() + 1));
     stats::BYTES_TOTAL.with(|c| c.set(c.get() + size as u64));
     if is_tracing() {

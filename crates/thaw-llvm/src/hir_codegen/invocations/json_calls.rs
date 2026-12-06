@@ -777,6 +777,20 @@ impl<'ctx> HirCompiler<'ctx> {
             "__thaw_json_brand_wrapper" => {
                 return self.compile_single_arg_call("thaw_json_brand_wrapper", args, "JSON wrapper brand");
             }
+            "__thaw_json_worker_encode" | "__thaw_json_worker_decode" => {
+                let [value] = args else {
+                    return Err(format!("`{name}` expects one operand"));
+                };
+                let value = self.compile_expr(value)?;
+                let runtime = if name == "__thaw_json_worker_encode" { "thaw_worker_encode" } else { "thaw_json_graph_decode" };
+                return self
+                    .builder
+                    .build_call(self.module.get_function(runtime).unwrap(), &[value.into()], "worker_codec")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| format!("`{name}` returned no value"));
+            }
             "__thaw_json_from_bytes" => {
                 let [source] = args else {
                     return Err("`__thaw_json_from_bytes` expects one operand".into());

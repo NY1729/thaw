@@ -10,3 +10,26 @@ fn entry_registers_the_stack_limit_slot_after_storing_the_limit() {
         .unwrap_or_else(|| panic!("slot not registered: {ir}"));
     assert!(limit < register, "register must follow the limit store: {ir}");
 }
+
+#[test]
+fn thread_local_globals_make_every_mutable_global_per_thread() {
+    let source = "let counter = 1; function bump(): void { counter += 1; } function main(): void { bump(); console.log(counter); }";
+    let module = thaw_parser::parse_typescript(source).unwrap();
+    let program = thaw_hir::lower_module(&module).unwrap();
+    let context = Context::create();
+    let ir_for = |thread_local: bool| {
+        let mut compiler = HirCompiler::new(&context, "thread_local_globals");
+        compiler.set_thread_local_globals(thread_local);
+        compiler.compile_program(&program).unwrap();
+        compiler.print_to_string()
+    };
+    let shared = ir_for(false);
+    assert!(shared.contains("@__thaw_pending_exception = internal global ptr"), "{shared}");
+    let per_thread = ir_for(true);
+    for global in ["__thaw_pending_exception", "__thaw_stack_limit", "__thaw_global_counter"] {
+        assert!(
+            per_thread.contains(&format!("@{global} = internal thread_local(localexec) global")),
+            "{global} must be thread-local: {per_thread}"
+        );
+    }
+}

@@ -1091,6 +1091,9 @@ impl<'ctx> HirCompiler<'ctx> {
 
         self.builder.position_at_end(header_bb);
         let poll_index = self.emit_arena_poll()?;
+        if self.worker_stop_polls {
+            self.emit_worker_stop_poll()?;
+        }
         // The condition block, like the body, is re-entered on every
         // iteration via the backward branch below -- so a closure built
         // while compiling `cond` that captures a pre-loop variable needs
@@ -1306,6 +1309,9 @@ impl<'ctx> HirCompiler<'ctx> {
         }
 
         self.builder.position_at_end(catch_bb);
+        if self.worker_stop_polls {
+            self.emit_stop_check_before_catch()?;
+        }
         let thrown = self
             .builder
             .build_load(

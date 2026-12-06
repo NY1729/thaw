@@ -1268,6 +1268,8 @@ unsafe extern "C" {
     fn thaw_typed_slice(buffer: *const u8, start: f64, end: f64, kind: f64) -> *mut u8;
     fn thaw_typed_alloc(n: f64, kind: f64) -> *mut u8;
     fn thaw_bytes_alloc(size: f64) -> *mut u8;
+    fn thaw_arraybuffer_alloc(size: f64) -> *mut u8;
+    fn thaw_bytes_as_u8(buffer: *mut u8) -> *mut u8;
     fn thaw_bytes_from_external(
         store_data: *mut u8,
         store_len: usize,
@@ -1509,9 +1511,15 @@ fn release_external_views(tracing: bool) {
     }
 }
 
-/// A fresh native `Buffer` holding a copy of `bytes`, as a `Value::Bytes`.
-fn native_buffer_from_bytes(bytes: &[u8]) -> Option<Value> {
-    let record = unsafe { thaw_bytes_alloc(bytes.len() as f64) };
+/// A fresh native byte value holding `bytes`: a Buffer, or the `ArrayBuffer` / `Uint8Array` named by a wire `k`.
+fn native_bytes_of_kind(bytes: &[u8], kind: Option<&str>) -> Option<Value> {
+    let record = unsafe {
+        match kind {
+            Some("ArrayBuffer") => thaw_arraybuffer_alloc(bytes.len() as f64),
+            Some("Uint8Array") => thaw_bytes_as_u8(thaw_bytes_alloc(bytes.len() as f64)),
+            _ => thaw_bytes_alloc(bytes.len() as f64),
+        }
+    };
     if record.is_null() {
         return None;
     }
@@ -4807,8 +4815,9 @@ fn write_graph_token(
     ids: &mut HashMap<usize, usize>,
     nodes: &mut Vec<Value>,
 ) {
-    // A native byte view crosses by reference: one `x` node per view record (thaw-js aliases the store).
-    if let Value::Bytes(bytes) = value {
+    // A native byte view crosses by reference: one `x` node per view record (thaw-js aliases the store). A message to
+    // another thread copies it instead (`thaw_worker_encode`): the store belongs to this thread's arena.
+    if let (Value::Bytes(bytes), false) = (value, GRAPH_COPY_BYTES.with(Cell::get)) {
         let key = bytes.record as usize;
         let index = *ids.entry(key).or_insert_with(|| {
             nodes.push(value.clone());
@@ -4876,6 +4885,38 @@ fn write_graph_token(
 fn trace_wire() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("THAW_JS_TRACE_WIRE").is_some())
+}
+
+thread_local! {
+    /// Set while encoding a message for another thread: byte views are copied into the wire, not aliased.
+    static GRAPH_COPY_BYTES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `thaw_json_graph_encode` for a message that another thread decodes (`worker.postMessage`).
+#[no_mangle]
+pub extern "C" fn thaw_worker_encode(value: *const Value) -> *const c_char {
+    GRAPH_COPY_BYTES.with(|flag| flag.set(true));
+    let mut text = thaw_json_graph_encode(value);
+    // A live JS-engine value cannot cross to another thread as a handle: copy it deeply (host query 60) and re-encode.
+    if !value.is_null() && !text.is_null() && to_str(text).contains("\"hdl\"") {
+        let wire = match unsafe { &*value } {
+            Value::Host(lease) => host_query_handle(lease.handle, 60),
+            _ => None,
+        };
+        if let Some(wire) = wire {
+            if trace_wire() {
+                eprintln!("worker_encode: copied wire {wire}");
+            }
+            if let Ok(wire) = CString::new(wire) {
+                text = thaw_json_graph_encode(thaw_json_graph_decode(wire.as_ptr()));
+            }
+        }
+    }
+    GRAPH_COPY_BYTES.with(|flag| flag.set(false));
+    if trace_wire() && !text.is_null() {
+        eprintln!("worker_encode: {}", to_str(text));
+    }
+    text
 }
 
 #[no_mangle]
@@ -5354,7 +5395,13 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                         }
                     })
                 });
-        if fields.len() != 1 && !array_with_properties {
+        // A byte node may also name its kind (`"k"`).
+        let bytes_with_kind = fields.len() == 2
+            && fields.get(b"b".as_slice()).is_some_and(Value::is_array)
+            && fields
+                .get(b"k".as_slice())
+                .is_some_and(|kind| kind.as_str().is_some());
+        if fields.len() != 1 && !array_with_properties && !bytes_with_kind {
             return None;
         }
         let node = if let Some(items) = fields.get(b"a".as_slice()).and_then(Value::as_array) {
@@ -5386,11 +5433,12 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 return None;
             }
             // A thaw-js byte result that cannot be viewed in place crosses as a copy: a native Buffer of its own.
-            native_buffer_from_bytes(
+            native_bytes_of_kind(
                 &bytes
                     .iter()
                     .filter_map(|byte| byte.as_f64().map(|n| n as u8))
                     .collect::<Vec<_>>(),
+                fields.get(b"k".as_slice()).and_then(Value::as_str),
             )?
         } else if let Some(handle) = fields.get(b"nh".as_slice()).and_then(Value::as_str) {
             let handle = handle.parse::<u64>().ok()?;
