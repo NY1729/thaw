@@ -2000,3 +2000,29 @@ fn native_shared_array_buffer_wait_on_a_bigint64_array_matches_node() {
     // Expected output produced by Node 22 running the same program.
     assert_eq!(output, "not-equal\ntimed-out\n0\n");
 }
+
+#[test]
+fn buffer_default_offsets_and_computed_method_on_a_call_receiver_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-buffer_default_offsets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"function main(): void {
+  const buf = Buffer.from([0xa4, 0xfd, 0x48, 0xea, 0xcf, 0xff, 0xd9, 0x01, 0xde]);
+  console.log(buf.readInt8(undefined), buf.readUInt8(1, undefined), buf.writeInt8(23, undefined), buf[0]);
+  const names = ["readDoubleBE", "readUInt16LE"];
+  names.forEach((name) => {
+    try { (Buffer.alloc(1) as unknown as Record<string, (o: number) => number>)[name](1); } catch (e) {
+      console.log(name, (e as { code?: string }).code, (e as Error).name, (e as Error).message);
+    }
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "-92 253 1 23\nreadDoubleBE ERR_BUFFER_OUT_OF_BOUNDS RangeError Attempt to access memory outside buffer bounds\nreadUInt16LE ERR_BUFFER_OUT_OF_BOUNDS RangeError Attempt to access memory outside buffer bounds\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
