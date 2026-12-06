@@ -978,6 +978,10 @@ impl<'ctx> HirCompiler<'ctx> {
                     .build_store(self.pending_exception().as_pointer_value(), value)
                     .map_err(|error| error.to_string())?;
                 self.clear_pending_native_text()?;
+                // A thrown error text (`\u{1}RangeError\u{1}..`) travels as the text-only packet, like a `throw` statement's.
+                if self.expr_hir_type(error) == Some(HirType::Str) {
+                    self.publish_text_only_exception(value)?;
+                }
                 if let Some(catch) = self.catch_stack.last().cloned() {
                     self.emit_stack_promise_cleanup_except(&catch.promise_boundary)?;
                     self.builder

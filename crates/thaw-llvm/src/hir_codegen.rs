@@ -1830,6 +1830,45 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(())
     }
 
+    /// Publishes a thrown string as the text-only exception packet (the tuple a `throw` of a framed error string
+    /// leaves): no object, text tag, and the string itself as the native text. A native callback that throws it
+    /// through thaw-js then reaches the engine as that error (name, message and code intact) instead of an
+    /// opaque `[native exception value]`.
+    fn publish_text_only_exception(&self, text: BasicValueEnum<'ctx>) -> Result<(), String> {
+        let ptr = self.context.ptr_type(AddressSpace::default());
+        let store = |slot: inkwell::values::PointerValue<'ctx>, value: BasicValueEnum<'ctx>| {
+            self.builder
+                .build_store(slot, value)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        store(
+            self.pending_exception_object().as_pointer_value(),
+            ptr.const_null().into(),
+        )?;
+        store(
+            self.pending_exception_value(PENDING_EXCEPTION_VALUE_TAG_SYMBOL)
+                .as_pointer_value(),
+            self.context.i64_type().const_int(4, false).into(),
+        )?;
+        store(
+            self.pending_exception_value(PENDING_EXCEPTION_F64_SYMBOL)
+                .as_pointer_value(),
+            self.context.f64_type().const_zero().into(),
+        )?;
+        store(
+            self.pending_exception_value(PENDING_EXCEPTION_I64_SYMBOL)
+                .as_pointer_value(),
+            self.context.i64_type().const_zero().into(),
+        )?;
+        store(
+            self.pending_exception_value(PENDING_EXCEPTION_BOOL_SYMBOL)
+                .as_pointer_value(),
+            self.context.bool_type().const_zero().into(),
+        )?;
+        self.mark_pending_native_text(text)
+    }
+
     fn mark_pending_native_text(
         &self,
         value: impl Into<BasicValueEnum<'ctx>>,
