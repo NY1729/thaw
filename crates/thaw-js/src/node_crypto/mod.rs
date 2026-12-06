@@ -322,7 +322,38 @@ pub(crate) fn install(interp: &mut Interp) {
     interp
         .global
         .declare("__thaw_crypto_random_hex", random, true);
+    // The JS half (87 KB of source) runs on the first read of one of the hidden globals it defines. Each is an
+    // accessor until then; the load redefines all of them as the data properties the eager install made.
+    let loaded = std::rc::Rc::new(std::cell::Cell::new(false));
+    let load = interp.native(move |it, _, _| {
+        if !loaded.replace(true) {
+            it.run_builtin(&format!("(function () {{\n{SOURCE}\n}})();"))
+                .unwrap_or_else(|_| panic!("node:crypto prelude must evaluate"));
+        }
+        Ok(Value::Undefined)
+    });
+    interp.global.declare("__thaw_crypto_load", load, true);
     interp
-        .run_builtin(&format!("(function () {{\n{SOURCE}\n}})();"))
-        .unwrap_or_else(|_| panic!("node:crypto prelude must evaluate"));
+        .run_builtin(LAZY_HOOK)
+        .unwrap_or_else(|_| panic!("node:crypto lazy hook must evaluate"));
 }
+
+impl Interp {
+    /// Runs the lazy JS half now. The scanner's method-name census (`known_method_names`) reads the realm's global
+    /// values directly, which sees none of the module's methods while the globals are still accessors.
+    pub(crate) fn force_node_crypto(&mut self) {
+        self.run_builtin("globalThis.__thaw_crypto_module;")
+            .unwrap_or_else(|_| panic!("node:crypto prelude must evaluate"));
+    }
+}
+
+/// The hidden globals `web/node_crypto.js` defines (builtin-module JS and `host.rs` read them).
+const LAZY_HOOK: &str = "(function () {
+  ['__thaw_crypto_module', '__thaw_Hash', '__thaw_Hmac', '__thaw_Cipheriv'].forEach(function (n) {
+    Object.defineProperty(globalThis, n, {
+      get: function () { __thaw_crypto_load(); var d = Object.getOwnPropertyDescriptor(globalThis, n); return d && 'value' in d ? d.value : undefined; },
+      set: function (v) { Object.defineProperty(globalThis, n, { value: v, writable: true, configurable: true }); },
+      configurable: true
+    });
+  });
+})();";
