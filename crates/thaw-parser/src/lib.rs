@@ -248,7 +248,7 @@ pub fn parse_javascript_with_source_map_named(
         return Err("failed to parse JavaScript source".into());
     }
     // sources parsed here may be CommonJS packages (sloppy, script-scoped): the top level is checked as a script
-    if let Some((span, msg)) = early::first_error(&module, true) {
+    if let Some((span, msg)) = early::first_error(&module, true, source, fm.start_pos.0) {
         let (line, col) = cm
             .try_lookup_char_pos(span.lo)
             .map(|l| (l.line, l.col.0 + 1))
@@ -335,7 +335,7 @@ pub fn parse_javascript_module_located(
     })?;
     match parser.take_errors().first() {
         None => {
-            if let Some((span, msg)) = early::first_error(&module, false) {
+            if let Some((span, msg)) = early::first_error(&module, false, source, fm.start_pos.0) {
                 return Err(failure(&cm, span, msg));
             }
             let mut module = module;
@@ -413,7 +413,7 @@ pub fn parse_javascript_eval_located(
                 ));
             }
             // one walk: early errors, `import.meta` and `super()`
-            let analysis = early::analyze(&module, true, !cx.private_names);
+            let analysis = early::analyze(&module, true, !cx.private_names, source, fm.start_pos.0);
             if let Some((span, msg)) = analysis.error {
                 return Err(failure(&cm, span, msg));
             }
