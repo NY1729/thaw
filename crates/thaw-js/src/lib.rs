@@ -5231,6 +5231,10 @@ impl Interp {
                     }
                     return Ok(false);
                 }
+                // `NaN`, `Infinity` and `undefined` are non-configurable properties of the global object
+                if self.global_prop(name).is_some_and(|p| !p.configurable) {
+                    return Ok(false);
+                }
                 return Ok(self.delete_global_binding(name).unwrap_or(true));
             }
             cur = s.parent.as_deref();
@@ -7311,26 +7315,44 @@ impl Interp {
                         return Ok(Value::Number(v));
                     }
                 }
-                let loc = self.loc_of(&u.arg, scope)?;
-                let old = self.read_loc(&loc, scope)?;
-                if let Value::BigInt(b) = &old {
+                // an identifier reference is resolved once (a `with` object's unscopables run once, and the write
+                // goes to the binding the read found)
+                let id_ref = match &*u.arg {
+                    a::Expr::Ident(i) => Some((self.resolve_ref(scope, &i.sym)?, i)),
+                    _ => None,
+                };
+                let loc = match &id_ref {
+                    Some(_) => None,
+                    None => Some(self.loc_of(&u.arg, scope)?),
+                };
+                let raw = match (&id_ref, &loc) {
+                    (Some((r, i)), _) => self.get_ref(r, i, scope)?,
+                    (None, Some(l)) => self.read_loc(l, scope)?,
+                    _ => unreachable!(),
+                };
+                // ToNumeric(oldValue): an object operand goes through ToPrimitive and its errors propagate
+                let old = self.numeric_operand(&raw)?;
+                let new = if let Value::BigInt(b) = &old {
                     let one = num_bigint::BigInt::from(1);
-                    let new = bigint::big(if matches!(u.op, a::UpdateOp::PlusPlus) {
+                    bigint::big(if matches!(u.op, a::UpdateOp::PlusPlus) {
                         &**b + one
                     } else {
                         &**b - one
-                    });
-                    self.write_loc(&loc, new.clone(), scope)?;
-                    return Ok(if u.prefix { new } else { old });
-                }
-                let old = self.num(&old);
-                let new = if matches!(u.op, a::UpdateOp::PlusPlus) {
-                    old + 1.0
+                    })
                 } else {
-                    old - 1.0
+                    let n = self.num(&old);
+                    Value::Number(if matches!(u.op, a::UpdateOp::PlusPlus) {
+                        n + 1.0
+                    } else {
+                        n - 1.0
+                    })
                 };
-                self.write_loc(&loc, Value::Number(new), scope)?;
-                Ok(Value::Number(if u.prefix { new } else { old }))
+                match (&id_ref, &loc) {
+                    (Some((r, i)), _) => self.put_ref(r, i, new.clone(), scope)?,
+                    (None, Some(l)) => self.write_loc(l, new.clone(), scope)?,
+                    _ => unreachable!(),
+                }
+                Ok(if u.prefix { new } else { old })
             }
             a::Expr::Bin(b) => match b.op {
                 a::BinaryOp::LogicalAnd => {
@@ -7506,7 +7528,15 @@ impl Interp {
                             )
                         }
                         Some(v) => v,
-                        None => Value::Undefined,
+                        // a property of the global object itself (an accessor): its getter runs once
+                        None => match self.global_own_slot(&i.sym) {
+                            Some(Slot::Data(v)) => v,
+                            Some(Slot::Accessor { get: Some(g), .. }) => {
+                                let this = Value::Object(self.global_object.clone());
+                                self.call(&g, &this, &[])?
+                            }
+                            _ => Value::Undefined,
+                        },
                     },
                     other => self.eval(other, scope)?,
                 };
@@ -7524,7 +7554,7 @@ impl Interp {
                     Value::Object(_) => "object",
                 }))
             }
-            a::UnaryOp::Delete => match &*u.arg {
+            a::UnaryOp::Delete => match unparen(&u.arg) {
                 a::Expr::Member(m) => {
                     let obj = self.eval(&m.obj, scope)?;
                     let key = self.member_key(&m.prop, scope)?;
@@ -7560,7 +7590,11 @@ impl Interp {
                     }
                     self.throw_error("ReferenceError", "Unsupported reference to 'super'")
                 }
-                _ => Ok(Value::Bool(true)),
+                // any other operand is evaluated for its effects, then `delete` is true
+                other => {
+                    self.eval(other, scope)?;
+                    Ok(Value::Bool(true))
+                }
             },
             _ => {
                 let v = self.eval(&u.arg, scope)?;
@@ -8304,6 +8338,11 @@ impl Interp {
             ) {
                 lp0 = self.primitive_of(l, hint)?;
                 rp0 = self.primitive_of(r, hint)?;
+                // ToPrimitive may itself return a Symbol (`y[Symbol.toPrimitive] = () => Symbol()`): ToNumber / ToString throw
+                if matches!(op, B::Add) && (is_symbol_object(&lp0) || is_symbol_object(&rp0)) {
+                    return self
+                        .throw_error("TypeError", "Cannot convert a Symbol value to a primitive");
+                }
                 (&lp0, &rp0)
             } else {
                 (l, r)
@@ -9389,6 +9428,14 @@ impl Visit for Names {
 }
 
 /// Declare every `var` in `stmts` (not crossing function boundaries) as `undefined` in `scope`.
+/// An expression without its enclosing parentheses.
+fn unparen(mut e: &a::Expr) -> &a::Expr {
+    while let a::Expr::Paren(p) = e {
+        e = &p.expr;
+    }
+    e
+}
+
 fn hoist_vars(stmts: &[a::Stmt], scope: &Rc<Scope>) {
     declare_hoisted(&hoisted_names(stmts), scope);
 }

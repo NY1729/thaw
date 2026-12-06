@@ -208,3 +208,25 @@ fn try_and_with_completion_values() {
         .expect("runs");
     assert_eq!(it.to_str(&v).to_string(), ",3,7,,7,42,,,3");
 }
+
+// Operator leftovers: update expressions resolve their reference once, `+` rejects a Symbol returned by
+// Symbol.toPrimitive, `delete` evaluates a call operand and refuses non-configurable globals, `typeof` runs a
+// global accessor's getter once.
+#[test]
+fn update_delete_typeof_and_symbol_addition_leftovers() {
+    let mut it = Interp::new();
+    let v = it
+        .run_sloppy(
+            "var r = []; var scope = { get x() { delete this.x; return 2; } }; with (scope) { x++; } r.push(scope.x);\
+             var y = { [Symbol.toPrimitive]() { return Symbol.toPrimitive; } };\
+             try { 0 + y; } catch (e) { r.push(e.constructor.name); }\
+             var called = false; r.push(delete (function () { called = true; })(), called, delete NaN);\
+             var n = 0; Object.defineProperty(this, 'acc', { get() { n++; return 1; } }); r.push(typeof acc, n);\
+             var o = { valueOf() { return 1; } }; var z = o++; r.push(z, o); r.join()",
+        )
+        .expect("runs");
+    assert_eq!(
+        it.to_str(&v).to_string(),
+        "3,TypeError,true,true,false,number,1,1,2"
+    );
+}
