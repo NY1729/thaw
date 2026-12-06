@@ -279,3 +279,15 @@ fn nonunicode_surrogate_pair_escapes_are_two_units() {
         "true true true true"
     );
 }
+
+#[test]
+fn promise_combinator_result_arrays_do_not_invoke_prototype_setters() {
+    let mut it = Interp::new();
+    it.run(
+        "var called = 0; Object.defineProperty(Array.prototype, '0', { set(v) { called++; }, configurable: true });\
+         Promise.all([1, 2]).then(function (v) { console.log(called, v.length, v[1]); });",
+    )
+    .expect("runs");
+    it.run_event_loop().expect("loop");
+    assert_eq!(it.out.join("|"), "0 2 2");
+}
