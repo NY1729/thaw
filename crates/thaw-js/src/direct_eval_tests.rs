@@ -187,7 +187,10 @@ fn function_expression_self_name_is_immutable_and_shadowable() {
         out.push((function g3() { var g3 = 5; return g3; })(), (function g4(g4) { return g4; })(3), (function g5() { function g5() { return 7; } return g5(); })(), (function g6() { var g6; return typeof g6; })());")
         .expect("runs");
     let v = it.run("out.join()").expect("joins");
-    assert_eq!(it.to_str(&v).to_string(), "function,TypeError,5,3,7,undefined");
+    assert_eq!(
+        it.to_str(&v).to_string(),
+        "function,TypeError,5,3,7,undefined"
+    );
 }
 
 // Completion values of try/catch/finally and with (ECMA-262 UpdateEmpty).

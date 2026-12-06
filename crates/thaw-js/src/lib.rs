@@ -2498,7 +2498,10 @@ impl Interp {
             // object stays an object there; ToString runs afterwards)
             if Rc::ptr_eq(target, &self.object_proto)
                 || (Rc::ptr_eq(target, &self.string_proto)
-                    && matches!(name, "replace" | "replaceAll" | "match" | "search" | "split"))
+                    && matches!(
+                        name,
+                        "replace" | "replaceAll" | "match" | "search" | "split"
+                    ))
             {
                 fo.raw_this.set(true);
             }
@@ -5283,7 +5286,10 @@ impl Interp {
                 Some(Some(false)) => {
                     // a sloppy write to a function expression's own name is silently dropped
                     if !strict
-                        && s.vars.borrow().get(name).is_some_and(|b| b.origin == Origin::SelfName)
+                        && s.vars
+                            .borrow()
+                            .get(name)
+                            .is_some_and(|b| b.origin == Origin::SelfName)
                     {
                         return Ok(());
                     }
@@ -7553,11 +7559,10 @@ impl Interp {
                 let v = self.eval(&u.arg, scope)?;
                 // `-`, `+` and `~` convert an object operand through ToPrimitive first (`-Object(1n)` is a BigInt negation)
                 let v = match (&v, u.op) {
-                    (Value::Object(_), a::UnaryOp::Minus | a::UnaryOp::Plus | a::UnaryOp::Tilde)
-                        if !is_symbol_object(&v) =>
-                    {
-                        self.primitive_of(&v, extras::Hint::Number)?
-                    }
+                    (
+                        Value::Object(_),
+                        a::UnaryOp::Minus | a::UnaryOp::Plus | a::UnaryOp::Tilde,
+                    ) if !is_symbol_object(&v) => self.primitive_of(&v, extras::Hint::Number)?,
                     _ => v,
                 };
                 Ok(match u.op {
@@ -8234,7 +8239,17 @@ impl Interp {
         // numeric operators convert the left operand completely (ToPrimitive, Symbol check) before the right one
         if matches!(
             op,
-            B::Sub | B::Mul | B::Div | B::Mod | B::Exp | B::BitAnd | B::BitOr | B::BitXor | B::LShift | B::RShift | B::ZeroFillRShift
+            B::Sub
+                | B::Mul
+                | B::Div
+                | B::Mod
+                | B::Exp
+                | B::BitAnd
+                | B::BitOr
+                | B::BitXor
+                | B::LShift
+                | B::RShift
+                | B::ZeroFillRShift
         ) && (matches!(l, Value::Object(_)) || matches!(r, Value::Object(_)))
         {
             let ln = self.numeric_operand(l)?;
@@ -8325,7 +8340,11 @@ impl Interp {
             B::Exp => {
                 let (x, y) = num(self)?;
                 // `powf` differs from Number::exponentiate when |x| is 1 and y is infinite (NaN in JS)
-                Value::Number(if x.abs() == 1.0 && y.is_infinite() { f64::NAN } else { x.powf(y) })
+                Value::Number(if x.abs() == 1.0 && y.is_infinite() {
+                    f64::NAN
+                } else {
+                    x.powf(y)
+                })
             }
             B::BitAnd => {
                 let (x, y) = num(self)?;

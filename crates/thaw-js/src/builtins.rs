@@ -827,7 +827,10 @@ impl Interp {
         if let Some(pat @ Value::Object(o)) = args.first() {
             let key = self.well_known_key(sym);
             if self.regexp_of(pat).is_some()
-                && matches!(find_own(o, &key), Some((Slot::Data(Value::Undefined | Value::Null), _)))
+                && matches!(
+                    find_own(o, &key),
+                    Some((Slot::Data(Value::Undefined | Value::Null), _))
+                )
             {
                 out[0] = Value::Str(self.tostr(pat)?);
             }
@@ -899,7 +902,11 @@ impl Interp {
         if matches!(pat, Value::Object(_)) {
             return Ok(None);
         }
-        let src: JsStr = if matches!(pat, Value::Undefined) { "(?:)".into() } else { self.tostr(pat)? };
+        let src: JsStr = if matches!(pat, Value::Undefined) {
+            "(?:)".into()
+        } else {
+            self.tostr(pat)?
+        };
         let rx = self.new_regexp(&src, "")?;
         let key = self.well_known_key(sym);
         let m = self.get(&rx, &key)?;
@@ -948,7 +955,10 @@ pub(crate) fn split_astral_pairs(s: &str) -> Option<String> {
 
 /// [`split_astral_pairs`] for a pattern source: group names (`(?<name>` and `\k<name>`) keep their characters whole.
 pub(crate) fn split_astral_pattern(src: &str) -> Option<String> {
-    if !src.chars().any(|c| ('\u{10000}'..'\u{10F800}').contains(&c)) {
+    if !src
+        .chars()
+        .any(|c| ('\u{10000}'..'\u{10F800}').contains(&c))
+    {
         return None;
     }
     let cs: Vec<char> = src.chars().collect();
@@ -961,7 +971,10 @@ pub(crate) fn split_astral_pattern(src: &str) -> Option<String> {
             in_name = c != '>';
             out.push(c);
         } else if (c == '\\' && cs.get(i + 1) == Some(&'k') && cs.get(i + 2) == Some(&'<'))
-            || (c == '(' && cs.get(i + 1) == Some(&'?') && cs.get(i + 2) == Some(&'<') && !matches!(cs.get(i + 3), Some('=') | Some('!')))
+            || (c == '('
+                && cs.get(i + 1) == Some(&'?')
+                && cs.get(i + 2) == Some(&'<')
+                && !matches!(cs.get(i + 3), Some('=') | Some('!')))
         {
             out.extend(&cs[i..i + 3]);
             i += 3;
@@ -1201,7 +1214,10 @@ impl Interp {
                 } else {
                     split_astral_pattern(source)
                 };
-                let compiled = match regress::Regex::with_flags(split_source.as_deref().unwrap_or(source), engine_flags.as_str()) {
+                let compiled = match regress::Regex::with_flags(
+                    split_source.as_deref().unwrap_or(source),
+                    engine_flags.as_str(),
+                ) {
                     Ok(r) => Rc::new(r),
                     Err(e) => {
                         return self.throw_error(
@@ -1286,7 +1302,13 @@ impl Interp {
     }
 
     /// `regexp_exec` over `s`; `orig` is the unsplit text (`input`) when `s` is its pair-split form.
-    fn regexp_exec_in(&mut self, re_obj: &Obj, re: &regress::Regex, s: &JsStr, orig: Option<&JsStr>) -> R<Value> {
+    fn regexp_exec_in(
+        &mut self,
+        re_obj: &Obj,
+        re: &regress::Regex,
+        s: &JsStr,
+        orig: Option<&JsStr>,
+    ) -> R<Value> {
         let join = |x: &str| -> Value {
             if orig.is_some() {
                 Value::str(&join_astral_pairs(x))
@@ -1353,11 +1375,7 @@ impl Interp {
                 // the groups object has a null prototype
                 let g = new_obj(None, Kind::Plain);
                 for (n, r) in &named {
-                    put(
-                        &g,
-                        n,
-                        r.clone().map_or(Value::Undefined, |r| join(&s[r])),
-                    );
+                    put(&g, n, r.clone().map_or(Value::Undefined, |r| join(&s[r])));
                 }
                 put(ao, "groups", Value::Object(g));
             }
@@ -4072,7 +4090,9 @@ impl Interp {
                 if s.is_ascii() {
                     s.to_string()
                 } else {
-                    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(s).into_owned()
+                    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+                        .normalize(s)
+                        .into_owned()
                 }
             };
             Ok(Value::Number(match collate(&nfc(&a), &nfc(&b)) {
@@ -4187,7 +4207,13 @@ impl Interp {
                 let orig = s.clone();
                 let s = rx_subject(&ro, &orig);
                 let joined = s.len() != orig.len();
-                let part = |x: &str| if joined { Value::str(&join_astral_pairs(x)) } else { Value::str(x) };
+                let part = |x: &str| {
+                    if joined {
+                        Value::str(&join_astral_pairs(x))
+                    } else {
+                        Value::str(x)
+                    }
+                };
                 if s.is_empty() {
                     if re.find(&s).is_none() {
                         parts.push(Value::Str(s.clone()));
