@@ -470,7 +470,61 @@ pub fn required_runtime_features(source: &str) -> std::collections::BTreeSet<&'s
         ("zstd", &["zstd", "Zstd"][..]),
     ].into_iter().filter_map(|(feature, markers)| {
         markers.iter().any(|marker| source.contains(marker)).then_some(feature)
-    }).collect()
+    }).chain(gated_natives(source)).collect()
+}
+
+/// Whether `word` occurs in `source` as a whole identifier-like word (`net` in `require("net")`, not in `magnet`).
+fn has_word(source: &str, word: &str) -> bool {
+    source.match_indices(word).any(|(at, _)| {
+        let before = source[..at].chars().next_back();
+        let after = source[at + word.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
+}
+
+/// Whether the text can name a module or run code the scan cannot see: a `require`/`import(` whose argument is not
+/// a string literal, `eval`, the `Function` constructor, `createRequire`, process bindings, code in other realms or
+/// processes (workers, child processes, `vm`).
+fn reaches_unseen_code(source: &str) -> bool {
+    let computed = |call: &str| {
+        source.match_indices(call).any(|(at, _)| {
+            let before = source[..at].chars().next_back();
+            let next = source[at + call.len()..].trim_start().chars().next();
+            !before.is_some_and(is_ident) && !matches!(next, Some('\'' | '"'))
+        })
+    };
+    computed("require(")
+        || computed("import(")
+        || ["eval", "Function", "createRequire", "Worker", "worker_threads", "child_process", "cluster", "vm", "binding", "dlopen", "loadScript"]
+            .iter()
+            .any(|w| has_word(source, w))
+}
+
+/// Which of the gated thaw-js native groups (cargo features `zlib`, `tls`, `node-crypto`) the text may reach, as
+/// `needs-zlib`, `needs-tls`, `needs-crypto`. Conservative: all three when the text reaches unseen code, and a
+/// group's markers include every way a module of it is named or implied (HTTP, fetch and sockets pull in zlib for
+/// content decoding and tls for `https`). A group is left out only when no marker occurs in any source text.
+pub fn gated_natives(source: &str) -> Vec<&'static str> {
+    if reaches_unseen_code(source) {
+        return vec!["needs-zlib", "needs-tls", "needs-crypto"];
+    }
+    let network = ["net", "tls", "http", "https", "http2", "fetch", "undici", "XMLHttpRequest", "WebSocket", "ws", "wss"]
+        .iter()
+        .any(|w| has_word(source, w))
+        || ["__thaw_net", "__thaw_http", "ssl", "SSL", "TLS"].iter().any(|m| source.contains(m));
+    let zlib = network
+        || [
+            "zlib", "Zlib", "gzip", "Gzip", "gunzip", "deflate", "Deflate", "inflate", "Inflate", "brotli", "Brotli",
+            "zstd", "Zstd", "unzip", "Compression", "__thaw_zlib_",
+        ]
+        .iter()
+        .any(|m| source.contains(m));
+    let tls = network || source.contains("__thaw_tls_");
+    let crypto = ["crypto", "Crypto", "__thaw_crypto"].iter().any(|m| source.contains(m));
+    [(zlib, "needs-zlib"), (tls, "needs-tls"), (crypto, "needs-crypto")]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect()
 }
 
 pub fn generate_module_init(bundles: &[ModuleBundle]) -> String {
