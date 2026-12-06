@@ -22,7 +22,7 @@ fn main() {
         };
         let is_mjs = path.ends_with(".mjs");
         let cm: Lrc<SourceMap> = Default::default();
-        let fm = cm.new_source_file(Lrc::new(FileName::Custom(path.into())), src);
+        let fm = cm.new_source_file(Lrc::new(FileName::Custom(path.into())), src.clone());
         let syntax = Syntax::Es(EsSyntax {
             explicit_resource_management: true,
             ..Default::default()
@@ -75,7 +75,7 @@ fn main() {
             continue;
         };
         parsed += 1;
-        if let Some((span, msg)) = early::first_error(&module, script) {
+        if let Some((span, msg)) = early::first_error(&module, script, &src, fm.start_pos.0) {
             flagged += 1;
             let loc = cm.lookup_char_pos(span.lo);
             println!("{path}:{}:{} {msg}", loc.line, loc.col.0 + 1);

@@ -37,7 +37,7 @@ fn main() {
                 shebang: script.shebang,
             };
             let t = Instant::now();
-            let r = early::first_error(&module, true);
+            let r = early::first_error(&module, true, &src, fm.start_pos.0);
             early_t += t.elapsed();
             assert!(r.is_none(), "{path}: unexpected early error");
         }

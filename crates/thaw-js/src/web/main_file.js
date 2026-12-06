@@ -162,7 +162,7 @@ Object.defineProperty(globalThis, '__thaw_run_main_file', {
           };
           require.cache = cache;
           require.main = mainModule;
-          Function('module', 'exports', 'require', '__filename', '__dirname', found.source.replace(/^#![^\r\n  ]*/, ''))
+          Function('module', 'exports', 'require', '__filename', '__dirname', found.source.replace(/^#![^\r\n\u2028\u2029]*/, ''))
             .call(module.exports, module, module.exports, require, found.path, module.path);
         }
         module.loaded = true;
