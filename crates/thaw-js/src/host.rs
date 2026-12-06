@@ -2608,6 +2608,26 @@ fn graph_node(
             // `u` is the address of the program's `thaw_bytes_unpin` (carried on the wire so this crate needs no link
             // dependency on it; 0 when the writer pinned nothing).
             let unpin = number("u") as usize;
+            if number("sh") != 0.0 {
+                crate::typed::SAB_SHARE.with(|slot| slot.set(number("sh") as usize));
+            }
+            // A shared store (`sh`: the program's share function) becomes a real SharedArrayBuffer (atomic `Atomics`).
+            if number("sh") != 0.0
+                && matches!(kind, 1 | 0 | 3 | 16..)
+                && (ptr as usize).is_multiple_of(8)
+            {
+                let view = match kind {
+                    1 => None,
+                    16.. => typed.map(|ty| (ty, off, len)),
+                    _ => Some((crate::typed::Ty::U8, off, len)),
+                };
+                if kind == 1 || view.is_some() {
+                    // SAFETY: the program's shared store is valid for `store_len` bytes until `unpin(pin)`.
+                    let shared = unsafe { it.shared_external(ptr, store_len, view, unpin, pin) };
+                    cx.memo[index] = Some(shared.clone());
+                    return Ok(shared);
+                }
+            }
             let release: Box<dyn FnOnce()> = Box::new(move || {
                 if unpin != 0 {
                     // SAFETY: the same process wrote the address of an `extern "C" fn(u64)`.
@@ -3265,6 +3285,43 @@ fn deep_special_node(
         },
         _ => None,
     };
+    // A typed view over an aliased shared store crosses as the store id plus the view's byte offset, length and element kind.
+    if let Value::Object(o) = v {
+        if let Kind::Typed(t) = &*o.kind.borrow() {
+            let share = crate::typed::SAB_SHARE.with(Cell::get);
+            if let (true, Some(ptr), Some(wire)) =
+                (share != 0, t.data.external_ptr(), t.ty.wire_kind())
+            {
+                // SAFETY: the address of an `extern "C" fn(*const u8) -> f64` the program wrote on the wire.
+                let share: extern "C" fn(*const u8) -> f64 = unsafe { std::mem::transmute(share) };
+                let id = share(ptr);
+                if id != 0.0 {
+                    let length = t.window().len() / t.ty.size();
+                    out.nodes.push(format!(
+                        "{{\"sab\":{id},\"o\":{},\"l\":{length},\"t\":{}}}",
+                        t.off,
+                        wire - 16
+                    ));
+                    return Ok(Some(format!("{{\"r\":{}}}", out.nodes.len() - 1)));
+                }
+            }
+        }
+    }
+    // An aliased SharedArrayBuffer of the program crosses by store id (the receiver shares it), never by copy.
+    if let Value::Object(o) = v {
+        if let Kind::ArrayBuffer(data) = &*o.kind.borrow() {
+            let share = crate::typed::SAB_SHARE.with(Cell::get);
+            if let (true, Some(ptr)) = (share != 0, data.external_ptr()) {
+                // SAFETY: the address of an `extern "C" fn(*const u8) -> f64` the program wrote on the wire.
+                let share: extern "C" fn(*const u8) -> f64 = unsafe { std::mem::transmute(share) };
+                let id = share(ptr);
+                if id != 0.0 {
+                    out.nodes.push(format!("{{\"sab\":{id}}}"));
+                    return Ok(Some(format!("{{\"r\":{}}}", out.nodes.len() - 1)));
+                }
+            }
+        }
+    }
     if let Some((bytes, kind)) = bytes {
         let items: Vec<String> = bytes.iter().map(u8::to_string).collect();
         out.nodes
