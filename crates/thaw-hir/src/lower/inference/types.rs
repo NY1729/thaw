@@ -1180,6 +1180,7 @@ impl<'a> FnLowerer<'a> {
                     }
                     "__thaw_bytes_read_i64" => return Ok(HirType::BigInt),
                     "__thaw_bytes_equals" => return Ok(HirType::Bool),
+                    "__thaw_bytes_compare" => return Ok(HirType::F64),
                     "__thaw_bytes_from_string" | "__thaw_bytes_alloc" | "__thaw_bytes_alloc_fill"
                     | "__thaw_arraybuffer_alloc" | "__thaw_dataview_new" | "__thaw_arraybuffer_transfer"
                     | "__thaw_bytes_from_array" | "__thaw_bytes_concat"

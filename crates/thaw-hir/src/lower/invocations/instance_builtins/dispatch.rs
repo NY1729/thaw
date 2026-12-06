@@ -1132,6 +1132,7 @@ impl<'a> FnLowerer<'a> {
             other if Self::bytes_bigint_accessor(other).is_some() => {
                 self.lower_native_bytes_bigint_accessor(member, property, call)
             }
+            "compare" => self.lower_native_bytes_compare(member, call),
             "transfer" | "transferToFixedLength" => self.lower_native_arraybuffer_transfer(member, property, call),
             "resize" | "grow" => self.lower_native_arraybuffer_resize(member, property, call),
             other if Self::dataview_accessor(other).is_some() => {

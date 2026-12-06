@@ -102,6 +102,7 @@ thaw_bytes_alloc
 thaw_bytes_alloc_fill
 thaw_bytes_byte_length
 thaw_bytes_byte_offset
+thaw_bytes_compare
 thaw_bytes_concat
 thaw_bytes_copy
 thaw_bytes_equals
