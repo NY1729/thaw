@@ -1,0 +1,5 @@
+{
+  "name": "a Symbol passed to a URLSearchParams method throws TypeError like ToString",
+  "expect": "matched",
+  "source": "async function main(): Promise<void> {\n  const params = new URLSearchParams('a=1');\n  const sym = Symbol('d');\n  for (const call of [() => params.get(sym as any), () => params.append(sym as any, 'x'), () => params.has('a', sym as any)]) {\n    try { call(); console.log('no throw'); } catch (e: any) { console.log(e.name, e.message); }\n  }\n  console.log(params.get('a'));\n}\n"
+}
