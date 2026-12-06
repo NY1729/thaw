@@ -863,6 +863,11 @@ impl<'a> FnLowerer<'a> {
                         let is_callback = |this: &Self, argument: &swc_ecma_ast::ExprOrSpread| match argument.expr.as_ref() {
                             Expr::Arrow(_) | Expr::Fn(_) => true,
                             Expr::Lit(_) | Expr::Tpl(_) => false,
+                            // `end(x)` alone is a chunk unless `x` is known to be a function.
+                            other if call.args.len() == 1 => matches!(
+                                this.peek_type_without_lowering(other),
+                                Some(HirType::Function(..)) | Some(HirType::CallableFunction(..))
+                            ),
                             other => !matches!(
                                 this.peek_type_without_lowering(other),
                                 Some(HirType::Str) | Some(HirType::StrLiteral(_)) | Some(HirType::Bytes) | Some(HirType::Undefined)
