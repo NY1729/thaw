@@ -3712,6 +3712,101 @@ impl<'a> FnLowerer<'a> {
         value: HirExpr,
         helper_name: &str,
     ) -> Result<HirExpr, String> {
+        if helper_name == crate::compiler_helpers::UNARY_PLUS {
+            if let Some(fused) = self.fused_typed_array_number_read(&value, helper_name)? {
+                return Ok(fused);
+            }
+        }
+        self.dynamic_value_to_number_handle(value, helper_name)
+    }
+
+    /// `+u[i]` / `+u.length` on a live value that may be a typed array: one host call reads the element (or the length)
+    /// as a number without creating a handle; any other value takes the generic property read.
+    fn fused_typed_array_number_read(&mut self, value: &HirExpr, helper_name: &str) -> Result<Option<HirExpr>, String> {
+        let HirExpr::Call(callee, args) = value else { return Ok(None) };
+        let [receiver, key] = args.as_slice() else { return Ok(None) };
+        if !matches!(callee.as_ref(), HirExpr::Var(name) if name == "getDynamicProperty")
+            || self.infer_expr_type(receiver)? != HirType::JsValue
+        {
+            return Ok(None);
+        }
+        let call = |helper: &str, operands: Vec<HirExpr>| HirExpr::Call(Box::new(HirExpr::Var(helper.into())), operands);
+        let receiver_name = format!("__thaw_js_typed_receiver_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(receiver_name.clone(), HirType::JsValue);
+        let receiver_var = HirExpr::Var(receiver_name.clone());
+        let slow_read = |key: HirExpr| call("getDynamicProperty", vec![receiver_var.clone(), key]);
+        let mut bindings = vec![(receiver_name.clone(), HirType::JsValue, receiver.clone())];
+        let result = match key {
+            HirExpr::Call(to_string, operands)
+                if matches!(to_string.as_ref(), HirExpr::Var(name) if name == "__thaw_number_to_string") && operands.len() == 1 && self.infer_expr_type(&operands[0])? == HirType::F64 =>
+            {
+                let index_name = format!("__thaw_js_typed_index_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(index_name.clone(), HirType::F64);
+                let index_var = HirExpr::Var(index_name.clone());
+                bindings.push((index_name, HirType::F64, operands[0].clone()));
+                let slow = self.dynamic_value_to_number_handle(
+                    slow_read(call("__thaw_number_to_string", vec![index_var.clone()])),
+                    helper_name,
+                )?;
+                let is_number = HirExpr::BinOp(
+                    BinOp::EqEqEq,
+                    Box::new(call("__thaw_js_typed_element_is_number", vec![receiver_var.clone(), index_var.clone()])),
+                    Box::new(HirExpr::Lit(HirLit::F64(1.0))),
+                );
+                HirExpr::Conditional(
+                    Box::new(is_number),
+                    Box::new(call("__thaw_js_typed_element_number", vec![receiver_var.clone(), index_var])),
+                    Box::new(slow),
+                    HirType::F64,
+                )
+            }
+            HirExpr::Lit(HirLit::Str(name)) if name == "length" => {
+                let length_name = format!("__thaw_js_typed_length_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(length_name.clone(), HirType::F64);
+                let length_var = HirExpr::Var(length_name.clone());
+                bindings.push((length_name, HirType::F64, call("__thaw_js_typed_length", vec![receiver_var.clone()])));
+                let slow = self.dynamic_value_to_number_handle(slow_read(HirExpr::Lit(HirLit::Str("length".into()))), helper_name)?;
+                HirExpr::Conditional(
+                    Box::new(HirExpr::BinOp(BinOp::GtEq, Box::new(length_var.clone()), Box::new(HirExpr::Lit(HirLit::F64(0.0))))),
+                    Box::new(length_var),
+                    Box::new(slow),
+                    HirType::F64,
+                )
+            }
+            _ => return Ok(None),
+        };
+        self.wrap_call_argument_bindings(result, &bindings).map(Some)
+    }
+
+    fn dynamic_value_to_number_handle(
+        &mut self,
+        value: HirExpr,
+        helper_name: &str,
+    ) -> Result<HirExpr, String> {
+        // A live value that already holds a primitive number (an element read of a typed array, a counter) is its own
+        // `+v`: read it straight from the handle instead of calling `__thaw_unary_plus` through the graph wire.
+        if helper_name == crate::compiler_helpers::UNARY_PLUS && self.infer_expr_type(&value)? == HirType::JsValue {
+            let name = format!("__thaw_js_number_{}", self.next_binding);
+            self.next_binding += 1;
+            self.scope.insert(name.clone(), HirType::JsValue);
+            let var = HirExpr::Var(name.clone());
+            let call = |helper: &str| HirExpr::Call(Box::new(HirExpr::Var(helper.into())), vec![var.clone()]);
+            let is_number = HirExpr::BinOp(BinOp::EqEqEq, Box::new(call("__thaw_js_is_number")), Box::new(HirExpr::Lit(HirLit::F64(1.0))));
+            let slow = self.dynamic_value_to_number_slow(var.clone(), helper_name)?;
+            let result = HirExpr::Conditional(Box::new(is_number), Box::new(call("__thaw_js_number_value")), Box::new(slow), HirType::F64);
+            return self.wrap_call_argument_bindings(result, &[(name, HirType::JsValue, value)]);
+        }
+        self.dynamic_value_to_number_slow(value, helper_name)
+    }
+
+    fn dynamic_value_to_number_slow(
+        &mut self,
+        value: HirExpr,
+        helper_name: &str,
+    ) -> Result<HirExpr, String> {
         // Keep numeric conversion on the live JS engine value: JSON graph
         // projection drops symbol-keyed Symbol.toPrimitive methods.
         let value = self.coerce_to_declared(&HirType::Json, value)?;
