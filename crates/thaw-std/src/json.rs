@@ -1270,6 +1270,7 @@ unsafe extern "C" {
     fn thaw_bytes_alloc(size: f64) -> *mut u8;
     fn thaw_arraybuffer_alloc(size: f64) -> *mut u8;
     fn thaw_sab_share(buffer: *const u8) -> f64;
+    fn thaw_typed_view(source: *const u8, byte_offset: f64, length: f64, kind: f64) -> *mut u8;
     fn thaw_sab_share_ptr(ptr: *const u8) -> f64;
     fn thaw_sab_from_id(id: f64) -> *mut u8;
     fn thaw_bytes_as_u8(buffer: *mut u8) -> *mut u8;
@@ -4828,8 +4829,7 @@ fn write_graph_token(
     // another thread copies it instead (`thaw_worker_encode`): the store belongs to this thread's arena.
     // A `SharedArrayBuffer` crosses to another thread as the id of its refcounted store (no copy): one node per record.
     if let (Value::Bytes(bytes), true) = (value, GRAPH_COPY_BYTES.with(Cell::get)) {
-        if bytes.typed == 0
-            && bytes.kind() == 1
+        if (bytes.typed != 0 || bytes.kind() == 1)
             && unsafe { thaw_bytes_console_info(bytes.record, 7.0) } != 0.0
         {
             let index = *ids.entry(bytes.record as usize).or_insert_with(|| {
@@ -4973,7 +4973,20 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
             if GRAPH_COPY_BYTES.with(Cell::get) {
                 // Retained here, released by whichever thread decodes the node (`{"sab":id}`).
                 let id = unsafe { thaw_sab_share(bytes.record) };
-                out.extend_from_slice(format!("{{\"sab\":{id}}}").as_bytes());
+                if bytes.typed != 0 {
+                    // A typed view over the shared store: the receiver builds its own view over the same bytes.
+                    let offset = unsafe { thaw_bytes_byte_offset(bytes.record) };
+                    out.extend_from_slice(
+                        format!(
+                            "{{\"sab\":{id},\"o\":{offset},\"l\":{},\"t\":{}}}",
+                            bytes.len(),
+                            bytes.typed
+                        )
+                        .as_bytes(),
+                    );
+                } else {
+                    out.extend_from_slice(format!("{{\"sab\":{id}}}").as_bytes());
+                }
                 index += 1;
                 continue;
             }
@@ -5458,10 +5471,21 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
             if record.is_null() {
                 return None;
             }
+            let number = |name: &[u8]| fields.get(name).and_then(Value::as_f64);
+            let (record, typed) = match (number(b"t"), number(b"o"), number(b"l")) {
+                (Some(kind), Some(offset), Some(length)) => {
+                    let view = unsafe { thaw_typed_view(record, offset, length, kind) };
+                    if view.is_null() {
+                        return None;
+                    }
+                    (view, kind as u8)
+                }
+                _ => (record, 0),
+            };
             Value::Bytes(Rc::new(BytesRef {
                 record,
                 _root: thaw_arena::ArenaRoot::new(record as usize),
-                typed: 0,
+                typed,
             }))
         } else if let Some(node) = fields.get(b"xj".as_slice()).and_then(Value::as_object) {
             external_bytes_value(node)?

@@ -120,7 +120,7 @@ pub extern "C" fn thaw_shared_release(id: f64) -> f64 {
 /// `ptr` with one more reference taken, 0 when `ptr` is not a shared store.
 #[no_mangle]
 pub extern "C" fn thaw_sab_share_ptr(ptr: *const u8) -> f64 {
-    let found = shared_table().lock().expect("shared table lock").iter().find(|(_, block)| block.ptr as *const u8 == ptr).map(|(id, _)| *id);
+    let found = shared_table().lock().expect("shared table lock").iter().find(|(_, block)| std::ptr::eq(block.ptr.cast_const(), ptr)).map(|(id, _)| *id);
     match found {
         Some(id) if shared_retain(id) => id as f64,
         _ => 0.0,

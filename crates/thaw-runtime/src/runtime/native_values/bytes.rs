@@ -1643,10 +1643,10 @@ pub unsafe extern "C" fn thaw_atomics(buffer: *const u8, op: f64, index: f64, va
         if !shared {
             return 3.0;
         }
-        let expected = (if value.is_finite() { value.trunc() as i64 as i32 } else { 0 }) as i64;
+        let expected = if !value.is_finite() { 0 } else if width == 8 { value.trunc() as i64 } else { value.trunc() as i64 as i32 as i64 };
         let timeout = if replacement.is_nan() { f64::INFINITY } else { replacement.max(0.0) };
         // `thaw_atomics_wait` waits forever for a negative timeout; an infinite one is NaN to it.
-        let code = thaw_atomics_wait(store.js as f64, byte_offset, 4.0, expected, if timeout.is_infinite() { f64::NAN } else { timeout });
+        let code = thaw_atomics_wait(store.js as f64, byte_offset, width as f64, expected, if timeout.is_infinite() { f64::NAN } else { timeout });
         return if code == 3.0 { 0.0 } else { code };
     }
     // ToIntegerOrInfinity then the element conversion: truncate, wrap modulo 2^64 (enough for every width).

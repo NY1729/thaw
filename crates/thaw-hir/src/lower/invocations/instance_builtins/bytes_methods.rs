@@ -424,14 +424,23 @@ impl<'a> FnLowerer<'a> {
         let HirType::TypedArray(kind) = self.infer_expr_type_inner(&array)? else {
             return Ok(None);
         };
-        if !kind.supports_atomics() || (waiting && kind.code() != 5.0) {
+        if !kind.supports_atomics() || (waiting && !matches!(kind.code() as u8, 5 | 9)) {
             return Ok(None);
         }
         let mut bindings = Vec::new();
         let array = self.bind_native_bytes_receiver(array, &mut bindings);
-        let big = kind.is_big();
+        let big = kind.is_big() && !waiting;
+        let wait_big = kind.is_big() && code == 9.0;
         let mut operand = |this: &mut Self, position: usize| -> Result<HirExpr, String> {
             match call.args.get(position) {
+                Some(argument) if wait_big && position == 2 => {
+                    // `Atomics.wait(bigInt64Array, i, expected)`: the expected bigint is compared as a number.
+                    // ponytail: exact below 2^53; a 64-bit expected beyond that needs a bigint-aware runtime entry.
+                    let value = this.lower_expr(&argument.expr)?;
+                    this.expect_type(&HirType::BigInt, &value, "Atomics operand")?;
+                    let number = HirExpr::Call(Box::new(HirExpr::Var("__thaw_i64_to_number".into())), vec![value]);
+                    Ok(this.bind_bytes_number("__thaw_atomics_operand", number, &mut bindings))
+                }
                 Some(argument) if big && position >= 2 => {
                     // BigInt arrays take bigint operands (a number is a TypeError).
                     let value = this.lower_expr(&argument.expr)?;

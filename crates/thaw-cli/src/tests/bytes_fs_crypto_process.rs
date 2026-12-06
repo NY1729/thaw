@@ -1775,3 +1775,18 @@ function main(): void {
     // Expected output produced by Node 22 running the same program.
     assert_eq!(output, "total 6400000\n");
 }
+
+#[test]
+fn native_shared_array_buffer_wait_on_a_bigint64_array_matches_node() {
+    let source = r#"function main(): void {
+  const sab = new SharedArrayBuffer(16);
+  const big = new BigInt64Array(sab);
+  console.log(Atomics.wait(big, 0, 5n, 10));
+  console.log(Atomics.wait(big, 1, 0n, 10));
+  console.log(Atomics.notify(big, 0, 1));
+}
+"#;
+    let output = native_worker_program_output("native_sab_bigint_wait", &[("main.ts", source)]);
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(output, "not-equal\ntimed-out\n0\n");
+}
