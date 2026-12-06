@@ -291,3 +291,11 @@ fn promise_combinator_result_arrays_do_not_invoke_prototype_setters() {
     it.run_event_loop().expect("loop");
     assert_eq!(it.out.join("|"), "0 2 2");
 }
+
+#[test]
+fn string_prototype_lists_length_once() {
+    assert_eq!(
+        one("var n = Object.getOwnPropertyNames(String.prototype); console.log(n.filter(function (k) { return k === 'length'; }).length, n[0], Reflect.ownKeys(String.prototype).length === new Set(Reflect.ownKeys(String.prototype)).size);"),
+        "1 length true"
+    );
+}

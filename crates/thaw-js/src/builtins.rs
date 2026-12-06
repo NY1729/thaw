@@ -2630,7 +2630,7 @@ impl Interp {
                 }
                 // Insertion order over all own string keys, enumerable or not (V8 order). Array and
                 // typed-array indices come from `own_keys` and lead; raw props follow in insertion order.
-                let raw: Vec<Rc<str>> = match &t {
+                let mut raw: Vec<Rc<str>> = match &t {
                     Value::Object(o) => o
                         .raw_props
                         .borrow()
@@ -2681,6 +2681,8 @@ impl Interp {
                         Kind::Array(_) | Kind::Wrapper(Value::Str(_))
                     ) {
                         names.push(Value::str("length"));
+                        // (String.prototype also keeps a real `length` slot: it is listed once, here)
+                        raw.retain(|k| &**k != "length");
                     }
                 }
                 names.extend(order_keys(raw).into_iter().map(|k| Value::Str(k.into())));
