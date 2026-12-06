@@ -207,6 +207,7 @@ fn try_and_with_completion_values() {
         )
         .expect("runs");
     assert_eq!(it.to_str(&v).to_string(), ",3,7,,7,42,,,3");
+}
 
 // Annex B: a call expression as an assignment target runs the call, then throws a ReferenceError (strict: SyntaxError);
 // eval code's let/const are in their temporal dead zone from the start.
