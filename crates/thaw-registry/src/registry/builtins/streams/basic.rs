@@ -8,7 +8,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              function isAscii(input) { return inputBytes(input).every(function(byte) { return byte <= 127; }); }\n\
              function resolveObjectURL(id) { return undefined; }\n\
              function transcode(value, fromEncoding, toEncoding) { return globalThis.Buffer.from(globalThis.Buffer.from(value).toString(fromEncoding), toEncoding); }\n\
-             module.exports = { Buffer: globalThis.Buffer, SlowBuffer: globalThis.SlowBuffer, byteLength: byteLength, isUtf8: isUtf8, isAscii: isAscii, resolveObjectURL: resolveObjectURL, transcode: transcode, atob: globalThis.atob, btoa: globalThis.btoa, Blob: globalThis.Blob, File: globalThis.File, constants: { MAX_LENGTH: 4294967296, MAX_STRING_LENGTH: 536870888 }, kMaxLength: 9007199254740991, INSPECT_MAX_BYTES: 50 };\n\
+             module.exports = { Buffer: globalThis.Buffer, SlowBuffer: globalThis.SlowBuffer, byteLength: byteLength, isUtf8: isUtf8, isAscii: isAscii, resolveObjectURL: resolveObjectURL, transcode: transcode, atob: globalThis.atob, btoa: globalThis.btoa, Blob: globalThis.Blob, File: globalThis.File, constants: { MAX_LENGTH: 9007199254740991, MAX_STRING_LENGTH: 536870888 }, kMaxLength: 9007199254740991, kStringMaxLength: 536870888, INSPECT_MAX_BYTES: 50 };\n\
              module.exports.default = module.exports;\n\
              module.exports.__esModule = true;\n",
         ),
