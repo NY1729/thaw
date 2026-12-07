@@ -2121,3 +2121,21 @@ fn set_prototype_of_inside_a_function_and_buffer_concat_of_fakes_match_node() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "ERR_INVALID_ARG_TYPE TypeError The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of AB\nconcat TypeError\ncompare ERR_INVALID_ARG_TYPE The \"target\" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')\ntrue true\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn buffer_module_constants_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-buffer_module_constants_match_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import * as buffer from "buffer";
+console.log(buffer.constants.MAX_LENGTH === buffer.kMaxLength, buffer.kStringMaxLength === buffer.constants.MAX_STRING_LENGTH, buffer.kStringMaxLength);
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "true true 536870888\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
