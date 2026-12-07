@@ -125,7 +125,8 @@ fn node_compatibility_report(path: &Path) -> Result<serde_json::Value, String> {
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..jobs)
             .map(|_| {
-                scope.spawn(|| {
+                // Deep lowering of one case must not overflow the default worker stack (the main thread has 512 MiB).
+                std::thread::Builder::new().stack_size(512 << 20).spawn_scoped(scope, || {
                     // Fast compile for the per-case builds: the reference check is about
                     // behaviour, and the object backend dominates build time.
                     set_codegen_opt_override(Some(inkwell::OptimizationLevel::None));
@@ -142,7 +143,7 @@ fn node_compatibility_report(path: &Path) -> Result<serde_json::Value, String> {
                         done.push((index, outcome));
                     }
                     done
-                })
+                }).expect("failed to spawn a node-compat worker")
             })
             .collect();
         for worker in workers {
