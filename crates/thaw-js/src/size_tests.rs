@@ -26,11 +26,13 @@ fn hot_type_sizes_are_pinned() {
     assert!(bad.is_empty(), "layout changed, update the pins: {bad:?}");
 }
 
-const VALUE: usize = 24;
+// Value 24 -> 16 (thin `JsStr`), Scope 128 -> 120, Binding 32 -> 24, FuncDef 232 -> 224. Slot stays 24 (its
+// `Accessor` and `LazyProto` variants carry 16 bytes), so Prop, Kind and ObjData did not move.
+const VALUE: usize = 16;
 const SLOT: usize = 24;
 const PROP: usize = 48;
 const KIND: usize = 80;
 const OBJDATA: usize = 216;
-const SCOPE: usize = 128;
-const BINDING: usize = 32;
-const FUNCDEF: usize = 232;
+const SCOPE: usize = 120;
+const BINDING: usize = 24;
+const FUNCDEF: usize = 224;

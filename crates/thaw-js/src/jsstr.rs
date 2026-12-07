@@ -1,5 +1,5 @@
 //! `JsStr`: the immutable string payload of `Value::Str`. Short strings are a plain shared
-//! `Rc<str>`; long strings own a `String` (spare capacity for later appends) plus a cached
+//! thin-pointer string (`Thin`: one word, count and length in the allocation); long strings own a `String` (spare capacity for later appends) plus a cached
 //! ASCII flag. The representation is private, so the API does not change with it.
 //!
 //! `push_joined` (`s += t`) appends in place only when the `Rc` is unique, so an aliased string is
@@ -20,10 +20,111 @@ const BUF_MIN: usize = 256;
 /// `len16` of a `BufStr` not computed yet.
 const NO_LEN: usize = usize::MAX;
 
+/// Header of a [`Thin`] string: the reference count and the byte length, followed in the same allocation by the bytes.
+#[repr(C)]
+struct ThinHeader {
+    strong: Cell<usize>,
+    len: usize,
+}
+
+/// A shared immutable `str` behind ONE pointer (an `Rc<str>` is two words). That keeps `Repr`, and with it
+/// `Value`, at 16 bytes. Same size on the heap as an `Rc<str>` (a count and a length, then the bytes; there is no
+/// weak count). Single-threaded like `Rc`: the `PhantomData<Rc<()>>` makes it `!Send` and `!Sync`.
+struct Thin(
+    std::ptr::NonNull<ThinHeader>,
+    std::marker::PhantomData<Rc<()>>,
+);
+
+impl Thin {
+    fn layout(len: usize) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(
+            std::mem::size_of::<ThinHeader>() + len,
+            std::mem::align_of::<ThinHeader>(),
+        )
+        .expect("string length overflows a layout")
+    }
+
+    fn new(s: &str) -> Thin {
+        let layout = Self::layout(s.len());
+        // SAFETY: the layout is non-zero (the header alone is 16 bytes). The header is written before anything
+        // reads it, and the bytes are copied into the space right after it, which the layout covers.
+        unsafe {
+            let raw = std::alloc::alloc(layout) as *mut ThinHeader;
+            let Some(ptr) = std::ptr::NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(layout)
+            };
+            raw.write(ThinHeader {
+                strong: Cell::new(1),
+                len: s.len(),
+            });
+            std::ptr::copy_nonoverlapping(
+                s.as_ptr(),
+                (raw as *mut u8).add(std::mem::size_of::<ThinHeader>()),
+                s.len(),
+            );
+            Thin(ptr, std::marker::PhantomData)
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: `new` stored `len` valid UTF-8 bytes right after the header, and they live as long as a handle.
+        unsafe {
+            let len = self.0.as_ref().len;
+            let bytes = (self.0.as_ptr() as *const u8).add(std::mem::size_of::<ThinHeader>());
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes, len))
+        }
+    }
+
+    #[inline]
+    fn ptr_eq(a: &Thin, b: &Thin) -> bool {
+        a.0 == b.0
+    }
+}
+
+impl Clone for Thin {
+    #[inline]
+    fn clone(&self) -> Thin {
+        // SAFETY: a live handle keeps the allocation alive.
+        let header = unsafe { self.0.as_ref() };
+        let n = header.strong.get().wrapping_add(1);
+        if n == 0 {
+            // as `Rc` does: a wrapped count would free a string that is still in use
+            std::process::abort();
+        }
+        header.strong.set(n);
+        Thin(self.0, std::marker::PhantomData)
+    }
+}
+
+impl Drop for Thin {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: the last handle frees with the layout `new` allocated with (same length).
+        unsafe {
+            let header = self.0.as_ref();
+            let n = header.strong.get() - 1;
+            header.strong.set(n);
+            if n == 0 {
+                let layout = Self::layout(header.len);
+                std::alloc::dealloc(self.0.as_ptr() as *mut u8, layout);
+            }
+        }
+    }
+}
+
+impl Deref for Thin {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 #[derive(Clone)]
 enum Repr {
     /// `len < BUF_MIN`, or a long string that arrived as an `Rc<str>` (no way to take its slack).
-    Plain(Rc<str>),
+    Plain(Thin),
     Buf(Rc<BufStr>),
     /// `a + b` of long strings, joined lazily: the text is built (once) when something reads it.
     Cat(Rc<CatNode>),
@@ -211,7 +312,7 @@ impl JsStr {
             )
         };
         match &self.0 {
-            Repr::Plain(r) => ends(r),
+            Repr::Plain(r) => ends(r.as_str()),
             Repr::Buf(b) => ends(&b.s),
             Repr::Cat(c) => (c.first_lone_low, c.last_lone_high),
         }
@@ -376,7 +477,7 @@ impl JsStr {
     #[inline]
     pub fn into_rc(&self) -> Rc<str> {
         match &self.0 {
-            Repr::Plain(r) => r.clone(),
+            Repr::Plain(r) => Rc::from(r.as_str()),
             Repr::Cat(c) => c.flat().into_rc(),
             Repr::Buf(b) => Rc::from(b.s.as_str()),
         }
@@ -386,7 +487,7 @@ impl JsStr {
     #[inline]
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         match (&a.0, &b.0) {
-            (Repr::Plain(x), Repr::Plain(y)) => Rc::ptr_eq(x, y),
+            (Repr::Plain(x), Repr::Plain(y)) => Thin::ptr_eq(x, y),
             (Repr::Buf(x), Repr::Buf(y)) => Rc::ptr_eq(x, y),
             (Repr::Cat(x), Repr::Cat(y)) => Rc::ptr_eq(x, y),
             _ => false,
@@ -565,7 +666,7 @@ impl From<&str> for JsStr {
     #[inline]
     fn from(s: &str) -> Self {
         if s.len() < BUF_MIN {
-            JsStr(Repr::Plain(Rc::from(s)))
+            JsStr(Repr::Plain(Thin::new(s)))
         } else {
             JsStr::buf(s.to_owned())
         }
@@ -577,7 +678,7 @@ impl From<String> for JsStr {
     #[inline]
     fn from(s: String) -> Self {
         if s.len() < BUF_MIN {
-            JsStr(Repr::Plain(Rc::from(s)))
+            JsStr(Repr::Plain(Thin::new(&s)))
         } else {
             JsStr::buf(s)
         }
@@ -587,7 +688,8 @@ impl From<String> for JsStr {
 impl From<Rc<str>> for JsStr {
     #[inline]
     fn from(s: Rc<str>) -> Self {
-        JsStr(Repr::Plain(s))
+        // copies the bytes: a thin string cannot adopt an `Rc<str>` allocation
+        JsStr(Repr::Plain(Thin::new(&s)))
     }
 }
 
@@ -599,6 +701,49 @@ mod tests {
 
     fn is_plain(s: &JsStr) -> bool {
         matches!(s.0, Repr::Plain(_))
+    }
+
+    #[test]
+    fn thin_string_is_one_word_and_keeps_value_at_sixteen_bytes() {
+        assert_eq!(std::mem::size_of::<Thin>(), 8);
+        assert_eq!(std::mem::size_of::<JsStr>(), 16);
+        assert_eq!(std::mem::size_of::<crate::Value>(), 16);
+    }
+
+    #[test]
+    fn thin_string_counts_clones_and_frees_once() {
+        for text in [
+            "",
+            "a",
+            "é😀 with a longer body than a word",
+            &"z".repeat(255),
+        ] {
+            let a = Thin::new(text);
+            assert_eq!(&*a, text);
+            assert_eq!(a.len(), text.len());
+            let b = a.clone();
+            assert!(Thin::ptr_eq(&a, &b));
+            assert!(!Thin::ptr_eq(&a, &Thin::new(text)));
+            // SAFETY (test): the header is live while a handle is
+            assert_eq!(unsafe { a.0.as_ref().strong.get() }, 2);
+            drop(b);
+            assert_eq!(unsafe { a.0.as_ref().strong.get() }, 1);
+            assert_eq!(&*a, text);
+        }
+    }
+
+    #[test]
+    fn thin_string_shared_by_values_survives_each_owner() {
+        let s = JsStr::from("shared between owners");
+        let copies: Vec<JsStr> = (0..64).map(|_| s.clone()).collect();
+        drop(s);
+        for c in &copies {
+            assert_eq!(&**c, "shared between owners");
+        }
+        assert!(JsStr::ptr_eq(&copies[0], &copies[63]));
+        let rc = copies[1].into_rc();
+        drop(copies);
+        assert_eq!(&*rc, "shared between owners");
     }
 
     fn hash_of<T: Hash + ?Sized>(t: &T) -> u64 {
