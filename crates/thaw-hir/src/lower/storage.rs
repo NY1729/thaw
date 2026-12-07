@@ -227,6 +227,23 @@ pub fn jit_calls_requiring_dynamic_storage(module: &Module) -> Result<HashSet<Sy
     Ok(StoragePlan::analyze(&normalized)?.jit_calls_requiring_dynamic_storage())
 }
 
+/// Properties every object inherits from `Object.prototype` (and the legacy accessors): a read of one through a
+/// native `JSON.parse` binding keeps that binding in realm storage (see `StorageGraph::json_parse_bindings`).
+const INHERITED_OBJECT_MEMBERS: [&str; 12] = [
+    "constructor",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toLocaleString",
+    "toString",
+    "valueOf",
+    "__proto__",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+];
+
 fn storage_key(span: Span) -> (u32, u32) {
     (span.lo.0, span.hi.0)
 }
@@ -327,6 +344,10 @@ struct StorageGraph {
     /// Bindings initialised from such a call: they hold a native record, so a capturing closure turning
     /// dynamic must not turn them into a `Json` snapshot.
     native_bindings: HashSet<(u32, u32)>,
+    /// `any`-annotated bindings initialised straight from `JSON.parse(..)`: the annotation alone does not make them
+    /// realm values. The parse result is a native `Json` (shared by reference, so aliasing is unchanged); a use that
+    /// needs the realm (a package call, `Proxy`, ...) still seeds it through the usual edges.
+    json_parse_bindings: HashSet<(u32, u32)>,
     source_methods: HashMap<(u32, u32, Symbol, bool), (u32, u32)>,
     source_parents: HashMap<(u32, u32), (u32, u32)>,
     source_constructors: HashMap<(u32, u32), (u32, u32)>,
@@ -511,9 +532,65 @@ impl StorageGraph {
         self.class_types.iter().rev().find_map(|scope| scope.get(name.sym.as_ref()).copied())
     }
 
+    /// `JSON.parse(..)` with the global `JSON`.
+    fn is_json_parse_call(&self, value: &Expr) -> bool {
+        let Expr::Call(call) = value else { return false };
+        let Callee::Expr(callee) = &call.callee else { return false };
+        let Expr::Member(member) = callee.as_ref() else { return false };
+        matches!((member.obj.as_ref(), &member.prop), (Expr::Ident(object), swc_ecma_ast::MemberProp::Ident(method))
+            if object.sym == "JSON" && method.sym == "parse" && self.lookup("JSON").is_none())
+    }
+
+    /// `x`, `x.a`, `x.a[0]` ... where `x` is a binding of a native `JSON.parse` result (or an alias of one).
+    fn rooted_in_json_parse(&self, expression: &Expr) -> bool {
+        match expression {
+            Expr::Ident(name) => self
+                .lookup(name.sym.as_ref())
+                .is_some_and(|(span, _)| self.json_parse_bindings.contains(&storage_key(span))),
+            Expr::Paren(inner) => self.rooted_in_json_parse(&inner.expr),
+            Expr::Member(member) => self.rooted_in_json_parse(&member.obj),
+            _ => false,
+        }
+    }
+
+    /// A call that only reads its arguments natively: `console.*`, `JSON.stringify`, `Array.isArray`.
+    fn is_native_reader_call(&self, callee: &Expr) -> bool {
+        let Expr::Member(member) = callee else { return false };
+        let (Expr::Ident(object), swc_ecma_ast::MemberProp::Ident(method)) = (member.obj.as_ref(), &member.prop) else { return false };
+        self.lookup(object.sym.as_ref()).is_none()
+            && match object.sym.as_ref() {
+                "console" => true,
+                "JSON" => method.sym == "stringify",
+                "Array" => method.sym == "isArray",
+                _ => false,
+            }
+    }
+
+    /// Whether `expression` refers to a native `JSON.parse` binding anywhere inside it.
+    fn mentions_json_parse(&self, expression: &Expr) -> bool {
+        struct Finder<'a> {
+            graph: &'a StorageGraph,
+            found: bool,
+        }
+        impl Visit for Finder<'_> {
+            fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+                if self.graph.lookup(ident.sym.as_ref()).is_some_and(|(span, _)| self.graph.json_parse_bindings.contains(&storage_key(span))) {
+                    self.found = true;
+                }
+            }
+        }
+        if self.json_parse_bindings.is_empty() { return false; }
+        let mut finder = Finder { graph: self, found: false };
+        expression.visit_with(&mut finder);
+        finder.found
+    }
+
     fn annotated_value(&mut self, annotation: &TsType, value: &Expr) {
         let annotation = self.resolve_annotation(annotation);
-        if storage_has_any(&annotation) { self.expose(value.span()); return; }
+        if storage_has_any(&annotation) {
+            if !self.is_json_parse_call(value) { self.expose(value.span()); }
+            return;
+        }
         match (annotation.as_ref(), value) {
             (TsType::TsArrayType(array), Expr::Array(values)) => {
                 for value in values.elems.iter().flatten() { self.annotated_value(&array.elem_type, &value.expr); }
@@ -1067,7 +1144,7 @@ impl StorageGraph {
     fn annotation(&mut self, span: Span, annotation: Option<&swc_ecma_ast::TsTypeAnn>) {
         if let Some(annotation) = annotation {
             let annotation = self.resolve_annotation(&annotation.type_ann);
-            if storage_has_any(&annotation) { self.expose(span); }
+            if storage_has_any(&annotation) && !self.json_parse_bindings.contains(&storage_key(span)) { self.expose(span); }
             self.connect_annotated_classes(span, &annotation);
             self.annotations.insert(storage_key(span), annotation);
         }
@@ -1180,7 +1257,27 @@ impl Visit for StorageGraph {
     }
 
     fn visit_member_expr(&mut self, member: &MemberExpr) {
-        if self.source_annotation(&Expr::Member(member.clone())).is_some_and(|ty| storage_has_any(&ty)) { self.expose(member.span); }
+        // a read through a native JSON.parse binding yields a native Json too
+        if !self.rooted_in_json_parse(&member.obj)
+            && self.source_annotation(&Expr::Member(member.clone())).is_some_and(|ty| storage_has_any(&ty))
+        {
+            self.expose(member.span);
+        }
+        // A member an ordinary object inherits from `Object.prototype` (`constructor`, `hasOwnProperty`, ...) is
+        // only modelled by a realm object: a native Json has no such properties.
+        if self.rooted_in_json_parse(&member.obj) {
+            let name = match &member.prop {
+                swc_ecma_ast::MemberProp::Ident(name) => Some(name.sym.to_string()),
+                swc_ecma_ast::MemberProp::Computed(computed) => match computed.expr.as_ref() {
+                    Expr::Lit(Lit::Str(text)) => Some(text.value.to_string_lossy().into_owned()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if name.is_some_and(|name| INHERITED_OBJECT_MEMBERS.contains(&name.as_str())) {
+                self.expose(member.obj.span());
+            }
+        }
         // A sink read produces the value; it must not make its receiver dynamic.
         if !self.uninit_sinks.contains(&storage_key(member.span)) {
             self.link(member.span, member.obj.span());
@@ -1219,8 +1316,19 @@ impl Visit for StorageGraph {
                 if binding.type_ann.as_ref().is_none_or(|ann| !storage_has_any(&self.resolve_annotation(&ann.type_ann))) {
                     if let Some(function) = self.source_callable(init) { self.source_functions.insert(storage_key(binding.id.span), function); }
                 }
+                if binding.type_ann.as_ref().is_some_and(|ann| storage_has_any(&self.resolve_annotation(&ann.type_ann)))
+                    && self.is_json_parse_call(init)
+                {
+                    self.json_parse_bindings.insert(storage_key(binding.id.span));
+                }
                 if let Some(annotation) = &binding.type_ann { self.annotated_value(&annotation.type_ann, init); }
-                else if let Some(annotation) = self.source_annotation(init) { if storage_has_any(&annotation) { self.expose(binding.id.span); } self.annotations.insert(storage_key(binding.id.span), annotation); }
+                else if let Some(annotation) = self.source_annotation(init) {
+                    // an alias of an `any` JSON.parse binding is the same native value
+                    let alias_of_parse = matches!(init.as_ref(), Expr::Ident(name)
+                        if self.lookup(name.sym.as_ref()).is_some_and(|(span, _)| self.json_parse_bindings.contains(&storage_key(span))));
+                    if alias_of_parse { self.json_parse_bindings.insert(storage_key(binding.id.span)); }
+                    else if storage_has_any(&annotation) { self.expose(binding.id.span); }
+                    self.annotations.insert(storage_key(binding.id.span), annotation); }
             }
         }
         declaration.visit_children_with(self);
@@ -1435,6 +1543,13 @@ impl Visit for StorageGraph {
                             .map(|(_, arg)| (arg.expr.span(), arg.spread.is_some())).collect(), result: span,
                         source_function: self.source_callable(callee),
                         native_receiver: matches!(callee.as_ref(), Expr::Member(member) if self.is_native_binding(&member.obj)) });
+                    // A native `JSON.parse` result handed to code that may keep, mutate or return it (a package
+                    // function, a callback, any user function) must stay one live object: realm storage.
+                    if !self.is_native_reader_call(callee) {
+                        for argument in &call.args {
+                            if self.mentions_json_parse(&argument.expr) { self.expose(argument.expr.span()); }
+                        }
+                    }
                     if let Expr::Ident(name) = callee.as_ref() {
                         // (thaw-js copies plain data at the call, so its arguments need no live dynamic storage.)
                         if dynamic_symbol(name.sym.as_ref()).is_some_and(|(backend, _)| !matches!(backend, DynamicBackend::Jit | DynamicBackend::ThawJs)) {
@@ -1496,7 +1611,10 @@ impl Visit for StorageGraph {
                     if matches!(name.sym.as_ref(), "Proxy" | "Function") && self.lookup(name.sym.as_ref()).is_none()) {
                     self.expose(span);
                 }
-                for argument in new.args.iter().flatten() { self.contain(span, argument.expr.span()); }
+                for argument in new.args.iter().flatten() {
+                    if self.mentions_json_parse(&argument.expr) { self.expose(argument.expr.span()); }
+                    self.contain(span, argument.expr.span());
+                }
             }
             Expr::Bin(binary) if matches!(binary.op, swc_ecma_ast::BinaryOp::LogicalOr
                 | swc_ecma_ast::BinaryOp::LogicalAnd | swc_ecma_ast::BinaryOp::NullishCoalescing) => {

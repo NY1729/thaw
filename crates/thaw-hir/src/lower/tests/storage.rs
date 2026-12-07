@@ -1029,6 +1029,41 @@ fn storage_handoff_dynamic_json_parse_retains_its_live_identity() {
 }
 
 #[test]
+fn storage_any_annotated_json_parse_stays_native_unless_it_reaches_the_realm() {
+    let main_hir = |source: &str| {
+        let program = lower(source);
+        format!("{:?}", program.functions.iter().find(|function| function.name == "main").unwrap().body)
+    };
+    // read and aliased locally: a native Json (array-mutating methods such as `push` and `JSON.stringify` of an
+    // `any` still take the realm path: the engine's JSON.stringify is the stringifier of record for a Json value)
+    let native = main_hir(
+        r#"function main(): void { const d: any = JSON.parse("{\"a\":[1]}"); const e = d; console.log(e.a.length, d.a[0]); }"#,
+    );
+    assert!(!native.contains("retainDynamicJson"), "{native}");
+    // handed to something only the realm models: still a live realm value
+    let live = main_hir(
+        r#"function main(): void { const d: any = JSON.parse("{}"); const p = new Proxy(d, {}); console.log(p); }"#,
+    );
+    assert!(live.contains("retainDynamicJson"), "{live}");
+    // handed to any function that may keep, mutate or return it (a package call keeps identity): live too, also
+    // through an alias, a container and a method-call argument; a native reader (`console.log`) does not
+    for source in [
+        r#"function keep(x: any): any { return x; } function main(): void { const d: any = JSON.parse("[1]"); const r: any = keep(d); r.push(2); }"#,
+        r#"function keep(x: any): any { return x; } function main(): void { const d: any = JSON.parse("[1]"); const e = d; keep(e); }"#,
+        r#"function keep(x: any): any { return x; } function main(): void { const d: any = JSON.parse("[1]"); keep({ inner: d }); }"#,
+        r#"function keep(x: any): any { return x; } function main(): void { const d: any = JSON.parse("[1]"); keep([d]); }"#,
+        // an inherited member only a realm object has
+        r#"function main(): void { const d: any = JSON.parse("[1]"); console.log(d.constructor === Array); }"#,
+        r#"function main(): void { const d: any = JSON.parse("{}"); console.log(d["hasOwnProperty"]("x")); }"#,
+    ] {
+        let hir = main_hir(source);
+        assert!(hir.contains("retainDynamicJson"), "{source}\n{hir}");
+    }
+    let reader = main_hir(r#"function main(): void { const d: any = JSON.parse("[1]"); console.log(d, JSON.stringify(d)); }"#);
+    assert!(!reader.contains("retainDynamicJson"), "{reader}");
+}
+
+#[test]
 fn storage_handoff_live_json_uses_host_property_operations() {
     let program = lower(
         r#"
