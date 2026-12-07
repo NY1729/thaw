@@ -18,9 +18,38 @@ impl<'a> FnLowerer<'a> {
         let ty = self.infer_expr_type(&list)?;
         match &ty {
             HirType::Json | HirType::JsValue => self.coerce_to_declared(&array, list),
-            HirType::Array(element) if matches!(element.as_ref(), HirType::Json | HirType::JsValue) => {
-                self.coerce_to_declared(&array, list)
+            // An array of live values reaches the element checks through its `Json` form.
+            HirType::Array(element) if element.as_ref() == &HirType::JsValue => {
+                let json_name = format!("__thaw_live_byte_list_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(json_name.clone(), HirType::Json);
+                let json = HirExpr::Var(json_name.clone());
+                let listed = self.coerce_to_declared(&HirType::Json, list)?;
+                // Every element must be a real byte view (not an object that merely inherits from `Buffer`).
+                let all_bytes = self.call_realm_helper(crate::compiler_helpers::ALL_BYTE_VIEWS, json.clone())?;
+                let decoded = self.coerce_to_declared(&array, json.clone())?;
+                let thrown = Self::bytes_error_throw(
+                    "TypeError",
+                    vec![HirExpr::Lit(HirLit::Str(
+                        "The \"list[0]\" argument must be an instance of Buffer or Uint8Array.".into(),
+                    ))],
+                    "ERR_INVALID_ARG_TYPE",
+                );
+                let HirExpr::ThrowValue(message, _) = thrown else { unreachable!("bytes_error_throw builds a ThrowValue") };
+                let fallback = self.coerce_to_declared(&array, json)?;
+                let guarded = HirExpr::Conditional(
+                    Box::new(HirExpr::BinOp(
+                        BinOp::EqEqEq,
+                        Box::new(HirExpr::JsonAsNumber(Box::new(all_bytes))),
+                        Box::new(HirExpr::Lit(HirLit::F64(1.0))),
+                    )),
+                    Box::new(decoded),
+                    Box::new(HirExpr::ThrowValue(message, Box::new(fallback))),
+                    array.clone(),
+                );
+                self.wrap_call_argument_bindings(guarded, &[(json_name, HirType::Json, listed)])
             }
+            HirType::Array(element) if element.as_ref() == &HirType::Json => self.coerce_to_declared(&array, list),
             // A tuple literal coerces element-wise; a tuple value decodes through its Json form.
             // A member that cannot be a byte (or element) is left for the caller's strict check.
             HirType::Tuple(_) if matches!(list, HirExpr::ArrayLit(_)) => self.coerce_to_declared(&array, list),
@@ -1941,8 +1970,19 @@ impl<'a> FnLowerer<'a> {
         Ok(Some(Self::bytes_error_throw("TypeError", parts, "ERR_INVALID_ARG_TYPE")))
     }
 
+    /// `helper(value)` for a function the thaw-js prelude defines (`DYNAMIC_HELPERS`), as a `Json` result.
+    pub(in crate::lower) fn call_realm_helper(&mut self, helper: &str, value: HirExpr) -> Result<HirExpr, String> {
+        let argument = self.coerce_to_declared(&HirType::Json, HirExpr::ArrayLit(vec![value]))?;
+        let function = HirExpr::Call(
+            Box::new(HirExpr::Var("getDynamicValue".into())),
+            vec![HirExpr::Lit(HirLit::Str(helper.into()))],
+        );
+        Ok(HirExpr::Call(Box::new(HirExpr::Var("callDynamicValue".into())), vec![function, argument]))
+    }
+
     /// A live typed array / ArrayBuffer argument (a thaw-js value) read once as a byte view over the engine's store.
-    fn live_bytes_argument(&mut self, value: HirExpr) -> Result<HirExpr, String> {
+    /// Anything else a live value holds (an object that merely inherits from `Buffer`) is Node's `ERR_INVALID_ARG_TYPE`.
+    fn live_bytes_argument(&mut self, value: HirExpr, name: &str) -> Result<HirExpr, String> {
         let ty = self.infer_expr_type(&value)?;
         // An element read out of a tuple / array pattern is `Optional(Bytes)`: unwrap it (a TypeError when absent).
         if let HirType::Optional(payload) | HirType::Nullable(payload) | HirType::Nullish(payload) = &ty {
@@ -1954,7 +1994,27 @@ impl<'a> FnLowerer<'a> {
             return Ok(value);
         }
         let read = HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![value]);
-        self.coerce_to_declared(&HirType::Bytes, read)
+        let json_name = format!("__thaw_live_bytes_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(json_name.clone(), HirType::Json);
+        let json = HirExpr::Var(json_name.clone());
+        let bytes = self.coerce_to_declared(&HirType::Bytes, json.clone())?;
+        let thrown = Self::bytes_error_throw(
+            "TypeError",
+            vec![HirExpr::Lit(HirLit::Str(format!(
+                "The \"{name}\" argument must be an instance of Buffer or Uint8Array. Received an instance of Object"
+            )))],
+            "ERR_INVALID_ARG_TYPE",
+        );
+        let HirExpr::ThrowValue(message, _) = thrown else { unreachable!("bytes_error_throw builds a ThrowValue") };
+        let empty = HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_alloc".into())), vec![HirExpr::Lit(HirLit::F64(0.0))]);
+        let guarded = HirExpr::Conditional(
+            Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_is_bytes".into())), vec![json])),
+            Box::new(bytes),
+            Box::new(HirExpr::ThrowValue(message, Box::new(empty))),
+            HirType::Bytes,
+        );
+        self.wrap_call_argument_bindings(guarded, &[(json_name, HirType::Json, read)])
     }
 
     /// `source.compare(target, targetStart?, targetEnd?, sourceStart?, sourceEnd?)` (Node's `Buffer.prototype.compare`).
@@ -1975,7 +2035,7 @@ impl<'a> FnLowerer<'a> {
             );
             return self.wrap_call_argument_bindings(thrown, &bindings);
         };
-        let target = self.live_bytes_argument(target.clone())?;
+        let target = self.live_bytes_argument(target.clone(), "target")?;
         if let Some(thrown) = self.bytes_invalid_arg_type("target", "an instance of Buffer or Uint8Array", &target)? {
             return self.wrap_call_argument_bindings(thrown, &bindings);
         }

@@ -2056,3 +2056,68 @@ console.log(arr.join(","), sum, k, b, key);
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1,2,3,4,5,x,y 6 3 5 y\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn set_prototype_of_on_a_function_and_its_prototype_matches_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-set_prototype_of_on_a_function_and_its_prototype_matches_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    // `function F() {}` whose prototype chain is re-parented runs in the JS realm (native objects have no mutable prototype).
+    let source = r#"function FakeBuffer() {}
+Object.setPrototypeOf(FakeBuffer, Buffer);
+Object.setPrototypeOf(FakeBuffer.prototype, Buffer.prototype);
+const fb = new FakeBuffer();
+console.log(Object.getPrototypeOf(Object.getPrototypeOf(fb)) === Buffer.prototype, fb instanceof Buffer, Object.getPrototypeOf(FakeBuffer) === Buffer);
+function t(name: string, f: () => void): void { try { f(); console.log(name, "no throw"); } catch (e) { console.log(name, (e as Error).name); } }
+t("from", () => { Buffer.from(fb); });
+t("write", () => { fb.write("foo"); });
+t("toString", () => { fb.toString(); });
+t("compare", () => { Buffer.compare(fb, Buffer.alloc(0)); });
+t("plus", () => { +Buffer.prototype; });
+t("equals", () => { fb.equals(Buffer.alloc(0)); });
+t("readFloatLE", () => { fb.readFloatLE(0); });
+t("fill", () => { fb.fill(0); });
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "true true true\nfrom TypeError\nwrite TypeError\ntoString TypeError\ncompare TypeError\nplus TypeError\nequals TypeError\nreadFloatLE TypeError\nfill TypeError\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn set_prototype_of_inside_a_function_and_buffer_concat_of_fakes_match_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-set_prototype_of_inside_a_function_and_buffer_concat_of_fakes_match_node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    // `function F() {}` whose prototype chain is re-parented runs in the JS realm (native objects have no mutable prototype).
+    let source = r#"function main(): void {
+  try {
+    function AB() {}
+    Object.setPrototypeOf(AB, ArrayBuffer);
+    Object.setPrototypeOf(AB.prototype, ArrayBuffer.prototype);
+    Buffer.from(new AB());
+  } catch (e) {
+    console.log((e as { code?: string }).code, (e as Error).name, (e as Error).message);
+  }
+  function FakeBuffer() {}
+  Object.setPrototypeOf(FakeBuffer, Buffer);
+  Object.setPrototypeOf(FakeBuffer.prototype, Buffer.prototype);
+  const fb = new FakeBuffer();
+  try { Buffer.concat([fb, fb]); } catch (e) { console.log("concat", (e as Error).name); }
+  try { Buffer.alloc(1).compare("abc" as unknown as Buffer); } catch (e) { console.log("compare", (e as { code?: string }).code, (e as Error).message); }
+  console.log(fb instanceof Buffer, Object.getPrototypeOf(FakeBuffer.prototype) === Buffer.prototype);
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "ERR_INVALID_ARG_TYPE TypeError The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of AB\nconcat TypeError\ncompare ERR_INVALID_ARG_TYPE The \"target\" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')\ntrue true\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

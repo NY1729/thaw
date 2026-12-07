@@ -524,7 +524,8 @@ impl<'a> FnLowerer<'a> {
             self.lower_expr_with_expected_type(receiver_expr, Some(&HirType::JsValue))?
         };
         // A receiver only known to be a byte buffer once lowered (`Buffer.alloc(1)[name](..)`) is held dynamically the same way.
-        if property == "<computed>" && !bytes_receiver && self.infer_expr_type_inner(&receiver)?.is_bytes() {
+        let lifted_bytes = !bytes_receiver && self.infer_expr_type_inner(&receiver)?.is_bytes();
+        if lifted_bytes {
             receiver = self.coerce_to_declared(&HirType::Json, receiver)?;
         }
         if let HirType::NonArrowReceiver(inner) = self.infer_expr_type(&receiver)? {
@@ -546,7 +547,7 @@ impl<'a> FnLowerer<'a> {
                     Box::new(HirExpr::Var("retainDynamicJson".into())),
                     vec![HirExpr::Var(name)],
                 )
-            } else if property == "<computed>" {
+            } else if property == "<computed>" || lifted_bytes {
                 // A run-time method name: a plain decoded value (a Buffer's bytes view, a string) is lifted
                 // into a live value so the named method runs on it; a live wrapper yields its own handle.
                 let name = format!("__thaw_computed_json_receiver_{}", self.next_binding);

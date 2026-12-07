@@ -1467,6 +1467,178 @@ fn ast_block_has_value_return(statements: &[swc_ecma_ast::Stmt]) -> bool {
     })
 }
 
+/// A function declaration whose prototype chain the program rewires (`Object.setPrototypeOf(F, Base)` or
+/// `Object.setPrototypeOf(F.prototype, Base.prototype)`, also through `Reflect`) becomes a realm function: native
+/// functions and their instances have a fixed layout with no mutable prototype slot, while the JS realm already models
+/// the whole chain. `function F(a) { .. }` turns into `const F: any = new Function("return (function F(a) { .. })")()`;
+/// every other function (and every object nobody re-parents) keeps its native, fixed-layout fast path.
+///
+/// ponytail: the body is evaluated in the realm, so it may only use its own parameters and locals and platform globals;
+/// a function that reads another binding of the program is left native (its `setPrototypeOf` stays unsupported).
+pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
+    use swc_ecma_ast::*;
+    use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+    #[derive(Default)]
+    struct Targets(HashSet<String>);
+    impl Visit for Targets {
+        fn visit_call_expr(&mut self, call: &CallExpr) {
+            if let Callee::Expr(callee) = &call.callee {
+                if let Expr::Member(member) = callee.as_ref() {
+                    let on_builtin = matches!(member.obj.as_ref(), Expr::Ident(object) if object.sym == *"Object" || object.sym == *"Reflect");
+                    let named = matches!(&member.prop, MemberProp::Ident(property) if property.sym == *"setPrototypeOf");
+                    if on_builtin && named {
+                        match call.args.first().map(|argument| argument.expr.as_ref()) {
+                            Some(Expr::Ident(target)) => {
+                                self.0.insert(target.sym.to_string());
+                            }
+                            Some(Expr::Member(inner)) if matches!(&inner.prop, MemberProp::Ident(property) if property.sym == *"prototype") => {
+                                if let Expr::Ident(target) = inner.obj.as_ref() {
+                                    self.0.insert(target.sym.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            call.visit_children_with(self);
+        }
+    }
+    let mut targets = Targets::default();
+    module.visit_with(&mut targets);
+    if targets.0.is_empty() {
+        return module.clone();
+    }
+
+    // Names a promoted body may mention: its parameters, anything it declares, `arguments`/`undefined`, platform globals.
+    #[derive(Default)]
+    struct Names {
+        declared: HashSet<String>,
+        referenced: HashSet<String>,
+    }
+    impl Visit for Names {
+        fn visit_binding_ident(&mut self, binding: &BindingIdent) {
+            self.declared.insert(binding.id.sym.to_string());
+        }
+        fn visit_fn_decl(&mut self, declaration: &FnDecl) {
+            self.declared.insert(declaration.ident.sym.to_string());
+            declaration.function.visit_with(self);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Ident(ident) = expr {
+                self.referenced.insert(ident.sym.to_string());
+            }
+            expr.visit_children_with(self);
+        }
+        fn visit_ts_type(&mut self, _ty: &TsType) {}
+    }
+
+    struct Promote<'a> {
+        targets: &'a HashSet<String>,
+    }
+    impl Promote<'_> {
+        fn script(&self, declaration: &FnDecl) -> Option<String> {
+            let function = &declaration.function;
+            if function.is_async || function.is_generator || function.body.is_none() {
+                return None;
+            }
+            let mut names = Names::default();
+            function.visit_with(&mut names);
+            names.declared.insert(declaration.ident.sym.to_string());
+            let allowed = |name: &str| {
+                names.declared.contains(name)
+                    || matches!(name, "undefined" | "arguments" | "NaN" | "Infinity")
+                    || crate::lower::platform_globals::platform_global(name).is_some()
+            };
+            if names.referenced.iter().any(|name| !allowed(name)) {
+                return None;
+            }
+            let expression = Expr::Paren(ParenExpr {
+                span: swc_common::DUMMY_SP,
+                expr: Box::new(Expr::Fn(FnExpr { ident: Some(declaration.ident.clone()), function: function.clone() })),
+            });
+            let mut program = Program::Module(Module {
+                span: swc_common::DUMMY_SP,
+                body: vec![ModuleItem::Stmt(Stmt::Expr(ExprStmt { span: swc_common::DUMMY_SP, expr: Box::new(expression) }))],
+                shebang: None,
+            });
+            let globals = swc_common::Globals::new();
+            swc_common::GLOBALS.set(&globals, || {
+                use swc_ecma_ast::Pass;
+                let mut pass = swc_ecma_transforms_typescript::strip(swc_common::Mark::new(), swc_common::Mark::new());
+                pass.process(&mut program);
+            });
+            let Program::Module(stripped) = program else { return None };
+            let text = {
+                use swc_common::sync::Lrc;
+                use swc_ecma_codegen::{text_writer::JsWriter, Config, Emitter};
+                let source_map: Lrc<swc_common::SourceMap> = Default::default();
+                let mut buffer = Vec::new();
+                {
+                    let writer = JsWriter::new(source_map.clone(), "\n", &mut buffer, None);
+                    let mut emitter = Emitter { cfg: Config::default(), cm: source_map, comments: None, wr: writer };
+                    emitter.emit_module(&stripped).ok()?;
+                }
+                String::from_utf8(buffer).ok()?
+            };
+            Some(format!("return {}", text.trim().trim_end_matches(';')))
+        }
+    }
+    impl VisitMut for Promote<'_> {
+        fn visit_mut_stmt(&mut self, statement: &mut Stmt) {
+            statement.visit_mut_children_with(self);
+            let Stmt::Decl(Decl::Fn(declaration)) = statement else { return };
+            if !self.targets.contains(declaration.ident.sym.as_ref()) {
+                return;
+            }
+            let Some(script) = self.script(declaration) else { return };
+            let sp = swc_common::DUMMY_SP;
+            let construct = Expr::New(NewExpr {
+                span: sp,
+                ctxt: Default::default(),
+                callee: Box::new(Expr::Ident(Ident::new_no_ctxt("Function".into(), sp))),
+                args: Some(vec![ExprOrSpread {
+                    spread: None,
+                    expr: Box::new(Expr::Lit(Lit::Str(Str { span: sp, value: script.into(), raw: None }))),
+                }]),
+                type_args: None,
+            });
+            let call = Expr::Call(CallExpr {
+                span: sp,
+                ctxt: Default::default(),
+                callee: Callee::Expr(Box::new(Expr::Paren(ParenExpr { span: sp, expr: Box::new(construct) }))),
+                args: Vec::new(),
+                type_args: None,
+            });
+            *statement = Stmt::Decl(Decl::Var(Box::new(VarDecl {
+                span: sp,
+                ctxt: Default::default(),
+                kind: VarDeclKind::Const,
+                declare: false,
+                decls: vec![VarDeclarator {
+                    span: sp,
+                    name: Pat::Ident(BindingIdent {
+                        id: declaration.ident.clone(),
+                        type_ann: Some(Box::new(TsTypeAnn {
+                            span: sp,
+                            type_ann: Box::new(TsType::TsKeywordType(TsKeywordType {
+                                span: sp,
+                                kind: TsKeywordTypeKind::TsAnyKeyword,
+                            })),
+                        })),
+                    }),
+                    init: Some(Box::new(call)),
+                    definite: false,
+                }],
+            })));
+        }
+    }
+    let mut promoted = module.clone();
+    promoted.visit_mut_with(&mut Promote { targets: &targets.0 });
+    promoted
+}
+
 /// Gives a module-level `var x;`/`let x;` (no initializer) an
 /// `: any = undefined` type and value, so it can be declared and assigned
 /// later (real trigger: test262's `testTypedArray.js` `var makeIterable;`).
