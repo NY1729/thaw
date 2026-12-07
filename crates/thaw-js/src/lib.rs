@@ -5857,9 +5857,20 @@ impl Interp {
     /// its code never throws on a refused write (`strict.rs`). Every builtin run goes through here.
     pub(crate) fn run_builtin(&mut self, source: &str) -> R<Value> {
         self.builtin_pending = true;
+        let floor = next_run_id();
         let r = self.run(source);
         self.builtin_pending = false;
+        self.evict_unheld_defs(floor);
         r
+    }
+
+    /// Drops the cached definitions of the runs started after `floor` (a run id taken before them) that no closure
+    /// holds. A prelude is one IIFE whose definition holds a copy of the whole prelude's AST and is never
+    /// instantiated again once it has returned; keeping it in `fn_cache` cost about 8 MB of an idle start. A
+    /// definition a later evaluation needs is rebuilt from the AST, as after `evict_dead_defs`.
+    fn evict_unheld_defs(&mut self, floor: u32) {
+        self.fn_cache
+            .retain(|(run, _), def| *run <= floor || Rc::strong_count(def) > 1);
     }
 
     /// Records the run id just assigned as builtin when the run was started by `run_builtin`.
@@ -5873,12 +5884,14 @@ impl Interp {
     /// text (`run_shared`). Builtin, as `run_builtin`.
     pub(crate) fn run_prelude(&mut self, src: &'static str) -> R<Value> {
         self.builtin_pending = true;
+        let floor = next_run_id();
         let r = if self.share_preludes {
             self.run_shared(src)
         } else {
             self.run(src)
         };
         self.builtin_pending = false;
+        self.evict_unheld_defs(floor);
         r
     }
 
@@ -9562,6 +9575,8 @@ mod errors_stack_tests;
 mod esm_private_tests;
 #[cfg(test)]
 mod eval_scoping_tests;
+#[cfg(test)]
+mod evict_defs_tests;
 #[cfg(test)]
 mod external_tests;
 #[cfg(test)]
