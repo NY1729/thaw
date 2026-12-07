@@ -500,14 +500,16 @@ fn reaches_unseen_code(source: &str) -> bool {
             .any(|w| has_word(source, w))
 }
 
-/// Which of the gated thaw-js native groups (cargo features `zlib`, `tls`, `node-crypto`) the text may reach, as
-/// `needs-zlib`, `needs-tls`, `needs-crypto`. Conservative: all three when the text reaches unseen code, and a
+/// Which of the gated thaw-js groups (cargo features `zlib`, `tls`, `node-crypto`, `temporal`) the text may reach, as
+/// `needs-zlib`, `needs-tls`, `needs-crypto`, `needs-temporal`. Conservative: all three when the text reaches unseen code, and a
 /// group's markers include every way a module of it is named or implied (HTTP, fetch and sockets pull in zlib for
 /// content decoding and tls for `https`). A group is left out only when no marker occurs in any source text.
 pub fn gated_natives(source: &str) -> Vec<&'static str> {
     if reaches_unseen_code(source) {
-        return vec!["needs-zlib", "needs-tls", "needs-crypto"];
+        return vec!["needs-zlib", "needs-tls", "needs-crypto", "needs-temporal"];
     }
+    // the `Temporal` global is the only way in: a program that never names it needs no Temporal prelude
+    let temporal = has_word(source, "Temporal");
     let network = ["net", "tls", "http", "https", "http2", "fetch", "undici", "XMLHttpRequest", "WebSocket", "ws", "wss"]
         .iter()
         .any(|w| has_word(source, w))
@@ -521,7 +523,7 @@ pub fn gated_natives(source: &str) -> Vec<&'static str> {
         .any(|m| source.contains(m));
     let tls = network || source.contains("__thaw_tls_");
     let crypto = ["crypto", "Crypto", "__thaw_crypto"].iter().any(|m| source.contains(m));
-    [(zlib, "needs-zlib"), (tls, "needs-tls"), (crypto, "needs-crypto")]
+    [(zlib, "needs-zlib"), (tls, "needs-tls"), (crypto, "needs-crypto"), (temporal, "needs-temporal")]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
         .collect()

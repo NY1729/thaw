@@ -103,6 +103,10 @@ mod strict;
 mod symbol_table;
 mod sys;
 mod sysio;
+#[cfg(feature = "temporal")]
+mod temporal;
+#[cfg(not(feature = "temporal"))]
+#[path = "temporal_off.rs"]
 mod temporal;
 #[cfg(feature = "tls")]
 mod tls;
