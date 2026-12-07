@@ -8423,10 +8423,11 @@ fn timers_within_a_package_keep_their_order_while_another_package_keeps_the_loop
          exports.log = function () { return globalThis.log.join(); };
          exports.arm = function () {
            process.nextTick(function () { globalThis.log.push('tick'); });
-           setTimeout(function () { globalThis.log.push('t30'); }, 30);
+           // wide gaps between distinct deadlines: a collector pause between two setTimeout calls must not reorder them
+           setTimeout(function () { globalThis.log.push('t400'); }, 400);
            setTimeout(function () { globalThis.log.push('t10a'); }, 10);
            setTimeout(function () { globalThis.log.push('t10b'); }, 10);
-           setTimeout(function () { globalThis.log.push('t20'); }, 20);
+           setTimeout(function () { globalThis.log.push('t200'); }, 200);
          };",
     );
     typed_call("qtb::arm", "[]").expect("arm q");
@@ -8434,7 +8435,7 @@ fn timers_within_a_package_keep_their_order_while_another_package_keeps_the_loop
     assert_eq!(thaw_tjs_run_event_loop(), 0);
     assert_eq!(
         typed_call("ptb::log", "[]"),
-        Ok("\"tick,t10a,t10b,t20,t30\"".to_string())
+        Ok("\"tick,t10a,t10b,t200,t400\"".to_string())
     );
 }
 
@@ -8452,8 +8453,8 @@ fn promise_jobs_drain_between_timers_while_another_package_keeps_the_loop_busy()
          exports.log = function () { return globalThis.log.join(); };
          exports.arm = function () {
            setTimeout(function () { globalThis.log.push('a'); Promise.resolve().then(function () { globalThis.log.push('a micro'); }); }, 5);
-           setTimeout(function () { globalThis.log.push('b'); Promise.resolve().then(function () { globalThis.log.push('b micro'); }); }, 15);
-           setTimeout(function () { globalThis.log.push('c'); }, 25);
+           setTimeout(function () { globalThis.log.push('b'); Promise.resolve().then(function () { globalThis.log.push('b micro'); }); }, 200);
+           setTimeout(function () { globalThis.log.push('c'); }, 400);
          };",
     );
     typed_call("qpj::arm", "[]").expect("arm q");
