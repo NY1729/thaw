@@ -388,11 +388,14 @@ fn gated_natives_leaves_out_groups_a_pure_bundle_cannot_reach() {
     assert!(gated_natives("var magnet = 1, internet = 2;").is_empty());
     assert_eq!(gated_natives("const c = require('node:crypto');"), ["needs-crypto"]);
     assert_eq!(gated_natives("require(\"zlib\").gzipSync(x)"), ["needs-zlib"]);
+    // only the `Temporal` word reaches the Temporal prelude (not `TemporalLike`, not `Date`)
+    assert_eq!(gated_natives("Temporal.Now.instant()"), ["needs-temporal"]);
+    assert!(gated_natives("const TemporalLike = new Date();").is_empty());
 }
 
 #[test]
 fn gated_natives_keeps_every_group_for_anything_that_reaches_the_network_or_unseen_code() {
-    let all = ["needs-zlib", "needs-tls", "needs-crypto"];
+    let all = ["needs-zlib", "needs-tls", "needs-crypto", "needs-temporal"];
     // network: content decoding (zlib) and `https` (tls); crypto stays out
     assert_eq!(gated_natives("await fetch(url)"), ["needs-zlib", "needs-tls"]);
     assert_eq!(gated_natives("require('http').get(u)"), ["needs-zlib", "needs-tls"]);

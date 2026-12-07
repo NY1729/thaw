@@ -2121,7 +2121,8 @@ fn thaw_js_gate_features_follow_the_scan_and_keep_everything_for_addons() {
     // zstd is a zlib mode
     assert_eq!(thaw_js_gate_features(&scan("1"), false, true), ["zlib"]);
     // not gated away: unseen code, native addons
-    let all = ["zlib", "tls", "node-crypto"];
+    assert_eq!(thaw_js_gate_features(&scan("Temporal.Now.instant()"), false, false), ["temporal"]);
+    let all = ["zlib", "tls", "node-crypto", "temporal"];
     assert_eq!(thaw_js_gate_features(&scan("require(x)"), false, false), all);
     assert_eq!(thaw_js_gate_features(&scan("1"), true, false), all);
 }
@@ -2247,10 +2248,11 @@ fn thaw_js_eligibility(registry_dir: &Path, packages: &[String]) -> serde_json::
 const GATE_PREFIX: &str = "needs-";
 
 /// The gated thaw-js native groups: the marker the source scan reports and the thaw-js cargo feature it keeps.
-const THAW_JS_GATES: [(&str, &str); 3] = [
+const THAW_JS_GATES: [(&str, &str); 4] = [
     ("needs-zlib", "zlib"),
     ("needs-tls", "tls"),
     ("needs-crypto", "node-crypto"),
+    ("needs-temporal", "temporal"),
 ];
 
 /// The thaw-js cargo features for the gated groups the program may reach. Everything stays on when a native addon

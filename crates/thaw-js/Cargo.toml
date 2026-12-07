@@ -11,7 +11,9 @@ crate-type = ["staticlib", "rlib"]
 [features]
 # On by default so every Rust consumer keeps the whole engine; the CLI builds the archive of a program whose source
 # scan proves one of these unused without it (thaw-bridge `gated_natives`).
-default = ["zlib", "tls", "node-crypto"]
+default = ["zlib", "tls", "node-crypto", "temporal"]
+# The `Temporal` global: its prelude (web/temporal.js), the temporal_rs natives and their tz provider.
+temporal = ["dep:temporal_rs", "dep:tinystr", "dep:timezone_provider"]
 # node:zlib / CompressionStream natives (brotli, flate2 streams).
 zlib = ["dep:brotli"]
 # TLS client/server natives (rustls, webpki roots, x509).
@@ -41,9 +43,9 @@ thaw-parser = { path = "../thaw-parser" }
 thaw-node-builtins = { path = "../thaw-node-builtins" }
 thaw-arena = { path = "../thaw-arena" }
 # Engine-independent Temporal abstract operations (vendored 0.2.6); `tzdb` = jiff-tzdb-backed provider; no host clock/zone (sys off).
-temporal_rs = { path = "../../vendor/temporal_rs", default-features = false, features = ["tzdb"] }
-tinystr = "0.8"
-timezone_provider = { path = "../../vendor/timezone_provider", default-features = false, features = ["tzif"] }
+temporal_rs = { path = "../../vendor/temporal_rs", default-features = false, features = ["tzdb"], optional = true }
+tinystr = { version = "0.8", optional = true }
+timezone_provider = { path = "../../vendor/timezone_provider", default-features = false, features = ["tzif"], optional = true }
 swc_ecma_visit = "29.0.0"
 swc_atoms = "10.0.0"
 regress = "0.11.1"
