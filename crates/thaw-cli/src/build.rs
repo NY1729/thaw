@@ -1993,8 +1993,13 @@ fn gc_and_keep_args() -> [&'static str; 2] {
 }
 
 #[cfg(not(any(target_vendor = "apple", windows)))]
-fn strip_args() -> [&'static str; 1] {
-    ["-Wl,--strip-all"]
+fn strip_args() -> Vec<&'static str> {
+    // THAW_KEEP_SYMBOLS=1 keeps the symbol table so a profiler can name the runtime functions of an executable
+    if std::env::var_os("THAW_KEEP_SYMBOLS").is_some_and(|v| v == "1") {
+        Vec::new()
+    } else {
+        vec!["-Wl,--strip-all"]
+    }
 }
 
 #[cfg(windows)]
