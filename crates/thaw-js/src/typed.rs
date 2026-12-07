@@ -1958,7 +1958,10 @@ const TYPED_PRELUDE: &str = r#"
     } }[k]);
   });
   acc(ArrayBuffer.prototype, 'byteLength', function () {
+    // brand check by the native `detached` getter: an object that merely inherits from ArrayBuffer.prototype
+    // (`Object.setPrototypeOf(F.prototype, ArrayBuffer.prototype)`) would otherwise recurse into this getter
     if (!(this instanceof ArrayBuffer)) throw new TypeError('Receiver is not an ArrayBuffer');
+    detGet.call(this);
     return this.byteLength;
   });
   acc(SharedArrayBuffer.prototype, 'byteLength', function () {

@@ -3163,8 +3163,8 @@ impl<'a> FnLowerer<'a> {
                             let [left, right] = arguments.as_slice() else {
                                 return Err("`Buffer.compare` expects two buffers".into());
                             };
-                            let left = self.live_bytes_argument(left.clone())?;
-                            let right = self.live_bytes_argument(right.clone())?;
+                            let left = self.live_bytes_argument(left.clone(), "buf1")?;
+                            let right = self.live_bytes_argument(right.clone(), "buf2")?;
                             for (name, value) in [("buf1", &left), ("buf2", &right)] {
                                 if let Some(thrown) = self.bytes_invalid_arg_type(name, "an instance of Buffer or Uint8Array", value)? {
                                     return self.wrap_call_argument_bindings(thrown, &bindings);
@@ -3296,6 +3296,7 @@ impl<'a> FnLowerer<'a> {
                         let source_type = self.infer_expr_type(&source)?;
                         // A live value is read once (a typed array / ArrayBuffer comes back as a byte view over the
                         // engine's own store, no copy) and takes the `any` path below.
+                        let live_source = source_type == HirType::JsValue;
                         let (source, source_type) = if source_type == HirType::JsValue {
                             let read = HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![source]);
                             (read, HirType::Json)
@@ -3345,11 +3346,18 @@ impl<'a> FnLowerer<'a> {
                                 Box::new({
                                     let is_string = self.add_operand_has_primitive_type(
                                         HirExpr::Var(name.clone()), &HirType::Json, "string");
+                                    // A live value names what it was (`Received an instance of AB`) through a realm helper.
+                                    let received = if live_source {
+                                        let text = self.call_realm_helper(crate::compiler_helpers::RECEIVED_TEXT, HirExpr::Var(name.clone()))?;
+                                        Some(self.coerce_to_declared(&HirType::Str, text)?)
+                                    } else {
+                                        None
+                                    };
                                     let invalid = Self::node_error_throw(
                                         "TypeError",
                                         "ERR_INVALID_ARG_TYPE",
                                         "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object.",
-                                        None,
+                                        received,
                                     );
                                     let invalid = self.block_as_expr(HirExpr::Block(vec![invalid]), HirType::Bytes);
                                     // A live typed array / ArrayBuffer crossed as `any` is only a handle
@@ -3357,18 +3365,29 @@ impl<'a> FnLowerer<'a> {
                                     let live = self.coerce_to_declared(&HirType::JsValue, HirExpr::Var(name.clone()))?;
                                     let live = self.coerce_to_declared(&HirType::Array(Box::new(HirType::F64)), live)?;
                                     // Only a handle with a `byteLength` (ArrayBuffer / view) is byte data.
-                                    let has_byte_length = HirExpr::Conditional(
-                                        Box::new(call(
-                                            "__thaw_json_is_undefined",
-                                            vec![HirExpr::JsonGet(
-                                                Box::new(HirExpr::Var(name.clone())),
-                                                "byteLength".to_string(),
-                                            )],
-                                        )),
-                                        Box::new(HirExpr::Lit(HirLit::Bool(false))),
-                                        Box::new(HirExpr::Lit(HirLit::Bool(true))),
-                                        HirType::Bool,
-                                    );
+                                    let has_byte_length = if live_source {
+                                        // (the realm helper survives a getter that throws, e.g. an object that merely inherits
+                                        // from `ArrayBuffer.prototype`)
+                                        let flag = self.call_realm_helper(crate::compiler_helpers::HAS_BYTE_LENGTH, HirExpr::Var(name.clone()))?;
+                                        HirExpr::BinOp(
+                                            BinOp::EqEqEq,
+                                            Box::new(HirExpr::JsonAsNumber(Box::new(flag))),
+                                            Box::new(HirExpr::Lit(HirLit::F64(1.0))),
+                                        )
+                                    } else {
+                                        HirExpr::Conditional(
+                                            Box::new(call(
+                                                "__thaw_json_is_undefined",
+                                                vec![HirExpr::JsonGet(
+                                                    Box::new(HirExpr::Var(name.clone())),
+                                                    "byteLength".to_string(),
+                                                )],
+                                            )),
+                                            Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                                            Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                                            HirType::Bool,
+                                        )
+                                    };
                                     let is_live_bytes = HirExpr::Conditional(
                                         Box::new(call(
                                             "__thaw_json_has_wrapper_key",

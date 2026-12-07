@@ -568,6 +568,18 @@ const DYNAMIC_HELPERS: &str = r#"
 (function () {
   function put(name, fn) { Object.defineProperty(globalThis, name, { value: fn, writable: false, configurable: false, enumerable: false }); }
   put('__thaw_unary_plus', function (v) { return +v; });
+  put('__thaw_has_byte_length', function (v) { try { return typeof v.byteLength === 'number' ? 1 : 0; } catch (e) { return 0; } });
+  put('__thaw_all_byte_views', function (list) {
+    if (!Array.isArray(list)) return 0;
+    for (var i = 0; i < list.length; i++) if (!(list[i] instanceof Uint8Array) || !ArrayBuffer.isView(list[i])) return 0;
+    return 1;
+  });
+  put('__thaw_received_text', function (v) {
+    if (v === null || v === undefined) return ' Received ' + v;
+    if (typeof v === 'function') return ' Received function ' + v.name;
+    if (typeof v === 'object') { var n = v.constructor && v.constructor.name; return ' Received an instance of ' + (n || 'Object'); }
+    return ' Received type ' + typeof v + ' (' + (typeof v === 'string' ? "'" + v.slice(0, 25) + "'" : String(v)) + ')';
+  });
   put('__thaw_defer_thenable', function (value) {
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
     var then;
