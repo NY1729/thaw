@@ -1298,3 +1298,32 @@ impl Visit for MapRisk {
         n.visit_children_with(self);
     }
 }
+
+/// Whether a top-level loop can be the body of a synthetic arrow function (`Interp::run_loop_outlined`): it
+/// declares no function-level name (`var`, a block function), because that would become a frame slot instead of the
+/// global binding, and has no `await`.
+pub(crate) fn outlinable(s: &a::Stmt) -> bool {
+    let mut g = OutlineGuard(true);
+    s.visit_with(&mut g);
+    g.0
+}
+
+struct OutlineGuard(bool);
+
+impl Visit for OutlineGuard {
+    fn visit_function(&mut self, _: &a::Function) {}
+    fn visit_arrow_expr(&mut self, _: &a::ArrowExpr) {}
+    fn visit_class(&mut self, _: &a::Class) {}
+    fn visit_var_decl(&mut self, n: &a::VarDecl) {
+        if matches!(n.kind, a::VarDeclKind::Var) {
+            self.0 = false;
+        }
+        n.visit_children_with(self);
+    }
+    fn visit_fn_decl(&mut self, _: &a::FnDecl) {
+        self.0 = false;
+    }
+    fn visit_await_expr(&mut self, _: &a::AwaitExpr) {
+        self.0 = false;
+    }
+}

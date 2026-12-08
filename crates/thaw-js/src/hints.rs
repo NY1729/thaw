@@ -420,3 +420,87 @@ impl Interp {
         Some(v)
     }
 }
+
+impl Interp {
+    /// Writes `value` to the binding the hint of `ident` points at, when the hint still holds (the checks of
+    /// `hinted_read`) and the write is a plain one: a mutable binding outside its temporal dead zone, not a
+    /// global of a realm that publishes its writes and not a refused accessor global. Gives the value back
+    /// (`Some`) when the by-name `assign_var` must run.
+    // ponytail: the hint walk is duplicated from `hinted_read`; share it if a third hinted access appears.
+    fn hinted_write(&self, scope: &Rc<Scope>, ident: &a::Ident, value: Value) -> Option<Value> {
+        let id = ident.ctxt.as_u32() as usize;
+        let sym: &str = &ident.sym;
+        let packed = match self.ident_hints.get(id) {
+            Some(slot) if id != 0 => slot.packed.get(),
+            _ => 0,
+        };
+        if packed == 0 {
+            return Some(value);
+        }
+        let slot = &self.ident_hints[id];
+        let hops = (packed >> HINT_IDX_BITS) - 1;
+        let idx = (packed & HINT_IDX_MASK) as usize;
+        let bit = name_bit(sym);
+        let mut cur: &Scope = scope;
+        for _ in 0..hops {
+            if cur.mask.get() & bit != 0
+                && (cur.with.is_some() || cur.vars.borrow().position(sym).is_some())
+            {
+                return Some(value);
+            }
+            let Some(parent) = cur.parent.as_deref() else {
+                return Some(value);
+            };
+            cur = parent;
+        }
+        if cur.with.is_some() || cur.mask.get() & bit == 0 {
+            return Some(value);
+        }
+        if std::ptr::eq(cur, &*self.global)
+            && (self.share_globals || self.global_refuses_writes(sym))
+        {
+            return Some(value);
+        }
+        let mut vars = cur.vars.borrow_mut();
+        let stored = slot.name.borrow();
+        let (Some((key, binding)), Some(name)) = (vars.list.get_mut(idx), stored.as_ref()) else {
+            return Some(value);
+        };
+        if (slot.sym_ptr.get() != sym.as_ptr() as usize && **name != *sym)
+            || (!Rc::ptr_eq(key, name) && **key != **name)
+            || !binding.mutable
+            || matches!(binding.value, Value::Hole)
+        {
+            return Some(value);
+        }
+        binding.value = value;
+        None
+    }
+
+    /// `assign_var` for the identifier `ident`: through its hint when it holds, else by name (and the hint is
+    /// recorded when the site has none, so the next write is hinted).
+    pub(crate) fn assign_ident(
+        &mut self,
+        scope: &Rc<Scope>,
+        ident: &a::Ident,
+        value: Value,
+        strict: bool,
+    ) -> R<()> {
+        let Some(value) = self.hinted_write(scope, ident, value) else {
+            return Ok(());
+        };
+        self.assign_var(scope, &ident.sym, value, strict)?;
+        let id = ident.ctxt.as_u32() as usize;
+        if id != 0
+            && self
+                .ident_hints
+                .get(id)
+                .is_some_and(|s| s.packed.get() == 0)
+        {
+            if let Some((_, Some((hops, idx, key)))) = self.lookup_at(scope, &ident.sym) {
+                self.record_hint(ident.ctxt, hops, idx, &key, &ident.sym);
+            }
+        }
+        Ok(())
+    }
+}

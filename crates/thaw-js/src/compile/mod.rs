@@ -904,6 +904,61 @@ impl Interp {
         it
     }
 
+    /// Runs a top-level loop of the main script as the body of a synthetic arrow function: its names all stay
+    /// free (read and written through `scope`, as in any closure defined there), its own `let`s are frame slots.
+    /// `None` when the loop must run on the AST (compile mode not `On`, a blocker, or codegen refused); nothing
+    /// has run then. No call frame is pushed, so stack traces are the AST's.
+    pub(crate) fn run_loop_outlined(
+        &mut self,
+        s: &thaw_parser::ast::Stmt,
+        scope: &Rc<Scope>,
+    ) -> Option<R<()>> {
+        if self.compile_mode != CompileMode::On
+            || self.no_compile_define
+            || scope.in_with
+            || !analyze::outlinable(s)
+        {
+            return None;
+        }
+        let param_names = Vec::new();
+        let def = FuncDef {
+            name: None,
+            params: Vec::new(),
+            body: crate::BodyCell::eager(crate::Body::Block(Rc::new(vec![s.clone()]))),
+            arrow: true,
+            is_async: false,
+            is_gen: false,
+            bind_self: false,
+            no_prototype: true,
+            uses_arguments: false,
+            uses_new_target: false,
+            uses_this: true,
+            src: (self.run_id, 0, 0),
+            hoisted: Vec::new(),
+            param_mask: crate::param_mask(&param_names),
+            param_names,
+            strict: scope.strict.get(),
+            class: None,
+            cstate: Default::default(),
+            no_compile: false,
+            ctor_props: std::cell::Cell::new(0),
+        };
+        let plan = analyze(&def);
+        plan.verdict().ok()?;
+        let c = gen::compile(&def, &plan, &mut |n| self.intern(n)).ok()?;
+        self.cstats.compiled_calls += 1;
+        Some(
+            c.run(
+                self,
+                &Value::Undefined,
+                scope.clone(),
+                &Value::Undefined,
+                &mut [],
+            )
+            .map(|_| ()),
+        )
+    }
+
     /// Dispatch from `call_closure_body` (the caller checks `compile_mode != Off` first). Returns `None` when
     /// the call must run on the AST: the function is not compiled, it is a constructor call, or it was
     /// created inside a `with` (its scope chain has a dynamic object record).

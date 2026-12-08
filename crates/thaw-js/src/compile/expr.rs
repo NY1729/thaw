@@ -177,7 +177,7 @@ impl Place {
             }
             Place::Free(id, st) => {
                 let strict = super::write_strict(*st, f);
-                bx(it.assign_var(&f.scope, &id.sym, v, strict))
+                bx(it.assign_ident(&f.scope, id, v, strict))
             }
         }
     }
