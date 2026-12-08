@@ -577,7 +577,7 @@ fn for_each(g: &mut Gen, head: &a::ForHead, right: &a::Expr, body: &a::Stmt, of:
 fn for_in_loop(right: Ex, bind: pat::Bind, body: St) -> St {
     mk_st(move |it, f| {
         let target = right(it, f)?;
-        let keys = it.for_in_keys(&target);
+        let keys = bx(it.for_in_keys(&target))?;
         for key in keys {
             bx(it.check_deadline())?;
             bind(it, f, Value::Str(key.into()))?;
