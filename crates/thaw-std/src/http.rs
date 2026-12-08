@@ -712,6 +712,8 @@ struct IncomingMessage {
     on_error: *const NativeClosure,
     /// `request.on("error", cb)` for a dynamically typed request: `cb` receives a plain `{ message, code }` Json object.
     on_error_json: *const NativeClosure,
+    /// `request.pause()`: body `data`/`end` events wait for `resume()`.
+    pause: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -872,6 +874,9 @@ struct RequestContext {
     request_body_bytes: NativeClosure,
     request_get_header: NativeClosure,
     request_resume: NativeClosure,
+    request_pause: NativeClosure,
+    /// Set by `request.pause()`: the body is held back until `resume()`.
+    paused: bool,
     request_emitter: [NativeClosure; 4],
     request_on_error: NativeClosure,
     request_on_error_json: NativeClosure,
@@ -1054,7 +1059,10 @@ impl RequestContext {
                 remove_all_listeners: std::ptr::null(),
                 on_error: std::ptr::null(),
                 on_error_json: std::ptr::null(),
+                pause: std::ptr::null(),
             },
+            request_pause: NativeClosure::new(request_pause as *const c_void, std::ptr::null_mut()),
+            paused: false,
             request_on_error_json: NativeClosure::new(
                 request_on_error_json as *const c_void,
                 std::ptr::null_mut(),
@@ -1248,6 +1256,8 @@ impl RequestContext {
         context.request_body_bytes.context = context_ptr.cast();
         context.request_get_header.context = context_ptr.cast();
         context.request_resume.context = context_ptr.cast();
+        context.request_pause.context = context_ptr.cast();
+        context.request.pause = &context.request_pause;
         context.write_bytes.context = context_ptr.cast();
         context.end_bytes.context = context_ptr.cast();
         context.response.set_header = &context.set_header;
@@ -1882,7 +1892,7 @@ fn deliver_request_body_listeners(body_complete: bool, context_ptr: *mut Request
             unsafe { (*self.0).delivery_depth -= 1 };
         }
     }
-    if unsafe { (*context_ptr).abandoned } {
+    if unsafe { (*context_ptr).abandoned || (*context_ptr).paused } {
         return;
     }
     unsafe { (*context_ptr).delivery_depth += 1 };
@@ -1962,7 +1972,24 @@ unsafe extern "C" fn request_on_error_json(
 }
 
 unsafe extern "C" fn request_resume(environment: *const c_void) -> *const c_void {
-    std::ptr::from_ref(&request_context(environment).request).cast()
+    let context = request_context(environment);
+    if context.paused {
+        context.paused = false;
+        // The listeners the caller attaches right after `resume()` see the held body on the next turn.
+        PENDING_BODY_DELIVERY.with(|queue| queue.borrow_mut().push(context as *mut RequestContext));
+    }
+    std::ptr::from_ref(&context.request).cast()
+}
+
+unsafe extern "C" fn request_pause(environment: *const c_void) -> *const c_void {
+    let context = request_context(environment);
+    context.paused = true;
+    std::ptr::from_ref(&context.request).cast()
+}
+
+thread_local! {
+    /// Requests whose `resume()` ran: their held body is delivered from the next poll turn.
+    static PENDING_BODY_DELIVERY: RefCell<Vec<*mut RequestContext>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Node's `ServerResponse` methods return the response itself: the record this closure belongs to.
@@ -2139,6 +2166,14 @@ fn mark_response_aborted(context: &mut RequestContext) {
 
 /// Runs the queued listeners; returns whether any ran so the host drains microtasks.
 fn deliver_pending_response_events() -> bool {
+    let resumed = PENDING_BODY_DELIVERY.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+    for context in &resumed {
+        let complete = unsafe {
+            let connection = (**context).connection;
+            connection.is_null() || (*connection).body_complete
+        };
+        deliver_request_body_listeners(complete, *context);
+    }
     let batch = PENDING_RESPONSE_EVENTS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
     let ran = !batch.is_empty();
     // A request-side listener is declared `(chunk) => void` (dynamic `req.on('aborted' | 'close', ...)` thunks read it
@@ -3915,8 +3950,9 @@ fn dispatch_server_events(servers: &Mutex<Vec<usize>>) -> (bool, bool) {
                 && state.connections.load(Ordering::Acquire) == 0
                 && state.close_requested.load(Ordering::Acquire))
     });
-    let pending_event =
-        pending_event || PENDING_RESPONSE_EVENTS.with(|queue| !queue.borrow().is_empty());
+    let pending_event = pending_event
+        || PENDING_RESPONSE_EVENTS.with(|queue| !queue.borrow().is_empty())
+        || PENDING_BODY_DELIVERY.with(|queue| !queue.borrow().is_empty());
     let active = current.iter().copied().collect::<HashSet<_>>();
     // An `unref()`'d server does not keep the process alive on its own.
     let empty = {
