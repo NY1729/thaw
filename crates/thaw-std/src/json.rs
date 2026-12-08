@@ -4268,6 +4268,9 @@ impl<'a> JsonParser<'a> {
             self.position += 1;
             return Some(Value::shared_object(fields));
         }
+        // Most parsed objects have a few keys: one allocation of the hash table and the entries up front instead
+        // of the grow-and-rehash steps of 3 -> 7 -> 14 buckets.
+        fields.reserve(4);
         loop {
             self.skip_whitespace();
             if self.peek()? != b'"' {
