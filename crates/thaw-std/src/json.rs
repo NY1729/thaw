@@ -2307,8 +2307,27 @@ fn shared_array_ref(items: &SharedArray) -> &Vec<Value> {
     unsafe { &*items.get() }
 }
 
+thread_local! {
+    /// Bumped by every mutation of a Json container (and by the typed-side adoption in `native_links::pull`):
+    /// `release_isolated_json_cycles` trusts an "acyclic" verdict only for the epoch it was computed in.
+    static GRAPH_EPOCH: Cell<u64> = const { Cell::new(0) };
+    /// The last root `release_isolated_json_cycles` proved acyclic, with the epoch of that proof. A `Weak` keeps the
+    /// allocation (so its address cannot be reused by another container) without counting as a strong reference.
+    static ACYCLIC_ROOT: RefCell<Option<(AcyclicRoot, u64)>> = const { RefCell::new(None) };
+}
+
+enum AcyclicRoot {
+    Array(std::rc::Weak<SharedValue<Vec<Value>>>),
+    Object(std::rc::Weak<SharedValue<indexmap::IndexMap<Vec<u8>, Value>>>),
+}
+
+fn bump_graph_epoch() {
+    GRAPH_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+}
+
 #[allow(clippy::mut_from_ref)]
 fn shared_array_ref_mut(items: &SharedArray) -> native_links::ArrayMut<'_> {
+    bump_graph_epoch();
     let address = Rc::as_ptr(items) as usize;
     native_links::pull(address);
     native_links::ArrayMut {
@@ -2324,6 +2343,7 @@ fn shared_object_ref(fields: &SharedObject) -> &indexmap::IndexMap<Vec<u8>, Valu
 
 #[allow(clippy::mut_from_ref)]
 fn shared_object_ref_mut(fields: &SharedObject) -> native_links::ObjectMut<'_> {
+    bump_graph_epoch();
     let address = Rc::as_ptr(fields) as usize;
     native_links::pull(address);
     native_links::ObjectMut {
@@ -4465,8 +4485,75 @@ fn is_unshared_tree(root: &Value) -> bool {
 // another live Box/alias. Only the isolated remainder may have edges severed.
 // The prototype side table owns real Value clones, so it participates as an
 // outgoing edge from its key's object rather than looking like an outside root.
+/// Whether the edges between `nodes` form a DAG (Kahn's algorithm over the in-degrees in `internal`).
+fn graph_is_acyclic(
+    nodes: &HashMap<usize, DestroyNode>,
+    edges: &HashMap<usize, Vec<usize>>,
+    internal: &HashMap<usize, usize>,
+) -> bool {
+    let mut in_degree: HashMap<usize, usize> = nodes
+        .keys()
+        .map(|identity| {
+            (
+                *identity,
+                internal.get(identity).copied().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let mut ready: Vec<usize> = in_degree
+        .iter()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(identity, _)| *identity)
+        .collect();
+    let mut removed = 0usize;
+    while let Some(identity) = ready.pop() {
+        removed += 1;
+        for target in edges.get(&identity).into_iter().flatten() {
+            if let Some(degree) = in_degree.get_mut(target) {
+                *degree -= 1;
+                if *degree == 0 {
+                    ready.push(*target);
+                }
+            }
+        }
+    }
+    removed == nodes.len()
+}
+
+fn remember_acyclic(root: &Value) {
+    let root = match root {
+        Value::Array(items) => AcyclicRoot::Array(Rc::downgrade(items)),
+        Value::Object(fields) => AcyclicRoot::Object(Rc::downgrade(fields)),
+        _ => return,
+    };
+    let epoch = GRAPH_EPOCH.with(Cell::get);
+    ACYCLIC_ROOT.with(|slot| *slot.borrow_mut() = Some((root, epoch)));
+}
+
+/// True when `root` is the container last proved acyclic and no Json container was mutated since.
+fn acyclic_verdict_holds(root: &Value) -> bool {
+    if PROTOTYPES.with(|table| !table.borrow().is_empty()) {
+        return false;
+    }
+    let epoch = GRAPH_EPOCH.with(Cell::get);
+    ACYCLIC_ROOT.with(|slot| match (&*slot.borrow(), root) {
+        (Some((AcyclicRoot::Array(known), known_epoch)), Value::Array(items)) => {
+            *known_epoch == epoch && std::ptr::eq(known.as_ptr(), Rc::as_ptr(items))
+        }
+        (Some((AcyclicRoot::Object(known), known_epoch)), Value::Object(fields)) => {
+            *known_epoch == epoch && std::ptr::eq(known.as_ptr(), Rc::as_ptr(fields))
+        }
+        _ => false,
+    })
+}
+
 fn release_isolated_json_cycles(root: &Value) {
     if is_unshared_tree(root) {
+        return;
+    }
+    // many Boxes alias one big container (every `rows.push(..)` shares it): once its graph is known to be acyclic
+    // and nothing mutated it since, no destroy of another alias has anything to sever
+    if acyclic_verdict_holds(root) {
         return;
     }
     let root_identity = object_identity_key(root);
@@ -4505,6 +4592,18 @@ fn release_isolated_json_cycles(root: &Value) {
                 *internal.entry(*target).or_default() += 1;
             }
         }
+    }
+    // Without prototype entries and host-linked containers, severing edges only matters for a cycle: an acyclic graph
+    // is freed by the ordinary drop of the Box and its Rcs
+    if PROTOTYPES.with(|table| table.borrow().is_empty())
+        && nodes.values().all(|node| match node {
+            DestroyNode::Array(items) => items.napi_lease.borrow().is_none(),
+            DestroyNode::Object(fields) => fields.napi_lease.borrow().is_none(),
+        })
+        && graph_is_acyclic(&nodes, &edges, &internal)
+    {
+        remember_acyclic(root);
+        return;
     }
     let mut retained = HashSet::new();
     let mut pending = nodes
