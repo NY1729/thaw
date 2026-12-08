@@ -272,3 +272,15 @@ pub(crate) unsafe fn header_entries_of(value: *const Value) -> Vec<(String, Vec<
         _ => Vec::new(),
     }
 }
+
+/// A plain object of boolean and string fields, as Json.
+pub(crate) fn receiver_json(flags: &[(&str, bool)], texts: &[(&str, &str)]) -> *mut Value {
+    let mut fields: Vec<(String, Value)> = Vec::new();
+    for (name, flag) in flags {
+        fields.push(((*name).to_string(), Value::Bool(*flag)));
+    }
+    for (name, text) in texts {
+        fields.push(((*name).to_string(), text_value(text)));
+    }
+    leak(object_of(fields))
+}
