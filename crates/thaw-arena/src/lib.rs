@@ -471,7 +471,60 @@ pub fn contains_allocation(pointer: usize) -> bool {
     if pointer == 0 || !is_tracing() {
         return false;
     }
-    locate_allocation(pointer).is_some()
+    locate_allocation(pointer).is_some() || external_contains(pointer)
+}
+
+/// `hook(base, length)` of an unregistered external record.
+type ExternalReleaseHook = fn(usize, usize);
+
+thread_local! {
+    /// Spans of Rust-owned native records (`base -> length`) that behave as live-object owners although the arena
+    /// did not allocate them. They are never reclaimed by a reset; the owner unregisters them when it frees them.
+    static EXTERNAL_ALLOCATIONS: RefCell<BTreeMap<usize, usize>> = const { RefCell::new(BTreeMap::new()) };
+    static EXTERNAL_RELEASE_HOOKS: RefCell<Vec<ExternalReleaseHook>> = const { RefCell::new(Vec::new()) };
+}
+
+fn external_contains(pointer: usize) -> bool {
+    EXTERNAL_ALLOCATIONS.with(|spans| {
+        spans
+            .borrow()
+            .range(..=pointer)
+            .next_back()
+            .is_some_and(|(&base, &length)| pointer - base < length)
+    })
+}
+
+/// Declares `[base, base + length)` a Rust-owned native record that may own live JS wrappers and layouts.
+pub fn register_external_allocation(base: usize, length: usize) {
+    if base != 0 && length != 0 {
+        EXTERNAL_ALLOCATIONS.with(|spans| spans.borrow_mut().insert(base, length));
+    }
+}
+
+/// The owner is freeing (or reusing the address of) the record: the span stops counting as an allocation and every
+/// registered side table drops what it recorded for addresses inside it.
+pub fn unregister_external_allocation(base: usize) {
+    // `try_with`: an owner dropped during thread teardown runs after these tables are gone.
+    let Ok(Some(length)) = EXTERNAL_ALLOCATIONS.try_with(|spans| spans.borrow_mut().remove(&base))
+    else {
+        return;
+    };
+    let hooks = EXTERNAL_RELEASE_HOOKS
+        .try_with(|hooks| hooks.borrow().clone())
+        .unwrap_or_default();
+    for hook in hooks {
+        hook(base, length);
+    }
+}
+
+/// `hook(base, length)` runs when an external record is unregistered, to prune per-address metadata.
+pub fn register_external_release_hook(hook: fn(usize, usize)) {
+    EXTERNAL_RELEASE_HOOKS.with(|hooks| {
+        let mut hooks = hooks.borrow_mut();
+        if !hooks.contains(&hook) {
+            hooks.push(hook);
+        }
+    });
 }
 
 /// Returns the stable identity of a tracked allocation containing `pointer`.
@@ -1195,6 +1248,37 @@ fn poison_chunks(arena: &mut Bump) {
 pub extern "C" fn thaw_arena_detach_thread() {
     ARENA.with(|arena| std::mem::forget(std::mem::take(&mut *arena.borrow_mut())));
     RETAINED.with(|retained| std::mem::forget(std::mem::take(&mut *retained.borrow_mut())));
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+
+    #[test]
+    fn external_records_count_as_allocations_until_unregistered() {
+        thaw_arena_enable_tracing();
+        let record = Box::new([0u64; 8]);
+        let base = record.as_ptr() as usize;
+        assert!(!contains_allocation(base));
+        register_external_allocation(base, 64);
+        assert!(contains_allocation(base));
+        assert!(contains_allocation(base + 56));
+        assert!(!contains_allocation(base + 64));
+        unregister_external_allocation(base);
+        assert!(!contains_allocation(base));
+    }
+
+    #[test]
+    fn unregister_runs_release_hooks_with_the_span() {
+        thread_local! { static SEEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) }; }
+        fn hook(base: usize, length: usize) {
+            SEEN.with(|seen| seen.set((base, length)));
+        }
+        register_external_release_hook(hook);
+        register_external_allocation(0x7000_0000, 16);
+        unregister_external_allocation(0x7000_0000);
+        assert_eq!(SEEN.with(Cell::get), (0x7000_0000, 16));
+    }
 }
 
 #[cfg(test)]

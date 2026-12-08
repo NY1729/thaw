@@ -771,10 +771,22 @@ pub fn normalize_listener_function_references(module: &Module) -> Module {
             this_functions.insert(declaration.ident.sym.to_string(), function.clone());
         }
     }
-    if this_functions.is_empty() {
+    // `http.createServer(handle)` with a hoisted `function handle(req, res)`: a function declaration passed by name keeps
+    // its own (untyped or `any`) parameters, which erases the native request/response to Json, whose methods then fail
+    // with "Incompatible function receiver". Inlined at the call, the function expression is typed by the call.
+    let mut server_handlers: HashMap<String, Box<Function>> = HashMap::new();
+    for item in &module.body {
+        let ModuleItem::Stmt(Stmt::Decl(Decl::Fn(declaration))) = item else { continue };
+        let function = &declaration.function;
+        if function.is_generator || function.this_param.is_some() || function.params.len() > 2 {
+            continue;
+        }
+        server_handlers.insert(declaration.ident.sym.to_string(), function.clone());
+    }
+    if this_functions.is_empty() && server_handlers.is_empty() {
         return module.clone();
     }
-    struct Rewriter(HashMap<String, Box<Function>>);
+    struct Rewriter(HashMap<String, Box<Function>>, HashMap<String, Box<Function>>);
     impl Rewriter {
         fn inline(&self, expr: &mut Expr) {
             if let Expr::Ident(id) = expr {
@@ -788,6 +800,22 @@ pub fn normalize_listener_function_references(module: &Module) -> Module {
         fn visit_mut_call_expr(&mut self, call: &mut CallExpr) {
             call.visit_mut_children_with(self);
             let Callee::Expr(callee) = &call.callee else { return };
+            // `http.createServer(handle)` / `http.Server(handle)` / `createServer(options, handle)`.
+            let creates_server = match callee.as_ref() {
+                Expr::Member(member) => matches!(&member.prop, MemberProp::Ident(name) if matches!(name.sym.as_ref(), "createServer" | "Server")),
+                Expr::Ident(name) => name.sym.as_ref() == "createServer",
+                _ => false,
+            };
+            if creates_server {
+                for argument in &mut call.args {
+                    if let Expr::Ident(id) = argument.expr.as_ref() {
+                        if let Some(function) = self.1.get(id.sym.as_ref()) {
+                            *argument.expr = Expr::Fn(FnExpr { ident: None, function: function.clone() });
+                        }
+                    }
+                }
+                return;
+            }
             let Expr::Member(member) = callee.as_ref() else { return };
             let MemberProp::Ident(method) = &member.prop else { return };
             if !matches!(
@@ -811,7 +839,7 @@ pub fn normalize_listener_function_references(module: &Module) -> Module {
         }
     }
     let mut module = module.clone();
-    module.visit_mut_with(&mut Rewriter(this_functions));
+    module.visit_mut_with(&mut Rewriter(this_functions, server_handlers));
     module
 }
 

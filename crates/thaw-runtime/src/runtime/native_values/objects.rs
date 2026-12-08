@@ -724,6 +724,7 @@ pub unsafe extern "C" fn thaw_object_register_field_offsets(
     let Some(fields) = parse_object_offset_layout(layout) else { return false; };
     let Some(segments) = object_layout_segments(descriptor) else { return false; };
     if segments.len() != fields.len() { return false; }
+    thaw_arena::register_external_release_hook(prune_external_object_states);
     OBJECT_FIELD_OFFSETS.with(|all| {
         let mut all = all.borrow_mut();
         if let Some((physical, offsets)) = all.get(&(owner as usize)) {
@@ -863,6 +864,47 @@ fn clear_object_states() {
     OBJECT_CLASS_IDENTITIES.with(|identities| identities.borrow_mut().clear());
 }
 
+/// An external (Rust-owned) record at `[base, base + length)` was freed: forget every per-address entry in it, so a
+/// new record at the same address never matches a stale layout, projector or state.
+fn prune_external_object_states(base: usize, length: usize) {
+    let inside = |pointer: &usize| *pointer >= base && *pointer - base < length;
+    let _ = OBJECT_STATES.try_with(|states| {
+        if let Ok(mut table) = states.try_borrow_mut() {
+            table.retain(|pointer, _| !inside(pointer));
+        }
+    });
+    let _ = OBJECT_ACCESSORS.try_with(|accessors| {
+        if let Ok(mut table) = accessors.try_borrow_mut() {
+            table.retain(|pointer, _| !inside(pointer));
+        }
+    });
+    let _ = OBJECT_PROPERTY_FLAGS.try_with(|flags| {
+        if let Ok(mut table) = flags.try_borrow_mut() {
+            table.retain(|pointer, _| !inside(pointer));
+        }
+    });
+    let _ = OBJECT_PROJECTORS.try_with(|projectors| {
+        if let Ok(mut table) = projectors.try_borrow_mut() {
+            table.retain(|pointer, _| !inside(pointer));
+        }
+    });
+    let _ = OBJECT_DESCRIBERS.try_with(|describers| {
+        if let Ok(mut table) = describers.try_borrow_mut() {
+            table.retain(|pointer, _| !inside(pointer));
+        }
+    });
+    let _ = OBJECT_FIELD_OFFSETS.try_with(|offsets| {
+        if let Ok(mut table) = offsets.try_borrow_mut() {
+            table.retain(|pointer, _| !inside(pointer));
+        }
+    });
+    let _ = OBJECT_CLASS_IDENTITIES.try_with(|identities| {
+        if let Ok(mut table) = identities.try_borrow_mut() {
+            table.retain(|pointer, _| !inside(pointer));
+        }
+    });
+}
+
 fn prune_object_states(tracing: bool) {
     if !tracing { clear_object_states(); return; }
     OBJECT_STATES.with(|states| states.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
@@ -877,6 +919,23 @@ fn prune_object_states(tracing: bool) {
 #[cfg(test)]
 mod object_state_tests {
     use super::*;
+
+    #[test]
+    fn a_freed_external_record_leaves_no_layout_for_a_new_record_at_its_address() {
+        thaw_arena::thaw_arena_enable_tracing();
+        thaw_arena::register_external_release_hook(prune_external_object_states);
+        let record = Box::new([0u64; 4]);
+        let base = record.as_ptr() as usize;
+        thaw_arena::register_external_allocation(base, 32);
+        OBJECT_FIELD_OFFSETS.with(|all| {
+            all.borrow_mut().insert(base + 8, ("old".to_string(), HashMap::from([("a".to_string(), 8)])));
+        });
+        OBJECT_STATES.with(|states| states.borrow_mut().insert(base, 1));
+        thaw_arena::unregister_external_allocation(base);
+        assert!(OBJECT_FIELD_OFFSETS.with(|all| all.borrow().is_empty()));
+        assert!(OBJECT_STATES.with(|states| states.borrow().get(&base).is_none()));
+        assert!(!thaw_arena::contains_allocation(base));
+    }
 
     thread_local! {
         static RESET_RELEASE_ADD_FRESH_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

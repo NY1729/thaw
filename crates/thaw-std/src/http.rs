@@ -774,11 +774,26 @@ struct RequestListener {
     _root: Option<thaw_arena::ArenaRoot>,
     /// Called with the native error record `{ message, code, .. }` instead of an empty chunk.
     error: bool,
+    /// Called as `callback(error)` with `arg` (a Json pointer, 0 = `undefined`): a `write`/`end` callback.
+    json_arg: bool,
+    arg: usize,
+    /// Keeps the arena allocation behind `arg` (an Error frame) alive until the callback runs.
+    _arg_root: Option<thaw_arena::ArenaRoot>,
     /// With `error`: the listener takes a Json object instead of the native error record.
     json: bool,
 }
 
 impl RequestListener {
+    fn with_json_arg(callback: usize, arg: usize, root: usize) -> Self {
+        Self {
+            json_arg: true,
+            arg,
+            _arg_root: thaw_arena::contains_allocation(root)
+                .then(|| thaw_arena::ArenaRoot::new(root)),
+            ..Self::new(callback)
+        }
+    }
+
     fn new(callback: usize) -> Self {
         let root =
             thaw_arena::contains_allocation(callback).then(|| thaw_arena::ArenaRoot::new(callback));
@@ -786,6 +801,9 @@ impl RequestListener {
             callback,
             _root: root,
             error: false,
+            json_arg: false,
+            arg: 0,
+            _arg_root: None,
             json: false,
         }
     }
@@ -1213,6 +1231,11 @@ impl RequestContext {
         });
         // The box has a stable address now -- wire every self pointer.
         let context_ptr: *mut RequestContext = &mut *context;
+        // The request/response records inside are live-object owners although the arena did not allocate them.
+        thaw_arena::register_external_allocation(
+            context_ptr as usize,
+            std::mem::size_of::<RequestContext>(),
+        );
         context.request.method = context._method.as_ptr();
         context.request.url = context._url.as_ptr();
         context.set_header.context = context_ptr.cast();
@@ -1328,10 +1351,17 @@ impl RequestContext {
             crate::http_glue::empty_object_json(),
             crate::http_glue::empty_object_json(),
         ];
-        let socket_object = SocketObject::new(connection, socket_peer);
-        context.request.socket = &socket_object.record;
-        context.response.socket = &socket_object.record;
-        context.socket_object = Some(socket_object);
+        if connection.is_null() {
+            let socket_object = SocketObject::new(connection, socket_peer);
+            context.request.socket = &socket_object.record;
+            context.response.socket = &socket_object.record;
+            context.socket_object = Some(socket_object);
+        } else {
+            // Every request on one connection sees the same socket object (`req.socket === serverSocket`).
+            let record = shared_socket_record(connection, socket_peer);
+            context.request.socket = record;
+            context.response.socket = record;
+        }
         context.request.headers = json[0];
         context.request.raw_headers = json[1];
         context.request.headers_distinct = json[2];
@@ -1596,6 +1626,9 @@ unsafe extern "C" fn request_body_bytes(environment: *const c_void) -> *mut u8 {
 /// byte array so an arbitrary byte sequence goes out verbatim.
 unsafe extern "C" fn response_write_bytes(environment: *const c_void, chunk: *const u8) -> bool {
     let context = request_context(environment);
+    if context.state.ended || context.abandoned {
+        return false;
+    }
     context.response.headers_sent = 1;
     let bytes = native_bytes_to_vec(chunk);
     if stream_should_engage(context) {
@@ -2148,10 +2181,17 @@ fn deliver_pending_response_events() -> bool {
             continue;
         }
         unsafe {
-            type Callback = unsafe extern "C" fn(*const c_void, *mut u8);
             let code = *(callback as *const *const c_void);
-            let callback_fn: Callback = std::mem::transmute(code);
-            callback_fn(callback, empty_chunk);
+            if listener.json_arg {
+                // `write`/`end` callbacks are typed `(error: Json) => void`: they get the error or `undefined`.
+                type JsonCallback = unsafe extern "C" fn(*const c_void, *const crate::json::Value);
+                let callback_fn: JsonCallback = std::mem::transmute(code);
+                callback_fn(callback, listener.arg as *const crate::json::Value);
+            } else {
+                type Callback = unsafe extern "C" fn(*const c_void, *mut u8);
+                let callback_fn: Callback = std::mem::transmute(code);
+                callback_fn(callback, empty_chunk);
+            }
             thaw_runtime_callback_exception_check();
         }
     }
@@ -2631,6 +2671,10 @@ unsafe extern "C" fn response_flush_headers(environment: *const c_void) -> bool 
 
 unsafe extern "C" fn response_write(environment: *const c_void, chunk: *const c_char) -> bool {
     let context = request_context(environment);
+    // Node: a write after `end()` is `ERR_STREAM_WRITE_AFTER_END`; the connection may already serve another request.
+    if context.state.ended || context.abandoned {
+        return false;
+    }
     context.response.headers_sent = 1;
     let bytes = string_from_ptr(chunk).into_bytes();
     if stream_should_engage(context) {
@@ -2679,12 +2723,27 @@ unsafe extern "C" fn response_write_with_callback(
     chunk: *const c_char,
     callback: *const c_void,
 ) -> bool {
+    let context = request_context(environment);
+    let refused = context.state.ended || context.abandoned;
     let written = response_write(environment, chunk);
     if !callback.is_null() {
+        // Node: a write after `end()` hands its callback an `ERR_STREAM_WRITE_AFTER_END` error.
+        let (error, root) = if refused {
+            let (json, frame) = crate::http_glue::coded_error_json(
+                "Error",
+                "ERR_STREAM_WRITE_AFTER_END",
+                "write after end",
+            );
+            (json as usize, frame)
+        } else {
+            (0, 0)
+        };
         PENDING_RESPONSE_EVENTS.with(|queue| {
-            queue
-                .borrow_mut()
-                .push(RequestListener::new(callback as usize))
+            queue.borrow_mut().push(RequestListener::with_json_arg(
+                callback as usize,
+                error,
+                root,
+            ))
         });
     }
     written
@@ -2697,7 +2756,12 @@ unsafe extern "C" fn response_end_with_callback(
     callback: *const c_void,
 ) -> bool {
     if !callback.is_null() {
-        add_response_listener(environment, c"finish".as_ptr(), callback, true);
+        let context = request_context(environment);
+        context.response_listeners.push(ResponseListener {
+            event: ResponseEvent::Finish,
+            listener: RequestListener::with_json_arg(callback as usize, 0, 0),
+            once: true,
+        });
     }
     response_end(environment, chunk)
 }
@@ -3045,6 +3109,22 @@ enum CallbackOutcome {
     Pending(*mut RequestContext),
 }
 
+/// A handler may keep using `res` after the response ended (`setImmediate(() => res.write(..))`): the record stays valid
+/// for the next 256 finished requests instead of being freed with the call, and `write`/`end` are no-ops by then.
+// ponytail: a bounded ring, not generation handles; a `res` kept past 256 later requests still dangles.
+fn retire_finished_context(context: Box<RequestContext>) {
+    thread_local! {
+        static RECENT: RefCell<std::collections::VecDeque<Box<RequestContext>>> = const { RefCell::new(std::collections::VecDeque::new()) };
+    }
+    RECENT.with(|recent| {
+        let mut recent = recent.borrow_mut();
+        recent.push_back(context);
+        if recent.len() > 256 {
+            recent.pop_front();
+        }
+    });
+}
+
 fn run_server_callback(
     callback: *const c_void,
     method: &str,
@@ -3124,7 +3204,7 @@ fn run_server_callback(
             });
         // `finish`/`close` listeners read `res.*` through the context pointer: run them while it is alive.
         deliver_pending_response_events();
-        CallbackOutcome::Ready(ResponseSpec {
+        let spec = ResponseSpec {
             status: normalize_status(context.response.status_code),
             headers,
             body: std::mem::take(&mut context.state.body),
@@ -3132,7 +3212,9 @@ fn run_server_callback(
             auto_chunked,
             chunk_ends: std::mem::take(&mut context.state.chunk_ends),
             reason: reason_of(&context),
-        })
+        };
+        retire_finished_context(context);
+        CallbackOutcome::Ready(spec)
     } else {
         context.resumable = true;
         CallbackOutcome::Pending(Box::into_raw(context))
@@ -3487,6 +3569,51 @@ struct SocketObject {
     _family: CString,
 }
 
+thread_local! {
+    /// `ConnectionState` address -> its leaked `SocketObject`.
+    static CONNECTION_SOCKETS: RefCell<std::collections::HashMap<usize, usize>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// The one socket record of `connection`, created with its first request. The object is leaked (a few hundred bytes
+/// per connection) because requests, responses and user code may hold it after the connection is gone.
+// ponytail: leaked per connection; free it with the last context that references it if this ever matters.
+fn shared_socket_record(
+    connection: *mut ConnectionState,
+    peer: Option<std::net::SocketAddr>,
+) -> *const NativeSocket {
+    let existing =
+        CONNECTION_SOCKETS.with(|table| table.borrow().get(&(connection as usize)).copied());
+    let object = existing.unwrap_or_else(|| {
+        let object = Box::into_raw(SocketObject::new(connection, peer)) as usize;
+        CONNECTION_SOCKETS.with(|table| table.borrow_mut().insert(connection as usize, object));
+        object
+    });
+    unsafe { std::ptr::addr_of!((*(object as *const SocketObject)).record) }
+}
+
+/// The connection ended: its socket object stays (it is leaked) but no longer points at the connection.
+fn release_connection_socket(connection: usize) {
+    let object = CONNECTION_SOCKETS
+        .try_with(|table| table.borrow_mut().remove(&connection))
+        .ok()
+        .flatten();
+    if let Some(object) = object {
+        unsafe { (*(object as *mut SocketObject)).conn = 0 };
+    }
+}
+
+impl Drop for SocketObject {
+    fn drop(&mut self) {
+        thaw_arena::unregister_external_allocation(self as *mut SocketObject as usize);
+    }
+}
+
+impl Drop for RequestContext {
+    fn drop(&mut self) {
+        thaw_arena::unregister_external_allocation(self as *mut RequestContext as usize);
+    }
+}
+
 impl SocketObject {
     fn new(connection: *mut ConnectionState, peer: Option<std::net::SocketAddr>) -> Box<Self> {
         let address =
@@ -3527,6 +3654,10 @@ impl SocketObject {
         object.record.set_timeout = &object.set_timeout;
         object.record.set_timeout_with_callback = &object.set_timeout_with_callback;
         object.record.destroy = &object.destroy;
+        thaw_arena::register_external_allocation(
+            &*object as *const SocketObject as usize,
+            std::mem::size_of::<SocketObject>(),
+        );
         object.record.remote_address = object._address.as_ptr();
         object.record.remote_family = object._family.as_ptr();
         object
@@ -5051,6 +5182,7 @@ fn finish_connection(connection: &mut ConnectionState) {
     }
     connection.retired = true;
     untrack_connection(connection);
+    release_connection_socket(connection as *mut ConnectionState as usize);
     // An `async` handler that hasn't finished still holds a
     // `*mut ConnectionState` and may call `res.*` again as its
     // continuation unwinds -- don't free its `RequestContext` out from
@@ -5773,6 +5905,8 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         keep_alive_timeout_buffer: 1000.0,
     }));
     unsafe { (*state).record.store(server as usize, Ordering::Release) };
+    // The server record is never freed (it lives as long as the program), but its address must count as an owner.
+    thaw_arena::register_external_allocation(server as usize, std::mem::size_of::<Server>());
     let state_address = state as usize;
     thaw_arena::replace_reference(server as usize, 0, state_address);
     for closure in [
@@ -7049,6 +7183,25 @@ mod tests {
         assert!(connection.peer_read_closed);
         assert_eq!(context.request.aborted, 1);
         connection.response_ctx = std::ptr::null_mut();
+    }
+
+    #[test]
+    fn request_records_are_live_object_owners_until_the_context_is_dropped() {
+        thaw_arena::thaw_arena_enable_tracing();
+        let context = RequestContext::new("GET", "/", &[], &[], std::ptr::null_mut());
+        let request = std::ptr::from_ref(&context.request) as usize;
+        let response = std::ptr::from_ref(&context.response) as usize;
+        let socket = context
+            .socket_object
+            .as_ref()
+            .map(|object| std::ptr::from_ref(&object.record) as usize);
+        assert!(thaw_arena::contains_allocation(request));
+        assert!(thaw_arena::contains_allocation(response));
+        assert!(socket.is_some_and(thaw_arena::contains_allocation));
+        drop(context);
+        assert!(!thaw_arena::contains_allocation(request));
+        assert!(!thaw_arena::contains_allocation(response));
+        assert!(!socket.is_some_and(thaw_arena::contains_allocation));
     }
 
     /// Drops the (time-dependent) `Date:` header line from a rendered head.
