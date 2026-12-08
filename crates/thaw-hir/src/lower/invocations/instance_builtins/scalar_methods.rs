@@ -362,6 +362,25 @@ impl<'a> FnLowerer<'a> {
                             vec![range_error()],
                             Vec::new(),
                         ),
+                        // V8's String::kMaxLength: a longer result is a RangeError, not an allocation.
+                        HirStmt::If(
+                            HirExpr::BinOp(
+                                BinOp::Gt,
+                                Box::new(HirExpr::BinOp(
+                                    BinOp::Mul,
+                                    Box::new(HirExpr::Call(
+                                        Box::new(HirExpr::Var("__thaw_string_length".into())),
+                                        vec![var(&receiver_name)],
+                                    )),
+                                    Box::new(var(&normalized_name)),
+                                )),
+                                Box::new(number(536_870_888.0)),
+                            ),
+                            vec![HirStmt::Throw(HirExpr::Lit(HirLit::Str(
+                                "\u{1}RangeError\u{1}Invalid string length".into(),
+                            )))],
+                            Vec::new(),
+                        ),
                         HirStmt::Return(Some(HirExpr::Call(
                             Box::new(HirExpr::Var("__thaw_string_repeat".into())),
                             vec![var(&receiver_name), var(&normalized_name)],
