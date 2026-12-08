@@ -219,12 +219,16 @@ impl<'a> NativeStr<'a> {
 }
 
 /// # Safety
-/// `pointer` must reference `length` initialized bytes followed by a NUL.
+/// `pointer` must reference `length` initialized bytes followed by a NUL, in a buffer just allocated with
+/// `thaw_arena_alloc` (every caller: generated concatenation and FFI string copies, `arena_string`,
+/// `thaw_string_append_owned`, and the JIT builders, which register only real arena allocations): the string cache
+/// (`string_cache.rs`) takes the registration as "a fresh arena string".
 #[no_mangle]
 pub unsafe extern "C" fn thaw_string_register(
     pointer: *const c_char,
     length: usize,
 ) -> *const c_char {
+    super::string_cache::note(pointer, length);
     let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) };
     if bytes.contains(&0) {
         LENGTHS.with(|lengths| {
@@ -282,6 +286,8 @@ pub unsafe extern "C" fn thaw_string_append_owned(
                 left.cast_mut().cast::<u8>().add(total).write(0);
             }
             *length = total;
+            // the one in-place rewrite of a published string: its cached length and ASCII-ness are stale now
+            super::string_cache::note(left, total);
             return left;
         }
     }
@@ -312,6 +318,7 @@ pub unsafe extern "C" fn thaw_string_append_owned(
         output.add(total).write(0);
         thaw_string_register(output.cast(), total);
     }
+    super::string_cache::note(output.cast(), total);
     if clean {
         *owned = output as usize;
         *length = total;
@@ -341,6 +348,7 @@ pub fn arena_string(bytes: &[u8]) -> *mut c_char {
             pointer.add(bytes.len()).write(0);
             thaw_string_register(pointer.cast(), bytes.len());
         }
+        super::string_cache::note(pointer.cast(), bytes.len());
     }
     pointer.cast()
 }

@@ -1023,6 +1023,12 @@ pub unsafe extern "C" fn thaw_string_length(value: *const c_char) -> f64 {
     if value.is_null() {
         return 0.0;
     }
+    // a recently built arena string: its length is cached (the string cache, `thaw_arena::cached_string`)
+    match unsafe { thaw_arena::cached_string(value) } {
+        Some(thaw_arena::Cached::Ascii(length)) => return length as f64,
+        Some(thaw_arena::Cached::Utf16(units)) => return units.len() as f64,
+        None => {}
+    }
     let bytes = unsafe { wtf8_bytes(value) };
     // ASCII: one UTF-16 unit per byte, no decode (the common case in hot loops).
     if bytes.is_ascii() {
@@ -1045,10 +1051,24 @@ pub unsafe extern "C" fn thaw_string_char_code_at(value: *const c_char, index: f
     if index < 0.0 || index > usize::MAX as f64 {
         return f64::NAN;
     }
-    let bytes = unsafe { wtf8_bytes(value) };
     let index = index as usize;
+    // a recently built arena string: the unit at `index` in O(1) (the string cache)
+    match unsafe { thaw_arena::cached_string(value) } {
+        Some(thaw_arena::Cached::Ascii(length)) => {
+            return if index < length {
+                f64::from(unsafe { value.cast::<u8>().add(index).read() })
+            } else {
+                f64::NAN
+            };
+        }
+        Some(thaw_arena::Cached::Utf16(units)) => {
+            return units.get(index).map_or(f64::NAN, |unit| f64::from(*unit));
+        }
+        None => {}
+    }
+    let bytes = unsafe { wtf8_bytes(value) };
     // ASCII prefix: the unit at `index` is the byte itself, no whole-string decode.
-    // ponytail: still O(index) per call; cache ASCII-ness per string if long-string loops matter.
+    // ponytail: still O(index) per call for strings the cache does not know (non-arena or non-ASCII ones).
     if let Some(prefix) = bytes.get(..=index).filter(|prefix| prefix.is_ascii()) {
         return f64::from(prefix[index]);
     }
@@ -1434,6 +1454,51 @@ pub unsafe extern "C" fn thaw_unescape(value: *const c_char) -> *const c_char {
         index += 1;
     }
     arena_wtf8(&wtf8_encode_utf16(&out)).map_or(std::ptr::null(), |value| value.cast())
+}
+
+#[cfg(test)]
+mod string_cache_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// The string cache (oracle on: every hit recomputes and asserts) agrees with the UTF-16 model for strings built
+    /// by `arena_string`, grown in place by `thaw_string_append_owned`, and after an arena reset.
+    #[test]
+    fn cached_length_and_char_code_at_match_the_model() {
+        thaw_arena::set_string_cache_oracle(true);
+        let check = |pointer: *const c_char, expected: &str| {
+            let units: Vec<u16> = expected.encode_utf16().collect();
+            assert_eq!(unsafe { thaw_string_length(pointer) }, units.len() as f64, "{expected:?}");
+            for index in (0..units.len() + 3).step_by(1 + units.len() / 40) {
+                let want = units.get(index).map_or(f64::NAN, |unit| f64::from(*unit));
+                let got = unsafe { thaw_string_char_code_at(pointer, index as f64) };
+                assert!(got == want || (got.is_nan() && want.is_nan()), "{expected:?}[{index}]");
+            }
+        };
+        for text in ["", "a", "hello world", "h\u{e9}llo", "tail\u{1F600}", "with\0nul"] {
+            let pointer = thaw_arena::arena_string(text.as_bytes());
+            check(pointer, text);
+            check(pointer, text);
+        }
+        let right = CString::new("ab").unwrap();
+        let mut state = [0usize; 3];
+        let mut current = thaw_arena::arena_string(b"");
+        let mut model = String::new();
+        for round in 0..400 {
+            current = unsafe { thaw_arena::thaw_string_append_owned(current, right.as_ptr(), state.as_mut_ptr()) }.cast_mut();
+            model.push_str("ab");
+            if round % 37 == 0 {
+                check(current, &model);
+            }
+        }
+        check(current, &model);
+        thaw_arena::thaw_arena_reset();
+        let fresh = thaw_arena::arena_string(b"after the reset");
+        check(fresh, "after the reset");
+        // a non-arena string is never cached: same answers, ordinary path
+        let owned = CString::new("plain owned string").unwrap();
+        check(owned.as_ptr(), "plain owned string");
+    }
 }
 
 #[cfg(test)]
