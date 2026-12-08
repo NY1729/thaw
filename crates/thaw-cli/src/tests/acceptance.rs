@@ -293,6 +293,42 @@ fn builds_and_runs_instanceof_against_a_local_class() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Building, stringifying and parsing a few thousand `any` rows, plus a cyclic value, prints what Node prints. The
+/// destroy of the many Boxes that alias one big array used to traverse it once per alias (quadratic).
+#[test]
+fn builds_and_runs_a_json_round_trip_of_any_rows_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-any-json-roundtrip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("main.ts");
+    let output = dir.join("app");
+    std::fs::write(
+        &source,
+        r#"function main(): void {
+  const rows: any[] = [];
+  for (let i = 0; i < 3000; i++) rows.push({ id: i, name: "n" + i, tags: ["a", "b"], v: i / 4 });
+  const text: string = JSON.stringify(rows);
+  const back: any = JSON.parse(text);
+  console.log(text.length, back.length, back[2999].name, back[10].tags.length, back[7].v);
+  back.push({ id: -1 });
+  console.log(back.length, JSON.stringify(back[3000]), JSON.stringify(rows).length === text.length);
+  const cyc: any = { name: "cycle" };
+  cyc.self = cyc;
+  cyc.list = [cyc, { back: cyc }];
+  console.log(cyc.list[1].back.name, cyc.self.self.name);
+}
+"#,
+    )
+    .unwrap();
+    build(&source, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout),
+        "159341 3000 n2999 2 1.75\n3001 {\"id\":-1} true\ncycle cycle\n"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `push` on an `any[]` appends to the live array in place (it used to decode the whole array to a native copy and
 /// write it back on every call, which made building an array quadratic). The expected text is Node's own output for
 /// the same program.
