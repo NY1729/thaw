@@ -2497,6 +2497,13 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::F64, index, "codePointAt index")?;
                         return Ok(HirType::F64);
                     }
+                    "__thaw_json_is_plain" => {
+                        let [value] = args.as_slice() else {
+                            return Err("plain-tree check expects one operand".into());
+                        };
+                        self.expect_type(&HirType::Json, value, "plain-tree JSON operand")?;
+                        return Ok(HirType::Bool);
+                    }
                     "__thaw_json_is_array" => {
                         let [value] = args.as_slice() else {
                             return Err("Array.isArray expects one operand".into());
@@ -3089,7 +3096,9 @@ impl<'a> FnLowerer<'a> {
                         )))));
                     }
                     "JSON.parse" => return Ok(HirType::Json),
-                    "JSON.stringify" | "__thaw_json_encode" => return Ok(HirType::Str),
+                    "JSON.stringify" | "__thaw_json_encode" | "__thaw_json_stringify_plain" => {
+                        return Ok(HirType::Str)
+                    }
                     "__thaw_json_stringify_number_space" => {
                         let [value, space] = args.as_slice() else {
                             return Err("JSON.stringify expects value and number space".into());

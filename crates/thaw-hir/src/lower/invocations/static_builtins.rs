@@ -3953,6 +3953,7 @@ impl<'a> FnLowerer<'a> {
                                     ],
                                 )))
                             };
+                            let result = self.stringify_plain_first(result, &arguments)?;
                             return self.wrap_call_argument_bindings(result, &bindings);
                         }
                         let mut replacer_array = None;

@@ -92,6 +92,14 @@ impl<'ctx> HirCompiler<'ctx> {
                 )?;
                 return self.compile_check_json_stringify_error(result);
             }
+            "__thaw_json_stringify_plain" => {
+                // no host or cycle error is possible for a plain tree
+                return self.compile_single_arg_call(
+                    "thaw_json_stringify_plain",
+                    args,
+                    "JSON.stringify plain",
+                );
+            }
             "__thaw_json_encode" => {
                 let result = self.compile_single_arg_call(
                     "thaw_json_encode_public",
@@ -715,6 +723,34 @@ impl<'ctx> HirCompiler<'ctx> {
                     .try_as_basic_value()
                     .basic()
                     .ok_or_else(|| "thaw_json_array_join returned no value".to_string());
+            }
+            "__thaw_json_is_plain" => {
+                let [value] = args else {
+                    return Err("plain-tree check expects one operand".to_string());
+                };
+                let value = self.compile_expr(value)?;
+                let result = self
+                    .builder
+                    .build_call(
+                        self.module.get_function("thaw_json_is_plain_tree").unwrap(),
+                        &[value.into()],
+                        "json_is_plain",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_is_plain_tree returned no value")?
+                    .into_int_value();
+                return self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::NE,
+                        result,
+                        self.context.i8_type().const_zero(),
+                        "json_plain_tree",
+                    )
+                    .map(Into::into)
+                    .map_err(|error| error.to_string());
             }
             "__thaw_json_is_array" => {
                 let [value] = args else {
