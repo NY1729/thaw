@@ -18,7 +18,7 @@ use crate::{bigint, Interp, Kind, Value};
 
 /// `s[k]` with `s` in a slot and a pure key.
 pub(crate) struct Elem {
-    base: u32,
+    base: Base,
     key: Side,
     /// The function's strictness at codegen (`Gen::strict`); see `mod.rs::write_strict`.
     strict: bool,
@@ -37,22 +37,40 @@ pub(crate) fn compile(g: &mut Gen, m: &a::MemberExpr) -> CG<Option<Elem>> {
     let a::Expr::Ident(i) = obj else {
         return Ok(None);
     };
-    let Some(l) = g.resolve(&i.sym) else {
-        return Ok(None);
-    };
     if !pure(&c.expr) {
         return Ok(None);
     }
+    let base = match g.resolve(&i.sym) {
+        Some(l) => Base::Slot(l.slot),
+        None => Base::Free(i.clone()),
+    };
     #[cfg(test)]
     {
         g.elem_built += 1;
     }
     let key = num::operand(g, &c.expr)?;
     Ok(Some(Elem {
-        base: l.slot,
+        base,
         key,
         strict: g.strict,
     }))
+}
+
+/// Where the indexed object lives: a frame slot, or a free name read through the scope (a global or an outer
+/// variable). A free base is read before the key, as the interpreter does (the read can throw or run a getter).
+enum Base {
+    Slot(u32),
+    Free(a::Ident),
+}
+
+impl Elem {
+    #[inline]
+    fn base_value(&self, it: &mut Interp, f: &mut Frame) -> CR<Value> {
+        match &self.base {
+            Base::Slot(k) => Ok(f.slots[*k as usize].clone()),
+            Base::Free(id) => bx(it.eval_ident(id, &f.scope)),
+        }
+    }
 }
 
 /// Default-deny whitelist of keys that cannot write a slot of this frame. Assignments, updates, calls, `new`,
@@ -109,14 +127,30 @@ fn to_loc(it: &mut Interp, base: &Value, key: Num2) -> CR<Loc> {
 impl Elem {
     /// The read: `N` for a Number element, otherwise the value the interpreter helper gives.
     pub(crate) fn eval_n(&self, it: &mut Interp, f: &mut Frame) -> CR<Num2> {
+        let base = match &self.base {
+            Base::Slot(k) => {
+                let key = self.key.eval_n(it, f)?;
+                if let Num2::N(n) = key {
+                    if let Some(x) = index(n).and_then(|i| fast_get(&f.slots[*k as usize], i)) {
+                        it.cstats.note_elem_fast();
+                        return Ok(Num2::N(x));
+                    }
+                }
+                let base = f.slots[*k as usize].clone();
+                return Ok(match read_slow(it, &base, key)? {
+                    Value::Number(x) => Num2::N(x),
+                    v => Num2::V(v),
+                });
+            }
+            Base::Free(id) => bx(it.eval_ident(id, &f.scope))?,
+        };
         let key = self.key.eval_n(it, f)?;
         if let Num2::N(n) = key {
-            if let Some(x) = index(n).and_then(|i| fast_get(&f.slots[self.base as usize], i)) {
+            if let Some(x) = index(n).and_then(|i| fast_get(&base, i)) {
                 it.cstats.note_elem_fast();
                 return Ok(Num2::N(x));
             }
         }
-        let base = f.slots[self.base as usize].clone();
         Ok(match read_slow(it, &base, key)? {
             Value::Number(x) => Num2::N(x),
             v => Num2::V(v),
@@ -237,7 +271,7 @@ pub(crate) fn assign(el: Elem, rmw: Rmw, rhs: Ex) -> Ex {
     let st = el.strict;
     mk_ex(move |it, f| {
         let strict = super::write_strict(st, f);
-        let base = f.slots[el.base as usize].clone();
+        let base = el.base_value(it, f)?;
         let key = el.key.eval_n(it, f)?;
         // a plain store converts its key (ToPropertyKey) after the right-hand side; the key is already evaluated
         let (loc, v) = if matches!(rmw, Rmw::Set) {
@@ -276,7 +310,7 @@ pub(crate) fn update(el: Elem, inc: bool, prefix: bool) -> Ex {
     let st = el.strict;
     mk_ex(move |it, f| {
         let strict = super::write_strict(st, f);
-        let base = f.slots[el.base as usize].clone();
+        let base = el.base_value(it, f)?;
         let key = el.key.eval_n(it, f)?;
         let loc = to_loc(it, &base, key)?;
         let old = get_loc(it, &base, &loc)?;
