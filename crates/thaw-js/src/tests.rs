@@ -13760,6 +13760,25 @@ fn top_level_loops_run_compiled_with_the_same_results() {
 }
 
 #[test]
+fn element_access_on_free_names_matches_the_interpreter() {
+    let cases = [
+        "const a = [1, 2, 3]; function f(i) { return a[i] + a[i + 1]; } let s = 0; for (let i = 0; i < 2; i++) s += f(i); console.log(s);",
+        "const t = new Uint8Array(4); function g() { for (let i = 0; i < 6; i++) { t[i] = i * 100; t[i] += 1; t[i]++; } return t.join(); } console.log(g());",
+        "var o = { 1: 'x' }; function h(k) { return o[k] + o[k + 1]; } console.log(h(1));",
+        "function h() { return z[0]; } try { h(); } catch (e) { console.log(e.name, e.message); } let z = [5];",
+        "function h() { return missing[0]; } try { h(); } catch (e) { console.log(e.name, e.message); }",
+        "var log = []; Object.defineProperty(globalThis, 'k', { get() { log.push('k'); return 0; } }); Object.defineProperty(globalThis, 'b', { get() { log.push('b'); return [7]; } }); function r() { return b[k]; } console.log(r(), log.join());",
+        "const fz = Object.freeze([1, 2]); function w() { fz[0] = 9; fz[1]++; return fz.join(); } console.log(w());",
+        "'use strict'; const fz = Object.freeze([1, 2]); function w() { try { fz[0] = 9; } catch (e) { console.log(e.name); } } w();",
+        "const big = [1n, 2n]; function w() { big[0] += 1n; return big.join(); } console.log(w());",
+        "const arr = [1, , 3]; function w() { return [arr[0], arr[1], arr[2], arr[5]].join(); } console.log(w());",
+    ];
+    for src in cases {
+        assert_eq!(main_with(src, true), main_with(src, false), "{src}");
+    }
+}
+
+#[test]
 fn top_level_nested_loops_run_compiled_with_the_same_results() {
     let cases = [
         "let s = 0; { for (let i = 0; i < 10; i++) s += i; } console.log(s);",
