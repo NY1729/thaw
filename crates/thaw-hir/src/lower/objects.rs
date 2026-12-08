@@ -239,43 +239,59 @@ impl<'a> FnLowerer<'a> {
                     Box::new(rank), HirType::I64)));
             ranked.push((rank_name, field, body));
         }
-        for _ in 0..ranked.len() {
-            let min_name = format!("__thaw_field_min_{}", self.next_binding);
-            self.next_binding += 1;
-            self.scope.insert(min_name.clone(), HirType::I64);
-            statements.push(HirStmt::Let(min_name.clone(), HirType::I64,
-                HirExpr::Lit(HirLit::I64(i64::MAX))));
-            for (rank_name, _, _) in &ranked {
-                statements.push(HirStmt::If(
-                    HirExpr::BinOp(BinOp::Lt,
-                        Box::new(HirExpr::Var(rank_name.clone())),
-                        Box::new(HirExpr::Var(min_name.clone()))),
-                    vec![HirStmt::Expr(HirExpr::Assign(min_name.clone(),
-                        Box::new(HirExpr::Var(rank_name.clone()))))],
-                    Vec::new(),
-                ));
-            }
-            let mut dispatch = Vec::new();
-            for (rank_name, field, body) in &ranked {
-                let chosen = HirExpr::BinOp(BinOp::EqEqEq,
+        // A selection sort over the runtime ranks, run as a loop: one copy of the dispatch (and of every field's
+        // body) instead of one copy per round, so the generated code is linear in the field count, not quadratic.
+        // Every round picks the smallest remaining rank; a round that finds none (all hidden) ends the loop.
+        let round_name = format!("__thaw_field_round_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(round_name.clone(), HirType::I64);
+        statements.push(HirStmt::Let(round_name.clone(), HirType::I64, HirExpr::Lit(HirLit::I64(0))));
+        let min_name = format!("__thaw_field_min_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(min_name.clone(), HirType::I64);
+        let mut round = vec![HirStmt::Let(min_name.clone(), HirType::I64,
+            HirExpr::Lit(HirLit::I64(i64::MAX)))];
+        for (rank_name, _, _) in &ranked {
+            round.push(HirStmt::If(
+                HirExpr::BinOp(BinOp::Lt,
                     Box::new(HirExpr::Var(rank_name.clone())),
-                    Box::new(HirExpr::Var(min_name.clone())));
-                let live_hidden = HirExpr::Call(
-                    Box::new(HirExpr::Var("__thaw_object_marker_hidden".into())),
-                    vec![receiver.clone(), HirExpr::Lit(HirLit::Str(field.clone()))],
-                );
-                let mut on_chosen = vec![HirStmt::If(live_hidden, Vec::new(), body.clone())];
-                on_chosen.push(HirStmt::Expr(HirExpr::Assign(rank_name.clone(),
-                    Box::new(HirExpr::Lit(HirLit::I64(i64::MAX))))));
-                dispatch.push(HirStmt::If(chosen, on_chosen, Vec::new()));
-            }
-            statements.push(HirStmt::If(
-                HirExpr::BinOp(BinOp::EqEqEq,
-                    Box::new(HirExpr::Var(min_name)),
-                    Box::new(HirExpr::Lit(HirLit::I64(i64::MAX)))),
-                Vec::new(), dispatch,
+                    Box::new(HirExpr::Var(min_name.clone()))),
+                vec![HirStmt::Expr(HirExpr::Assign(min_name.clone(),
+                    Box::new(HirExpr::Var(rank_name.clone()))))],
+                Vec::new(),
             ));
         }
+        round.push(HirStmt::If(
+            HirExpr::BinOp(BinOp::EqEqEq,
+                Box::new(HirExpr::Var(min_name.clone())),
+                Box::new(HirExpr::Lit(HirLit::I64(i64::MAX)))),
+            vec![HirStmt::Break],
+            Vec::new(),
+        ));
+        for (rank_name, field, body) in &ranked {
+            let chosen = HirExpr::BinOp(BinOp::EqEqEq,
+                Box::new(HirExpr::Var(rank_name.clone())),
+                Box::new(HirExpr::Var(min_name.clone())));
+            let live_hidden = HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_object_marker_hidden".into())),
+                vec![receiver.clone(), HirExpr::Lit(HirLit::Str(field.clone()))],
+            );
+            let mut on_chosen = vec![HirStmt::If(live_hidden, Vec::new(), body.clone())];
+            on_chosen.push(HirStmt::Expr(HirExpr::Assign(rank_name.clone(),
+                Box::new(HirExpr::Lit(HirLit::I64(i64::MAX))))));
+            round.push(HirStmt::If(chosen, on_chosen, Vec::new()));
+        }
+        round.push(HirStmt::Expr(HirExpr::Assign(round_name.clone(), Box::new(HirExpr::BinOp(
+            BinOp::Add,
+            Box::new(HirExpr::Var(round_name.clone())),
+            Box::new(HirExpr::Lit(HirLit::I64(1))),
+        )))));
+        statements.push(HirStmt::While(
+            HirExpr::BinOp(BinOp::Lt,
+                Box::new(HirExpr::Var(round_name)),
+                Box::new(HirExpr::Lit(HirLit::I64(ranked.len() as i64)))),
+            round,
+        ));
         Ok(statements)
     }
 
