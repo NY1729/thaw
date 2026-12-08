@@ -4452,3 +4452,85 @@ derived-write x,y,z,w,extra | x,y,z,w,extra | x=99,y=2,z=3,w=4,extra=1 | {"x":99
 "#
     );
 }
+
+#[test]
+fn a_sixty_class_chain_projects_to_any_without_quadratic_code() {
+    // Node-verified. The `any` projection of an n-field class instance used to unroll a selection sort of the field
+    // ranks (n rounds of n dispatches, each copying the field callbacks): n = 300 needed more than 37 GB to build.
+    let source = r##"
+class C0 { v0: number = 0; }
+class C1 extends C0 { v1: number = 1; }
+class C2 extends C1 { v2: number = 2; }
+class C3 extends C2 { v3: number = 3; }
+class C4 extends C3 { v4: number = 4; }
+class C5 extends C4 { v5: number = 5; }
+class C6 extends C5 { v6: number = 6; }
+class C7 extends C6 { v7: number = 7; }
+class C8 extends C7 { v8: number = 8; }
+class C9 extends C8 { v9: number = 9; }
+class C10 extends C9 { v10: number = 10; }
+class C11 extends C10 { v11: number = 11; }
+class C12 extends C11 { v12: number = 12; }
+class C13 extends C12 { v13: number = 13; }
+class C14 extends C13 { v14: number = 14; }
+class C15 extends C14 { v15: number = 15; }
+class C16 extends C15 { v16: number = 16; }
+class C17 extends C16 { v17: number = 17; }
+class C18 extends C17 { v18: number = 18; }
+class C19 extends C18 { v19: number = 19; }
+class C20 extends C19 { v20: number = 20; }
+class C21 extends C20 { v21: number = 21; }
+class C22 extends C21 { v22: number = 22; }
+class C23 extends C22 { v23: number = 23; }
+class C24 extends C23 { v24: number = 24; }
+class C25 extends C24 { v25: number = 25; }
+class C26 extends C25 { v26: number = 26; }
+class C27 extends C26 { v27: number = 27; }
+class C28 extends C27 { v28: number = 28; }
+class C29 extends C28 { v29: number = 29; }
+class C30 extends C29 { v30: number = 30; }
+class C31 extends C30 { v31: number = 31; }
+class C32 extends C31 { v32: number = 32; }
+class C33 extends C32 { v33: number = 33; }
+class C34 extends C33 { v34: number = 34; }
+class C35 extends C34 { v35: number = 35; }
+class C36 extends C35 { v36: number = 36; }
+class C37 extends C36 { v37: number = 37; }
+class C38 extends C37 { v38: number = 38; }
+class C39 extends C38 { v39: number = 39; }
+class C40 extends C39 { v40: number = 40; }
+class C41 extends C40 { v41: number = 41; }
+class C42 extends C41 { v42: number = 42; }
+class C43 extends C42 { v43: number = 43; }
+class C44 extends C43 { v44: number = 44; }
+class C45 extends C44 { v45: number = 45; }
+class C46 extends C45 { v46: number = 46; }
+class C47 extends C46 { v47: number = 47; }
+class C48 extends C47 { v48: number = 48; }
+class C49 extends C48 { v49: number = 49; }
+class C50 extends C49 { v50: number = 50; }
+class C51 extends C50 { v51: number = 51; }
+class C52 extends C51 { v52: number = 52; }
+class C53 extends C52 { v53: number = 53; }
+class C54 extends C53 { v54: number = 54; }
+class C55 extends C54 { v55: number = 55; }
+class C56 extends C55 { v56: number = 56; }
+class C57 extends C56 { v57: number = 57; }
+class C58 extends C57 { v58: number = 58; }
+class C59 extends C58 { v59: number = 59; }
+function main(): void {
+  const x: any = new C59();
+  const keys: string[] = Object.keys(x);
+  console.log(x.v59, keys.length, keys[0], keys[59], x.constructor.name);
+  let sum = 0;
+  for (const k in x) sum += x[k];
+  console.log(sum, JSON.stringify(x).length);
+}
+"##;
+    assert_eq!(
+        compile_and_run(source, "class_chain_any_projection"),
+        r##"59 60 v0 v59 C59
+1770 521
+"##
+    );
+}
