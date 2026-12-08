@@ -1133,16 +1133,16 @@ impl<'ctx> HirCompiler<'ctx> {
                     .build_extract_value(tagged, 0, "ffi_optional_tag")
                     .map_err(|error| error.to_string())?
                     .into_int_value();
-                let tag = self
+                let widened = self
                     .builder
                     .build_int_z_extend(tag, self.context.i8_type(), "ffi_optional_tag_i8")
                     .map_err(|error| error.to_string())?;
-                output.push(tag.into());
+                output.push(widened.into());
                 let payload_value = self
                     .builder
                     .build_extract_value(tagged, 1, "ffi_optional_payload")
                     .map_err(|error| error.to_string())?;
-                self.append_ffi_fixed_argument(payload_value, payload, output)?;
+                self.append_ffi_guarded_payload(tag, false, payload_value, payload, false, output)?;
             }
             HirType::Nullish(payload) => {
                 let tagged = value.into_struct_value();
@@ -1155,9 +1155,72 @@ impl<'ctx> HirCompiler<'ctx> {
                     .builder
                     .build_extract_value(tagged, 1, "ffi_nullish_payload")
                     .map_err(|error| error.to_string())?;
-                self.append_ffi_fixed_argument(payload_value, payload, output)?;
+                self.append_ffi_guarded_payload(
+                    tag.into_int_value(),
+                    true,
+                    payload_value,
+                    payload,
+                    false,
+                    output,
+                )?;
             }
             _ => output.push(value.into()),
+        }
+        Ok(())
+    }
+
+    /// Lowers the payload of an optional, nullable or nullish argument only when it is present (`tag` is zero for
+    /// nullish, non-zero otherwise); an absent payload is passed as zero values of the same ABI types. The payload
+    /// slot of an absent value is uninitialised, so reading through it (an object or array pointer) would hand the
+    /// native function whatever the stack held.
+    fn append_ffi_guarded_payload(
+        &mut self,
+        tag: IntValue<'ctx>,
+        present_when_zero: bool,
+        payload_value: BasicValueEnum<'ctx>,
+        payload: &HirType,
+        vararg: bool,
+        output: &mut Vec<BasicMetadataValueEnum<'ctx>>,
+    ) -> Result<(), String> {
+        let predicate = if present_when_zero { IntPredicate::EQ } else { IntPredicate::NE };
+        let present = self
+            .builder
+            .build_int_compare(predicate, tag, tag.get_type().const_zero(), "ffi_payload_present")
+            .map_err(|error| error.to_string())?;
+        let function = self.current_function();
+        let entry = self
+            .builder
+            .get_insert_block()
+            .ok_or("optional FFI payload has no current block")?;
+        let present_block = self.context.append_basic_block(function, "ffi_payload_present");
+        let merge_block = self.context.append_basic_block(function, "ffi_payload_merge");
+        self.builder
+            .build_conditional_branch(present, present_block, merge_block)
+            .map_err(|error| error.to_string())?;
+        self.builder.position_at_end(present_block);
+        let mut lowered = Vec::new();
+        if vararg {
+            self.append_ffi_aggregate_vararg(payload_value, payload, &mut lowered)?;
+        } else {
+            self.append_ffi_fixed_argument(payload_value, payload, &mut lowered)?;
+        }
+        let present_end = self
+            .builder
+            .get_insert_block()
+            .ok_or("optional FFI payload lost its block")?;
+        self.builder
+            .build_unconditional_branch(merge_block)
+            .map_err(|error| error.to_string())?;
+        self.builder.position_at_end(merge_block);
+        for item in lowered {
+            let value = BasicValueEnum::try_from(item)
+                .map_err(|_| "optional FFI payload lowered to a metadata value".to_string())?;
+            let merged = self
+                .builder
+                .build_phi(value.get_type(), "ffi_payload_argument")
+                .map_err(|error| error.to_string())?;
+            merged.add_incoming(&[(&value, present_end), (&value.get_type().const_zero(), entry)]);
+            output.push(merged.as_basic_value().into());
         }
         Ok(())
     }
@@ -1239,7 +1302,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     .builder
                     .build_extract_value(tagged, 1, "ffi_aggregate_vararg_optional_value")
                     .map_err(|error| error.to_string())?;
-                self.append_ffi_aggregate_vararg(value, payload, output)?;
+                self.append_ffi_guarded_payload(tag, false, value, payload, true, output)?;
             }
             HirType::Nullish(payload) => {
                 let tagged = value.into_struct_value();
@@ -1261,7 +1324,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     .builder
                     .build_extract_value(tagged, 1, "ffi_aggregate_vararg_nullish_value")
                     .map_err(|error| error.to_string())?;
-                self.append_ffi_aggregate_vararg(value, payload, output)?;
+                self.append_ffi_guarded_payload(tag, true, value, payload, true, output)?;
             }
             HirType::Object(fields) => {
                 let base = value.into_pointer_value();

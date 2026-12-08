@@ -2914,3 +2914,34 @@ fn ffi_js_owned_maps_and_sets_copy_in_before_native_invocation() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "3 1\n6 2\nundefined 3\nfalse 4\n0 5\n0 6\n1122 7\n6 8\n5 9\ntrue 9\n17 10\ntrue 10\n23 11\ntrue 11\ntrue 11\n0 12\n4 5 14\n7 15\ntrue 15\ntrue 15\ntrue 15\ntrue 15\ntrue 15\ntrue 15\ntrue 15\n6 16\n3 17\n1122 18\n12 19\ntrue 19\ntrue 19\ntrue 19\ntrue 19\n2 20\n2 21\ntrue 22\ntrue true 22\ntrue true 22\n");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn ffi_absent_optional_aggregate_payloads_are_never_read() {
+    // The payload slot of an `undefined` optional is uninitialised: lowering the object's fields unconditionally
+    // handed the native function stack residue (`native_optional_object_total(2, { value: 5 }, undefined)` printed 13
+    // instead of 6). Every optional, nullable and nullish payload (fixed or variadic) is now lowered in a block that
+    // only runs when the value is present and merged with zeros.
+    let source = r#"
+        declare function native_optional_object_total(
+            count: number, ...values: ({ value: number } | undefined)[]
+        ): number;
+        declare function native_nullish_object_total(
+            count: number, ...values: ({ value: number } | null | undefined)[]
+        ): number;
+        declare function native_optional_object(value: { value: number } | undefined): number;
+        declare function native_nullish_object(value: { value: number } | null | undefined): number;
+        function main(): void {
+            console.log(native_optional_object_total(2, { value: 5 }, undefined));
+            console.log(native_nullish_object_total(2, { value: 5 }, null));
+            console.log(native_optional_object(undefined), native_nullish_object(undefined));
+        }
+    "#;
+    let module = thaw_parser::parse_typescript(source).unwrap();
+    let program = thaw_hir::lower_module(&module).unwrap();
+    let context = Context::create();
+    let mut compiler = HirCompiler::new(&context, "ffi_absent_optional_payload");
+    compiler.compile_program(&program).unwrap();
+    let ir = compiler.module.print_to_string().to_string();
+    assert!(ir.matches("ffi_payload_present").count() >= 8, "every payload lowering must be guarded:\n{ir}");
+    assert!(ir.contains("%ffi_payload_argument"), "absent payloads must merge with zero arguments");
+}
