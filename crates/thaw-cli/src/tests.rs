@@ -2415,7 +2415,9 @@ include!("tests/external_classes.rs");
 include!("tests/overload_inference.rs");
 include!("tests/shim_pruning.rs");
 include!("tests/x.rs");
+include!("tests/array_callable_expression.rs");
 include!("tests/native_http_arena.rs");
+
 include!("tests/stream_destroy_util.rs");
 
 #[test]
