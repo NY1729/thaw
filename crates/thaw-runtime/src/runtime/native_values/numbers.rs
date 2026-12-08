@@ -13,6 +13,11 @@ fn javascript_number_string(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
+    // Integral values below 2^53 print as plain digits (indices, counters, ids): skip the shortest-float digit
+    // generation and the digit/exponent re-assembly below.
+    if value.abs() < 9_007_199_254_740_992.0 && value == value.trunc() {
+        return (value as i64).to_string();
+    }
 
     let negative = value.is_sign_negative();
     let mut buffer = ryu::Buffer::new();
