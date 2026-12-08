@@ -1029,6 +1029,25 @@ fn storage_handoff_dynamic_json_parse_retains_its_live_identity() {
 }
 
 #[test]
+fn json_stringify_of_a_json_value_checks_for_plain_data_before_the_engine() {
+    for (source, native) in [
+        (r#"function main(): void { const d = JSON.parse("[1]"); console.log(JSON.stringify(d)); }"#, "__thaw_json_stringify_plain"),
+        (r#"function main(): void { const d = JSON.parse("[1]"); console.log(JSON.stringify(d, null, 2)); }"#, "__thaw_json_stringify_number_space"),
+        (r#"function main(): void { const d = JSON.parse("[1]"); console.log(JSON.stringify(d, ["a"])); }"#, "__thaw_json_stringify_keys"),
+        (r#"function main(): void { const d: any = JSON.parse("[1]"); console.log(JSON.stringify(d)); }"#, "__thaw_json_stringify_plain"),
+        (r#"function main(): void { const d: any = JSON.parse('{"a":[1,2,{"b":null}]}'); console.log(JSON.stringify(d), JSON.stringify(d, null, 1).length, JSON.stringify(d, ["a"])); }"#, "__thaw_json_stringify_plain"),
+    ] {
+        let program = lower(source);
+        let hir = format!("{:?}", program.functions.iter().find(|f| f.name == "main").unwrap().body);
+        assert!(hir.contains("__thaw_json_is_plain") && hir.contains(native), "{source}\n{hir}");
+    }
+    // a replacer function is the engine's alone
+    let program = lower(r#"function main(): void { const d = JSON.parse("[1]"); console.log(JSON.stringify(d, (k: string, v: any) => v)); }"#);
+    let hir = format!("{:?}", program.functions.iter().find(|f| f.name == "main").unwrap().body);
+    assert!(!hir.contains("__thaw_json_is_plain"), "{hir}");
+}
+
+#[test]
 fn storage_any_annotated_json_parse_stays_native_unless_it_reaches_the_realm() {
     let main_hir = |source: &str| {
         let program = lower(source);

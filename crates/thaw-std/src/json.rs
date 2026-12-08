@@ -8110,6 +8110,37 @@ fn write_json_indent(out: &mut Vec<u8>, indent: &[u8], depth: usize) {
     }
 }
 
+/// `Number::toString` of a finite double (ECMA-262 7.1.12.1): the shortest round-trip digits laid out as plain
+/// digits for 1e-6 <= |x| < 1e21 and in `d.ddde+x` form outside it. (serde prints `1.2345678901234568e20`.)
+fn js_number_text(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    // k significant digits, the decimal point n places after the first digit
+    let (k, n) = (digits.len() as i32, exponent + 1);
+    let body = if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let sign_e = if n - 1 < 0 { '-' } else { '+' };
+        let magnitude = (n - 1).abs();
+        if k == 1 {
+            format!("{digits}e{sign_e}{magnitude}")
+        } else {
+            format!("{}.{}e{sign_e}{magnitude}", &digits[..1], &digits[1..])
+        }
+    };
+    format!("{sign}{body}")
+}
+
 /// Serializes a `Value` directly (bypassing `serde_json`, which cannot
 /// represent a lone surrogate) to JSON text.
 fn write_json_value(value: &Value, out: &mut Vec<u8>, indent: Option<&[u8]>, depth: usize) {
@@ -8138,7 +8169,13 @@ fn write_json_value(value: &Value, out: &mut Vec<u8>, indent: Option<&[u8]>, dep
                     return;
                 }
             }
-            out.extend_from_slice(number.to_string().as_bytes());
+            // a float prints as `Number::toString` does (digits up to 1e21, `1e+21` after), not in serde's form
+            match number.as_f64().filter(|_| number.is_f64()) {
+                Some(float) if float.is_finite() => {
+                    out.extend_from_slice(js_number_text(float).as_bytes())
+                }
+                _ => out.extend_from_slice(number.to_string().as_bytes()),
+            }
         }
         Value::String(text) => write_json_string(text.as_bytes(), out),
         Value::Wtf8(bytes) => write_json_string(bytes, out),
@@ -10342,6 +10379,115 @@ pub unsafe extern "C" fn thaw_json_is_array(value: *const Value) -> u8 {
         Some(value) => u8::from(matches!(value, Value::Array(_))),
         None => 0,
     }
+}
+
+/// Deepest nesting `thaw_json_is_plain_tree` accepts (a cycle recurses until it trips this: the engine path
+/// then reports it as real `JSON.stringify` does).
+const PLAIN_TREE_DEPTH: usize = 200;
+
+/// Whether `value` is pure JSON data: null, booleans, finite numbers exactly representable as JS numbers, strings,
+/// and arrays/objects of those, with no prototype, hole, brand, hidden key, `toJSON`, symbol or internal key, host
+/// lease, bigint, bytes or lone-surrogate string anywhere. For such a tree the native writer and the engine's
+/// `JSON.stringify` agree, so the compiler may use the native one; everything else keeps the engine path.
+fn plain_tree(value: &Value, depth: usize) -> bool {
+    if depth > PLAIN_TREE_DEPTH {
+        return false;
+    }
+    match value {
+        Value::Null | Value::Bool(_) | Value::String(_) => true,
+        Value::Number(number) => number.as_f64().is_some_and(|f| {
+            // a float prints as `Number::toString` (`js_number_text`; -0 is `0`); a 64-bit integer above 2^53 prints
+            // exactly here and rounded in JS, so it is left to the engine
+            f.is_finite() && (number.is_f64() || f.abs() <= 9_007_199_254_740_991.0)
+        }),
+        Value::Array(items) => {
+            let identity = Rc::as_ptr(items) as usize;
+            let tabled = PROTOTYPES.with(|t| t.borrow().contains_key(&identity))
+                || ARRAY_HOLES.with(|t| t.borrow().contains_key(&identity))
+                || WRAPPER_BRANDS.with(|t| t.borrow().contains(&identity));
+            !tabled
+                && shared_array_ref(items)
+                    .iter()
+                    .all(|item| plain_tree(item, depth + 1))
+        }
+        Value::Object(fields) => {
+            let identity = Rc::as_ptr(fields) as usize;
+            let tabled = PROTOTYPES.with(|t| t.borrow().contains_key(&identity))
+                || WRAPPER_BRANDS.with(|t| t.borrow().contains(&identity))
+                || DETACHED_HANDLE_MARKERS.with(|t| t.borrow().contains(&identity))
+                || HIDDEN_KEYS.with(|t| {
+                    t.borrow()
+                        .iter()
+                        .any(|(object, _)| std::ptr::eq(object.as_ptr(), Rc::as_ptr(fields)))
+                });
+            !tabled
+                && date_iso_string(value).is_none()
+                && shared_object_ref(fields).iter().all(|(key, item)| {
+                    !is_private_slot_key(key)
+                        && !is_symbol_key_wire(key)
+                        && !key.starts_with(b"__thaw")
+                        && !key.starts_with(b"$__thaw")
+                        && key.as_slice() != b"toJSON"
+                        && plain_tree(item, depth + 1)
+                })
+        }
+        Value::BigInt(_) | Value::Wtf8(_) | Value::Host(_) | Value::Bytes(_) => false,
+    }
+}
+
+#[no_mangle]
+/// # Safety
+///
+/// `value` must be null or point to a valid JSON `Value`.
+pub unsafe extern "C" fn thaw_json_is_plain_tree(value: *const Value) -> u8 {
+    u8::from(unsafe { value.as_ref() }.is_some_and(|value| plain_tree(value, 0)))
+}
+
+/// Compact text of a tree `plain_tree` accepted, written straight from the container (no copy of the tree,
+/// unlike the general `ordered_json_*` path): array-index keys first in ascending order, then the rest in
+/// insertion order, as `JSON.stringify` orders them.
+fn write_plain(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Array(items) => {
+            out.push(b'[');
+            for (index, item) in shared_array_ref(items).iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_plain(item, out);
+            }
+            out.push(b']');
+        }
+        Value::Object(fields) => {
+            out.push(b'{');
+            for (index, (key, item)) in ordered_object_fields(shared_object_ref(fields))
+                .into_iter()
+                .enumerate()
+            {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_json_string(key, out);
+                out.push(b':');
+                write_plain(item, out);
+            }
+            out.push(b'}');
+        }
+        // scalars: the general writer (no container, no host, so no ancestor or error state is involved)
+        other => write_json_value(other, out, None, 0),
+    }
+}
+
+#[no_mangle]
+/// `JSON.stringify(value)` for a value `thaw_json_is_plain_tree` accepted.
+///
+/// # Safety
+///
+/// `value` must point to a valid JSON `Value` for which `thaw_json_is_plain_tree` returned 1.
+pub unsafe extern "C" fn thaw_json_stringify_plain(value: *const Value) -> *const c_char {
+    let mut output = Vec::new();
+    write_plain(unsafe { &*value }, &mut output);
+    CString::new(output).unwrap_or_default().into_raw()
 }
 
 /// Native array presence uses null for dense arrays and a `[length][state...]`

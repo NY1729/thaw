@@ -653,6 +653,12 @@ impl<'ctx> HirCompiler<'ctx> {
             json_stringify_type,
             Some(Linkage::External),
         );
+        // `JSON.stringify` of a value `thaw_json_is_plain_tree` accepted (pure data, written without a copy).
+        self.module.add_function(
+            "thaw_json_stringify_plain",
+            json_stringify_type,
+            Some(Linkage::External),
+        );
         self.module.add_function(
             "thaw_json_encode_public",
             json_stringify_type,
@@ -3051,6 +3057,11 @@ impl<'ctx> HirCompiler<'ctx> {
         );
         self.module.add_function(
             "thaw_json_is_array",
+            self.context.i8_type().fn_type(&[i8_ptr.into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
+            "thaw_json_is_plain_tree",
             self.context.i8_type().fn_type(&[i8_ptr.into()], false),
             Some(Linkage::External),
         );

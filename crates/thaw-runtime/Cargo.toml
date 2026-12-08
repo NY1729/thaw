@@ -24,7 +24,7 @@ icu_locale_core = "2.3.0"
 regex = "1" # Also used by Date/Temporal parsers in this crate.
 # JavaScript syntax and UTF-16/UCS-2 search positions, including surrogate halves.
 regress = { version = "0.11.1", features = ["utf16"] }
-serde_json = { version = "1.0.151", features = ["preserve_order"] }
+serde_json = { version = "1.0.151", features = ["preserve_order", "float_roundtrip"] }
 # Timezone database + civil-time arithmetic for the native Temporal
 # `ZonedDateTime` support (thaw-intl uses the same crate for `Intl`).
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }

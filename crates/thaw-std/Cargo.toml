@@ -11,7 +11,9 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 serde = "1.0"
-serde_json = { version = "1.0.151", features = ["preserve_order"] }
+# float_roundtrip: parse a decimal to the nearest f64 (the default fast path can be off by one ulp, so
+# `JSON.parse('123456789012345680000')` printed back as ...670000)
+serde_json = { version = "1.0.151", features = ["preserve_order", "float_roundtrip"] }
 thaw-arena = { version = "0.1.0", path = "../thaw-arena" }
 thaw-inspect = { version = "0.1.0", path = "../thaw-inspect" }
 ureq = "3.4.0"

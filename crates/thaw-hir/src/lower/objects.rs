@@ -5248,6 +5248,72 @@ impl<'a> FnLowerer<'a> {
         )
     }
 
+    /// `JSON.stringify` of a `Json` value goes to the thaw-js engine (a `toJSON`, a live host leaf, a prototype,
+    /// a bigint ... only the engine models). A value that is pure data stringifies identically with the native
+    /// writer, so guard `engine` with a runtime check: `plain ? native : engine`. Native shapes: one argument; a
+    /// string-array replacer; a number or string space; both. Anything else (a replacer function, a computed
+    /// replacer or space type) returns `engine` unchanged.
+    pub(in crate::lower) fn stringify_plain_first(
+        &mut self,
+        engine: HirExpr,
+        arguments: &[HirExpr],
+    ) -> Result<HirExpr, String> {
+        // a variable, so reading it for the check as well as in a branch evaluates nothing twice
+        let Some(first @ HirExpr::Var(_)) = arguments.first() else { return Ok(engine) };
+        if self.infer_expr_type(first)? != HirType::Json {
+            return Ok(engine);
+        }
+        let is_nothing = |expr: &HirExpr| matches!(expr, HirExpr::Lit(HirLit::Null | HirLit::Undefined));
+        let replacer = match arguments.get(1) {
+            None => None,
+            Some(expr) if is_nothing(expr) => None,
+            Some(expr) => match self.infer_expr_type(expr)? {
+                HirType::Array(element) if *element == HirType::Str => Some(expr.clone()),
+                _ => return Ok(engine),
+            },
+        };
+        let space = match arguments.get(2) {
+            None => None,
+            Some(expr) if is_nothing(expr) => None,
+            Some(expr) => match self.infer_expr_type(expr)? {
+                HirType::F64 => Some((expr.clone(), false)),
+                HirType::Str => Some((expr.clone(), true)),
+                _ => return Ok(engine),
+            },
+        };
+        let value = first.clone();
+        let native = match (replacer, space) {
+            // pure data: written straight from the container, with no copy of the tree
+            (None, None) => HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_stringify_plain".into())), vec![value.clone()]),
+            (Some(replacer), None) => HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_json_stringify_keys".into())),
+                vec![value.clone(), replacer],
+            ),
+            (None, Some((space, string_space))) => {
+                let runtime = if string_space {
+                    "__thaw_json_stringify_string_space"
+                } else {
+                    "__thaw_json_stringify_number_space"
+                };
+                HirExpr::Call(Box::new(HirExpr::Var(runtime.into())), vec![value.clone(), space])
+            }
+            (Some(replacer), Some((space, string_space))) => {
+                let runtime = if string_space {
+                    "__thaw_json_stringify_keys_string_space"
+                } else {
+                    "__thaw_json_stringify_keys_number_space"
+                };
+                HirExpr::Call(Box::new(HirExpr::Var(runtime.into())), vec![value.clone(), replacer, space])
+            }
+        };
+        Ok(HirExpr::Conditional(
+            Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_is_plain".into())), vec![value])),
+            Box::new(native),
+            Box::new(engine),
+            HirType::Str,
+        ))
+    }
+
     fn fixed_object_contains_accessor(fields: &[(Symbol, HirType)]) -> bool {
         fields.iter().any(|(name, ty)| {
             is_hidden_accessor_field(name)
