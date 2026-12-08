@@ -4853,6 +4853,17 @@ fn respond_expectation_failed(connection_ptr: *mut ConnectionState) -> bool {
     true
 }
 
+/// Bytes that follow a body-less request while its handler is still running and cannot begin a request line (a method
+/// starts with an uppercase letter): llhttp fails on them at once, so the connection answers 400 and closes.
+fn pipelined_bytes_cannot_start_a_request(connection: &ConnectionState) -> bool {
+    matches!(connection.body_plan, BodyPlan::None)
+        && connection
+            .request
+            .get(connection.head_end..)
+            .and_then(|tail| tail.iter().find(|byte| !matches!(byte, b'\r' | b'\n')))
+            .is_some_and(|byte| !byte.is_ascii_uppercase())
+}
+
 /// Bytes after a request that said `Connection: close`: llhttp refuses them.
 fn request_has_leftover(connection: &ConnectionState) -> bool {
     let tail = &connection.request[connection.head_end..];
@@ -4949,7 +4960,9 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
             true
         }
         CallbackOutcome::Pending(context) => {
-            if !connection.keep_alive && request_has_leftover(connection) {
+            if (!connection.keep_alive && request_has_leftover(connection))
+                || pipelined_bytes_cannot_start_a_request(connection)
+            {
                 // The handler is still running, so Node's parser error wins: 400 and the handler's response is dropped.
                 if let Some(stream) = connection.stream.as_mut() {
                     let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest));
