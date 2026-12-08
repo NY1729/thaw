@@ -1,4 +1,21 @@
 impl<'a> FnLowerer<'a> {
+    /// Whether `[].concat(args)` needs an `any[]` receiver: some argument is neither a number nor an array of numbers.
+    fn concat_arguments_need_dynamic_elements(&mut self, args: &[swc_ecma_ast::ExprOrSpread]) -> bool {
+        let saved_next = self.next_binding;
+        let needs = args.iter().any(|argument| {
+            if argument.spread.is_some() {
+                return true;
+            }
+            match self.lower_expr(&argument.expr).and_then(|value| self.infer_expr_type(&value)) {
+                Ok(HirType::F64) => false,
+                Ok(HirType::Array(element)) => *element != HirType::F64,
+                _ => true,
+            }
+        });
+        self.next_binding = saved_next;
+        needs
+    }
+
     fn lower_native_scalar_method(
         &mut self,
         member: &MemberExpr,
@@ -104,8 +121,23 @@ impl<'a> FnLowerer<'a> {
                     return self.wrap_call_argument_bindings(result, &bindings);
                 }
                 if property.sym == *"concat" {
-                    let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
-                    let receiver_type = self.infer_expr_type(&receiver)?;
+                    // `[].concat(rows)`: an empty array literal has no element type of its own, so it takes the
+                    // arguments' (an `any[]` when they are arrays of arrays or dynamic values) instead of `number[]`.
+                    let empty_literal_receiver =
+                        matches!(member.obj.as_ref(), Expr::Array(literal) if literal.elems.is_empty());
+                    let dynamic_empty =
+                        empty_literal_receiver && self.concat_arguments_need_dynamic_elements(&call.args);
+                    let receiver = if dynamic_empty {
+                        self.lower_native_array_literal(Vec::new(), HirType::Json)?
+                    } else {
+                        self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?
+                    };
+                    // An empty literal infers `number[]` whatever element type it was built with.
+                    let receiver_type = if dynamic_empty {
+                        HirType::Array(Box::new(HirType::Json))
+                    } else {
+                        self.infer_expr_type(&receiver)?
+                    };
                     let union_arrays = matches!(
                         &receiver_type,
                         HirType::Union(members)

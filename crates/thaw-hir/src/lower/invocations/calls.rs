@@ -761,7 +761,140 @@ impl<'a> FnLowerer<'a> {
         Ok(Some(self.wrap_call_argument_bindings(lowered, &[(name, ty, value)])?))
     }
 
+    /// `names.map(makeHeader("foo"))`: an array method whose callback is a call expression returning a function the
+    /// compiler cannot type statically. The callable is evaluated once into a temp, and the array method gets an
+    /// arrow that forwards `(value, index, array)` to it (through `Reflect.apply` when a `thisArg` is given), so a
+    /// value that is not a function throws at run time like in Node. Only for a plain-path receiver, so evaluating
+    /// the callable before the receiver is unobservable.
+    fn bind_dynamic_array_callback(&mut self, call: &CallExpr) -> Result<Option<HirExpr>, String> {
+        let Callee::Expr(callee) = &call.callee else { return Ok(None) };
+        let Expr::Member(member) = callee.as_ref() else { return Ok(None) };
+        let MemberProp::Ident(method) = &member.prop else { return Ok(None) };
+        let parameter_count = match method.sym.as_ref() {
+            "map" | "filter" | "forEach" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex"
+            | "flatMap" => 3,
+            "reduce" | "reduceRight" => 4,
+            "sort" | "toSorted" => 2,
+            _ => return Ok(None),
+        };
+        fn plain_path(expr: &Expr) -> bool {
+            match expr {
+                Expr::Ident(_) => true,
+                Expr::Member(member) => matches!(member.prop, MemberProp::Ident(_)) && plain_path(&member.obj),
+                _ => false,
+            }
+        }
+        if call.args.is_empty()
+            || call.args.len() > 2
+            || call.args.iter().any(|argument| argument.spread.is_some())
+            || !matches!(call.args[0].expr.as_ref(), Expr::Call(_))
+            || !plain_path(&member.obj)
+        {
+            return Ok(None);
+        }
+        let saved_next = self.next_binding;
+        // A plain path has no side effects, so lowering it just to learn its type is harmless.
+        let receiver_type = match self.peek_type_without_lowering(&member.obj) {
+            Some(ty) => Some(ty),
+            None => self
+                .lower_expr(&member.obj)
+                .ok()
+                .and_then(|value| self.infer_expr_type(&value).ok()),
+        };
+        // A `Json` receiver is a dynamically typed array (or an object with a `map`-like method taking the same arguments).
+        if !matches!(receiver_type, Some(HirType::Array(_) | HirType::Json)) {
+            self.next_binding = saved_next;
+            return Ok(None);
+        }
+        let value = self.lower_expr(&call.args[0].expr)?;
+        let ty = self.infer_expr_type(&value)?;
+        if matches!(
+            ty,
+            HirType::Function(..) | HirType::CallableFunction(..) | HirType::FunctionWithThis(..)
+        ) {
+            // A statically typed function: the ordinary path handles it.
+            self.next_binding = saved_next;
+            return Ok(None);
+        }
+        let callable = format!("__thaw_array_callable_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(callable.clone(), ty.clone());
+        let mut bindings = vec![(callable.clone(), ty, value)];
+        let span = call.span;
+        let ident = |name: &str| swc_ecma_ast::Ident::new_no_ctxt(name.into(), span);
+        let names: Vec<String> = (0..parameter_count).map(|index| format!("__thaw_cb_arg{index}")).collect();
+        let forwarded = |names: &[String]| -> Vec<swc_ecma_ast::ExprOrSpread> {
+            names
+                .iter()
+                .map(|name| swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(ident(name))) })
+                .collect()
+        };
+        // The second argument is a `thisArg` for the element methods but the initial value for `reduce`.
+        let this_slot = match method.sym.as_ref() {
+            "reduce" | "reduceRight" | "sort" | "toSorted" => None,
+            _ => call.args.get(1),
+        };
+        let body = if let Some(this_argument) = this_slot {
+            let this_value = self.lower_expr(&this_argument.expr)?;
+            let this_ty = self.infer_expr_type(&this_value)?;
+            let this_name = format!("__thaw_array_this_{}", self.next_binding);
+            self.next_binding += 1;
+            self.scope.insert(this_name.clone(), this_ty.clone());
+            bindings.push((this_name.clone(), this_ty, this_value));
+            let arguments = Expr::Array(swc_ecma_ast::ArrayLit {
+                span,
+                elems: forwarded(&names).into_iter().map(Some).collect(),
+            });
+            Expr::Call(CallExpr {
+                span,
+                ctxt: Default::default(),
+                callee: Callee::Expr(Box::new(Expr::Member(MemberExpr {
+                    span,
+                    obj: Box::new(Expr::Ident(ident("Reflect"))),
+                    prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("apply".into(), span)),
+                }))),
+                args: vec![
+                    swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(ident(&callable))) },
+                    swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(ident(&this_name))) },
+                    swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(arguments) },
+                ],
+                type_args: None,
+            })
+        } else {
+            Expr::Call(CallExpr {
+                span,
+                ctxt: Default::default(),
+                callee: Callee::Expr(Box::new(Expr::Ident(ident(&callable)))),
+                args: forwarded(&names),
+                type_args: None,
+            })
+        };
+        let arrow = Expr::Arrow(swc_ecma_ast::ArrowExpr {
+            span,
+            ctxt: Default::default(),
+            params: names
+                .iter()
+                .map(|name| Pat::Ident(swc_ecma_ast::BindingIdent { id: ident(name), type_ann: None }))
+                .collect(),
+            body: Box::new(swc_ecma_ast::ArrowFunctionBody::Expr(Box::new(body))),
+            is_async: false,
+            is_generator: false,
+            type_params: None,
+            return_type: None,
+        });
+        let mut routed = call.clone();
+        *routed.args[0].expr = arrow;
+        if this_slot.is_some() {
+            routed.args.truncate(1);
+        }
+        let lowered = self.lower_call_unread(&routed)?;
+        Ok(Some(self.wrap_call_argument_bindings(lowered, &bindings)?))
+    }
+
     fn lower_call_unread(&mut self, call: &CallExpr) -> Result<HirExpr, String> {
+        if let Some(bound) = self.bind_dynamic_array_callback(call)? {
+            return Ok(bound);
+        }
         if let Some(lowered) = self.lower_array_element_call(call)? {
             return Ok(lowered);
         }
