@@ -20,10 +20,11 @@ fn x_receives_signals_as_the_executed_cli() {
     std::fs::write(
         &bin,
         format!(
-            "#!/bin/sh\necho $$ > {}\necho started > {}\ntrap 'echo term > {}; exit 0' TERM\nwhile :; do sleep 1; done\n",
+            // the trap is installed before `started` appears: the test signals as soon as it sees the file
+            "#!/bin/sh\necho $$ > {}\ntrap 'echo term > {}; exit 0' TERM\necho started > {}\nwhile :; do sleep 1; done\n",
             pid_file.display(),
-            started.display(),
-            received.display()
+            received.display(),
+            started.display()
         ),
     )
     .unwrap();
