@@ -427,6 +427,7 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "__thaw_bool_to_number"
                         | "__thaw_i64_to_number"
                         | "__thaw_parse_int"
+                        | "__thaw_json_array_push"
                         | "__thaw_parse_float" => return Some(HirType::F64),
                         // The manual dynamic-value escape hatches
                         // (thaw-hir's `infer_expr_type` special-cases these

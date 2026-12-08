@@ -1094,6 +1094,74 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.builder.position_at_end(allowed);
                 return Ok(assigned);
             }
+            "__thaw_json_array_push" => {
+                // `array.push(value)` on a plain Json array, in place: no decode of the array to a native copy and
+                // no write-back; the result is the new length
+                let [target, value] = args else {
+                    return Err("array push expects two operands".into());
+                };
+                let target = self.compile_expr(target)?;
+                let mut value = self.compile_expr(value)?;
+                // a Json slot may hold a live JsValue handle (an i64), as for the elements of the copy-and-write-back path
+                if value.is_int_value() {
+                    value = self.compile_dynamic_value_placeholder_unchecked(value)?;
+                }
+                // a null Json pointer is an `undefined` element: it is stored, not skipped (`push_json` skips null)
+                let pointer = value.into_pointer_value();
+                let is_null = self
+                    .builder
+                    .build_is_null(pointer, "json_array_push_value_is_null")
+                    .map_err(|error| error.to_string())?;
+                let function = self.current_function();
+                let from = self.builder.get_insert_block().ok_or("array push has no insert block")?;
+                let undefined_block = self.context.append_basic_block(function, "json_array_push_undefined");
+                let joined = self.context.append_basic_block(function, "json_array_push_value");
+                self.builder
+                    .build_conditional_branch(is_null, undefined_block, joined)
+                    .map_err(|error| error.to_string())?;
+                self.builder.position_at_end(undefined_block);
+                let undefined = self
+                    .builder
+                    .build_call(self.module.get_function("thaw_json_undefined").unwrap(), &[], "json_array_push_undefined_value")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_undefined returned no value")?;
+                self.builder
+                    .build_unconditional_branch(joined)
+                    .map_err(|error| error.to_string())?;
+                self.builder.position_at_end(joined);
+                let phi = self
+                    .builder
+                    .build_phi(pointer.get_type(), "json_array_push_stored")
+                    .map_err(|error| error.to_string())?;
+                phi.add_incoming(&[(&pointer, from), (&undefined.into_pointer_value(), undefined_block)]);
+                let value = phi.as_basic_value();
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_json_array_push_json").unwrap(),
+                        &[target.into(), value.into()],
+                        "json_array_push",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let length = self
+                    .builder
+                    .build_call(
+                        self.module.get_function("thaw_json_array_length").unwrap(),
+                        &[target.into()],
+                        "json_array_push_length",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_array_length returned no value")?
+                    .into_int_value();
+                return self
+                    .builder
+                    .build_signed_int_to_float(length, self.context.f64_type(), "json_array_push_length_f64")
+                    .map(Into::into)
+                    .map_err(|error| error.to_string());
+            }
             "__thaw_json_array_assign" => {
                 let [target, source] = args else {
                     return Err("array write-back expects two operands".into());

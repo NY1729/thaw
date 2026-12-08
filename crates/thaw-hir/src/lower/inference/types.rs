@@ -2731,6 +2731,14 @@ impl<'a> FnLowerer<'a> {
                         }
                         return Ok(target_type);
                     }
+                    "__thaw_json_array_push" => {
+                        let [target, value] = args.as_slice() else {
+                            return Err("array push expects two operands".into());
+                        };
+                        self.expect_type(&HirType::Json, target, "array push target")?;
+                        self.expect_type(&HirType::Json, value, "array push value")?;
+                        return Ok(HirType::F64);
+                    }
                     "__thaw_json_array_assign" => {
                         let [target, source] = args.as_slice() else {
                             return Err("array write-back expects two operands".into());

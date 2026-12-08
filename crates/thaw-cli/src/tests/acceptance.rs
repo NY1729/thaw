@@ -293,6 +293,77 @@ fn builds_and_runs_instanceof_against_a_local_class() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// `push` on an `any[]` appends to the live array in place (it used to decode the whole array to a native copy and
+/// write it back on every call, which made building an array quadratic). The expected text is Node's own output for
+/// the same program.
+#[test]
+fn builds_and_runs_push_on_any_arrays_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-any-array-push-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("main.ts");
+    let output = dir.join("app");
+    std::fs::write(
+        &source,
+        r#"function main(): void {
+  const rows: any[] = [];
+  const n1: number = rows.push(1);
+  const n2: number = rows.push("two", 3);
+  console.log(n1, n2, rows.length, JSON.stringify(rows));
+  const inner: any[] = [1, 2];
+  const holder: any[] = [];
+  holder.push(inner);
+  inner.push(3);
+  console.log(JSON.stringify(holder), holder[0].length);
+  const objs: any[] = [];
+  const o: any = { a: 1 };
+  objs.push(o);
+  o.a = 2;
+  console.log(JSON.stringify(objs));
+  const mixed: any[] = [];
+  mixed.push(null, undefined, true, 1.5, "s", [1, [2]], { k: [3] });
+  console.log(mixed.length, JSON.stringify(mixed));
+  const holes: any[] = [1, , 3];
+  const hl: number = holes.push(4);
+  console.log(hl, holes.length, 1 in holes, JSON.stringify(holes));
+  let calls: number = 0;
+  const order: any[] = [];
+  const f = (v: number): number => { calls++; order.push(v); return v * 10; };
+  const bag: any[] = [];
+  const len: number = bag.push(f(1), f(2), bag.length);
+  console.log(len, calls, JSON.stringify(bag), JSON.stringify(order));
+  const nested: any = { list: [] };
+  nested.list.push(5);
+  nested.list.push(6);
+  console.log(JSON.stringify(nested));
+  const big: any[] = [];
+  for (let i = 0; i < 2000; i++) big.push(i);
+  console.log(big.length, big[0], big[1999]);
+  const s: any[] = [];
+  const seen: any = s;
+  seen.push("x");
+  console.log(s.length, s[0]);
+}
+"#,
+    )
+    .unwrap();
+    build(&source, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout),
+        "1 3 3 [1,\"two\",3]\n\
+         [[1,2,3]] 3\n\
+         [{\"a\":2}]\n\
+         7 [null,null,true,1.5,\"s\",[1,[2]],{\"k\":[3]}]\n\
+         4 4 false [1,null,3,4]\n\
+         3 2 [10,20,0] [1,2]\n\
+         {\"list\":[5,6]}\n\
+         2000 0 1999\n\
+         1 x\n"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn installs_builds_and_serves_the_react_prisma_board_when_enabled() {
     let measure_performance = std::env::var("THAW_RUN_PERFORMANCE").as_deref() == Ok("1");
