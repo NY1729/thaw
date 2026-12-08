@@ -420,3 +420,45 @@ for (var i = 0; i < 3; i++) { console.log(add(i, 1.5), cmp(i, 1), cond(i, i)); }
         1,
     );
 }
+
+/// `for (...; i < N; i++)` headers (fused node) against the interpreter: closures capturing a per-iteration `let`,
+/// `continue` / labels / `break`, side effects in the header, a non-Number bound, `i` changed by the body.
+#[test]
+fn for_header_matches_the_interpreter() {
+    same(
+        r#"
+function t(fn) { try { console.log(String(fn())); } catch (e) { console.log(e.name); } }
+function plain(n) { var s = 0; for (let i = 0; i < n; i++) s += i; return s; }
+function lit() { var s = 0; for (let i = 0; i <= 10; i++) s += i; for (let j = 10; j > 0; j--) s += j; for (let k = 10; k >= 0; k--) s += k; return s; }
+function cap(n) { var fs = []; for (let i = 0; i < n; i++) fs.push(() => i); return fs.map(f => f()).join(); }
+function cont(n) { var s = 0; for (let i = 0; i < n; i++) { if (i % 2) continue; s += i; } return s; }
+function brk(n) { var s = 0; for (let i = 0; i < n; i++) { if (i == 5) break; s += i; } return s; }
+function lab(n) { var s = 0; outer: for (let i = 0; i < n; i++) { for (let j = 0; j < n; j++) { if (j == 2) continue outer; if (i == 3) break outer; s += 1; } } return s; }
+function bodyMod(n) { var s = []; for (let i = 0; i < n; i++) { s.push(i); if (i == 1) i += 2; } return s.join(); }
+function bodyStr(n) { var s = []; for (var i = 0; i < n; i++) { s.push(i); if (i == 1) i = "5"; } return s.join() + typeof i; }
+function boundMod(n) { var s = 0; for (var i = 0; i < n; i++) { s += 1; if (i == 2) n = 4; } return s; }
+function boundStr(n) { var c = 0; for (var i = 0; i < n; i++) { c++; if (c > 5) break; } return c; }
+function hdr(n) { var log = []; for (var i = (log.push("init"), 0); i < n; log.push("upd"), i++) { log.push("body"); } return log.join(); }
+function nonNum(i0, n) { var c = 0; for (var i = i0; i < n; i++) { c++; if (c > 4) break; } return c + ":" + typeof i; }
+function big(n) { var c = 0; for (var i = 0n; i < n; i++) { c++; } return c; }
+function down(n) { var s = ""; for (var i = n; i >= 0; i--) s += i; return s; }
+function nan() { var c = 0; for (var i = 0; i < NaN; i++) c++; for (var j = NaN; j < 5; j++) { c += 10; break; } return c; }
+const G = 3;
+function getter() { var c = 0; for (var i = 0; i < G; i++) c++; return c; }
+Object.defineProperty(globalThis, "NG", { get() { return 2; }, configurable: true });
+function getter2() { var c = 0; for (var i = 0; i < NG; i++) c++; return c; }
+function thr(n) { for (let i = 0; i < n; i++) { if (i == 2) throw new Error("x" + i); } }
+t(function () { return plain(5) + "," + plain(0) + "," + plain("3") + "," + plain(2.5); });
+t(function () { return lit(); });
+t(function () { return cap(3); });
+t(function () { return cont(7) + "," + brk(9) + "," + lab(5); });
+t(function () { return bodyMod(6) + ";" + bodyStr(4) + ";" + boundMod(3) + ";" + boundStr("9") + ";" + boundStr(undefined); });
+t(function () { return hdr(2); });
+t(function () { return nonNum("a", "b") + ";" + nonNum(0, "3") + ";" + nonNum(null, 2) + ";" + nonNum(1, { valueOf() { return 3; } }); });
+t(function () { return big(3n) + "," + down(3) + "," + nan(); });
+t(function () { return getter() + "," + getter2(); });
+t(function () { return thr(5); });
+"#,
+        1,
+    );
+}

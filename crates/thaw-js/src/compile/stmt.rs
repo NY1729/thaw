@@ -232,6 +232,85 @@ fn for_stmt(g: &mut Gen, fs: &a::ForStmt) -> CG<St> {
     r
 }
 
+/// The right operand of a fusable loop test: a Number literal or a frame slot.
+enum HdrRhs {
+    Const(f64),
+    Slot(u32),
+}
+
+impl HdrRhs {
+    #[inline(always)]
+    fn read(&self, f: &Frame) -> Option<f64> {
+        match self {
+            HdrRhs::Const(c) => Some(*c),
+            HdrRhs::Slot(k) => match &f.slots[*k as usize] {
+                Value::Number(y) => Some(*y),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// `for (...; i < N; i++)`: a comparison of the loop slot `i` with a literal or another slot, and `i++` / `i--` on
+/// the same slot. The node decides the test and steps `i` inline while both are Numbers; anything else runs the
+/// ordinary compiled test and update, so the observable steps are the same.
+struct Header {
+    k: u32,
+    op: a::BinaryOp,
+    rhs: HdrRhs,
+    step: f64,
+}
+
+impl Header {
+    #[inline(always)]
+    fn cmp(&self, x: f64, y: f64) -> bool {
+        match self.op {
+            a::BinaryOp::Lt => x < y,
+            a::BinaryOp::LtEq => x <= y,
+            a::BinaryOp::Gt => x > y,
+            _ => x >= y,
+        }
+    }
+}
+
+fn fuse_header(g: &Gen, fs: &a::ForStmt) -> Option<Header> {
+    let (Some(test), Some(update)) = (&fs.test, &fs.update) else {
+        return None;
+    };
+    let (a::Expr::Bin(b), a::Expr::Update(u)) = (&**test, &**update) else {
+        return None;
+    };
+    if !matches!(
+        b.op,
+        a::BinaryOp::Lt | a::BinaryOp::LtEq | a::BinaryOp::Gt | a::BinaryOp::GtEq
+    ) {
+        return None;
+    }
+    let (a::Expr::Ident(l), a::Expr::Ident(ui)) = (&*b.left, &*u.arg) else {
+        return None;
+    };
+    let k = g.resolve(&l.sym).filter(|s| s.mutable)?;
+    if g.resolve(&ui.sym)?.slot != k.slot {
+        return None;
+    }
+    let rhs = match &*b.right {
+        a::Expr::Lit(a::Lit::Num(n)) => HdrRhs::Const(n.value),
+        a::Expr::Ident(r) => HdrRhs::Slot(g.resolve(&r.sym)?.slot),
+        _ => return None,
+    };
+    let step = if matches!(u.op, a::UpdateOp::PlusPlus) {
+        1.0
+    } else {
+        -1.0
+    };
+    Some(Header {
+        k: k.slot,
+        op: b.op,
+        rhs,
+        step,
+    })
+}
+
 fn for_parts(g: &mut Gen, fs: &a::ForStmt) -> CG<St> {
     let init: Option<St> = match &fs.init {
         Some(a::VarDeclOrExpr::VarDecl(v)) => Some(var_decl(g, v)?),
@@ -252,7 +331,12 @@ fn for_parts(g: &mut Gen, fs: &a::ForStmt) -> CG<St> {
         Some(e) => Some(num::discard(g, e)?),
         None => None,
     };
+    let hdr = fuse_header(g, fs);
     let body = loop_body(g, &fs.body)?;
+    let (test, update) = match (hdr, test, update) {
+        (Some(h), Some(t), Some(u)) => return Ok(fused_for(init, h, t, u, body)),
+        (_, t, u) => (t, u),
+    };
     Ok(mk_st(move |it, f| {
         if let Some(i) = &init {
             i(it, f)?;
@@ -272,6 +356,38 @@ fn for_parts(g: &mut Gen, fs: &a::ForStmt) -> CG<St> {
             }
         }
     }))
+}
+
+/// The loop of a fused header (see [`Header`]); `t` and `u` are the ordinary compiled test and update.
+fn fused_for(init: Option<St>, h: Header, t: Bl, u: Ex, body: St) -> St {
+    {
+        mk_st(move |it, f| {
+            if let Some(i) = &init {
+                i(it, f)?;
+            }
+            loop {
+                bx(it.check_deadline())?;
+                // `i < N` on two Numbers is decided inline; any other pair takes the compiled test
+                let go = match (&f.slots[h.k as usize], h.rhs.read(f)) {
+                    (Value::Number(x), Some(y)) => h.cmp(*x, y),
+                    _ => t(it, f)?,
+                };
+                if !go {
+                    return Ok(Flow::Next);
+                }
+                if let Some(out) = after_body(body(it, f)?) {
+                    return Ok(out);
+                }
+                // `i++` / `i--` on a Number slot is done inline
+                match &mut f.slots[h.k as usize] {
+                    Value::Number(n) => *n += h.step,
+                    _ => {
+                        u(it, f)?;
+                    }
+                }
+            }
+        })
+    }
 }
 
 /// `x = init` for a scoped `var` x: assigned by name in the call's scope, as `exec_var` does.
