@@ -376,7 +376,7 @@ used to pass now fails. Each tool has its own README with the exact commands.
 | Tool | What it measures |
 |---|---|
 | `tools/test262` | The tc39/test262 suite against `thaw-js-node` (`built-ins`, `language`, `annexB`). The committed baseline passes 47,105 of the 48,688 tests that are run (96.7%); 115 are skipped (see `SKIP` in `tools/test262/run.py`). Temporal and cross-realm tests are in scope. |
-| `tools/node-tests` | Node's own `test/parallel` suite, rewritten to ESM and compiled with `thaw build`. 356 of the 1,151 eligible tests pass in the committed baseline (30.9%); most of the rest fail on missing Node API surface (argument validation, `EventEmitter` methods on native objects, `http` details) rather than in the compiler. |
+| `tools/node-tests` | Node's own `test/parallel` suite, rewritten to ESM and compiled with `thaw build`. 446 of the 1,151 eligible tests pass in the committed baseline (38.7%); most of the rest fail on missing Node API surface (argument validation, `EventEmitter` methods on native objects, `http` details) rather than in the compiler. |
 | `tests/node-compat` | One case per `tests/node-compat/<slug>.json`; each must print exactly what real Node prints. |
 | `tools/parity-aot` | A surface matrix of the Node module APIs against Node (every export, arity and shape). |
 | `tools/wire-diff` | HTTP wire-level comparison of the native server against Node. |
