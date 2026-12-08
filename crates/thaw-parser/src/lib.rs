@@ -346,6 +346,31 @@ pub fn parse_javascript_module_located(
     }
 }
 
+/// Parses `source`, a piece of an already validated script cut out (and wrapped) by the caller, as a sloppy script
+/// whose first byte is at position `start` (1-based, as in a `SourceMap`): every span in the result is the
+/// span the same node had in the whole script. No early-error checks: the full text passed them.
+pub fn parse_script_snippet(source: &str, start: u32) -> Result<Module, String> {
+    let end = start + source.len() as u32;
+    let lexer = Lexer::new(
+        Syntax::Es(es_syntax()),
+        Default::default(),
+        StringInput::new(source, swc_common::BytePos(start), swc_common::BytePos(end)),
+        None,
+    );
+    let mut parser = Parser::new_from(lexer);
+    let script = parser
+        .parse_script()
+        .map_err(|err| err.kind().msg().into_owned())?;
+    if let Some(err) = parser.take_errors().first() {
+        return Err(err.kind().msg().into_owned());
+    }
+    Ok(Module {
+        span: script.span,
+        body: script.body.into_iter().map(ModuleItem::Stmt).collect(),
+        shebang: script.shebang,
+    })
+}
+
 /// [`parse_javascript_eval`] with the failure's position. Diagnostics go to a sink, not stderr: the caller throws
 /// the SyntaxError and prints nothing itself.
 pub fn parse_javascript_eval_located(

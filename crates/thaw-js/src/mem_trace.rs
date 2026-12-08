@@ -204,7 +204,8 @@ fn census_on() -> bool {
 /// ponytail: the analysis runs again for every closure created while the census is on (debug-only cost);
 /// cache the free names per `FuncDef` if a corpus run is too slow with it.
 pub(crate) fn census_closure(def: &crate::FuncDef, scope: &Rc<Scope>) {
-    if !census_on() {
+    // a lazy builtin body is not parsed until its first call: nothing to count yet
+    if !census_on() || def.body.ast.get().is_none() {
         return;
     }
     let free = crate::compile::analyze(def).free;

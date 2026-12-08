@@ -70,6 +70,10 @@ mod heap_limit;
 mod heapsnap;
 mod hexcodec;
 mod hints;
+mod lazy_body;
+use lazy_body::{
+    lazy_bodies_on, lazy_body_in, lazy_stmts, lazy_verify_on, parse_lazy_body, verify_lazy_body,
+};
 pub mod host;
 #[cfg(feature = "intl")]
 mod intl;
@@ -862,7 +866,8 @@ type NativeFn = Rc<dyn Fn(&mut Interp, &Value, &[Value]) -> R<Value>>;
 struct FuncDef {
     name: Option<Rc<str>>,
     params: Vec<a::Pat>,
-    body: Body,
+    /// Read through `body()`; a lazy body is parsed by `Interp::ensure_body` before the first call.
+    body: BodyCell,
     arrow: bool,
     is_async: bool,
     is_gen: bool,
@@ -895,6 +900,82 @@ struct FuncDef {
 enum Body {
     Block(Rc<Vec<a::Stmt>>),
     Expr(Box<a::Expr>),
+}
+
+/// Where a builtin function's block body is in its run's source text, for a body that is not kept as an AST.
+/// An idle start instantiates about 1800 prelude functions and calls about 5% of them, and the AST of a body is
+/// about 16 times its text, so a body is parsed again from `Interp::sources` on its first call instead.
+struct LazyBody {
+    /// The run's source text (shared with `Interp::sources`; a closure may be called from another realm).
+    text: Rc<str>,
+    /// Position of the body's `{` and the position just past its `}` (1-based, as the spans of the run).
+    lo: u32,
+    hi: u32,
+    /// The function kind the body is wrapped in to parse it again (`Wrap`).
+    wrap: Wrap,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Wrap {
+    Function,
+    Async,
+    Generator,
+    AsyncGenerator,
+    Arrow,
+    AsyncArrow,
+}
+
+impl Wrap {
+    /// Text put before the body's `{`: the body then parses as the body of that kind of function.
+    fn prefix(self) -> &'static str {
+        match self {
+            Wrap::Function => "(function()",
+            Wrap::Async => "(async function()",
+            Wrap::Generator => "(function*()",
+            Wrap::AsyncGenerator => "(async function*()",
+            Wrap::Arrow => "(()=>",
+            Wrap::AsyncArrow => "(async()=>",
+        }
+    }
+}
+
+/// The body handed to `make_function`: the AST to keep, or the AST of the run to analyse (not to keep) with where
+/// the body parses again from.
+enum BodyIn<'a> {
+    Eager(Body),
+    Lazy(&'a [a::Stmt], LazyBody),
+}
+
+/// A function's body: the AST, or where to parse it from (`LazyBody`) until the first call.
+struct BodyCell {
+    ast: std::cell::OnceCell<Body>,
+    /// Boxed: a definition is 8 bytes bigger for it, not 40.
+    lazy: Option<Box<LazyBody>>,
+}
+
+impl BodyCell {
+    fn eager(body: Body) -> BodyCell {
+        BodyCell {
+            ast: std::cell::OnceCell::from(body),
+            lazy: None,
+        }
+    }
+    fn lazy(lazy: LazyBody) -> BodyCell {
+        BodyCell {
+            ast: std::cell::OnceCell::new(),
+            lazy: Some(Box::new(lazy)),
+        }
+    }
+}
+
+impl FuncDef {
+    /// The body. `Interp::ensure_body` has run on every path that reaches a call.
+    fn body(&self) -> &Body {
+        self.body
+            .ast
+            .get()
+            .expect("a lazy function body is parsed before the call")
+    }
 }
 
 /// Non-local completion, doubling as the error type of evaluation.
@@ -4398,6 +4479,8 @@ impl Interp {
         args: &[Value],
     ) -> R<Value> {
         let new_target = self.rt.pending_nt.take();
+        // the compiler reads the body
+        self.ensure_body(def)?;
         if self.compile_mode != compile::CompileMode::Off {
             if let Some(r) = self.try_compiled(f, def, scope, this, args, &new_target) {
                 return r;
@@ -4590,7 +4673,8 @@ impl Interp {
 
     /// The body of a call whose frame `bind_frame` already built.
     pub(crate) fn run_body(&mut self, def: &Rc<FuncDef>, frame: &Rc<Scope>) -> R<Value> {
-        match &def.body {
+        self.ensure_body(def)?;
+        match def.body() {
             Body::Expr(e) => self.eval(e, frame),
             Body::Block(stmts) => {
                 // a parameter list with expressions: the body's `var`s live in a scope of their own (starting from the
@@ -4896,6 +4980,66 @@ impl Interp {
         }
     }
 
+    /// Where to parse `b`, the block body of a function being instantiated, from on its first call (`LazyBody`),
+    /// or `None` when the body stays an AST. Only a builtin run of this realm's own (not a shared prelude) is
+    /// trusted and kept as text. A body that needs context the wrapper does not give (`super`, private names,
+    /// `new.target`, `import.meta`) or is too small to matter stays an AST.
+    fn lazy_body(
+        &self,
+        b: &a::FunctionBody,
+        is_async: bool,
+        is_gen: bool,
+        arrow: bool,
+    ) -> Option<LazyBody> {
+        if !lazy_bodies_on()
+            || !self.builtin_runs.contains(&self.run_id)
+            || self.shared_runs.contains(&self.run_id)
+        {
+            return None;
+        }
+        lazy_body_in(self.sources.get(&self.run_id)?, b, is_async, is_gen, arrow)
+    }
+
+    /// The body of a function being instantiated: lazy when `lazy_body` allows it, else a copy of the AST.
+    fn body_in<'a>(
+        &mut self,
+        b: Option<&'a a::FunctionBody>,
+        is_async: bool,
+        is_gen: bool,
+        arrow: bool,
+    ) -> BodyIn<'a> {
+        let Some(b) = b else {
+            return BodyIn::Eager(Body::Block(Rc::default()));
+        };
+        match self.lazy_body(b, is_async, is_gen, arrow) {
+            Some(l) => BodyIn::Lazy(&b.stmts, l),
+            None => BodyIn::Eager(Body::Block(self.shared_body(&b.stmts))),
+        }
+    }
+
+    /// Parses the body of `def` if it is still text (`LazyBody`): the first call of a function that was kept lazy.
+    pub(crate) fn ensure_body(&mut self, def: &FuncDef) -> R<()> {
+        if def.body.ast.get().is_some() {
+            return Ok(());
+        }
+        let Some(l) = &def.body.lazy else {
+            return Ok(());
+        };
+        match parse_lazy_body(l) {
+            Ok(mut module) => {
+                hints::annotate(&mut module, &mut self.ident_hints);
+                let stmts = lazy_stmts(module, l.wrap)
+                    .expect("a lazy body wrapper has the shape it was built with");
+                let _ = def.body.ast.set(Body::Block(Rc::new(stmts)));
+                Ok(())
+            }
+            Err(e) => self.throw_error(
+                "SyntaxError",
+                &format!("internal error: a builtin function body does not parse again: {e}"),
+            ),
+        }
+    }
+
     /// A function body's statements. A body of a shared prelude (its AST lives as long as the thread) is shared
     /// between realms, so creating a context does not deep-clone every prelude function; any other body is cloned.
     fn shared_body(&self, stmts: &[a::Stmt]) -> Rc<Vec<a::Stmt>> {
@@ -4920,7 +5064,7 @@ impl Interp {
         &mut self,
         name: Option<Rc<str>>,
         params: Vec<a::Pat>,
-        body: Body,
+        body: BodyIn<'_>,
         arrow: bool,
         is_async: bool,
         is_gen: bool,
@@ -4937,15 +5081,22 @@ impl Interp {
             .fn_cache
             .entry((self.run_id, lo))
             .or_insert_with(|| {
+                let (block, expr): (Option<&[a::Stmt]>, Option<&a::Expr>) = match &body {
+                    BodyIn::Eager(Body::Block(s)) => (Some(&s[..]), None),
+                    BodyIn::Eager(Body::Expr(e)) => (None, Some(&**e)),
+                    BodyIn::Lazy(s, _) => (Some(*s), None),
+                };
                 let mut finder = ArgumentsFinder::default();
-                match &body {
-                    Body::Block(stmts) => stmts.visit_with(&mut finder),
-                    Body::Expr(e) => e.visit_with(&mut finder),
+                if let Some(stmts) = block {
+                    stmts.iter().for_each(|s| s.visit_with(&mut finder));
+                }
+                if let Some(e) = expr {
+                    e.visit_with(&mut finder);
                 }
                 params.visit_with(&mut finder);
-                let strict = matches!(&body, Body::Block(s) if starts_with_use_strict(s));
-                let hoisted = match &body {
-                    Body::Block(s) => {
+                let strict = block.is_some_and(starts_with_use_strict);
+                let hoisted = match block {
+                    Some(s) => {
                         let mut pnames = Names(Vec::new());
                         params.visit_with(&mut pnames);
                         let mut pnames: Vec<Rc<str>> =
@@ -4961,10 +5112,20 @@ impl Interp {
                         }
                         names
                     }
-                    Body::Expr(_) => Vec::new(),
+                    None => Vec::new(),
                 };
                 let param_names = simple_param_names(&params);
                 let param_mask = param_mask(&param_names);
+                // the analysis above is all the body is needed for until the first call
+                let body = match body {
+                    BodyIn::Eager(body) => BodyCell::eager(body),
+                    BodyIn::Lazy(stmts, l) => {
+                        if lazy_verify_on() {
+                            verify_lazy_body(&l, stmts);
+                        }
+                        BodyCell::lazy(l)
+                    }
+                };
                 Rc::new(FuncDef {
                     name,
                     params,
@@ -6418,10 +6579,7 @@ impl Interp {
         if let Some(def) = self.fn_cache.get(&(self.run_id, f.span.lo.0)).cloned() {
             return Ok(self.closure_from_def(def, scope));
         }
-        let body = Body::Block(match &f.body {
-            Some(b) => self.shared_body(&b.stmts),
-            None => Rc::default(),
-        });
+        let body = self.body_in(f.body.as_ref(), f.is_async, f.is_generator, false);
         Ok(self.make_function(
             Some(name),
             fn_pats(&f.params),
@@ -6447,10 +6605,7 @@ impl Interp {
         if let Some(def) = self.fn_cache.get(&(self.run_id, f.span.lo.0)).cloned() {
             return Ok(self.closure_from_def(def, scope));
         }
-        let body = Body::Block(match &f.body {
-            Some(b) => self.shared_body(&b.stmts),
-            None => Rc::default(),
-        });
+        let body = self.body_in(f.body.as_ref(), f.is_async, f.is_generator, false);
         Ok(self.make_function(
             name,
             fn_pats(&f.params),
@@ -6481,8 +6636,8 @@ impl Interp {
             return Ok(self.closure_from_def(def, scope));
         }
         let body = match &*f.body {
-            a::ArrowFunctionBody::FunctionBody(b) => Body::Block(self.shared_body(&b.stmts)),
-            a::ArrowFunctionBody::Expr(e) => Body::Expr(e.clone()),
+            a::ArrowFunctionBody::FunctionBody(b) => self.body_in(Some(b), f.is_async, false, true),
+            a::ArrowFunctionBody::Expr(e) => BodyIn::Eager(Body::Expr(e.clone())),
         };
         Ok(self.make_function(
             None,
@@ -9654,6 +9809,8 @@ mod heap_limit_tests;
 mod iterator_close_tests;
 #[cfg(test)]
 mod job_barrier_tests;
+#[cfg(test)]
+mod lazy_body_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod leak_audit_tests;
 #[cfg(test)]
