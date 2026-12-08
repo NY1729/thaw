@@ -1,5 +1,9 @@
 /// The EventEmitter members the hand-rolled `{ listener, once }` emitters of `net`, `tls` and `dgram` lacked, installed over
 /// each class's own `on`/`once`/`emit` so the surface matches Node's (one shared definition for every native-backed emitter).
+// ponytail: the surface must not name `require('node:events')` or `require('node:util')`: the bundler turns each literal
+// require into an extra bundled file that costs 3-6 MB of startup RSS in every net/http/tls/dgram program. The default
+// max-listeners is therefore the constant 10 (a program that assigns `EventEmitter.defaultMaxListeners` is not seen by
+// these native emitters) and a null-prototype value is described inline as `util.inspect(value, { depth: -1 })` does.
 macro_rules! emitter_surface_js {
     () => {
         r#"function installEmitterSurface(proto) {
@@ -7,7 +11,7 @@ macro_rules! emitter_surface_js {
   function describe(value) {
     if (value === null || value === undefined) return String(value);
     if (typeof value === 'function') return 'function ' + value.name;
-    if (typeof value === 'object') return value.constructor && value.constructor.name ? 'an instance of ' + value.constructor.name : require('node:util').inspect(value, { depth: -1 });
+    if (typeof value === 'object') return value.constructor && value.constructor.name ? 'an instance of ' + value.constructor.name : '[Object: null prototype]' + (Object.keys(value).length === 0 && Object.getOwnPropertySymbols(value).length === 0 ? ' {}' : '');
     return 'type ' + typeof value + ' (' + (typeof value === 'string' ? "'" + value + "'" : String(value)) + ')';
   }
   function checkListener(listener) {
@@ -82,7 +86,7 @@ macro_rules! emitter_surface_js {
     this._maxListeners = count;
     return this;
   };
-  proto.getMaxListeners = function() { return this._maxListeners === undefined ? require('node:events').defaultMaxListeners : this._maxListeners; };
+  proto.getMaxListeners = function() { return this._maxListeners === undefined ? 10 : this._maxListeners; };
 }
 "#
     };
