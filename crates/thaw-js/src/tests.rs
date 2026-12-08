@@ -13656,3 +13656,53 @@ var __thaw_bundle_entry_key = "rq/index.js";
     let h = class_call("$value$rq::h$arity0", "[]", 0, false).unwrap();
     assert_eq!(h, "\"a9993e364706816aba3e25717850c26c9cd0d89d\"");
 }
+
+#[test]
+fn objects_from_one_literal_share_their_property_name_allocations() {
+    let mut it = Interp::new();
+    it.run("var a = { x: 1, y: 2, 3: 'n', 'q-r': 4 }, b = { x: 5, y: 6, 3: 'm', 'q-r': 7 }; var c = {}; c.dyn = 1; Object.defineProperty(c, 'z', { value: 1 });")
+        .unwrap_or_else(|_| panic!("run"));
+    let keys = |it: &mut Interp, name: &str| -> Vec<Rc<str>> {
+        let Some(Value::Object(o)) = it.lookup(&it.global.clone(), name) else {
+            panic!("{name}")
+        };
+        let props = o.raw_props.borrow();
+        props.iter().map(|p| p.key.clone()).collect()
+    };
+    let (a, b) = (keys(&mut it, "a"), keys(&mut it, "b"));
+    assert_eq!(a.len(), 4);
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(x, y);
+        assert!(Rc::ptr_eq(x, y), "{x:?} is one allocation");
+    }
+    // property order is unchanged: integer keys first, then insertion order
+    assert_eq!(
+        one("var o = { b: 1, 2: 'x', a: 2, 1: 'y' }; console.log(Object.keys(o).join())"),
+        "1,2,b,a"
+    );
+}
+
+#[test]
+fn shared_property_names_keep_every_key_semantic() {
+    assert_eq!(
+        one("var s = Symbol('k'); var o = { a: 1, [s]: 2, ['c' + 1]: 3, __proto__: { inh: 1 }, '__proto__x': 4 }; \
+             console.log(Object.keys(o).join(), Object.getOwnPropertySymbols(o).length, o.inh, o.c1, o.__proto__x, \
+             Object.getPrototypeOf(o).inh)"),
+        "a,c1,__proto__x 1 1 3 4 1"
+    );
+    // a computed `__proto__` key is an ordinary own property, and the literal form sets the prototype
+    assert_eq!(
+        one("var k = '__proto__'; var o = { [k]: 5 }; console.log(Object.keys(o).join(), Object.getPrototypeOf(o) === Object.prototype)"),
+        "__proto__ true"
+    );
+    // a mutated property does not rename another object's key; deleting and re-adding keeps order
+    assert_eq!(
+        one("var a = { x: 1, y: 2 }, b = { x: 3, y: 4 }; delete a.x; a.x = 9; console.log(Object.keys(a).join(), Object.keys(b).join(), b.x)"),
+        "y,x x,y 3"
+    );
+    // very many distinct names still work (the shared table is bounded)
+    assert_eq!(
+        one("var o = {}; for (var i = 0; i < 6000; i++) o['k' + i] = i; var n = 0; for (var k in o) n += o[k]; console.log(Object.keys(o).length, n)"),
+        "6000 17997000"
+    );
+}

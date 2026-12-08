@@ -7213,7 +7213,7 @@ impl Interp {
                                 if is_anonymous_fn_def(&kv.value) {
                                     name_anonymous_fn(&v, &self.fn_name_of_key(&k));
                                 }
-                                put(&obj, &k, v);
+                                put_rc(&obj, &k, v);
                             }
                             a::Prop::Shorthand(i) => {
                                 let v = self.eval(&a::Expr::Ident(i.clone()), scope)?;
@@ -7558,9 +7558,9 @@ impl Interp {
 
     pub(crate) fn prop_name(&mut self, key: &a::PropName, scope: &Rc<Scope>) -> R<Rc<str>> {
         Ok(match key {
-            a::PropName::Ident(i) => i.sym.as_ref().into(),
-            a::PropName::Str(s) => builtins::wtf8_to_str(&s.value).into(),
-            a::PropName::Num(n) => number_to_string(n.value).into(),
+            a::PropName::Ident(i) => intern_key(i.sym.as_ref()),
+            a::PropName::Str(s) => intern_key(&builtins::wtf8_to_str(&s.value)),
+            a::PropName::Num(n) => intern_key(&number_to_string(n.value)),
             a::PropName::BigInt(b) => b.value.to_string().into(),
             a::PropName::Computed(c) => {
                 let v = self.eval(&c.expr, scope)?;
@@ -9062,8 +9062,41 @@ fn host_thread_stack_has_room(_sp: usize) -> bool {
     false
 }
 
+thread_local! {
+    /// Property names seen by `put` and by literal property names, shared between objects. Bounded (see `intern_key`).
+    static KEY_TABLE: RefCell<std::collections::HashSet<Rc<str>, std::hash::BuildHasherDefault<FxHasher>>> =
+        RefCell::new(Default::default());
+}
+
+/// Longest key and most keys `intern_key` keeps: the table is for the few names a program's objects repeat, never
+/// for computed or data-derived keys, so it cannot grow without bound.
+const INTERNED_KEY_MAX_LEN: usize = 48;
+const INTERNED_KEY_MAX_COUNT: usize = 4096;
+
+/// The shared `Rc<str>` for the property name `key`: every object that gets a property called `x` shares one
+/// allocation of the name instead of owning a copy (a copy is ~32 bytes). A name that is long, or arrives once the
+/// table is full, is a fresh `Rc`, exactly as before. Keys are immutable and compared by text, so sharing is not
+/// observable (property order, symbol keys, `__proto__` and integer-like names are untouched: only the allocation
+/// behind the name changes).
+pub(crate) fn intern_key(key: &str) -> Rc<str> {
+    if key.len() > INTERNED_KEY_MAX_LEN {
+        return key.into();
+    }
+    KEY_TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(shared) = table.get(key) {
+            return shared.clone();
+        }
+        let shared: Rc<str> = key.into();
+        if table.len() < INTERNED_KEY_MAX_COUNT {
+            table.insert(shared.clone());
+        }
+        shared
+    })
+}
+
 pub(crate) fn put(o: &Obj, key: &str, value: Value) {
-    put_key(o, key, || key.into(), value);
+    put_key(o, key, || intern_key(key), value);
 }
 
 /// `put` for a key that is already an `Rc<str>`: a new property shares it instead of copying the text.
@@ -9157,7 +9190,7 @@ pub(crate) fn put_with(
             o,
             &mut props,
             Prop {
-                key: key.into(),
+                key: intern_key(key),
                 slot: Slot::Data(value),
                 enumerable,
                 writable,
@@ -9180,7 +9213,7 @@ pub(crate) fn put_hidden(o: &Obj, key: &str, value: Value) {
             o,
             &mut props,
             Prop {
-                key: key.into(),
+                key: intern_key(key),
                 slot: Slot::Data(value),
                 enumerable: false,
                 writable: true,
@@ -9220,7 +9253,7 @@ pub(crate) fn define_accessor(
             o,
             &mut props,
             Prop {
-                key: key.into(),
+                key: intern_key(key),
                 slot: Slot::Accessor {
                     get: get.map(Box::new),
                     set: set.map(Box::new),
