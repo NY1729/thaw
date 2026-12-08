@@ -1094,6 +1094,24 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.builder.position_at_end(allowed);
                 return Ok(assigned);
             }
+            "__thaw_json_array_pop" | "__thaw_json_array_shift" => {
+                let [target] = args else {
+                    return Err("array pop/shift expects one operand".into());
+                };
+                let symbol = if name == "__thaw_json_array_pop" {
+                    "thaw_json_array_pop"
+                } else {
+                    "thaw_json_array_shift"
+                };
+                let target = self.compile_expr(target)?;
+                return self
+                    .builder
+                    .build_call(self.module.get_function(symbol).unwrap(), &[target.into()], "json_array_pop_shift")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| format!("{symbol} returned no value"));
+            }
             "__thaw_json_array_push" => {
                 // `array.push(value)` on a plain Json array, in place: no decode of the array to a native copy and
                 // no write-back; the result is the new length

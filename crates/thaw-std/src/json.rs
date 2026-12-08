@@ -11847,6 +11847,58 @@ pub extern "C" fn thaw_json_array_push_hole(array: *mut Value) {
     }
 }
 
+/// `array.shift()` on a plain Json array, in place: the removed first element (`undefined` for an empty array or a
+/// hole); the remaining elements and their hole marks move down by one.
+#[no_mangle]
+pub extern "C" fn thaw_json_array_shift(array: *mut Value) -> *mut Value {
+    let shifted = match unsafe { array.as_ref() } {
+        Some(Value::Array(items)) if !shared_array_ref(items).is_empty() => {
+            let hole = !array_has_index(items, 0);
+            let element = shared_array_ref_mut(items).remove(0);
+            ARRAY_HOLES.with(|holes| {
+                if let Some(missing) = holes.borrow_mut().get_mut(&(Rc::as_ptr(items) as usize)) {
+                    *missing = missing
+                        .iter()
+                        .filter(|index| **index != 0)
+                        .map(|index| index - 1)
+                        .collect();
+                }
+            });
+            Some(if hole {
+                napi_undefined_value()
+            } else {
+                element
+            })
+        }
+        _ => None,
+    };
+    track_typed_decode_child(leak(shifted.unwrap_or_else(napi_undefined_value)))
+}
+
+/// `array.pop()` on a plain Json array, in place: the removed last element (`undefined` for an empty array or a
+/// hole, whose hole mark goes with it).
+#[no_mangle]
+pub extern "C" fn thaw_json_array_pop(array: *mut Value) -> *mut Value {
+    let popped = match unsafe { array.as_ref() } {
+        Some(Value::Array(items)) => shared_array_ref(items).len().checked_sub(1).map(|index| {
+            let hole = !array_has_index(items, index);
+            let element = shared_array_ref_mut(items).pop();
+            if hole {
+                ARRAY_HOLES.with(|holes| {
+                    if let Some(missing) = holes.borrow_mut().get_mut(&(Rc::as_ptr(items) as usize))
+                    {
+                        missing.remove(&index);
+                    }
+                });
+                return napi_undefined_value();
+            }
+            element.unwrap_or_else(napi_undefined_value)
+        }),
+        _ => None,
+    };
+    track_typed_decode_child(leak(popped.unwrap_or_else(napi_undefined_value)))
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_array_push_json(array: *mut Value, value: *mut Value) {
     let Some(value) = (unsafe { value.as_ref() }).cloned() else {
