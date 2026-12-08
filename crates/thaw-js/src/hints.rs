@@ -201,7 +201,64 @@ impl Scope {
 
 impl Interp {
     /// The hinted binding of the identifier at `ctxt` from `scope`, if the hint still holds.
+    #[inline]
     fn hinted_read(&self, scope: &Rc<Scope>, ctxt: SyntaxContext, sym: &str) -> Option<Value> {
+        if !self.hint_stats.on {
+            if let Some(v) = self.hinted_read_fast(scope, ctxt, sym) {
+                if self.check_hints {
+                    // oracle mode: the full path (which itself checks against the by-name lookup) must agree
+                    let full = self.hinted_read_full(scope, ctxt, sym);
+                    let ok = match &full {
+                        Some(f) => {
+                            matches!((&v, f), (Value::Hole, Value::Hole))
+                                || strict_equals(&v, f)
+                                || matches!((&v, f), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
+                        }
+                        None => false,
+                    };
+                    assert!(
+                        ok,
+                        "fast hinted read of `{sym}` disagrees with the full path"
+                    );
+                }
+                return Some(v);
+            }
+        }
+        self.hinted_read_full(scope, ctxt, sym)
+    }
+
+    /// The common hit: the hint was recorded for this very identifier text (`sym_ptr`), no scope on the walk may
+    /// hold the name, and the target entry is the recorded key (pointer-equal). Anything else, and every counter
+    /// or oracle mode, is left to `hinted_read_full`, which decides again from scratch.
+    #[inline(always)]
+    fn hinted_read_fast(&self, scope: &Rc<Scope>, ctxt: SyntaxContext, sym: &str) -> Option<Value> {
+        let id = ctxt.as_u32() as usize;
+        let slot = self.ident_hints.get(id).filter(|_| id != 0)?;
+        let packed = slot.packed.get();
+        if packed == 0 || slot.sym_ptr.get() != sym.as_ptr() as usize {
+            return None;
+        }
+        let bit = slot.rec_bit.get();
+        let mut cur: &Scope = scope;
+        for _ in 0..(packed >> HINT_IDX_BITS) - 1 {
+            if cur.mask.get() & bit != 0 {
+                return None;
+            }
+            cur = cur.parent.as_deref()?;
+        }
+        if cur.with.is_some() || cur.mask.get() & bit == 0 {
+            return None;
+        }
+        let vars = cur.vars.try_borrow().ok()?;
+        let stored = slot.name.try_borrow().ok()?;
+        let (key, binding) = vars.list.get((packed & HINT_IDX_MASK) as usize)?;
+        if !Rc::ptr_eq(key, stored.as_ref()?) {
+            return None;
+        }
+        Some(binding.value.clone())
+    }
+
+    fn hinted_read_full(&self, scope: &Rc<Scope>, ctxt: SyntaxContext, sym: &str) -> Option<Value> {
         let st = &self.hint_stats;
         let id = ctxt.as_u32() as usize;
         let slot = if id == 0 {
