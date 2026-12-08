@@ -537,7 +537,9 @@ pub unsafe extern "C" fn thaw_array_read_ptr(
 
 #[inline(always)]
 unsafe fn array_read_slot(array: *const u8, element_width: usize, index: f64) -> Option<*const u8> {
-    if !index.is_finite() || index < 0.0 || index.fract() != 0.0 {
+    // an array has at most u32::MAX - 1 elements, so a larger index is out of range; testing integrality by a round
+    // trip through u32 avoids `fract()`, which is a libm `trunc` call on baseline x86-64 (NaN fails the range test)
+    if !(0.0..4294967295.0).contains(&index) || (index as u32 as f64) != index {
         return None;
     }
     let length = unsafe { native_array_length(array) }?;
@@ -577,8 +579,9 @@ pub unsafe extern "C" fn thaw_array_ensure_index(
 ) -> *mut u8 {
     // ponytail: non-index array properties need an object-property side table;
     // this native buffer handles only canonical array indices.
-    if handle.is_null() || element_width == 0 || !index.is_finite()
-        || index < 0.0 || index.fract() != 0.0 || index > (u32::MAX as f64 - 1.0)
+    // integral and in [0, u32::MAX - 1], tested without `fract()` (a libm `trunc` call); NaN fails the range test
+    if handle.is_null() || element_width == 0
+        || !(0.0..4294967295.0).contains(&index) || (index as u32 as f64) != index
     {
         return std::ptr::null_mut();
     }
