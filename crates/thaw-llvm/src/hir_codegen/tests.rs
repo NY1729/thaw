@@ -430,6 +430,35 @@ fn diagnose_crashed_binary(exe_path: &std::path::Path, envs: &[(&str, &str)]) {
         }
     }
     eprintln!("checked reruns that crashed: {crashes}/40");
+    // Valgrind sees out-of-bounds writes and use-after-free in the compiled code itself (glibc's checks and ASAN's
+    // malloc interposition only see what goes through libc): the first reports are printed when the tool is installed.
+    if Command::new("valgrind").arg("--version").output().is_ok() {
+        for attempt in 0..3 {
+            let Ok(out) = Command::new("valgrind")
+                .args([
+                    "-q",
+                    "--error-exitcode=99",
+                    "--num-callers=20",
+                    "--track-origins=yes",
+                ])
+                .arg(exe_path)
+                .envs(envs.iter().copied())
+                .output()
+            else {
+                break;
+            };
+            let text = String::from_utf8_lossy(&out.stderr);
+            if out.status.code() == Some(99) || exit_signal(&out.status).is_some() {
+                eprintln!(
+                    "valgrind attempt {attempt}:\n{}",
+                    text.chars().take(6000).collect::<String>()
+                );
+                break;
+            }
+        }
+    } else {
+        eprintln!("valgrind available: false");
+    }
     let gdb = Command::new("gdb").arg("--version").output().is_ok();
     eprintln!("gdb available: {gdb}");
     if gdb {
