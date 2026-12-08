@@ -3870,7 +3870,7 @@ impl<'a> FnLowerer<'a> {
                     HirType::Array(_)
                         if matches!(
                             prop.sym.as_ref(),
-                            "byteLength" | "byteOffset" | "buffer" | "maxByteLength" | "resizable" | "growable" | "detached"
+                            "byteLength" | "byteOffset" | "buffer" | "parent" | "maxByteLength" | "resizable" | "growable" | "detached"
                         ) && self.infer_expr_type_inner(&obj)?.is_bytes() =>
                     {
                         let typed = match self.infer_expr_type_inner(&obj)? {
@@ -3909,7 +3909,8 @@ impl<'a> FnLowerer<'a> {
                                 )),
                                 Box::new(HirExpr::Lit(HirLit::F64(1.0))),
                             )
-                        } else if prop.sym == *"buffer" {
+                        } else if prop.sym == *"buffer" || prop.sym == *"parent" {
+                            // ponytail: `parent` is Node's deprecated alias of `buffer` (undefined on a plain Uint8Array there)
                             HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_buffer".into())), vec![obj])
                         } else {
                             HirExpr::Call(

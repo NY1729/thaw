@@ -2045,7 +2045,30 @@ impl<'a> FnLowerer<'a> {
             let name = ["targetStart", "targetEnd", "sourceStart", "sourceEnd"][index];
             match self.infer_expr_type(value)? {
                 HirType::Undefined => offsets.push(None),
-                HirType::F64 | HirType::Json | HirType::JsValue => offsets.push(Some(self.coerce_primitive_to_number(value.clone())?)),
+                HirType::F64 => offsets.push(Some(self.coerce_primitive_to_number(value.clone())?)),
+                // A dynamic offset is checked with `typeof` at run time: values do not get coerced (`{ valueOf }` is not a number).
+                HirType::Json | HirType::JsValue => {
+                    let json_name = format!("__thaw_compare_offset_arg_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(json_name.clone(), HirType::Json);
+                    let json = self.coerce_to_declared(&HirType::Json, value.clone())?;
+                    bindings.push((json_name.clone(), HirType::Json, json));
+                    let var = HirExpr::Var(json_name);
+                    let kind = HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_typeof".into())), vec![var.clone()]);
+                    let text = |value: &str| HirExpr::Lit(HirLit::Str(value.to_string()));
+                    let thrown = Self::bytes_error_throw(
+                        "TypeError",
+                        vec![text(&format!("The \"{name}\" argument must be of type number. Received type ")), kind.clone()],
+                        "ERR_INVALID_ARG_TYPE",
+                    );
+                    let numeric = self.coerce_primitive_to_number(var)?;
+                    offsets.push(Some(HirExpr::Conditional(
+                        Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(kind), Box::new(text("number")))),
+                        Box::new(numeric),
+                        Box::new(thrown),
+                        HirType::F64,
+                    )));
+                }
                 _ => {
                     let thrown = self.bytes_invalid_arg_type(name, "of type number", value)?.expect("a non-number offset has a type error");
                     return self.wrap_call_argument_bindings(thrown, &bindings);

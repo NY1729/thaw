@@ -8,7 +8,9 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              function isAscii(input) { return inputBytes(input).every(function(byte) { return byte <= 127; }); }\n\
              function resolveObjectURL(id) { return undefined; }\n\
              function transcode(value, fromEncoding, toEncoding) { return globalThis.Buffer.from(globalThis.Buffer.from(value).toString(fromEncoding), toEncoding); }\n\
-             module.exports = { Buffer: globalThis.Buffer, SlowBuffer: globalThis.SlowBuffer, byteLength: byteLength, isUtf8: isUtf8, isAscii: isAscii, resolveObjectURL: resolveObjectURL, transcode: transcode, atob: globalThis.atob, btoa: globalThis.btoa, Blob: globalThis.Blob, File: globalThis.File, constants: { MAX_LENGTH: 9007199254740991, MAX_STRING_LENGTH: 536870888 }, kMaxLength: 9007199254740991, kStringMaxLength: 536870888, INSPECT_MAX_BYTES: 50 };\n\
+             module.exports = { Buffer: globalThis.Buffer, SlowBuffer: globalThis.SlowBuffer, byteLength: byteLength, isUtf8: isUtf8, isAscii: isAscii, resolveObjectURL: resolveObjectURL, transcode: transcode, atob: globalThis.atob, btoa: globalThis.btoa, Blob: globalThis.Blob, File: globalThis.File, constants: { MAX_LENGTH: 9007199254740991, MAX_STRING_LENGTH: 536870888 }, kMaxLength: 9007199254740991, kStringMaxLength: 536870888 };\n\
+             var inspectMaxBytes = 50;\n\
+             Object.defineProperty(module.exports, 'INSPECT_MAX_BYTES', { enumerable: true, configurable: true, get: function() { return inspectMaxBytes; }, set: function(value) { if (typeof value !== 'number') { var typeError = new TypeError('The \"INSPECT_MAX_BYTES\" argument must be of type number.' + describeReceived(value)); typeError.code = 'ERR_INVALID_ARG_TYPE'; throw typeError; } if (value !== value || value < 0) { var rangeError = new RangeError('The value of \"INSPECT_MAX_BYTES\" is out of range. It must be >= 0. Received ' + String(value)); rangeError.code = 'ERR_OUT_OF_RANGE'; throw rangeError; } inspectMaxBytes = value; } });\n\
              module.exports.default = module.exports;\n\
              module.exports.__esModule = true;\n",
         ),
