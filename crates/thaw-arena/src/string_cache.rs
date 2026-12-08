@@ -1,0 +1,153 @@
+//! A small cache of recently built arena strings, so that `s.length`, `s.charCodeAt(i)` and friends on a long string
+//! do not rescan (and, for non-ASCII text, re-decode) it on every call (they were O(length) per call).
+//!
+//! An entry knows the byte length, whether the string is pure ASCII (checked once, lazily), and for non-ASCII text the
+//! decoded UTF-16 units (decoded once, lazily).
+//!
+//! Soundness rests on three facts, each enforced here or at the one place it can change:
+//!  * Only the three producers in `strings.rs` that allocate with `thaw_arena_alloc` note a string
+//!    (`arena_string`, the concat inside `thaw_string_append_owned`, and its in-place growth). Strings that come
+//!    from anywhere else (owned `CString`s, literals, foreign pointers, JIT builders) are never in the cache, so an
+//!    address reused by one of those can never hit.
+//!  * Arena memory is handed out by a bump allocator and is reused only after a reset. Every reset bumps
+//!    `GENERATION` (`bump_generation`, called first thing in `reset_inner`), which invalidates every entry.
+//!  * The only in-place rewrite of a published string is `thaw_string_append_owned` growing its owned buffer; it
+//!    re-notes the string (new length, everything else forgotten) in the same call.
+//!
+//! The oracle (`THAW_CHECK_STRCACHE=1`, `set_oracle`, or `cfg(test)`) recomputes everything from the bytes on every
+//! hit and asserts it equals what the cache answered.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_char;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+const SLOTS: usize = 1024;
+/// Only strings at least this long are worth decoding and keeping a UTF-16 copy of.
+const MIN_UTF16_BYTES: usize = 64;
+
+#[derive(Clone, Default)]
+struct Slot {
+    pointer: usize,
+    length: usize,
+    /// `None` until checked.
+    ascii: Option<bool>,
+    utf16: Option<Rc<[u16]>>,
+}
+
+thread_local! {
+    static TABLE: RefCell<Vec<Slot>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What the cache knows about a string.
+pub enum Cached {
+    /// Pure ASCII: UTF-16 units are the bytes; this is the length.
+    Ascii(usize),
+    /// Not ASCII: the UTF-16 units of the string.
+    Utf16(Rc<[u16]>),
+}
+
+/// 0 unset, 1 off, 2 on.
+static ORACLE: AtomicU8 = AtomicU8::new(0);
+
+/// Forces the oracle on or off (tests).
+pub fn set_oracle(on: bool) {
+    ORACLE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+fn oracle_on() -> bool {
+    match ORACLE.load(Ordering::Relaxed) {
+        0 => {
+            let on = cfg!(test)
+                || std::env::var_os("THAW_CHECK_STRCACHE").is_some_and(|value| value == "1");
+            ORACLE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+        state => state == 2,
+    }
+}
+
+fn index(pointer: usize) -> usize {
+    ((pointer >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) & (SLOTS - 1)
+}
+
+/// After an arena reset (a metadata reset hook, which runs before any release callback can read a string): a bulk
+/// reset forgets everything; a tracing reset keeps the entries of the strings it did not reclaim (their memory is
+/// not reused), so a long-lived string stays cached across the resets that happen inside a loop.
+fn prune(tracing: bool) {
+    TABLE.with(|table| {
+        for slot in table.borrow_mut().iter_mut() {
+            if !tracing || slot.pointer == 0 || crate::was_reclaimed(slot.pointer) {
+                *slot = Slot::default();
+            }
+        }
+    });
+}
+
+thread_local! {
+    static HOOKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Records a string just built (or just grown in place) in the arena: `length` bytes at `pointer`.
+pub(crate) fn note(pointer: *const c_char, length: usize) {
+    if !HOOKED.with(|hooked| hooked.replace(true)) {
+        crate::register_metadata_reset_hook(prune);
+    }
+    TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        if table.is_empty() {
+            table.resize(SLOTS, Slot::default());
+        }
+        table[index(pointer as usize)] = Slot {
+            pointer: pointer as usize,
+            length,
+            ascii: None,
+            utf16: None,
+        };
+    });
+}
+
+/// The cached view of `pointer`, when it is a string built by one of the noting producers in this generation.
+///
+/// # Safety
+/// `pointer` must be null or a valid NUL-terminated string, or a registered string of its registered length.
+pub unsafe fn lookup(pointer: *const c_char) -> Option<Cached> {
+    if pointer.is_null() {
+        return None;
+    }
+    let hit = TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        let slot = table.get_mut(index(pointer as usize))?;
+        if slot.pointer != pointer as usize {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), slot.length) };
+        let ascii = *slot.ascii.get_or_insert_with(|| bytes.is_ascii());
+        if ascii {
+            return Some(Cached::Ascii(slot.length));
+        }
+        if slot.length < MIN_UTF16_BYTES {
+            return None;
+        }
+        let units = slot
+            .utf16
+            .get_or_insert_with(|| crate::wtf8_decode_utf16(bytes).into());
+        Some(Cached::Utf16(units.clone()))
+    });
+    if let (true, Some(hit)) = (oracle_on(), &hit) {
+        let bytes = unsafe { crate::NativeStr::from_ptr(pointer) }.to_bytes();
+        match hit {
+            Cached::Ascii(length) => assert!(
+                bytes.len() == *length && bytes.is_ascii(),
+                "string cache: cached ASCII length {length} but the string is {} bytes (ascii: {})",
+                bytes.len(),
+                bytes.is_ascii()
+            ),
+            Cached::Utf16(units) => assert!(
+                **units == *crate::wtf8_decode_utf16(bytes),
+                "string cache: cached UTF-16 units differ from the decoded string"
+            ),
+        }
+    }
+    hit
+}

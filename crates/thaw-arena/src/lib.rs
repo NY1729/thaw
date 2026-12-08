@@ -18,7 +18,9 @@ mod stats;
 pub use stats::{
     register_stats_provider, stats_enabled, stats_summary, thaw_arena_print_stats, StatsSink,
 };
+mod string_cache;
 mod strings;
+pub use string_cache::{lookup as cached_string, set_oracle as set_string_cache_oracle, Cached};
 pub use strings::*;
 pub mod error_wire;
 pub mod exception;
@@ -974,6 +976,7 @@ fn reset_inner() {
     let Some(_reset_guard) = ResetGuard::acquire() else {
         return;
     };
+    // (the string cache is pruned by a metadata reset hook once the arena has been reset; see `string_cache::prune`)
     let since = BYTES_SINCE_RESET.with(|bytes| bytes.replace(0)) as u64;
     stats::RESETS.with(|c| c.set(c.get() + 1));
     stats::PEAK_BYTES.with(|c| c.set(c.get().max(stats::LIVE_AFTER_RESET.with(Cell::get) + since)));
