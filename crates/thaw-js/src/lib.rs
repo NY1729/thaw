@@ -1531,7 +1531,7 @@ fn number_binop(op: a::BinaryOp, x: f64, y: f64) -> Option<Value> {
         B::Sub => Value::Number(x - y),
         B::Mul => Value::Number(x * y),
         B::Div => Value::Number(x / y),
-        B::Mod => Value::Number(x % y),
+        B::Mod => Value::Number(js_rem(x, y)),
         B::Lt => Value::Bool(x < y),
         B::LtEq => Value::Bool(x <= y),
         B::Gt => Value::Bool(x > y),
@@ -1993,6 +1993,19 @@ pub(crate) fn string_to_number(s: &str) -> f64 {
     }
 }
 
+/// Number::remainder (`x % y`). Integral operands below 2^53 take an integer remainder (exact, and much cheaper than
+/// libm `fmod`); a zero result keeps the sign of `x` (`-4 % 2` is `-0`). Everything else is `fmod`.
+#[inline]
+pub(crate) fn js_rem(x: f64, y: f64) -> f64 {
+    const LIM: f64 = 9007199254740992.0;
+    let (xi, yi) = (x as i64, y as i64);
+    if xi as f64 == x && yi as f64 == y && yi != 0 && x.abs() < LIM && y.abs() < LIM {
+        let r = (xi % yi) as f64;
+        return if r == 0.0 { 0.0f64.copysign(x) } else { r };
+    }
+    x % y
+}
+
 pub(crate) fn to_int32(n: f64) -> i32 {
     // |n| < 2^63: `as i64` truncates toward zero (no libm `trunc` call) and `as i32` keeps the
     // low 32 bits, which is ToInt32. NaN fails this comparison too, so it reaches the check below.
@@ -2076,6 +2089,9 @@ pub struct Interp {
     /// can be shared between realms instead of cloned (`shared_body`).
     shared_runs: std::collections::HashSet<u32>,
     builtin_pending: bool,
+    /// Set by `run_main_source`, consumed by the next `run_global`: its top-level loops may run compiled
+    /// (`compile::Interp::run_loop_outlined`).
+    outline_main: bool,
     compile_stats: bool,
     /// Set by a prelude install that opts out of compilation (`web/console.rs`): the closures it creates get
     /// `FuncDef::no_compile`.
@@ -2283,6 +2299,7 @@ impl Interp {
             builtin_runs: Default::default(),
             shared_runs: Default::default(),
             builtin_pending: false,
+            outline_main: false,
             compile_stats: compile::stats_enabled(
                 std::env::var("THAW_JS_COMPILE_STATS").ok().as_deref(),
             ),
@@ -5857,7 +5874,10 @@ impl Interp {
                 thaw_parser::parse_javascript(source)
             }
         });
-        self.run_parsed(source, parsed, true)
+        self.outline_main = true;
+        let r = self.run_parsed(source, parsed, true);
+        self.outline_main = false;
+        r
     }
 
     /// Like [`run`](Self::run) for `eval` / `new Function` text: parsed as a sloppy-mode script.
@@ -5984,6 +6004,7 @@ impl Interp {
 
     /// Declares and hoists the top-level `stmts` in the global scope, then runs them.
     fn run_global(&mut self, stmts: &[a::Stmt], script: bool) -> R<Value> {
+        let outline = std::mem::take(&mut self.outline_main);
         let global = self.global.clone();
         let origin = if script { Origin::Var } else { Origin::Prop };
         let strict_program = starts_with_use_strict(stmts);
@@ -6027,7 +6048,25 @@ impl Interp {
                 global.set_origin(&f.ident.sym, origin);
             }
         }
-        self.run_hoisted(stmts, strict.as_ref().unwrap_or(&global))
+        let scope = strict.as_ref().unwrap_or(&global);
+        if !outline {
+            return self.run_hoisted(stmts, scope);
+        }
+        // the main script: a top-level loop that the analyzer accepts runs compiled (its names stay free names)
+        let mut last = Value::Undefined;
+        for s in stmts {
+            if let a::Stmt::Expr(e) = s {
+                last = self.eval(&e.expr, scope)?;
+            } else if matches!(s, a::Stmt::For(_) | a::Stmt::While(_) | a::Stmt::DoWhile(_)) {
+                match self.run_loop_outlined(s, scope) {
+                    Some(r) => r?,
+                    None => self.exec(s, scope)?,
+                }
+            } else {
+                self.exec(s, scope)?;
+            }
+        }
+        Ok(last)
     }
 
     /// `run` for builtin JS (a prelude, or a native's JS helper): the run id is recorded in `builtin_runs`, so
@@ -8645,7 +8684,7 @@ impl Interp {
             }
             B::Mod => {
                 let (x, y) = num(self)?;
-                Value::Number(x % y)
+                Value::Number(js_rem(x, y))
             }
             B::Exp => {
                 let (x, y) = num(self)?;

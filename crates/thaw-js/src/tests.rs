@@ -13658,6 +13658,85 @@ var __thaw_bundle_entry_key = "rq/index.js";
 }
 
 #[test]
+fn integer_remainder_matches_fmod() {
+    let vals = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        2.0,
+        -2.0,
+        5.0,
+        -5.0,
+        7.0,
+        18.0,
+        1000.0,
+        4294967296.0,
+        -4294967296.0,
+        9007199254740991.0,
+        -9007199254740991.0,
+        9007199254740992.0,
+        1e300,
+        0.5,
+        -0.5,
+        2.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        9.3e18,
+    ];
+    for &x in &vals {
+        for &y in &vals {
+            let (a, b) = (js_rem(x, y), x % y);
+            assert!(
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                "{x} % {y}: {a} vs {b}"
+            );
+        }
+    }
+}
+
+/// Output of `src` as the main script with the compiled tier on or off.
+fn main_with(src: &str, on: bool) -> String {
+    let mode = if on {
+        compile::CompileMode::On
+    } else {
+        compile::CompileMode::Off
+    };
+    let mut it = Interp::with_compile_mode(mode);
+    let r = it.run_main(src);
+    let mut out = it.out.join("|");
+    if let Err(Ctl::Throw(v)) = r {
+        out.push_str(&format!("|Uncaught {}", it.to_str(&v)));
+    }
+    out
+}
+
+#[test]
+fn top_level_loops_run_compiled_with_the_same_results() {
+    let cases = [
+        "let s = 0; for (let i = 0; i < 100; i++) { s += i; } console.log(s);",
+        "var g = 0; let k = 1; for (let i = 0; i < 10; i++) { g += i; k *= 2; } console.log(g, k, globalThis.g, 'k' in globalThis);",
+        "let i = 0, t = ''; while (i < 5) { t += i; i++; if (i == 3) continue; } console.log(t);",
+        "let n = 0; do { n++; } while (n < 7); console.log(n);",
+        "const c = 1; try { for (let i = 0; i < 3; i++) { c = i; } } catch (e) { console.log(e.name, e.message); }",
+        "try { for (let i = 0; i < 3; i++) { y += i; } } catch (e) { console.log(e.name, e.message); } let y = 1;",
+        "try { for (let i = 0; i < 3; i++) { undeclared = i; } } finally { console.log(undeclared); }",
+        "'use strict'; try { for (let i = 0; i < 3; i++) { undeclared2 = i; } } catch (e) { console.log(e.name, e.message); }",
+        "var fs = []; for (let i = 0; i < 3; i++) { fs.push(() => i); } console.log(fs.map(f => f()).join());",
+        "var v = 0; for (var j = 0; j < 3; j++) { v += j; } console.log(v, j);",
+        "let a = 0; outer: for (let i = 0; i < 4; i++) { for (let j = 0; j < 4; j++) { if (j == 2) continue outer; if (i == 3) break outer; a += 1; } } console.log(a);",
+        "let s = 'x'; for (let i = 0; i < 3; i++) { s += s; } console.log(s.length, this === globalThis);",
+        "function f() { return 2; } let r = 0; for (let i = 0; i < 4; i++) { r += f() * i; } console.log(r);",
+        "Object.defineProperty(globalThis, 'ro', { value: 1, writable: false }); for (let i = 0; i < 2; i++) { ro = i; } console.log(ro);",
+        "let q = 0; for (let i = 0; i < 3; i++) { throw new Error('boom' + i); }",
+    ];
+    for src in cases {
+        assert_eq!(main_with(src, true), main_with(src, false), "{src}");
+    }
+}
+
+#[test]
 fn objects_from_one_literal_share_their_property_name_allocations() {
     let mut it = Interp::new();
     it.run("var a = { x: 1, y: 2, 3: 'n', 'q-r': 4 }, b = { x: 5, y: 6, 3: 'm', 'q-r': 7 }; var c = {}; c.dyn = 1; Object.defineProperty(c, 'z', { value: 1 });")
