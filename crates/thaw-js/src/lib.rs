@@ -9999,6 +9999,8 @@ mod using_cptn_tests;
 mod weak_tests;
 #[cfg(test)]
 mod websocket_tests;
+#[cfg(test)]
+mod yield_star_tests;
 
 #[cfg(test)]
 mod coroutine_teardown_tests;

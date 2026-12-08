@@ -642,7 +642,8 @@ impl Interp {
 
     /// `(iterator, next)` of a `Symbol.iterator` iterable; `None` if it has no iterator method.
     pub(crate) fn get_iterator(&mut self, iterable: &Value) -> R<Option<(Value, Value)>> {
-        if !matches!(iterable, Value::Object(_)) {
+        // GetMethod works on any value but undefined and null: a primitive's prototype may supply `Symbol.iterator`
+        if matches!(iterable, Value::Undefined | Value::Null | Value::Hole) {
             return Ok(None);
         }
         let symbol = self
