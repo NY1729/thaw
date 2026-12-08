@@ -257,19 +257,89 @@ fn num_of(it: &mut Interp, op: B, lv: &Value, rv: &Value) -> CR<f64> {
     }
 }
 
-fn nm_op<F>(op: B, l: Side, r: Side, fast: F) -> Nm
+/// An operand with a statically known shape, so a slot or literal read inlines into its parent node instead of
+/// returning a `Num2` through memory. `Side` is the general case (any shape, dispatched at run time).
+trait Opd: 'static {
+    fn eval(&self, it: &mut Interp, f: &mut Frame) -> CR<Num2>;
+}
+
+/// A frame slot.
+struct SlotO(u32);
+/// A Number literal.
+struct ConstO(f64);
+/// A number-valued child node.
+struct NmO(Nm);
+
+impl Opd for SlotO {
+    #[inline(always)]
+    fn eval(&self, _: &mut Interp, f: &mut Frame) -> CR<Num2> {
+        Ok(match &f.slots[self.0 as usize] {
+            Value::Number(x) => Num2::N(*x),
+            v => Num2::V(v.clone()),
+        })
+    }
+}
+
+impl Opd for ConstO {
+    #[inline(always)]
+    fn eval(&self, _: &mut Interp, _: &mut Frame) -> CR<Num2> {
+        Ok(Num2::N(self.0))
+    }
+}
+
+impl Opd for NmO {
+    #[inline(always)]
+    fn eval(&self, it: &mut Interp, f: &mut Frame) -> CR<Num2> {
+        Ok(Num2::N((self.0)(it, f)?))
+    }
+}
+
+impl Opd for Side {
+    #[inline(always)]
+    fn eval(&self, it: &mut Interp, f: &mut Frame) -> CR<Num2> {
+        self.eval_n(it, f)
+    }
+}
+
+fn nm_node<L: Opd, R: Opd, F>(op: B, l: L, r: R, fast: F) -> Nm
 where
     F: Fn(f64, f64) -> f64 + 'static,
 {
     Box::new(move |it: &mut Interp, f: &mut Frame| {
-        let lv = l.eval_n(it, f)?;
-        let rv = r.eval_n(it, f)?;
+        let lv = l.eval(it, f)?;
+        let rv = r.eval(it, f)?;
         if let (Num2::N(x), Num2::N(y)) = (&lv, &rv) {
             it.cstats.note_nm_fast();
             return Ok(fast(*x, *y));
         }
         num_of(it, op, &num2_val(lv), &num2_val(rv))
     })
+}
+
+/// Picks the node for the right operand's shape (the left one is already fixed).
+fn nm_right<L: Opd, F>(op: B, l: L, r: Side, fast: F) -> Nm
+where
+    F: Fn(f64, f64) -> f64 + 'static,
+{
+    match r {
+        Side::L(Leaf::Slot(k)) => nm_node(op, l, SlotO(k), fast),
+        Side::L(Leaf::Const(Value::Number(c))) => nm_node(op, l, ConstO(c), fast),
+        Side::N(n) => nm_node(op, l, NmO(n), fast),
+        r => nm_node(op, l, r, fast),
+    }
+}
+
+/// Specialises on the shapes of both operands: a slot, a Number literal or a number-valued child reads inline.
+// ponytail: 3 x 4 shape pairs per operator; other shapes (calls, elements, strings) use the run-time `Side` match.
+fn nm_op<F>(op: B, l: Side, r: Side, fast: F) -> Nm
+where
+    F: Fn(f64, f64) -> f64 + 'static,
+{
+    match l {
+        Side::L(Leaf::Slot(k)) => nm_right(op, SlotO(k), r, fast),
+        Side::N(n) => nm_right(op, NmO(n), r, fast),
+        l => nm_right(op, l, r, fast),
+    }
 }
 
 fn slow_nm(op: B, l: Side, r: Side) -> Nm {

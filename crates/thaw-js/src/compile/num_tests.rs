@@ -347,3 +347,38 @@ console.log(ord(1).join(), ord2(1).join());
         1,
     );
 }
+
+/// Operand shapes of the specialised bitwise nodes (slot, literal, number-valued child, anything else) against
+/// strings, BigInt, side effects and evaluation order.
+#[test]
+fn bitwise_operand_shapes_match_the_interpreter() {
+    same(
+        r#"
+function t(fn) { try { console.log(String(fn())); } catch (e) { console.log(e.name); } }
+function slotslot(a, b) { return (a ^ b) | 0; }
+function slotconst(a) { return (a & 255) | 0; }
+function constslot(a) { return (1 << a) | 0; }
+function child(a, b) { return ((a + b) | 0) ^ ((a - b) | 0); }
+function mixed(a, b) { return (a | 0) + (b | 0); }
+function elem(p, i) { return (p[i] ^ p[i + 1]) | 0; }
+function eff(a) { return (a += 1) | a; }
+function eff2(a) { return a ^ (a = 5); }
+function eff3(a) { return (a = 5) ^ a; }
+function ord(a) { var r = [a | (a = 3), a]; return r.join(); }
+t(function () { return slotslot(5, 3) + "," + slotslot("12", 7) + "," + slotslot(undefined, 1) + "," + slotslot(1.9, -1.9); });
+t(function () { return slotslot(1n, 2n); });
+t(function () { return slotslot(1n, 2); });
+t(function () { return slotconst(1n); });
+t(function () { return constslot(33) + "," + constslot("3") + "," + constslot(null); });
+t(function () { return child(7, 2) + "," + child("7", 2) + "," + child(2 ** 40, 1); });
+t(function () { return mixed("a", 1) + "," + mixed(1, 2); });
+t(function () { return elem([5, 6, 7], 1) + "," + elem([5, 6], 1) + "," + elem("ab", 0); });
+t(function () { return eff(4) + "," + eff2(4) + "," + eff3(4) + "," + ord(9); });
+t(function () { return slotslot({ valueOf() { return 6; } }, { valueOf() { return 3; } }); });
+t(function () { return slotslot(Symbol(), 1); });
+t(function () { return (2 ** 32 + 5) >>> 0; });
+for (var i = 0; i < 3; i++) { console.log(slotslot(i, 3), constslot(i), child(i, 1)); }
+"#,
+        1,
+    );
+}
