@@ -4335,6 +4335,69 @@ fn class_instances_keep_their_methods_across_typed_js_calls() {
 }
 
 #[test]
+fn delete_of_optional_fields_matches_node() {
+    // Node-verified (strict mode): delete makes an optional field absent for keys, `in`, hasOwnProperty, for-in,
+    // entries, values, JSON, spread, assign and Reflect.ownKeys; a later write puts it last; a repeated delete is
+    // true; a frozen or sealed object throws a TypeError and keeps the field.
+    let source = r#"
+class P { a: number = 1; b?: string = "x"; c: number = 3; }
+interface O { a: number; b?: number; c?: string }
+
+function show(label: string, o: any): void {
+  const spread = { ...o };
+  const assigned = Object.assign({}, o);
+  const seen: string[] = [];
+  for (const k in o) seen.push(k);
+  console.log(label, Object.keys(o).join(","), "|", seen.join(","), "|",
+    Object.entries(o).map((e: any) => e[0] + "=" + e[1]).join(","), "|", Object.values(o).join(","), "|",
+    JSON.stringify(o), "|", Object.keys(spread).join(","), "|", Object.keys(assigned).join(","), "|",
+    Reflect.ownKeys(o).join(","));
+}
+
+function main(): void {
+  const p = new P();
+  const r = delete p.b;
+  console.log(r, Object.keys(p).join(","), "b" in p, p.hasOwnProperty("b"), JSON.stringify(p), p.b);
+  show("class-deleted", p);
+  const p2 = new P();
+  delete p2.b;
+  p2.b = "y";
+  console.log(Object.keys(p2).join(","), "b" in p2, p2.hasOwnProperty("b"), JSON.stringify(p2));
+  show("class-readded", p2);
+
+  const lit: O = { a: 1, b: 2, c: "z" };
+  console.log(delete lit.b, Object.keys(lit).join(","), "b" in lit, JSON.stringify(lit));
+  show("lit-deleted", lit);
+  lit.b = 5;
+  show("lit-readded", lit);
+
+  const missing = new P();
+  delete missing.b;
+  console.log(delete missing.b, Object.keys(missing).join(","));
+
+  const frozen = Object.freeze(new P());
+  try { console.log(delete frozen.b); } catch (e) { console.log(e instanceof TypeError, Object.keys(frozen).join(",")); }
+  const sealed = Object.seal(new P());
+  try { console.log(delete sealed.b); } catch (e) { console.log(e instanceof TypeError, Object.keys(sealed).join(",")); }
+}
+    "#;
+    assert_eq!(
+        compile_and_run(source, "delete_optional_fields"),
+        r#"true a,c false false {"a":1,"c":3} undefined
+class-deleted a,c | a,c | a=1,c=3 | 1,3 | {"a":1,"c":3} | a,c | a,c | a,c
+a,c,b true true {"a":1,"c":3,"b":"y"}
+class-readded a,c,b | a,c,b | a=1,c=3,b=y | 1,3,y | {"a":1,"c":3,"b":"y"} | a,c,b | a,c,b | a,c,b
+true a,c false {"a":1,"c":"z"}
+lit-deleted a,c | a,c | a=1,c=z | 1,z | {"a":1,"c":"z"} | a,c | a,c | a,c
+lit-readded a,c,b | a,c,b | a=1,c=z,b=5 | 1,z,5 | {"a":1,"c":"z","b":5} | a,c,b | a,c,b | a,c,b
+true a,c
+true a,b,c
+true a,b,c
+"#
+    );
+}
+
+#[test]
 fn class_instance_own_key_order_matches_node() {
     // Node-verified: plain, numeric, numeric-string, inherited, abstract-override and accessor classes,
     // fields added later and written after construction (the static-order shortcut must not change any of it).

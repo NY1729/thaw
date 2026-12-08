@@ -2491,6 +2491,8 @@ impl<'ctx> HirCompiler<'ctx> {
             "thaw_object_hide_marker",
             "thaw_object_reveal_marker",
             "thaw_object_marker_hidden",
+            "thaw_object_delete_field",
+            "thaw_object_field_deleted",
         ] {
             self.module.add_function(
                 name,
@@ -2500,6 +2502,11 @@ impl<'ctx> HirCompiler<'ctx> {
                 Some(Linkage::External),
             );
         }
+        self.module.add_function(
+            "thaw_object_field_restore",
+            self.context.void_type().fn_type(&[i8_ptr.into(), i8_ptr.into()], false),
+            Some(Linkage::External),
+        );
         self.module.add_function(
             "thaw_object_order_begin",
             self.context.bool_type().fn_type(&[i8_ptr.into()], false),

@@ -948,6 +948,17 @@ impl<'ctx> HirCompiler<'ctx> {
                     .build_unconditional_branch(done)
                     .map_err(|error| error.to_string())?;
                 self.builder.position_at_end(done);
+                // Writing an optional field that `delete` made absent makes it present again, last in key order.
+                // Only optional fields pay for this (a load-and-return until something was deleted).
+                if matches!(field_type, HirType::Optional(_)) {
+                    let key = self.intern_string(field, "optional_field_restore_name")
+                        .map_err(|error| error.to_string())?;
+                    self.builder.build_call(
+                        self.module.get_function("thaw_object_field_restore").unwrap(),
+                        &[object.into(), key.as_pointer_value().into()],
+                        "optional_field_restore",
+                    ).map_err(|error| error.to_string())?;
+                }
                 self.revoke_fresh_owned_json_result(val)?;
                 Ok(val)
             }

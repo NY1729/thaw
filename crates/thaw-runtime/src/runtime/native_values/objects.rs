@@ -41,6 +41,88 @@ struct ObjectClassMetadata {
     // A copied object's physical slots can precede their actual creation.
     #[allow(clippy::box_collection)]
     own_key_order: Option<Box<Vec<String>>>,
+    /// Optional fields deleted and then written again, in re-add order: they rank after every other key.
+    readded: Vec<String>,
+}
+
+thread_local! {
+    /// Set once any optional field is deleted; until then the per-field visibility queries return at once.
+    static ANY_FIELD_DELETED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `delete object.field` of an optional field of a fixed-layout object: the field becomes absent (hidden from every
+/// key query, `in` and `hasOwnProperty`) until it is written again. Returns false (nothing changes) when the object
+/// is sealed or frozen, so the caller reports the failed delete.
+///
+/// # Safety
+/// `key` must point to a live native string; `object` is only an identity.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_object_delete_field(object: *const u8, key: *const c_char) -> bool {
+    if object.is_null() || key.is_null() {
+        return false;
+    }
+    let Ok(key) = thaw_arena::NativeStr::from_ptr(key).to_str() else {
+        return false;
+    };
+    if thaw_object_state(object, 1) {
+        return false;
+    }
+    thaw_arena::register_metadata_reset_hook(prune_object_states);
+    ANY_FIELD_DELETED.set(true);
+    OBJECT_CLASS_IDENTITIES.with(|stored| {
+        let mut stored = stored.borrow_mut();
+        let metadata = stored.entry(object as usize).or_default();
+        metadata.hidden_markers.insert(intern(key));
+        metadata.readded.retain(|name| name != key);
+        if let Some(order) = metadata.own_key_order.as_mut() {
+            order.retain(|name| name != key);
+        }
+    });
+    true
+}
+
+/// Whether `key` of `object` was deleted (and not written since).
+///
+/// # Safety
+/// `key` must point to a live native string; `object` is only an identity.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_object_field_deleted(object: *const u8, key: *const c_char) -> bool {
+    if !ANY_FIELD_DELETED.get() || object.is_null() || key.is_null() {
+        return false;
+    }
+    let Ok(key) = thaw_arena::NativeStr::from_ptr(key).to_str() else {
+        return false;
+    };
+    OBJECT_CLASS_IDENTITIES.with(|stored| {
+        stored
+            .borrow()
+            .get(&(object as usize))
+            .is_some_and(|metadata| metadata.hidden_markers.contains(key))
+    })
+}
+
+/// A write to an optional field: a deleted field becomes present again and ranks after every other key.
+///
+/// # Safety
+/// `key` must point to a live native string; `object` is only an identity.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_object_field_restore(object: *const u8, key: *const c_char) {
+    if !ANY_FIELD_DELETED.get() || object.is_null() || key.is_null() {
+        return;
+    }
+    let Ok(key) = thaw_arena::NativeStr::from_ptr(key).to_str() else {
+        return;
+    };
+    OBJECT_CLASS_IDENTITIES.with(|stored| {
+        if let Some(metadata) = stored.borrow_mut().get_mut(&(object as usize)) {
+            if metadata.hidden_markers.remove(key) {
+                metadata.readded.push(key.to_owned());
+                if let Some(order) = metadata.own_key_order.as_mut() {
+                    order.push(key.to_owned());
+                }
+            }
+        }
+    });
 }
 
 /// Hidden compiler marker names of one object. Every instance of a class holds the same one-marker
@@ -670,7 +752,11 @@ fn thaw_object_order_rank_for_key(owner: *const u8, key: &str, static_rank: i64)
     let index = key.parse::<u32>().ok()
         .filter(|&index| index != u32::MAX && index.to_string() == key);
     let string_rank = OBJECT_CLASS_IDENTITIES.with(|stored| {
-        stored.borrow().get(&(owner as usize))
+        let stored = stored.borrow();
+        if let Some(at) = stored.get(&(owner as usize)).and_then(|m| m.readded.iter().position(|name| name == key)) {
+            return (1_i64 << 30) + at as i64;
+        }
+        stored.get(&(owner as usize))
             .and_then(|metadata| metadata.own_key_order.as_ref())
             .map_or(static_rank, |order| order.iter().position(|name| name == key)
                 .map_or(i64::MAX, |index| i64::try_from(index).unwrap_or(i64::MAX)))
