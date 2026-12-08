@@ -6372,9 +6372,10 @@ impl Interp {
             super_prop: self.lookup(scope, "%home").is_some(),
             class_field,
             super_call: eval_super_call(scope),
-            private_names: true,
         };
-        let mut module = match thaw_parser::parse_javascript_eval(src, cx) {
+        // the text may name only the private names of the classes around the call
+        let privates = eval_private_names(scope);
+        let mut module = match thaw_parser::parse_javascript_eval_in_class(src, cx, &privates) {
             Ok(m) => m,
             Err(msg) => return self.throw_error("SyntaxError", &msg),
         };
@@ -9555,6 +9556,25 @@ fn eval_super_call(scope: &Scope) -> bool {
     false
 }
 
+/// The private names (source form) the classes around `scope` declare: every class scope binds `%pk:<name>` (or
+/// `%pn:<name>` for an `accessor`) per private name.
+fn eval_private_names(scope: &Scope) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut cur = Some(scope);
+    while let Some(s) = cur {
+        for (key, _) in s.vars.borrow().list.iter() {
+            if let Some(n) = key
+                .strip_prefix("%pk:")
+                .or_else(|| key.strip_prefix("%pn:"))
+            {
+                names.push(private_names::source_name(n).to_string());
+            }
+        }
+        cur = s.parent.as_deref();
+    }
+    names
+}
+
 fn eval_frame_flags(scope: &Scope) -> (bool, bool) {
     let mut cur = Some(scope);
     while let Some(s) = cur {
@@ -9845,6 +9865,8 @@ mod dynamic_helper_contract_tests;
 mod errors_stack_tests;
 #[cfg(test)]
 mod esm_private_tests;
+#[cfg(test)]
+mod eval_private_names_tests;
 #[cfg(test)]
 mod eval_scoping_tests;
 #[cfg(test)]
