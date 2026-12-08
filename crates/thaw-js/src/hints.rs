@@ -36,6 +36,9 @@ pub(crate) struct HintSlot {
     name: RefCell<Option<Rc<str>>>,
     /// Address of the identifier text this hint was recorded for: the same text address needs no string compare.
     sym_ptr: Cell<usize>,
+    /// `name_bit` of the text at `sym_ptr` (valid whenever `sym_ptr` is non-zero): a read of that same text needs
+    /// no per-byte hash.
+    rec_bit: Cell<u64>,
 }
 
 impl HintSlot {
@@ -45,6 +48,17 @@ impl HintSlot {
             bit,
             name: RefCell::new(None),
             sym_ptr: Cell::new(0),
+            rec_bit: Cell::new(0),
+        }
+    }
+
+    /// `name_bit(sym)`, from the recorded value when `sym` is the text the hint was recorded for.
+    #[inline]
+    fn bit_of(&self, sym: &str) -> u64 {
+        if self.sym_ptr.get() == sym.as_ptr() as usize {
+            self.rec_bit.get()
+        } else {
+            name_bit(sym)
         }
     }
 
@@ -208,7 +222,7 @@ impl Interp {
         let idx = (packed & HINT_IDX_MASK) as usize;
         // The slot may have been annotated for another identifier (a closure from another realm's table
         // keeps its ids), so the bit and the recorded name come from `sym`, not from the slot.
-        let bit = name_bit(sym);
+        let bit = slot.bit_of(sym);
         let mut cur: &Scope = scope;
         for _ in 0..hops {
             // an intermediate scope that may hold `name` decides the lookup, not the hint
@@ -290,6 +304,7 @@ impl Interp {
         }
         slot.packed.set(new);
         slot.sym_ptr.set(if **key == *sym {
+            slot.rec_bit.set(name_bit(sym));
             sym.as_ptr() as usize
         } else {
             0
