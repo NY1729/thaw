@@ -695,6 +695,48 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// `receiver.push(a, b, ..)` on a plain Json array (the array branch of `lower_json_array_method`): every
+    /// argument is evaluated first, in order, then pushed onto the live array, and the result is the new length.
+    /// A spread argument or no argument keeps the copy-and-write-back lowering. `None` for those and other methods.
+    fn lower_json_array_push_in_place(
+        &mut self,
+        name: &str,
+        call: &CallExpr,
+        receiver_name: &str,
+    ) -> Result<Option<HirExpr>, String> {
+        if name != "push" || call.args.is_empty() || call.args.iter().any(|argument| argument.spread.is_some()) {
+            return Ok(None);
+        }
+        let (arguments, spread_bindings) =
+            self.lower_native_spread_array_values_for(&call.args, "Array.push", Some(&HirType::Json))?;
+        // no spread argument here, so these are only the evaluation bindings of the argument expressions
+        let mut bindings = spread_bindings;
+        let mut chain: Option<HirExpr> = None;
+        for (position, value) in arguments.into_iter().enumerate() {
+            let value = self.coerce_array_insert_value(value, &HirType::Json)?;
+            let value = self.coerce_to_declared(&HirType::Json, value)?;
+            let value_type = self.infer_expr_type(&value)?;
+            let id = self.next_binding;
+            self.next_binding += 1;
+            let value_name = format!("__thaw_json_push_value_{position}_{id}");
+            self.scope.insert(value_name.clone(), value_type.clone());
+            bindings.push((value_name.clone(), value_type, value));
+            let push = HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_json_array_push".into())),
+                vec![HirExpr::Var(receiver_name.to_string()), HirExpr::Var(value_name)],
+            );
+            chain = Some(match chain {
+                None => push,
+                Some(previous) => HirExpr::EvalThen(Box::new(previous), Box::new(push)),
+            });
+        }
+        let Some(chain) = chain else {
+            return Ok(None);
+        };
+        let result = self.coerce_to_declared(&HirType::Json, chain)?;
+        Ok(Some(self.wrap_call_argument_bindings(result, &bindings)?))
+    }
+
     /// An `Array.prototype` method on an `any` (Json) receiver: when the value
     /// is an array at run time, decode it to a native `Array<Json>` copy, run
     /// the ordinary native method on the copy, and write a mutated copy back
@@ -821,7 +863,11 @@ impl<'a> FnLowerer<'a> {
                 ),
             ));
         }
-        let array_branch = self.wrap_call_argument_bindings(tail, &bindings)?;
+        // `push` on a plain Json array appends in place (no decode to a native copy and write-back per call)
+        let array_branch = match self.lower_json_array_push_in_place(name, call, &receiver_name)? {
+            Some(in_place) => in_place,
+            None => self.wrap_call_argument_bindings(tail, &bindings)?,
+        };
         // Names that are also string/Map/Set methods keep their existing
         // lowering for a non-array value; the rest use a live dynamic call.
         // A Map/Set `forEach` callback is lowered for Json parameters, so an
