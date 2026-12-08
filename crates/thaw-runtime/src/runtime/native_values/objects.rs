@@ -135,12 +135,12 @@ impl MarkerSet {
         self.0.as_ref().is_some_and(|known| known.iter().any(|known| &**known == marker))
     }
     /// `insert` when the caller already holds the shared one-marker set of `marker`.
-    fn insert_shared(&mut self, marker: std::rc::Rc<str>, single: std::rc::Rc<Vec<std::rc::Rc<str>>>) {
-        if self.contains(&marker) {
+    fn insert_shared(&mut self, marker: &std::rc::Rc<str>, single: std::rc::Rc<Vec<std::rc::Rc<str>>>) {
+        if self.contains(marker) {
             return;
         }
         match &mut self.0 {
-            Some(known) => std::rc::Rc::make_mut(known).push(marker),
+            Some(known) => std::rc::Rc::make_mut(known).push(marker.clone()),
             None => self.0 = Some(single),
         }
     }
@@ -340,7 +340,7 @@ pub unsafe extern "C" fn thaw_object_set_class_identity(
         let mut stored = stored.borrow_mut();
         let metadata = stored.entry(object as usize).or_default();
         metadata.ancestry = Some(parts.ancestry);
-        metadata.hidden_markers.insert_shared(parts.marker.clone(), parts.single);
+        metadata.hidden_markers.insert_shared(&parts.marker, parts.single);
         if let Some(order) = metadata.own_key_order.as_mut() {
             order.retain(|name| **name != *parts.marker);
         }
@@ -428,15 +428,15 @@ pub unsafe extern "C" fn thaw_object_has_class_identity(
     if object.is_null() || expected.is_null() {
         return false;
     }
-    let Ok(expected) = CStr::from_ptr(expected).to_str() else {
-        return false;
-    };
+    // Compared as bytes: a class name that is not UTF-8 cannot equal any (UTF-8) ancestry entry, and this runs on
+    // every method call of a class instance, so skip the UTF-8 validation and the char-wise split.
+    let expected = CStr::from_ptr(expected).to_bytes();
     OBJECT_CLASS_IDENTITIES.with(|stored| {
         stored
             .borrow()
             .get(&(object as usize))
             .and_then(|metadata| metadata.ancestry.as_deref())
-            .is_some_and(|identities| identities.split('\u{1f}').any(|name| name == expected))
+            .is_some_and(|identities| identities.as_bytes().split(|byte| *byte == 0x1f).any(|name| name == expected))
     })
 }
 
