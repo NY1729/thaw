@@ -273,6 +273,21 @@ pub(crate) unsafe fn header_entries_of(value: *const Value) -> Vec<(String, Vec<
     }
 }
 
+/// A real Error (non-enumerable `message`, `err.code`) as Json: an error frame string, as a thrown error crosses.
+/// Also returns the frame's address: the Error lives only while that arena allocation does, so a caller that hands
+/// the value out on a later turn must root it.
+pub(crate) fn coded_error_json(kind: &str, code: &str, message: &str) -> (*mut Value, usize) {
+    let frame = crate::coded_error::coded_error_frame(kind, code, message);
+    if frame.is_null() {
+        return (leak(napi_undefined_value()), 0);
+    }
+    // The text copy that carries the Error's identity (props and `===`), as `error_ref` reads it back.
+    let text = unsafe { std::ffi::CStr::from_ptr(super::thaw_error_json_text(frame)) }
+        .to_string_lossy()
+        .into_owned();
+    (leak(Value::String(text)), frame as usize)
+}
+
 /// A plain object of boolean and string fields, as Json.
 pub(crate) fn receiver_json(flags: &[(&str, bool)], texts: &[(&str, &str)]) -> *mut Value {
     let mut fields: Vec<(String, Value)> = Vec::new();

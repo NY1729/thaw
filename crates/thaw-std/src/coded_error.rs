@@ -12,20 +12,28 @@ unsafe extern "C" {
     fn thaw_runtime_set_pending_exception(text: *const c_char);
 }
 
-/// Raises `new <kind>(message)` with `err.code = code` in the calling compiled code.
-pub(crate) fn throw_coded_error(kind: &str, code: &str, message: &str) {
+/// A framed `new <kind>(message)` with `err.code = code`, or null.
+pub(crate) fn coded_error_frame(kind: &str, code: &str, message: &str) -> *const c_char {
     let (Ok(kind), Ok(message)) = (CString::new(kind), CString::new(message.replace('\0', "")))
     else {
-        return;
+        return std::ptr::null();
     };
     let json = format!("\"{code}\"");
     let (Ok(key), Ok(json)) = (CString::new("code"), CString::new(json)) else {
-        return;
+        return std::ptr::null();
     };
     unsafe {
         let frame = thaw_error_frame(kind.as_ptr(), message.as_ptr());
         thaw_error_set_prop(frame, key.as_ptr(), json.as_ptr());
-        thaw_runtime_set_pending_exception(frame);
+        frame
+    }
+}
+
+/// Raises `new <kind>(message)` with `err.code = code` in the calling compiled code.
+pub(crate) fn throw_coded_error(kind: &str, code: &str, message: &str) {
+    let frame = coded_error_frame(kind, code, message);
+    if !frame.is_null() {
+        unsafe { thaw_runtime_set_pending_exception(frame) };
     }
 }
 

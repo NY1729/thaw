@@ -3450,7 +3450,8 @@ impl<'a> FnLowerer<'a> {
                             if matches!(
                                 call.args.first().map(|arg| arg.expr.as_ref()),
                                 Some(Expr::Lit(Lit::Str(event))) if event.value == *"error"
-                            ) =>
+                            ) && matches!(&object_ty, HirType::Object(fields)
+                                if fields.iter().any(|(name, _)| name == "__thaw_onError")) =>
                         {
                             "__thaw_onError"
                         }
