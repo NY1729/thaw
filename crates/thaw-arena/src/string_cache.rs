@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 const SLOTS: usize = 1024;
 /// Only strings at least this long are worth decoding and keeping a UTF-16 copy of.
 const MIN_UTF16_BYTES: usize = 64;
+/// Strings shorter than this are not cached at all (scanning them costs about as much as the lookup).
+const MIN_NOTED_BYTES: usize = 64;
 
 #[derive(Clone, Default)]
 struct Slot {
@@ -98,7 +100,16 @@ pub(crate) fn note(pointer: *const c_char, length: usize) {
         if table.is_empty() {
             table.resize(SLOTS, Slot::default());
         }
-        table[index(pointer as usize)] = Slot {
+        let slot = &mut table[index(pointer as usize)];
+        if length < MIN_NOTED_BYTES {
+            // a short string is cheap to scan: do not let a stream of them (the pieces of a `slice` loop) evict the
+            // long strings the cache is for; an older entry for this very address would be stale, drop it
+            if slot.pointer == pointer as usize {
+                *slot = Slot::default();
+            }
+            return;
+        }
+        *slot = Slot {
             pointer: pointer as usize,
             length,
             ascii: None,

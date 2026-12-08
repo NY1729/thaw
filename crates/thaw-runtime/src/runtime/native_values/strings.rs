@@ -71,6 +71,20 @@ unsafe fn wtf8_case_map(value: *const c_char, upper: bool, language: &icu_locale
 /// # Safety
 /// `value` must be non-null and reference a valid NUL-terminated WTF-8 string.
 unsafe fn utf16_range_string(value: *const c_char, range: impl Fn(usize) -> (usize, usize)) -> *const c_char {
+    // a string the cache knows (`thaw_arena::cached_string`): the cost is the size of the result, not of the string
+    match unsafe { thaw_arena::cached_string(value) } {
+        Some(thaw_arena::Cached::Ascii(length)) => {
+            let bytes = unsafe { std::slice::from_raw_parts(value.cast::<u8>(), length) };
+            let (start, end) = range(length);
+            return arena_wtf8(&bytes[start..end]).map_or(std::ptr::null(), |value| value.cast());
+        }
+        Some(thaw_arena::Cached::Utf16(units)) => {
+            let (start, end) = range(units.len());
+            return arena_wtf8(&wtf8_encode_utf16(&units[start..end]))
+                .map_or(std::ptr::null(), |value| value.cast());
+        }
+        None => {}
+    }
     let bytes = unsafe { wtf8_bytes(value) };
     if bytes.is_ascii() {
         let (start, end) = range(bytes.len());
@@ -715,16 +729,54 @@ fn clamped_string_position(position: f64, length: usize) -> usize {
     }
 }
 
+/// The UTF-16 code unit at `index` of `value`, in O(1) for a string the cache knows (and for an ASCII one without
+/// decoding anything); other strings are decoded for the call.
+///
+/// # Safety
+/// `value` must be non-null and reference a valid NUL-terminated WTF-8 string.
+unsafe fn unit_at(value: *const c_char, index: usize) -> Option<u16> {
+    match unsafe { thaw_arena::cached_string(value) } {
+        Some(thaw_arena::Cached::Ascii(length)) => {
+            (index < length).then(|| u16::from(unsafe { value.cast::<u8>().add(index).read() }))
+        }
+        Some(thaw_arena::Cached::Utf16(units)) => units.get(index).copied(),
+        None => wtf8_decode_utf16(unsafe { wtf8_bytes(value) }).get(index).copied(),
+    }
+}
+
+/// The UTF-16 units of a string: shared with the string cache, or decoded for this call.
+enum Units {
+    Shared(std::rc::Rc<[u16]>),
+    Owned(Vec<u16>),
+}
+
+impl std::ops::Deref for Units {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        match self {
+            Units::Shared(units) => units,
+            Units::Owned(units) => units,
+        }
+    }
+}
+
+/// # Safety
+/// `value` must be non-null and reference a valid NUL-terminated WTF-8 string.
+unsafe fn units_of(value: *const c_char) -> Units {
+    match unsafe { thaw_arena::cached_string(value) } {
+        Some(thaw_arena::Cached::Utf16(units)) => Units::Shared(units),
+        _ => Units::Owned(wtf8_decode_utf16(unsafe { wtf8_bytes(value) })),
+    }
+}
+
 unsafe fn utf16_strings(
     value: *const c_char,
     search: *const c_char,
-) -> Option<(Vec<u16>, Vec<u16>)> {
+) -> Option<(Units, Units)> {
     if value.is_null() || search.is_null() {
         return None;
     }
-    let value = wtf8_decode_utf16(unsafe { wtf8_bytes(value) });
-    let search = wtf8_decode_utf16(unsafe { wtf8_bytes(search) });
-    Some((value, search))
+    Some((unsafe { units_of(value) }, unsafe { units_of(search) }))
 }
 
 #[no_mangle]
@@ -738,9 +790,16 @@ pub unsafe extern "C" fn thaw_string_index_of(
     search: *const c_char,
     position: f64,
 ) -> f64 {
+    if let Some((value, search)) = unsafe { ascii_pair(value, search) } {
+        return index_of_units(value, search, position);
+    }
     let Some((value, search)) = (unsafe { utf16_strings(value, search) }) else {
         return -1.0;
     };
+    index_of_units(&value, &search, position)
+}
+
+fn index_of_units<T: PartialEq>(value: &[T], search: &[T], position: f64) -> f64 {
     let start = clamped_string_position(position, value.len());
     if search.is_empty() {
         return start as f64;
@@ -749,6 +808,52 @@ pub unsafe extern "C" fn thaw_string_index_of(
         .windows(search.len())
         .position(|window| window == search)
         .map_or(-1.0, |index| (start + index) as f64)
+}
+
+fn last_index_of_units<T: PartialEq>(value: &[T], search: &[T], position: f64) -> f64 {
+    let position = clamped_string_position(if position.is_nan() { f64::INFINITY } else { position }, value.len());
+    if search.is_empty() {
+        return position as f64;
+    }
+    if search.len() > value.len() {
+        return -1.0;
+    }
+    let start = position.min(value.len() - search.len());
+    (0..=start)
+        .rev()
+        .find(|&index| value.get(index..index + search.len()) == Some(search))
+        .map_or(-1.0, |index| index as f64)
+}
+
+fn starts_with_units<T: PartialEq>(value: &[T], search: &[T], position: f64) -> u8 {
+    let start = clamped_string_position(position, value.len());
+    (value.get(start..start.saturating_add(search.len())) == Some(search)).into()
+}
+
+fn ends_with_units<T: PartialEq>(value: &[T], search: &[T], end_position: f64) -> u8 {
+    let end = clamped_string_position(end_position, value.len());
+    if search.len() > end {
+        return 0;
+    }
+    (value.get(end - search.len()..end) == Some(search)).into()
+}
+
+/// `value` and `search` as byte slices when `value` is a pure-ASCII string the cache knows and `search` is ASCII
+/// too: the UTF-16 units are the bytes, so a position-based search needs neither a decode nor a scan of `value`.
+///
+/// # Safety
+/// Both pointers must be null or reference valid NUL-terminated strings.
+unsafe fn ascii_pair<'a>(value: *const c_char, search: *const c_char) -> Option<(&'a [u8], &'a [u8])> {
+    if value.is_null() || search.is_null() {
+        return None;
+    }
+    let Some(thaw_arena::Cached::Ascii(length)) = (unsafe { thaw_arena::cached_string(value) }) else {
+        return None;
+    };
+    let search = unsafe { wtf8_bytes(search) };
+    search
+        .is_ascii()
+        .then(|| (unsafe { std::slice::from_raw_parts(value.cast::<u8>(), length) }, search))
 }
 
 #[no_mangle]
@@ -761,21 +866,13 @@ pub unsafe extern "C" fn thaw_string_last_index_of(
     search: *const c_char,
     position: f64,
 ) -> f64 {
+    if let Some((value, search)) = unsafe { ascii_pair(value, search) } {
+        return last_index_of_units(value, search, position);
+    }
     let Some((value, search)) = (unsafe { utf16_strings(value, search) }) else {
         return -1.0;
     };
-    let position = clamped_string_position(if position.is_nan() { f64::INFINITY } else { position }, value.len());
-    if search.is_empty() {
-        return position as f64;
-    }
-    if search.len() > value.len() {
-        return -1.0;
-    }
-    let start = position.min(value.len() - search.len());
-    (0..=start)
-        .rev()
-        .find(|&index| value.get(index..index + search.len()) == Some(search.as_slice()))
-        .map_or(-1.0, |index| index as f64)
+    last_index_of_units(&value, &search, position)
 }
 
 #[no_mangle]
@@ -799,11 +896,13 @@ pub unsafe extern "C" fn thaw_string_starts_with(
     search: *const c_char,
     position: f64,
 ) -> u8 {
+    if let Some((value, search)) = unsafe { ascii_pair(value, search) } {
+        return starts_with_units(value, search, position);
+    }
     let Some((value, search)) = (unsafe { utf16_strings(value, search) }) else {
         return 0;
     };
-    let start = clamped_string_position(position, value.len());
-    (value.get(start..start.saturating_add(search.len())) == Some(search.as_slice())).into()
+    starts_with_units(&value, &search, position)
 }
 
 #[no_mangle]
@@ -815,14 +914,13 @@ pub unsafe extern "C" fn thaw_string_ends_with(
     search: *const c_char,
     end_position: f64,
 ) -> u8 {
+    if let Some((value, search)) = unsafe { ascii_pair(value, search) } {
+        return ends_with_units(value, search, end_position);
+    }
     let Some((value, search)) = (unsafe { utf16_strings(value, search) }) else {
         return 0;
     };
-    let end = clamped_string_position(end_position, value.len());
-    if search.len() > end {
-        return 0;
-    }
-    (value.get(end - search.len()..end) == Some(search.as_slice())).into()
+    ends_with_units(&value, &search, end_position)
 }
 
 #[no_mangle]
@@ -1093,8 +1191,7 @@ pub unsafe extern "C" fn thaw_string_at(value: *const c_char, index: f64) -> *co
     if value.is_null() || index < 0.0 {
         return std::ptr::null();
     }
-    let units = wtf8_decode_utf16(unsafe { wtf8_bytes(value) });
-    let Some(&unit) = units.get(index as usize) else {
+    let Some(unit) = (unsafe { unit_at(value, index as usize) }) else {
         return std::ptr::null();
     };
     // WTF-8-encode the single unit so a lone surrogate is preserved.
@@ -1117,13 +1214,12 @@ pub unsafe extern "C" fn thaw_string_code_point_at(value: *const c_char, index: 
     if value.is_null() || !index.is_finite() || index < 0.0 || index > usize::MAX as f64 {
         return -1.0;
     }
-    let units = wtf8_decode_utf16(unsafe { wtf8_bytes(value) });
     let index = index as usize;
-    let Some(&unit) = units.get(index) else {
+    let Some(unit) = (unsafe { unit_at(value, index) }) else {
         return -1.0;
     };
     if (0xD800..=0xDBFF).contains(&unit) {
-        if let Some(&low) = units.get(index + 1) {
+        if let Some(low) = unsafe { unit_at(value, index + 1) } {
             if (0xDC00..=0xDFFF).contains(&low) {
                 let code_point =
                     (unit as u32 - 0xD800) * 0x400 + (low as u32 - 0xDC00) + 0x10000;
@@ -1498,6 +1594,68 @@ mod string_cache_tests {
         // a non-arena string is never cached: same answers, ordinary path
         let owned = CString::new("plain owned string").unwrap();
         check(owned.as_ptr(), "plain owned string");
+    }
+
+    /// The position-based operations on cached strings (the oracle checks every cache hit) agree with a UTF-16 model.
+    #[test]
+    fn cached_index_operations_match_the_model() {
+        thaw_arena::set_string_cache_oracle(true);
+        let long_ascii = "the quick brown fox jumps over the lazy dog; ".repeat(6);
+        let long_wide = "h\u{e9}llo w\u{f6}rld \u{1F600} fin; ".repeat(6);
+        for text in [long_ascii.as_str(), long_wide.as_str(), "short", "sh\u{e9}rt"] {
+            let value = thaw_arena::arena_string(text.as_bytes());
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let text_of = |pointer: *const c_char| -> Vec<u16> {
+                if pointer.is_null() {
+                    return vec![0xDEAD];
+                }
+                wtf8_decode_utf16(unsafe { wtf8_bytes(pointer) })
+            };
+            let searches = ["o", "fox", "w\u{f6}r", "", "zzz", "; ", "\u{1F600}"];
+            let positions = [-1.0, 0.0, 1.0, 5.0, 17.0, units.len() as f64 - 1.0, units.len() as f64, 1e9];
+            for &position in &positions {
+                for search in searches {
+                    let s = thaw_arena::arena_string(search.as_bytes());
+                    let needle: Vec<u16> = search.encode_utf16().collect();
+                    unsafe {
+                        assert_eq!(
+                            thaw_string_index_of(value, s, position),
+                            index_of_units(&units, &needle, position),
+                            "{text:?}.indexOf({search:?}, {position})"
+                        );
+                        assert_eq!(
+                            thaw_string_last_index_of(value, s, position),
+                            last_index_of_units(&units, &needle, position)
+                        );
+                        assert_eq!(thaw_string_starts_with(value, s, position), starts_with_units(&units, &needle, position));
+                        assert_eq!(thaw_string_ends_with(value, s, position), ends_with_units(&units, &needle, position));
+                    }
+                }
+                for end in positions {
+                    let clamp = |p: f64| -> usize {
+                        if p.is_nan() { 0 } else { p.trunc().clamp(0.0, units.len() as f64) as usize }
+                    };
+                    let (a, b) = (clamp(position), clamp(end));
+                    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                    assert_eq!(text_of(unsafe { thaw_string_substring(value, position, end) }), units[a..b].to_vec());
+                }
+                let at = unsafe { thaw_string_at(value, position) };
+                let want = if position >= 0.0 { units.get(position as usize).copied() } else { None };
+                match want {
+                    Some(unit) => assert_eq!(text_of(at), vec![unit]),
+                    None => assert!(at.is_null()),
+                }
+                let cp = unsafe { thaw_string_code_point_at(value, position) };
+                let want_cp = if position >= 0.0 {
+                    char::decode_utf16(units.iter().skip(position as usize).copied())
+                        .next()
+                        .map(|c| c.map_or(units[position as usize] as f64, |c| c as u32 as f64))
+                } else {
+                    None
+                };
+                assert_eq!(cp, want_cp.unwrap_or(-1.0), "{text:?}.codePointAt({position})");
+            }
+        }
     }
 }
 
