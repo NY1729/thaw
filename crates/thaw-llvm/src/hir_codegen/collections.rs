@@ -825,11 +825,6 @@ impl<'ctx> HirCompiler<'ctx> {
         if !names.iter().any(|name| name.starts_with("__thaw_class_identity_\u{1e}")) {
             return Ok(());
         }
-        self.builder.build_call(
-            self.module.get_function("thaw_object_order_begin").unwrap(),
-            &[object.into()],
-            "object_order_begin",
-        ).map_err(|error| error.to_string())?;
         let mut indices = names.iter().enumerate()
             .filter_map(|(index, name)| (!is_hidden_accessor_field(name))
                 .then_some((index, object_array_index_key(name))))
@@ -841,6 +836,14 @@ impl<'ctx> HirCompiler<'ctx> {
             &named,
             indices.into_iter().map(|(index, _)| index).collect(),
         );
+        if initial_order_is_static(names, &indices) {
+            return Ok(());
+        }
+        self.builder.build_call(
+            self.module.get_function("thaw_object_order_begin").unwrap(),
+            &[object.into()],
+            "object_order_begin",
+        ).map_err(|error| error.to_string())?;
         for index in indices {
             let key = self.compile_expr(&HirExpr::Lit(HirLit::Str(names[index].clone())))?
                 .into_pointer_value();

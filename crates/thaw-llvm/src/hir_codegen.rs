@@ -291,6 +291,22 @@ fn object_array_index_key(name: &str) -> Option<u32> {
     (index != u32::MAX && index.to_string() == name).then_some(index)
 }
 
+/// Whether seeding a fresh marker object's own-key order would only restate the static order, so the
+/// `order_begin`/`order_seed` calls (a side-table entry, a `Box<Vec<String>>` and a `String` per key, per
+/// object) can be left out. The runtime then ranks keys by physical field position, which is the seeded
+/// order exactly when `seeded` (the field indices in the order the seeds would run) is the identity over
+/// the non-accessor fields, and no field name is an array index (those rank by value, not position).
+/// Any doubt keeps the seeding.
+fn initial_order_is_static(names: &[String], seeded: &[usize]) -> bool {
+    names
+        .iter()
+        .all(|name| object_array_index_key(name).is_none())
+        && seeded
+            .iter()
+            .copied()
+            .eq((0..names.len()).filter(|&i| !is_hidden_accessor_field(&names[i])))
+}
+
 fn object_storage_bytes(fields: &[(String, HirType)]) -> Result<u64, String> {
     object_field_offset(fields, fields.len())
 }

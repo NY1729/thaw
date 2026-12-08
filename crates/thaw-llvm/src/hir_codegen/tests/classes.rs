@@ -4333,3 +4333,59 @@ fn class_instances_keep_their_methods_across_typed_js_calls() {
     "#;
     assert_eq!(compile_and_run(source, "class_instance_bridge_methods"), "true true 3\n");
 }
+
+#[test]
+fn class_instance_own_key_order_matches_node() {
+    // Node-verified: plain, numeric, numeric-string, inherited, abstract-override and accessor classes,
+    // fields added later and written after construction (the static-order shortcut must not change any of it).
+    let source = r#"
+class Plain { a: number = 1; b: string = "x"; c: boolean = true; }
+class Nums { b: number = 1; 2: number = 2; a: number = 3; 1: number = 4; }
+class NumStr { "10": number = 1; z: number = 2; "01": number = 3; "3": number = 4; }
+class Base { x: number = 1; y: number = 2; }
+class Derived extends Base { z: number = 3; w: number = 4; constructor() { super(); this.x = 10; } }
+abstract class Abs { abstract p: number; abstract q: number; r: number = 7; }
+class Conc extends Abs { q: number = 2; p: number = 1; s: number = 5; }
+class Acc { m: number = 1; private _v: number = 2; get v(): number { return this._v; } set v(n: number) { this._v = n; } n: number = 3; }
+
+function dump(label: string, o: any): void {
+  const spread = { ...o };
+  const assigned = Object.assign({}, o);
+  const seen: string[] = [];
+  for (const k in o) seen.push(k);
+  console.log(label,
+    Object.keys(o).join(","), "|", seen.join(","), "|",
+    Object.entries(o).map((e: any) => e[0] + "=" + e[1]).join(","), "|",
+    JSON.stringify(o), "|", Object.keys(spread).join(","), "|",
+    Object.keys(assigned).join(","), "|", Reflect.ownKeys(o).join(","));
+}
+
+function main(): void {
+  dump("plain", new Plain());
+  dump("nums", new Nums());
+  dump("numstr", new NumStr());
+  dump("derived", new Derived());
+  dump("conc", new Conc());
+  dump("acc", new Acc());
+  const later: any = new Plain();
+  later.d = 4; later.e = 5;
+  dump("later", later);
+  const over: any = new Derived();
+  over.x = 99; over.extra = 1;
+  dump("derived-write", over);
+}
+
+    "#;
+    assert_eq!(
+        compile_and_run(source, "class_instance_own_key_order"),
+        r#"plain a,b,c | a,b,c | a=1,b=x,c=true | {"a":1,"b":"x","c":true} | a,b,c | a,b,c | a,b,c
+nums 1,2,b,a | 1,2,b,a | 1=4,2=2,b=1,a=3 | {"1":4,"2":2,"b":1,"a":3} | 1,2,b,a | 1,2,b,a | 1,2,b,a
+numstr 3,10,z,01 | 3,10,z,01 | 3=4,10=1,z=2,01=3 | {"3":4,"10":1,"z":2,"01":3} | 3,10,z,01 | 3,10,z,01 | 3,10,z,01
+derived x,y,z,w | x,y,z,w | x=10,y=2,z=3,w=4 | {"x":10,"y":2,"z":3,"w":4} | x,y,z,w | x,y,z,w | x,y,z,w
+conc r,q,p,s | r,q,p,s | r=7,q=2,p=1,s=5 | {"r":7,"q":2,"p":1,"s":5} | r,q,p,s | r,q,p,s | r,q,p,s
+acc m,_v,n | m,_v,n | m=1,_v=2,n=3 | {"m":1,"_v":2,"n":3} | m,_v,n | m,_v,n | m,_v,n
+later a,b,c,d,e | a,b,c,d,e | a=1,b=x,c=true,d=4,e=5 | {"a":1,"b":"x","c":true,"d":4,"e":5} | a,b,c,d,e | a,b,c,d,e | a,b,c,d,e
+derived-write x,y,z,w,extra | x,y,z,w,extra | x=99,y=2,z=3,w=4,extra=1 | {"x":99,"y":2,"z":3,"w":4,"extra":1} | x,y,z,w,extra | x,y,z,w,extra | x,y,z,w,extra
+"#
+    );
+}
