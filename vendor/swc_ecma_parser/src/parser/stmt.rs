@@ -473,8 +473,10 @@ impl<I: Tokens> Parser<I> {
                 maybe_await_using_decl = true;
             }
 
+            // `for (using of of x)` is not a using declaration (lookahead restriction), but
+            // `for (await using of of x)` binds a variable named `of`
             if maybe_using_decl
-                && !self.input().is(Token::Of)
+                && (!self.input().is(Token::Of) || maybe_await_using_decl)
                 && (peek!(self).is_some_and(|peek| peek == Token::Of || peek == Token::In))
             {
                 is_using_decl = maybe_using_decl;
@@ -488,7 +490,8 @@ impl<I: Tokens> Parser<I> {
             && self.input().syntax().explicit_resource_management()
             && !self.input().had_line_break_before_cur()
             && self.is_ident_ref()
-            && !self.input().is(Token::Of)
+            // `for (using of = null;;)`: a plain loop declaring a variable named `of`
+            && (!self.input().is(Token::Of) || peek!(self).is_some_and(|peek| peek == Token::Eq))
             && !self.input().is(Token::In)
             && (init.is_ident_ref_to("using")
                 || init
