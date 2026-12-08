@@ -6958,12 +6958,18 @@ impl Interp {
             }
             a::Stmt::Switch(sw) => self.exec_switch(sw, scope),
             a::Stmt::Try(t) => {
-                // UpdateEmpty(C, undefined): a try/catch statement with no value of its own completes `undefined`
-                self.reset_completion();
+                // UpdateEmpty(C, undefined): a try/catch statement with no value of its own completes `undefined`;
+                // the try/finally a `using` declaration lowers to is not a statement of the source and keeps the value
+                let using = is_using_lowering(t);
+                if !using {
+                    self.reset_completion();
+                }
                 let mut result = self.exec_block(&t.block.stmts, scope);
                 // a `node:vm` timeout cannot be caught by the script
                 if let (Err(Ctl::Throw(v)), Some(h), false) = (&result, &t.handler, self.dl_hit) {
-                    self.reset_completion();
+                    if !using {
+                        self.reset_completion();
+                    }
                     result = self.exec_catch(h, v, scope);
                 }
                 if let Some(f) = &t.finalizer {
@@ -9362,6 +9368,20 @@ fn name_anonymous_fn(v: &Value, name: &str) {
     }
 }
 
+/// The try/finally the parser lowers a `using` / `await using` declaration to: its finalizer calls `__thaw_using_end`.
+fn is_using_lowering(t: &a::TryStmt) -> bool {
+    let Some(f) = &t.finalizer else { return false };
+    let Some(a::Stmt::Expr(e)) = f.stmts.first() else {
+        return false;
+    };
+    let mut x = &*e.expr;
+    if let a::Expr::Await(w) = x {
+        x = &*w.arg;
+    }
+    let a::Expr::Call(c) = x else { return false };
+    matches!(&c.callee, a::Callee::Expr(callee) if matches!(&**callee, a::Expr::Ident(id) if id.sym.starts_with("__thaw_using_end")))
+}
+
 /// Before evaluating `e`: an anonymous class gets its NamedEvaluation name up front (its static elements see it).
 fn hint_class_name(it: &mut Interp, e: &a::Expr, name: &str) {
     match e {
@@ -9946,6 +9966,8 @@ mod text_codec_native_tests;
 mod timers_shape_tests;
 #[cfg(test)]
 mod twin_audit_gap_tests;
+#[cfg(test)]
+mod using_cptn_tests;
 #[cfg(test)]
 mod weak_tests;
 #[cfg(test)]
