@@ -2139,3 +2139,69 @@ console.log(buffer.constants.MAX_LENGTH === buffer.kMaxLength, buffer.kStringMax
     assert_eq!(String::from_utf8_lossy(&result.stdout), "true true 536870888\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn dynamic_request_error_listener_receives_the_aborted_reset() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-dynamic_request_error-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import * as http from "node:http";
+function wrap(fn: any): any { return function (this: any, ...args: any[]) { return Reflect.apply(fn, this, args); }; }
+function main(): void {
+  const server: any = http.createServer(wrap((req: any, res: any) => {
+    req.on("error", wrap((err: any) => { console.log("server error", err.code, err.message); server.close(); }));
+    res.write("hello");
+  }));
+  server.listen(0, () => {
+    const req: any = http.get({ port: server.address().port }, (res: any) => { req.abort(); });
+    req.on("error", () => {});
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "server error ECONNRESET aborted\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_request_set_encoding_and_chained_listeners() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-request_set_encoding-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import http from "http";
+const expected = "unicode text: سلام";
+let result = "";
+const server = http.Server((req: any, res: any) => {
+  req.setEncoding("utf8");
+  req.on("data", (chunk: any) => {
+    result += chunk;
+  }).on("end", () => {
+    res.writeHead(200);
+    res.end("hello world\n");
+    console.log(result === expected);
+    server.close();
+  });
+});
+function main(): void {
+  server.listen(0, () => {
+    http.request({ port: (server.address() as any).port, path: "/", method: "POST" }, (res: any) => {
+      console.log(res.statusCode);
+      res.resume();
+    }).end(expected);
+  });
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "true\n200\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

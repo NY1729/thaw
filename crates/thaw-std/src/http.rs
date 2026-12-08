@@ -710,6 +710,8 @@ struct IncomingMessage {
     remove_all_listeners: *const NativeClosure,
     /// `request.on("error", cb)`: `cb` receives `{ message, code, .. }` (`ECONNRESET` / `aborted` when the client went away).
     on_error: *const NativeClosure,
+    /// `request.on("error", cb)` for a dynamically typed request: `cb` receives a plain `{ message, code }` Json object.
+    on_error_json: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -772,6 +774,8 @@ struct RequestListener {
     _root: Option<thaw_arena::ArenaRoot>,
     /// Called with the native error record `{ message, code, .. }` instead of an empty chunk.
     error: bool,
+    /// With `error`: the listener takes a Json object instead of the native error record.
+    json: bool,
 }
 
 impl RequestListener {
@@ -782,6 +786,14 @@ impl RequestListener {
             callback,
             _root: root,
             error: false,
+            json: false,
+        }
+    }
+
+    fn error_json(callback: usize) -> Self {
+        Self {
+            json: true,
+            ..Self::error(callback)
         }
     }
 
@@ -844,6 +856,7 @@ struct RequestContext {
     request_resume: NativeClosure,
     request_emitter: [NativeClosure; 4],
     request_on_error: NativeClosure,
+    request_on_error_json: NativeClosure,
     request_error_listeners: Vec<RequestListener>,
     /// Callbacks of `request.once('data', ...)` listeners: dropped after the chunk that reaches them.
     request_once_callbacks: Vec<usize>,
@@ -1022,7 +1035,12 @@ impl RequestContext {
                 listener_count: std::ptr::null(),
                 remove_all_listeners: std::ptr::null(),
                 on_error: std::ptr::null(),
+                on_error_json: std::ptr::null(),
             },
+            request_on_error_json: NativeClosure::new(
+                request_on_error_json as *const c_void,
+                std::ptr::null_mut(),
+            ),
             request_on_error: NativeClosure::new(
                 request_on_error as *const c_void,
                 std::ptr::null_mut(),
@@ -1232,6 +1250,8 @@ impl RequestContext {
         context.request.remove_all_listeners = &context.request_emitter[3];
         context.request_on_error.context = context_ptr.cast();
         context.request.on_error = &context.request_on_error;
+        context.request_on_error_json.context = context_ptr.cast();
+        context.request.on_error_json = &context.request_on_error_json;
         for closure in [
             &mut context.res_get_header,
             &mut context.res_get_headers,
@@ -1893,6 +1913,21 @@ unsafe extern "C" fn request_on_error(
     true
 }
 
+/// `request.on("error", cb)` for a dynamically typed request; `cb` takes a Json error.
+unsafe extern "C" fn request_on_error_json(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> bool {
+    if callback.is_null() || string_from_ptr(event) != "error" {
+        return false;
+    }
+    request_context(environment)
+        .request_error_listeners
+        .push(RequestListener::error_json(callback as usize));
+    true
+}
+
 unsafe extern "C" fn request_resume(environment: *const c_void) -> *const c_void {
     std::ptr::from_ref(&request_context(environment).request).cast()
 }
@@ -2088,6 +2123,20 @@ fn deliver_pending_response_events() -> bool {
     };
     for listener in batch {
         let callback = listener.callback as *const c_void;
+        if listener.error && listener.json {
+            unsafe {
+                type JsonCallback = unsafe extern "C" fn(*const c_void, *const crate::json::Value);
+                let code = *(callback as *const *const c_void);
+                let callback_fn: JsonCallback = std::mem::transmute(code);
+                let error = crate::http_glue::receiver_json(
+                    &[],
+                    &[("message", "aborted"), ("code", "ECONNRESET")],
+                );
+                callback_fn(callback, error);
+                thaw_runtime_callback_exception_check();
+            }
+            continue;
+        }
         if listener.error {
             unsafe {
                 type ErrorCallback = unsafe extern "C" fn(*const c_void, *const NativeServerError);
@@ -2420,12 +2469,25 @@ unsafe extern "C" fn response_write_head(
     message: *const c_char,
     headers: *const Value,
 ) -> bool {
+    unsafe { write_head_checked(environment, status, message, headers, true) }
+}
+
+/// `strict`: an odd-length header array raises `ERR_INVALID_ARG_VALUE`. The dynamic (`any`/Json receiver) entry is
+/// not strict: an error raised from native code reaches a Json-typed `catch` without its `code`.
+// ponytail: make the coded error survive the Json copy of the error frame, then drop `strict`.
+unsafe fn write_head_checked(
+    environment: *const c_void,
+    status: f64,
+    message: *const c_char,
+    headers: *const Value,
+    strict: bool,
+) -> bool {
     let context = request_context(environment);
     if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
         crate::coded_error::headers_sent("write");
         return false;
     }
-    if let Some(shown) = crate::http_glue::odd_header_array(headers) {
+    if let Some(shown) = crate::http_glue::odd_header_array(headers).filter(|_| strict) {
         crate::coded_error::throw_coded_error(
             "TypeError",
             "ERR_INVALID_ARG_VALUE",
@@ -2463,14 +2525,14 @@ unsafe extern "C" fn response_write_head_dynamic(
         && CStr::from_ptr(crate::json::thaw_json_typeof(first)).to_bytes() == b"string"
     {
         let message = crate::json::thaw_json_as_string(first as *mut Value);
-        return response_write_head(environment, status, message, second);
+        return unsafe { write_head_checked(environment, status, message, second, false) };
     }
     // `writeHead(status, undefined, headers)`: an absent message leaves the headers in the third position.
     let first_absent = first.is_null() || crate::http_glue::is_absent_header_argument(first);
     if first_absent && !second.is_null() {
-        return response_write_head(environment, status, std::ptr::null(), second);
+        return unsafe { write_head_checked(environment, status, std::ptr::null(), second, false) };
     }
-    response_write_head(environment, status, std::ptr::null(), first)
+    unsafe { write_head_checked(environment, status, std::ptr::null(), first, false) }
 }
 
 /// Node has already committed the head once `writeHead`/`flushHeaders` ran: without a `Content-Length`

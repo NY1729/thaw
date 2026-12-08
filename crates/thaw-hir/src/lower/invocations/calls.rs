@@ -600,6 +600,54 @@ impl<'a> FnLowerer<'a> {
         self.lower_expr(&Expr::Call(method)).map(Some)
     }
 
+    /// `req.on(..).on(..)` (also `once`/`addListener`) on a native request, as `(req.on(..), req.on(..))`.
+    fn native_request_listener_chain(&mut self, call: &CallExpr) -> Option<Expr> {
+        let is_listener = |name: &str| matches!(name, "on" | "once" | "addListener");
+        let Callee::Expr(callee) = &call.callee else { return None };
+        let Expr::Member(member) = callee.as_ref() else { return None };
+        let MemberProp::Ident(method) = &member.prop else { return None };
+        if !is_listener(method.sym.as_ref()) {
+            return None;
+        }
+        let mut calls = vec![call.clone()];
+        let mut receiver = member.obj.as_ref();
+        loop {
+            match receiver {
+                Expr::Call(inner) => {
+                    let Callee::Expr(inner_callee) = &inner.callee else { return None };
+                    let Expr::Member(inner_member) = inner_callee.as_ref() else { return None };
+                    let MemberProp::Ident(inner_method) = &inner_member.prop else { return None };
+                    if !is_listener(inner_method.sym.as_ref()) {
+                        return None;
+                    }
+                    calls.push(inner.clone());
+                    receiver = inner_member.obj.as_ref();
+                }
+                Expr::Ident(_) => break,
+                _ => return None,
+            }
+        }
+        if calls.len() < 2
+            || !matches!(self.peek_type_without_lowering(receiver), Some(HirType::Object(fields))
+                if fields.iter().any(|(name, _)| name == "__thaw_onError"))
+        {
+            return None;
+        }
+        let exprs = calls
+            .into_iter()
+            .rev()
+            .map(|mut each| {
+                if let Callee::Expr(callee) = &mut each.callee {
+                    if let Expr::Member(member) = callee.as_mut() {
+                        *member.obj = receiver.clone();
+                    }
+                }
+                Box::new(Expr::Call(each))
+            })
+            .collect();
+        Some(Expr::Seq(swc_ecma_ast::SeqExpr { span: call.span, exprs }))
+    }
+
     fn lower_call(&mut self, call: &CallExpr) -> Result<HirExpr, String> {
         // `__thaw_worker_encode(any): string` / `__thaw_worker_decode(string): any`: the message codec of native workers
         // (declared in their prelude so inference knows the signature, lowered here instead of as an FFI call).
@@ -789,6 +837,96 @@ impl<'a> FnLowerer<'a> {
                             }
                             return self.lower_call(&canonical);
                         }
+                    }
+                }
+            }
+        }
+        // `req.on(a, f).on(b, g)` on a native request: its `on` returns a flag, so the chain is each call on the request.
+        if let Some(chain) = self.native_request_listener_chain(call) {
+            return self.lower_expr(&chain);
+        }
+        // `req.setEncoding(enc)` on a native request: its `data` chunks are native byte views, which concatenate and
+        // compare as text, so the call is the request itself (chainable, like Node's).
+        if let Callee::Expr(callee) = &call.callee {
+            if let Expr::Member(member) = callee.as_ref() {
+                if matches!(&member.prop, MemberProp::Ident(method) if method.sym == *"setEncoding")
+                    && call.args.len() <= 1
+                    && matches!(self.peek_type_without_lowering(&member.obj), Some(HirType::Object(fields))
+                        if fields.iter().any(|(name, _)| name == "__thaw_onError")
+                            && !fields.iter().any(|(name, _)| name == "setEncoding"))
+                {
+                    return self.lower_expr(&member.obj);
+                }
+            }
+        }
+        // `req.on("error", cb)` on a dynamically typed receiver: a native http request offers `__thaw_onErrorJson`
+        // (its listener takes a Json error); any other emitter keeps `on`.
+        if let Callee::Expr(callee) = &call.callee {
+            if let Expr::Member(member) = callee.as_ref() {
+                if let (Expr::Ident(object), MemberProp::Ident(method)) = (member.obj.as_ref(), &member.prop) {
+                    if matches!(method.sym.as_ref(), "on" | "once" | "addListener")
+                        && call.args.len() == 2
+                        && call.args.iter().all(|argument| argument.spread.is_none())
+                        && matches!(call.args[0].expr.as_ref(), Expr::Lit(Lit::Str(event)) if event.value == *"error")
+                        && matches!(call.args[1].expr.as_ref(), Expr::Arrow(_) | Expr::Fn(_) | Expr::Call(_) | Expr::Ident(_))
+                        && matches!(
+                            self.peek_type_without_lowering(&member.obj),
+                            Some(HirType::Json) | Some(HirType::JsValue)
+                        )
+                        && !object.sym.starts_with("__thaw_")
+                    {
+                        let span = call.span;
+                        // The callback is called with a Json error: an unannotated parameter is `any` here.
+                        let mut call = call.clone();
+                        let any_annotation = || {
+                            Some(Box::new(swc_ecma_ast::TsTypeAnn {
+                                span,
+                                type_ann: Box::new(swc_ecma_ast::TsType::TsKeywordType(swc_ecma_ast::TsKeywordType {
+                                    span,
+                                    kind: swc_ecma_ast::TsKeywordTypeKind::TsAnyKeyword,
+                                })),
+                            }))
+                        };
+                        let annotate = |pattern: &mut swc_ecma_ast::Pat| {
+                            if let swc_ecma_ast::Pat::Ident(binding) = pattern {
+                                if binding.type_ann.is_none() {
+                                    binding.type_ann = any_annotation();
+                                }
+                            }
+                        };
+                        match call.args[1].expr.as_mut() {
+                            Expr::Arrow(arrow) => arrow.params.iter_mut().for_each(annotate),
+                            Expr::Fn(function) => {
+                                function.function.params.iter_mut().for_each(|param| annotate(&mut param.pat))
+                            }
+                            _ => {}
+                        }
+                        let call = &call;
+                        let member_of = |name: &str| {
+                            Box::new(Expr::Member(MemberExpr {
+                                span,
+                                obj: member.obj.clone(),
+                                prop: MemberProp::Ident(swc_ecma_ast::IdentName::new(name.into(), span)),
+                            }))
+                        };
+                        let mut routed = call.clone();
+                        routed.callee = Callee::Expr(member_of("__thaw_onErrorJson"));
+                        let cond = Expr::Cond(swc_ecma_ast::CondExpr {
+                            span,
+                            test: member_of("__thaw_onErrorJson"),
+                            cons: Box::new(Expr::Seq(swc_ecma_ast::SeqExpr {
+                                span,
+                                exprs: vec![Box::new(Expr::Call(routed)), member.obj.clone()],
+                            })),
+                            // Parenthesised, so the `alt` call does not match this rule again.
+                            alt: Box::new(Expr::Call({
+                                let mut plain = call.clone();
+                                let callback = plain.args[1].expr.clone();
+                                *plain.args[1].expr = Expr::Paren(swc_ecma_ast::ParenExpr { span, expr: callback });
+                                plain
+                            })),
+                        });
+                        return self.lower_expr(&cond);
                     }
                 }
             }
@@ -3279,7 +3417,8 @@ impl<'a> FnLowerer<'a> {
                         });
                         let mut routed = call.clone();
                         routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
-                            "__thaw_serverOnRequest".into(),
+"__thaw_serverOnRequest"
+                            .into(),
                             call.span,
                         ))));
                         routed.args = vec![
