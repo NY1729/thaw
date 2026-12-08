@@ -36,6 +36,20 @@ const LOADER_JS: &str = r#"
     if (type !== undefined && type !== 'json' && type !== 'text' && type !== 'bytes') throw new Ctor("Import attribute type '" + type + "' is not supported");
     return type;
   }
+  // `<module source>`: the host-defined specifier whose source phase import gives a module source object (an
+  // instance of %AbstractModuleSource%); there is no other source of such objects in this host
+  var MODSRC = '<module source>', modSrcObj, modSrcRec;
+  function moduleSourceObject() {
+    // a module source class of its own sits between the object and %AbstractModuleSource%.prototype
+    return modSrcObj || (modSrcObj = Object.create(Object.create(__thaw_abstract_module_source().prototype)));
+  }
+  function moduleSourceRecord() {
+    if (modSrcRec) return modSrcRec;
+    var m = newRecord(MODSRC, 'synthetic');
+    m.conv = { local: ['default'], indirect: [], stars: [], imports: [], requests: [] };
+    m.locals = { 'default': moduleSourceObject };
+    return (modSrcRec = m);
+  }
   // read + convert the module and, recursively, every module it requests (nothing runs yet)
   function prepare(path, type) {
     var key = type ? path + '\u0000' + type : path;
@@ -66,6 +80,8 @@ const LOADER_JS: &str = r#"
     meta.set(key, m);
     try {
       conv.requests.forEach(function (r, i) {
+        // the host-defined `<module source>` specifier provides a module source object
+        if (r[1] === 'source' && r[0] === MODSRC) { m.phases[i] = 'source'; m.deps[i] = moduleSourceRecord(); return; }
         // resolution comes first (a host-defined failure); a source text module then has no source to give
         var target = resolve(r[0], path);
         if (r[1] === 'source') throw new SyntaxError("The requested module '" + r[0] + "' does not provide a source phase import");
@@ -350,6 +366,7 @@ const LOADER_JS: &str = r#"
     return new Prom(function (res, rej) {
       thenOf.call(boot.resolve(undefined), function () {
         try {
+          if (phase === 'source' && s === MODSRC) { res(moduleSourceObject()); return; }
           var target = resolve(s, referrer || __thaw_module_referrer());
           if (phase === 'source') throw new SyntaxError("The requested module '" + s + "' does not provide a source phase import");
           var m = prepare(target, type);
@@ -400,6 +417,18 @@ impl Interp {
         });
         self.global
             .declare("__thaw_module_read_bytes", read_bytes, true);
+        // %AbstractModuleSource%, built on first use and shared by `$262.AbstractModuleSource` and the loader
+        let ams = self.native(|it, _, _| {
+            let global = it.global.clone();
+            if let Some(v) = it.lookup(&global, "__thaw_ams_value") {
+                return Ok(v);
+            }
+            let v = it.run_sloppy(include_str!("abstract_module_source.js"))?;
+            it.global.declare("__thaw_ams_value", v.clone(), true);
+            Ok(v)
+        });
+        self.global
+            .declare("__thaw_abstract_module_source", ams, true);
         let ns_proxy =
             self.native(|it, _, args| it.make_proxy_with(&arg(args, 0), &arg(args, 1), true));
         self.global.declare("__thaw_ns_proxy", ns_proxy, true);
