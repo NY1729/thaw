@@ -1,11 +1,58 @@
+/// Compiled patterns by (source, flags). A call looks the pattern up without building a key: the entry used last is
+/// compared first (a loop runs one regex many times), then a cheap FNV hash of the text picks a short bucket.
+struct RegexCache {
+    last: usize,
+    entries: Vec<(Vec<u16>, String, regress::Regex)>,
+    buckets: std::collections::HashMap<u64, Vec<usize>, std::hash::BuildHasherDefault<PtrHasher>>,
+}
+
+impl RegexCache {
+    fn find(&mut self, source: &[u16], flags: &str) -> Option<usize> {
+        if let Some((s, f, _)) = self.entries.get(self.last) {
+            if s == source && f == flags {
+                return Some(self.last);
+            }
+        }
+        let found = self.buckets.get(&Self::hash(source, flags))?.iter().copied()
+            .find(|&i| self.entries[i].0 == source && self.entries[i].1 == flags)?;
+        self.last = found;
+        Some(found)
+    }
+
+    fn insert(&mut self, source: &[u16], flags: &str, regex: regress::Regex) -> usize {
+        let index = self.entries.len();
+        self.entries.push((source.to_vec(), flags.to_string(), regex));
+        self.buckets.entry(Self::hash(source, flags)).or_default().push(index);
+        self.last = index;
+        index
+    }
+
+    fn hash(source: &[u16], flags: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &u in source {
+            h = (h ^ u64::from(u)).wrapping_mul(0x100_0000_01b3);
+        }
+        for &b in flags.as_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    }
+}
+
 thread_local! {
-    static REGEX_CACHE: RefCell<std::collections::HashMap<(Vec<u16>, String), regress::Regex>> =
-        RefCell::new(std::collections::HashMap::new());
+    static REGEX_CACHE: RefCell<RegexCache> = const {
+        RefCell::new(RegexCache {
+            last: 0,
+            entries: Vec::new(),
+            buckets: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        })
+    };
     /// Match metadata (named groups, UTF-16 match index, and input string)
     /// keyed by the stable array handle. Array mutations replace the backing
     /// buffer while preserving this handle.
-    static REGEX_META: RefCell<std::collections::HashMap<usize, RegexMatchMeta>> =
-        RefCell::new(std::collections::HashMap::new());
+    static REGEX_META: RefCell<PtrMap<RegexMatchMeta>> = const {
+        RefCell::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()))
+    };
 }
 
 struct RegexMatchMeta {
@@ -155,17 +202,19 @@ fn with_compiled_regex<T>(
 ) -> Option<T> {
     REGEX_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let key = (source.to_vec(), flags.to_string());
-        if !cache.contains_key(&key) {
+        let found = cache.find(source, flags);
+        let index = if let Some(index) = found {
+            index
+        } else {
             let mut options = regress::Flags::from(flags);
             // ECMAScript `v` implies Unicode code-point input as well as sets.
             if options.unicode_sets { options.unicode = true; }
             let compiled = regress::Regex::from_unicode(
                 pattern_codepoints(source, flags).into_iter(), options,
             ).ok()?;
-            cache.insert(key.clone(), compiled);
-        }
-        cache.get(&key).map(f)
+            cache.insert(source, flags, compiled)
+        };
+        Some(f(&cache.entries[index].2))
     })
 }
 
