@@ -382,3 +382,41 @@ for (var i = 0; i < 3; i++) { console.log(slotslot(i, 3), constslot(i), child(i,
         1,
     );
 }
+
+/// Operand shapes of the specialised arithmetic, comparison and condition nodes.
+#[test]
+fn arithmetic_operand_shapes_match_the_interpreter() {
+    same(
+        r#"
+function t(fn) { try { console.log(String(fn())); } catch (e) { console.log(e.name); } }
+function add(a, b) { return a + b; }
+function addc(a) { return a + 1; }
+function cadd(a) { return 1 + a; }
+function sub(a, b) { return (a | 0) - b; }
+function mul(a, b) { return (a | 0) * (b | 0); }
+function child(a, b) { return (a + b) * (a - b); }
+function cmp(a, b) { return [a < b, a <= b, a > b, a >= b, a == b, a === b, a != b, a !== b].join(); }
+function cmpc(a) { return [a < 3, 3 < a, a === 3].join(); }
+function cond(a, b) { var n = 0; if (a < b + 1) n++; while (n < a + b) n += 2; return n; }
+function eff(a) { return (a += 1) + a; }
+function eff2(a) { return a + (a = 5); }
+function eff3(a, b) { return a < (a = b); }
+function elem(p, i) { return p[i] + p[i + 1]; }
+t(function () { return add(1, 2) + "," + add("1", 2) + "," + add(1, "2") + "," + add(null, undefined) + "," + add([], {}); });
+t(function () { return add(1n, 2n) + "," + addc(1n) + "," + cadd(2n); });
+t(function () { return add(1n, 2); });
+t(function () { return addc("a") + "," + cadd("a") + "," + addc(1.5) + "," + cadd(-0); });
+t(function () { return sub(5, 2) + "," + sub("9", 1) + "," + mul(3, 4) + "," + mul(2 ** 31, 1); });
+t(function () { return child(5, 3) + "," + child("5", 3) + "," + child(1n, 1n); });
+t(function () { return cmp(1, 2) + ";" + cmp("a", "b") + ";" + cmp(1n, 2) + ";" + cmp(NaN, NaN) + ";" + cmp(null, 0); });
+t(function () { return cmpc(2) + ";" + cmpc("3") + ";" + cmpc(3n); });
+t(function () { return cond(2, 3) + "," + cond(0, 0); });
+t(function () { return eff(4) + "," + eff2(4) + "," + eff3(1, 2) + "," + eff3(2, 1); });
+t(function () { return elem([1, 2, 3], 0) + "," + elem(["a", "b"], 0) + "," + elem([1], 0); });
+t(function () { return add({ valueOf() { return 4; } }, { toString() { return "x"; } }); });
+t(function () { return add(Symbol(), 1); });
+for (var i = 0; i < 3; i++) { console.log(add(i, 1.5), cmp(i, 1), cond(i, i)); }
+"#,
+        1,
+    );
+}
