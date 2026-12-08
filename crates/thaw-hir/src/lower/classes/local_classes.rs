@@ -284,3 +284,92 @@ fn lift_local_type_declarations(module: &Module) -> Module {
     result.body = body;
     result
 }
+
+/// The explanation for an `unknown variable `name`` error that is really a class capturing a local of an enclosing
+/// function (`return class { f = name }` inside a factory): a class is lifted to module level, so it cannot see the
+/// function's locals. `wanted` restricts the search to captures of that name. Returns the class (`<anonymous class>`
+/// for an unnamed expression) and the captured local; `None` when no class captures a local that way.
+fn class_capture_report(module: &Module, wanted: Option<&str>) -> Option<(String, String)> {
+    struct Finder<'a> {
+        wanted: Option<&'a str>,
+        scopes: Vec<HashSet<String>>,
+        class_names: Vec<String>,
+        found: Option<(String, String)>,
+    }
+    impl Finder<'_> {
+        fn check(&mut self, class: &swc_ecma_ast::Class) {
+            if self.found.is_some() {
+                return;
+            }
+            let mut usage = BoundAndMentioned::default();
+            class.visit_with(&mut usage);
+            let mut candidates = usage
+                .mentioned
+                .iter()
+                .filter(|mention| {
+                    self.wanted.is_none_or(|wanted| wanted == mention.as_str())
+                        && !usage.bound.contains(*mention)
+                        && self.scopes.iter().any(|scope| scope.contains(*mention))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            candidates.sort();
+            if let Some(local) = candidates.into_iter().next() {
+                let class_name = self.class_names.last().cloned().unwrap_or_default();
+                let class_name = if class_name.is_empty() { "<anonymous class>".to_string() } else { class_name };
+                self.found = Some((class_name, local));
+            }
+        }
+    }
+    impl Visit for Finder<'_> {
+        fn visit_function(&mut self, function: &swc_ecma_ast::Function) {
+            let mut bindings = ScopeBindings::default();
+            for parameter in &function.params {
+                parameter.visit_with(&mut bindings);
+            }
+            if let Some(body) = &function.body {
+                body.visit_with(&mut bindings);
+            }
+            self.scopes.push(bindings.0);
+            function.visit_children_with(self);
+            self.scopes.pop();
+        }
+        fn visit_arrow_expr(&mut self, arrow: &swc_ecma_ast::ArrowExpr) {
+            let mut bindings = ScopeBindings::default();
+            for parameter in &arrow.params {
+                parameter.visit_with(&mut bindings);
+            }
+            arrow.body.visit_with(&mut bindings);
+            self.scopes.push(bindings.0);
+            arrow.visit_children_with(self);
+            self.scopes.pop();
+        }
+        fn visit_class_decl(&mut self, declaration: &ClassDecl) {
+            self.class_names.push(declaration.ident.sym.to_string());
+            if !self.scopes.is_empty() {
+                self.check(&declaration.class);
+            }
+            declaration.class.visit_children_with(self);
+            self.class_names.pop();
+        }
+        fn visit_class_expr(&mut self, expression: &swc_ecma_ast::ClassExpr) {
+            self.class_names.push(expression.ident.as_ref().map(|ident| ident.sym.to_string()).unwrap_or_default());
+            if !self.scopes.is_empty() {
+                self.check(&expression.class);
+            }
+            expression.class.visit_children_with(self);
+            self.class_names.pop();
+        }
+    }
+    let mut finder = Finder { wanted, scopes: Vec::new(), class_names: Vec::new(), found: None };
+    module.visit_with(&mut finder);
+    finder.found
+}
+
+/// The build error for a class that captures a local of an enclosing function.
+fn class_capture_message(class: &str, local: &str) -> String {
+    format!(
+        "class `{class}` captures the local `{local}` of an enclosing function; classes that capture locals are \
+         not supported yet (declare the class at module level and pass the value to its constructor)"
+    )
+}
