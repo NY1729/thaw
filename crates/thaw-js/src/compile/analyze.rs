@@ -1327,3 +1327,27 @@ impl Visit for OutlineGuard {
         self.0 = false;
     }
 }
+
+/// A top-level statement worth outlining (`Interp::run_loop_outlined`): a loop, or a block / `if` / `try` /
+/// `switch` / labelled statement that contains one (not inside a nested function). Declarations and expression
+/// statements are never outlined: they bind or evaluate in the script scope itself.
+pub(crate) fn outline_candidate(s: &a::Stmt) -> bool {
+    if !matches!(
+        s,
+        a::Stmt::For(_)
+            | a::Stmt::ForIn(_)
+            | a::Stmt::ForOf(_)
+            | a::Stmt::While(_)
+            | a::Stmt::DoWhile(_)
+            | a::Stmt::Block(_)
+            | a::Stmt::If(_)
+            | a::Stmt::Try(_)
+            | a::Stmt::Switch(_)
+            | a::Stmt::Labeled(_)
+    ) {
+        return false;
+    }
+    let mut f = LoopFinder(false);
+    s.visit_with(&mut f);
+    f.0
+}
