@@ -6065,7 +6065,7 @@ impl Interp {
         for s in stmts {
             if let a::Stmt::Expr(e) = s {
                 last = self.eval(&e.expr, scope)?;
-            } else if matches!(s, a::Stmt::For(_) | a::Stmt::While(_) | a::Stmt::DoWhile(_)) {
+            } else if compile::outline_candidate(s) {
                 match self.run_loop_outlined(s, scope) {
                     Some(r) => r?,
                     None => self.exec(s, scope)?,

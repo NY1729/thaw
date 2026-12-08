@@ -82,7 +82,7 @@ use std::rc::Rc;
 use super::{Ctl, FuncDef, Interp, Scope, Value, R};
 
 use analyze::has_loop;
-pub(crate) use analyze::{analyze, pat_names};
+pub(crate) use analyze::{analyze, outline_candidate, pat_names};
 
 /// `THAW_JS_COMPILE=off|on|check` (also `0|false` and `1|true`, case-insensitive).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

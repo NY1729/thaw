@@ -13760,6 +13760,32 @@ fn top_level_loops_run_compiled_with_the_same_results() {
 }
 
 #[test]
+fn top_level_nested_loops_run_compiled_with_the_same_results() {
+    let cases = [
+        "let s = 0; { for (let i = 0; i < 10; i++) s += i; } console.log(s);",
+        "let s = 0; if (s === 0) { for (let i = 0; i < 5; i++) { s += i; } } else { s = -1; } console.log(s);",
+        "let s = 0; const a = [1, 2, 3]; for (const v of a) { s += v; } console.log(s);",
+        "let s = ''; const o = { x: 1, y: 2 }; for (const k in o) { s += k; } console.log(s);",
+        "let s = 0; try { for (let i = 0; i < 5; i++) { if (i == 3) throw new Error('t' + i); s += i; } } catch (e) { console.log(e.message, s); } finally { s += 100; } console.log(s);",
+        "let s = 0; switch (1) { case 1: for (let i = 0; i < 3; i++) s += i; break; default: s = -1; } console.log(s);",
+        "let s = 0; lbl: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j == 1) continue lbl; s++; } } console.log(s);",
+        "let s = 1; { let s = 5; for (let i = 0; i < 3; i++) s += i; console.log(s); } console.log(s);",
+        "let k = 0; { class C { m() { return 1; } } for (let i = 0; i < 3; i++) k += new C().m(); } console.log(k);",
+        "var v = 0; { for (var i = 0; i < 3; i++) v += i; } console.log(v, i);",
+        "let r = 0; { function f() { return 2; } for (let i = 0; i < 3; i++) r += f(); } console.log(r);",
+        "const arr = [1, 2, 3]; let s = 0; for (const x of arr) { if (x == 2) continue; s += x; } console.log(s);",
+        "let s = 0; for (const [a, b] of [[1, 2], [3, 4]]) { s += a * b; } console.log(s);",
+        "let s = 0; const it = { [Symbol.iterator]() { let n = 0; return { next() { return n < 3 ? { value: n++, done: false } : { value: undefined, done: true }; }, return() { console.log('closed'); return {}; } }; } }; for (const v of it) { if (v == 1) break; s += v; } console.log(s);",
+        "try { for (const v of null) {} } catch (e) { console.log(e.name); }",
+        "let s = 0; if (true) for (let i = 0; i < 3; i++) s += i; console.log(s);",
+        "let s = 0; for (let i = 0; i < 3; i++) { setTimeout(() => console.log('t', i, s), 0); s += i; }",
+    ];
+    for src in cases {
+        assert_eq!(main_with(src, true), main_with(src, false), "{src}");
+    }
+}
+
+#[test]
 fn objects_from_one_literal_share_their_property_name_allocations() {
     let mut it = Interp::new();
     it.run("var a = { x: 1, y: 2, 3: 'n', 'q-r': 4 }, b = { x: 5, y: 6, 3: 'm', 'q-r': 7 }; var c = {}; c.dyn = 1; Object.defineProperty(c, 'z', { value: 1 });")
