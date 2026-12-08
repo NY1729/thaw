@@ -928,7 +928,7 @@ pub(crate) fn analyze(def: &FuncDef) -> FnPlan {
     // `var` of the same name reuses it: the interpreter's `declare_if_absent` keeps the callee.
     let mut idents = IdentNames(Default::default());
     def.params.visit_with(&mut idents);
-    match &def.body {
+    match def.body() {
         Body::Block(stmts) => stmts.visit_with(&mut idents),
         Body::Expr(e) => e.visit_with(&mut idents),
     }
@@ -936,7 +936,7 @@ pub(crate) fn analyze(def: &FuncDef) -> FnPlan {
         .name
         .as_deref()
         .filter(|n| def.bind_self && idents.0.contains(*n));
-    if let Body::Block(stmts) = &def.body {
+    if let Body::Block(stmts) = def.body() {
         let mut vars = VarNames(Vec::new());
         for s in stmts.iter() {
             match s {
@@ -954,7 +954,7 @@ pub(crate) fn analyze(def: &FuncDef) -> FnPlan {
     for p in &def.params {
         w.pat_refs(p);
     }
-    match &def.body {
+    match def.body() {
         Body::Block(stmts) => w.body_stmts(stmts),
         Body::Expr(e) => e.visit_with(&mut w),
     }
@@ -1065,7 +1065,7 @@ pub(crate) fn analyze(def: &FuncDef) -> FnPlan {
 /// their loops belong to them. `try_compiled` analyses such a function on its first call.
 pub(crate) fn has_loop(def: &FuncDef) -> bool {
     let mut f = LoopFinder(false);
-    match &def.body {
+    match def.body() {
         Body::Block(stmts) => stmts.visit_with(&mut f),
         Body::Expr(e) => e.visit_with(&mut f),
     }
@@ -1145,7 +1145,7 @@ fn pattern_param_ok(def: &FuncDef, i: usize) -> bool {
     for p in &def.params[i..] {
         pat_names(p, &mut later);
     }
-    if let Body::Block(stmts) = &def.body {
+    if let Body::Block(stmts) = def.body() {
         let mut vars = VarNames(Vec::new());
         for s in stmts.iter() {
             s.visit_with(&mut vars);
@@ -1215,7 +1215,7 @@ fn maps_arguments(def: &FuncDef) -> bool {
         params: names.into_iter().collect(),
         risky: false,
     };
-    match &def.body {
+    match def.body() {
         Body::Block(stmts) => stmts.visit_with(&mut risk),
         Body::Expr(e) => e.visit_with(&mut risk),
     }

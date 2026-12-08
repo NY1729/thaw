@@ -214,7 +214,7 @@ impl Interp {
     }
 }
 
-const BUFFER_PRELUDE: &str = r#"
+pub(crate) const BUFFER_PRELUDE: &str = r#"
 (function () {
   function def(o, name, f) {
     Object.defineProperty(o, name, { value: f, writable: true, enumerable: false, configurable: true });

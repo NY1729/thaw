@@ -1939,7 +1939,7 @@ impl Interp {
 
 /// Generic methods are the Array ones (they only use `length` and indexing); the ones that must
 /// build a typed result are written out.
-const TYPED_PRELUDE: &str = r#"
+pub(crate) const TYPED_PRELUDE: &str = r#"
 (function () {
   function def(o, name, f) {
     Object.defineProperty(o, name, { value: f, writable: true, enumerable: false, configurable: true });

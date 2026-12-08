@@ -35,4 +35,5 @@ const KIND: usize = 80;
 const OBJDATA: usize = 216;
 const SCOPE: usize = 120;
 const BINDING: usize = 24;
-const FUNCDEF: usize = 224;
+// 224 on main, plus the 8 bytes of `BodyCell`'s boxed lazy part
+const FUNCDEF: usize = 232;

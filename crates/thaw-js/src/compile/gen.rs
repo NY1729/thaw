@@ -215,7 +215,7 @@ pub(crate) fn compile(
             g.declare_fn(name, true);
         }
     }
-    let (body, expr_body) = match &def.body {
+    let (body, expr_body) = match def.body() {
         Body::Block(stmts) => {
             // function declarations of the body are bound first (`hoist_functions`), then the statements run
             for s in stmts.iter() {
