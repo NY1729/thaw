@@ -1458,9 +1458,10 @@ pub extern "C" fn thaw_bytes_pin_count() -> u64 {
     BYTES_PINS.with(|pins| pins.borrow().len() as u64)
 }
 
-/// The graph wire node of a pinned byte store: `{"x":{"p","sl","o","l","k","pin"}}` - the whole store's address and
-/// length, the view's offset and length in it, its kind (0 Buffer, 1 ArrayBuffer, 2 DataView, 3 Uint8Array) and the pin.
-fn write_bytes_node(bytes: &Rc<BytesRef>, out: &mut Vec<u8>) {
+/// The fields of the wire node of a pinned byte store (`p`, `sl`, `o`, `l`, `k`, `pin`, `u`, `sh`): the whole store's
+/// address and length, the view's offset and length in it, its kind (0 Buffer, 1 ArrayBuffer, 2 DataView, 3 Uint8Array,
+/// 16 + element kind for a typed array), the pin, the unpin function and the share function of a SharedArrayBuffer.
+fn bytes_node_fields(bytes: &Rc<BytesRef>) -> [(&'static str, usize); 8] {
     let (whole, offset, length) = unsafe {
         (
             thaw_bytes_buffer(bytes.record),
@@ -1491,14 +1492,48 @@ fn write_bytes_node(bytes: &Rc<BytesRef>, out: &mut Vec<u8>) {
     } else {
         bytes.kind()
     };
-    out.extend_from_slice(
-        format!(
-            "{{\"x\":{{\"p\":{},\"sl\":{store_len},\"o\":{offset},\"l\":{length},\"k\":{kind},\"pin\":{pin},\"u\":{},\"sh\":{share}}}}}",
-            store as usize,
-            thaw_bytes_unpin as extern "C" fn(u64) as usize
-        )
-        .as_bytes(),
-    );
+    [
+        ("p", store as usize),
+        ("sl", store_len),
+        ("o", offset),
+        ("l", length),
+        ("k", usize::from(kind)),
+        ("pin", pin as usize),
+        ("u", thaw_bytes_unpin as extern "C" fn(u64) as usize),
+        ("sh", share),
+    ]
+}
+
+/// The graph wire node of a pinned byte store: `{"x":{"p","sl","o","l","k","pin"}}` (see [`bytes_node_fields`]).
+fn write_bytes_node(bytes: &Rc<BytesRef>, out: &mut Vec<u8>) {
+    let fields = bytes_node_fields(bytes)
+        .iter()
+        .map(|(name, number)| format!("\"{name}\":{number}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    out.extend_from_slice(format!("{{\"x\":{{{fields}}}}}").as_bytes());
+}
+
+/// A byte view as a thaw-js call argument: `{"__thaw_tjs_bytes__": {"k": <kind name>, "x": {..}}}`, the program's store
+/// aliased in place and pinned (not copied), so the same view is the same object every time it crosses.
+fn bytes_call_argument(bytes: &Rc<BytesRef>) -> Value {
+    let name = match (bytes.typed, bytes.kind()) {
+        (0, 0) => "Buffer",
+        (0, 1) => "ArrayBuffer",
+        (0, 2) => "DataView",
+        _ => "Uint8Array",
+    };
+    let node = bytes_node_fields(bytes)
+        .iter()
+        .map(|(field, number)| (field.as_bytes().to_vec(), number_value(*number as f64)))
+        .collect();
+    Value::shared_object(indexmap::IndexMap::from([(
+        b"__thaw_tjs_bytes__".to_vec(),
+        Value::shared_object(indexmap::IndexMap::from([
+            (b"k".to_vec(), Value::String(name.into())),
+            (b"x".to_vec(), Value::shared_object(node)),
+        ])),
+    )]))
 }
 
 thread_local! {
@@ -3622,6 +3657,11 @@ fn ordered_object_fields_shared(fields: &SharedObject) -> Vec<(&Vec<u8>, &Value)
 // `JSON.stringify(...)` call, precisely because it's reached *only*
 // from there -- see its own doc comment.
 fn ordered_json(value: &Value) -> Value {
+    if DATE_WIRE.with(Cell::get) {
+        if let Value::Bytes(bytes) = value {
+            return bytes_call_argument(bytes);
+        }
+    }
     if let Some(wrapper) = bytes_stringify_form(value) {
         return ordered_json(&wrapper);
     }
