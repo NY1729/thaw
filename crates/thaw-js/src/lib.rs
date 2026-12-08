@@ -2290,14 +2290,21 @@ impl Interp {
             };
             panic!("thaw-js extras prelude must evaluate: {why}")
         });
+        crate::mem_trace::mem_trace_report("extras");
         it.install_array_iteration();
+        crate::mem_trace::mem_trace_report("array-iteration");
         it.install_typed();
+        crate::mem_trace::mem_trace_report("typed");
         it.install_buffer();
+        crate::mem_trace::mem_trace_report("buffer");
         if host {
             // mem_trace: each report line is the heap after that installer (per-prelude cost)
             it.install_sysio();
+            crate::mem_trace::mem_trace_report("sysio");
             it.install_process_stdin();
+            crate::mem_trace::mem_trace_report("process-stdin");
             it.install_process_members_js();
+            crate::mem_trace::mem_trace_report("process-members");
             it.install_ipc_if_marked(std::env::var_os(ipc::MARKER).as_deref());
             crate::mem_trace::mem_trace_report("install-ipc");
             napi_bridge::install(&mut it);
@@ -2355,18 +2362,23 @@ impl Interp {
             node_crypto::install(&mut it);
             crate::mem_trace::mem_trace_report("node_crypto");
             it.install_url();
+            crate::mem_trace::mem_trace_report("url");
             // host realm only: a vm context's global keeps the plain `Object` tag, as in Node
             it.run_builtin("Object.defineProperty(globalThis, Symbol.toStringTag, { value: 'global', configurable: true });")
                 .unwrap_or_else(|_| panic!("thaw-js globalThis tag must install"));
             #[cfg(feature = "intl")]
             it.install_intl();
+            crate::mem_trace::mem_trace_report("intl");
             it.install_temporal();
             crate::mem_trace::mem_trace_report("host-tail");
         }
         it.run_prelude(extras::EXTRAS_LATE)
             .unwrap_or_else(|_| panic!("thaw-js late extras prelude must evaluate"));
+        crate::mem_trace::mem_trace_report("extras-late");
         web_console::install(&mut it);
+        crate::mem_trace::mem_trace_report("console");
         it.apply_builtin_table();
+        crate::mem_trace::mem_trace_report("builtin-table");
         it.mark_methods_non_constructors();
         // Array.prototype methods are generic: a wrapper object (`new Boolean(true)` with `length`) is their receiver itself
         for p in it.array_proto.raw_props.borrow().iter() {
