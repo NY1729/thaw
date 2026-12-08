@@ -216,10 +216,31 @@ pub fn lower_module(module: &Module) -> Result<HirProgram, String> {
     EXTENDED_STORAGE_USED.with(|used| used.set(false));
     let first = lower_module_once(module);
     EXTENDED_STORAGE.with(|extended| extended.set(false));
-    if first.is_err() && EXTENDED_STORAGE_USED.with(Cell::get) {
-        return lower_module_once(module);
+    let result = if first.is_err() && EXTENDED_STORAGE_USED.with(Cell::get) {
+        lower_module_once(module)
+    } else {
+        first
+    };
+    result.map_err(|message| explain_class_capture(module, message))
+}
+
+/// A class that captures a local of an enclosing function fails to lower with a bare `unknown variable `x``;
+/// say what is actually unsupported.
+fn explain_class_capture(module: &Module, message: String) -> String {
+    if message.starts_with("unsupported statement Decl(Class(") {
+        return match class_capture_report(module, None) {
+            Some((class, local)) => class_capture_message(&class, &local),
+            None => "class declared inside a function is not supported here (it shares its name with another \
+                     class, or captures a local of an enclosing function); declare it at module level"
+                .to_string(),
+        };
     }
-    first
+    let Some(rest) = message.strip_prefix("unknown variable `") else { return message };
+    let Some((name, suffix)) = rest.split_once('`') else { return message };
+    match class_capture_report(module, Some(name)) {
+        Some((class, local)) => format!("{}{suffix}", class_capture_message(&class, &local)),
+        None => message,
+    }
 }
 
 fn lower_module_once(module: &Module) -> Result<HirProgram, String> {
