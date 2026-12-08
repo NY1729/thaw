@@ -134,6 +134,16 @@ impl MarkerSet {
     fn contains(&self, marker: &str) -> bool {
         self.0.as_ref().is_some_and(|known| known.iter().any(|known| &**known == marker))
     }
+    /// `insert` when the caller already holds the shared one-marker set of `marker`.
+    fn insert_shared(&mut self, marker: std::rc::Rc<str>, single: std::rc::Rc<Vec<std::rc::Rc<str>>>) {
+        if self.contains(&marker) {
+            return;
+        }
+        match &mut self.0 {
+            Some(known) => std::rc::Rc::make_mut(known).push(marker),
+            None => self.0 = Some(single),
+        }
+    }
     fn insert(&mut self, marker: std::rc::Rc<str>) {
         if self.contains(&marker) {
             return;
@@ -322,23 +332,72 @@ pub unsafe extern "C" fn thaw_object_set_class_identity(
     if object.is_null() || marker.is_null() {
         return false;
     }
-    let Ok(marker) = CStr::from_ptr(marker).to_str() else {
-        return false;
-    };
-    let Some(identities) = marker.strip_prefix("__thaw_class_identity_\u{1e}") else {
+    let Some(parts) = identity_parts(marker) else {
         return false;
     };
     thaw_arena::register_metadata_reset_hook(prune_object_states);
     OBJECT_CLASS_IDENTITIES.with(|stored| {
         let mut stored = stored.borrow_mut();
         let metadata = stored.entry(object as usize).or_default();
-        metadata.ancestry = Some(intern(identities));
-        metadata.hidden_markers.insert(intern(marker));
+        metadata.ancestry = Some(parts.ancestry);
+        metadata.hidden_markers.insert_shared(parts.marker.clone(), parts.single);
         if let Some(order) = metadata.own_key_order.as_mut() {
-            order.retain(|name| name != marker);
+            order.retain(|name| **name != *parts.marker);
         }
     });
     true
+}
+
+/// What a class identity marker string yields: its interned ancestry text, the interned marker and the shared
+/// one-marker set.
+#[derive(Clone)]
+struct IdentityParts {
+    ancestry: std::rc::Rc<str>,
+    marker: std::rc::Rc<str>,
+    single: std::rc::Rc<Vec<std::rc::Rc<str>>>,
+}
+
+const IDENTITY_PARTS_MAX: usize = 32;
+
+thread_local! {
+    /// Markers seen at a given address (generated code passes the same constant for every instance of a class), so
+    /// the three string-hash lookups of `intern` / `single_marker_set` run once per class, not once per object.
+    /// An entry is used only when the string at the address still has the cached bytes.
+    static IDENTITY_PARTS: RefCell<Vec<(usize, IdentityParts)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The parts of the marker at `pointer` (`None` when it is not a valid class identity marker).
+///
+/// # Safety
+/// `pointer` must be a valid NUL-terminated string.
+unsafe fn identity_parts(pointer: *const c_char) -> Option<IdentityParts> {
+    let bytes = CStr::from_ptr(pointer).to_bytes();
+    let hit = IDENTITY_PARTS.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(address, parts)| *address == pointer as usize && parts.marker.as_bytes() == bytes)
+            .map(|(_, parts)| parts.clone())
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let marker = std::str::from_utf8(bytes).ok()?;
+    let identities = marker.strip_prefix("__thaw_class_identity_\u{1e}")?;
+    let marker = intern(marker);
+    let parts = IdentityParts {
+        ancestry: intern(identities),
+        single: single_marker_set(marker.clone()),
+        marker,
+    };
+    IDENTITY_PARTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= IDENTITY_PARTS_MAX {
+            cache.remove(0);
+        }
+        cache.push((pointer as usize, parts.clone()));
+    });
+    Some(parts)
 }
 
 #[no_mangle]
