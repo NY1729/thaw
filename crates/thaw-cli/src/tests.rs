@@ -118,6 +118,7 @@ include!("tests/module_graph.rs");
 include!("tests/registry_jit_aggregates.rs");
 include!("tests/registry_jit_primitives.rs");
 include!("tests/registry_runtime.rs");
+include!("tests/shadow_fixes.rs");
 include!("tests/audit2_async_streams.rs");
 include!("tests/string_repeat_fixes.rs");
 include!("tests/http_response_bytes.rs");

@@ -1565,6 +1565,19 @@ impl VisitMut for RenameReferences<'_> {
         self.shadowed = saved;
     }
 
+    /// A function, arrow or constructor body is a `FunctionBody`, not a `BlockStmt`: its own
+    /// `let`/`const`/function/class declarations shadow module-level names just like a block's.
+    fn visit_mut_function_body(&mut self, body: &mut thaw_parser::ast::FunctionBody) {
+        let mut collector = LocalBindingCollector::default();
+        for statement in &body.stmts {
+            statement.visit_with(&mut collector);
+        }
+        let saved = self.shadowed.clone();
+        self.shadowed.extend(collector.names);
+        body.visit_mut_children_with(self);
+        self.shadowed = saved;
+    }
+
     fn visit_mut_catch_clause(&mut self, clause: &mut thaw_parser::ast::CatchClause) {
         let saved = self.shadowed.clone();
         if let Some(parameter) = &clause.param {

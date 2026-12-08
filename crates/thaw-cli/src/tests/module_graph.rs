@@ -2104,3 +2104,31 @@ fn variadic_builtin_call_in_a_non_entry_module_keeps_its_arguments() {
     let _ = std::fs::remove_dir_all(dir);
     assert_eq!(String::from_utf8_lossy(&result.stdout), "/x/y/f /x/y/g\n");
 }
+
+#[test]
+fn function_body_declarations_shadow_module_level_names() {
+    let dir = std::env::temp_dir().join(format!("thaw body shadow {}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"
+        const num = 10;
+        function declared(): number { const num = 20; return num; }
+        const arrow = (): number => { const num = 30; return num; };
+        class Holder {
+            constructor() { const num = 40; console.log(num); }
+            get value(): number { const num = 50; return num; }
+            method(): number { const num = 60; return num; }
+        }
+        console.log(declared(), arrow(), num);
+    "#;
+    std::fs::write(&entry, source).unwrap();
+    let module = module_graph::bundle(
+        &entry, source, &std::collections::HashMap::new(), &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(), &std::collections::HashMap::new(),
+    ).unwrap();
+    let program = thaw_hir::lower_module(&module).unwrap();
+    for function in &program.functions {
+        let body = format!("{:?}", function.body);
+        assert!(!body.contains("__thawmod0_num"), "{} reads the module-level `num`: {body}", function.name);
+    }
+}
