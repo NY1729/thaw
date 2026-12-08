@@ -314,3 +314,16 @@ fn for_of_using_head_expression_sees_the_binding_in_its_tdz() {
         .expect("runs");
     assert_eq!(it.to_str(&v).to_string(), "ReferenceError,1");
 }
+
+// `using of` heads: a plain loop declaring `of`, and `await using of of` iterating into `of`.
+#[test]
+fn using_of_heads_declare_a_binding_named_of() {
+    let mut it = Interp::new();
+    let v = it
+        .run_sloppy(
+            "var n = 0; for (using of = null; n < 2; n++) { } \
+             async function f() { for (await using of of []) { } } f().then(() => 0); 'ok'",
+        )
+        .expect("runs");
+    assert_eq!(it.to_str(&v).to_string(), "ok");
+}
