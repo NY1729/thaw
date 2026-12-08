@@ -418,6 +418,10 @@ fn wtf8_continuation(byte: u8) -> bool {
 /// Decodes WTF-8 bytes to UTF-16 code units, preserving lone surrogates.
 /// Malformed bytes decode as U+FFFD (one per stray byte).
 pub fn wtf8_decode_utf16(bytes: &[u8]) -> Vec<u16> {
+    // all-ASCII input (the common case) widens byte for byte
+    if bytes.is_ascii() {
+        return bytes.iter().map(|&b| u16::from(b)).collect();
+    }
     let mut units = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
@@ -504,6 +508,10 @@ pub fn wtf8_push_code_point(bytes: &mut Vec<u8>, code: u32) {
 /// into one astral code point and leaving a lone surrogate as a 3-byte
 /// sequence.
 pub fn wtf8_encode_utf16(units: &[u16]) -> Vec<u8> {
+    // all-ASCII input narrows byte for byte, without a push per code point
+    if units.iter().all(|&u| u < 0x80) {
+        return units.iter().map(|&u| u as u8).collect();
+    }
     let mut bytes = Vec::with_capacity(units.len());
     let mut index = 0;
     while index < units.len() {
