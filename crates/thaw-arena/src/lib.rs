@@ -133,6 +133,7 @@ thread_local! {
     static PINNED: RefCell<BTreeMap<usize, usize>> = const { RefCell::new(BTreeMap::new()) };
     static RESET_HOOKS: RefCell<Vec<fn(bool)>> = const { RefCell::new(Vec::new()) };
     static METADATA_RESET_HOOKS: RefCell<Vec<fn(bool)>> = const { RefCell::new(Vec::new()) };
+    static LAST_METADATA_HOOK: Cell<usize> = const { Cell::new(0) };
     static RESET_ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// Bytes handed out since the last reset, and the amount after which
     /// `reset_if_grown` reclaims again.
@@ -677,6 +678,12 @@ fn run_reset_hooks(tracing: bool) {
 /// Registers cleanup of Rust-only side-table metadata before release callbacks.
 /// Hooks must not call Host/user code, allocate arena payloads, or reset recursively.
 pub fn register_metadata_reset_hook(hook: fn(bool)) {
+    // objects register on every creation: the hook registered last is one plain TLS load away
+    let id = hook as usize;
+    if LAST_METADATA_HOOK.get() == id {
+        return;
+    }
+    LAST_METADATA_HOOK.set(id);
     METADATA_RESET_HOOKS.with(|hooks| {
         let mut hooks = hooks.borrow_mut();
         if !hooks.contains(&hook) {

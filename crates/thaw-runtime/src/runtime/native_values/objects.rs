@@ -1,35 +1,36 @@
+// The pointer-keyed tables are const-initialised (no lazy-init check on each `with`) and hash with the cheap
+// pointer hasher: their keys are addresses, and none of them is ever iterated in table order.
 thread_local! {
-    static OBJECT_STATES: RefCell<HashMap<usize, u8>> = RefCell::new(HashMap::new());
+    static OBJECT_STATES: RefCell<PtrMap<u8>> = const { RefCell::new(ptr_map()) };
     // ponytail: side-table keeps the native object ABI stable; use object headers if profiling
     // shows the pointer lookup matters.
-    static OBJECT_ACCESSORS: RefCell<HashMap<usize, HashMap<String, [usize; 2]>>> =
-        RefCell::new(HashMap::new());
+    static OBJECT_ACCESSORS: RefCell<PtrMap<HashMap<String, [usize; 2]>>> =
+        const { RefCell::new(ptr_map()) };
     // Descriptor attributes belong to the original native allocation, not a
     // transient Json/retired-engine projection. Three bits model writable,
     // enumerable, and configurable for a visible fixed data field.
-    static OBJECT_PROPERTY_FLAGS: RefCell<HashMap<usize, HashMap<String, u8>>> =
-        RefCell::new(HashMap::new());
+    static OBJECT_PROPERTY_FLAGS: RefCell<PtrMap<HashMap<String, u8>>> =
+        const { RefCell::new(ptr_map()) };
     // The full typed view is retained when a pointer is structurally narrowed.
     // Layout checks include fields by exact name/type, regardless of order. The closure is an arena child of its owner and runs only on the
     // first reference projection.
-    static OBJECT_PROJECTORS: RefCell<HashMap<usize, (String, usize)>> =
-        RefCell::new(HashMap::new());
+    static OBJECT_PROJECTORS: RefCell<PtrMap<(String, usize)>> =
+        const { RefCell::new(ptr_map()) };
     // A thrown Error record's `() -> Json` describer, so a catch can read the
     // record without any retired-engine projection. Arena child of its owner like a
     // projector.
-    static OBJECT_DESCRIBERS: RefCell<HashMap<usize, usize>> =
-        RefCell::new(HashMap::new());
+    static OBJECT_DESCRIBERS: RefCell<PtrMap<usize>> = const { RefCell::new(ptr_map()) };
     // A structural alias can enumerate fields in a different order from the
     // physical allocation. Record its original byte offsets at the first
     // type-erasure boundary, without copying or changing the object ABI.
     #[allow(clippy::type_complexity)]
-    static OBJECT_FIELD_OFFSETS: RefCell<HashMap<usize, (String, HashMap<String, u64>)>> =
-        RefCell::new(HashMap::new());
+    static OBJECT_FIELD_OFFSETS: RefCell<PtrMap<(String, HashMap<String, u64>)>> =
+        const { RefCell::new(ptr_map()) };
     // The source HIR type carries class ancestry in the marker field name;
     // the compiled object stores only that field's Boolean value. Keep the
     // marker beside the allocation so an extracted method can validate the
     // actual receiver after function values flow through aliases/containers.
-    static OBJECT_CLASS_IDENTITIES: RefCell<PtrMap<ObjectClassMetadata>> = RefCell::new(PtrMap::default());
+    static OBJECT_CLASS_IDENTITIES: RefCell<PtrMap<ObjectClassMetadata>> = const { RefCell::new(ptr_map()) };
 }
 
 #[derive(Default)]
@@ -76,12 +77,11 @@ impl MarkerSet {
     }
 }
 
-type MarkerSetCache = HashMap<std::rc::Rc<str>, std::rc::Rc<Vec<std::rc::Rc<str>>>>;
-
-thread_local! {
-    static SINGLE_MARKER_SETS: RefCell<MarkerSetCache> =
-        RefCell::new(HashMap::new());
-}
+type MarkerSetCache = HashMap<
+    std::rc::Rc<str>,
+    std::rc::Rc<Vec<std::rc::Rc<str>>>,
+    std::hash::BuildHasherDefault<PtrHasher>,
+>;
 
 /// The shared `{marker}` set of a class (one allocation per distinct marker).
 fn single_marker_set(marker: std::rc::Rc<str>) -> std::rc::Rc<Vec<std::rc::Rc<str>>> {
@@ -110,9 +110,16 @@ impl std::hash::Hasher for PtrHasher {
 
 type PtrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
+const fn ptr_map<V>() -> PtrMap<V> {
+    HashMap::with_hasher(std::hash::BuildHasherDefault::new())
+}
+
 thread_local! {
-    static INTERNED: RefCell<std::collections::HashSet<std::rc::Rc<str>>> =
-        RefCell::new(std::collections::HashSet::new());
+    // marker/ancestry texts are short: the byte-wise hasher beats SipHash on every object creation
+    static INTERNED: RefCell<std::collections::HashSet<std::rc::Rc<str>, std::hash::BuildHasherDefault<PtrHasher>>> =
+        const { RefCell::new(std::collections::HashSet::with_hasher(std::hash::BuildHasherDefault::new())) };
+    static SINGLE_MARKER_SETS: RefCell<MarkerSetCache> =
+        const { RefCell::new(HashMap::with_hasher(std::hash::BuildHasherDefault::new())) };
 }
 
 /// One shared allocation per distinct marker/ancestry text.
