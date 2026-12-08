@@ -704,6 +704,15 @@ impl<'a> FnLowerer<'a> {
         call: &CallExpr,
         receiver_name: &str,
     ) -> Result<Option<HirExpr>, String> {
+        // `pop()` removes the last element in place and evaluates to it (`undefined` for an empty array)
+        // (`shift()` likewise from the front; the rest of the elements move down by one)
+        if (name == "pop" || name == "shift") && call.args.is_empty() {
+            let intrinsic = if name == "pop" { "__thaw_json_array_pop" } else { "__thaw_json_array_shift" };
+            return Ok(Some(HirExpr::Call(
+                Box::new(HirExpr::Var(intrinsic.into())),
+                vec![HirExpr::Var(receiver_name.to_string())],
+            )));
+        }
         if name != "push" || call.args.is_empty() || call.args.iter().any(|argument| argument.spread.is_some()) {
             return Ok(None);
         }

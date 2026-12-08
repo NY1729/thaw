@@ -293,6 +293,66 @@ fn builds_and_runs_instanceof_against_a_local_class() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// `pop` and `shift` on an `any[]` work in place and print what Node prints: the removed element, `undefined` for an
+/// empty array or a hole, the new length, aliases, and a few thousand of them in a loop (they were quadratic).
+#[test]
+fn builds_and_runs_pop_and_shift_on_any_arrays_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-any-array-pop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("main.ts");
+    let output = dir.join("app");
+    std::fs::write(
+        &source,
+        r#"function main(): void {
+  const rows: any[] = [];
+  rows.push(1, "two", { k: 3 }, [4, 5], null, true);
+  console.log(rows.pop(), rows.length);
+  console.log(rows.pop(), rows.length);
+  console.log(JSON.stringify(rows.pop()), rows.length);
+  console.log(JSON.stringify(rows.pop()), rows.length);
+  console.log(rows.pop(), rows.length);
+  console.log(rows.pop(), rows.length);
+  const empty: any[] = [];
+  const e: any = empty.pop();
+  console.log(e === undefined, typeof e, empty.length);
+  const holes: any[] = [1, , 3];
+  holes.push(undefined);
+  console.log(holes.pop() === undefined, holes.length);
+  console.log(holes.pop(), holes.length);
+  console.log(holes.pop() === undefined, holes.length, 1 in holes);
+  const seen: any = rows;
+  seen.push(7, 8);
+  console.log(seen.pop(), rows.length, rows[0]);
+  const stack: any[] = [];
+  for (let i = 0; i < 3000; i++) stack.push(i);
+  let sum: number = 0;
+  while (stack.length > 0) sum += stack.pop();
+  console.log(sum, stack.length);
+  const q: any[] = [];
+  q.push("a", "b", "c");
+  console.log(q.shift(), q.length, JSON.stringify(q), q.shift(), q.shift(), q.shift(), q.length);
+  const sh: any[] = [, 2, , 4];
+  console.log(sh.shift() === undefined, sh.length, 0 in sh, 1 in sh, JSON.stringify(sh));
+  const queue: any[] = [];
+  for (let i = 0; i < 3000; i++) queue.push(i);
+  let first: number = 0;
+  while (queue.length > 0) first += queue.shift();
+  console.log(first, queue.length);
+}
+"#,
+    )
+    .unwrap();
+    build(&source, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout),
+        "true 5\nnull 4\n[4,5] 3\n{\"k\":3} 2\ntwo 1\n1 0\ntrue undefined 0\ntrue 3\n3 2\ntrue 1 false\n8 1 7\n\
+         4498500 0\na 2 [\"b\",\"c\"] b c undefined 0\ntrue 3 true false [2,null,4]\n4498500 0\n"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Building, stringifying and parsing a few thousand `any` rows, plus a cyclic value, prints what Node prints. The
 /// destroy of the many Boxes that alias one big array used to traverse it once per alias (quadratic).
 #[test]

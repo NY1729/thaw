@@ -3348,6 +3348,13 @@ impl<'ctx> HirCompiler<'ctx> {
             i8_ptr.fn_type(&[i8_ptr.into(), i8_ptr.into()], false),
             Some(Linkage::External),
         );
+        for name in ["thaw_json_array_pop", "thaw_json_array_shift"] {
+            self.module.add_function(
+                name,
+                i8_ptr.fn_type(&[i8_ptr.into()], false),
+                Some(Linkage::External),
+            );
+        }
         self.module.add_function(
             "thaw_json_array_slice",
             i8_ptr.fn_type(&[i8_ptr.into(), self.context.i64_type().into()], false),
