@@ -31,8 +31,8 @@ fn hot_type_sizes_are_pinned() {
 const VALUE: usize = 16;
 const SLOT: usize = 24;
 const PROP: usize = 48;
-const KIND: usize = 80;
-const OBJDATA: usize = 216;
+const KIND: usize = 32; // was 80: Map, Set, Promise, Typed and ArgMap payloads are boxed
+const OBJDATA: usize = 144; // was 216: the Kind above, and the boxed property key index
 const SCOPE: usize = 120;
 const BINDING: usize = 24;
 // 224 on main, plus the 8 bytes of `BodyCell`'s boxed lazy part
