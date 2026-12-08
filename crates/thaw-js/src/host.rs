@@ -1851,6 +1851,57 @@ thread_local! {
     static NEXT_STORE_PIN: Cell<u64> = const { Cell::new(1) };
 }
 
+/// What identifies a native byte view crossing into thaw-js: the interpreter (one package), the store's address and
+/// length, the view's offset and length, and the wire kind.
+type ExternalKey = (usize, usize, usize, usize, usize, u8);
+
+thread_local! {
+    /// The realm object a native byte view already decoded to, so the same live view crosses as the same object
+    /// (`assert.strictEqual(buf.buffer, ab)`). Weak: the entry dies with the object.
+    static EXTERNAL_IDENTITY: RefCell<HashMap<ExternalKey, std::rc::Weak<crate::ObjData>>> = RefCell::new(HashMap::new());
+}
+
+/// The object a previous crossing of the same view produced, if it is still alive and still views that memory (a detached
+/// or resized store no longer matches, so a stale object is never handed back).
+fn external_identity_get(key: &ExternalKey) -> Option<Value> {
+    let found =
+        EXTERNAL_IDENTITY.with(|table| table.borrow().get(key).and_then(std::rc::Weak::upgrade));
+    let Some(object) = found else {
+        EXTERNAL_IDENTITY.with(|table| table.borrow_mut().remove(key));
+        return None;
+    };
+    let data = match &*object.kind.borrow() {
+        Kind::ArrayBuffer(data) => Some(data.clone()),
+        Kind::Typed(typed) => Some(typed.data.clone()),
+        _ => None,
+    };
+    let current = data.is_some_and(|data| {
+        let (pointer, length) = crate::typed::bytes_raw(&data);
+        // (an empty store keeps a dangling address: only its length identifies it)
+        !crate::typed::is_detached(&data)
+            && (length == 0 || pointer as usize == key.1)
+            && length == key.2
+    });
+    if current {
+        Some(Value::Object(object))
+    } else {
+        EXTERNAL_IDENTITY.with(|table| table.borrow_mut().remove(key));
+        None
+    }
+}
+
+fn external_identity_set(key: ExternalKey, value: &Value) {
+    let Value::Object(object) = value else { return };
+    EXTERNAL_IDENTITY.with(|table| {
+        let mut table = table.borrow_mut();
+        // dead entries only matter for memory: sweep when the table has grown
+        if table.len() >= 1024 && table.len().is_power_of_two() {
+            table.retain(|_, weak| weak.strong_count() > 0);
+        }
+        table.insert(key, Rc::downgrade(object));
+    });
+}
+
 /// Pins `store` for the compiled program and returns the id it passes back to `thaw_tjs_release_store`.
 pub(crate) fn pin_store(store: &crate::typed::Bytes) -> u64 {
     let id = NEXT_STORE_PIN.with(|next| next.replace(next.get() + 1));
@@ -2272,6 +2323,114 @@ impl GraphCx {
     }
 }
 
+/// Decodes the fields of a byte-store node (`{"x":{p,sl,o,l,k,pin,u}}`, or the `x` field of a `__thaw_tjs_bytes__` call
+/// argument): a byte store of the compiled program, aliased (no copy). `p`/`sl` are the whole store's address and
+/// length, `o`/`l` the view's offset and length, `k` the kind (0 Buffer, 1 ArrayBuffer, 2 DataView, 3 Uint8Array, 16+
+/// typed array); the program keeps the store pinned until this side's store drops (`thaw_bytes_unpin`). The same live
+/// view decodes to the same object while it is alive and still views that memory.
+fn decode_external_node(it: &mut Interp, parts: &[(String, Native)]) -> Result<Value, String> {
+    let number = |name: &str| match parts.iter().find(|(key, _)| key == name) {
+        Some((_, Native::Number(n))) => *n,
+        _ => 0.0,
+    };
+    let (ptr, store_len, off, len, kind, pin) = (
+        number("p") as usize as *mut u8,
+        number("sl") as usize,
+        number("o") as usize,
+        number("l") as usize,
+        number("k") as u8,
+        number("pin") as u64,
+    );
+    // A typed array node (`k` >= 16) counts `l` in elements, not bytes.
+    let typed = crate::typed::Ty::from_wire_kind(kind);
+    let byte_len = len.checked_mul(typed.map_or(1, crate::typed::Ty::size));
+    if byte_len
+        .and_then(|bytes| off.checked_add(bytes))
+        .is_none_or(|end| end > store_len)
+    {
+        return Err("malformed byte store node".into());
+    }
+    // `u` is the address of the program's `thaw_bytes_unpin` (carried on the wire so this crate needs no link
+    // dependency on it; 0 when the writer pinned nothing).
+    let unpin = number("u") as usize;
+    if number("sh") != 0.0 {
+        crate::typed::SAB_SHARE.with(|slot| slot.set(number("sh") as usize));
+    }
+    // A shared store (`sh`: the program's share function) becomes a real SharedArrayBuffer (atomic `Atomics`).
+    if number("sh") != 0.0 && matches!(kind, 1 | 0 | 3 | 16..) && (ptr as usize).is_multiple_of(8) {
+        let view = match kind {
+            1 => None,
+            16.. => typed.map(|ty| (ty, off, len)),
+            _ => Some((crate::typed::Ty::U8, off, len)),
+        };
+        if kind == 1 || view.is_some() {
+            // SAFETY: the program's shared store is valid for `store_len` bytes until `unpin(pin)`.
+            let shared = unsafe { it.shared_external(ptr, store_len, view, unpin, pin) };
+            return Ok(shared);
+        }
+    }
+    // The same live view crossing again is the same realm object (a `DataView` is rebuilt each time: it holds
+    // no state of its own). The pin this crossing took is not needed then: release it.
+    let identity: ExternalKey = (
+        it as *const Interp as usize,
+        ptr as usize,
+        store_len,
+        off,
+        len,
+        kind,
+    );
+    if kind != 2 {
+        if let Some(existing) = external_identity_get(&identity) {
+            if unpin != 0 {
+                // SAFETY: the same process wrote the address of an `extern "C" fn(u64)`.
+                let unpin: extern "C" fn(u64) = unsafe { std::mem::transmute(unpin) };
+                unpin(pin);
+            }
+            return Ok(existing);
+        }
+    }
+    let release: Box<dyn FnOnce()> = Box::new(move || {
+        if unpin != 0 {
+            // SAFETY: the same process wrote the address of an `extern "C" fn(u64)`.
+            let unpin: extern "C" fn(u64) = unsafe { std::mem::transmute(unpin) };
+            unpin(pin);
+        }
+    });
+    // SAFETY: the compiled program's store is valid for `store_len` bytes and stays pinned until `release`.
+    let created = match kind {
+        16.. => match typed {
+            Some(ty) => unsafe { it.typed_external(ptr, store_len, off, len, ty, release) },
+            None => return Err("malformed byte store node".into()),
+        },
+        1 | 2 => {
+            let ab = unsafe { it.array_buffer_external(ptr, store_len, release) };
+            if kind == 2 {
+                let args = [ab, Value::Number(off as f64), Value::Number(len as f64)];
+                construct_global(it, "DataView", &args).unwrap_or(Value::Undefined)
+            } else {
+                ab
+            }
+        }
+        _ => {
+            let view = unsafe { it.u8_external(ptr, store_len, off, len, release) };
+            if kind == 0 {
+                let global = it.global.clone();
+                let proto = it
+                    .lookup(&global, "Buffer")
+                    .and_then(|b| it.get(&b, "prototype").ok());
+                if let (Value::Object(o), Some(Value::Object(p))) = (&view, proto) {
+                    *o.proto.borrow_mut() = Some(p);
+                }
+            }
+            view
+        }
+    };
+    if kind != 2 {
+        external_identity_set(identity, &created);
+    }
+    Ok(created)
+}
+
 /// One graph-wire token (`{"v":..}`, `{"r":i}`, `{"nf":..}`, `{"u":1}`) as a value.
 pub(crate) fn graph_token(
     it: &mut Interp,
@@ -2583,88 +2742,7 @@ fn graph_node(
         // `{"x":{p,sl,o,l,k,pin,u}}`: a byte store of the compiled program, aliased (no copy). `p`/`sl` are the whole store's
         // address and length, `o`/`l` the view's offset and length, `k` the kind (0 Buffer, 1 ArrayBuffer, 2 DataView,
         // 3 Uint8Array); the program keeps the store pinned until this side's store drops (`thaw_bytes_unpin`).
-        [(k, Native::Object(parts))] if k == "x" => {
-            let number = |name: &str| match parts.iter().find(|(key, _)| key == name) {
-                Some((_, Native::Number(n))) => *n,
-                _ => 0.0,
-            };
-            let (ptr, store_len, off, len, kind, pin) = (
-                number("p") as usize as *mut u8,
-                number("sl") as usize,
-                number("o") as usize,
-                number("l") as usize,
-                number("k") as u8,
-                number("pin") as u64,
-            );
-            // A typed array node (`k` >= 16) counts `l` in elements, not bytes.
-            let typed = crate::typed::Ty::from_wire_kind(kind);
-            let byte_len = len.checked_mul(typed.map_or(1, crate::typed::Ty::size));
-            if byte_len
-                .and_then(|bytes| off.checked_add(bytes))
-                .is_none_or(|end| end > store_len)
-            {
-                return Err("malformed byte store node".into());
-            }
-            // `u` is the address of the program's `thaw_bytes_unpin` (carried on the wire so this crate needs no link
-            // dependency on it; 0 when the writer pinned nothing).
-            let unpin = number("u") as usize;
-            if number("sh") != 0.0 {
-                crate::typed::SAB_SHARE.with(|slot| slot.set(number("sh") as usize));
-            }
-            // A shared store (`sh`: the program's share function) becomes a real SharedArrayBuffer (atomic `Atomics`).
-            if number("sh") != 0.0
-                && matches!(kind, 1 | 0 | 3 | 16..)
-                && (ptr as usize).is_multiple_of(8)
-            {
-                let view = match kind {
-                    1 => None,
-                    16.. => typed.map(|ty| (ty, off, len)),
-                    _ => Some((crate::typed::Ty::U8, off, len)),
-                };
-                if kind == 1 || view.is_some() {
-                    // SAFETY: the program's shared store is valid for `store_len` bytes until `unpin(pin)`.
-                    let shared = unsafe { it.shared_external(ptr, store_len, view, unpin, pin) };
-                    cx.memo[index] = Some(shared.clone());
-                    return Ok(shared);
-                }
-            }
-            let release: Box<dyn FnOnce()> = Box::new(move || {
-                if unpin != 0 {
-                    // SAFETY: the same process wrote the address of an `extern "C" fn(u64)`.
-                    let unpin: extern "C" fn(u64) = unsafe { std::mem::transmute(unpin) };
-                    unpin(pin);
-                }
-            });
-            // SAFETY: the compiled program's store is valid for `store_len` bytes and stays pinned until `release`.
-            match kind {
-                16.. => match typed {
-                    Some(ty) => unsafe { it.typed_external(ptr, store_len, off, len, ty, release) },
-                    None => return Err("malformed byte store node".into()),
-                },
-                1 | 2 => {
-                    let ab = unsafe { it.array_buffer_external(ptr, store_len, release) };
-                    if kind == 2 {
-                        let args = [ab, Value::Number(off as f64), Value::Number(len as f64)];
-                        construct_global(it, "DataView", &args).unwrap_or(Value::Undefined)
-                    } else {
-                        ab
-                    }
-                }
-                _ => {
-                    let view = unsafe { it.u8_external(ptr, store_len, off, len, release) };
-                    if kind == 0 {
-                        let global = it.global.clone();
-                        let proto = it
-                            .lookup(&global, "Buffer")
-                            .and_then(|b| it.get(&b, "prototype").ok());
-                        if let (Value::Object(o), Some(Value::Object(p))) = (&view, proto) {
-                            *o.proto.borrow_mut() = Some(p);
-                        }
-                    }
-                    view
-                }
-            }
-        }
+        [(k, Native::Object(parts))] if k == "x" => decode_external_node(it, parts)?,
         // `{"b":[0..255,...]}`: a branded Buffer/ArrayBuffer wrapper from compiled code, rebuilt as a `Buffer` exactly
         // like the `__thaw_tjs_bytes__` arm of `to_value`.
         [(k, Native::Array(items)), rest @ ..] if k == "b" => {
@@ -7691,6 +7769,13 @@ pub fn to_value(it: &mut Interp, n: &Native) -> Value {
             let Native::Object(parts) = &fields[0].1 else {
                 unreachable!()
             };
+            // `"x"`: the program's byte store aliased in place (the same node a graph carries), so the same view is the
+            // same object each time it crosses and a write on either side is seen by the other.
+            if let Some((_, Native::Object(node))) = parts.iter().find(|(k, _)| k == "x") {
+                if let Ok(aliased) = decode_external_node(it, node) {
+                    return aliased;
+                }
+            }
             let bytes = match parts.iter().find(|(k, _)| k == "b64") {
                 Some((_, Native::Str(s))) => {
                     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s.as_str())
@@ -10651,6 +10736,54 @@ mod graph_bytes_node_tests {
                 _ => assert_eq!(Interp::view_bytes(&value).map(|b| b.len()), Some(len)),
             }
         }
+    }
+
+    fn same_object(left: &Value, right: &Value) -> bool {
+        matches!((left, right), (Value::Object(left), Value::Object(right)) if Rc::ptr_eq(left, right))
+    }
+
+    #[test]
+    fn graph_x_node_of_the_same_view_decodes_to_the_same_object() {
+        let mut backing = vec![0u8; 8];
+        for (kind, len) in [(0u8, 8usize), (1, 8), (3, 8), (16 + 3, 1)] {
+            let wire = x_wire(&mut backing, 0, len, kind);
+            let (_, first) = decode_wire(&wire).unwrap();
+            let (_, second) = decode_wire(&wire).unwrap();
+            assert!(
+                same_object(&first, &second),
+                "kind {kind}: two crossings of one view are one object"
+            );
+        }
+        // a different window of the store, or another kind, is another object
+        let (_, whole) = decode_wire(&x_wire(&mut backing, 0, 8, 3)).unwrap();
+        let (_, window) = decode_wire(&x_wire(&mut backing, 2, 4, 3)).unwrap();
+        let (_, buffer) = decode_wire(&x_wire(&mut backing, 0, 8, 0)).unwrap();
+        assert!(!same_object(&whole, &window));
+        assert!(!same_object(&whole, &buffer));
+    }
+
+    #[test]
+    fn graph_x_node_after_a_detach_or_a_resize_is_a_fresh_object() {
+        let mut backing = vec![0u8; 8];
+        let wire = x_wire(&mut backing, 0, 8, 1);
+        let (_, first) = decode_wire(&wire).unwrap();
+        let (_, again) = decode_wire(&wire).unwrap();
+        assert!(same_object(&first, &again));
+        // the object is detached (`transfer()`, `structuredClone(.., { transfer })`): it must not come back
+        let data = Interp::bytes_of_buffer(&first).expect("an ArrayBuffer");
+        crate::typed::detach_bytes(&data);
+        let (_, fresh) = decode_wire(&wire).unwrap();
+        assert!(
+            !same_object(&first, &fresh),
+            "a detached object is never handed out again"
+        );
+        assert_eq!(
+            Interp::bytes_of_buffer(&fresh).map(|b| b.borrow().len()),
+            Some(8)
+        );
+        // the program's store changed length (a resize): the old key no longer matches, so it is a new object
+        let (_, small) = decode_wire(&x_wire(&mut backing[..4], 0, 4, 1)).unwrap();
+        assert!(!same_object(&fresh, &small));
     }
 
     #[test]

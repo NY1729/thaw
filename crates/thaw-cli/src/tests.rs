@@ -122,6 +122,7 @@ include!("tests/audit2_async_streams.rs");
 include!("tests/http_response_bytes.rs");
 include!("tests/buffer_holes5_tests.rs");
 include!("tests/failure_conformance_builds.rs");
+include!("tests/bytes_identity_tests.rs");
 include!("tests/bytes_fs_crypto_process.rs");
 include!("tests/registry_fallback.rs");
 include!("tests/thaw_js_routing.rs");
