@@ -888,6 +888,34 @@ impl<'a> FnLowerer<'a> {
         HirExpr::Var(name)
     }
 
+    /// A non-trivial argument expression (a captured callback parameter, a member read, ...) bound once to a typed temp so
+    /// `bytes_offset_type_check` can inspect it without evaluating it twice.
+    fn bind_bytes_argument(
+        &mut self,
+        argument: HirExpr,
+        bindings: &mut Vec<LoweredBinding>,
+    ) -> Result<HirExpr, String> {
+        let mut ty = self.infer_expr_type(&argument)?;
+        if matches!(argument, HirExpr::Var(_) | HirExpr::Lit(_)) && ty != HirType::JsValue {
+            return Ok(argument);
+        }
+        // A callback parameter is a live realm value: read it once as `Json` so its `typeof` can be checked.
+        let argument = if ty == HirType::JsValue {
+            ty = HirType::Json;
+            HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![argument])
+        } else {
+            argument
+        };
+        if !matches!(ty, HirType::Str | HirType::StrLiteral(_) | HirType::Bool | HirType::Json) {
+            return Ok(argument);
+        }
+        let name = format!("__thaw_bytes_argument_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), ty.clone());
+        bindings.push((name.clone(), ty, argument));
+        Ok(HirExpr::Var(name))
+    }
+
     /// `throw new RangeError(<parts>)` carrying a Node `code`.
     fn bytes_range_throw(parts: Vec<HirExpr>, code: &str) -> HirExpr {
         Self::bytes_error_throw("RangeError", parts, code)
@@ -1185,10 +1213,12 @@ impl<'a> FnLowerer<'a> {
                     property.sym
                 ));
             };
-            let type_check = self.bytes_offset_type_check(offset)?;
+            // Arguments run left to right: the value expression is bound (evaluated) before the offset one.
             let value = number(self, value.clone())?;
-            let offset = self.bytes_offset_number(offset.clone())?;
             let value = self.bind_bytes_number("__thaw_bytes_write_value", value, &mut bindings);
+            let offset = &self.bind_bytes_argument(offset.clone(), &mut bindings)?;
+            let type_check = self.bytes_offset_type_check(offset)?;
+            let offset = self.bytes_offset_number(offset.clone())?;
             let offset = self.bind_bytes_number("__thaw_bytes_write_offset", offset, &mut bindings);
             // Integer writes also reject a value outside the type's range.
             let bits = (width * 8) as i32;
@@ -1223,6 +1253,7 @@ impl<'a> FnLowerer<'a> {
                     property.sym
                 ));
             };
+            let offset = &self.bind_bytes_argument(offset.clone(), &mut bindings)?;
             let type_check = self.bytes_offset_type_check(offset)?;
             let offset = self.bytes_offset_number(offset.clone())?;
             let offset = self.bind_bytes_number("__thaw_bytes_read_offset", offset, &mut bindings);
