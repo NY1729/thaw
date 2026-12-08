@@ -192,6 +192,48 @@ impl<'ctx> HirCompiler<'ctx> {
                 ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
                     .ok_or("class identity query returned no value".into());
             }
+            // `delete o.f` of an optional field: absent from every key query until written again. A sealed or
+            // frozen object keeps the field, and the (always strict) delete throws.
+            "__thaw_object_delete_field" => {
+                let [object, key] = args else {
+                    return Err("optional field delete expects two operands".into());
+                };
+                let name = match key {
+                    HirExpr::Lit(HirLit::Str(name)) => name.clone(),
+                    _ => String::new(),
+                };
+                let object = self.compile_expr(object)?.into_pointer_value();
+                let key = self.compile_expr(key)?.into_pointer_value();
+                let deleted = self.builder.build_call(
+                    self.module.get_function("thaw_object_delete_field").unwrap(),
+                    &[object.into(), key.into()],
+                    "optional_field_delete",
+                ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
+                    .ok_or("optional field delete returned no value")?.into_int_value();
+                let function = self.current_function();
+                let denied = self.context.append_basic_block(function, "optional_delete_denied");
+                let allowed = self.context.append_basic_block(function, "optional_delete_allowed");
+                self.builder.build_conditional_branch(deleted, allowed, denied)
+                    .map_err(|error| error.to_string())?;
+                self.builder.position_at_end(denied);
+                self.compile_throw_type_error(&format!("Cannot delete property '{name}' of #<Object>"))?;
+                self.builder.position_at_end(allowed);
+                return Ok(deleted.into());
+            }
+            // A write to an optional field: a deleted field becomes present again (and last).
+            "__thaw_object_field_restore" => {
+                let [object, key] = args else {
+                    return Err("optional field restore expects two operands".into());
+                };
+                let object = self.compile_expr(object)?.into_pointer_value();
+                let key = self.compile_expr(key)?.into_pointer_value();
+                self.builder.build_call(
+                    self.module.get_function("thaw_object_field_restore").unwrap(),
+                    &[object.into(), key.into()],
+                    "optional_field_restore",
+                ).map_err(|error| error.to_string())?;
+                return Ok(self.context.bool_type().const_int(1, false).into());
+            }
             "__thaw_object_marker_hidden" => {
                 let [object, marker] = args else {
                     return Err("object marker query expects two operands".into());

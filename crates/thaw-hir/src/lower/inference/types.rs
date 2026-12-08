@@ -749,6 +749,16 @@ impl<'a> FnLowerer<'a> {
                         }
                         return Ok(HirType::Bool);
                     }
+                    "__thaw_object_delete_field" | "__thaw_object_field_restore" => {
+                        let [object, key] = args.as_slice() else {
+                            return Err("optional field delete/restore expects an object and a name".into());
+                        };
+                        if !matches!(self.infer_expr_type(object)?, HirType::Object(_)) {
+                            return Err("optional field delete/restore requires a fixed object".into());
+                        }
+                        self.expect_type(&HirType::Str, key, "optional field name")?;
+                        return Ok(HirType::Bool);
+                    }
                     "__thaw_object_marker_hidden" => {
                         let [object, marker] = args.as_slice() else {
                             return Err("object marker query expects an object and a name".into());

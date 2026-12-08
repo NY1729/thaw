@@ -195,8 +195,11 @@ impl<'a> FnLowerer<'a> {
             return Err("fixed own-key dispatch requires a bound receiver".into());
         }
         let ordered = ecmascript_field_order(fields);
-        if !fields.iter().any(|(name, _)| name.starts_with("__thaw_class_identity_\u{1e}")) {
-            // Only compiler markers can change visibility or insertion rank.
+        if !fields.iter().any(|(name, ty)| {
+            name.starts_with("__thaw_class_identity_\u{1e}") || matches!(ty, HirType::Optional(_))
+        }) {
+            // Only compiler markers and optional fields (`delete` makes one absent, a later write re-adds it
+            // last) can change visibility or insertion rank.
             // Even after rest removes a marker, other keys keep static relative
             // order, so ordinary fixed layouts stay on the linear path.
             let mut static_actions = actions.into_iter().map(|(index, body)| {

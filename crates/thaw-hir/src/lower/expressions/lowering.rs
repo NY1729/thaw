@@ -3440,6 +3440,21 @@ impl<'a> FnLowerer<'a> {
                             for comparison in comparisons {
                                 result = self.lower_logical_expr(result, comparison, false)?;
                             }
+                            // `delete` makes an optional field absent: no longer `in` the object.
+                            if matches!(&right_type, HirType::Object(fields)
+                                if fields.iter().any(|(_, ty)| matches!(ty, HirType::Optional(_))))
+                            {
+                                let hidden = HirExpr::Call(
+                                    Box::new(HirExpr::Var("__thaw_object_marker_hidden".into())),
+                                    vec![HirExpr::Var(right_name.clone()), HirExpr::Var(left_name.clone())],
+                                );
+                                result = HirExpr::Conditional(
+                                    Box::new(hidden),
+                                    Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                                    Box::new(result),
+                                    HirType::Bool,
+                                );
+                            }
                             self.wrap_call_argument_bindings(
                                 result,
                             &[
@@ -3895,22 +3910,41 @@ impl<'a> FnLowerer<'a> {
                                     raw: None,
                                 }))),
                             });
-                            let clear = Expr::Assign(swc_ecma_ast::AssignExpr {
+                            // The receiver is evaluated once. The field is cleared (reads give `undefined`) and
+                            // marked absent: the check first (a sealed or frozen object throws before anything
+                            // changes), then the clear (its write would otherwise mark the field present again),
+                            // then the mark.
+                            let name = format!("__thaw_delete_optional_{}", self.next_binding);
+                            self.next_binding += 1;
+                            self.scope.insert(name.clone(), object_type.clone());
+                            let mut rebound = member.clone();
+                            rebound.obj = Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                                name.clone().into(),
+                                member.span,
+                            )));
+                            let clear = self.lower_expr(&Expr::Assign(swc_ecma_ast::AssignExpr {
                                 span: member.span,
                                 op: swc_ecma_ast::AssignOp::Assign,
                                 left: swc_ecma_ast::AssignTarget::Simple(
-                                    swc_ecma_ast::SimpleAssignTarget::Member(member.clone()),
+                                    swc_ecma_ast::SimpleAssignTarget::Member(rebound),
                                 ),
                                 right: Box::new(absent),
-                            });
-                            let done = Expr::Lit(Lit::Bool(swc_ecma_ast::Bool {
-                                span: member.span,
-                                value: true,
-                            }));
-                            return self.lower_expr(&Expr::Seq(swc_ecma_ast::SeqExpr {
-                                span: member.span,
-                                exprs: vec![Box::new(clear), Box::new(done)],
-                            }));
+                            }))?;
+                            let mark = || HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_object_delete_field".into())),
+                                vec![
+                                    HirExpr::Var(name.clone()),
+                                    HirExpr::Lit(HirLit::Str(property.sym.to_string())),
+                                ],
+                            );
+                            let result = HirExpr::EvalThen(
+                                Box::new(mark()),
+                                Box::new(HirExpr::EvalThen(Box::new(clear), Box::new(mark()))),
+                            );
+                            return self.wrap_call_argument_bindings(
+                                result,
+                                &[(name.clone(), object_type.clone(), object)],
+                            );
                         }
                     }
                     // `delete b[i]` of a byte-buffer element throws in strict code (typed or `any`).

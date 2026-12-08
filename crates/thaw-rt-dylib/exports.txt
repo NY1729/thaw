@@ -548,8 +548,11 @@ thaw_object_class_name
 thaw_object_clear_state
 thaw_object_copy_class_identity
 thaw_object_copy_state
+thaw_object_delete_field
 thaw_object_describer
+thaw_object_field_deleted
 thaw_object_field_offset
+thaw_object_field_restore
 thaw_object_full_has_own
 thaw_object_full_own_keys
 thaw_object_has_class_identity
