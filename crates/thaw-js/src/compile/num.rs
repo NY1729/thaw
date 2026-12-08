@@ -222,13 +222,13 @@ pub(crate) fn spec(op: B, l: Leaf, r: Leaf) -> Ex {
     }
 }
 
-fn fast_ex<F>(op: B, l: Leaf, r: Leaf, fast: F) -> Ex
+fn fast_ex_node<L: Opd, R: Opd, F>(op: B, l: L, r: R, fast: F) -> Ex
 where
     F: Fn(f64, f64) -> Value + 'static,
 {
     mk_ex(move |it, f| {
-        let lv = l.eval_n(it, f)?;
-        let rv = r.eval_n(it, f)?;
+        let lv = l.eval(it, f)?;
+        let rv = r.eval(it, f)?;
         if let (Num2::N(x), Num2::N(y)) = (&lv, &rv) {
             return Ok(fast(*x, *y));
         }
@@ -316,30 +316,42 @@ where
     })
 }
 
-/// Picks the node for the right operand's shape (the left one is already fixed).
-fn nm_right<L: Opd, F>(op: B, l: L, r: Side, fast: F) -> Nm
-where
-    F: Fn(f64, f64) -> f64 + 'static,
-{
-    match r {
-        Side::L(Leaf::Slot(k)) => nm_node(op, l, SlotO(k), fast),
-        Side::L(Leaf::Const(Value::Number(c))) => nm_node(op, l, ConstO(c), fast),
-        Side::N(n) => nm_node(op, l, NmO(n), fast),
-        r => nm_node(op, l, r, fast),
-    }
+/// Calls `$build(op, l, r, fast)` with the operands wrapped in their statically known shapes: a slot, a Number
+/// literal or a number-valued child reads inline, any other shape goes through the run-time `Side` match.
+// ponytail: 3 x 4 shape pairs per node family; other shapes (calls, elements, strings) use the run-time match.
+macro_rules! by_shape {
+    ($build:ident, $op:expr, $l:expr, $r:expr, $fast:expr) => {{
+        let (op, fast) = ($op, $fast);
+        match $l {
+            Side::L(Leaf::Slot(k)) => by_shape!(@r $build, op, SlotO(k), $r, fast),
+            Side::N(n) => by_shape!(@r $build, op, NmO(n), $r, fast),
+            l => by_shape!(@r $build, op, l, $r, fast),
+        }
+    }};
+    (@r $build:ident, $op:expr, $l:expr, $r:expr, $fast:expr) => {{
+        let l = $l;
+        match $r {
+            Side::L(Leaf::Slot(k)) => $build($op, l, SlotO(k), $fast),
+            Side::L(Leaf::Const(Value::Number(c))) => $build($op, l, ConstO(c), $fast),
+            Side::N(n) => $build($op, l, NmO(n), $fast),
+            r => $build($op, l, r, $fast),
+        }
+    }};
 }
 
-/// Specialises on the shapes of both operands: a slot, a Number literal or a number-valued child reads inline.
-// ponytail: 3 x 4 shape pairs per operator; other shapes (calls, elements, strings) use the run-time `Side` match.
 fn nm_op<F>(op: B, l: Side, r: Side, fast: F) -> Nm
 where
     F: Fn(f64, f64) -> f64 + 'static,
 {
-    match l {
-        Side::L(Leaf::Slot(k)) => nm_right(op, SlotO(k), r, fast),
-        Side::N(n) => nm_right(op, NmO(n), r, fast),
-        l => nm_right(op, l, r, fast),
-    }
+    by_shape!(nm_node, op, l, r, fast)
+}
+
+/// `number op number` with a `Value` result (arithmetic and comparisons), specialised on the operand shapes.
+fn fast_ex<F>(op: B, l: Leaf, r: Leaf, fast: F) -> Ex
+where
+    F: Fn(f64, f64) -> Value + 'static,
+{
+    by_shape!(fast_ex_node, op, Side::L(l), Side::L(r), fast)
 }
 
 fn slow_nm(op: B, l: Side, r: Side) -> Nm {
@@ -353,19 +365,25 @@ fn slow_nm(op: B, l: Side, r: Side) -> Nm {
 /// A bitwise operator whose operands are both non-literal: the Number-Number pair takes the `number_binop`
 /// expression, anything else `combine` on the evaluated values (each child runs once, left first).
 fn bit_ex(op: B, l: Side, r: Side) -> Ex {
-    fn with<F>(op: B, l: Side, r: Side, fast: F) -> Ex
+    fn node<L: Opd, R: Opd, F>(op: B, l: L, r: R, fast: F) -> Ex
     where
         F: Fn(f64, f64) -> f64 + 'static,
     {
         mk_ex(move |it, f| {
-            let lv = l.eval_n(it, f)?;
-            let rv = r.eval_n(it, f)?;
+            let lv = l.eval(it, f)?;
+            let rv = r.eval(it, f)?;
             if let (Num2::N(x), Num2::N(y)) = (&lv, &rv) {
                 it.cstats.note_nm_fast();
                 return Ok(Value::Number(fast(*x, *y)));
             }
             bx(combine(it, op, &num2_val(lv), &num2_val(rv)))
         })
+    }
+    fn with<F>(op: B, l: Side, r: Side, fast: F) -> Ex
+    where
+        F: Fn(f64, f64) -> f64 + 'static,
+    {
+        by_shape!(node, op, l, r, fast)
     }
     match op {
         B::BitAnd => with(op, l, r, |x, y| (to_int32(x) & to_int32(y)) as f64),
@@ -437,15 +455,22 @@ where
             let (lv, rv) = (f.slots[a as usize].clone(), f.slots[b as usize].clone());
             Ok(bx(combine(it, op, &lv, &rv))?.truthy())
         }),
-        (l, r) => Box::new(move |it: &mut Interp, f: &mut Frame| {
-            let lv = l.eval_n(it, f)?;
-            let rv = r.eval_n(it, f)?;
-            if let (Num2::N(x), Num2::N(y)) = (&lv, &rv) {
-                return Ok(fast(*x, *y));
-            }
-            Ok(bx(combine(it, op, &num2_val(lv), &num2_val(rv)))?.truthy())
-        }),
+        (l, r) => by_shape!(bl_node, op, Side::L(l), Side::L(r), fast),
     }
+}
+
+fn bl_node<L: Opd, R: Opd, F>(op: B, l: L, r: R, fast: F) -> Bl
+where
+    F: Fn(f64, f64) -> bool + 'static,
+{
+    Box::new(move |it: &mut Interp, f: &mut Frame| {
+        let lv = l.eval(it, f)?;
+        let rv = r.eval(it, f)?;
+        if let (Num2::N(x), Num2::N(y)) = (&lv, &rv) {
+            return Ok(fast(*x, *y));
+        }
+        Ok(bx(combine(it, op, &num2_val(lv), &num2_val(rv)))?.truthy())
+    })
 }
 
 fn cmp_bl(op: B, l: Leaf, r: Leaf) -> Bl {
