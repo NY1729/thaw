@@ -275,8 +275,6 @@ pub struct EvalContext {
     pub class_field: bool,
     /// The caller is a derived class constructor (or an arrow function inside one): `super()` is allowed.
     pub super_call: bool,
-    /// The text runs inside a class body: it may name the private names of the classes around it.
-    pub private_names: bool,
 }
 
 /// Parse JavaScript as a sloppy-mode *script* (`with`, legacy octals, ... allowed unless the
@@ -295,12 +293,22 @@ pub struct SyntaxFailure {
 
 /// [`parse_javascript_script`] with the failure's position.
 pub fn parse_javascript_script_located(source: &str) -> Result<Module, SyntaxFailure> {
-    parse_javascript_eval_located(source, EvalContext::default())
+    parse_javascript_eval_located(source, EvalContext::default(), &[])
 }
 
 /// [`parse_javascript_script`] for a direct `eval` in a scope described by `cx`.
 pub fn parse_javascript_eval(source: &str, cx: EvalContext) -> Result<Module, String> {
-    parse_javascript_eval_located(source, cx).map_err(|f| f.message)
+    parse_javascript_eval_in_class(source, cx, &[])
+}
+
+/// [`parse_javascript_eval`] inside class bodies: `privates` are the private names the classes around the call
+/// declare (the only ones the text may name).
+pub fn parse_javascript_eval_in_class(
+    source: &str,
+    cx: EvalContext,
+    privates: &[String],
+) -> Result<Module, String> {
+    parse_javascript_eval_located(source, cx, privates).map_err(|f| f.message)
 }
 
 /// [`parse_javascript_with_source_map`] for an ES module, with the failure's message and position.
@@ -376,6 +384,7 @@ pub fn parse_script_snippet(source: &str, start: u32) -> Result<Module, String> 
 pub fn parse_javascript_eval_located(
     source: &str,
     cx: EvalContext,
+    privates: &[String],
 ) -> Result<Module, SyntaxFailure> {
     let cm: Lrc<SourceMap> = Default::default();
     let handler = Handler::with_emitter_writer(Box::new(std::io::sink()), Some(cm.clone()));
@@ -438,7 +447,7 @@ pub fn parse_javascript_eval_located(
                 ));
             }
             // one walk: early errors, `import.meta` and `super()`
-            let analysis = early::analyze(&module, true, !cx.private_names, source, fm.start_pos.0);
+            let analysis = early::analyze(&module, true, privates, source, fm.start_pos.0);
             if let Some((span, msg)) = analysis.error {
                 return Err(failure(&cm, span, msg));
             }

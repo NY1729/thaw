@@ -63,6 +63,14 @@ impl Interp {
                 key
             });
         }
+        // an `accessor` private name has no key of its own here, but a direct `eval` in the class may name it
+        for m in &class.body {
+            if let a::ClassMember::AutoAccessor(acc) = m {
+                if let a::Key::Private(p) = &acc.key {
+                    cscope.declare(&format!("%pn:{}", p.name), Value::Undefined, false);
+                }
+            }
+        }
         let proto_parent = match &parent {
             None => Some(self.object_proto.clone()),
             Some(Value::Null) => None,

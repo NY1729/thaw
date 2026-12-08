@@ -8,7 +8,7 @@ use swc_ecma_visit::{Visit, VisitWith};
 
 /// The first early error in `module`, as `(span, message)`.
 pub fn first_error(module: &Module, script: bool, src: &str, base: u32) -> Option<(Span, String)> {
-    analyze_in(module, script, true, src, base).error
+    analyze_in(module, script, true, &[], src, base).error
 }
 
 /// What one walk over a module finds: the first early error, and the two facts the eval entry also needs.
@@ -21,21 +21,22 @@ pub struct Analysis {
 }
 
 /// The early-error pass, `super()` and `import.meta` detection in a single walk (each separate walk costs a
-/// fraction of the parse time).
+/// fraction of the parse time). `outer_privates` are the private names the classes around a direct `eval` declare.
 pub fn analyze(
     module: &Module,
     script: bool,
-    check_private: bool,
+    outer_privates: &[String],
     src: &str,
     base: u32,
 ) -> Analysis {
-    analyze_in(module, script, check_private, src, base)
+    analyze_in(module, script, true, outer_privates, src, base)
 }
 
 fn analyze_in(
     module: &Module,
     script: bool,
     check_private: bool,
+    outer_privates: &[String],
     src: &str,
     base: u32,
 ) -> Analysis {
@@ -50,7 +51,11 @@ fn analyze_in(
         labels: Vec::new(),
         ctor_super_depth: None,
         derived: Vec::new(),
-        private_scopes: Vec::new(),
+        private_scopes: if outer_privates.is_empty() {
+            Vec::new()
+        } else {
+            vec![outer_privates.iter().cloned().collect()]
+        },
         err: None,
         bodies: Default::default(),
         depth: 0,
