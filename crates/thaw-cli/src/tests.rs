@@ -2410,6 +2410,7 @@ include!("tests/external_classes.rs");
 include!("tests/overload_inference.rs");
 include!("tests/shim_pruning.rs");
 include!("tests/x.rs");
+include!("tests/stream_destroy_util.rs");
 
 #[test]
 fn embedded_compat_and_package_bundle_names_are_logical_sources() {
