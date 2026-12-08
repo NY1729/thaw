@@ -1,5 +1,5 @@
-// %AbstractModuleSource% as `$262.AbstractModuleSource` (the intrinsic is only reachable through source-phase module
-// objects, which this host does not have): the constructor throws, the prototype has the @@toStringTag getter.
+// %AbstractModuleSource%, created once by `__thaw_abstract_module_source()`: the constructor throws, the prototype has
+// the @@toStringTag getter. The module source objects of the `<module source>` specifier inherit from its prototype.
 (function () {
   var AbstractModuleSource = function AbstractModuleSource() { throw new TypeError('AbstractModuleSource is not a constructor'); };
   Object.defineProperty(AbstractModuleSource, 'name', { value: 'AbstractModuleSource', configurable: true });

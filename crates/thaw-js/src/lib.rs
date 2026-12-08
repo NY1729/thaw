@@ -9944,6 +9944,8 @@ mod shadow_realm_tests;
 #[cfg(test)]
 mod size_tests;
 #[cfg(test)]
+mod source_phase_tests;
+#[cfg(test)]
 mod stack_overflow_tests;
 #[cfg(test)]
 mod str_cursor_tests;
