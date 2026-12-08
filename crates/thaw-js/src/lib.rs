@@ -7031,8 +7031,9 @@ impl Interp {
     }
 
     /// The names a `for-in` visits: own enumerable keys, then inherited enumerable ones (shadowed names once).
-    pub(crate) fn for_in_keys(&mut self, target: &Value) -> Vec<Rc<str>> {
-        let mut keys = self.own_keys(target);
+    pub(crate) fn for_in_keys(&mut self, target: &Value) -> R<Vec<Rc<str>>> {
+        // a proxy's (or module namespace's) ownKeys / getOwnPropertyDescriptor traps may throw: that propagates
+        let mut keys = self.own_keys_checked(target)?;
         if let Value::Object(o) = target {
             // a name an object on the chain owns (enumerable or not) shadows the same name further up
             let mut seen: std::collections::HashSet<Rc<str>> = keys.iter().cloned().collect();
@@ -7047,7 +7048,7 @@ impl Interp {
                 cur = c.proto.borrow().clone();
             }
         }
-        keys
+        Ok(keys)
     }
 
     /// `let`/`const` pattern: the names are declared, and the `const` ones are then frozen.
@@ -7280,7 +7281,7 @@ impl Interp {
             a::Stmt::ForIn(f) => {
                 let head_scope = self.head_tdz_scope(&f.left, scope);
                 let target = self.eval(&f.right, &head_scope)?;
-                let keys = self.for_in_keys(&target);
+                let keys = self.for_in_keys(&target)?;
                 for key in keys {
                     self.check_deadline()?;
                     let iter = Scope::new(Some(scope.clone()));
@@ -9852,6 +9853,8 @@ mod evict_defs_tests;
 mod external_tests;
 #[cfg(test)]
 mod fetch_tests;
+#[cfg(test)]
+mod for_in_proxy_tests;
 #[cfg(all(test, unix))]
 mod fs_tests;
 #[cfg(test)]
