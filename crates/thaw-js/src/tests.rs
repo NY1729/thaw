@@ -13658,6 +13658,29 @@ var __thaw_bundle_entry_key = "rq/index.js";
 }
 
 #[test]
+fn objects_with_a_boxed_kind_still_round_trip() {
+    // Map and Set (`Kind::Map`/`Kind::Set`): entries, order, deletion, iteration, `instanceof`, clones of the set
+    assert_eq!(
+        one("var m = new Map([[1, 'a'], ['k', { z: 1 }]]); m.set(NaN, 'n'); m.delete(1); var s = new Set([3, 1, 3, 2]); s.add(1); s.delete(2); \
+             console.log(m.size, [...m.keys()].map(String).join(), m.get('k').z, m.get(NaN), m instanceof Map, \
+             s.size, [...s].join(), s instanceof Set, new Set(s).size, JSON.stringify([...m.entries()]))"),
+        "2 k,NaN 1 n true 2 3,1 true 2 [[\"k\",{\"z\":1}],[null,\"n\"]]"
+    );
+    // typed arrays (`Kind::Typed`): element kinds, views over one buffer, set/subarray, length of a view
+    assert_eq!(
+        one("var b = new ArrayBuffer(8); var u8 = new Uint8Array(b); var f32 = new Float32Array(b, 4, 1); u8.set([1, 2, 3, 255]); f32[0] = 1.5; \
+             var sub = u8.subarray(1, 3); sub[0] = 9; console.log(u8.join(), f32[0], sub.length, sub.byteOffset, u8.buffer === b, \
+             Object.prototype.toString.call(u8), new Int16Array([1, -2]).join(), ArrayBuffer.isView(f32))"),
+        "1,9,3,255,0,0,192,63 1.5 2 1 true [object Uint8Array] 1,-2 true"
+    );
+    // a mapped `arguments` object (`Kind::ArgMap`): indices alias the parameters while mapped
+    assert_eq!(
+        one("function f(a, b) { arguments[0] = 'x'; b = 'y'; return [a, arguments[1], arguments.length].join(); } console.log(f(1, 2, 3))"),
+        "x,y,3"
+    );
+}
+
+#[test]
 fn integer_remainder_matches_fmod() {
     let vals = [
         0.0,
@@ -13758,6 +13781,45 @@ fn objects_from_one_literal_share_their_property_name_allocations() {
     assert_eq!(
         one("var o = { b: 1, 2: 'x', a: 2, 1: 'y' }; console.log(Object.keys(o).join())"),
         "1,2,b,a"
+    );
+}
+
+#[test]
+fn a_promise_with_a_boxed_kind_still_settles_and_chains() {
+    assert_eq!(
+        run_loop(
+            "var log = []; var p = new Promise(function (res) { res(1); }); p.then(function (v) { log.push('a' + v); return v + 1; }) \
+             .then(function (v) { log.push('b' + v); throw new Error('boom'); }).catch(function (e) { log.push(e.message); }) \
+             .finally(function () { console.log(log.join(), p instanceof Promise); });"
+        ),
+        "a1,b2,boom true"
+    );
+    assert_eq!(
+        run_loop("Promise.all([Promise.resolve(1), 2]).then(function (r) { console.log('all' + r.join('')); });"),
+        "all12"
+    );
+}
+
+#[test]
+fn the_lazy_key_index_of_a_large_object_survives_delete_add_and_reorder() {
+    // past `INDEX_MIN` properties an object builds its (boxed) key index; every operation must still agree with order
+    assert_eq!(
+        one("var o = {}; for (var i = 0; i < 40; i++) o['p' + i] = i; delete o.p3; delete o.p39; o.p3 = 'again'; o.zz = 1; \
+             var ks = Object.keys(o); console.log(ks.length, ks[0], ks[2], ks[ks.length - 2], ks[ks.length - 1], o.p20, o.p3, o.p39, 'p38' in o)"),
+        "40 p0 p2 p3 zz 20 again undefined true"
+    );
+    // a small object never builds the index; growing it past the limit does, and `Object.assign`/spread copy faithfully
+    assert_eq!(
+        one("var s = { a: 1, b: 2 }; for (var i = 0; i < 30; i++) s['k' + i] = i; var c = Object.assign({}, s); var d = { ...s }; \
+             console.log(Object.keys(c).length, Object.keys(d).length, c.k29, d.a, JSON.stringify(c) === JSON.stringify(s))"),
+        "32 32 29 1 true"
+    );
+    // property redefinition and class instances with many fields keep working through the index
+    assert_eq!(
+        one("class K { constructor() { for (var i = 0; i < 25; i++) this['f' + i] = i; } } var x = new K(); \
+             Object.defineProperty(x, 'f7', { value: 'seven', enumerable: false }); \
+             console.log(Object.keys(x).length, x.f7, x.f24, Object.getOwnPropertyNames(x).length)"),
+        "24 seven 24 25"
     );
 }
 

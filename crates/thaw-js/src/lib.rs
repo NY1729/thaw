@@ -671,12 +671,14 @@ impl ObjData {
         let mut idx = self.raw_props.index.borrow_mut();
         let tomb = tomb();
         let map = idx.get_or_insert_with(|| {
-            props
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| !Rc::ptr_eq(&p.key, &tomb))
-                .map(|(i, p)| (p.key.clone(), i))
-                .collect()
+            Box::new(
+                props
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| !Rc::ptr_eq(&p.key, &tomb))
+                    .map(|(i, p)| (p.key.clone(), i))
+                    .collect(),
+            )
         });
         map.get(key).copied()
     }
@@ -732,12 +734,16 @@ fn tomb() -> Rc<str> {
         .unwrap_or_else(|_| Rc::from("\u{0}<gone>"))
 }
 
+/// Property key -> position in the property vector.
+type KeyIndex = FxMap<Rc<str>, usize>;
+
 /// An object's own properties plus their key index. `delete` on a large object leaves a tombstone (see `compact`);
 /// every `borrow*` compacts first, so readers never see one.
 pub(crate) struct PropVec {
     v: RefCell<Vec<Prop>>,
-    /// Key -> position in the vector, built lazily for objects with many properties (`None` = stale).
-    index: RefCell<Option<FxMap<Rc<str>, usize>>>,
+    /// Key -> position in the vector, built lazily for objects with many properties (`None` = stale). Boxed: most
+    /// objects never build one, so they pay one pointer here instead of a whole (empty) hash map.
+    index: RefCell<Option<Box<KeyIndex>>>,
 }
 
 impl PropVec {
@@ -827,19 +833,21 @@ enum Kind {
     RegExp(Rc<regress::Regex>),
     /// The global object: property access is routed to the global scope's bindings.
     Global,
-    Map(collections::MapData),
-    Set(collections::SetData),
+    // Boxed: the five payloads over 24 bytes (Map, Set, Promise, Typed, ArgMap) would set the size of every
+    // object's `Kind`; an ordinary object, array or closure pays for one pointer instead.
+    Map(Box<collections::MapData>),
+    Set(Box<collections::SetData>),
     /// A `Map`/`Set` iterator (`keys()`, `values()`, `entries()`), live over its collection.
     CollIter(collections::CollIterData),
     Symbol {
         id: u64,
         desc: Option<Rc<str>>,
     },
-    Promise(eventloop::PromiseData),
+    Promise(Box<eventloop::PromiseData>),
     Generator(Rc<generators::GenData>),
     Proxy(Rc<proxy::ProxyData>),
     ArrayBuffer(typed::Bytes),
-    Typed(typed::TypedArr),
+    Typed(Box<typed::TypedArr>),
     /// `new Number(1)` / `new String('a')` / `new Boolean(true)`.
     Wrapper(Value),
     /// `JSON.rawJSON(text)`: serializes as `text` verbatim.
@@ -849,7 +857,7 @@ enum Kind {
     /// A WeakRef's target (`weak.rs`).
     WeakTarget(std::rc::Weak<ObjData>),
     /// The parameter map of a mapped `arguments` object (see `ObjData::args_mapped`).
-    ArgMap(ArgMap),
+    ArgMap(Box<ArgMap>),
 }
 
 /// [[ParameterMap]]: `names[i]` is the parameter binding of `frame` that index `i` aliases, while it is mapped.
@@ -4618,10 +4626,10 @@ impl Interp {
                         }
                         let holder = new_obj(
                             None,
-                            Kind::ArgMap(ArgMap {
+                            Kind::ArgMap(Box::new(ArgMap {
                                 frame: frame.clone(),
                                 names: RefCell::new(names),
-                            }),
+                            })),
                         );
                         put_hidden(o, "@@argmap", Value::Object(holder));
                         o.args_mapped.set(true);

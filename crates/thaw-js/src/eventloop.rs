@@ -586,11 +586,11 @@ impl Interp {
     fn new_promise_with(&mut self, parent: Option<&Obj>) -> Obj {
         let p = new_obj(
             self.rt.promise_proto.clone(),
-            Kind::Promise(PromiseData {
+            Kind::Promise(Box::new(PromiseData {
                 state: PState::Pending,
                 reactions: Vec::new(),
                 handled: false,
-            }),
+            })),
         );
         if self.rt.async_hooks_on {
             self.hook_promise(0, &p, parent);

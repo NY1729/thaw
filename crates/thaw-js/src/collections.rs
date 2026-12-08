@@ -844,7 +844,7 @@ impl Interp {
                 if !std::mem::take(&mut it.rt.constructing) && it.rt.pending_nt.is_none() {
                     return it.throw_error("TypeError", "Constructor Map requires 'new'");
                 }
-                let obj = Value::Object(new_obj(Some(mp.clone()), Kind::Map(MapData::default())));
+                let obj = Value::Object(new_obj(Some(mp.clone()), Kind::Map(Box::default())));
                 it.fill_collection(&obj, &arg(args, 0), "set", true)?;
                 Ok(obj)
             }
@@ -979,7 +979,7 @@ impl Interp {
                 if !std::mem::take(&mut it.rt.constructing) && it.rt.pending_nt.is_none() {
                     return it.throw_error("TypeError", "Constructor Set requires 'new'");
                 }
-                let obj = Value::Object(new_obj(Some(sp.clone()), Kind::Set(SetData::default())));
+                let obj = Value::Object(new_obj(Some(sp.clone()), Kind::Set(Box::default())));
                 it.fill_collection(&obj, &arg(args, 0), "add", false)?;
                 Ok(obj)
             }
