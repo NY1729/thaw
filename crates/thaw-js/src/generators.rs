@@ -293,6 +293,10 @@ impl Interp {
         match y {
             Some(Yield::Yielded(v)) => {
                 g.status.set(GStatus::Suspended);
+                // `yield*` of a sync generator hands the inner iterator's result object out as it is
+                if std::mem::take(&mut self.rt.yield_passthrough) {
+                    return Ok(v);
+                }
                 Ok(self.iter_result(v, false))
             }
             Some(Yield::Done(r)) => {
@@ -496,7 +500,12 @@ impl Interp {
                 Resume::Throw(e) => {
                     let t = self.get(&iter, "throw")?;
                     if !t.is_callable() {
-                        self.close_iterator(&iter);
+                        if async_iter {
+                            self.close_iterator(&iter);
+                        } else {
+                            // IteratorClose with a normal completion: an error from `return` replaces the TypeError
+                            self.iterator_close(&iter, false)?;
+                        }
                         return self.throw_error(
                             "TypeError",
                             "The iterator does not provide a 'throw' method",
@@ -518,8 +527,7 @@ impl Interp {
                         let value = self.get(&r, "value")?;
                         return Err(Ctl::Return(value));
                     }
-                    let value = self.get(&r, "value")?;
-                    received = self.yield_raw(value)?;
+                    received = self.yield_inner_result(r, agen)?;
                     continue;
                 }
             };
@@ -530,8 +538,19 @@ impl Interp {
             if self.get(&r, "done")?.truthy() {
                 return self.get(&r, "value");
             }
+            received = self.yield_inner_result(r, agen)?;
+        }
+    }
+
+    /// Hands the inner iterator's result `r` on: an async generator yields its `value`, a sync generator
+    /// yields the result object itself (GeneratorYield(innerResult)), whose `value` is not read.
+    fn yield_inner_result(&mut self, r: Value, agen: bool) -> R<Resume> {
+        if agen {
             let value = self.get(&r, "value")?;
-            received = self.yield_raw(value)?;
+            self.yield_raw(value)
+        } else {
+            self.rt.yield_passthrough = true;
+            self.yield_raw(r)
         }
     }
 }
