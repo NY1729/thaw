@@ -259,6 +259,48 @@ impl<'ctx> HirCompiler<'ctx> {
                 ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
                     .ok_or("full object layout query returned no value".into());
             }
+            "__thaw_class_has_extras" => {
+                // Whether an `any` alias gave this class instance own keys beyond its declared fields. The query
+                // is a weak symbol: a program without the thaw-js archive has no alias wrappers.
+                let [object] = args else {
+                    return Err("class extras query expects one object".into());
+                };
+                let object = self.compile_expr(object)?.into_pointer_value();
+                let bool_type = self.context.bool_type();
+                let Some(query) = self.module.get_function("thaw_tjs_native_extras_json") else {
+                    return Ok(bool_type.const_zero().into());
+                };
+                let function = self.current_function();
+                let start = self.builder.get_insert_block().ok_or("no insertion block")?;
+                let ask = self.context.append_basic_block(function, "class_extras_ask");
+                let release = self.context.append_basic_block(function, "class_extras_release");
+                let asked = self.context.append_basic_block(function, "class_extras_asked");
+                let done = self.context.append_basic_block(function, "class_extras_done");
+                let linked = self.builder
+                    .build_is_not_null(query.as_global_value().as_pointer_value(), "class_extras_linked")
+                    .map_err(|error| error.to_string())?;
+                self.builder.build_conditional_branch(linked, ask, done).map_err(|error| error.to_string())?;
+                self.builder.position_at_end(ask);
+                let text = self.builder.build_call(query, &[object.into()], "class_extras_text")
+                    .map_err(|error| error.to_string())?.try_as_basic_value().basic()
+                    .ok_or("extras query returned no value")?.into_pointer_value();
+                let found = self.builder.build_is_not_null(text, "class_extras_found")
+                    .map_err(|error| error.to_string())?;
+                self.builder.build_conditional_branch(found, release, asked).map_err(|error| error.to_string())?;
+                self.builder.position_at_end(release);
+                self.builder.build_call(
+                    self.module.get_function("thaw_cstring_destroy").unwrap(), &[text.into()], "class_extras_text_release",
+                ).map_err(|error| error.to_string())?;
+                self.builder.build_unconditional_branch(asked).map_err(|error| error.to_string())?;
+                self.builder.position_at_end(asked);
+                let answer = self.builder.build_phi(bool_type, "class_extras_answer").map_err(|error| error.to_string())?;
+                answer.add_incoming(&[(&bool_type.const_zero(), ask), (&bool_type.const_int(1, false), release)]);
+                self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+                self.builder.position_at_end(done);
+                let phi = self.builder.build_phi(bool_type, "class_extras").map_err(|error| error.to_string())?;
+                phi.add_incoming(&[(&bool_type.const_zero(), start), (&answer.as_basic_value().into_int_value(), asked)]);
+                return Ok(phi.as_basic_value());
+            }
             "__thaw_object_full_has_own" => {
                 let [object, key] = args else {
                     return Err("full object own-property query expects object and key".into());

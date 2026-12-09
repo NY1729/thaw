@@ -3652,6 +3652,13 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_tjs_native_extras_json",
+            i8_ptr.fn_type(&[i8_ptr.into()], false),
+            // Weak, and called only behind a null check: a program without the thaw-js archive has no alias
+            // wrappers and so no extras to ask for.
+            Some(Linkage::ExternalWeak),
+        );
+        self.module.add_function(
             "thaw_tjs_native_object_pointer",
             handle_result_type.fn_type(&[self.context.i64_type().into(), i8_ptr.into()], false),
             // Weak: the tagged `this` entry that calls it is reachable only from a JS
