@@ -385,7 +385,14 @@ fn note_keep_alive_seconds(connection: &ConnectionState) {
     } else {
         unsafe { (*(record as *const Server)).keep_alive_timeout }
     };
-    KEEP_ALIVE_SECONDS.with(|cell| cell.set((ms.max(0.0) / 1000.0).floor() as u64));
+    // `u64::MAX` marks keepAliveTimeout 0: Node omits the `Keep-Alive` header then.
+    KEEP_ALIVE_SECONDS.with(|cell| {
+        cell.set(if ms > 0.0 {
+            (ms / 1000.0).floor() as u64
+        } else {
+            u64::MAX
+        })
+    });
 }
 
 /// Node's header order: caller headers, `Date`, `Connection`, `Keep-Alive`, then the body framing.
@@ -429,7 +436,9 @@ fn render_head(
     }
     if keep_alive && !has("Keep-Alive") {
         let seconds = KEEP_ALIVE_SECONDS.with(Cell::get);
-        head.push_str(&format!("Keep-Alive: timeout={seconds}\r\n"));
+        if seconds != u64::MAX {
+            head.push_str(&format!("Keep-Alive: timeout={seconds}\r\n"));
+        }
     }
     head.push_str(framing);
     head.push_str("\r\n");
@@ -3782,11 +3791,7 @@ unsafe extern "C" fn socket_destroy(environment: *const c_void) -> *const c_void
 /// Node answers a stalled request head/body (headersTimeout/requestTimeout) with a 408 before closing;
 /// a silent connection or an idle keep-alive one is closed without a response.
 fn send_request_timeout(connection: &mut ConnectionState) {
-    if connection.idle_keepalive
-        || !connection.response.is_empty()
-        || connection.streaming
-        || connection.awaiting_handler
-    {
+    if connection.idle_keepalive || !connection.response.is_empty() || connection.streaming {
         return;
     }
     // A dispatched handler whose response has not started yet (stalled body) is still answered with the 408.
@@ -5142,8 +5147,15 @@ fn write_response(connection: &mut ConnectionState) -> FlushResult {
         }
         // Waiting for the next request now: the read-side timeout applies
         // again (doubling as a keep-alive idle timeout).
-        connection.head_deadline = keep_alive_deadline(connection);
-        connection.idle_keepalive = true;
+        if connection.request.is_empty() {
+            connection.head_deadline = keep_alive_deadline(connection);
+            connection.idle_keepalive = true;
+        } else {
+            // Pipelined bytes of the next request already arrived: its head is on the headersTimeout clock, not idle.
+            connection.idle_keepalive = false;
+            connection.head_deadline = unsafe { connection.server.as_ref() }
+                .and_then(|server| head_timeout(server).map(|window| Instant::now() + window));
+        }
         connection.last_activity = Instant::now();
         connection.timeout_fired = false;
         return if rewatch_connection(connection, THAW_FD_READABLE) {
