@@ -526,6 +526,13 @@ fn module_reads_class_identity(module: &Module) -> bool {
             }
             member.visit_children_with(self);
         }
+        // `x instanceof C` with a constructor value held in a variable needs the evaluation's prototype too
+        fn visit_bin_expr(&mut self, binary: &swc_ecma_ast::BinExpr) {
+            if binary.op == BinaryOp::InstanceOf {
+                self.0 = true;
+            }
+            binary.visit_children_with(self);
+        }
     }
     let mut probe = Probe::default();
     module.visit_with(&mut probe);

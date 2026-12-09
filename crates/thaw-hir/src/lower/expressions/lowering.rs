@@ -2073,7 +2073,7 @@ impl<'a> FnLowerer<'a> {
                     // A variable holding a constructor value (`const k: any = C`) is a
                     // dynamic right operand, not a class name.
                     let dynamic_class_variable = matches!(bin.right.as_ref(), Expr::Ident(name)
-                        if matches!(self.scope.get(name.sym.as_ref()), Some(HirType::JsValue | HirType::Dynamic))
+                        if matches!(self.scope.get(name.sym.as_ref()), Some(HirType::JsValue | HirType::Dynamic | HirType::Json))
                             && !self.interfaces.contains_key(name.sym.as_ref()));
                     if dynamic_class_variable || !matches!(bin.right.as_ref(), Expr::Ident(_)) {
                         // A property-valued constructor needs the realm's exact
