@@ -1628,6 +1628,11 @@ impl<'ctx> HirCompiler<'ctx> {
 fn jsvalue_expr_is_fresh(expr: &HirExpr) -> bool {
     match expr {
         HirExpr::DynamicCall(..) | HirExpr::AwaitPromise(_, HirType::JsValue) => true,
+        // The hit of a canonical-wrapper lookup: the lookup's own lease is moved to the caller.
+        HirExpr::OptionalValue(inner, HirType::JsValue) => matches!(inner.as_ref(), HirExpr::Var(n)
+            if n.starts_with("__thaw_cached_native_object_")
+                || n.starts_with("__thaw_array_view_cached_")
+                || n.starts_with("__thaw_collection_view_cached_")),
         HirExpr::Call(callee, _) => matches!(callee.as_ref(), HirExpr::Var(n)
             if n.starts_with("callDynamic") || n.starts_with("__thaw_call_selected_dynamic")
                 || n == "getDynamicValue" || n == "constructDynamicValue" || n == "resolveDynamicValue"),
