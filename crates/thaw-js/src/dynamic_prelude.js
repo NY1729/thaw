@@ -288,8 +288,19 @@
         for (let i = 0; i < keys.length; i++) {
           if (isClass && methods[i]) continue;
           const key = keys[i];
-          const current = thawGraphReflectGetOwnPropertyDescriptor(target, key);
+          let current = thawGraphReflectGetOwnPropertyDescriptor(target, key);
           const bits = flags(wireKeys[i]);
+          if (!accessors[i]) {
+            // A field the alias deleted (`delete p.name`) is absent from the wrapper until it is written again.
+            if (bits & 8) {
+              if (current) thawGraphReflectDeleteProperty(target, key);
+              continue;
+            }
+            if (!current) {
+              thawGraphDefineProperty(target, key, { value: undefined, writable: true, enumerable: true, configurable: true });
+              current = thawGraphReflectGetOwnPropertyDescriptor(target, key);
+            }
+          }
           const configurable = !!(bits & 4) && !nativeSealed;
           const enumerable = !!(bits & 2);
           if (accessors[i]) {
@@ -320,6 +331,7 @@
               ? thawGraphReflectGet(target, key, receiver) : method(index);
           }
           const descriptor = thawGraphReflectGetOwnPropertyDescriptor(target, key);
+          if (!descriptor) return thawGraphReflectGet(target, key, receiver);
           return descriptor.configurable || descriptor.writable ? value(index) : descriptor.value;
         },
         set(_target, key, value, receiver) {
@@ -335,6 +347,11 @@
             thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
             return thawGraphReflectSet(target, key, value);
           }
+          if (flags(wireKeys[index]) & 8) {
+            // Writing a deleted field adds it back (last in key order).
+            thawGraphApply(setFlags, stateReceiver, [wireKeys[index], 16]);
+            sync();
+          }
           if (!(flags(wireKeys[index]) & 1)) return false;
           write(index, value);
           return true;
@@ -344,7 +361,15 @@
           // Native fixed-layout fields cannot be removed from the owner.
           // Leaving the Proxy default would delete only its shadow slot.
           const index = thawGraphApply(thawGraphMapGet, positions, [key]);
-          if (index !== undefined && !(isClass && methods[index])) return false;
+          if (index !== undefined && !(isClass && methods[index])) {
+            // A configurable data field of a class instance is deleted on the native owner (it turns absent).
+            if (!isClass || accessors[index]) return false;
+            if (flags(wireKeys[index]) & 8) return true;
+            if (!thawGraphApply(canFlags, stateReceiver, [wireKeys[index], 8])) return false;
+            if (!thawGraphApply(setFlags, stateReceiver, [wireKeys[index], 8])) return false;
+            sync();
+            return true;
+          }
           return thawGraphReflectDeleteProperty(target, key);
         },
         has(_target, key) {
@@ -379,6 +404,10 @@
           if (isClass && methods[index]) {
             thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
             return thawGraphReflectDefineProperty(target, key, descriptor);
+          }
+          if (!accessors[index] && flags(wireKeys[index]) & 8) {
+            thawGraphApply(setFlags, stateReceiver, [wireKeys[index], 16]);
+            sync();
           }
           const before = thawGraphReflectGetOwnPropertyDescriptor(target, key);
           const updated = { ...descriptor };
