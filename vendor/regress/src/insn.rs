@@ -102,6 +102,9 @@ pub enum Insn {
     /// Perform a backreference match.
     BackRef(u32, bool),
 
+    /// A backreference to one of several same-named groups: the index into `CompiledRegex::backref_sets`.
+    BackRefAny(usize, bool),
+
     /// Match the next character against the bracket contents, stored at the given index in the CompiledRegex.
     Bracket(usize),
 
@@ -199,6 +202,9 @@ pub struct CompiledRegex {
 
     // The bracket contents, indexed by the value of the `Bracket` instruction.
     pub brackets: Vec<BracketContents>,
+
+    // The 0-based capture group sets of `BackRefAny` instructions.
+    pub backref_sets: Vec<Vec<u32>>,
 
     // Predicate to rapidly find the first potential match.
     pub start_pred: StartPredicate,

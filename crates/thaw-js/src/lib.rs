@@ -124,6 +124,7 @@ pub(crate) use typed::TypedKey;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 mod udp;
+mod uri;
 mod url;
 mod vm;
 #[path = "web/abort.rs"]
@@ -10008,6 +10009,8 @@ mod prop_get_tests;
 #[cfg(test)]
 mod proxy_trap_tests;
 #[cfg(test)]
+mod regexp_dup_names_tests;
+#[cfg(test)]
 mod regexp_local_flags_tests;
 #[cfg(test)]
 mod regexp_proto_tests;
@@ -10051,6 +10054,8 @@ mod text_codec_native_tests;
 mod timers_shape_tests;
 #[cfg(test)]
 mod twin_audit_gap_tests;
+#[cfg(test)]
+mod uri_tests;
 #[cfg(test)]
 mod using_cptn_tests;
 #[cfg(test)]

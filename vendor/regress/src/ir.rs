@@ -91,6 +91,10 @@ pub enum Node {
     /// The `bool` is the case-insensitivity in effect where the backreference appears.
     BackRef(u32, bool),
 
+    /// A backreference to a name shared by several capture groups (1-based indices, in source order): it uses
+    /// the group that has matched, and matches empty when none has.
+    BackRefAny(Vec<u32>, bool),
+
     /// A bracket.
     Bracket(BracketContents),
 
@@ -235,6 +239,7 @@ impl Node {
             }
             &Node::WordBoundary { invert, icase } => Node::WordBoundary { invert, icase },
             &Node::BackRef(idx, icase) => Node::BackRef(idx, icase),
+            Node::BackRefAny(idxs, icase) => Node::BackRefAny(idxs.clone(), *icase),
             Node::Bracket(bc) => Node::Bracket(bc.clone()),
             // Do not reverse into lookarounds, they already have the right sense.
             Node::LookaroundAssertion {
@@ -311,6 +316,7 @@ where
             | Node::CharSet(..)
             | Node::WordBoundary { .. }
             | Node::BackRef { .. }
+            | Node::BackRefAny(..)
             | Node::Bracket { .. }
             | Node::MatchAny
             | Node::MatchAnyExceptLineTerminator
@@ -384,6 +390,7 @@ where
             | Node::Anchor { .. }
             | Node::WordBoundary { .. }
             | Node::BackRef { .. }
+            | Node::BackRefAny(..)
             | Node::Bracket { .. } => {}
             Node::Cat(nodes) => {
                 nodes.iter_mut().for_each(|node| self.process(node));
@@ -550,6 +557,9 @@ fn display_node(node: &Node, depth: usize, f: &mut fmt::Formatter) -> fmt::Resul
         }
         &Node::BackRef(group, _) => {
             writeln!(f, "BackRef {:?} ", group)?;
+        }
+        Node::BackRefAny(groups, _) => {
+            writeln!(f, "BackRefAny {:?} ", groups)?;
         }
         Node::Bracket(contents) => {
             writeln!(f, "Bracket {:?}", contents)?;
