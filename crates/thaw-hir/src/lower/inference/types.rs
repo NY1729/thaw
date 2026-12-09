@@ -769,6 +769,15 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::Str, marker, "object marker query name")?;
                         return Ok(HirType::Bool);
                     }
+                    "__thaw_class_has_extras" => {
+                        let [object] = args.as_slice() else {
+                            return Err("class extras query expects one object".into());
+                        };
+                        if !matches!(self.infer_expr_type(object)?, HirType::Object(_)) {
+                            return Err("class extras query requires a fixed object".into());
+                        }
+                        return Ok(HirType::Bool);
+                    }
                     "__thaw_object_has_full_layout" => {
                         let [object] = args.as_slice() else {
                             return Err("full object layout query expects one object".into());

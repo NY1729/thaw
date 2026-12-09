@@ -1116,6 +1116,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 "thaw_tjs_handle_is_plain_data",
                 "thaw_tjs_handle_to_console_string",
                 "thaw_tjs_handle_typed_array_probe",
+                "thaw_tjs_native_extras_json",
                 "thaw_tjs_native_object_pointer",
             ] {
                 if let Some(function) = self.module.get_function(name) {

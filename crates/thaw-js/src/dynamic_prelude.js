@@ -161,6 +161,29 @@
   globalThis.__thaw_json_host_instanceof = (value, constructor) => value instanceof constructor;
   // Stand-in class prototypes by suffix ancestry (`Derived\u001fBase`), shared by all wrappers.
   const thawProjectionChains = new thawGraphMapConstructor();
+  // Class-instance wrapper -> its declared-key positions (a WeakMap: the wrappers are held weakly by the native-object table).
+  const thawProjectionDeclared = new WeakMap();
+  // The own enumerable string keys a class-instance wrapper gained beyond its declared fields, as JSON text in
+  // `Reflect.ownKeys` order (`''` when there are none). Native code (the typed JSON encoder) asks for it by pointer.
+  thawGraphDefineProperty(globalThis, '__thaw_native_extras_json', {
+    value: wrapper => {
+      const declared = thawGraphApply(thawOriginSerialGet, thawProjectionDeclared, [wrapper]);
+      if (declared === undefined) return '';
+      const keys = thawGraphReflectOwnKeys(wrapper);
+      const extras = {};
+      let found = false;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (typeof key !== 'string' || thawGraphApply(thawGraphMapGet, declared, [key]) !== undefined) continue;
+        const descriptor = thawGraphReflectGetOwnPropertyDescriptor(wrapper, key);
+        if (!descriptor || !descriptor.enumerable) continue;
+        extras[key] = wrapper[key];
+        found = true;
+      }
+      return found ? thawGraphStringify(extras) : '';
+    },
+    writable: false, configurable: false,
+  });
   thawGraphDefineProperty(globalThis, '__thaw_object_with_native_getters', {
     value: (wireKeys, readable, writable, accessors, methods, ...rest) => {
       // Symbol-keyed members arrive as wire text (`\u001f@@name`, registered/unique
@@ -455,7 +478,11 @@
       for (let i = 0; i < keys.length; i++) if (accessors[i]) hasAccessor = true;
       if (!hasAccessor && accessors[keys.length] !== true) thawGraphApply(thawNapiWeakSetAdd, thawNativeWrapperSet, [wrapper]);
       thawGraphApply(thawProjectedReceiverAdd, thawProjectedReceivers, [wrapper]);
-      if (isClass) thawGraphApply(thawClassProjectionSet, thawClassProjectionNames, [wrapper, displayName]);
+      if (isClass) {
+        thawGraphApply(thawClassProjectionSet, thawClassProjectionNames, [wrapper, displayName]);
+        // The declared keys of the class instance, so the extras (own keys added through this alias) can be told apart.
+        thawGraphApply(thawClassProjectionSet, thawProjectionDeclared, [wrapper, positions]);
+      }
       return wrapper;
     },
     writable: false, configurable: false,
