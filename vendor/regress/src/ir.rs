@@ -70,7 +70,9 @@ pub enum Node {
     },
 
     /// Word boundary (\b or \B).
-    WordBoundary { invert: bool },
+    /// `icase` is the case-insensitivity in effect where the assertion appears (a `(?i:)` modifier may differ from
+    /// the regex flags).
+    WordBoundary { invert: bool, icase: bool },
 
     /// A capturing group.
     /// If the name is set, it is guaranteed nonempty.
@@ -86,7 +88,8 @@ pub enum Node {
     /// not everything.
     /// A backreference that logically may match multiple capture groups (through shared names)
     /// are emitted through alternations of backreferences.
-    BackRef(u32),
+    /// The `bool` is the case-insensitivity in effect where the backreference appears.
+    BackRef(u32, bool),
 
     /// A bracket.
     Bracket(BracketContents),
@@ -230,8 +233,8 @@ impl Node {
             Node::CaptureGroup { .. } => {
                 panic!("Refusing to duplicate a capture group");
             }
-            &Node::WordBoundary { invert } => Node::WordBoundary { invert },
-            &Node::BackRef(idx) => Node::BackRef(idx),
+            &Node::WordBoundary { invert, icase } => Node::WordBoundary { invert, icase },
+            &Node::BackRef(idx, icase) => Node::BackRef(idx, icase),
             Node::Bracket(bc) => Node::Bracket(bc.clone()),
             // Do not reverse into lookarounds, they already have the right sense.
             Node::LookaroundAssertion {
@@ -541,11 +544,11 @@ fn display_node(node: &Node, depth: usize, f: &mut fmt::Formatter) -> fmt::Resul
                 writeln!(f, "CaptureGroup {:?}", id)?;
             }
         }
-        &Node::WordBoundary { invert } => {
+        &Node::WordBoundary { invert, .. } => {
             let kind = if invert { "\\B" } else { "\\b" };
             writeln!(f, "WordBoundary {:?} ", kind)?;
         }
-        &Node::BackRef(group) => {
+        &Node::BackRef(group, _) => {
             writeln!(f, "BackRef {:?} ", group)?;
         }
         Node::Bracket(contents) => {

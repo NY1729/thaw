@@ -10019,6 +10019,8 @@ mod prop_get_tests;
 #[cfg(test)]
 mod proxy_trap_tests;
 #[cfg(test)]
+mod regexp_local_flags_tests;
+#[cfg(test)]
 mod regexp_proto_tests;
 #[cfg(test)]
 mod regexp_statics_tests;
