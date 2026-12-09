@@ -177,6 +177,29 @@
   });
   // Stand-in class prototypes by suffix ancestry (`Derived\u001fBase`), shared by all wrappers.
   const thawProjectionChains = new thawGraphMapConstructor();
+  // Class-instance wrapper -> its declared-key positions (a WeakMap: the wrappers are held weakly by the native-object table).
+  const thawProjectionDeclared = new WeakMap();
+  // The own enumerable string keys a class-instance wrapper gained beyond its declared fields, as JSON text in
+  // `Reflect.ownKeys` order (`''` when there are none). Native code (the typed JSON encoder) asks for it by pointer.
+  thawGraphDefineProperty(globalThis, '__thaw_native_extras_json', {
+    value: wrapper => {
+      const declared = thawGraphApply(thawOriginSerialGet, thawProjectionDeclared, [wrapper]);
+      if (declared === undefined) return '';
+      const keys = thawGraphReflectOwnKeys(wrapper);
+      const extras = {};
+      let found = false;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (typeof key !== 'string' || thawGraphApply(thawGraphMapGet, declared, [key]) !== undefined) continue;
+        const descriptor = thawGraphReflectGetOwnPropertyDescriptor(wrapper, key);
+        if (!descriptor || !descriptor.enumerable) continue;
+        extras[key] = wrapper[key];
+        found = true;
+      }
+      return found ? thawGraphStringify(extras) : '';
+    },
+    writable: false, configurable: false,
+  });
   thawGraphDefineProperty(globalThis, '__thaw_object_with_native_getters', {
     value: (wireKeys, readable, writable, accessors, methods, ...rest) => {
       // Symbol-keyed members arrive as wire text (`\u001f@@name`, registered/unique
@@ -304,8 +327,19 @@
         for (let i = 0; i < keys.length; i++) {
           if (isClass && methods[i]) continue;
           const key = keys[i];
-          const current = thawGraphReflectGetOwnPropertyDescriptor(target, key);
+          let current = thawGraphReflectGetOwnPropertyDescriptor(target, key);
           const bits = flags(wireKeys[i]);
+          if (!accessors[i]) {
+            // A field the alias deleted (`delete p.name`) is absent from the wrapper until it is written again.
+            if (bits & 8) {
+              if (current) thawGraphReflectDeleteProperty(target, key);
+              continue;
+            }
+            if (!current) {
+              thawGraphDefineProperty(target, key, { value: undefined, writable: true, enumerable: true, configurable: true });
+              current = thawGraphReflectGetOwnPropertyDescriptor(target, key);
+            }
+          }
           const configurable = !!(bits & 4) && !nativeSealed;
           const enumerable = !!(bits & 2);
           if (accessors[i]) {
@@ -360,6 +394,7 @@
               ? thawGraphReflectGet(target, key, receiver) : method(index);
           }
           const descriptor = thawGraphReflectGetOwnPropertyDescriptor(target, key);
+          if (!descriptor) return thawGraphReflectGet(target, key, receiver);
           return descriptor.configurable || descriptor.writable ? value(index) : descriptor.value;
         },
         set(_target, key, value, receiver) {
@@ -375,6 +410,11 @@
             thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
             return thawGraphReflectSet(target, key, value);
           }
+          if (flags(wireKeys[index]) & 8) {
+            // Writing a deleted field adds it back (last in key order).
+            thawGraphApply(setFlags, stateReceiver, [wireKeys[index], 16]);
+            sync();
+          }
           if (!(flags(wireKeys[index]) & 1)) return false;
           write(index, value);
           return true;
@@ -384,7 +424,15 @@
           // Native fixed-layout fields cannot be removed from the owner.
           // Leaving the Proxy default would delete only its shadow slot.
           const index = thawGraphApply(thawGraphMapGet, positions, [key]);
-          if (index !== undefined && !(isClass && methods[index])) return false;
+          if (index !== undefined && !(isClass && methods[index])) {
+            // A configurable data field of a class instance is deleted on the native owner (it turns absent).
+            if (!isClass || accessors[index]) return false;
+            if (flags(wireKeys[index]) & 8) return true;
+            if (!thawGraphApply(canFlags, stateReceiver, [wireKeys[index], 8])) return false;
+            if (!thawGraphApply(setFlags, stateReceiver, [wireKeys[index], 8])) return false;
+            sync();
+            return true;
+          }
           return thawGraphReflectDeleteProperty(target, key);
         },
         has(_target, key) {
@@ -419,6 +467,10 @@
           if (isClass && methods[index]) {
             thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
             return thawGraphReflectDefineProperty(target, key, descriptor);
+          }
+          if (!accessors[index] && flags(wireKeys[index]) & 8) {
+            thawGraphApply(setFlags, stateReceiver, [wireKeys[index], 16]);
+            sync();
           }
           const before = thawGraphReflectGetOwnPropertyDescriptor(target, key);
           const updated = { ...descriptor };
@@ -466,9 +518,11 @@
       for (let i = 0; i < keys.length; i++) if (accessors[i]) hasAccessor = true;
       if (!hasAccessor && accessors[keys.length] !== true) thawGraphApply(thawNapiWeakSetAdd, thawNativeWrapperSet, [wrapper]);
       thawGraphApply(thawProjectedReceiverAdd, thawProjectedReceivers, [wrapper]);
-      if (isClass) thawGraphApply(thawClassProjectionSet, thawClassProjectionNames, [wrapper, displayName]);
-      // A lifted class that captures locals carries its evaluation token: the wrapper inherits from that
-      // evaluation's prototype (so `x.constructor` and `x instanceof F` are per evaluation).
+      if (isClass) {
+        thawGraphApply(thawClassProjectionSet, thawClassProjectionNames, [wrapper, displayName]);
+        // The declared keys of the class instance, so the extras (own keys added through this alias) can be told apart.
+        thawGraphApply(thawClassProjectionSet, thawProjectionDeclared, [wrapper, positions]);
+      }
       return wrapper;
     },
     writable: false, configurable: false,

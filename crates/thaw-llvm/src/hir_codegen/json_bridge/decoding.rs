@@ -890,6 +890,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.compile_json_to_optional_value(json, payload, present)
             }
             HirType::Nullable(payload) => self.compile_json_to_nullable_field(json, payload),
+            HirType::Nullish(payload) => self.compile_json_to_nullish_value(json, payload),
             HirType::Array(_) | HirType::Tuple(_) | HirType::Object(_) => {
                 self.compile_json_to_native(json, ty)
             }
@@ -1190,6 +1191,30 @@ impl<'ctx> HirCompiler<'ctx> {
                 "json_nullish_has_value",
             )
             .map_err(|error| error.to_string())?;
+        self.compile_json_to_nullish_tagged(json, payload, has_own)
+    }
+
+    /// A `Nullish` value with no parent object (the setter of a dynamic view of an object, a union member): an
+    /// undefined JS value is `undefined`, `null` is `null`, anything else decodes as the payload.
+    fn compile_json_to_nullish_value(
+        &mut self,
+        json: BasicValueEnum<'ctx>,
+        payload: &HirType,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let is_undefined = self.compile_json_is_napi_undefined(json)?;
+        let present = self
+            .builder
+            .build_not(is_undefined, "json_nullish_value_present")
+            .map_err(|error| error.to_string())?;
+        self.compile_json_to_nullish_tagged(json, payload, present)
+    }
+
+    fn compile_json_to_nullish_tagged(
+        &mut self,
+        json: BasicValueEnum<'ctx>,
+        payload: &HirType,
+        has_own: inkwell::values::IntValue<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
         let function = self.current_function();
         let present_block = self
             .context

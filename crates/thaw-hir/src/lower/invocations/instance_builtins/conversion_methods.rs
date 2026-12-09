@@ -1001,6 +1001,16 @@ impl<'a> FnLowerer<'a> {
             Box::new(result),
             HirType::Bool,
         );
+        let result = self.class_extras_dispatch(
+            HirExpr::Var(object_name.clone()),
+            &receiver_type,
+            result,
+            &HirType::Bool,
+            |_, json| Ok(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_json_has_own".to_string())),
+                vec![json, HirExpr::Var(key_name.clone())],
+            )),
+        )?;
         self.wrap_call_argument_bindings(
             result,
             &[

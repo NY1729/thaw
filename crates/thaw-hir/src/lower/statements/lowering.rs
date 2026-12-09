@@ -3099,7 +3099,17 @@ impl<'a> FnLowerer<'a> {
                             vec![HirExpr::Var(object_name.clone())],
                         )
                     } else {
-                        HirExpr::ArrayLit(keys)
+                        // Keys an `any` alias added to a class instance are enumerable too.
+                        self.class_extras_dispatch(
+                            HirExpr::Var(object_name.clone()),
+                            &object_type,
+                            HirExpr::ArrayLit(keys),
+                            &HirType::Array(Box::new(HirType::Str)),
+                            |_, json| Ok(HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_json_for_in_keys".into())),
+                                vec![json],
+                            )),
+                        )?
                     };
                     let index_name = format!("__thaw_for_in_index_{}", self.next_binding);
                     self.next_binding += 1;

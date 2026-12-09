@@ -1095,22 +1095,16 @@ impl Interp {
                 name,
                 self.native(move |it, _, args| {
                     let s = it.tostr(&arg(args, 0))?;
-                    let mut out = String::new();
-                    for c in s.chars() {
-                        if c.is_ascii_alphanumeric() || keep.contains(c) {
-                            out.push(c);
-                        } else if name == "escape" && (c as u32) < 256 {
-                            out.push_str(&format!("%{:02X}", c as u32));
-                        } else if name == "escape" {
-                            out.push_str(&format!("%u{:04X}", c as u32));
-                        } else {
-                            let mut buf = [0u8; 4];
-                            for b in c.encode_utf8(&mut buf).bytes() {
-                                out.push_str(&format!("%{b:02X}"));
-                            }
-                        }
+                    let units = builtins::str_units(&s);
+                    let out = if name == "escape" {
+                        Some(crate::uri::escape(&units))
+                    } else {
+                        crate::uri::encode(&units, keep)
+                    };
+                    match out {
+                        Some(u) => Ok(Value::Str(builtins::units_str(&u).into())),
+                        None => it.throw_error("URIError", "URI malformed"),
                     }
-                    Ok(Value::Str(out.into()))
                 }),
                 true,
             );
@@ -1124,54 +1118,15 @@ impl Interp {
                 name,
                 self.native(move |it, _, args| {
                     let s = it.tostr(&arg(args, 0))?;
-                    let bytes = s.as_bytes();
-                    let mut out: Vec<u8> = Vec::new();
-                    let mut i = 0;
-                    while i < bytes.len() {
-                        if bytes[i] == b'%' {
-                            if name == "unescape" && bytes.get(i + 1) == Some(&b'u') {
-                                if let Some(code) = s
-                                    .get(i + 2..i + 6)
-                                    .and_then(|h| u32::from_str_radix(h, 16).ok())
-                                {
-                                    let mut buf = [0u8; 4];
-                                    out.extend_from_slice(
-                                        char::from_u32(code)
-                                            .unwrap_or('\u{FFFD}')
-                                            .encode_utf8(&mut buf)
-                                            .as_bytes(),
-                                    );
-                                    i += 6;
-                                    continue;
-                                }
-                            }
-                            if let Some(b) = s
-                                .get(i + 1..i + 3)
-                                .and_then(|h| u8::from_str_radix(h, 16).ok())
-                            {
-                                if name != "unescape" && reserved.contains(b as char) {
-                                    out.extend_from_slice(&bytes[i..i + 3]);
-                                } else if name == "unescape" {
-                                    let mut buf = [0u8; 4];
-                                    out.extend_from_slice(
-                                        (b as char).encode_utf8(&mut buf).as_bytes(),
-                                    );
-                                } else {
-                                    out.push(b);
-                                }
-                                i += 3;
-                                continue;
-                            }
-                            if name != "unescape" {
-                                return it.throw_error("URIError", "URI malformed");
-                            }
-                        }
-                        out.push(bytes[i]);
-                        i += 1;
-                    }
-                    match String::from_utf8(out) {
-                        Ok(s) => Ok(Value::Str(s.into())),
-                        Err(_) => it.throw_error("URIError", "URI malformed"),
+                    let units = builtins::str_units(&s);
+                    let out = if name == "unescape" {
+                        Some(crate::uri::unescape(&units))
+                    } else {
+                        crate::uri::decode(&units, reserved)
+                    };
+                    match out {
+                        Some(u) => Ok(Value::Str(builtins::units_str(&u).into())),
+                        None => it.throw_error("URIError", "URI malformed"),
                     }
                 }),
                 true,

@@ -339,6 +339,13 @@ impl Emitter {
                         // -1 because \1 matches the first capture group, which has index 0.
                         self.emit_insn(Insn::BackRef(group - 1, icase))
                     }
+                    Node::BackRefAny(groups, icase) => {
+                        let idx = self.result.backref_sets.len();
+                        self.result
+                            .backref_sets
+                            .push(groups.iter().map(|g| g - 1).collect());
+                        self.emit_insn(Insn::BackRefAny(idx, *icase))
+                    }
 
                     Node::ByteSet(bytes) => self.emit_byte_set_insn(bytes),
 
@@ -386,6 +393,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
         result: CompiledRegex {
             insns: Vec::new(),
             brackets: Vec::new(),
+            backref_sets: Vec::new(),
             loops: 0,
             groups: 0,
             group_names: Box::new([]),
