@@ -75,14 +75,15 @@ pub(crate) const PRELUDE: &str = r#"
   function mkError(name, Parent) {
     var C = function (message, options) {
       if (new.target === undefined && !(this instanceof C)) return new C(message, options);
-      if (message !== undefined) def(this, 'message', String(message));
+      var text;
+      if (message !== undefined) { text = `${message}`; def(this, 'message', text); }
       if (options !== null && typeof options === 'object' && 'cause' in options) def(this, 'cause', options.cause);
       var hook = usableHook();
       var file = scriptFile();
       // ponytail: one fake frame at 1:1 naming the script; no call-site tracking yet
       def(this, 'stack', typeof hook === 'function'
         ? formatStack(this, hook, __thaw_call_frames(C, E.stackTraceLimit, undefined))
-        : name + (message !== undefined ? ': ' + String(message) : '') + (file === undefined ? '' : '\n    at <anonymous> (' + file + ':1:1)'));
+        : name + (text !== undefined ? ': ' + text : '') + (file === undefined ? '' : '\n    at <anonymous> (' + file + ':1:1)'));
       markError(this);
     };
     def(C, 'name', name);
@@ -4576,12 +4577,12 @@ impl Interp {
         g.declare("Boolean", boolean, true);
         g.declare(
             "isNaN",
-            self.native(|it, _, args| Ok(Value::Bool(it.num(&arg(args, 0)).is_nan()))),
+            self.native(|it, _, args| Ok(Value::Bool(it.tonum(&arg(args, 0))?.is_nan()))),
             true,
         );
         g.declare(
             "isFinite",
-            self.native(|it, _, args| Ok(Value::Bool(it.num(&arg(args, 0)).is_finite()))),
+            self.native(|it, _, args| Ok(Value::Bool(it.tonum(&arg(args, 0))?.is_finite()))),
             true,
         );
         let parse_float = self.native(|it, _, args| {
@@ -4622,10 +4623,10 @@ impl Interp {
             put_hidden(&n, "parseFloat", parse_float);
         }
         let parse_int = self.native(|it, _, args| {
-            let s = it.try_to_str(&arg(args, 0))?;
+            let s = it.tostr(&arg(args, 0))?;
             let mut radix = match arg(args, 1) {
                 Value::Undefined => 0,
-                v => it.num(&v) as u32,
+                v => crate::to_int32(it.tonum(&v)?) as u32,
             };
             let t = s.trim();
             let (neg, t) = match t.strip_prefix('-') {

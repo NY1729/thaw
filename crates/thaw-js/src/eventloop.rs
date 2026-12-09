@@ -3109,14 +3109,20 @@ const PROMISE_PRELUDE: &str = r#"
   var markError = __thaw_mark_error;
   // CreateDataProperty on a result array (an index setter on Array.prototype must not see it)
   var createDataIndex = __thaw_create_data_index;
+  var protoFrom = __thaw_proto_from;
   function cdp(a, i) { createDataIndex(a, i, undefined); }
-  var AE = function (errors, message) {
-    if (new.target === undefined && !(this instanceof AE)) return new AE(errors, message);
-    if (message !== undefined) def(this, 'message', String(message));
-    def(this, 'errors', errors);
-    def(this, 'stack', 'AggregateError' + (message !== undefined ? ': ' + String(message) : ''));
-    markError(this);
+  // AggregateError(errors, message, options): message, then cause, then the iterable `errors` (an own list)
+  var AE = function AggregateError(errors, message) {
+    var nt = new.target === undefined ? AE : new.target;
+    var o = Reflect.construct(Error, [message, arguments[2]], nt);
+    Object.setPrototypeOf(o, protoFrom(nt, AE));
+    var list = [];
+    for (var v of errors) createDataIndex(list, list.length, v);
+    def(o, 'errors', list);
+    def(o, 'stack', 'AggregateError' + (message !== undefined ? ': ' + o.message : ''));
+    return o;
   };
+  Object.setPrototypeOf(AE, Error);
   AE.prototype = Object.create(Error.prototype);
   def(AE.prototype, 'constructor', AE);
   def(AE.prototype, 'name', 'AggregateError');
