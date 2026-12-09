@@ -1882,6 +1882,8 @@ impl<'a> Lexer<'a> {
 
                 return Ok(CodePoint::from_u32(value as u32));
             }
+            // NotEscapeSequence in a template: `\8` and `\9` are no identity escapes there
+            '8' | '9' if in_template => self.error(start, SyntaxError::LegacyOctal)?,
             _ => c,
         };
 
