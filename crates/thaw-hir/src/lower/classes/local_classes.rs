@@ -7,6 +7,12 @@ impl Visit for ScopeBindings {
     fn visit_binding_ident(&mut self, binding: &swc_ecma_ast::BindingIdent) {
         self.0.insert(binding.id.sym.to_string());
     }
+    /// `x = 1` writes an existing binding; it does not declare one.
+    fn visit_simple_assign_target(&mut self, target: &SimpleAssignTarget) {
+        if !matches!(target, SimpleAssignTarget::Ident(_)) {
+            target.visit_children_with(self);
+        }
+    }
     fn visit_fn_decl(&mut self, declaration: &FnDecl) {
         self.0.insert(declaration.ident.sym.to_string());
     }
@@ -32,6 +38,14 @@ impl Visit for BoundAndMentioned {
     }
     fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
         self.mentioned.insert(ident.sym.to_string());
+    }
+    /// `x = 1` writes an existing binding: the identifier is a use (a binding identifier only by AST accident).
+    fn visit_simple_assign_target(&mut self, target: &SimpleAssignTarget) {
+        if let SimpleAssignTarget::Ident(binding) = target {
+            self.mentioned.insert(binding.id.sym.to_string());
+            return;
+        }
+        target.visit_children_with(self);
     }
 }
 

@@ -380,6 +380,7 @@ fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
     let merged = promote_prototype_mutated_functions(&merged);
     let normalized = normalize_top_level_destructuring(&merged)?;
     let normalized = lift_local_classes(&normalized);
+    let normalized = lift_capturing_classes(&normalized);
     let normalized = lift_local_type_declarations(&normalized);
     let normalized = normalize_top_level_class_expressions(&normalized)?;
     let normalized = rename_named_function_expression_self_references(&normalized);
