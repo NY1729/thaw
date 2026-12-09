@@ -1,25 +1,58 @@
 // Class alias wrappers (`const a: any = instance`) are released when nothing references them and keep identity
 // while held. Expected output from node 22.
 
+/// The second alias of an instance is a lookup hit whose lease moves to the caller: under the engine's GC
+/// stress a wrong ownership mark there is a use-after-free or a double release.
+#[test]
+fn class_alias_lookup_hit_survives_gc_stress() {
+    let source = r#"
+class Dog { name: string = 'd'; legs: number = 4; }
+function main(): void {
+  let total = 0;
+  for (let i = 0; i < 120; i++) {
+    const t = new Dog();
+    const a: any = t;
+    const b: any = t;
+    if (a !== b) total += 1000000;
+    a.tag = i;
+    total += b.name.length + b.legs + b.tag - i;
+  }
+  console.log("total", total);
+}
+"#;
+    assert_eq!(
+        compile_and_run_with_env(source, "class_alias_lookup_hit_stress", &[("THAW_JS_GC_STRESS", "1")]),
+        "total 600\n"
+    );
+}
+
 #[test]
 fn class_alias_wrappers_are_released_and_keep_identity_while_held() {
-    // 20000 aliased instances must not accumulate (wrapper, callbacks and native pin are released
-    // once nothing references the alias); while an alias is held, re-aliasing returns the same object.
-    // INTERIM PIN: a wrapper with extras (`held.tag`) is kept in a strong set in dynamic_prelude.js
-    // (thawExtrasPinned) because its JS shadow target is the only store of `tag`. The `extra kept ...`
-    // line after 20000 churned aliases fails if that pin is removed before extras have native storage.
+    // 40000 aliased instances (every other one aliased twice, the second alias being a lookup hit) must not
+    // accumulate: wrapper, callbacks, handle slots and native pin are released once nothing references the
+    // alias. While an alias is held, re-aliasing returns the same object, and an extra key set on a held
+    // instance survives: it lives in a record the host keeps per native object (host.rs NATIVE_EXTRAS), so the
+    // wrapper itself is collectable; the `extra kept ...` line after the churn fails if the extras are lost
+    // with the wrapper.
     let source = r#"
 class Dog { name: string = 'd'; legs: number = 4; }
 class Puppy extends Dog { age: number = 1; }
 
 function setExtra(t: Dog): void { const a: any = t; a.tag = 'kept'; }
 
+// Peak resident set size in KB (process.memoryUsage().rss is a JS-heap estimate, not the native heap).
+function maxRssKb(): number { return process.resourceUsage().maxRSS; }
+
 function churn(): number {
   let total = 0;
-  for (let i = 0; i < 20000; i++) {
+  for (let i = 0; i < 40000; i++) {
     const t = new Dog();
     const a: any = t;
     total += JSON.stringify(a).length;
+    if (i % 2 === 1) {
+      const b: any = t;
+      if (a !== b) total += 1000000;
+    }
   }
   return total;
 }
@@ -33,11 +66,12 @@ function main(): void {
   const frozen = new Dog();
   Object.freeze(frozen);
   const puppy = new Puppy();
-  const before = process.memoryUsage().rss;
+  const before = maxRssKb();
   const total = churn();
-  const grown = process.memoryUsage().rss - before;
+  // 40000 aliases grew the peak by ~320MB before handle slots were reused (7.7KB per alias); ~35MB now.
+  const grown = maxRssKb() - before;
   console.log("total", total);
-  console.log("rss growth under 150MB:", grown < 150 * 1024 * 1024);
+  console.log("peak rss growth under 100MB:", before > 0 && grown < 100 * 1024);
   const c: any = held;
   console.log("extra", c.tag, JSON.stringify(c), Object.keys(c).join(","));
   console.log("held identity", sameWhileHeld(held));
@@ -50,8 +84,8 @@ function main(): void {
     assert_eq!(
         compile_and_run(source, "class_alias_wrappers_released"),
         "identity true\n\
-total 420000\n\
-rss growth under 150MB: true\n\
+total 840000\n\
+peak rss growth under 100MB: true\n\
 extra kept {\"name\":\"d\",\"legs\":4,\"tag\":\"kept\"} name,legs,tag\n\
 held identity true\n\
 frozen true {\"name\":\"d\",\"legs\":4}\n\

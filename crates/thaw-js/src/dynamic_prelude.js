@@ -51,10 +51,12 @@
   const thawProjectedReceiverHas = WeakSet.prototype.has;
   const thawProjectedReceiverAdd = WeakSet.prototype.add;
   const thawNapiWeakSetAdd = WeakSet.prototype.add;
-  // A wrapper that holds keys outside the native layout (the JS shadow target is their only store) is
-  // pinned here: every other wrapper is held weakly and rebuilt on demand (host.rs NATIVE_OBJECTS).
-  const thawExtrasPinned = new Set();
-  const thawExtrasPin = Set.prototype.add;
+  // Keys outside the native layout live on the JS shadow target of the wrapper (its only store). The host keeps the
+  // record `{ target, positions, methods, isClass }` of such a wrapper until the native object is reclaimed, and a new
+  // wrapper of the same object takes the extras over (`__thaw_adopt_extras`); the wrapper itself is held weakly
+  // and rebuilt on demand (host.rs NATIVE_EXTRAS / NATIVE_OBJECTS).
+  const thawExtrasPinNative = globalThis.__thaw_extras_pin;
+  const thawProjectionRecords = new WeakMap();
   const thawOriginSerialGet = WeakMap.prototype.get;
   const thawOriginSerialSet = WeakMap.prototype.set;
   const thawClassProjectionSet = WeakMap.prototype.set;
@@ -159,8 +161,60 @@
     return bound;
   };
   globalThis.__thaw_json_host_instanceof = (value, constructor) => value instanceof constructor;
+  // Per-evaluation class identity of a lifted class that captures locals: token -> the prototype that evaluation's
+  // instances inherit from (it inherits the lifted class's own prototype and names the evaluation's constructor).
+  // ponytail: one entry per evaluation is kept for the life of the program; weak refs once evaluations must be collected.
+  const thawEvalPrototypes = new thawGraphMapConstructor();
+  thawGraphDefineProperty(globalThis, '__thaw_register_eval_ctor', {
+    value: (token, name, liftedName, constructor) => {
+      // linked below to the lifted class's wrapper prototype chain when its first instance is projected
+      const proto = thawGraphObjectCreate(Object.prototype);
+      thawGraphDefineProperty(proto, 'constructor', { value: constructor, writable: true, configurable: true });
+      thawGraphDefineProperty(constructor, 'prototype', { value: proto, writable: false, enumerable: false, configurable: false });
+      thawGraphDefineProperty(constructor, 'name', { value: name, configurable: true });
+      thawGraphApply(thawGraphMapSet, thawEvalPrototypes, [token, proto]);
+      return constructor;
+    },
+    writable: false, configurable: false,
+  });
   // Stand-in class prototypes by suffix ancestry (`Derived\u001fBase`), shared by all wrappers.
   const thawProjectionChains = new thawGraphMapConstructor();
+  thawGraphDefineProperty(globalThis, '__thaw_adopt_extras', {
+    value: (wrapper, old) => {
+      const record = thawGraphApply(thawOriginSerialGet, thawProjectionRecords, [wrapper]);
+      if (record === undefined || old.target === record.target) return old;
+      const keys = thawGraphReflectOwnKeys(old.target);
+      for (let i = 0; i < keys.length; i++) {
+        const index = thawGraphApply(thawGraphMapGet, record.positions, [keys[i]]);
+        // a declared field is native state; only a method shadowed by an own property carries over
+        if (index !== undefined && !(record.isClass && record.methods[index])) continue;
+        thawGraphReflectDefineProperty(record.target, keys[i], thawGraphReflectGetOwnPropertyDescriptor(old.target, keys[i]));
+      }
+      return record;
+    },
+    writable: false, configurable: false,
+  });
+  // The own enumerable string keys a class-instance wrapper gained beyond its declared fields, as JSON text in
+  // `Reflect.ownKeys` order (`''` when there are none). Native code (the typed JSON encoder) asks for it by pointer.
+  thawGraphDefineProperty(globalThis, '__thaw_native_extras_json', {
+    value: record => {
+      const declared = record.positions;
+      const wrapper = record.target;
+      const keys = thawGraphReflectOwnKeys(wrapper);
+      const extras = {};
+      let found = false;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (typeof key !== 'string' || thawGraphApply(thawGraphMapGet, declared, [key]) !== undefined) continue;
+        const descriptor = thawGraphReflectGetOwnPropertyDescriptor(wrapper, key);
+        if (!descriptor || !descriptor.enumerable) continue;
+        extras[key] = thawGraphReflectGet(wrapper, key);
+        found = true;
+      }
+      return found ? thawGraphStringify(extras) : '';
+    },
+    writable: false, configurable: false,
+  });
   thawGraphDefineProperty(globalThis, '__thaw_object_with_native_getters', {
     value: (wireKeys, readable, writable, accessors, methods, ...rest) => {
       // Symbol-keyed members arrive as wire text (`\u001f@@name`, registered/unique
@@ -255,6 +309,13 @@
       const defineWrites = thawGraphApply(thawGraphArraySlice, state, [7]);
       const stateReceiver = thawGraphObjectCreate(null);
       let wrapper;
+      const record = { target, positions, methods, isClass };
+      let extrasPinned = false;
+      const pinExtras = () => {
+        if (extrasPinned || thawExtrasPinNative === undefined) return;
+        extrasPinned = true;
+        thawGraphApply(thawExtrasPinNative, undefined, [wrapper, record]);
+      };
       const read = index => thawGraphApply(callbacks[index * 2], wrapper, []);
       // A receiver-aware method reads as one stable function per wrapper. Each call rebinds to
       // the call's own receiver when that is another projected owner (`m.call(otherView)`).
@@ -319,8 +380,32 @@
         }
         } finally { syncing = false; }
       };
+      // A lifted class that captures locals carries its evaluation token: the wrapper inherits from that
+      // evaluation's prototype (so `x.constructor` and `x instanceof F` are per evaluation). The token is read
+      // on first use of the constructor or prototype, once the wrapper is interned (its methods need the owner).
+      let evalLinked = !(isClass && real === 0);
+      const linkEval = () => {
+        if (evalLinked) return;
+        evalLinked = true;
+        if (thawEvalPrototypes.size === 0) return;
+        const own = thawGraphReflectOwnKeys(chain[0]);
+        for (let i = 0; i < own.length; i++) {
+          if (typeof own[i] === 'string' && thawGraphApply(thawStringStartsWith, own[i], ['__thaw_tokof_'])) {
+            let token;
+            try { token = wrapper[own[i]](); } catch (error) { evalLinked = false; return; }
+            const proto = thawGraphApply(thawGraphMapGet, thawEvalPrototypes, [token]);
+            if (proto !== undefined) {
+              thawGraphObjectSetPrototypeOf(proto, chain[0]);
+              thawGraphObjectSetPrototypeOf(target, proto);
+            }
+            return;
+          }
+        }
+      };
       wrapper = new thawGraphProxy(target, {
+        getPrototypeOf() { linkEval(); return thawGraphGetPrototypeOf(target); },
         get(_target, key, receiver) {
+          if (key === 'constructor') linkEval();
           sync();
           const index = thawGraphApply(thawGraphMapGet, positions, [key]);
           if (index === undefined) return thawGraphReflectGet(target, key, receiver);
@@ -339,12 +424,12 @@
           const index = thawGraphApply(thawGraphMapGet, positions, [key]);
           // A key outside the fixed native layout lives on the JS shadow target only.
           if (index === undefined) {
-            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            pinExtras();
             return thawGraphReflectSet(target, key, value);
           }
           if (accessors[index]) return thawGraphReflectSet(target, key, value, receiver);
           if (isClass && methods[index]) {
-            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            pinExtras();
             return thawGraphReflectSet(target, key, value);
           }
           if (flags(wireKeys[index]) & 8) {
@@ -398,11 +483,11 @@
           sync();
           const index = thawGraphApply(thawGraphMapGet, positions, [key]);
           if (index === undefined) {
-            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            pinExtras();
             return thawGraphReflectDefineProperty(target, key, descriptor);
           }
           if (isClass && methods[index]) {
-            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            pinExtras();
             return thawGraphReflectDefineProperty(target, key, descriptor);
           }
           if (!accessors[index] && flags(wireKeys[index]) & 8) {
@@ -455,7 +540,10 @@
       for (let i = 0; i < keys.length; i++) if (accessors[i]) hasAccessor = true;
       if (!hasAccessor && accessors[keys.length] !== true) thawGraphApply(thawNapiWeakSetAdd, thawNativeWrapperSet, [wrapper]);
       thawGraphApply(thawProjectedReceiverAdd, thawProjectedReceivers, [wrapper]);
-      if (isClass) thawGraphApply(thawClassProjectionSet, thawClassProjectionNames, [wrapper, displayName]);
+      thawGraphApply(thawClassProjectionSet, thawProjectionRecords, [wrapper, record]);
+      if (isClass) {
+        thawGraphApply(thawClassProjectionSet, thawClassProjectionNames, [wrapper, displayName]);
+      }
       return wrapper;
     },
     writable: false, configurable: false,

@@ -327,3 +327,40 @@ fn object_literal_method_and_accessor_wrappers_see_an_undefined_receiver() {
     );
     assert_eq!(lines, ["undefined undefined"]);
 }
+
+/// Projection wrappers are collectable: the cycle collector frees all of their objects, also those that stored keys
+/// outside the native layout (`w.tag = ...`, `Reflect.set`): such extras live in a per-object host record (host.rs
+/// `NATIVE_EXTRAS`), not on a pinned wrapper.
+#[test]
+fn projection_wrappers_are_collectable() {
+    // a wrapper and its handler form a cycle: only the cycle collector frees it, and the thread backend has none
+    if !crate::gc::enabled() {
+        return;
+    }
+    let mut it = default_realm();
+    let src = r#"
+      globalThis.mk = (mode) => {
+        const cb = [() => 42, () => undefined, () => true, () => false, () => false, () => true, () => 7, () => true, () => true];
+        const w = __thaw_object_with_native_getters(['value'], [true], [false], [true], ['Base'], 'Derived\u001fBase', ...cb);
+        if (mode === 1) w.tag = 'x';
+        if (mode === 2) w.value;
+        if (mode === 3) Reflect.set(w, 'tag', 'x');
+        return 0;
+      };
+    "#;
+    assert!(it.run(src).is_ok());
+    for mode in 0..4 {
+        it.collect_cycles();
+        let base = crate::gc_registry::counts().0;
+        assert!(it
+            .run(&format!("for (let i = 0; i < 500; i++) mk({mode});"))
+            .is_ok());
+        it.collect_cycles();
+        let after = crate::gc_registry::counts().0;
+        // 500 wrappers of ~44 objects each would be 22000 if they were retained
+        assert!(
+            after <= base + 200,
+            "mode {mode}: objects {base} -> {after}"
+        );
+    }
+}

@@ -1786,6 +1786,11 @@ thread_local! {
     /// Outstanding references per handle id (index + 1): compiled code retains and releases handles
     /// the way it does retired-engine ones.
     static HANDLE_REFS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// Generation of each slot, bumped when its last lease is released: an id is `generation << 32 | index + 1`,
+    /// so a stale id never names the slot's next occupant. Released slots are reused through `HANDLE_FREE`
+    /// (the tables otherwise grow by one slot per handle ever created).
+    static HANDLE_GEN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static HANDLE_FREE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     /// Live handle ids by the object they hold (`Rc` address): a plain result that is such an object
     /// leases the existing handle, so compiled code sees the same identity it holds.
     static LIVE_BY_OBJECT: RefCell<HashMap<usize, Vec<u64>>> = RefCell::new(HashMap::new());
@@ -1808,14 +1813,33 @@ pub(crate) fn trace_wire() -> bool {
 /// Must not be called while `HANDLE_REFS` is borrowed.
 fn trace_h(op: &str, handle: i64) {
     if trace_wire() {
-        let refs = HANDLE_REFS.with(|r| r.borrow().get((handle as usize).wrapping_sub(1)).copied());
+        let refs = HANDLE_REFS.with(|r| r.borrow().get(handle_index(handle)).copied());
         eprintln!("tjs {op} id={handle} refs={refs:?}");
     }
 }
 
+/// The table index a handle id names, or `usize::MAX` when the id is 0, out of range or stale (its slot has
+/// been released since: a different generation).
+pub(crate) fn handle_index(handle: i64) -> usize {
+    let index = ((handle as u64 & 0xffff_ffff) as usize).wrapping_sub(1);
+    let generation = (handle as u64 >> 32) as u32;
+    if HANDLE_GEN.with(|g| g.borrow().get(index) == Some(&generation)) {
+        index
+    } else {
+        usize::MAX
+    }
+}
+
+/// The id of the current occupant of slot `index`.
+fn handle_id(index: usize) -> i64 {
+    let generation = HANDLE_GEN.with(|g| g.borrow()[index]);
+    ((generation as i64) << 32) | (index as i64 + 1)
+}
+
 /// Take a lease on `value` in `package`. An object (or Symbol, which is an object here) that already has a
 /// live handle in that package leases the same id again, so every read of one object names one id;
-/// a primitive always gets a fresh slot. Ids are never reused, and the id dies with its last lease.
+/// a primitive always gets a fresh slot. The id dies with its last lease; the slot is then reused under a new
+/// generation, so the dead id stays dead.
 pub(crate) fn store_handle(package: usize, value: Value) -> i64 {
     let object = object_key(&value);
     if let Some(key) = object {
@@ -1824,7 +1848,7 @@ pub(crate) fn store_handle(package: usize, value: Value) -> i64 {
                 ids.iter().copied().find(|&id| {
                     HANDLES.with(|h| {
                         h.borrow()
-                            .get((id as usize).wrapping_sub(1))
+                            .get(handle_index(id as i64))
                             .is_some_and(|e| e.0 == package)
                     })
                 })
@@ -1832,7 +1856,7 @@ pub(crate) fn store_handle(package: usize, value: Value) -> i64 {
         });
         if let Some(id) = live {
             HANDLE_REFS.with(|r| {
-                if let Some(refs) = r.borrow_mut().get_mut((id as usize).wrapping_sub(1)) {
+                if let Some(refs) = r.borrow_mut().get_mut(handle_index(id as i64)) {
                     *refs += 1;
                 }
             });
@@ -1840,19 +1864,31 @@ pub(crate) fn store_handle(package: usize, value: Value) -> i64 {
             return id as i64;
         }
     }
-    HANDLE_REFS.with(|r| r.borrow_mut().push(1));
-    let id = HANDLES.with(|h| {
-        let mut h = h.borrow_mut();
-        h.push((package, value));
-        h.len() as i64
-    });
+    let reused = HANDLE_FREE.with(|f| f.borrow_mut().pop());
+    let index = match reused {
+        Some(index) => {
+            HANDLE_REFS.with(|r| r.borrow_mut()[index] = 1);
+            HANDLES.with(|h| h.borrow_mut()[index] = (package, value));
+            index
+        }
+        None => {
+            HANDLE_REFS.with(|r| r.borrow_mut().push(1));
+            HANDLE_GEN.with(|g| g.borrow_mut().push(0));
+            HANDLES.with(|h| {
+                let mut h = h.borrow_mut();
+                h.push((package, value));
+                h.len() - 1
+            })
+        }
+    };
+    let id = handle_id(index);
     if let Some(key) = object {
         LIVE_BY_OBJECT.with(|m| m.borrow_mut().entry(key).or_default().push(id as u64));
     }
     trace_h("store", id);
     if trace_wire() {
         let what = HANDLES.with(|h| {
-            h.borrow().get(id as usize - 1).map(|e| match &e.1 {
+            h.borrow().get(handle_index(id)).map(|e| match &e.1 {
                 Value::Object(o) => match &*o.kind.borrow() {
                     Kind::Promise(_) => "promise".to_string(),
                     Kind::Closure { .. } | Kind::Native(_) => "function".to_string(),
@@ -1975,16 +2011,13 @@ pub extern "C" fn thaw_tjs_release_store(id: u64) {
 /// Take another reference on a handle; returns 1 when it is live.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_retain_handle(handle: i64) -> u8 {
-    let ok =
-        HANDLE_REFS.with(
-            |r| match r.borrow_mut().get_mut((handle as usize).wrapping_sub(1)) {
-                Some(refs) if *refs > 0 => {
-                    *refs += 1;
-                    1
-                }
-                _ => 0,
-            },
-        );
+    let ok = HANDLE_REFS.with(|r| match r.borrow_mut().get_mut(handle_index(handle)) {
+        Some(refs) if *refs > 0 => {
+            *refs += 1;
+            1
+        }
+        _ => 0,
+    });
     if ok == 1 {
         trace_h("retain", handle);
     } else if trace_wire() {
@@ -2021,7 +2054,7 @@ pub(crate) fn live_handle_count() -> usize {
 pub(crate) fn handle_is_live(handle: i64) -> bool {
     HANDLE_REFS.with(|r| {
         r.borrow()
-            .get((handle as usize).wrapping_sub(1))
+            .get(handle_index(handle))
             .is_some_and(|refs| *refs > 0)
     })
 }
@@ -2029,7 +2062,7 @@ pub(crate) fn handle_is_live(handle: i64) -> bool {
 /// Drop a reference on a handle (the value is released with the last one); returns 1 when it was live.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_release_handle(handle: i64) -> u8 {
-    let index = (handle as usize).wrapping_sub(1);
+    let index = handle_index(handle);
     let last = HANDLE_REFS.with(|r| match r.borrow_mut().get_mut(index) {
         Some(refs) if *refs > 0 => {
             *refs -= 1;
@@ -2063,6 +2096,19 @@ pub extern "C" fn thaw_tjs_release_handle(handle: i64) -> u8 {
                         }
                     }
                 });
+            }
+            // The slot is free for reuse under a new generation (the old id stays dead).
+            // 20 bits: ids cross into JS as numbers, so they must stay below 2^53. A slot whose generation
+            // is exhausted is retired (never reused), so a live id can never equal a stale one after a wrap.
+            let reusable = HANDLE_GEN.with(|g| match g.borrow_mut().get_mut(index) {
+                Some(generation) if *generation < 0xf_ffff => {
+                    *generation += 1;
+                    true
+                }
+                _ => false,
+            });
+            if reusable {
+                HANDLE_FREE.with(|f| f.borrow_mut().push(index));
             }
             drop(value);
             1
@@ -2099,7 +2145,7 @@ pub extern "C" fn thaw_tjs_release_all_handles() -> u64 {
                 .iter()
                 .enumerate()
                 .filter(|(_, refs)| **refs > 0)
-                .map(|(index, _)| index as i64 + 1)
+                .map(|(index, _)| handle_id(index))
                 .collect()
         });
         let retained = crate::napi_bridge::release_retained();
@@ -3094,11 +3140,20 @@ pub(crate) fn slot(id: u64) -> Option<(usize, Value)> {
     if id == 0 {
         return Some((default_realm(), Value::Undefined));
     }
+    let low = ((id & 0xffff_ffff) as usize).wrapping_sub(1);
+    let stale = handle_index(id as i64) == usize::MAX;
     HANDLES.with(|h| {
         h.borrow()
-            .get((id as usize).wrapping_sub(1))
+            .get(low)
             .filter(|e| e.0 != UNLOADED_OWNER)
-            .cloned()
+            // a stale id (its slot was released, perhaps reused) reads as `undefined`
+            .map(|e| {
+                if stale {
+                    (e.0, Value::Undefined)
+                } else {
+                    e.clone()
+                }
+            })
     })
 }
 
@@ -3129,7 +3184,7 @@ fn release_package_handles(package: usize) {
             ids.retain(|&id| {
                 HANDLES.with(|h| {
                     h.borrow()
-                        .get((id as usize).wrapping_sub(1))
+                        .get(handle_index(id as i64))
                         .is_some_and(|e| e.0 != UNLOADED_OWNER)
                 })
             });
@@ -3867,6 +3922,7 @@ fn default_realm_prelude_check(it: &mut Interp) -> Result<(), HostError> {
         .lookup(&it.global.clone(), "__thaw_json_host_enumerate")
         .is_none()
     {
+        install_extras_pin(it);
         it.run_sloppy(include_str!("dynamic_prelude.js"))
             .map_err(|c| classify(it, c))?;
     }
@@ -4759,6 +4815,72 @@ thread_local! {
         RefCell::new(HashMap::new());
     /// Registry size at which dead weak wrappers are next purged (amortized).
     static NATIVE_PURGE_AT: Cell<usize> = const { Cell::new(1024) };
+    /// Native pointer -> `(package, record)`: the extras a class instance gained through an `any` alias, kept by the
+    /// record (`{ target, positions, .. }`, see `__thaw_adopt_extras`) of the wrapper that holds them. The table holds
+    /// the record strongly but the allocation only weakly (no `ArenaRoot`): it lasts exactly as long as the native
+    /// object, is rebuilt onto a new wrapper when the old one died, and is pruned after the reset that reclaims it.
+    static NATIVE_EXTRAS: RefCell<HashMap<usize, (usize, Value)>> = RefCell::new(HashMap::new());
+    /// Records of reclaimed objects, released outside the arena reset (a reset hook may not run engine code).
+    static EXTRAS_DROPPED: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Metadata reset hook: forgets the extras of every native object the reset reclaimed.
+fn extras_reset_hook(tracing: bool) {
+    let _ = NATIVE_EXTRAS.try_with(|extras| {
+        let Ok(mut extras) = extras.try_borrow_mut() else {
+            return;
+        };
+        let dead: Vec<usize> = extras
+            .keys()
+            .copied()
+            .filter(|&pointer| !tracing || thaw_arena::was_reclaimed(pointer))
+            .collect();
+        for pointer in dead {
+            if let Some((_, record)) = extras.remove(&pointer) {
+                let _ = EXTRAS_DROPPED.try_with(|q| q.borrow_mut().push(record));
+            }
+        }
+    });
+}
+
+/// Releases the records `extras_reset_hook` queued.
+fn drain_dropped_extras() {
+    let dropped = EXTRAS_DROPPED.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    drop(dropped);
+}
+
+/// Declares the host-internal global `__thaw_extras_pin(wrapper, record)` (once per realm): the extras of the native
+/// object `wrapper` is the canonical wrapper of now live in `record` until that object is reclaimed.
+fn install_extras_pin(it: &mut Interp) {
+    const NAME: &str = "__thaw_extras_pin";
+    if it.lookup(&it.global.clone(), NAME).is_some() {
+        return;
+    }
+    let pin = it.native(|it, _, args| {
+        let (Value::Object(wrapper), record) = (crate::arg(args, 0), crate::arg(args, 1)) else {
+            return Ok(Value::Undefined);
+        };
+        let Some((pointer, _)) = live_native_owners(&wrapper).into_iter().next() else {
+            return Ok(Value::Undefined);
+        };
+        let owner = NATIVE_OBJECTS.with(|m| {
+            let m = m.borrow();
+            NATIVE_LAYOUTS.with(|l| {
+                l.borrow()
+                    .get(&pointer)?
+                    .iter()
+                    .find_map(|layout| m.get(&(pointer, layout.clone())).map(|e| e.0))
+            })
+        });
+        if let Some(owner) = owner {
+            thaw_arena::register_metadata_reset_hook(extras_reset_hook);
+            drain_dropped_extras();
+            NATIVE_EXTRAS.with(|e| e.borrow_mut().insert(pointer, (owner, record)));
+        }
+        let _ = it;
+        Ok(Value::Undefined)
+    });
+    it.global.declare(NAME, pin, false);
 }
 
 /// The prefix of a class identity name (the chain of class names follows it).
@@ -4894,7 +5016,8 @@ pub extern "C" fn thaw_tjs_intern_native_object(
         }
         let (owner, candidate) =
             slot(candidate_handle).ok_or_else(|| stale_handle(candidate_handle))?;
-        Ok(NATIVE_OBJECTS.with(|m| {
+        let mut adopted = false;
+        let handle = NATIVE_OBJECTS.with(|m| {
             let mut m = m.borrow_mut();
             if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
                 eprintln!("[tjs] intern_native_object ptr={pointer:?} layout={layout:?}");
@@ -4924,14 +5047,44 @@ pub extern "C" fn thaw_tjs_intern_native_object(
                 // SAFETY: the compiler passes a live arena allocation; the root pins it.
                 let root = thaw_arena::ArenaRoot::new(pointer as usize);
                 m.insert(key.clone(), (owner, WrapperRef::new(&candidate), root));
+                adopted = true;
             }
             let entry = &m[&key];
-            let value = entry.1.get().unwrap_or(candidate);
+            let value = entry.1.get().unwrap_or(candidate.clone());
             store_handle(entry.0, value)
-        }))
+        });
+        // A new wrapper of an object that already gained extras takes them over from the record of the old wrapper.
+        if adopted {
+            adopt_native_extras(pointer as usize, &candidate);
+        }
+        Ok(handle)
     })());
     thaw_tjs_release_handle(candidate_handle as i64);
     result
+}
+
+/// Moves the extras recorded for the native object at `pointer` onto its new canonical wrapper `candidate`.
+fn adopt_native_extras(pointer: usize, candidate: &Value) {
+    drain_dropped_extras();
+    let Some((owner, old)) = NATIVE_EXTRAS.with(|e| e.borrow().get(&pointer).cloned()) else {
+        return;
+    };
+    let record = with_package(owner, |p| {
+        let it = &mut p.interp;
+        default_realm_prelude_check(it)?;
+        let helper = it
+            .lookup(&it.global.clone(), "__thaw_adopt_extras")
+            .unwrap_or(Value::Undefined);
+        it.call(
+            &helper,
+            &Value::Undefined,
+            &[candidate.clone(), old.clone()],
+        )
+        .map_err(|c| classify(it, c))
+    });
+    if let Ok(record @ Value::Object(_)) = record {
+        NATIVE_EXTRAS.with(|e| e.borrow_mut().insert(pointer, (owner, record)));
+    }
 }
 
 /// Host query 21: the native owner pointer (lowercase hex) of an interned native wrapper, under any
@@ -4996,6 +5149,36 @@ pub extern "C" fn thaw_tjs_native_object_pointer(
             result
         })
     })())
+}
+
+/// The own enumerable keys a class-instance `any` alias gained beyond the class's declared fields, as JSON text
+/// (`{"k":v,..}` in own-key order), for the native object at `pointer`. Null when the object has no alias wrapper
+/// or no extras. The extras live in the record in `NATIVE_EXTRAS`, which lasts exactly as long as the native object. The caller destroys the text (`thaw_cstring_destroy`).
+#[no_mangle]
+pub extern "C" fn thaw_tjs_native_extras_json(pointer: *const c_void) -> *mut c_char {
+    if pointer.is_null() {
+        return ptr::null_mut();
+    }
+    let pointer = pointer as usize;
+    let wrapper = NATIVE_EXTRAS.with(|e| e.borrow().get(&pointer).cloned());
+    let Some((owner, value)) = wrapper else {
+        return ptr::null_mut();
+    };
+    let text = with_package(owner, |p| {
+        let it = &mut p.interp;
+        default_realm_prelude_check(it)?;
+        let helper = it
+            .lookup(&it.global.clone(), "__thaw_native_extras_json")
+            .unwrap_or(Value::Undefined);
+        let answer = it
+            .call(&helper, &Value::Undefined, &[value])
+            .map_err(|c| classify(it, c))?;
+        Ok(it.to_str(&answer).to_string())
+    });
+    match text {
+        Ok(text) if !text.is_empty() => thaw_arena::owned_string(text),
+        _ => ptr::null_mut(),
+    }
 }
 
 /// As [`thaw_tjs_call_selected_method_graph_result`], the result kept as a new handle.
@@ -8384,9 +8567,12 @@ struct HostTls {
     fetch_package: Option<usize>,
     handles: Vec<(usize, Value)>,
     handle_refs: Vec<u32>,
+    handle_gen: Vec<u32>,
+    handle_free: Vec<usize>,
     live_by_object: HashMap<usize, Vec<u64>>,
     native_objects: HashMap<(usize, String), NativeWrapper>,
     native_owners: HashMap<usize, Vec<(usize, String)>>,
+    native_extras: HashMap<usize, (usize, Value)>,
     last_frame: Option<(String, String)>,
     watches: Vec<Watch>,
     heap: crate::heap_limit::State,
@@ -8420,9 +8606,12 @@ pub(crate) fn park_host_tls(key: usize) {
         fetch_package: FETCH_PACKAGE.with(|c| c.take()),
         handles: HANDLES.with(|c| std::mem::take(&mut *c.borrow_mut())),
         handle_refs: HANDLE_REFS.with(|c| std::mem::take(&mut *c.borrow_mut())),
+        handle_gen: HANDLE_GEN.with(|c| std::mem::take(&mut *c.borrow_mut())),
+        handle_free: HANDLE_FREE.with(|c| std::mem::take(&mut *c.borrow_mut())),
         live_by_object: LIVE_BY_OBJECT.with(|c| std::mem::take(&mut *c.borrow_mut())),
         native_objects: NATIVE_OBJECTS.with(|c| std::mem::take(&mut *c.borrow_mut())),
         native_owners: NATIVE_OWNERS.with(|c| std::mem::take(&mut *c.borrow_mut())),
+        native_extras: NATIVE_EXTRAS.with(|c| std::mem::take(&mut *c.borrow_mut())),
         last_frame: LAST_FRAME.with(|c| std::mem::take(&mut *c.borrow_mut())),
         watches: WATCHES.with(|c| std::mem::take(&mut *c.borrow_mut())),
         heap: crate::heap_limit::take(),
@@ -8460,9 +8649,12 @@ pub(crate) fn adopt_host_tls(key: usize) {
         fetch_package,
         handles,
         handle_refs,
+        handle_gen,
+        handle_free,
         live_by_object,
         native_objects,
         native_owners,
+        native_extras,
         last_frame,
         watches,
         heap,
@@ -8488,9 +8680,12 @@ pub(crate) fn adopt_host_tls(key: usize) {
     FETCH_PACKAGE.with(|c| c.set(fetch_package));
     drop(HANDLES.with(|c| c.replace(handles)));
     drop(HANDLE_REFS.with(|c| c.replace(handle_refs)));
+    drop(HANDLE_GEN.with(|c| c.replace(handle_gen)));
+    drop(HANDLE_FREE.with(|c| c.replace(handle_free)));
     drop(LIVE_BY_OBJECT.with(|c| c.replace(live_by_object)));
     drop(NATIVE_OBJECTS.with(|c| c.replace(native_objects)));
     drop(NATIVE_OWNERS.with(|c| c.replace(native_owners)));
+    drop(NATIVE_EXTRAS.with(|c| c.replace(native_extras)));
     drop(LAST_FRAME.with(|c| c.replace(last_frame)));
     drop(WATCHES.with(|c| c.replace(watches)));
 }
@@ -9908,7 +10103,10 @@ mod live_result_lease_tests {
         assert_eq!(token, "{\"r\":0}");
         assert_eq!(out.nodes, vec![format!("{{\"hdl\":{id}}}")]);
         assert_eq!(out.leases, vec![id]);
-        assert_eq!(HANDLE_REFS.with(|r| r.borrow()[id as usize - 1]), 2);
+        assert_eq!(
+            HANDLE_REFS.with(|r| r.borrow()[(id as usize & 0xffff_ffff) - 1]),
+            2
+        );
 
         // an equal-shaped but different object is still copied as data
         let other = object(&mut it, "({x: 7})");
@@ -10186,7 +10384,7 @@ mod handle_identity_tests {
     }
 
     fn refs_of(id: i64) -> u32 {
-        HANDLE_REFS.with(|r| r.borrow()[id as usize - 1])
+        HANDLE_REFS.with(|r| r.borrow()[(id as usize & 0xffff_ffff) - 1])
     }
 
     #[test]

@@ -652,7 +652,7 @@ pub(crate) const EXTRAS: &str = r#"
   // dispatch to a Symbol method, so no loop).
   var RXP = RegExp.prototype, spMatch = SP.match, spSearch = SP.search, spSplit = SP.split, spReplace = SP.replace;
   var origExec = RXP.exec, srcGet = Object.getOwnPropertyDescriptor(RXP, 'source').get;
-  var hasOwn = Object.prototype.hasOwnProperty, gpo = Object.getPrototypeOf, gopn = Object.getOwnPropertyNames, gopd = Object.getOwnPropertyDescriptor;
+  var hasOwn = Object.prototype.hasOwnProperty, gpo = Object.getPrototypeOf, gopn = Object.getOwnPropertyNames, gops = Object.getOwnPropertySymbols, gopd = Object.getOwnPropertyDescriptor;
   var sIdx = SP.indexOf, sSlice = SP.slice, sCPA = SP.codePointAt;
   function has(str, c) { return sIdx.call(str, c) >= 0; }
   function isObj(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
@@ -660,7 +660,7 @@ pub(crate) const EXTRAS: &str = r#"
   function pristine(rx) {
     if (gpo(rx) !== RXP || RXP.exec !== origExec) return false;
     var names = gopn(rx);
-    if (names.length > 1) return false;
+    if (names.length > 1 || gops(rx).length > 0) return false;
     var d = gopd(rx, 'lastIndex');
     return !!d && d.writable;
   }
@@ -2168,7 +2168,11 @@ pub(crate) const EXTRAS_LATE: &str = r#"
       var P = Stack.prototype;
       def(P, 'use', function use(value) {
         var s = alive(this);
-        if (value === null || value === undefined) return value;
+        if (value === null || value === undefined) {
+          // an `await using null`: the disposal still awaits once, unless some other resource awaited
+          if (isAsync) s.resources.push({ value: undefined, method: undefined, sync: false, nullish: true });
+          return value;
+        }
         if (!isObject(value)) throw new TypeError('The value is not an object');
         var method = isAsync ? value[Symbol.asyncDispose] : value[Symbol.dispose];
         var asyncFromSync = false;
@@ -2207,14 +2211,23 @@ pub(crate) const EXTRAS_LATE: &str = r#"
         s.disposed = true;
         var failure = { has: false };
         var resources = s.resources; s.resources = [];
+        var needsAwait = false, hasAwaited = false;
         var run = function (i) {
-          if (i < 0) return failure.has ? Promise.reject(failure.error) : Promise.resolve(undefined);
+          if (i < 0) {
+            if (needsAwait && !hasAwaited) {
+              return Promise.resolve(undefined).then(function () { if (failure.has) throw failure.error; });
+            }
+            return failure.has ? Promise.reject(failure.error) : Promise.resolve(undefined);
+          }
           var r = resources[i];
           var done = function () { return run(i - 1); };
+          if (r.nullish) { needsAwait = true; return done(); }
           var fail = function (e) { failure = combine(failure, e); return run(i - 1); };
           try {
             var result = r.method.call(r.value);
-            return r.sync ? done() : Promise.resolve(result).then(done, fail);
+            if (r.sync) return done();
+            hasAwaited = true;
+            return Promise.resolve(result).then(done, fail);
           } catch (e) { return fail(e); }
         };
         return run(resources.length - 1);

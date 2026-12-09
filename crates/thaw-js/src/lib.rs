@@ -124,6 +124,7 @@ pub(crate) use typed::TypedKey;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 mod udp;
+mod uri;
 mod url;
 mod vm;
 #[path = "web/abort.rs"]
@@ -1315,6 +1316,8 @@ enum IdRef {
     /// A declarative scope that binds the name.
     Decl(Rc<Scope>),
     Unresolved,
+    /// A strict-mode assignment target found unresolvable before its right-hand side ran: PutValue throws.
+    Unresolvable,
 }
 
 /// A property key: borrowed from the syntax tree for `obj.name`, owned when computed.
@@ -6917,6 +6920,10 @@ impl Interp {
             Some(p) => self.bind_pattern(p, v.clone(), &catch_scope, true)?,
             None => {}
         }
+        // a pattern parameter's initializers must not see the block's own lexical names: the block gets its own scope
+        if matches!(&h.param, Some(p) if !matches!(p, a::Pat::Ident(_))) {
+            return self.exec_block(&h.body.stmts, &catch_scope);
+        }
         self.hoist_functions(&h.body.stmts, &catch_scope)?;
         self.exec_block_stmts(&h.body.stmts, &catch_scope)
     }
@@ -6941,7 +6948,19 @@ impl Interp {
             a::Stmt::Decl(_) => unsupported("declaration kind"),
             a::Stmt::Return(r) => {
                 let v = match &r.arg {
-                    Some(e) => self.eval(e, scope)?,
+                    Some(e) => {
+                        let v = self.eval(e, scope)?;
+                        // `return expr;` of an async generator awaits the value (a bare `return;` does not)
+                        let agen = self
+                            .call_frames
+                            .last()
+                            .is_some_and(|(d, _, _)| d.is_async && d.is_gen);
+                        if agen {
+                            self.await_value(v)?
+                        } else {
+                            v
+                        }
+                    }
                     None => Value::Undefined,
                 };
                 Err(Ctl::Return(v))
@@ -7179,6 +7198,11 @@ impl Interp {
                     }
                     None => {}
                 }
+                // CreatePerIterationEnvironment also runs once before the first test: closures made in the
+                // initializer keep the initial bindings
+                if captures {
+                    cur = cur.copy_of(scope.clone());
+                }
                 loop {
                     self.check_deadline()?;
                     if let Some(t) = &f.test {
@@ -7226,12 +7250,10 @@ impl Interp {
                                 Ok(false) => {}
                                 Ok(true) | Err(_) => {
                                     let early = outcome;
-                                    if let Ok(ret) = self.get(&iterator, "return") {
-                                        if ret.is_callable() {
-                                            if let Ok(r) = self.call(&ret, &iterator, &[]) {
-                                                let _ = self.await_value(r);
-                                            }
-                                        }
+                                    // AsyncIteratorClose: an error of the close replaces a break/return, not a throw
+                                    let closed = self.async_iterator_close(&iterator);
+                                    if !matches!(&early, Err(Ctl::Throw(_))) {
+                                        closed?;
                                     }
                                     early?;
                                     break;
@@ -7242,18 +7264,24 @@ impl Interp {
                     }
                 }
                 if let Some(mut items) = self.iter_items_live(&iterable) {
+                    let mut broke = false;
                     while let Some(item) = items.next(self) {
                         self.check_deadline()?;
                         let item = if f.is_await {
-                            self.await_value(item)?
+                            self.async_from_sync_value(item)?
                         } else {
                             item
                         };
                         let iter = Scope::new(Some(scope.clone()));
                         self.bind_for_head(&f.left, item, &iter)?;
                         if step(self.exec(&f.body, &iter))? {
+                            broke = true;
                             break;
                         }
+                    }
+                    // the exhausted iterator's final `{ done: true }` result is awaited too
+                    if f.is_await && !broke {
+                        self.async_from_sync_value(Value::Undefined)?;
                     }
                     return Ok(());
                 }
@@ -7268,12 +7296,16 @@ impl Interp {
                         return self.throw_error("TypeError", "Iterator result is not an object");
                     }
                     if self.get(&result, "done")?.truthy() {
+                        if f.is_await {
+                            let v = self.get(&result, "value")?;
+                            self.async_from_sync_value(v)?;
+                        }
                         break;
                     }
                     let item = self.get(&result, "value")?;
                     let item = if f.is_await {
                         // AsyncFromSyncIterator: a rejected value closes the sync iterator
-                        match self.await_value(item) {
+                        match self.async_from_sync_value(item) {
                             Ok(v) => v,
                             Err(e) => {
                                 let _ = self.iterator_close(&iterator, true);
@@ -8329,7 +8361,34 @@ impl Interp {
             let r = self.resolve_ref(scope, &id.sym)?;
             return Ok(Loc::Ref(id, r));
         }
+        // strict code: a reference that is unresolvable now stays so, even if the right-hand side creates the
+        // global; PutValue then throws
+        if scope.strict.get()
+            && asg.is_some_and(|a| {
+                matches!(a.op, a::AssignOp::Assign)
+                    && !matches!(
+                        &*a.right,
+                        a::Expr::Lit(_) | a::Expr::Ident(_) | a::Expr::Fn(_) | a::Expr::Arrow(_)
+                    )
+            })
+            && self.ident_unresolvable(scope, &id.sym)
+        {
+            return Ok(Loc::Ref(id, IdRef::Unresolvable));
+        }
         Ok(Loc::Ident(id))
+    }
+
+    /// Whether `name` resolves to no binding, `with` object, script lexical or global object property.
+    fn ident_unresolvable(&self, scope: &Rc<Scope>, name: &str) -> bool {
+        let bit = name_bit(name);
+        let mut cur = Some(&**scope);
+        while let Some(s) = cur {
+            if s.mask.get() & bit != 0 && (s.with.is_some() || s.vars.borrow().contains_key(name)) {
+                return false;
+            }
+            cur = s.parent.as_deref();
+        }
+        self.strict_script_slot(name).is_none() && self.global_own_slot(name).is_none()
     }
 
     fn rhs_has_direct_eval(&mut self, asg: &a::AssignExpr) -> bool {
@@ -8401,7 +8460,7 @@ impl Interp {
                     None => self.eval_ident(id, scope),
                 }
             }
-            IdRef::Unresolved => self.eval_ident(id, scope),
+            IdRef::Unresolved | IdRef::Unresolvable => self.eval_ident(id, scope),
         }
     }
 
@@ -8441,6 +8500,12 @@ impl Interp {
                     ),
                     None => self.assign_var(scope, &id.sym, value, strict),
                 }
+            }
+            IdRef::Unresolvable => {
+                self.strict_fail(strict, "ReferenceError", |_| {
+                    format!("{} is not defined", &*id.sym)
+                })?;
+                self.assign_var(scope, &id.sym, value, strict)
             }
             _ => self.assign_var(scope, &id.sym, value, strict),
         }
@@ -10019,6 +10084,8 @@ mod prop_get_tests;
 #[cfg(test)]
 mod proxy_trap_tests;
 #[cfg(test)]
+mod regexp_dup_names_tests;
+#[cfg(test)]
 mod regexp_local_flags_tests;
 #[cfg(test)]
 mod regexp_proto_tests;
@@ -10030,6 +10097,8 @@ mod registry_tests;
 mod resizable_buffer_tests;
 #[cfg(test)]
 mod sab_tests;
+#[cfg(test)]
+mod scope_odds_tests;
 #[cfg(test)]
 mod shadow_realm_tests;
 #[cfg(test)]
@@ -10062,6 +10131,8 @@ mod text_codec_native_tests;
 mod timers_shape_tests;
 #[cfg(test)]
 mod twin_audit_gap_tests;
+#[cfg(test)]
+mod uri_tests;
 #[cfg(test)]
 mod using_cptn_tests;
 #[cfg(test)]
@@ -10311,3 +10382,9 @@ mod host_symbol_tests {
         assert!(!host_symbol(c"malloc").is_null());
     }
 }
+#[cfg(test)]
+mod async_ticks2_tests;
+#[cfg(test)]
+mod regexp_annexb_tests;
+#[cfg(test)]
+mod symbol_receiver_tests;
