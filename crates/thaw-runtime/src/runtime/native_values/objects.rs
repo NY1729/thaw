@@ -30,10 +30,114 @@ thread_local! {
     // the compiled object stores only that field's Boolean value. Keep the
     // marker beside the allocation so an extracted method can validate the
     // actual receiver after function values flow through aliases/containers.
-    static OBJECT_CLASS_IDENTITIES: RefCell<PtrMap<ObjectClassMetadata>> = const { RefCell::new(ptr_map()) };
+    static OBJECT_CLASS_IDENTITIES: RefCell<IdentityTable> = const { RefCell::new(IdentityTable::new()) };
 }
 
-#[derive(Default)]
+/// The per-object class metadata. Almost every entry is a plain class instance whose metadata is exactly its
+/// class's (ancestry + the class's one-marker set), so those live in `compact` as a 16-byte `address -> class`
+/// bucket pointing at one shared metadata record per class. An object that needs anything else (a deleted
+/// field, an own-key order, a second marker, a revealed marker) is promoted to `full` on its first mutation.
+struct IdentityTable {
+    full: PtrMap<ObjectClassMetadata>,
+    compact: PtrMap<u32>,
+    classes: Vec<ObjectClassMetadata>,
+    by_marker: PtrMap<u32>,
+}
+
+impl IdentityTable {
+    const fn new() -> Self {
+        Self { full: ptr_map(), compact: ptr_map(), classes: Vec::new(), by_marker: ptr_map() }
+    }
+
+    /// The shared class record of `parts` (registered once per distinct marker, by the caller's cache).
+    fn register_class(&mut self, parts: &IdentityParts) -> u32 {
+        // markers are interned: one record per marker allocation
+        let key = std::rc::Rc::as_ptr(&parts.marker).cast::<u8>() as usize;
+        if let Some(&known) = self.by_marker.get(&key) {
+            return known;
+        }
+        let index = self.classes.len() as u32;
+        self.by_marker.insert(key, index);
+        self.classes.push(ObjectClassMetadata {
+            ancestry: Some(parts.ancestry.clone()),
+            hidden_markers: MarkerSet(Some(parts.single.clone())),
+            ..ObjectClassMetadata::default()
+        });
+        index
+    }
+
+    /// The metadata of `object`: its own record, or the shared record of its class. Read-only.
+    fn get(&self, object: &usize) -> Option<&ObjectClassMetadata> {
+        if !self.full.is_empty() {
+            if let Some(metadata) = self.full.get(object) {
+                return Some(metadata);
+            }
+        }
+        self.compact.get(object).map(|class| &self.classes[*class as usize])
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, object: &usize) -> bool {
+        self.full.contains_key(object) || self.compact.contains_key(object)
+    }
+
+    /// The object's own record when it has one; a compact entry is not promoted (callers that mutate only
+    /// state a compact entry cannot hold, or that checked for the need first).
+    fn get_mut(&mut self, object: &usize) -> Option<&mut ObjectClassMetadata> {
+        self.full.get_mut(object)
+    }
+
+    /// The object's own record, created (or promoted from its compact class entry) when missing.
+    fn entry_mut(&mut self, object: usize) -> &mut ObjectClassMetadata {
+        if let Some(class) = self.compact.remove(&object) {
+            let promoted = self.classes[class as usize].clone();
+            return self.full.entry(object).or_insert(promoted);
+        }
+        self.full.entry(object).or_default()
+    }
+
+    /// `thaw_object_set_class_identity`: the plain case (a fresh object, or the same class again) stays compact.
+    fn set_identity(&mut self, object: usize, class: u32, parts: &IdentityParts) {
+        if self.full.is_empty() || !self.full.contains_key(&object) {
+            match self.compact.get(&object) {
+                None => {
+                    self.compact.insert(object, class);
+                    return;
+                }
+                Some(&existing) if existing == class => return,
+                Some(_) => {}
+            }
+        }
+        let metadata = self.entry_mut(object);
+        metadata.ancestry = Some(parts.ancestry.clone());
+        metadata.hidden_markers.insert_shared(&parts.marker, parts.single.clone());
+        if let Some(order) = metadata.own_key_order.as_mut() {
+            order.retain(|name| **name != *parts.marker);
+        }
+    }
+
+    /// `thaw_object_copy_class_identity` of a plain class instance: the target joins the class.
+    fn copy_compact(&mut self, source: usize, target: usize) -> bool {
+        if self.full.contains_key(&source) || self.full.contains_key(&target) || self.compact.contains_key(&target) {
+            return false;
+        }
+        let Some(&class) = self.compact.get(&source) else { return false };
+        self.compact.insert(target, class);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.full.clear();
+        self.compact.clear();
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&usize) -> bool) {
+        self.full.retain(|pointer, _| keep(pointer));
+        self.compact.retain(|pointer, _| keep(pointer));
+    }
+}
+
+#[derive(Default, Clone)]
 struct ObjectClassMetadata {
     ancestry: Option<std::rc::Rc<str>>,
     hidden_markers: MarkerSet,
@@ -71,7 +175,7 @@ pub unsafe extern "C" fn thaw_object_delete_field(object: *const u8, key: *const
     ANY_FIELD_DELETED.set(true);
     OBJECT_CLASS_IDENTITIES.with(|stored| {
         let mut stored = stored.borrow_mut();
-        let metadata = stored.entry(object as usize).or_default();
+        let metadata = stored.entry_mut(object as usize);
         metadata.hidden_markers.insert(intern(key));
         metadata.readded.retain(|name| name != key);
         if let Some(order) = metadata.own_key_order.as_mut() {
@@ -114,7 +218,10 @@ pub unsafe extern "C" fn thaw_object_field_restore(object: *const u8, key: *cons
         return;
     };
     OBJECT_CLASS_IDENTITIES.with(|stored| {
-        if let Some(metadata) = stored.borrow_mut().get_mut(&(object as usize)) {
+        let mut stored = stored.borrow_mut();
+        // only an object that hides `key` changes (a compact class entry hides just its own marker)
+        if stored.get(&(object as usize)).is_some_and(|metadata| metadata.hidden_markers.contains(key)) {
+            let metadata = stored.entry_mut(object as usize);
             if metadata.hidden_markers.remove(key) {
                 metadata.readded.push(key.to_owned());
                 if let Some(order) = metadata.own_key_order.as_mut() {
@@ -332,20 +439,12 @@ pub unsafe extern "C" fn thaw_object_set_class_identity(
     if object.is_null() || marker.is_null() {
         return false;
     }
-    let Some(parts) = identity_parts(marker) else {
-        return false;
-    };
-    thaw_arena::register_metadata_reset_hook(prune_object_states);
-    OBJECT_CLASS_IDENTITIES.with(|stored| {
-        let mut stored = stored.borrow_mut();
-        let metadata = stored.entry(object as usize).or_default();
-        metadata.ancestry = Some(parts.ancestry);
-        metadata.hidden_markers.insert_shared(&parts.marker, parts.single);
-        if let Some(order) = metadata.own_key_order.as_mut() {
-            order.retain(|name| **name != *parts.marker);
-        }
+    let registered = with_identity(marker, |parts, class| {
+        thaw_arena::register_metadata_reset_hook(prune_object_states);
+        OBJECT_CLASS_IDENTITIES
+            .with(|stored| stored.borrow_mut().set_identity(object as usize, class, parts));
     });
-    true
+    registered.is_some()
 }
 
 /// What a class identity marker string yields: its interned ancestry text, the interned marker and the shared
@@ -363,21 +462,24 @@ thread_local! {
     /// Markers seen at a given address (generated code passes the same constant for every instance of a class), so
     /// the three string-hash lookups of `intern` / `single_marker_set` run once per class, not once per object.
     /// An entry is used only when the string at the address still has the cached bytes.
-    static IDENTITY_PARTS: RefCell<Vec<(usize, IdentityParts)>> = const { RefCell::new(Vec::new()) };
+    static IDENTITY_PARTS: RefCell<Vec<(usize, IdentityParts, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The parts of the marker at `pointer` (`None` when it is not a valid class identity marker).
+/// Runs `f` on the parts of the marker at `pointer` and its class index in the identity table (`None` when it is
+/// not a valid class identity marker). `f` runs with no cache borrow held on the miss path and a shared one on the
+/// hit path, so it may touch the identity table but not this cache.
 ///
 /// # Safety
 /// `pointer` must be a valid NUL-terminated string.
-unsafe fn identity_parts(pointer: *const c_char) -> Option<IdentityParts> {
+unsafe fn with_identity<R>(pointer: *const c_char, f: impl FnOnce(&IdentityParts, u32) -> R) -> Option<R> {
     let bytes = CStr::from_ptr(pointer).to_bytes();
+    let mut f = Some(f);
     let hit = IDENTITY_PARTS.with(|cache| {
         cache
             .borrow()
             .iter()
-            .find(|(address, parts)| *address == pointer as usize && parts.marker.as_bytes() == bytes)
-            .map(|(_, parts)| parts.clone())
+            .find(|(address, parts, _)| *address == pointer as usize && parts.marker.as_bytes() == bytes)
+            .map(|(_, parts, class)| (f.take().expect("called once"))(parts, *class))
     });
     if hit.is_some() {
         return hit;
@@ -390,14 +492,15 @@ unsafe fn identity_parts(pointer: *const c_char) -> Option<IdentityParts> {
         single: single_marker_set(marker.clone()),
         marker,
     };
+    let class = OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow_mut().register_class(&parts));
     IDENTITY_PARTS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() >= IDENTITY_PARTS_MAX {
             cache.remove(0);
         }
-        cache.push((pointer as usize, parts.clone()));
+        cache.push((pointer as usize, parts.clone(), class));
     });
-    Some(parts)
+    Some((f.take().expect("called once"))(&parts, class))
 }
 
 #[no_mangle]
@@ -408,9 +511,12 @@ pub unsafe extern "C" fn thaw_object_copy_class_identity(source: *const u8, targ
     thaw_arena::register_metadata_reset_hook(prune_object_states);
     OBJECT_CLASS_IDENTITIES.with(|stored| {
         let mut stored = stored.borrow_mut();
+        if stored.copy_compact(source as usize, target as usize) {
+            return true;
+        }
         let Some((ancestry, markers)) = stored.get(&(source as usize))
             .and_then(|metadata| metadata.ancestry.clone().map(|ancestry| (ancestry, metadata.hidden_markers.clone()))) else { return false };
-        let metadata = stored.entry(target as usize).or_default();
+        let metadata = stored.entry_mut(target as usize);
         metadata.ancestry = Some(ancestry);
         metadata.hidden_markers.extend(markers);
         true
@@ -483,7 +589,10 @@ pub unsafe extern "C" fn thaw_object_hide_marker(
     thaw_arena::register_metadata_reset_hook(prune_object_states);
     OBJECT_CLASS_IDENTITIES.with(|stored| {
         let mut stored = stored.borrow_mut();
-        let metadata = stored.entry(object as usize).or_default();
+        if stored.get(&(object as usize)).is_some_and(|known| known.hidden_markers.contains(marker) && known.own_key_order.is_none()) {
+            return;
+        }
+        let metadata = stored.entry_mut(object as usize);
         metadata.hidden_markers.insert(intern(marker));
         if let Some(order) = metadata.own_key_order.as_mut() {
             order.retain(|name| name != marker);
@@ -508,18 +617,18 @@ pub unsafe extern "C" fn thaw_object_reveal_marker(
         return false;
     };
     OBJECT_CLASS_IDENTITIES.with(|stored| {
-        stored.borrow_mut().get_mut(&(object as usize))
-            .is_some_and(|metadata| {
-                if !metadata.hidden_markers.remove(marker) {
-                    return false;
-                }
-                if let Some(order) = metadata.own_key_order.as_mut() {
-                    if !order.iter().any(|name| name == marker) {
-                        order.push(marker.to_owned());
-                    }
-                }
-                true
-            })
+        let mut stored = stored.borrow_mut();
+        if !stored.get(&(object as usize)).is_some_and(|metadata| metadata.hidden_markers.contains(marker)) {
+            return false;
+        }
+        let metadata = stored.entry_mut(object as usize);
+        metadata.hidden_markers.remove(marker);
+        if let Some(order) = metadata.own_key_order.as_mut() {
+            if !order.iter().any(|name| name == marker) {
+                order.push(marker.to_owned());
+            }
+        }
+        true
     })
 }
 
@@ -532,7 +641,7 @@ pub extern "C" fn thaw_object_order_begin(object: *const u8) -> bool {
     }
     thaw_arena::register_metadata_reset_hook(prune_object_states);
     OBJECT_CLASS_IDENTITIES.with(|stored| {
-        stored.borrow_mut().entry(object as usize).or_default().own_key_order = Some(Box::default());
+        stored.borrow_mut().entry_mut(object as usize).own_key_order = Some(Box::default());
     });
     true
 }
@@ -1045,7 +1154,7 @@ fn prune_external_object_states(base: usize, length: usize) {
     });
     let _ = OBJECT_CLASS_IDENTITIES.try_with(|identities| {
         if let Ok(mut table) = identities.try_borrow_mut() {
-            table.retain(|pointer, _| !inside(pointer));
+            table.retain(|pointer| !inside(pointer));
         }
     });
 }
@@ -1058,7 +1167,7 @@ fn prune_object_states(tracing: bool) {
     OBJECT_PROJECTORS.with(|projectors| projectors.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
     OBJECT_DESCRIBERS.with(|describers| describers.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
     OBJECT_FIELD_OFFSETS.with(|offsets| offsets.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
-    OBJECT_CLASS_IDENTITIES.with(|identities| identities.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
+    OBJECT_CLASS_IDENTITIES.with(|identities| identities.borrow_mut().retain(|pointer| !thaw_arena::was_reclaimed(*pointer)));
 }
 
 #[cfg(test)]
@@ -1486,5 +1595,129 @@ mod copied_class_identity_tests {
         assert!(unsafe { thaw_object_has_class_identity(target, base.as_ptr()) });
         assert!(!unsafe { thaw_object_copy_class_identity(plain, plain) });
         assert!(!unsafe { thaw_object_has_class_identity(plain, leaf.as_ptr()) });
+    }
+}
+
+#[cfg(test)]
+mod identity_table_oracle_tests {
+    use super::*;
+    use std::collections::HashMap as Model;
+
+    /// The pre-split behaviour: one full metadata record per object.
+    #[derive(Default)]
+    struct OldTable(Model<usize, ObjectClassMetadata>);
+
+    fn parts_of(marker: &str) -> IdentityParts {
+        let marker_rc = intern(marker);
+        IdentityParts {
+            ancestry: intern(marker.strip_prefix("__thaw_class_identity_\u{1e}").unwrap()),
+            single: single_marker_set(marker_rc.clone()),
+            marker: marker_rc,
+        }
+    }
+
+    fn same(left: Option<&ObjectClassMetadata>, right: Option<&ObjectClassMetadata>, what: &str) {
+        let view = |m: Option<&ObjectClassMetadata>| {
+            m.map(|m| {
+                let mut markers = m.hidden_markers.0.iter().flat_map(|set| set.iter()).map(|k| k.to_string()).collect::<Vec<_>>();
+                markers.sort();
+                (m.ancestry.as_deref().map(str::to_owned), markers, m.own_key_order.as_deref().cloned(), m.readded.clone())
+            })
+        };
+        assert_eq!(view(left), view(right), "{what}");
+    }
+
+    #[test]
+    fn the_compact_table_matches_the_full_record_per_object_model() {
+        let markers = [
+            "__thaw_class_identity_\u{1e}A",
+            "__thaw_class_identity_\u{1e}B\u{1f}A",
+            "__thaw_class_identity_\u{1e}C",
+        ];
+        let parts = markers.map(parts_of);
+        let mut table = IdentityTable::new();
+        let classes = parts.clone().map(|p| table.register_class(&p));
+        let mut old = OldTable::default();
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for step in 0..4000 {
+            let object = 0x1000 + 16 * next(12) as usize;
+            let marker = next(3) as usize;
+            match next(7) {
+                0 | 1 => {
+                    table.set_identity(object, classes[marker], &parts[marker]);
+                    let m = old.0.entry(object).or_default();
+                    m.ancestry = Some(parts[marker].ancestry.clone());
+                    m.hidden_markers.insert_shared(&parts[marker].marker, parts[marker].single.clone());
+                    if let Some(order) = m.own_key_order.as_mut() {
+                        order.retain(|name| **name != *parts[marker].marker);
+                    }
+                }
+                2 => {
+                    let target = 0x1000 + 16 * next(12) as usize;
+                    let copied = table.copy_compact(object, target) || {
+                        let source = table.get(&object).and_then(|m| m.ancestry.clone().map(|a| (a, m.hidden_markers.clone())));
+                        source.is_some_and(|(ancestry, markers)| {
+                            let m = table.entry_mut(target);
+                            m.ancestry = Some(ancestry);
+                            m.hidden_markers.extend(markers);
+                            true
+                        })
+                    };
+                    let source = old.0.get(&object).and_then(|m| m.ancestry.clone().map(|a| (a, m.hidden_markers.clone())));
+                    assert_eq!(copied, source.is_some(), "copy result at step {step}");
+                    if let Some((ancestry, markers)) = source {
+                        let m = old.0.entry(target).or_default();
+                        m.ancestry = Some(ancestry);
+                        m.hidden_markers.extend(markers);
+                    }
+                }
+                3 => {
+                    let key = markers[marker];
+                    let hidden = table.get(&object).is_some_and(|m| m.hidden_markers.contains(key));
+                    if !(hidden && table.get(&object).is_some_and(|m| m.own_key_order.is_none())) {
+                        let m = table.entry_mut(object);
+                        m.hidden_markers.insert(intern(key));
+                        if let Some(order) = m.own_key_order.as_mut() {
+                            order.retain(|name| name != key);
+                        }
+                    }
+                    let m = old.0.entry(object).or_default();
+                    m.hidden_markers.insert(intern(key));
+                    if let Some(order) = m.own_key_order.as_mut() {
+                        order.retain(|name| name != key);
+                    }
+                }
+                4 => {
+                    let key = markers[marker];
+                    if table.get(&object).is_some_and(|m| m.hidden_markers.contains(key)) {
+                        let m = table.entry_mut(object);
+                        m.hidden_markers.remove(key);
+                    }
+                    if let Some(m) = old.0.get_mut(&object) {
+                        m.hidden_markers.remove(key);
+                    }
+                }
+                5 => {
+                    table.entry_mut(object).own_key_order = Some(Box::default());
+                    old.0.entry(object).or_default().own_key_order = Some(Box::default());
+                }
+                _ => {
+                    let drop_below = 0x1000 + 16 * next(12) as usize;
+                    table.retain(|pointer| *pointer >= drop_below);
+                    old.0.retain(|pointer, _| *pointer >= drop_below);
+                }
+            }
+            for probe in 0..12 {
+                let at = 0x1000 + 16 * probe;
+                same(table.get(&at), old.0.get(&at), &format!("object {probe} after step {step}"));
+                assert_eq!(table.contains_key(&at), old.0.contains_key(&at));
+            }
+        }
     }
 }
