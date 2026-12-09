@@ -161,13 +161,13 @@
   globalThis.__thaw_json_host_instanceof = (value, constructor) => value instanceof constructor;
   // Stand-in class prototypes by suffix ancestry (`Derived\u001fBase`), shared by all wrappers.
   const thawProjectionChains = new thawGraphMapConstructor();
-  // Class-instance wrapper -> its declared-key positions (a Map: the wrappers stay pinned by the native-object table).
-  const thawProjectionDeclared = new thawGraphMapConstructor();
+  // Class-instance wrapper -> its declared-key positions (a WeakMap: the wrappers are held weakly by the native-object table).
+  const thawProjectionDeclared = new WeakMap();
   // The own enumerable string keys a class-instance wrapper gained beyond its declared fields, as JSON text in
   // `Reflect.ownKeys` order (`''` when there are none). Native code (the typed JSON encoder) asks for it by pointer.
   thawGraphDefineProperty(globalThis, '__thaw_native_extras_json', {
     value: wrapper => {
-      const declared = thawGraphApply(thawGraphMapGet, thawProjectionDeclared, [wrapper]);
+      const declared = thawGraphApply(thawOriginSerialGet, thawProjectionDeclared, [wrapper]);
       if (declared === undefined) return '';
       const keys = thawGraphReflectOwnKeys(wrapper);
       const extras = {};
@@ -452,7 +452,7 @@
       if (isClass) {
         thawGraphApply(thawClassProjectionSet, thawClassProjectionNames, [wrapper, displayName]);
         // The declared keys of the class instance, so the extras (own keys added through this alias) can be told apart.
-        thawGraphApply(thawGraphMapSet, thawProjectionDeclared, [wrapper, positions]);
+        thawGraphApply(thawClassProjectionSet, thawProjectionDeclared, [wrapper, positions]);
       }
       return wrapper;
     },

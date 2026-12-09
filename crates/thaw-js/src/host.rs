@@ -5013,7 +5013,7 @@ pub extern "C" fn thaw_tjs_native_extras_json(pointer: *const c_void) -> *mut c_
         NATIVE_LAYOUTS.with(|l| {
             l.borrow().get(&pointer)?.iter().find_map(|layout| {
                 m.get(&(pointer, layout.clone()))
-                    .map(|(owner, value, _)| (*owner, value.clone()))
+                    .and_then(|(owner, value, _)| Some((*owner, value.get()?)))
             })
         })
     });
