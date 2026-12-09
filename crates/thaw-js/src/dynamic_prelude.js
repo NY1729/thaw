@@ -51,10 +51,12 @@
   const thawProjectedReceiverHas = WeakSet.prototype.has;
   const thawProjectedReceiverAdd = WeakSet.prototype.add;
   const thawNapiWeakSetAdd = WeakSet.prototype.add;
-  // A wrapper that holds keys outside the native layout (the JS shadow target is their only store) is
-  // pinned here: every other wrapper is held weakly and rebuilt on demand (host.rs NATIVE_OBJECTS).
-  const thawExtrasPinned = new Set();
-  const thawExtrasPin = Set.prototype.add;
+  // Keys outside the native layout live on the JS shadow target of the wrapper (its only store). The host keeps the
+  // record `{ target, positions, methods, isClass }` of such a wrapper until the native object is reclaimed, and a new
+  // wrapper of the same object takes the extras over (`__thaw_adopt_extras`); the wrapper itself is held weakly
+  // and rebuilt on demand (host.rs NATIVE_EXTRAS / NATIVE_OBJECTS).
+  const thawExtrasPinNative = globalThis.__thaw_extras_pin;
+  const thawProjectionRecords = new WeakMap();
   const thawOriginSerialGet = WeakMap.prototype.get;
   const thawOriginSerialSet = WeakMap.prototype.set;
   const thawClassProjectionSet = WeakMap.prototype.set;
@@ -177,14 +179,27 @@
   });
   // Stand-in class prototypes by suffix ancestry (`Derived\u001fBase`), shared by all wrappers.
   const thawProjectionChains = new thawGraphMapConstructor();
-  // Class-instance wrapper -> its declared-key positions (a WeakMap: the wrappers are held weakly by the native-object table).
-  const thawProjectionDeclared = new WeakMap();
+  thawGraphDefineProperty(globalThis, '__thaw_adopt_extras', {
+    value: (wrapper, old) => {
+      const record = thawGraphApply(thawOriginSerialGet, thawProjectionRecords, [wrapper]);
+      if (record === undefined || old.target === record.target) return old;
+      const keys = thawGraphReflectOwnKeys(old.target);
+      for (let i = 0; i < keys.length; i++) {
+        const index = thawGraphApply(thawGraphMapGet, record.positions, [keys[i]]);
+        // a declared field is native state; only a method shadowed by an own property carries over
+        if (index !== undefined && !(record.isClass && record.methods[index])) continue;
+        thawGraphReflectDefineProperty(record.target, keys[i], thawGraphReflectGetOwnPropertyDescriptor(old.target, keys[i]));
+      }
+      return record;
+    },
+    writable: false, configurable: false,
+  });
   // The own enumerable string keys a class-instance wrapper gained beyond its declared fields, as JSON text in
   // `Reflect.ownKeys` order (`''` when there are none). Native code (the typed JSON encoder) asks for it by pointer.
   thawGraphDefineProperty(globalThis, '__thaw_native_extras_json', {
-    value: wrapper => {
-      const declared = thawGraphApply(thawOriginSerialGet, thawProjectionDeclared, [wrapper]);
-      if (declared === undefined) return '';
+    value: record => {
+      const declared = record.positions;
+      const wrapper = record.target;
       const keys = thawGraphReflectOwnKeys(wrapper);
       const extras = {};
       let found = false;
@@ -193,7 +208,7 @@
         if (typeof key !== 'string' || thawGraphApply(thawGraphMapGet, declared, [key]) !== undefined) continue;
         const descriptor = thawGraphReflectGetOwnPropertyDescriptor(wrapper, key);
         if (!descriptor || !descriptor.enumerable) continue;
-        extras[key] = wrapper[key];
+        extras[key] = thawGraphReflectGet(wrapper, key);
         found = true;
       }
       return found ? thawGraphStringify(extras) : '';
@@ -294,6 +309,13 @@
       const defineWrites = thawGraphApply(thawGraphArraySlice, state, [7]);
       const stateReceiver = thawGraphObjectCreate(null);
       let wrapper;
+      const record = { target, positions, methods, isClass };
+      let extrasPinned = false;
+      const pinExtras = () => {
+        if (extrasPinned || thawExtrasPinNative === undefined) return;
+        extrasPinned = true;
+        thawGraphApply(thawExtrasPinNative, undefined, [wrapper, record]);
+      };
       const read = index => thawGraphApply(callbacks[index * 2], wrapper, []);
       // A receiver-aware method reads as one stable function per wrapper. Each call rebinds to
       // the call's own receiver when that is another projected owner (`m.call(otherView)`).
@@ -402,12 +424,12 @@
           const index = thawGraphApply(thawGraphMapGet, positions, [key]);
           // A key outside the fixed native layout lives on the JS shadow target only.
           if (index === undefined) {
-            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            pinExtras();
             return thawGraphReflectSet(target, key, value);
           }
           if (accessors[index]) return thawGraphReflectSet(target, key, value, receiver);
           if (isClass && methods[index]) {
-            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            pinExtras();
             return thawGraphReflectSet(target, key, value);
           }
           if (flags(wireKeys[index]) & 8) {
@@ -461,11 +483,11 @@
           sync();
           const index = thawGraphApply(thawGraphMapGet, positions, [key]);
           if (index === undefined) {
-            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            pinExtras();
             return thawGraphReflectDefineProperty(target, key, descriptor);
           }
           if (isClass && methods[index]) {
-            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            pinExtras();
             return thawGraphReflectDefineProperty(target, key, descriptor);
           }
           if (!accessors[index] && flags(wireKeys[index]) & 8) {
@@ -518,10 +540,9 @@
       for (let i = 0; i < keys.length; i++) if (accessors[i]) hasAccessor = true;
       if (!hasAccessor && accessors[keys.length] !== true) thawGraphApply(thawNapiWeakSetAdd, thawNativeWrapperSet, [wrapper]);
       thawGraphApply(thawProjectedReceiverAdd, thawProjectedReceivers, [wrapper]);
+      thawGraphApply(thawClassProjectionSet, thawProjectionRecords, [wrapper, record]);
       if (isClass) {
         thawGraphApply(thawClassProjectionSet, thawClassProjectionNames, [wrapper, displayName]);
-        // The declared keys of the class instance, so the extras (own keys added through this alias) can be told apart.
-        thawGraphApply(thawClassProjectionSet, thawProjectionDeclared, [wrapper, positions]);
       }
       return wrapper;
     },
