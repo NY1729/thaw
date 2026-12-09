@@ -10338,3 +10338,5 @@ mod host_symbol_tests {
 }
 #[cfg(test)]
 mod async_ticks2_tests;
+#[cfg(test)]
+mod regexp_annexb_tests;

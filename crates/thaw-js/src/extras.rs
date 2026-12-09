@@ -652,7 +652,7 @@ pub(crate) const EXTRAS: &str = r#"
   // dispatch to a Symbol method, so no loop).
   var RXP = RegExp.prototype, spMatch = SP.match, spSearch = SP.search, spSplit = SP.split, spReplace = SP.replace;
   var origExec = RXP.exec, srcGet = Object.getOwnPropertyDescriptor(RXP, 'source').get;
-  var hasOwn = Object.prototype.hasOwnProperty, gpo = Object.getPrototypeOf, gopn = Object.getOwnPropertyNames, gopd = Object.getOwnPropertyDescriptor;
+  var hasOwn = Object.prototype.hasOwnProperty, gpo = Object.getPrototypeOf, gopn = Object.getOwnPropertyNames, gops = Object.getOwnPropertySymbols, gopd = Object.getOwnPropertyDescriptor;
   var sIdx = SP.indexOf, sSlice = SP.slice, sCPA = SP.codePointAt;
   function has(str, c) { return sIdx.call(str, c) >= 0; }
   function isObj(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
@@ -660,7 +660,7 @@ pub(crate) const EXTRAS: &str = r#"
   function pristine(rx) {
     if (gpo(rx) !== RXP || RXP.exec !== origExec) return false;
     var names = gopn(rx);
-    if (names.length > 1) return false;
+    if (names.length > 1 || gops(rx).length > 0) return false;
     var d = gopd(rx, 'lastIndex');
     return !!d && d.writable;
   }
