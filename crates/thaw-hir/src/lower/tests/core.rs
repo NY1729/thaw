@@ -2107,21 +2107,15 @@ fn hoisted_function_declaration_may_name_a_binding_it_is_used_with() {
 
 #[test]
 fn capturing_classes_that_cannot_be_lifted_keep_the_clear_error() {
-    // a captured local function, and a static member that reads a captured local, stay explicit errors
-    for (source, local) in [
-        (
-            "function f(): void { function helper(): number { return 1; } class K { x(): number { return helper(); } } console.log(new K().x()); } function main(): void { f(); }",
-            "helper",
-        ),
-        (
-            "function f(n: number): void { class K { static s: number = n; } console.log(K.s); } function main(): void { f(1); }",
-            "n",
-        ),
-    ] {
-        let module = thaw_parser::parse_typescript(source).unwrap();
-        let error = lower_module(&module).unwrap_err();
-        assert!(error.contains(&format!("captures the local `{local}`")), "{error}");
-    }
+    // a captured local function stays an explicit error
+    let source = "function f(): void { function helper(): number { return 1; } class K { x(): number { return helper(); } } console.log(new K().x()); } function main(): void { f(); }";
+    let module = thaw_parser::parse_typescript(source).unwrap();
+    let error = lower_module(&module).unwrap_err();
+    assert!(error.contains("captures the local `helper`"), "{error}");
+    // a static member that reads a captured local is lifted (statics live on the evaluation's constructor value)
+    let source = "function f(n: number): void { class K { static s: number = n; } console.log(K.s); } function main(): void { f(1); }";
+    let module = thaw_parser::parse_typescript(source).unwrap();
+    assert!(lower_module(&module).is_ok());
 }
 
 #[test]
