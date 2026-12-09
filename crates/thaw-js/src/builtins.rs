@@ -598,11 +598,63 @@ pub(crate) fn to_source(s: &str) -> std::borrow::Cow<'_, str> {
         return s.into();
     }
     let mut out = String::with_capacity(s.len() + 8);
+    // a lone unit after an odd run of backslashes is an identity escape (`\<lone>`): the backslash is folded into
+    // the marker, spelt in lowercase so that [`from_source`] can tell the two forms apart
+    let mut run = 0usize;
     for c in s.chars() {
         match lone_unit(c) {
-            Some(u) => out.push_str(&format!("\\u{u:04X}")),
-            None => out.push(c),
+            Some(u) if run % 2 == 1 => {
+                out.pop();
+                out.push_str(&format!("\\u{{{u:x}}}"));
+                run = 0;
+            }
+            Some(u) => {
+                out.push_str(&format!("\\u{{{u:X}}}"));
+                run = 0;
+            }
+            None => {
+                run = if c == '\\' { run + 1 } else { 0 };
+                out.push(c);
+            }
         }
+    }
+    out.into()
+}
+
+/// The inverse of [`to_source`]'s markers in a regexp literal's or template's raw text: `\u{D800}` goes back to the
+/// lone char and `\u{d800}` to `\` plus the lone char, so `.source` and `raw` show what was written.
+pub(crate) fn from_source(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains("\\u{") {
+        return s.into();
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let (mut i, mut run) = (0usize, 0usize);
+    while i < b.len() {
+        // `\u{` + 4 hex digits (a surrogate) + `}`, its backslash unescaped
+        if b[i] == b'\\'
+            && run % 2 == 0
+            && b[i..].starts_with(b"\\u{")
+            && b.len() >= i + 8
+            && b[i + 7] == b'}'
+        {
+            if let Ok(u) = u32::from_str_radix(&s[i + 3..i + 7], 16) {
+                if (0xD800..=0xDFFF).contains(&u) {
+                    let upper = s[i + 3..i + 7].chars().all(|c| !c.is_ascii_lowercase());
+                    if !upper {
+                        out.push('\\');
+                    }
+                    out.push(lone_char(u));
+                    i += 8;
+                    run = 0;
+                    continue;
+                }
+            }
+        }
+        run = if b[i] == b'\\' { run + 1 } else { 0 };
+        let ch = s[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out.into()
 }

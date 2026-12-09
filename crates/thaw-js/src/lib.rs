@@ -7385,7 +7385,9 @@ impl Interp {
                 a::Lit::Str(s) => Value::Str(builtins::wtf8_to_str(&s.value).into()),
                 a::Lit::Bool(b) => Value::Bool(b.value),
                 a::Lit::Null(_) => Value::Null,
-                a::Lit::Regex(r) => return self.new_regexp(&r.exp, &r.flags),
+                a::Lit::Regex(r) => {
+                    return self.new_regexp(&builtins::from_source(&r.exp), &r.flags)
+                }
                 a::Lit::BigInt(b) => return Ok(bigint::big((*b.value).clone())),
                 _ => return unsupported("bigint"),
             }),
@@ -7764,7 +7766,7 @@ impl Interp {
                             .iter()
                             .map(|q| {
                                 Value::str(
-                                    &builtins::from_scalar(&q.raw)
+                                    &builtins::from_source(&builtins::from_scalar(&q.raw))
                                         .replace("\r\n", "\n")
                                         .replace('\r', "\n"),
                                 )
@@ -10316,3 +10318,5 @@ mod host_symbol_tests {
         assert!(!host_symbol(c"malloc").is_null());
     }
 }
+#[cfg(test)]
+mod source_lone_tests;
