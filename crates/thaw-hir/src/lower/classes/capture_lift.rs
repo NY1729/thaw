@@ -1172,10 +1172,7 @@ fn static_key(key: &PropName) -> String {
 /// The statements that set the moved statics on the constructor value `value`, in declaration order.
 fn static_statements(value: &str, statics: &[ClassMember]) -> Vec<Stmt> {
     let define = |key: &str, descriptor: &str, slot: Expr| -> Stmt {
-        let mut statement = capture_snippet_stmt(&format!(
-            "Object.defineProperty({value}, {}, {descriptor});",
-            format!("{key:?}")
-        ));
+        let mut statement = capture_snippet_stmt(&format!("Object.defineProperty({value}, {key:?}, {descriptor});"));
         statement.visit_mut_with(&mut ReplaceIdent("__thaw_static_slot", Some(slot)));
         statement
     };
