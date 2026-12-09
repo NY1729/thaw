@@ -328,11 +328,11 @@ fn object_literal_method_and_accessor_wrappers_see_an_undefined_receiver() {
     assert_eq!(lines, ["undefined undefined"]);
 }
 
-/// Projection wrappers are collectable: the cycle collector frees all of their objects. A wrapper that stored keys
-/// outside the native layout (`w.tag = ...`, `Reflect.set`) is the exception for now: `thawExtrasPinned`
-/// (dynamic_prelude.js) pins it until such keys have native storage, so modes 1 and 3 only check the pin.
+/// Projection wrappers are collectable: the cycle collector frees all of their objects, also those that stored keys
+/// outside the native layout (`w.tag = ...`, `Reflect.set`): such extras live in a per-object host record (host.rs
+/// `NATIVE_EXTRAS`), not on a pinned wrapper.
 #[test]
-fn projection_wrappers_are_collectable_unless_they_hold_extra_keys() {
+fn projection_wrappers_are_collectable() {
     // a wrapper and its handler form a cycle: only the cycle collector frees it, and the thread backend has none
     if !crate::gc::enabled() {
         return;
@@ -358,10 +358,6 @@ fn projection_wrappers_are_collectable_unless_they_hold_extra_keys() {
         it.collect_cycles();
         let after = crate::gc_registry::counts().0;
         // 500 wrappers of ~44 objects each would be 22000 if they were retained
-        if mode == 1 || mode == 3 {
-            assert!(after > base + 200, "mode {mode}: the extras pin was removed, collect these wrappers: {base} -> {after}");
-            continue;
-        }
         assert!(
             after <= base + 200,
             "mode {mode}: objects {base} -> {after}"
