@@ -2406,9 +2406,9 @@ pub(crate) const TYPED_PRELUDE: &str = r#"
   }
   function u8store(target, bytes) { for (var i = 0; i < bytes.length; i++) target[i] = bytes[i]; }
   var U8 = {
-    fromBase64(string, options) {
+    fromBase64(string) {
       if (typeof string !== 'string') throw new TypeError('fromBase64 requires a string');
-      var opts = optionsObject(options);
+      var opts = optionsObject(arguments[1]);
       var alphabet = oneOf(opts.alphabet, 'alphabet', ['base64', 'base64url']);
       var last = oneOf(opts.lastChunkHandling, 'lastChunkHandling', ['loose', 'strict', 'stop-before-partial']);
       var r = fromBase64(string, alphabet, last, 9007199254740991);
@@ -2426,10 +2426,10 @@ pub(crate) const TYPED_PRELUDE: &str = r#"
   def(Uint8Array, 'fromHex', U8.fromHex);
   var UP = Uint8Array.prototype;
   var U8P = {
-    setFromBase64(string, options) {
+    setFromBase64(string) {
       var into = u8mutable(u8this(this));
       if (typeof string !== 'string') throw new TypeError('setFromBase64 requires a string');
-      var opts = optionsObject(options);
+      var opts = optionsObject(arguments[1]);
       var alphabet = oneOf(opts.alphabet, 'alphabet', ['base64', 'base64url']);
       var last = oneOf(opts.lastChunkHandling, 'lastChunkHandling', ['loose', 'strict', 'stop-before-partial']);
       u8live(into);
@@ -2447,9 +2447,9 @@ pub(crate) const TYPED_PRELUDE: &str = r#"
       if (r.error) throw r.error;
       return { read: r.read, written: r.bytes.length };
     },
-    toBase64(options) {
+    toBase64() {
       var o = u8this(this);
-      var opts = optionsObject(options);
+      var opts = optionsObject(arguments[0]);
       var alphabet = oneOf(opts.alphabet, 'alphabet', ['base64', 'base64url']);
       var omitPadding = !!opts.omitPadding;
       u8live(o);
