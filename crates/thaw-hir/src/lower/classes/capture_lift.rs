@@ -344,6 +344,7 @@ struct CaptureUseRewriter<'a> {
     /// The per-evaluation constructor value standing for the class name outside `new`, `instanceof` and `extends`
     /// (set when the module reads constructors or prototypes).
     value_name: Option<&'a str>,
+    value_names: &'a HashMap<String, String>,
 }
 
 impl VisitMut for CaptureUseRewriter<'_> {
@@ -366,7 +367,10 @@ impl VisitMut for CaptureUseRewriter<'_> {
                 let mut arguments = self
                     .arguments
                     .iter()
-                    .map(|name| swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(capture_snippet_expr(name)) })
+                    .map(|name| swc_ecma_ast::ExprOrSpread {
+                        spread: None,
+                        expr: Box::new(capture_snippet_expr(self.value_names.get(name).unwrap_or(name))),
+                    })
                     .collect::<Vec<_>>();
                 arguments.append(new.args.as_mut().expect("arguments present"));
                 new.args = Some(arguments);
@@ -515,6 +519,8 @@ struct CaptureLifter {
     /// The module reads `.constructor`/`.prototype`/`getPrototypeOf`: lifted classes then get a per-evaluation
     /// constructor value registered with the engine.
     identity: bool,
+    /// Class name -> the constant holding its evaluation's constructor value (hidden-argument uses of the name).
+    value_names: HashMap<String, String>,
 }
 
 /// Whether the module reads a constructor or a prototype of some value (`x.constructor`, `C.prototype`, `getPrototypeOf`).
@@ -585,17 +591,37 @@ impl CaptureLifter {
             .cloned()
             .collect::<Vec<_>>();
         own.sort();
+        let movable_statics = statics_movable(class, &self.class_ctor_params);
+        // an instance member that names the class reads the evaluation's constructor value (it carries the statics)
+        let names_itself = movable_statics
+            && class.body.iter().any(|member| {
+                !matches!(member, ClassMember::ClassProp(property) if property.is_static)
+                    && !matches!(member, ClassMember::Method(method) if method.is_static)
+                    && !matches!(member, ClassMember::StaticBlock(_))
+                    && {
+                        let mut member_usage = BoundAndMentioned::default();
+                        member.visit_with(&mut member_usage);
+                        member_usage.mentioned.contains(&original)
+                    }
+            });
+        if names_itself {
+            own.push(original.clone());
+        }
         // a class extending a lifted class passes that class's hidden arguments through
         let base = match class.super_class.as_deref() {
             Some(Expr::Ident(base)) => self.lifted_classes.get(base.sym.as_ref()),
             _ => None,
         };
         let base_arguments = base.map(|base| base.arguments.clone()).unwrap_or_default();
-        if own.is_empty() && base_arguments.is_empty() {
+        if own.is_empty() && base_arguments.is_empty() && !movable_statics {
             return None;
         }
         let mut bindings = HashMap::new();
         for name in &own {
+            if names_itself && *name == original {
+                bindings.insert(name.clone(), CaptureBinding { type_ann: None });
+                continue;
+            }
             let scope = self.lookup(name)?;
             if scope.callables.contains(name) || scope.assigned.contains(name) {
                 return None;
@@ -608,8 +634,7 @@ impl CaptureLifter {
         }
         // statics are per-evaluation state: they move onto the evaluation's constructor value when that exists (plain
         // constructor parameters, no private statics, no instance member naming the class), else they stay shared
-        let movable_statics = statics_movable(class, &original, &self.class_ctor_params);
-        for member in &class.body {
+                for member in &class.body {
             if movable_statics {
                 break;
             }
@@ -989,10 +1014,14 @@ impl VisitMut for CaptureLifter {
                     || matches!(member, ClassMember::StaticBlock(_))) && info.statics.is_empty())
                 && info.original_params.iter().all(|parameter| matches!(parameter, ParamOrTsParamProp::Param(param) if matches!(param.pat, Pat::Ident(_))))
             {
-                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info))
+                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info, &self.value_names))
             } else {
                 None
             };
+            if constructor_statement.is_some() {
+                self.value_names.insert(original.clone(), constructor_value.clone());
+            }
+            let value_names = self.value_names.clone();
             let mut rewriter = CaptureUseRewriter {
                 old: &original,
                 new: &lifted_name,
@@ -1000,6 +1029,7 @@ impl VisitMut for CaptureLifter {
                 token: &info.token,
                 token_method: &info.token_method,
                 value_name: constructor_statement.as_ref().map(|_| constructor_value.as_str()),
+                value_names: &value_names,
             };
             if let Some(statement) = constructor_statement {
                 statements.insert(index + 1, statement);
@@ -1023,8 +1053,19 @@ impl VisitMut for CaptureLifter {
 
 /// `const <value>: any = register(token, "Name", "Lifted", function (params): Lifted { return new Lifted(captures, token, params); })`:
 /// the constructor value of one evaluation of a lifted class, registered with the engine (see `__thaw_register_eval_ctor`).
-fn eval_constructor_statement(value: &str, original: &str, lifted_name: &str, info: &LiftedCaptureClass) -> Stmt {
-    let mut forwarded = info.arguments.clone();
+fn eval_constructor_statement(
+    value: &str,
+    original: &str,
+    lifted_name: &str,
+    info: &LiftedCaptureClass,
+    value_names: &HashMap<String, String>,
+) -> Stmt {
+    // the class's own name stands for this very constructor value
+    let mut forwarded: Vec<String> = info
+        .arguments
+        .iter()
+        .map(|name| if name == original { value.to_string() } else { value_names.get(name).cloned().unwrap_or_else(|| name.clone()) })
+        .collect();
     for parameter in &info.original_params {
         if let ParamOrTsParamProp::Param(param) = parameter {
             if let Pat::Ident(binding) = &param.pat {
@@ -1050,9 +1091,8 @@ fn eval_constructor_statement(value: &str, original: &str, lifted_name: &str, in
 }
 
 /// Whether the static members of `class` can move onto the per-evaluation constructor value: every static is a plain
-/// field, method, accessor or block with a name known at compile time, no static is private, no instance member names
-/// the class, and the constructor parameters are plain identifiers (the constructor value forwards them).
-fn statics_movable(class: &swc_ecma_ast::Class, original: &str, ctor_params: &HashMap<String, Vec<ParamOrTsParamProp>>) -> bool {
+/// field, method, accessor or block with a name known at compile time, no static is private, and the constructor parameters are plain identifiers (the constructor value forwards them).
+fn statics_movable(class: &swc_ecma_ast::Class, ctor_params: &HashMap<String, Vec<ParamOrTsParamProp>>) -> bool {
     let mut any = false;
     for member in &class.body {
         match member {
@@ -1072,13 +1112,7 @@ fn statics_movable(class: &swc_ecma_ast::Class, original: &str, ctor_params: &Ha
             ClassMember::PrivateProp(property) if property.is_static => return false,
             ClassMember::PrivateMethod(method) if method.is_static => return false,
             ClassMember::AutoAccessor(accessor) if accessor.is_static => return false,
-            _ => {
-                let mut usage = BoundAndMentioned::default();
-                member.visit_with(&mut usage);
-                if usage.mentioned.contains(original) {
-                    return false;
-                }
-            }
+            _ => {}
         }
     }
     let params = class
@@ -1223,6 +1257,7 @@ fn lift_capturing_classes(module: &Module) -> Module {
         next: 0,
         cell_types: BTreeSet::new(),
         identity: module_reads_class_identity(module),
+        value_names: HashMap::new(),
     };
     let mut result = module.clone();
     result.visit_mut_with(&mut lifter);
