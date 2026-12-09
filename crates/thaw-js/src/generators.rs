@@ -40,6 +40,8 @@ pub(crate) struct GenData {
     pub(crate) start: RefCell<Option<GenStart>>,
     pub(crate) co: RefCell<Option<Rc<Co>>>,
     pub(crate) queue: RefCell<VecDeque<(Req, Value, Obj)>>,
+    /// An async generator object: the `next`/`throw`/`return` of the other kind reject it as a receiver.
+    pub(crate) is_async: bool,
 }
 
 fn gen_data(this: &Value) -> Option<Rc<GenData>> {
@@ -86,7 +88,17 @@ impl Interp {
                 ("return", Req::Return),
             ] {
                 let f = self.native(move |it, this, args| {
-                    let Some(g) = gen_data(this) else {
+                    let Some(g) = gen_data(this).filter(|g| g.is_async == asyn) else {
+                        if asyn {
+                            // an invalid receiver of an async generator method is a rejected promise
+                            let p = it.new_promise();
+                            let e = it.make_error(
+                                "TypeError",
+                                &format!("{name} method called on incompatible receiver"),
+                            )?;
+                            it.reject_promise(&p, e);
+                            return Ok(Value::Object(p));
+                        }
                         return it.throw_error(
                             "TypeError",
                             &format!("{name} method called on incompatible receiver"),
@@ -225,6 +237,7 @@ impl Interp {
             })),
             co: RefCell::new(None),
             queue: RefCell::new(VecDeque::new()),
+            is_async: def.is_async,
         });
         Ok(Value::Object(new_obj(proto, Kind::Generator(data))))
     }
@@ -343,8 +356,33 @@ impl Interp {
                             self.resolve_promise(&p, r)?;
                         }
                         Req::Return => {
-                            let r = self.iter_result(v, true);
-                            self.resolve_promise(&p, r)?;
+                            // AsyncGeneratorAwaitReturn: later requests wait (`Running`) until the value settles
+                            g.status.set(GStatus::Running);
+                            match self.promise_resolve_value(v) {
+                                Err(Ctl::Throw(e)) => {
+                                    g.status.set(GStatus::Done);
+                                    self.reject_promise(&p, e);
+                                }
+                                Err(e) => return Err(e),
+                                Ok(pr) => {
+                                    let (g1, o1, p1) = (g.clone(), gobj.clone(), p.clone());
+                                    let on_ful = self.native(move |it, _, a| {
+                                        g1.status.set(GStatus::Done);
+                                        let r = it.iter_result(arg(a, 0), true);
+                                        it.resolve_promise(&p1, r)?;
+                                        it.agen_drive(&o1, &g1)?;
+                                        Ok(Value::Undefined)
+                                    });
+                                    let (g2, o2, p2) = (g.clone(), gobj.clone(), p.clone());
+                                    let on_rej = self.native(move |it, _, a| {
+                                        g2.status.set(GStatus::Done);
+                                        it.reject_promise(&p2, arg(a, 0));
+                                        it.agen_drive(&o2, &g2)?;
+                                        Ok(Value::Undefined)
+                                    });
+                                    self.promise_then_native(&Value::Object(pr), on_ful, on_rej);
+                                }
+                            }
                         }
                         Req::Throw => self.reject_promise(&p, v),
                     }

@@ -7272,7 +7272,14 @@ impl Interp {
                     }
                     let item = self.get(&result, "value")?;
                     let item = if f.is_await {
-                        self.await_value(item)?
+                        // AsyncFromSyncIterator: a rejected value closes the sync iterator
+                        match self.await_value(item) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = self.iterator_close(&iterator, true);
+                                return Err(e);
+                            }
+                        }
                     } else {
                         item
                     };
@@ -9891,6 +9898,8 @@ mod array_exotic_tests;
 mod array_proto_tests;
 #[cfg(test)]
 mod arraybuffer_detach_tests;
+#[cfg(test)]
+mod async_ticks_tests;
 #[cfg(test)]
 mod buffer_members_tests;
 #[cfg(test)]

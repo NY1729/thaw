@@ -809,10 +809,16 @@ impl Interp {
     }
 
     /// `PromiseResolve(%Promise%, v)`.
-    fn promise_resolve_value(&mut self, v: Value) -> R<Obj> {
+    pub(crate) fn promise_resolve_value(&mut self, v: Value) -> R<Obj> {
         if let Value::Object(o) = &v {
-            if matches!(&*o.kind.borrow(), Kind::Promise(_)) {
-                return Ok(o.clone());
+            let is_promise = matches!(&*o.kind.borrow(), Kind::Promise(_));
+            if is_promise {
+                // a promise is reused only when its `constructor` is %Promise% (the read is observable)
+                let c = self.get(&v, "constructor")?;
+                let same = matches!((&c, self.rt.promise_ctor.as_ref()), (Value::Object(a), Some(b)) if Rc::ptr_eq(a, b));
+                if same {
+                    return Ok(o.clone());
+                }
             }
         }
         let p = self.new_promise();
@@ -826,7 +832,7 @@ impl Interp {
         this: &Value,
         intrinsic: &Rc<RefCell<Option<Value>>>,
     ) -> R<Option<Value>> {
-        if !matches!(this, Value::Object(_)) {
+        if !matches!(this, Value::Object(_)) || is_symbol_object(this) {
             return self.throw_error("TypeError", "PromiseResolve called on non-object");
         }
         let same = intrinsic
@@ -1287,7 +1293,12 @@ impl Interp {
                     let derived = self.new_promise_child(&p);
                     (p, Some(derived))
                 } else {
-                    (self.promise_resolve_value(v)?, None)
+                    match self.promise_resolve_value(v) {
+                        Ok(p) => (p, None),
+                        // an abrupt `constructor` read throws at the `await`
+                        Err(Ctl::Throw(e)) => return self.co_step(co, Resume::Throw(e)),
+                        Err(e) => return Err(e),
+                    }
                 };
                 let (c1, c2) = (co.clone(), co.clone());
                 let on_ful = self.native(move |it, _, a| {
@@ -2196,6 +2207,12 @@ impl Interp {
         // ----- Promise -----
         let intrinsic: Rc<RefCell<Option<Value>>> = Rc::default();
         let ctor = self.native(|it, this, args| {
+            if !std::mem::take(&mut it.rt.constructing) {
+                return it.throw_error(
+                    "TypeError",
+                    "Promise constructor cannot be invoked without 'new'",
+                );
+            }
             let exec = arg(args, 0);
             if !exec.is_callable() {
                 let shown = it.inspect(&exec, false);

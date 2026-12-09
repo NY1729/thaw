@@ -447,6 +447,15 @@ impl Interp {
             ),
             // a sparse array takes the protocol path (live Get per index), which sees its tail
             Value::Object(o) if crate::array_snapshot_unsafe(o) => None,
+            // an own `Symbol.iterator` (a poisoned getter, a replacement) takes the protocol path
+            Value::Object(o)
+                if !o.raw_props.borrow().is_empty() && {
+                    let key = self.well_known_key("iterator");
+                    find_own(o, &key).is_some()
+                } =>
+            {
+                None
+            }
             Value::Object(o) => {
                 let pairs = match &*o.kind.borrow() {
                     Kind::Array(items) => {
@@ -475,6 +484,12 @@ impl Interp {
     /// entries deleted or added during the loop are seen exactly as a Map/Set iterator would.
     pub(crate) fn iter_items_live(&mut self, v: &Value) -> Option<ItemsIter> {
         if let Value::Object(o) = v {
+            if !o.raw_props.borrow().is_empty() && {
+                let key = self.well_known_key("iterator");
+                find_own(o, &key).is_some()
+            } {
+                return None;
+            }
             let is_map = match &*o.kind.borrow() {
                 Kind::Map(_) => true,
                 Kind::Set(_) => false,
