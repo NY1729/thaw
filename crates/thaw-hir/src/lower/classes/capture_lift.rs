@@ -678,9 +678,24 @@ impl CaptureLifter {
         let mut lifted = class.as_ref().clone();
         let mut statics = Vec::new();
         if movable_statics {
+            // static private names live under hidden string keys of the constructor value
+            let private_statics: HashSet<String> = lifted
+                .body
+                .iter()
+                .filter_map(|member| match member {
+                    ClassMember::PrivateProp(property) if property.is_static => Some(property.key.name.to_string()),
+                    ClassMember::PrivateMethod(method) if method.is_static => Some(method.key.name.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if !private_statics.is_empty() {
+                lifted.body.visit_mut_with(&mut PrivateStaticRewriter(&private_statics));
+            }
             let (kept, moved): (Vec<ClassMember>, Vec<ClassMember>) = lifted.body.drain(..).partition(|member| {
                 !matches!(member, ClassMember::ClassProp(property) if property.is_static)
                     && !matches!(member, ClassMember::Method(method) if method.is_static)
+                    && !matches!(member, ClassMember::PrivateProp(property) if property.is_static)
+                    && !matches!(member, ClassMember::PrivateMethod(method) if method.is_static)
                     && !matches!(member, ClassMember::StaticBlock(_))
             });
             lifted.body = kept;
@@ -1098,19 +1113,19 @@ fn statics_movable(class: &swc_ecma_ast::Class, ctor_params: &HashMap<String, Ve
         match member {
             ClassMember::ClassProp(property) if property.is_static => {
                 any = true;
-                if !matches!(property.key, PropName::Ident(_) | PropName::Str(_)) {
+                if matches!(property.key, PropName::BigInt(_)) {
                     return false;
                 }
             }
             ClassMember::Method(method) if method.is_static => {
                 any = true;
-                if !matches!(method.key, PropName::Ident(_) | PropName::Str(_)) {
+                if matches!(method.key, PropName::BigInt(_)) {
                     return false;
                 }
             }
             ClassMember::StaticBlock(_) => any = true,
-            ClassMember::PrivateProp(property) if property.is_static => return false,
-            ClassMember::PrivateMethod(method) if method.is_static => return false,
+            ClassMember::PrivateProp(property) if property.is_static => any = true,
+            ClassMember::PrivateMethod(method) if method.is_static => any = true,
             ClassMember::AutoAccessor(accessor) if accessor.is_static => return false,
             _ => {}
         }
@@ -1161,18 +1176,44 @@ impl VisitMut for ReplaceIdent<'_> {
     }
 }
 
-fn static_key(key: &PropName) -> String {
+/// The property key of a moved static as an expression (a computed key is evaluated where the class was).
+fn static_key(key: &PropName) -> Expr {
     match key {
-        PropName::Ident(ident) => ident.sym.to_string(),
-        PropName::Str(text) => text.value.to_string_lossy().into_owned(),
-        _ => unreachable!("checked by statics_movable"),
+        PropName::Ident(ident) => capture_snippet_expr(&format!("{:?}", ident.sym.as_ref())),
+        PropName::Str(text) => capture_snippet_expr(&format!("{:?}", text.value.to_string_lossy())),
+        PropName::Num(number) => capture_snippet_expr(&format!("{:?}", number.value.to_string())),
+        PropName::Computed(computed) => (*computed.expr).clone(),
+        PropName::BigInt(_) => unreachable!("checked by statics_movable"),
+    }
+}
+
+/// The hidden string key a static private name moves to on the constructor value.
+fn private_static_key(name: &str) -> String {
+    format!("__thaw_sp_{name}")
+}
+
+/// `X.#name` of a moved static private name becomes `X["__thaw_sp_name"]`.
+struct PrivateStaticRewriter<'a>(&'a HashSet<String>);
+
+impl VisitMut for PrivateStaticRewriter<'_> {
+    fn visit_mut_member_prop(&mut self, property: &mut MemberProp) {
+        property.visit_mut_children_with(self);
+        if let MemberProp::PrivateName(name) = property {
+            if self.0.contains(name.name.as_ref()) {
+                *property = MemberProp::Computed(swc_ecma_ast::ComputedPropName {
+                    span: swc_common::DUMMY_SP,
+                    expr: Box::new(capture_snippet_expr(&format!("{:?}", private_static_key(name.name.as_ref())))),
+                });
+            }
+        }
     }
 }
 
 /// The statements that set the moved statics on the constructor value `value`, in declaration order.
 fn static_statements(value: &str, statics: &[ClassMember]) -> Vec<Stmt> {
-    let define = |key: &str, descriptor: &str, slot: Expr| -> Stmt {
-        let mut statement = capture_snippet_stmt(&format!("Object.defineProperty({value}, {key:?}, {descriptor});"));
+    let define = |key: Expr, descriptor: &str, slot: Expr| -> Stmt {
+        let mut statement = capture_snippet_stmt(&format!("Object.defineProperty({value}, __thaw_static_key, {descriptor});"));
+        statement.visit_mut_with(&mut ReplaceIdent("__thaw_static_key", Some(key)));
         statement.visit_mut_with(&mut ReplaceIdent("__thaw_static_slot", Some(slot)));
         statement
     };
@@ -1183,7 +1224,7 @@ fn static_statements(value: &str, statics: &[ClassMember]) -> Vec<Stmt> {
                 let mut init = property.value.as_deref().cloned().unwrap_or_else(|| capture_snippet_expr("undefined"));
                 init.visit_mut_with(&mut ThisToValue(value));
                 result.push(define(
-                    &static_key(&property.key),
+                    static_key(&property.key),
                     "{ value: __thaw_static_slot, writable: true, enumerable: true, configurable: true }",
                     init,
                 ));
@@ -1199,7 +1240,33 @@ fn static_statements(value: &str, statics: &[ClassMember]) -> Vec<Stmt> {
                     swc_ecma_ast::MethodKind::Getter => "{ get: __thaw_static_slot, enumerable: false, configurable: true }",
                     swc_ecma_ast::MethodKind::Setter => "{ set: __thaw_static_slot, enumerable: false, configurable: true }",
                 };
-                result.push(define(&static_key(&method.key), descriptor, slot));
+                result.push(define(static_key(&method.key), descriptor, slot));
+            }
+            ClassMember::PrivateProp(property) => {
+                let mut init = property.value.as_deref().cloned().unwrap_or_else(|| capture_snippet_expr("undefined"));
+                init.visit_mut_with(&mut ThisToValue(value));
+                result.push(define(
+                    capture_snippet_expr(&format!("{:?}", private_static_key(property.key.name.as_ref()))),
+                    "{ value: __thaw_static_slot, writable: true, enumerable: false, configurable: true }",
+                    init,
+                ));
+            }
+            ClassMember::PrivateMethod(method) => {
+                let mut function = method.function.clone();
+                if let Some(body) = function.body.as_mut() {
+                    body.visit_mut_with(&mut ThisToValue(value));
+                }
+                let slot = Expr::Fn(swc_ecma_ast::FnExpr { ident: None, function });
+                let descriptor = match method.kind {
+                    swc_ecma_ast::MethodKind::Method => "{ value: __thaw_static_slot, writable: true, enumerable: false, configurable: true }",
+                    swc_ecma_ast::MethodKind::Getter => "{ get: __thaw_static_slot, enumerable: false, configurable: true }",
+                    swc_ecma_ast::MethodKind::Setter => "{ set: __thaw_static_slot, enumerable: false, configurable: true }",
+                };
+                result.push(define(
+                    capture_snippet_expr(&format!("{:?}", private_static_key(method.key.name.as_ref()))),
+                    descriptor,
+                    slot,
+                ));
             }
             ClassMember::StaticBlock(block) => {
                 let mut block = block.clone();
