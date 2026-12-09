@@ -92,7 +92,7 @@ fn calls_this_of_primitive_receiver_matches_ast() {
 }
 
 #[test]
-fn calls_parenthesised_member_has_undefined_this() {
+fn calls_parenthesised_member_keeps_this() {
     let out = same(
         r#"
         const o = { m() { return this === o } };
@@ -102,7 +102,7 @@ fn calls_parenthesised_member_has_undefined_this() {
         "#,
         1,
     );
-    assert_eq!(out, lines(&["false true", "false true"]));
+    assert_eq!(out, lines(&["true true", "true true"]));
 }
 
 #[test]

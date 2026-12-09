@@ -21,6 +21,8 @@ enum Target {
     /// `super.m(...)`: the method read through `super`, called with the current `this`.
     Super(Ex),
     Method(Ex, PropKey),
+    /// `(o?.m)(...)`: the function and its `this`, read from the optional member access.
+    Opt(super::optchain::Callee2),
 }
 
 /// An argument expression and whether it is spread (`...x`).
@@ -77,8 +79,8 @@ fn spread_into(it: &mut Interp, v: Value, out: &mut Vec<Value>) -> CR<()> {
     }
 }
 
-/// `f(args)` and `o.m(args)` / `o[k](args)`. `(o.m)(args)` is a plain call here too (`this` undefined), as in
-/// `Interp::eval`, whose `Member` shape test looks at the callee node itself, not through parentheses.
+/// `f(args)` and `o.m(args)` / `o[k](args)`. `(o.m)(args)` and `(o?.m)(args)` keep `o` as `this` (parentheses do
+/// not change a reference), as in `Interp::eval`.
 pub(crate) fn call(g: &mut Gen, c: &a::CallExpr) -> CG<Ex> {
     let callee = match &c.callee {
         a::Callee::Expr(callee) => callee,
@@ -86,13 +88,15 @@ pub(crate) fn call(g: &mut Gen, c: &a::CallExpr) -> CG<Ex> {
         _ => return reject(),
     };
     let text: Rc<str> = Rc::from(crate::expr_text(callee));
-    let target = match &**callee {
-        a::Expr::SuperProp(_) => Target::Super(expr::compile(g, callee)?),
+    let reference = crate::reference_callee(callee);
+    let target = match reference {
+        a::Expr::SuperProp(_) => Target::Super(expr::compile(g, reference)?),
         a::Expr::Member(m) => {
             let obj = expr::compile(g, &m.obj)?;
             let key = member::prop_key(g, &m.prop)?;
             Target::Method(obj, key)
         }
+        a::Expr::OptChain(oc) => Target::Opt(super::optchain::plain_callee(g, oc)?),
         other => Target::Plain(expr::compile(g, other)?),
     };
     let args = args_of(g, &c.args)?;
@@ -101,6 +105,7 @@ pub(crate) fn call(g: &mut Gen, c: &a::CallExpr) -> CG<Ex> {
         let (fv, this) = match &target {
             Target::Plain(e) => (e(it, f)?, Value::Undefined),
             Target::Super(e) => (e(it, f)?, bx(it.this_checked(&f.scope))?),
+            Target::Opt(e) => e(it, f)?,
             Target::Method(obj, PropKey::Name(name)) => {
                 let o = obj(it, f)?;
                 (bx(it.get_named(&o, name, &hint))?, o)

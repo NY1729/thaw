@@ -630,9 +630,21 @@ impl Interp {
             },
             _ => None,
         };
-        let Some(parent) = parent else {
+        let Some(declared) = parent else {
             return self.throw_error("SyntaxError", "'super' keyword unexpected here");
         };
+        // GetSuperConstructor: the active function's current [[Prototype]], which `setPrototypeOf` may have changed
+        // (an untouched class keeps its declared parent, whose own prototype chain may not reach a function)
+        let parent = match &class {
+            Value::Object(co) => match co.proto.borrow().clone() {
+                Some(p) if !Rc::ptr_eq(&p, &self.function_proto) => Value::Object(p),
+                _ => declared,
+            },
+            _ => declared,
+        };
+        if !parent.is_constructor() {
+            return self.throw_error("TypeError", "Super constructor is not a constructor");
+        }
         self.rt.pending_nt = self.lookup(scope, "%newtarget");
         let r = self.init_instance(&parent, &this, args);
         self.rt.pending_nt = None;
@@ -667,7 +679,8 @@ impl Interp {
             }
         };
         self.run_fields(&class, &this)?;
-        Ok(Value::Undefined)
+        // `super(..)` evaluates to the bound `this`
+        Ok(this)
     }
 
     /// The scope an object-literal method closes over: when its body can reach `super` (a `super.x`, or a direct
@@ -733,7 +746,15 @@ impl Interp {
                 Ok(Some(self.get(&obj, &key)?))
             }
             a::OptChainBase::Call(c) => {
-                let (f, this) = match &*c.callee {
+                // `(a.b)?.()` keeps `a` as `this`: parentheses do not change a reference
+                let mut callee_expr = &*c.callee;
+                while let a::Expr::Paren(p) = callee_expr {
+                    callee_expr = &p.expr;
+                }
+                let (f, this) = match callee_expr {
+                    a::Expr::SuperProp(_) => {
+                        (self.eval(callee_expr, scope)?, self.this_checked(scope)?)
+                    }
                     a::Expr::Member(m) => {
                         let Some(obj) = self.eval_chain_part(&m.obj, scope)? else {
                             return Ok(None);
@@ -784,7 +805,7 @@ impl Interp {
         }
     }
 
-    fn eval_chain_part(&mut self, e: &a::Expr, scope: &Rc<Scope>) -> R<Option<Value>> {
+    pub(crate) fn eval_chain_part(&mut self, e: &a::Expr, scope: &Rc<Scope>) -> R<Option<Value>> {
         match e {
             a::Expr::OptChain(oc) => self.eval_opt(oc, scope),
             other => Ok(Some(self.eval(other, scope)?)),
