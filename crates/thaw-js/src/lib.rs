@@ -1316,6 +1316,8 @@ enum IdRef {
     /// A declarative scope that binds the name.
     Decl(Rc<Scope>),
     Unresolved,
+    /// A strict-mode assignment target found unresolvable before its right-hand side ran: PutValue throws.
+    Unresolvable,
 }
 
 /// A property key: borrowed from the syntax tree for `obj.name`, owned when computed.
@@ -6918,6 +6920,10 @@ impl Interp {
             Some(p) => self.bind_pattern(p, v.clone(), &catch_scope, true)?,
             None => {}
         }
+        // a pattern parameter's initializers must not see the block's own lexical names: the block gets its own scope
+        if matches!(&h.param, Some(p) if !matches!(p, a::Pat::Ident(_))) {
+            return self.exec_block(&h.body.stmts, &catch_scope);
+        }
         self.hoist_functions(&h.body.stmts, &catch_scope)?;
         self.exec_block_stmts(&h.body.stmts, &catch_scope)
     }
@@ -7179,6 +7185,11 @@ impl Interp {
                         self.eval(e, &cur)?;
                     }
                     None => {}
+                }
+                // CreatePerIterationEnvironment also runs once before the first test: closures made in the
+                // initializer keep the initial bindings
+                if captures {
+                    cur = cur.copy_of(scope.clone());
                 }
                 loop {
                     self.check_deadline()?;
@@ -8330,7 +8341,34 @@ impl Interp {
             let r = self.resolve_ref(scope, &id.sym)?;
             return Ok(Loc::Ref(id, r));
         }
+        // strict code: a reference that is unresolvable now stays so, even if the right-hand side creates the
+        // global; PutValue then throws
+        if scope.strict.get()
+            && asg.is_some_and(|a| {
+                matches!(a.op, a::AssignOp::Assign)
+                    && !matches!(
+                        &*a.right,
+                        a::Expr::Lit(_) | a::Expr::Ident(_) | a::Expr::Fn(_) | a::Expr::Arrow(_)
+                    )
+            })
+            && self.ident_unresolvable(scope, &id.sym)
+        {
+            return Ok(Loc::Ref(id, IdRef::Unresolvable));
+        }
         Ok(Loc::Ident(id))
+    }
+
+    /// Whether `name` resolves to no binding, `with` object, script lexical or global object property.
+    fn ident_unresolvable(&self, scope: &Rc<Scope>, name: &str) -> bool {
+        let bit = name_bit(name);
+        let mut cur = Some(&**scope);
+        while let Some(s) = cur {
+            if s.mask.get() & bit != 0 && (s.with.is_some() || s.vars.borrow().contains_key(name)) {
+                return false;
+            }
+            cur = s.parent.as_deref();
+        }
+        self.strict_script_slot(name).is_none() && self.global_own_slot(name).is_none()
     }
 
     fn rhs_has_direct_eval(&mut self, asg: &a::AssignExpr) -> bool {
@@ -8402,7 +8440,7 @@ impl Interp {
                     None => self.eval_ident(id, scope),
                 }
             }
-            IdRef::Unresolved => self.eval_ident(id, scope),
+            IdRef::Unresolved | IdRef::Unresolvable => self.eval_ident(id, scope),
         }
     }
 
@@ -8442,6 +8480,12 @@ impl Interp {
                     ),
                     None => self.assign_var(scope, &id.sym, value, strict),
                 }
+            }
+            IdRef::Unresolvable => {
+                self.strict_fail(strict, "ReferenceError", |_| {
+                    format!("{} is not defined", &*id.sym)
+                })?;
+                self.assign_var(scope, &id.sym, value, strict)
             }
             _ => self.assign_var(scope, &id.sym, value, strict),
         }
@@ -10033,6 +10077,8 @@ mod registry_tests;
 mod resizable_buffer_tests;
 #[cfg(test)]
 mod sab_tests;
+#[cfg(test)]
+mod scope_odds_tests;
 #[cfg(test)]
 mod shadow_realm_tests;
 #[cfg(test)]
