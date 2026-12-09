@@ -394,7 +394,8 @@ pub struct ObjData {
     /// A native on `Object.prototype`: it receives a wrapper object itself, never its wrapped primitive.
     raw_this: Cell<bool>,
     /// The `Error.prototype` of some realm: an object whose chain reaches one is an error (`is_error_instance`).
-    error_proto: Cell<bool>,
+    /// 1 for `Error.prototype`; 2 for a NativeError prototype, which is an ordinary object itself.
+    error_proto: Cell<u8>,
     /// Made by an Error constructor ([[ErrorData]]): stays an error after its prototype changes (`util.types`).
     error_instance: Cell<bool>,
     /// An `arguments` object (class tag `Arguments`).
@@ -1316,6 +1317,8 @@ enum IdRef {
     /// A declarative scope that binds the name.
     Decl(Rc<Scope>),
     Unresolved,
+    /// A strict-mode assignment target found unresolvable before its right-hand side ran: PutValue throws.
+    Unresolvable,
 }
 
 /// A property key: borrowed from the syntax tree for `obj.name`, owned when computed.
@@ -1900,7 +1903,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         lazy_proto: Cell::new(false),
         native_text: Cell::new(false),
         raw_this: Cell::new(false),
-        error_proto: Cell::new(false),
+        error_proto: Cell::new(0),
         error_instance: Cell::new(false),
         arguments_obj: Cell::new(false),
         args_mapped: Cell::new(false),
@@ -2492,6 +2495,7 @@ impl Interp {
         web_console::install(&mut it);
         crate::mem_trace::mem_trace_report("console");
         it.apply_builtin_table();
+        it.throw_type_error_fn();
         crate::mem_trace::mem_trace_report("builtin-table");
         it.mark_methods_non_constructors();
         // Array.prototype methods are generic: a wrapper object (`new Boolean(true)` with `length`) is their receiver itself
@@ -2695,19 +2699,7 @@ impl Interp {
             put_with(&o, &key, values, true, false, true);
         }
         if strict {
-            if self.rt.args_thrower.is_none() {
-                let t = self.native(|it, _, _| {
-                    it.throw_error("TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
-                });
-                // %ThrowTypeError%: frozen, `length` 0 then `name` "", both non-configurable
-                if let Value::Object(f) = &t {
-                    put_with(f, "length", Value::Number(0.0), false, false, false);
-                    put_with(f, "name", Value::str(""), false, false, false);
-                    f.ext.set(1);
-                }
-                self.rt.args_thrower = Some(t);
-            }
-            let t = self.rt.args_thrower.clone();
+            let t = Some(self.throw_type_error_fn());
             let mut props = o.raw_props.borrow_mut();
             push_prop(
                 &o,
@@ -3261,7 +3253,7 @@ impl Interp {
         Ok(out)
     }
 
-    fn join_items(&mut self, items: &[Value], sep: &str) -> R<String> {
+    pub(crate) fn join_items(&mut self, items: &[Value], sep: &str) -> R<String> {
         self.check_stack()?;
         let mut out = String::new();
         for (i, v) in items.iter().enumerate() {
@@ -4059,6 +4051,17 @@ impl Interp {
             // a getter-only accessor global refuses the write here too, with the writer's strictness
             if self.global_refuses_writes(key) {
                 return self.refuse_write(strict, o, key, Refusal::GetterOnly);
+            }
+            // the read-only properties `undefined`, `NaN` and `Infinity`: the writer's strictness decides
+            if matches!(key, "undefined" | "NaN" | "Infinity")
+                && self
+                    .global
+                    .vars
+                    .borrow()
+                    .get(key)
+                    .is_some_and(|b| !b.mutable && b.origin != Origin::Lexical)
+            {
+                return self.refuse_readonly_global(key, strict);
             }
             // a property write on the global object, not an identifier: never a ReferenceError
             return self.assign_var(&self.global.clone(), key, value, false);
@@ -5492,6 +5495,17 @@ impl Interp {
 
     /// Assigns the identifier `name`. `strict` is the lexical strictness of the writer: an undeclared name then
     /// throws a ReferenceError instead of creating a global.
+    /// A write to a read-only global property: dropped in sloppy code; in strict code a TypeError that is always
+    /// thrown (the program can see it, whatever the rollout switch says).
+    fn refuse_readonly_global(&mut self, name: &str, strict: bool) -> R<()> {
+        if !strict {
+            return Ok(());
+        }
+        let g = self.global_object.clone();
+        let msg = self.refusal_message(&g, name, Refusal::ReadOnly);
+        self.throw_error("TypeError", &msg)
+    }
+
     fn assign_var(&mut self, scope: &Rc<Scope>, name: &str, value: Value, strict: bool) -> R<()> {
         let bit = name_bit(name);
         let mut cur: Option<&Scope> = Some(scope);
@@ -5549,6 +5563,17 @@ impl Interp {
                             .is_some_and(|b| b.origin == Origin::SelfName)
                     {
                         return Ok(());
+                    }
+                    // a read-only property of the global object (`undefined`, `NaN`, `Infinity`), not a `const`:
+                    // a sloppy write is dropped, a strict one is a TypeError
+                    if std::ptr::eq(s, &*self.global)
+                        && matches!(name, "undefined" | "NaN" | "Infinity")
+                        && s.vars
+                            .borrow()
+                            .get(name)
+                            .is_some_and(|b| b.origin != Origin::Lexical)
+                    {
+                        return self.refuse_readonly_global(name, strict);
                     }
                     return self.throw_error("TypeError", "Assignment to constant variable.");
                 }
@@ -6918,6 +6943,10 @@ impl Interp {
             Some(p) => self.bind_pattern(p, v.clone(), &catch_scope, true)?,
             None => {}
         }
+        // a pattern parameter's initializers must not see the block's own lexical names: the block gets its own scope
+        if matches!(&h.param, Some(p) if !matches!(p, a::Pat::Ident(_))) {
+            return self.exec_block(&h.body.stmts, &catch_scope);
+        }
         self.hoist_functions(&h.body.stmts, &catch_scope)?;
         self.exec_block_stmts(&h.body.stmts, &catch_scope)
     }
@@ -6942,7 +6971,19 @@ impl Interp {
             a::Stmt::Decl(_) => unsupported("declaration kind"),
             a::Stmt::Return(r) => {
                 let v = match &r.arg {
-                    Some(e) => self.eval(e, scope)?,
+                    Some(e) => {
+                        let v = self.eval(e, scope)?;
+                        // `return expr;` of an async generator awaits the value (a bare `return;` does not)
+                        let agen = self
+                            .call_frames
+                            .last()
+                            .is_some_and(|(d, _, _)| d.is_async && d.is_gen);
+                        if agen {
+                            self.await_value(v)?
+                        } else {
+                            v
+                        }
+                    }
                     None => Value::Undefined,
                 };
                 Err(Ctl::Return(v))
@@ -7180,6 +7221,11 @@ impl Interp {
                     }
                     None => {}
                 }
+                // CreatePerIterationEnvironment also runs once before the first test: closures made in the
+                // initializer keep the initial bindings
+                if captures {
+                    cur = cur.copy_of(scope.clone());
+                }
                 loop {
                     self.check_deadline()?;
                     if let Some(t) = &f.test {
@@ -7227,12 +7273,10 @@ impl Interp {
                                 Ok(false) => {}
                                 Ok(true) | Err(_) => {
                                     let early = outcome;
-                                    if let Ok(ret) = self.get(&iterator, "return") {
-                                        if ret.is_callable() {
-                                            if let Ok(r) = self.call(&ret, &iterator, &[]) {
-                                                let _ = self.await_value(r);
-                                            }
-                                        }
+                                    // AsyncIteratorClose: an error of the close replaces a break/return, not a throw
+                                    let closed = self.async_iterator_close(&iterator);
+                                    if !matches!(&early, Err(Ctl::Throw(_))) {
+                                        closed?;
                                     }
                                     early?;
                                     break;
@@ -7243,18 +7287,24 @@ impl Interp {
                     }
                 }
                 if let Some(mut items) = self.iter_items_live(&iterable) {
+                    let mut broke = false;
                     while let Some(item) = items.next(self) {
                         self.check_deadline()?;
                         let item = if f.is_await {
-                            self.await_value(item)?
+                            self.async_from_sync_value(item)?
                         } else {
                             item
                         };
                         let iter = Scope::new(Some(scope.clone()));
                         self.bind_for_head(&f.left, item, &iter)?;
                         if step(self.exec(&f.body, &iter))? {
+                            broke = true;
                             break;
                         }
+                    }
+                    // the exhausted iterator's final `{ done: true }` result is awaited too
+                    if f.is_await && !broke {
+                        self.async_from_sync_value(Value::Undefined)?;
                     }
                     return Ok(());
                 }
@@ -7269,12 +7319,16 @@ impl Interp {
                         return self.throw_error("TypeError", "Iterator result is not an object");
                     }
                     if self.get(&result, "done")?.truthy() {
+                        if f.is_await {
+                            let v = self.get(&result, "value")?;
+                            self.async_from_sync_value(v)?;
+                        }
                         break;
                     }
                     let item = self.get(&result, "value")?;
                     let item = if f.is_await {
                         // AsyncFromSyncIterator: a rejected value closes the sync iterator
-                        match self.await_value(item) {
+                        match self.async_from_sync_value(item) {
                             Ok(v) => v,
                             Err(e) => {
                                 let _ = self.iterator_close(&iterator, true);
@@ -7385,7 +7439,9 @@ impl Interp {
                 a::Lit::Str(s) => Value::Str(builtins::wtf8_to_str(&s.value).into()),
                 a::Lit::Bool(b) => Value::Bool(b.value),
                 a::Lit::Null(_) => Value::Null,
-                a::Lit::Regex(r) => return self.new_regexp(&r.exp, &r.flags),
+                a::Lit::Regex(r) => {
+                    return self.new_regexp(&builtins::from_source(&r.exp), &r.flags)
+                }
                 a::Lit::BigInt(b) => return Ok(bigint::big((*b.value).clone())),
                 _ => return unsupported("bigint"),
             }),
@@ -7764,7 +7820,7 @@ impl Interp {
                             .iter()
                             .map(|q| {
                                 Value::str(
-                                    &builtins::from_scalar(&q.raw)
+                                    &builtins::from_source(&builtins::from_scalar(&q.raw))
                                         .replace("\r\n", "\n")
                                         .replace('\r', "\n"),
                                 )
@@ -8330,7 +8386,34 @@ impl Interp {
             let r = self.resolve_ref(scope, &id.sym)?;
             return Ok(Loc::Ref(id, r));
         }
+        // strict code: a reference that is unresolvable now stays so, even if the right-hand side creates the
+        // global; PutValue then throws
+        if scope.strict.get()
+            && asg.is_some_and(|a| {
+                matches!(a.op, a::AssignOp::Assign)
+                    && !matches!(
+                        &*a.right,
+                        a::Expr::Lit(_) | a::Expr::Ident(_) | a::Expr::Fn(_) | a::Expr::Arrow(_)
+                    )
+            })
+            && self.ident_unresolvable(scope, &id.sym)
+        {
+            return Ok(Loc::Ref(id, IdRef::Unresolvable));
+        }
         Ok(Loc::Ident(id))
+    }
+
+    /// Whether `name` resolves to no binding, `with` object, script lexical or global object property.
+    fn ident_unresolvable(&self, scope: &Rc<Scope>, name: &str) -> bool {
+        let bit = name_bit(name);
+        let mut cur = Some(&**scope);
+        while let Some(s) = cur {
+            if s.mask.get() & bit != 0 && (s.with.is_some() || s.vars.borrow().contains_key(name)) {
+                return false;
+            }
+            cur = s.parent.as_deref();
+        }
+        self.strict_script_slot(name).is_none() && self.global_own_slot(name).is_none()
     }
 
     fn rhs_has_direct_eval(&mut self, asg: &a::AssignExpr) -> bool {
@@ -8402,7 +8485,7 @@ impl Interp {
                     None => self.eval_ident(id, scope),
                 }
             }
-            IdRef::Unresolved => self.eval_ident(id, scope),
+            IdRef::Unresolved | IdRef::Unresolvable => self.eval_ident(id, scope),
         }
     }
 
@@ -8442,6 +8525,12 @@ impl Interp {
                     ),
                     None => self.assign_var(scope, &id.sym, value, strict),
                 }
+            }
+            IdRef::Unresolvable => {
+                self.strict_fail(strict, "ReferenceError", |_| {
+                    format!("{} is not defined", &*id.sym)
+                })?;
+                self.assign_var(scope, &id.sym, value, strict)
             }
             _ => self.assign_var(scope, &id.sym, value, strict),
         }
@@ -9958,6 +10047,8 @@ mod global_accessor_view_tests;
 #[cfg(test)]
 mod global_object_view_tests;
 #[cfg(test)]
+mod global_readonly_tests;
+#[cfg(test)]
 mod handle_json_argument_tests;
 #[cfg(test)]
 mod handle_zero_tests;
@@ -10030,9 +10121,13 @@ mod regexp_statics_tests;
 #[cfg(test)]
 mod registry_tests;
 #[cfg(test)]
+mod resizable_array_tests;
+#[cfg(test)]
 mod resizable_buffer_tests;
 #[cfg(test)]
 mod sab_tests;
+#[cfg(test)]
+mod scope_odds_tests;
 #[cfg(test)]
 mod shadow_realm_tests;
 #[cfg(test)]
@@ -10317,4 +10412,12 @@ mod host_symbol_tests {
     }
 }
 #[cfg(test)]
+mod async_ticks2_tests;
+#[cfg(test)]
 mod regexp_annexb_tests;
+#[cfg(test)]
+mod source_lone_tests;
+#[cfg(test)]
+mod symbol_receiver_tests;
+#[cfg(test)]
+mod throw_type_error_tests;
