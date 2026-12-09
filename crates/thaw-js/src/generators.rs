@@ -525,9 +525,14 @@ impl Interp {
                     }
                     if self.get(&r, "done")?.truthy() {
                         let value = self.get(&r, "value")?;
+                        let value = if agen && !async_iter {
+                            self.await_value(value)?
+                        } else {
+                            value
+                        };
                         return Err(Ctl::Return(value));
                     }
-                    received = self.yield_inner_result(r, agen)?;
+                    received = self.yield_inner_result(&iter, r, agen, async_iter)?;
                     continue;
                 }
             };
@@ -536,17 +541,41 @@ impl Interp {
                 return self.throw_error("TypeError", "Iterator result is not an object");
             }
             if self.get(&r, "done")?.truthy() {
-                return self.get(&r, "value");
+                let value = self.get(&r, "value")?;
+                // a sync iterator under an async generator is wrapped (AsyncFromSyncIterator): its value is awaited
+                return if agen && !async_iter {
+                    self.await_value(value)
+                } else {
+                    Ok(value)
+                };
             }
-            received = self.yield_inner_result(r, agen)?;
+            received = self.yield_inner_result(&iter, r, agen, async_iter)?;
         }
     }
 
-    /// Hands the inner iterator's result `r` on: an async generator yields its `value`, a sync generator
+    /// Hands the inner iterator's result `r` on: an async generator yields its `value` (awaited first when the
+    /// iterator is a sync one: a rejection closes that iterator and throws into the generator), a sync generator
     /// yields the result object itself (GeneratorYield(innerResult)), whose `value` is not read.
-    fn yield_inner_result(&mut self, r: Value, agen: bool) -> R<Resume> {
+    fn yield_inner_result(
+        &mut self,
+        iter: &Value,
+        r: Value,
+        agen: bool,
+        async_iter: bool,
+    ) -> R<Resume> {
         if agen {
             let value = self.get(&r, "value")?;
+            let value = if async_iter {
+                value
+            } else {
+                match self.await_value(value) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self.iterator_close(iter, true);
+                        return Err(e);
+                    }
+                }
+            };
             self.yield_raw(value)
         } else {
             self.rt.yield_passthrough = true;
