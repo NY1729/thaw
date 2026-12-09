@@ -714,6 +714,8 @@ struct IncomingMessage {
     on_error_json: *const NativeClosure,
     /// `request.pause()`: body `data`/`end` events wait for `resume()`.
     pause: *const NativeClosure,
+    /// `request.setEncoding(encoding)`: chains; body chunks already coerce to text.
+    set_encoding: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -875,6 +877,7 @@ struct RequestContext {
     request_get_header: NativeClosure,
     request_resume: NativeClosure,
     request_pause: NativeClosure,
+    request_set_encoding: NativeClosure,
     /// Set by `request.pause()`: the body is held back until `resume()`.
     paused: bool,
     request_emitter: [NativeClosure; 4],
@@ -1060,7 +1063,12 @@ impl RequestContext {
                 on_error: std::ptr::null(),
                 on_error_json: std::ptr::null(),
                 pause: std::ptr::null(),
+                set_encoding: std::ptr::null(),
             },
+            request_set_encoding: NativeClosure::new(
+                request_set_encoding as *const c_void,
+                std::ptr::null_mut(),
+            ),
             request_pause: NativeClosure::new(request_pause as *const c_void, std::ptr::null_mut()),
             paused: false,
             request_on_error_json: NativeClosure::new(
@@ -1257,6 +1265,8 @@ impl RequestContext {
         context.request_get_header.context = context_ptr.cast();
         context.request_resume.context = context_ptr.cast();
         context.request_pause.context = context_ptr.cast();
+        context.request_set_encoding.context = context_ptr.cast();
+        context.request.set_encoding = &context.request_set_encoding;
         context.request.pause = &context.request_pause;
         context.write_bytes.context = context_ptr.cast();
         context.end_bytes.context = context_ptr.cast();
@@ -1978,6 +1988,15 @@ unsafe extern "C" fn request_resume(environment: *const c_void) -> *const c_void
         // The listeners the caller attaches right after `resume()` see the held body on the next turn.
         PENDING_BODY_DELIVERY.with(|queue| queue.borrow_mut().push(context as *mut RequestContext));
     }
+    std::ptr::from_ref(&context.request).cast()
+}
+
+/// ponytail: only the chaining contract; chunks are not re-decoded per encoding (utf-8 text bodies behave identically).
+unsafe extern "C" fn request_set_encoding(
+    environment: *const c_void,
+    _encoding: *const c_char,
+) -> *const c_void {
+    let context = request_context(environment);
     std::ptr::from_ref(&context.request).cast()
 }
 
@@ -3767,9 +3786,14 @@ fn send_request_timeout(connection: &mut ConnectionState) {
         || !connection.response.is_empty()
         || connection.streaming
         || connection.awaiting_handler
-        || !connection.response_ctx.is_null()
     {
         return;
+    }
+    // A dispatched handler whose response has not started yet (stalled body) is still answered with the 408.
+    if let Some(context) = unsafe { connection.response_ctx.as_ref() } {
+        if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
+            return;
+        }
     }
     if let Some(stream) = connection.stream.as_mut() {
         let _ = stream.write(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n");
@@ -4133,6 +4157,8 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
     track_connection(connection);
     ACTIVE_CONNECTIONS.fetch_add(1, Ordering::AcqRel);
     server.connections.fetch_add(1, Ordering::AcqRel);
+    // Node raises 'connection' once per accepted socket, before any request is read.
+    unsafe { emit_generic_event(server as *const ServerState as usize, "connection") };
 }
 
 /// What `feed_parked_request_body` did. Deliberately not a plain `bool`:
@@ -5739,16 +5765,19 @@ unsafe extern "C" fn server_once(
 /// `server.emit(event)`: runs the listeners registered for `event` without arguments; true when there were any.
 unsafe extern "C" fn server_emit(environment: *const c_void, event: *const c_char) -> bool {
     let closure = &*(environment as *const NativeClosure);
-    let event = string_from_ptr(event);
-    let owner = closure.context as usize;
+    emit_generic_event(closure.context as usize, &string_from_ptr(event))
+}
+
+/// Runs the generic listeners `owner` (a `ServerState` address) registered for `event`; true when there were any.
+unsafe fn emit_generic_event(owner: usize, event: &str) -> bool {
     let callbacks: Vec<usize> = match SERVER_EVENTS.lock() {
         Ok(mut table) => {
             let found: Vec<usize> = table
                 .iter()
-                .filter(|(state, name, _, _)| *state == owner && *name == event)
+                .filter(|(state, name, _, _)| *state == owner && name == event)
                 .map(|(_, _, callback, _)| *callback)
                 .collect();
-            table.retain(|(state, name, _, once)| !(*state == owner && *name == event && *once));
+            table.retain(|(state, name, _, once)| !(*state == owner && name == event && *once));
             found
         }
         Err(_) => Vec::new(),
