@@ -2169,6 +2169,10 @@ pub struct Interp {
     pub(crate) yielded: bool,
     /// Function values made for compiled callbacks, by callback id (host.rs `callback_value`): stable identity.
     pub(crate) callback_values: HashMap<usize, Value>,
+    /// Functions of releasable callbacks, held weakly: the function's lease frees the callback slot when
+    /// the last JS reference goes (host.rs `callback_value`). Dead entries are purged as the map grows.
+    pub(crate) callback_weak: HashMap<usize, Weak<ObjData>>,
+    pub(crate) callback_weak_purge_at: usize,
     /// One thaw-js Error per native Error id: `(name, message, error)`, so a native Error that crosses
     /// twice is the same object (`error_object`).
     pub(crate) native_errors: HashMap<u64, (String, String, Value)>,
@@ -2346,6 +2350,8 @@ impl Interp {
             slice_end: None,
             yielded: false,
             callback_values: HashMap::new(),
+            callback_weak: HashMap::new(),
+            callback_weak_purge_at: 1024,
             native_errors: HashMap::new(),
             native_sync_off: false,
             native_packets: HashMap::new(),
