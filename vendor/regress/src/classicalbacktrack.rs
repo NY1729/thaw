@@ -887,6 +887,23 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         next_or_bt!(matched)
                     }
 
+                    &Insn::BackRefAny(set_idx, icase) => {
+                        // the first same-named group that has matched; matching empty when none has
+                        let found = re.backref_sets[set_idx]
+                            .iter()
+                            .find_map(|g| self.s.groups.mat(*g as usize).as_range());
+                        let matched = match found {
+                            Some(orig_range) if icase => {
+                                matchers::backref_icase(input, dir, orig_range, &mut pos)
+                            }
+                            Some(orig_range) => {
+                                matchers::backref(input, dir, orig_range, &mut pos)
+                            }
+                            None => true,
+                        };
+                        next_or_bt!(matched)
+                    }
+
                     &Insn::Lookahead {
                         negate,
                         start_group,
