@@ -2964,7 +2964,7 @@ impl Interp {
                         it.proxy_integrity_helper("__thaw_proxy_integrity", &arg(args, 0), true)?;
                         return Ok(arg(args, 0));
                     }
-                    if matches!(&*o.kind.borrow(), Kind::Typed(t) if t.cur_len() > 0) {
+                    if matches!(&*o.kind.borrow(), Kind::Typed(t) if t.cur_len() > 0 || t.rz) {
                         return it.throw_error(
                             "TypeError",
                             "Cannot freeze array buffer views with elements",
@@ -3686,10 +3686,25 @@ impl Interp {
         });
         self.set_native(&ap, "join", |it, this, args| {
             it.array_this(this, "join")?;
+            // a typed array's length is read before the separator coerces (user code may resize the buffer)
+            let typed_len = match this {
+                Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Typed(_)) => {
+                    let l = it.get(this, "length")?;
+                    Some(it.num(&l) as usize)
+                }
+                _ => None,
+            };
             let sep = match arg(args, 0) {
                 Value::Undefined => ",".into(),
                 v => it.to_str(&v),
             };
+            if let Some(n) = typed_len {
+                let mut items = Vec::with_capacity(n);
+                for k in 0..n {
+                    items.push(it.get_index(this, k)?);
+                }
+                return Ok(Value::Str(it.join_items(&items, &sep)?.into()));
+            }
             Ok(Value::Str(it.try_join(this, &sep)?))
         });
         for (name, last) in [("indexOf", false), ("lastIndexOf", true)] {
@@ -3698,7 +3713,7 @@ impl Interp {
                 // an object `fromIndex` runs user code (ToNumber may throw or mutate the array): the spec-order path
                 if hole_reads_chain(it, this)
                     || matches!(arg(args, 1), Value::Object(_))
-                    || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_)))
+                    || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
                 {
                     return generic_array_search(it, this, args, u8::from(last));
                 }
@@ -3745,7 +3760,7 @@ impl Interp {
             it.array_this(this, "includes")?;
             if hole_reads_chain(it, this)
                 || matches!(arg(args, 1), Value::Object(_))
-                || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_)))
+                || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
             {
                 return generic_array_search(it, this, args, 2);
             }
