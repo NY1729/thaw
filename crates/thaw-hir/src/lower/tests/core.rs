@@ -2126,15 +2126,12 @@ fn capturing_classes_that_cannot_be_lifted_keep_the_clear_error() {
 
 #[test]
 fn a_class_capturing_a_local_of_its_factory_says_so() {
+    // a class expression returned by a factory that reads the factory's parameters is lifted, so it is no longer an error
     let module = thaw_parser::parse_typescript(
         "function make(label: string) { return class Made { label: string = label; }; } function main(): void { const C: any = make('a'); console.log(new C().label); }",
     )
     .unwrap();
-    let error = lower_module(&module).unwrap_err();
-    assert!(
-        error.contains("class `Made` captures the local `label` of an enclosing function; classes that capture locals are not supported yet"),
-        "{error}"
-    );
+    assert!(lower_module(&module).is_ok());
     // a local class declaration that captures a constant is lifted, so it is no longer an error
     let module = thaw_parser::parse_typescript(
         "function make(): void { const label = 'a'; class Made { tag(): string { return label; } } console.log(new Made().tag()); } function main(): void { make(); }",
