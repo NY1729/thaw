@@ -847,6 +847,50 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(phi.as_basic_value())
     }
 
+    /// Appends the extra own keys that an `any` alias of the class instance `object` gained to its JSON object
+    /// `json` (the engine answers with their JSON text; the weak symbol is null in a program without thaw-js).
+    fn compile_merge_class_alias_extras(
+        &mut self,
+        object: PointerValue<'ctx>,
+        json: PointerValue<'ctx>,
+    ) -> Result<(), String> {
+        let Some(query) = self.module.get_function("thaw_tjs_native_extras_json") else {
+            return Ok(());
+        };
+        let function = self.current_function();
+        let ask = self.context.append_basic_block(function, "class_alias_extras_ask");
+        let merge = self.context.append_basic_block(function, "class_alias_extras_merge");
+        let done = self.context.append_basic_block(function, "class_alias_extras_done");
+        let linked = self.builder.build_is_not_null(query.as_global_value().as_pointer_value(), "extras_symbol_linked")
+            .map_err(|error| error.to_string())?;
+        self.builder.build_conditional_branch(linked, ask, done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(ask);
+        let text = self.builder.build_call(query, &[object.into()], "class_alias_extras_text")
+            .map_err(|error| error.to_string())?.try_as_basic_value().basic()
+            .ok_or("extras query returned no value")?.into_pointer_value();
+        let found = self.builder.build_is_not_null(text, "class_alias_extras_found")
+            .map_err(|error| error.to_string())?;
+        self.builder.build_conditional_branch(found, merge, done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(merge);
+        let extras = self.builder.build_call(
+            self.module.get_function("thaw_json_parse").unwrap(), &[text.into()], "class_alias_extras_json",
+        ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
+            .ok_or("extras parse returned no value")?;
+        self.builder.build_call(
+            self.module.get_function("thaw_json_object_assign").unwrap(), &[json.into(), extras.into()],
+            "class_alias_extras_merge_into",
+        ).map_err(|error| error.to_string())?;
+        self.builder.build_call(
+            self.module.get_function("thaw_json_destroy").unwrap(), &[extras.into()], "class_alias_extras_release",
+        ).map_err(|error| error.to_string())?;
+        self.builder.build_call(
+            self.module.get_function("thaw_cstring_destroy").unwrap(), &[text.into()], "class_alias_extras_text_release",
+        ).map_err(|error| error.to_string())?;
+        self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(done);
+        Ok(())
+    }
+
     fn compile_native_object_to_json_monomorphic(
         &mut self,
         object: PointerValue<'ctx>,
@@ -1083,6 +1127,18 @@ impl<'ctx> HirCompiler<'ctx> {
             self.builder.build_unconditional_branch(round_head).map_err(|error| error.to_string())?;
         }
         self.builder.position_at_end(rounds_done);
+        }
+        // Own keys a class instance gained through an `any` alias (`p.z = 5`) live on that alias's wrapper in the
+        // JS engine; ask for them when the engine is part of the program.
+        if date_identity.is_none()
+            && fields.first().is_some_and(|(marker, _)| {
+                marker.starts_with("__thaw_class_identity_\u{1e}")
+                    && !marker["__thaw_class_identity_\u{1e}".len()..]
+                        .split('\u{1f}')
+                        .any(thaw_hir::is_error_family_name)
+            })
+        {
+            self.compile_merge_class_alias_extras(object, json.into_pointer_value())?;
         }
         // `q.stack = text` on a record with no `stack` slot lives in the runtime side table
         // (see `thaw_object_stack_assign`); an assigned one is an own enumerable key.

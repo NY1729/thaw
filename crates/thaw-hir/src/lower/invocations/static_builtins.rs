@@ -663,6 +663,48 @@ impl<'a> FnLowerer<'a> {
         Ok(HirExpr::Block(statements))
     }
 
+    /// A class instance (it carries the class identity marker) may have gained own keys through an `any` alias.
+    /// `static_result` is the lowering that only knows the declared fields, of type `result_type`; the result is that
+    /// unless the instance has extras at run time, when it is `with_extras` of the instance as `Json` (the typed
+    /// Json encoding lists the extras in own-key order). When the extras result does not convert to `result_type`
+    /// the static result stands, so the extras stay invisible there.
+    fn class_extras_dispatch(
+        &mut self,
+        object: HirExpr,
+        object_type: &HirType,
+        static_result: HirExpr,
+        result_type: &HirType,
+        with_extras: impl FnOnce(&mut Self, HirExpr) -> Result<HirExpr, String>,
+    ) -> Result<HirExpr, String> {
+        let HirType::Object(fields) = object_type else { return Ok(static_result) };
+        if !fields.iter().any(|(name, _)| name.starts_with("__thaw_class_identity_\u{1e}")) {
+            return Ok(static_result);
+        }
+        // The Json result is decoded into `result_type`: a nullable, optional or nullish member has no decoding from a
+        // bare Json value (it is a field of an object, where a missing key tells undefined from null).
+        fn decodes_from_json(ty: &HirType) -> bool {
+            match ty {
+                HirType::Optional(_) | HirType::Nullable(_) | HirType::Nullish(_) => false,
+                HirType::Array(element) => decodes_from_json(element),
+                HirType::Tuple(elements) | HirType::Union(elements) => elements.iter().all(decodes_from_json),
+                _ => true,
+            }
+        }
+        if !decodes_from_json(result_type) {
+            return Ok(static_result);
+        }
+        let json = self.coerce_to_declared(&HirType::Json, object.clone())?;
+        let Ok(extras) = with_extras(self, json).and_then(|e| self.coerce_to_declared(result_type, e)) else {
+            return Ok(static_result);
+        };
+        Ok(HirExpr::Conditional(
+            Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_class_has_extras".into())), vec![object])),
+            Box::new(extras),
+            Box::new(static_result),
+            result_type.clone(),
+        ))
+    }
+
     fn lower_visible_fixed_object_sequence(
         &mut self,
         value: HirExpr,
@@ -5346,6 +5388,18 @@ impl<'a> FnLowerer<'a> {
                             HirType::Array(Box::new(HirType::Str)),
                         );
                         let result = if symbol_keys {
+                            result
+                        } else {
+                            let runtime = if property.sym == *"keys" { "__thaw_json_keys" } else { "__thaw_json_own_keys" };
+                            self.class_extras_dispatch(
+                                HirExpr::Var(name.clone()),
+                                &ty,
+                                result,
+                                &HirType::Array(Box::new(HirType::Str)),
+                                |_, json| Ok(HirExpr::Call(Box::new(HirExpr::Var(runtime.to_string())), vec![json])),
+                            )?
+                        };
+                        let result = if symbol_keys {
                             // A mixed string/Symbol key list is a `Json` array.
                             self.coerce_to_declared(&HirType::Array(Box::new(HirType::Json)), result)?
                         } else {
@@ -5445,7 +5499,16 @@ impl<'a> FnLowerer<'a> {
                 .iter()
                 .any(|(name, _)| name.starts_with("__thaw_class_identity_\u{1e}"))
             {
-                            let values = self.lower_visible_fixed_object_sequence(value, fields, false)?;
+                            let class_name = format!("__thaw_class_values_{}", self.next_binding);
+                            self.next_binding += 1;
+                            self.scope.insert(class_name.clone(), ty.clone());
+                            let values = self.lower_visible_fixed_object_sequence(HirExpr::Var(class_name.clone()), fields, false)?;
+                            let values_type = self.infer_expr_type(&values)?;
+                            let values = self.class_extras_dispatch(
+                                HirExpr::Var(class_name.clone()), &ty, values, &values_type,
+                                |_, json| Ok(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_values".to_string())), vec![json])),
+                            )?;
+                            bindings.push((class_name, ty, value));
                             return self.wrap_call_argument_bindings(values, &bindings);
                         }
                         let field_names = ecmascript_field_order(fields)
@@ -5639,7 +5702,16 @@ impl<'a> FnLowerer<'a> {
                 .iter()
                 .any(|(name, _)| name.starts_with("__thaw_class_identity_\u{1e}"))
             {
-                            let entries = self.lower_visible_fixed_object_sequence(value, fields, true)?;
+                            let class_name = format!("__thaw_class_entries_{}", self.next_binding);
+                            self.next_binding += 1;
+                            self.scope.insert(class_name.clone(), ty.clone());
+                            let entries = self.lower_visible_fixed_object_sequence(HirExpr::Var(class_name.clone()), fields, true)?;
+                            let entries_type = self.infer_expr_type(&entries)?;
+                            let entries = self.class_extras_dispatch(
+                                HirExpr::Var(class_name.clone()), &ty, entries, &entries_type,
+                                |_, json| Ok(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_entries".to_string())), vec![json])),
+                            )?;
+                            bindings.push((class_name, ty, value));
                             return self.wrap_call_argument_bindings(entries, &bindings);
                         }
                         let entry_fields = ecmascript_field_order(fields)
