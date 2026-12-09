@@ -2498,6 +2498,11 @@ impl<'a> FnLowerer<'a> {
                 if call.type_args.is_some() {
                     return Err("native super methods do not support type arguments".into());
                 }
+                // The detached (unbound `this`) variant of a method has no receiver to pass: `super.m()` runs the
+                // base method with `this` undefined, which throws when it reads a member.
+                if self.unbound_this_context && !self.class_static_context {
+                    return self.lower_unbound_this_error(&method_name, &signature.ret);
+                }
                 let receiver_count = usize::from(!self.class_static_context);
                 let mut args = if self.class_static_context {
                     Vec::new()
