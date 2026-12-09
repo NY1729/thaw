@@ -24,39 +24,77 @@ enum WorkerEvent {
     Terminate,
 }
 
-/// A queue another thread can push to, with an eventfd the owner's event loop watches.
+/// A queue another thread can push to, with a wake fd the owner's event loop watches (an eventfd on Linux, the read end
+/// of a non-blocking self-pipe on other unix systems).
 struct Mailbox {
     queue: Mutex<VecDeque<WorkerEvent>>,
+    /// The fd the owner watches for readability.
     wake: libc::c_int,
+    /// The fd `push` writes to (the same eventfd on Linux).
+    wake_write: libc::c_int,
+}
+
+/// Clears a mailbox wake fd: one read zeroes an eventfd counter; a pipe is read until it comes back short.
+fn clear_wake(fd: libc::c_int) {
+    let mut buffer = [0u8; 64];
+    loop {
+        // SAFETY: reads into a local buffer from a non-blocking wake fd.
+        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if read < buffer.len() as isize {
+            break;
+        }
+    }
 }
 
 impl Mailbox {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn new() -> Option<Arc<Mailbox>> {
         // SAFETY: plain eventfd creation; closed in `Drop`.
         let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        (wake >= 0).then(|| Arc::new(Mailbox { queue: Mutex::new(VecDeque::new()), wake }))
+        (wake >= 0).then(|| Arc::new(Mailbox { queue: Mutex::new(VecDeque::new()), wake, wake_write: wake }))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn new() -> Option<Arc<Mailbox>> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` has room for the two ends; both are configured and closed in `Drop`.
+        unsafe {
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                return None;
+            }
+            for fd in fds {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        Some(Arc::new(Mailbox { queue: Mutex::new(VecDeque::new()), wake: fds[0], wake_write: fds[1] }))
     }
 
     fn push(&self, event: WorkerEvent) {
         self.queue.lock().expect("mailbox lock").push_back(event);
+        // An eventfd takes an 8-byte counter increment; a pipe takes any byte (a full pipe is already readable).
         let one = 1u64.to_ne_bytes();
-        // SAFETY: writes 8 bytes to the eventfd this mailbox owns.
-        unsafe { libc::write(self.wake, one.as_ptr().cast(), 8) };
+        // SAFETY: writes to the wake fd this mailbox owns.
+        unsafe { libc::write(self.wake_write, one.as_ptr().cast(), 8) };
     }
 
-    /// Every queued event, after clearing the wake counter.
+    /// Every queued event, after clearing the wake fd.
     fn drain(&self) -> Vec<WorkerEvent> {
-        let mut counter = [0u8; 8];
-        // SAFETY: reads 8 bytes from the eventfd this mailbox owns (non-blocking).
-        unsafe { libc::read(self.wake, counter.as_mut_ptr().cast(), 8) };
+        clear_wake(self.wake);
         self.queue.lock().expect("mailbox lock").drain(..).collect()
     }
 }
 
 impl Drop for Mailbox {
     fn drop(&mut self) {
-        // SAFETY: the eventfd was created by `Mailbox::new` and is closed exactly once.
-        unsafe { libc::close(self.wake) };
+        // SAFETY: the wake fds were created by `Mailbox::new` and are closed exactly once.
+        unsafe {
+            libc::close(self.wake);
+            if self.wake_write != self.wake {
+                libc::close(self.wake_write);
+            }
+        }
     }
 }
 
@@ -98,9 +136,7 @@ extern "C" fn worker_terminate_watch(_context: *mut u8, _events: i16) {
     let Some(inbox) = WORKER_SELF.with(|state| state.borrow().as_ref().map(|worker| Arc::clone(&worker.inbox))) else {
         return;
     };
-    let mut counter = [0u8; 8];
-    // SAFETY: reads 8 bytes from the eventfd the mailbox owns (non-blocking).
-    unsafe { libc::read(inbox.wake, counter.as_mut_ptr().cast(), 8) };
+    clear_wake(inbox.wake);
     let terminate = inbox.queue.lock().expect("mailbox lock").iter().any(|event| matches!(event, WorkerEvent::Terminate));
     if terminate {
         STOP_REQUESTED.with(|stop| stop.set(true));
