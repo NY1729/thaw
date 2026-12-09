@@ -4258,14 +4258,16 @@ impl Interp {
                 return Ok(r);
             }
             let s = this_str(it, this, "split")?;
+            let sep = arg(args, 0);
+            // the splitter (the matcher as it is now) is fixed before the limit's coercion can recompile it
+            let rx = it.regexp_of(&sep);
             // ToUint32(limit), converted before the separator (V8 order)
             let limit = match arg(args, 1) {
                 Value::Undefined => usize::MAX,
                 v => to_int32(it.tonum(&v)?) as u32 as usize,
             };
-            let sep = arg(args, 0);
             let mut parts: Vec<Value> = Vec::new();
-            if let Some((ro, re)) = it.regexp_of(&sep) {
+            if let Some((ro, re)) = rx {
                 let orig = s.clone();
                 let s = rx_subject(&ro, &orig);
                 let joined = s.len() != orig.len();
@@ -4470,7 +4472,10 @@ impl Interp {
             };
             let re = it.compile_regex(&src, &flags)?;
             *ro.kind.borrow_mut() = Kind::RegExp(re);
-            put_regexp_slots(&ro, &src, &flags);
+            put_hidden(&ro, "@@source", Value::str(&escape_regexp_source(&src)));
+            put_hidden(&ro, "@@flags", Value::str(&canonical_flags(&flags)));
+            // RegExpInitialize's `Set(obj, "lastIndex", 0, true)`: a read-only lastIndex throws after the update
+            it.set_last_index(&ro, 0.0)?;
             Ok(this.clone())
         });
 

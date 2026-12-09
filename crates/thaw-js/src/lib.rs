@@ -10319,4 +10319,6 @@ mod host_symbol_tests {
     }
 }
 #[cfg(test)]
+mod regexp_annexb_tests;
+#[cfg(test)]
 mod source_lone_tests;
