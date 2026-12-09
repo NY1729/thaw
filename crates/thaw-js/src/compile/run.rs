@@ -72,7 +72,7 @@ impl CompiledFn {
         let arguments = match &self.frame {
             Some(init) if init.arguments => {
                 let strict = self.strict || scope.strict.get();
-                Some(it.make_arguments(args, callee, strict)?)
+                Some(it.make_arguments(args, callee, strict || !init.simple_params)?)
             }
             _ => None,
         };

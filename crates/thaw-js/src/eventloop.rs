@@ -809,10 +809,16 @@ impl Interp {
     }
 
     /// `PromiseResolve(%Promise%, v)`.
-    fn promise_resolve_value(&mut self, v: Value) -> R<Obj> {
+    pub(crate) fn promise_resolve_value(&mut self, v: Value) -> R<Obj> {
         if let Value::Object(o) = &v {
-            if matches!(&*o.kind.borrow(), Kind::Promise(_)) {
-                return Ok(o.clone());
+            let is_promise = matches!(&*o.kind.borrow(), Kind::Promise(_));
+            if is_promise {
+                // a promise is reused only when its `constructor` is %Promise% (the read is observable)
+                let c = self.get(&v, "constructor")?;
+                let same = matches!((&c, self.rt.promise_ctor.as_ref()), (Value::Object(a), Some(b)) if Rc::ptr_eq(a, b));
+                if same {
+                    return Ok(o.clone());
+                }
             }
         }
         let p = self.new_promise();
@@ -826,7 +832,7 @@ impl Interp {
         this: &Value,
         intrinsic: &Rc<RefCell<Option<Value>>>,
     ) -> R<Option<Value>> {
-        if !matches!(this, Value::Object(_)) {
+        if !matches!(this, Value::Object(_)) || is_symbol_object(this) {
             return self.throw_error("TypeError", "PromiseResolve called on non-object");
         }
         let same = intrinsic
@@ -1287,7 +1293,12 @@ impl Interp {
                     let derived = self.new_promise_child(&p);
                     (p, Some(derived))
                 } else {
-                    (self.promise_resolve_value(v)?, None)
+                    match self.promise_resolve_value(v) {
+                        Ok(p) => (p, None),
+                        // an abrupt `constructor` read throws at the `await`
+                        Err(Ctl::Throw(e)) => return self.co_step(co, Resume::Throw(e)),
+                        Err(e) => return Err(e),
+                    }
                 };
                 let (c1, c2) = (co.clone(), co.clone());
                 let on_ful = self.native(move |it, _, a| {
@@ -2196,6 +2207,12 @@ impl Interp {
         // ----- Promise -----
         let intrinsic: Rc<RefCell<Option<Value>>> = Rc::default();
         let ctor = self.native(|it, this, args| {
+            if !std::mem::take(&mut it.rt.constructing) {
+                return it.throw_error(
+                    "TypeError",
+                    "Promise constructor cannot be invoked without 'new'",
+                );
+            }
             let exec = arg(args, 0);
             if !exec.is_callable() {
                 let shown = it.inspect(&exec, false);
@@ -3109,14 +3126,20 @@ const PROMISE_PRELUDE: &str = r#"
   var markError = __thaw_mark_error;
   // CreateDataProperty on a result array (an index setter on Array.prototype must not see it)
   var createDataIndex = __thaw_create_data_index;
+  var protoFrom = __thaw_proto_from;
   function cdp(a, i) { createDataIndex(a, i, undefined); }
-  var AE = function (errors, message) {
-    if (new.target === undefined && !(this instanceof AE)) return new AE(errors, message);
-    if (message !== undefined) def(this, 'message', String(message));
-    def(this, 'errors', errors);
-    def(this, 'stack', 'AggregateError' + (message !== undefined ? ': ' + String(message) : ''));
-    markError(this);
+  // AggregateError(errors, message, options): message, then cause, then the iterable `errors` (an own list)
+  var AE = function AggregateError(errors, message) {
+    var nt = new.target === undefined ? AE : new.target;
+    var o = Reflect.construct(Error, [message, arguments[2]], nt);
+    Object.setPrototypeOf(o, protoFrom(nt, AE));
+    var list = [];
+    for (var v of errors) createDataIndex(list, list.length, v);
+    def(o, 'errors', list);
+    def(o, 'stack', 'AggregateError' + (message !== undefined ? ': ' + o.message : ''));
+    return o;
   };
+  Object.setPrototypeOf(AE, Error);
   AE.prototype = Object.create(Error.prototype);
   def(AE.prototype, 'constructor', AE);
   def(AE.prototype, 'name', 'AggregateError');

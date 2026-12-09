@@ -838,6 +838,8 @@ pub(crate) struct FrameInit {
     pub(crate) self_name: Option<Rc<str>>,
     /// The function reads `arguments`: an array of the call's arguments is declared (unmapped, as `bind_frame` does).
     pub(crate) arguments: bool,
+    /// A plain identifier list: otherwise `arguments` is unmapped even in sloppy code (poisoned `callee`).
+    pub(crate) simple_params: bool,
     /// Captured parameters: (argument index, interned name), in argument order.
     pub(crate) params: Vec<(usize, Rc<str>)>,
     /// Captured `var`s: declared with `declare_if_absent` after the parameters, as `call_closure_ast` does.

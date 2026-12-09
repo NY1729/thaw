@@ -447,6 +447,15 @@ impl Interp {
             ),
             // a sparse array takes the protocol path (live Get per index), which sees its tail
             Value::Object(o) if crate::array_snapshot_unsafe(o) => None,
+            // an own `Symbol.iterator` (a poisoned getter, a replacement) takes the protocol path
+            Value::Object(o)
+                if !o.raw_props.borrow().is_empty() && {
+                    let key = self.well_known_key("iterator");
+                    find_own(o, &key).is_some()
+                } =>
+            {
+                None
+            }
             Value::Object(o) => {
                 let pairs = match &*o.kind.borrow() {
                     Kind::Array(items) => {
@@ -475,6 +484,12 @@ impl Interp {
     /// entries deleted or added during the loop are seen exactly as a Map/Set iterator would.
     pub(crate) fn iter_items_live(&mut self, v: &Value) -> Option<ItemsIter> {
         if let Value::Object(o) = v {
+            if !o.raw_props.borrow().is_empty() && {
+                let key = self.well_known_key("iterator");
+                find_own(o, &key).is_some()
+            } {
+                return None;
+            }
             let is_map = match &*o.kind.borrow() {
                 Kind::Map(_) => true,
                 Kind::Set(_) => false,
@@ -755,7 +770,7 @@ impl Interp {
                 }
                 let desc = match arg(args, 0) {
                     Value::Undefined => None,
-                    v => Some(it.to_str(&v).into_rc()),
+                    v => Some(it.tostr(&v)?.into_rc()),
                 };
                 let (id, o) = symbol_table::new_symbol(sp.clone(), desc);
                 it.symbols_made.push(id);
@@ -766,16 +781,21 @@ impl Interp {
             put_hidden(s, "prototype", Value::Object(sym_proto.clone()));
             self.symbol_ctor = Some(s.clone());
             self.set_native(s, "keyFor", move |it, _, args| {
-                let Value::Object(sym) = arg(args, 0) else {
-                    let shown = it.inspect(&arg(args, 0), false);
+                let v = arg(args, 0);
+                let Value::Object(sym) = &v else {
+                    let shown = it.inspect(&v, false);
                     return it.throw_error("TypeError", &format!("{shown} is not a symbol"));
                 };
+                if !is_symbol_object(&v) {
+                    let shown = it.inspect(&v, false);
+                    return it.throw_error("TypeError", &format!("{shown} is not a symbol"));
+                }
                 Ok(it
-                    .symbol_key_for(&sym)
+                    .symbol_key_for(sym)
                     .map_or(Value::Undefined, |k| Value::Str(k.into())))
             });
             self.set_native(s, "for", move |it, _, args| {
-                let key = it.to_str(&arg(args, 0)).into_rc();
+                let key = it.tostr(&arg(args, 0))?.into_rc();
                 it.symbol_for(key)
             });
             // the same symbol objects in every realm of the thread
@@ -1074,7 +1094,7 @@ impl Interp {
             g.declare(
                 name,
                 self.native(move |it, _, args| {
-                    let s = it.to_str(&arg(args, 0));
+                    let s = it.tostr(&arg(args, 0))?;
                     let mut out = String::new();
                     for c in s.chars() {
                         if c.is_ascii_alphanumeric() || keep.contains(c) {
@@ -1103,7 +1123,7 @@ impl Interp {
             g.declare(
                 name,
                 self.native(move |it, _, args| {
-                    let s = it.to_str(&arg(args, 0));
+                    let s = it.tostr(&arg(args, 0))?;
                     let bytes = s.as_bytes();
                     let mut out: Vec<u8> = Vec::new();
                     let mut i = 0;

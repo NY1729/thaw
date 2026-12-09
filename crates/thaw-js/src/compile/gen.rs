@@ -248,6 +248,11 @@ pub(crate) fn compile(
             set_this: def.uses_this && !def.arrow,
             self_name: scoped_self,
             arguments: plan.uses_arguments,
+            simple_params: def
+                .param_names
+                .iter()
+                .all(|n| matches!(n, Some(n) if &**n != "arguments"))
+                && def.params.len() == def.param_names.len(),
             params: scoped_params,
             vars: scoped_vars,
             tdz: scoped_tdz,
