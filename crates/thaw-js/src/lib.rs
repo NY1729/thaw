@@ -10033,6 +10033,8 @@ mod weak_tests;
 #[cfg(test)]
 mod websocket_tests;
 #[cfg(test)]
+mod yield_star_async_tests;
+#[cfg(test)]
 mod yield_star_tests;
 
 #[cfg(test)]
