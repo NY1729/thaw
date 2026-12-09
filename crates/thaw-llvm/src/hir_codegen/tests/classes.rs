@@ -4454,6 +4454,40 @@ derived-write x,y,z,w,extra | x,y,z,w,extra | x=99,y=2,z=3,w=4,extra=1 | {"x":99
 }
 
 #[test]
+fn object_assign_onto_a_class_instance_with_new_keys_matches_node() {
+    // Node-verified: the instance keeps its identity, methods and write-through, and gains the extra keys.
+    let source = r##"
+class Animal { name: string; constructor(name: string) { this.name = name; } speak(): string { return this.name + ' makes a sound'; } }
+class Dog extends Animal { age: number = 3; speak(): string { return this.name + ' barks'; } }
+function main(): void {
+  const d = new Dog('d');
+  const r: any = Object.assign(d, { name: 'z', extra: 1 }, { more: 'm' });
+  console.log(d.name, r.name, r.extra, r.more, r instanceof Dog, r instanceof Animal, r.speak(), JSON.stringify(r), Object.keys(r).join());
+  const e = new Dog('e');
+  const s: any = Object.assign(e, { extra: 1 });
+  console.log(s.extra, s.speak());
+  console.log(e.name);
+  const fit = Object.assign(new Dog('f'), { age: 9 });
+  console.log(fit.age, fit.name, fit instanceof Dog, fit.speak());
+  const o: any = Object.assign({}, new Dog('plain'), { x: 1 });
+  console.log(JSON.stringify(o));
+  const fresh: any = Object.assign(new Dog('n'), { extra: 2 });
+  console.log(fresh instanceof Dog, fresh.speak(), JSON.stringify(fresh));
+}
+"##;
+    assert_eq!(
+        compile_and_run(source, "object_assign_class_extra_keys"),
+        r##"z z 1 m true true z barks {"name":"z","age":3,"extra":1,"more":"m"} name,age,extra,more
+1 e barks
+e
+9 f true f barks
+{"name":"plain","age":3,"x":1}
+true n barks {"name":"n","age":3,"extra":2}
+"##
+    );
+}
+
+#[test]
 fn instanceof_object_of_statically_typed_values_matches_node() {
     // Node-verified: every object-like native value is an Object, a number or boolean never is.
     let source = r##"
