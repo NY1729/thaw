@@ -7517,12 +7517,29 @@ impl Interp {
                     }
                     return self.call(&hook, &Value::Undefined, &args);
                 };
-                let (f, this) = match &**callee {
-                    a::Expr::SuperProp(_) => (self.eval(callee, scope)?, self.this_checked(scope)?),
+                // `(a.b)()` and `(a?.b)()` keep `a` as `this`: parentheses do not change a reference
+                let target = reference_callee(callee);
+                let (f, this) = match target {
+                    a::Expr::SuperProp(_) => (self.eval(target, scope)?, self.this_checked(scope)?),
                     a::Expr::Member(m) => {
                         let obj = self.eval(&m.obj, scope)?;
                         let key = self.member_key(&m.prop, scope)?;
                         (self.get(&obj, &key)?, obj)
+                    }
+                    a::Expr::OptChain(oc) => {
+                        let a::OptChainBase::Member(m) = &*oc.base else {
+                            unreachable!("checked above")
+                        };
+                        match self.eval_chain_part(&m.obj, scope)? {
+                            Some(obj)
+                                if !(oc.optional
+                                    && matches!(obj, Value::Undefined | Value::Null)) =>
+                            {
+                                let key = self.member_key(&m.prop, scope)?;
+                                (self.get(&obj, &key)?, obj)
+                            }
+                            _ => (Value::Undefined, Value::Undefined),
+                        }
                     }
                     a::Expr::Ident(i) if scope.in_with => match self.with_ref_get(scope, &i.sym)? {
                         Some((f, base)) => (f, base.map_or(Value::Undefined, Value::Object)),
@@ -9556,6 +9573,20 @@ fn eval_super_call(scope: &Scope) -> bool {
     false
 }
 
+/// A call's callee seen through parentheses when it is a member reference (`(a.b)()`, `(a?.b)()`, `(super.m)()`):
+/// the call keeps the reference's base as `this`. Any other callee comes back as it is.
+pub(crate) fn reference_callee(callee: &a::Expr) -> &a::Expr {
+    let mut e = callee;
+    while let a::Expr::Paren(p) = e {
+        e = &p.expr;
+    }
+    match e {
+        a::Expr::Member(_) | a::Expr::SuperProp(_) => e,
+        a::Expr::OptChain(oc) if matches!(&*oc.base, a::OptChainBase::Member(_)) => e,
+        _ => callee,
+    }
+}
+
 /// The private names (source form) the classes around `scope` declare: every class scope binds `%pk:<name>` (or
 /// `%pn:<name>` for an `accessor`) per private name.
 fn eval_private_names(scope: &Scope) -> Vec<String> {
@@ -9939,6 +9970,8 @@ mod net_tests;
 mod node_twin_rest_tests;
 #[cfg(test)]
 mod node_twin_tests;
+#[cfg(test)]
+mod optional_call_super_tests;
 #[cfg(test)]
 mod process_env_tests;
 #[cfg(test)]

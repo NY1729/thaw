@@ -14,6 +14,7 @@ use super::{bx, Ex, Frame, CR};
 use crate::{Interp, Value};
 
 type Chain = Box<dyn Fn(&mut Interp, &mut Frame) -> CR<Option<Value>>>;
+pub(super) type Callee2 = Box<dyn Fn(&mut Interp, &mut Frame) -> CR<(Value, Value)>>;
 
 fn nullish(v: &Value) -> bool {
     matches!(v, Value::Undefined | Value::Null)
@@ -43,7 +44,30 @@ enum Callee {
     Member(Chain, PropKey),
     /// `a.b?.c(...)`: the callee is an optional member access; `a.b` stays `this`.
     InnerOptional(Chain, PropKey, bool),
+    /// `super.m?.(...)`: the method read through `super`, called with the current `this`.
+    Super(Ex),
     Other(Chain),
+}
+
+/// `(function, this)` of a plain call whose callee is an optional member access in parentheses, `(a?.b)(...)`: `a`
+/// stays `this`; a short-circuited access gives an undefined function.
+pub(crate) fn plain_callee(g: &mut Gen, oc: &a::OptChainExpr) -> CG<Callee2> {
+    let a::OptChainBase::Member(m) = &*oc.base else {
+        return reject();
+    };
+    let obj = part(g, &m.obj)?;
+    let key = member::prop_key(g, &m.prop)?;
+    let optional = oc.optional;
+    Ok(Box::new(move |it, f| {
+        let Some(o) = obj(it, f)? else {
+            return Ok((Value::Undefined, Value::Undefined));
+        };
+        if optional && nullish(&o) {
+            return Ok((Value::Undefined, Value::Undefined));
+        }
+        let k = member::callee_key(it, f, &key)?;
+        Ok((bx(it.get(&o, &k))?, o))
+    }))
 }
 
 fn chain(g: &mut Gen, oc: &a::OptChainExpr) -> CG<Chain> {
@@ -65,7 +89,13 @@ fn chain(g: &mut Gen, oc: &a::OptChainExpr) -> CG<Chain> {
         }
         a::OptChainBase::Call(c) => {
             let text: Rc<str> = Rc::from(crate::expr_text(&c.callee));
-            let callee = match &*c.callee {
+            // `(a.b)?.()` keeps `a` as `this`: parentheses do not change a reference
+            let mut callee_expr = &*c.callee;
+            while let a::Expr::Paren(p) = callee_expr {
+                callee_expr = &p.expr;
+            }
+            let callee = match callee_expr {
+                a::Expr::SuperProp(_) => Callee::Super(expr::compile(g, callee_expr)?),
                 a::Expr::Member(m) => {
                     Callee::Member(part(g, &m.obj)?, member::prop_key(g, &m.prop)?)
                 }
@@ -106,6 +136,7 @@ fn chain(g: &mut Gen, oc: &a::OptChainExpr) -> CG<Chain> {
                         let k = member::callee_key(it, f, key)?;
                         (bx(it.get(&o, &k))?, o)
                     }
+                    Callee::Super(e) => (e(it, f)?, bx(it.this_checked(&f.scope))?),
                     Callee::Other(p) => {
                         let Some(fv) = p(it, f)? else {
                             return Ok(None);
