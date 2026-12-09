@@ -1719,16 +1719,12 @@ where
                         ir::Node::BackRef(group_indices[0] + 1, self.flags.icase)
                     }
                     _ => {
-                        // Unusual case of multiple groups sharing a name: the backref should try each in turn.
-                        // Lower to alternations of backreferences. Reverse to keep it right-associative: a | (b | (c | d))...
-                        let icase = self.flags.icase;
-                        let backrefs = group_indices
-                            .iter()
-                            .rev()
-                            .map(|group_index| ir::Node::BackRef(*group_index + 1, icase));
-                        backrefs
-                            .reduce(|right, left| ir::Node::Alt(Box::new(left), Box::new(right)))
-                            .unwrap()
+                        // Several groups share the name: the backref uses whichever of them has matched
+                        // (matching empty when none has), not the first alternative that happens to succeed.
+                        ir::Node::BackRefAny(
+                            group_indices.iter().map(|g| *g + 1).collect(),
+                            self.flags.icase,
+                        )
                     }
                 };
                 Ok(node)
