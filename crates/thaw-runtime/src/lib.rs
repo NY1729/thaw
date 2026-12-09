@@ -1102,27 +1102,7 @@ include!("runtime/http.rs");
 include!("runtime/timers.rs");
 #[cfg(unix)]
 include!("runtime/workers.rs");
-
-/// Worker threads are unix-only for now (their mailboxes are fd-based). Elsewhere no thread is ever asked to stop, and
-/// the shared-store wait table (which delivers `Atomics.waitAsync` results through a mailbox) gets inert stand-ins.
-#[cfg(not(unix))]
-fn thread_stop_requested() -> bool {
-    false
-}
-
-#[cfg(not(unix))]
-#[allow(dead_code)]
-enum WorkerEvent {
-    Message(String),
-}
-
-#[cfg(not(unix))]
-struct Mailbox;
-
-#[cfg(not(unix))]
-impl Mailbox {
-    fn push(&self, _event: WorkerEvent) {}
-}
+#[cfg(unix)]
 include!("runtime/shared_store.rs");
 
 /// Drains all continuations which are ready now and returns how many ran.

@@ -444,7 +444,6 @@ mod shared_store_tests {
         shared_release(id);
     }
 
-    #[cfg(unix)]
     #[test]
     fn wait_async_is_woken_by_notify_and_cancelled_by_its_timeout() {
         let id = store_with_i32s(1);
