@@ -37,6 +37,7 @@ mod call_frames;
 mod child;
 mod classes;
 mod cpu_profile;
+mod decorators;
 mod jsstr;
 pub mod mem_trace;
 mod profile;
@@ -9888,6 +9889,8 @@ mod callsite_tests;
 mod collections_delete_tests;
 #[cfg(test)]
 mod console_instance_tests;
+#[cfg(test)]
+mod decorators_tests;
 #[cfg(test)]
 mod direct_eval_tests;
 #[cfg(test)]
