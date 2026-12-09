@@ -52,3 +52,31 @@ false true false true false Cell
 "##
     );
 }
+
+#[test]
+fn an_instance_built_through_an_any_constructor_is_linked_to_its_evaluation() {
+    // Node-verified: no `Object.getPrototypeOf` has linked the instance before the first `.constructor` read or
+    // `instanceof`; the constructor values are `any` locals (a class expression and a returned class declaration).
+    let source = r##"
+function mkE(label: string): any {
+  return class Reg { name2: string = label; tag(): string { return label; } };
+}
+function mkS(label: string): any {
+  class Reg2 { tag(): string { return label; } }
+  return Reg2;
+}
+function main(): void {
+  const E = mkE('e'), E2 = mkE('f'), S = mkS('s');
+  const e = new E(), e2 = new E2(), s = new S();
+  // constructor first, instanceof first, neither preceded by getPrototypeOf
+  console.log(e.constructor === E, e instanceof E, e instanceof E2, e2.constructor === E);
+  console.log(s instanceof S, s.constructor === S, s.constructor.name, e.tag(), e2.tag(), s.tag());
+}
+"##;
+    assert_eq!(
+        compile_and_run(source, "class_eval_identity_any_ctor"),
+        r##"true true false false
+true true Reg2 e f s
+"##
+    );
+}

@@ -361,16 +361,16 @@
       // A lifted class that captures locals carries its evaluation token: the wrapper inherits from that
       // evaluation's prototype (so `x.constructor` and `x instanceof F` are per evaluation). The token is read
       // on first use of the constructor or prototype, once the wrapper is interned (its methods need the owner).
-      let evalLinked = !(isClass && real === 0);
+      let evalLinked = !isClass;
       const linkEval = () => {
-        if (evalLinked) return;
+        if (evalLinked || thawEvalPrototypes.size === 0) return;
         evalLinked = true;
-        if (thawEvalPrototypes.size === 0) return;
-        const own = thawGraphReflectOwnKeys(chain[0]);
-        for (let i = 0; i < own.length; i++) {
-          if (typeof own[i] === 'string' && thawGraphApply(thawStringStartsWith, own[i], ['__thaw_tokof_'])) {
+        for (let i = 0; i < keys.length; i++) {
+          if (typeof keys[i] === 'string' && isClass && methods[i] && thawGraphApply(thawStringStartsWith, keys[i], ['__thaw_tokof_'])) {
             let token;
-            try { token = wrapper[own[i]](); } catch (error) { evalLinked = false; return; }
+            try { token = thawGraphApply(thawGraphApply(callbacks[i * 2], wrapper, []), wrapper, []); } catch (error) { evalLinked = false; return; }
+            // a wrapper read before it is interned has no owner yet: try again on the next use
+            if (typeof token !== 'number') { evalLinked = false; return; }
             const proto = thawGraphApply(thawGraphMapGet, thawEvalPrototypes, [token]);
             if (proto !== undefined) {
               thawGraphObjectSetPrototypeOf(proto, chain[0]);
