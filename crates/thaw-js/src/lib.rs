@@ -10311,3 +10311,5 @@ mod host_symbol_tests {
         assert!(!host_symbol(c"malloc").is_null());
     }
 }
+#[cfg(test)]
+mod regexp_annexb_tests;
