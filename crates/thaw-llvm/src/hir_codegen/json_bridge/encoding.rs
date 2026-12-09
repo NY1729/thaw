@@ -994,7 +994,28 @@ impl<'ctx> HirCompiler<'ctx> {
             self.builder.build_store(slot, initial).map_err(|error| error.to_string())?;
             ranks.push((index, slot));
         }
-        for _ in 0..ranks.len() {
+        // A selection sort over the runtime ranks, emitted as a real loop: one copy of the field writes instead of
+        // one copy per round (n rounds of n writes made the generated code, and the memory to build it, grow with the
+        // cube of the field count). A round that finds no remaining key leaves the loop.
+        let round_slot = self.builder.build_alloca(i64_type, "native_order_round")
+            .map_err(|error| error.to_string())?;
+        self.builder.build_store(round_slot, i64_type.const_zero())
+            .map_err(|error| error.to_string())?;
+        let round_function = self.current_function();
+        let round_head = self.context.append_basic_block(round_function, "native_order_round_head");
+        let round_body = self.context.append_basic_block(round_function, "native_order_round_body");
+        let rounds_done = self.context.append_basic_block(round_function, "native_order_rounds_done");
+        self.builder.build_unconditional_branch(round_head).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(round_head);
+        let round = self.builder.build_load(i64_type, round_slot, "native_order_round_index")
+            .map_err(|error| error.to_string())?.into_int_value();
+        let more_rounds = self.builder.build_int_compare(
+            IntPredicate::ULT, round, i64_type.const_int(ranks.len() as u64, false), "native_order_more_rounds",
+        ).map_err(|error| error.to_string())?;
+        self.builder.build_conditional_branch(more_rounds, round_body, rounds_done)
+            .map_err(|error| error.to_string())?;
+        self.builder.position_at_end(round_body);
+        {
             let mut minimum = i64_type.const_int(i64::MAX as u64, false);
             for (_, slot) in &ranks {
                 let rank = self.builder.build_load(i64_type, *slot, "native_field_rank")
@@ -1013,7 +1034,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 IntPredicate::EQ, minimum, i64_type.const_int(i64::MAX as u64, false),
                 "native_order_no_more_keys",
             ).map_err(|error| error.to_string())?;
-            self.builder.build_conditional_branch(absent, done, check)
+            self.builder.build_conditional_branch(absent, rounds_done, check)
                 .map_err(|error| error.to_string())?;
             self.builder.position_at_end(check);
             for (index, slot) in &ranks {
@@ -1056,7 +1077,12 @@ impl<'ctx> HirCompiler<'ctx> {
             self.builder.build_unconditional_branch(done)
                 .map_err(|error| error.to_string())?;
             self.builder.position_at_end(done);
+            let next_round = self.builder.build_int_add(round, i64_type.const_int(1, false), "native_order_next_round")
+                .map_err(|error| error.to_string())?;
+            self.builder.build_store(round_slot, next_round).map_err(|error| error.to_string())?;
+            self.builder.build_unconditional_branch(round_head).map_err(|error| error.to_string())?;
         }
+        self.builder.position_at_end(rounds_done);
         }
         // `q.stack = text` on a record with no `stack` slot lives in the runtime side table
         // (see `thaw_object_stack_assign`); an assigned one is an own enumerable key.
