@@ -10306,4 +10306,6 @@ mod host_symbol_tests {
     }
 }
 #[cfg(test)]
+mod regexp_annexb_tests;
+#[cfg(test)]
 mod throw_type_error_tests;
