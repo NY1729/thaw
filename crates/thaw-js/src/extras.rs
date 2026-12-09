@@ -2168,7 +2168,11 @@ pub(crate) const EXTRAS_LATE: &str = r#"
       var P = Stack.prototype;
       def(P, 'use', function use(value) {
         var s = alive(this);
-        if (value === null || value === undefined) return value;
+        if (value === null || value === undefined) {
+          // an `await using null`: the disposal still awaits once, unless some other resource awaited
+          if (isAsync) s.resources.push({ value: undefined, method: undefined, sync: false, nullish: true });
+          return value;
+        }
         if (!isObject(value)) throw new TypeError('The value is not an object');
         var method = isAsync ? value[Symbol.asyncDispose] : value[Symbol.dispose];
         var asyncFromSync = false;
@@ -2207,14 +2211,23 @@ pub(crate) const EXTRAS_LATE: &str = r#"
         s.disposed = true;
         var failure = { has: false };
         var resources = s.resources; s.resources = [];
+        var needsAwait = false, hasAwaited = false;
         var run = function (i) {
-          if (i < 0) return failure.has ? Promise.reject(failure.error) : Promise.resolve(undefined);
+          if (i < 0) {
+            if (needsAwait && !hasAwaited) {
+              return Promise.resolve(undefined).then(function () { if (failure.has) throw failure.error; });
+            }
+            return failure.has ? Promise.reject(failure.error) : Promise.resolve(undefined);
+          }
           var r = resources[i];
           var done = function () { return run(i - 1); };
+          if (r.nullish) { needsAwait = true; return done(); }
           var fail = function (e) { failure = combine(failure, e); return run(i - 1); };
           try {
             var result = r.method.call(r.value);
-            return r.sync ? done() : Promise.resolve(result).then(done, fail);
+            if (r.sync) return done();
+            hasAwaited = true;
+            return Promise.resolve(result).then(done, fail);
           } catch (e) { return fail(e); }
         };
         return run(resources.length - 1);

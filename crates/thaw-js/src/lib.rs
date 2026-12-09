@@ -6942,7 +6942,19 @@ impl Interp {
             a::Stmt::Decl(_) => unsupported("declaration kind"),
             a::Stmt::Return(r) => {
                 let v = match &r.arg {
-                    Some(e) => self.eval(e, scope)?,
+                    Some(e) => {
+                        let v = self.eval(e, scope)?;
+                        // `return expr;` of an async generator awaits the value (a bare `return;` does not)
+                        let agen = self
+                            .call_frames
+                            .last()
+                            .is_some_and(|(d, _, _)| d.is_async && d.is_gen);
+                        if agen {
+                            self.await_value(v)?
+                        } else {
+                            v
+                        }
+                    }
                     None => Value::Undefined,
                 };
                 Err(Ctl::Return(v))
@@ -7227,12 +7239,10 @@ impl Interp {
                                 Ok(false) => {}
                                 Ok(true) | Err(_) => {
                                     let early = outcome;
-                                    if let Ok(ret) = self.get(&iterator, "return") {
-                                        if ret.is_callable() {
-                                            if let Ok(r) = self.call(&ret, &iterator, &[]) {
-                                                let _ = self.await_value(r);
-                                            }
-                                        }
+                                    // AsyncIteratorClose: an error of the close replaces a break/return, not a throw
+                                    let closed = self.async_iterator_close(&iterator);
+                                    if !matches!(&early, Err(Ctl::Throw(_))) {
+                                        closed?;
                                     }
                                     early?;
                                     break;
@@ -7243,18 +7253,24 @@ impl Interp {
                     }
                 }
                 if let Some(mut items) = self.iter_items_live(&iterable) {
+                    let mut broke = false;
                     while let Some(item) = items.next(self) {
                         self.check_deadline()?;
                         let item = if f.is_await {
-                            self.await_value(item)?
+                            self.async_from_sync_value(item)?
                         } else {
                             item
                         };
                         let iter = Scope::new(Some(scope.clone()));
                         self.bind_for_head(&f.left, item, &iter)?;
                         if step(self.exec(&f.body, &iter))? {
+                            broke = true;
                             break;
                         }
+                    }
+                    // the exhausted iterator's final `{ done: true }` result is awaited too
+                    if f.is_await && !broke {
+                        self.async_from_sync_value(Value::Undefined)?;
                     }
                     return Ok(());
                 }
@@ -7269,12 +7285,16 @@ impl Interp {
                         return self.throw_error("TypeError", "Iterator result is not an object");
                     }
                     if self.get(&result, "done")?.truthy() {
+                        if f.is_await {
+                            let v = self.get(&result, "value")?;
+                            self.async_from_sync_value(v)?;
+                        }
                         break;
                     }
                     let item = self.get(&result, "value")?;
                     let item = if f.is_await {
                         // AsyncFromSyncIterator: a rejected value closes the sync iterator
-                        match self.await_value(item) {
+                        match self.async_from_sync_value(item) {
                             Ok(v) => v,
                             Err(e) => {
                                 let _ = self.iterator_close(&iterator, true);
@@ -10316,3 +10336,5 @@ mod host_symbol_tests {
         assert!(!host_symbol(c"malloc").is_null());
     }
 }
+#[cfg(test)]
+mod async_ticks2_tests;
