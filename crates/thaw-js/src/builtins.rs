@@ -5823,6 +5823,8 @@ impl Interp {
             {
                 true
             }
+            // a primitive symbol's wrapper has no own property (its `description` lives on the prototype)
+            Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. }) => false,
             Value::Object(o) => {
                 crate::typed::typed_own_key(o, &key).unwrap_or_else(|| find_own(o, &key).is_some()
                     || synth_fn_own(o, &key).is_some()
