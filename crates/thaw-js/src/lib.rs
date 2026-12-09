@@ -2698,6 +2698,12 @@ impl Interp {
                 let t = self.native(|it, _, _| {
                     it.throw_error("TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
                 });
+                // %ThrowTypeError%: frozen, `length` 0 then `name` "", both non-configurable
+                if let Value::Object(f) = &t {
+                    put_with(f, "length", Value::Number(0.0), false, false, false);
+                    put_with(f, "name", Value::str(""), false, false, false);
+                    f.ext.set(1);
+                }
                 self.rt.args_thrower = Some(t);
             }
             let t = self.rt.args_thrower.clone();
@@ -4608,7 +4614,13 @@ impl Interp {
             }
             if def.uses_arguments {
                 let strict = def.strict || frame.strict.get();
-                let made = self.make_arguments(args, f, strict)?;
+                // an unmapped arguments object (strict, or a non-simple parameter list) has the poisoned `callee`
+                let simple = def
+                    .param_names
+                    .iter()
+                    .all(|n| matches!(n, Some(n) if &**n != "arguments"))
+                    && def.params.len() == def.param_names.len();
+                let made = self.make_arguments(args, f, strict || !simple)?;
                 // a sloppy function with a simple parameter list: indices alias the parameters
                 if !strict
                     && def
@@ -9885,6 +9897,8 @@ mod buffer_members_tests;
 mod builtin_integrity_tests;
 #[cfg(test)]
 mod builtin_members_tests;
+#[cfg(test)]
+mod builtin_shape_tests;
 #[cfg(test)]
 mod builtin_source_tests;
 #[cfg(test)]
