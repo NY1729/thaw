@@ -781,6 +781,36 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map(Into::into)
                     .map_err(|error| error.to_string());
             }
+            // `x instanceof Object` of an `any` value: an object, array or function (not null or a primitive).
+            "__thaw_json_is_object_like" => {
+                let [value] = args else {
+                    return Err("`instanceof Object` expects one operand".to_string());
+                };
+                let value = self.compile_expr(value)?;
+                let result = self
+                    .builder
+                    .build_call(
+                        self.module.get_function("thaw_json_is_object_like").unwrap(),
+                        &[value.into()],
+                        "json_is_object_like",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_is_object_like returned no value")?
+                    .into_int_value();
+                self.compile_check_json_host_error(result.into(), None)?;
+                return self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::NE,
+                        result,
+                        self.context.i8_type().const_zero(),
+                        "instanceof_object",
+                    )
+                    .map(Into::into)
+                    .map_err(|error| error.to_string());
+            }
             "__thaw_json_is_buffer" => {
                 let [value] = args else {
                     return Err("Buffer.isBuffer expects one operand".to_string());

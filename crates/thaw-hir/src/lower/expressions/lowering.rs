@@ -2162,6 +2162,15 @@ impl<'a> FnLowerer<'a> {
                             // here unconditionally and *then* falling
                             // through would lower it a second time there.
                             Some(HirType::Json) => {
+                                // Every object, array and function has `Object.prototype` in its chain;
+                                // null, undefined and primitives do not.
+                                if class.sym == *"Object" && !self.signatures.contains_key(&class_constructor_symbol("Object")) {
+                                    let value = self.lower_expr(&bin.left)?;
+                                    return Ok(HirExpr::Call(
+                                        Box::new(HirExpr::Var("__thaw_json_is_object_like".to_string())),
+                                        vec![value],
+                                    ));
+                                }
                                 if class.sym == *"Date" {
                                     let value = self.lower_expr(&bin.left)?;
                                     return Ok(HirExpr::Call(
@@ -2810,6 +2819,27 @@ impl<'a> FnLowerer<'a> {
                     // probe -- this affected the plain static case, not
                     // just the `any`/`JsValue` ones the checks above
                     // handle).
+                    // `x instanceof Object` for a statically typed value: every object-like native value (class
+                    // instance, object, array, tuple, collection, function) has `Object.prototype` in its chain and
+                    // a number, boolean or bigint never does. Strings are not decided here (a framed string can be
+                    // an `Error`).
+                    if class.sym == *"Object" && !self.signatures.contains_key(&class_constructor_symbol("Object")) {
+                        let answer = match &value_type {
+                            HirType::Object(_) | HirType::Array(_) | HirType::Tuple(_) | HirType::Map(..) | HirType::Set(_)
+                            | HirType::Function(..) => Some(true),
+                            HirType::F64 | HirType::Bool | HirType::BigInt => Some(false),
+                            _ => None,
+                        };
+                        if let Some(answer) = answer {
+                            let name = format!("__thaw_instanceof_object_{}", self.next_binding);
+                            self.next_binding += 1;
+                            self.scope.insert(name.clone(), value_type.clone());
+                            return self.wrap_call_argument_bindings(
+                                HirExpr::Lit(HirLit::Bool(answer)),
+                                &[(name, value_type, value)],
+                            );
+                        }
+                    }
                     if class.sym == *"Date" && value_type == date_object_type() {
                         return Ok(HirExpr::Call(
                             Box::new(HirExpr::Var("__thaw_date_has_native_identity".into())),

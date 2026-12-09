@@ -4454,6 +4454,74 @@ derived-write x,y,z,w,extra | x,y,z,w,extra | x=99,y=2,z=3,w=4,extra=1 | {"x":99
 }
 
 #[test]
+fn instanceof_object_of_statically_typed_values_matches_node() {
+    // Node-verified: every object-like native value is an Object, a number or boolean never is.
+    let source = r##"
+class Dog { age: number = 3; }
+class Puppy extends Dog { }
+interface Shape { x: number }
+function main(): void {
+  const d = new Dog();
+  const p: Dog = new Puppy();
+  const lit = { x: 1, y: 'two' };
+  const shaped: Shape = { x: 2 };
+  const arr = [1, 2, 3];
+  const tup: [number, string] = [1, 'a'];
+  const map = new Map<string, number>();
+  const set = new Set<number>();
+  const f = (a: number): number => a + 1;
+  const n = 5;
+  const flag = true;
+  console.log(d instanceof Object, p instanceof Object, lit instanceof Object, shaped instanceof Object, arr instanceof Object);
+  console.log(tup instanceof Object, map instanceof Object, set instanceof Object, f instanceof Object);
+  console.log(n instanceof Object, flag instanceof Object);
+}
+"##;
+    assert_eq!(
+        compile_and_run(source, "instanceof_object_static"),
+        "true true true true true
+true true true true
+false false
+"
+    );
+}
+
+#[test]
+fn instanceof_object_is_true_for_every_object_like_value_and_false_for_primitives() {
+    // Node-verified: class instances, literals, arrays, collections, functions, and `any` holding them.
+    let source = r##"
+class Animal { name: string = 'a'; }
+class Dog extends Animal { age: number = 3; }
+function main(): void {
+  const d = new Dog();
+  const lit = { x: 1, y: 'two' };
+  const arr = [1, 2, 3];
+  const map = new Map<string, number>();
+  const set = new Set<number>();
+  const f = (a: number): number => a + 1;
+  const n = 5;
+  const flag = true;
+  console.log(d instanceof Object, d instanceof Animal, lit instanceof Object, arr instanceof Object, map instanceof Object, set instanceof Object, f instanceof Object);
+  console.log(n instanceof Object, flag instanceof Object);
+  const anyDog: any = d;
+  const anyNull: any = null;
+  const anyNum: any = 5;
+  const anyStr: any = 'text';
+  const anyArr: any = [1, 2];
+  const anyLit: any = { k: 1 };
+  console.log(anyDog instanceof Object, anyNull instanceof Object, anyNum instanceof Object, anyStr instanceof Object, anyArr instanceof Object, anyLit instanceof Object);
+}
+"##;
+    assert_eq!(
+        compile_and_run(source, "instanceof_object_values"),
+        r##"true true true true true true true
+false false
+true false false false true true
+"##
+    );
+}
+
+#[test]
 fn a_sixty_class_chain_projects_to_any_without_quadratic_code() {
     // Node-verified. The `any` projection of an n-field class instance used to unroll a selection sort of the field
     // ranks (n rounds of n dispatches, each copying the field callbacks): n = 300 needed more than 37 GB to build.
