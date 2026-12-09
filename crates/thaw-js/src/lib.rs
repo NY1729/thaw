@@ -3261,7 +3261,7 @@ impl Interp {
         Ok(out)
     }
 
-    fn join_items(&mut self, items: &[Value], sep: &str) -> R<String> {
+    pub(crate) fn join_items(&mut self, items: &[Value], sep: &str) -> R<String> {
         self.check_stack()?;
         let mut out = String::new();
         for (i, v) in items.iter().enumerate() {
@@ -10029,6 +10029,8 @@ mod regexp_proto_tests;
 mod regexp_statics_tests;
 #[cfg(test)]
 mod registry_tests;
+#[cfg(test)]
+mod resizable_array_tests;
 #[cfg(test)]
 mod resizable_buffer_tests;
 #[cfg(test)]
