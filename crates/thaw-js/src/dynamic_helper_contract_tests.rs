@@ -327,3 +327,44 @@ fn object_literal_method_and_accessor_wrappers_see_an_undefined_receiver() {
     );
     assert_eq!(lines, ["undefined undefined"]);
 }
+
+/// Projection wrappers are collectable: the cycle collector frees all of their objects. A wrapper that stored keys
+/// outside the native layout (`w.tag = ...`, `Reflect.set`) is the exception for now: `thawExtrasPinned`
+/// (dynamic_prelude.js) pins it until such keys have native storage, so modes 1 and 3 only check the pin.
+#[test]
+fn projection_wrappers_are_collectable_unless_they_hold_extra_keys() {
+    // a wrapper and its handler form a cycle: only the cycle collector frees it, and the thread backend has none
+    if !crate::gc::enabled() {
+        return;
+    }
+    let mut it = default_realm();
+    let src = r#"
+      globalThis.mk = (mode) => {
+        const cb = [() => 42, () => undefined, () => true, () => false, () => false, () => true, () => 7, () => true, () => true];
+        const w = __thaw_object_with_native_getters(['value'], [true], [false], [true], ['Base'], 'Derived\u001fBase', ...cb);
+        if (mode === 1) w.tag = 'x';
+        if (mode === 2) w.value;
+        if (mode === 3) Reflect.set(w, 'tag', 'x');
+        return 0;
+      };
+    "#;
+    assert!(it.run(src).is_ok());
+    for mode in 0..4 {
+        it.collect_cycles();
+        let base = crate::gc_registry::counts().0;
+        assert!(it
+            .run(&format!("for (let i = 0; i < 500; i++) mk({mode});"))
+            .is_ok());
+        it.collect_cycles();
+        let after = crate::gc_registry::counts().0;
+        // 500 wrappers of ~44 objects each would be 22000 if they were retained
+        if mode == 1 || mode == 3 {
+            assert!(after > base + 200, "mode {mode}: the extras pin was removed, collect these wrappers: {base} -> {after}");
+            continue;
+        }
+        assert!(
+            after <= base + 200,
+            "mode {mode}: objects {base} -> {after}"
+        );
+    }
+}
