@@ -244,9 +244,13 @@ pub(crate) fn set(
     if !holder_writable {
         return Ok(false);
     }
+    // a symbol is a primitive receiver: it takes no property
     let Value::Object(r) = recv else {
         return Ok(false);
     };
+    if matches!(&*r.kind.borrow(), Kind::Symbol { .. }) {
+        return Ok(false);
+    }
     let k = it.key_value(key);
     let existing = it.call(&intr.gopd, &Value::Undefined, &[recv.clone(), k])?;
     if let Value::Object(_) = &existing {

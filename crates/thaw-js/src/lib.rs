@@ -10316,3 +10316,5 @@ mod host_symbol_tests {
         assert!(!host_symbol(c"malloc").is_null());
     }
 }
+#[cfg(test)]
+mod symbol_receiver_tests;
