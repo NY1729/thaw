@@ -1,0 +1,5 @@
+{
+  "name": "instanceof against an any-held imported class value matches its instances and rejects others",
+  "expect": "matched",
+  "source": "import * as assert from 'node:assert';\nfunction main(): void {\n  const A: any = assert.Assert;\n  const a = new A();\n  console.log(String(a instanceof A));\n  const B: any = assert.Assert;\n  console.log(String(a instanceof B), String(new Date() instanceof A), String({} instanceof B));\n}\n"
+}

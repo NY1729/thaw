@@ -167,7 +167,26 @@
     }
     return bound;
   };
-  globalThis.__thaw_json_host_instanceof = (value, constructor) => value instanceof constructor;
+  // `value instanceof constructor`. An imported class reached through its generated dispatcher
+  // (`__thaw_class_ctor_<hex of "$new$pkg::Class">`) is a plain function with no `prototype`: it stands for the class
+  // named by its symbol, so the value's chain is matched by constructor name instead of throwing.
+  globalThis.__thaw_json_host_instanceof = (value, constructor) => {
+    if (typeof constructor === 'function' && thawGraphApply(thawStringStartsWith, constructor.name, ['__thaw_class_ctor_'])) {
+      const prototype = constructor.prototype;
+      if (prototype === null || (typeof prototype !== 'object' && typeof prototype !== 'function')) {
+        const hex = thawGraphApply(thawStringSlice, constructor.name, ['__thaw_class_ctor_'.length]);
+        let symbol = '';
+        for (let i = 0; i + 1 < hex.length; i += 2) symbol += String.fromCharCode(parseInt(thawGraphApply(thawStringSlice, hex, [i, i + 2]), 16));
+        const name = thawGraphApply(thawStringSlice, symbol, [thawGraphApply(thawStringIndexOf, symbol, ['::']) + 2]);
+        for (let o = value; o !== null && (typeof o === 'object' || typeof o === 'function'); o = thawGraphGetPrototypeOf(o)) {
+          const own = thawGraphReflectGetOwnPropertyDescriptor(o, 'constructor');
+          if (own !== undefined && typeof own.value === 'function' && own.value.name === name) return true;
+        }
+        return false;
+      }
+    }
+    return value instanceof constructor;
+  };
   // Per-evaluation class identity of a lifted class that captures locals: token -> the prototype that evaluation's
   // instances inherit from (it inherits the lifted class's own prototype and names the evaluation's constructor).
   // Token -> WeakRef(prototype): the prototype lives as long as its constructor value or a linked instance (the
