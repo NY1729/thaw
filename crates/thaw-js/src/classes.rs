@@ -1,5 +1,6 @@
 //! Classes (ES2015 semantics on top of the ES5 object model), `super`, and optional chaining.
 
+use crate::decorators::{DecoMember, MemberKind};
 use crate::*;
 
 /// Per-class data kept on the constructor's `FuncDef`.
@@ -11,7 +12,23 @@ pub(crate) struct ClassInfo {
     pub fields: Vec<(Rc<str>, Option<Rc<a::Expr>>)>,
     pub field_scope: Rc<Scope>,
     /// instance private methods/accessors, installed on each instance before its fields (filled while the class evaluates)
-    pub private_methods: Box<RefCell<Vec<PrivMethod>>>,
+    pub private_methods: Box<PrivState>,
+}
+
+/// The private methods, with the decorator initializers beside them: one box keeps `ClassInfo` (and so every
+/// `FuncDef`) at its size.
+#[derive(Default)]
+pub(crate) struct PrivState {
+    list: RefCell<Vec<PrivMethod>>,
+    /// initializers added by decorators (`None` for a class with no decorated element)
+    pub deco: Option<crate::decorators::DecoInfo>,
+}
+
+impl std::ops::Deref for PrivState {
+    type Target = RefCell<Vec<PrivMethod>>;
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
 }
 
 /// One instance private method (`value`) or accessor pair (`get`/`set`) under its per-evaluation key.
@@ -34,10 +51,17 @@ impl Interp {
     ) -> R<Value> {
         let cscope = Scope::new(Some(scope.clone()));
         cscope.strict.set(true);
-        // the heritage is evaluated inside the class scope: the class's own name is in its TDZ there
-        if let (Some(i), Some(_)) = (ident, &class.super_class) {
+        let decorated = !class.decorators.is_empty()
+            || class
+                .body
+                .iter()
+                .any(crate::decorators::member_has_decorators);
+        // the heritage and the decorators are evaluated inside the class scope: the class's own name is in
+        // its TDZ there
+        if let (Some(i), true) = (ident, class.super_class.is_some() || decorated) {
             cscope.declare(i.sym.as_ref(), Value::Hole, false);
         }
+        let class_decs = self.eval_decorators(&class.decorators, &cscope)?;
         let parent = match &class.super_class {
             Some(e) => Some(self.eval(e, &cscope)?),
             None => None,
@@ -49,6 +73,10 @@ impl Interp {
             let name = match m {
                 a::ClassMember::PrivateProp(p) => &p.key.name,
                 a::ClassMember::PrivateMethod(pm) => &pm.key.name,
+                a::ClassMember::AutoAccessor(acc) => match &acc.key {
+                    a::Key::Private(p) => &p.name,
+                    a::Key::Public(_) => continue,
+                },
                 _ => continue,
             };
             private_keys.entry(name.to_string()).or_insert_with(|| {
@@ -63,13 +91,11 @@ impl Interp {
                 key
             });
         }
-        // an `accessor` private name has no key of its own here, but a direct `eval` in the class may name it
+        // the elements' decorator expressions, in source order (aligned with `class.body`)
+        let mut member_decs: Vec<Vec<Value>> = Vec::with_capacity(class.body.len());
         for m in &class.body {
-            if let a::ClassMember::AutoAccessor(acc) = m {
-                if let a::Key::Private(p) = &acc.key {
-                    cscope.declare(&format!("%pn:{}", p.name), Value::Undefined, false);
-                }
-            }
+            member_decs
+                .push(self.eval_decorators(crate::decorators::member_decorators(m), &cscope)?);
         }
         let proto_parent = match &parent {
             None => Some(self.object_proto.clone()),
@@ -111,19 +137,48 @@ impl Interp {
         // computed keys of static fields are evaluated in source order with the instance fields' (their
         // initialisers run after every method is defined)
         let mut static_keys: std::collections::HashMap<usize, Rc<str>> = Default::default();
+        // the key (public or private) of every field and `accessor`, and an `accessor`'s private storage key
+        let mut field_keys: std::collections::HashMap<usize, Rc<str>> = Default::default();
+        let mut accessor_storage: std::collections::HashMap<usize, Rc<str>> = Default::default();
         for (idx, m) in class.body.iter().enumerate() {
             match m {
                 a::ClassMember::ClassProp(p) if p.is_static => {
                     let k = self.prop_name(&p.key, &proto_scope)?;
+                    field_keys.insert(idx, k.clone());
                     static_keys.insert(idx, k);
                 }
                 a::ClassMember::ClassProp(p) if !p.is_static => {
                     let k = self.prop_name(&p.key, &proto_scope)?;
+                    field_keys.insert(idx, k.clone());
                     fields.push((k, p.value.as_ref().map(|v| Rc::new((**v).clone()))));
                 }
                 a::ClassMember::PrivateProp(p) if !p.is_static => {
                     let k: Rc<str> = private_keys[&*p.key.name].clone();
+                    field_keys.insert(idx, k.clone());
                     fields.push((k, p.value.as_ref().map(|v| Rc::new((**v).clone()))));
+                }
+                a::ClassMember::PrivateProp(p) => {
+                    field_keys.insert(idx, private_keys[&*p.key.name].clone());
+                }
+                a::ClassMember::AutoAccessor(acc) => {
+                    let (k, label): (Rc<str>, String) = match &acc.key {
+                        a::Key::Private(p) => (private_keys[&*p.name].clone(), p.name.to_string()),
+                        a::Key::Public(pn) => {
+                            let k = self.prop_name(pn, &proto_scope)?;
+                            let label = k.to_string();
+                            (k, label)
+                        }
+                    };
+                    let storage: Rc<str> = format!(
+                        "@@priv:{label}{}a{eval_id}i{idx}",
+                        crate::private_names::SUFFIX_MARK
+                    )
+                    .into();
+                    field_keys.insert(idx, k);
+                    accessor_storage.insert(idx, storage.clone());
+                    if !acc.is_static {
+                        fields.push((storage, acc.value.as_ref().map(|v| Rc::new((**v).clone()))));
+                    }
                 }
                 _ => {}
             }
@@ -134,7 +189,10 @@ impl Interp {
             explicit_ctor: ctor_member.is_some(),
             fields,
             field_scope: proto_scope.clone(),
-            private_methods: Box::default(),
+            private_methods: Box::new(PrivState {
+                list: RefCell::default(),
+                deco: decorated.then(Default::default),
+            }),
         };
         let (params, body) = match ctor_member {
             Some(c) => (
@@ -227,8 +285,10 @@ impl Interp {
             Field(Rc<str>, &'a Option<Box<a::Expr>>),
             Private(Rc<str>, &'a Option<Box<a::Expr>>, &'a a::PrivateProp),
             Block(&'a a::StaticBlock),
+            Accessor(Rc<str>, &'a Option<Box<a::Expr>>),
         }
         let mut deferred: Vec<Deferred> = Vec::new();
+        let mut deco_members: Vec<DecoMember> = Vec::new();
         for (idx, m) in class.body.iter().enumerate() {
             match m {
                 a::ClassMember::Method(cm) => {
@@ -253,6 +313,22 @@ impl Interp {
                         a::MethodKind::Method => fname,
                     };
                     let f = self.method_value(Some(shown), &cm.function, &mscope)?;
+                    if !member_decs[idx].is_empty() {
+                        deco_members.push(DecoMember {
+                            decs: member_decs[idx].clone(),
+                            kind: match cm.kind {
+                                a::MethodKind::Method => MemberKind::Method,
+                                a::MethodKind::Getter => MemberKind::Getter,
+                                a::MethodKind::Setter => MemberKind::Setter,
+                            },
+                            key: key.clone(),
+                            private: false,
+                            is_static: cm.is_static,
+                            name: self.key_value(&key),
+                            func: Some(f.clone()),
+                            storage: None,
+                        });
+                    }
                     match cm.kind {
                         a::MethodKind::Method => put_hidden(target, &key, f),
                         a::MethodKind::Getter => {
@@ -263,11 +339,26 @@ impl Interp {
                         }
                     }
                 }
-                a::ClassMember::ClassProp(p) if p.is_static => {
-                    let key = static_keys
-                        .remove(&idx)
-                        .expect("static field key evaluated up front");
-                    deferred.push(Deferred::Field(key, &p.value));
+                a::ClassMember::ClassProp(p) => {
+                    if !member_decs[idx].is_empty() {
+                        let key = field_keys[&idx].clone();
+                        deco_members.push(DecoMember {
+                            decs: member_decs[idx].clone(),
+                            kind: MemberKind::Field,
+                            name: self.key_value(&key),
+                            key,
+                            private: false,
+                            is_static: p.is_static,
+                            func: None,
+                            storage: None,
+                        });
+                    }
+                    if p.is_static {
+                        let key = static_keys
+                            .remove(&idx)
+                            .expect("static field key evaluated up front");
+                        deferred.push(Deferred::Field(key, &p.value));
+                    }
                 }
                 a::ClassMember::PrivateMethod(pm) => {
                     let mscope = if pm.is_static {
@@ -289,7 +380,27 @@ impl Interp {
                             format!("#{}", crate::private_names::source_name(&pm.key.name)).into()
                         }
                     };
-                    let f = self.method_value(Some(shown), &pm.function, &mscope)?;
+                    let f = self.method_value(Some(shown.clone()), &pm.function, &mscope)?;
+                    if !member_decs[idx].is_empty() {
+                        deco_members.push(DecoMember {
+                            decs: member_decs[idx].clone(),
+                            kind: match pm.kind {
+                                a::MethodKind::Method => MemberKind::Method,
+                                a::MethodKind::Getter => MemberKind::Getter,
+                                a::MethodKind::Setter => MemberKind::Setter,
+                            },
+                            key: key.clone(),
+                            private: true,
+                            is_static: pm.is_static,
+                            name: Value::Str(
+                                format!("#{}", crate::private_names::source_name(&pm.key.name))
+                                    .as_str()
+                                    .into(),
+                            ),
+                            func: Some(f.clone()),
+                            storage: None,
+                        });
+                    }
                     let (value, get, set) = match pm.kind {
                         a::MethodKind::Method => (Some(f), None, None),
                         a::MethodKind::Getter => (None, Some(f), None),
@@ -313,17 +424,187 @@ impl Interp {
                         }
                     }
                 }
-                a::ClassMember::PrivateProp(p) if p.is_static => {
+                a::ClassMember::PrivateProp(p) => {
                     let key: Rc<str> = private_keys[&*p.key.name].clone();
-                    deferred.push(Deferred::Private(key, &p.value, p));
+                    if !member_decs[idx].is_empty() {
+                        deco_members.push(DecoMember {
+                            decs: member_decs[idx].clone(),
+                            kind: MemberKind::Field,
+                            key: key.clone(),
+                            private: true,
+                            is_static: p.is_static,
+                            name: Value::Str(
+                                format!("#{}", crate::private_names::source_name(&p.key.name))
+                                    .as_str()
+                                    .into(),
+                            ),
+                            func: None,
+                            storage: None,
+                        });
+                    }
+                    if p.is_static {
+                        deferred.push(Deferred::Private(key, &p.value, p));
+                    }
                 }
                 a::ClassMember::StaticBlock(block) => deferred.push(Deferred::Block(block)),
-                a::ClassMember::AutoAccessor(_) => return unsupported("auto-accessor"),
+                a::ClassMember::AutoAccessor(acc) => {
+                    let key = field_keys[&idx].clone();
+                    let storage = accessor_storage[&idx].clone();
+                    let private = matches!(acc.key, a::Key::Private(_));
+                    let (get, set) = self.accessor_pair(&storage);
+                    if !member_decs[idx].is_empty() {
+                        deco_members.push(DecoMember {
+                            decs: member_decs[idx].clone(),
+                            kind: MemberKind::Accessor,
+                            key: key.clone(),
+                            private,
+                            is_static: acc.is_static,
+                            name: match &acc.key {
+                                a::Key::Private(p) => Value::Str(
+                                    format!("#{}", crate::private_names::source_name(&p.name))
+                                        .as_str()
+                                        .into(),
+                                ),
+                                a::Key::Public(_) => self.key_value(&key),
+                            },
+                            func: None,
+                            storage: Some(storage.clone()),
+                        });
+                    }
+                    install_element(
+                        &ctor_obj,
+                        &proto,
+                        &class_def,
+                        &key,
+                        private,
+                        acc.is_static,
+                        None,
+                        Some(get),
+                        Some(set),
+                    );
+                    if acc.is_static {
+                        deferred.push(Deferred::Accessor(storage, &acc.value));
+                    }
+                }
                 _ => {}
             }
         }
+        // decorators: the elements first (in source order), then the class (last decorator first)
+        let metadata = Value::Object(new_obj(None, Kind::Plain));
+        let mut static_inits: std::collections::HashMap<Rc<str>, Vec<Value>> = Default::default();
+        let mut static_post: std::collections::HashMap<Rc<str>, Vec<Value>> = Default::default();
+        let mut static_extra: Vec<Value> = Vec::new();
+        for m in &deco_members {
+            let applied = self.apply_member_decorators(m, &metadata)?;
+            match m.kind {
+                MemberKind::Method | MemberKind::Getter | MemberKind::Setter => {
+                    let f = applied.func.clone();
+                    let (value, get, set) = match m.kind {
+                        MemberKind::Method => (f, None, None),
+                        MemberKind::Getter => (None, f, None),
+                        _ => (None, None, f),
+                    };
+                    install_element(
+                        &ctor_obj,
+                        &proto,
+                        &class_def,
+                        &m.key,
+                        m.private,
+                        m.is_static,
+                        value,
+                        get,
+                        set,
+                    );
+                }
+                MemberKind::Accessor => {
+                    install_element(
+                        &ctor_obj,
+                        &proto,
+                        &class_def,
+                        &m.key,
+                        m.private,
+                        m.is_static,
+                        None,
+                        applied.get.clone(),
+                        applied.set.clone(),
+                    );
+                    let storage = m.storage.clone().expect("accessor storage");
+                    if m.is_static {
+                        static_inits.insert(storage, applied.inits.clone());
+                    } else if let Some(d) = &class_def
+                        .class
+                        .as_ref()
+                        .and_then(|i| i.private_methods.deco.as_ref())
+                    {
+                        d.field_inits
+                            .borrow_mut()
+                            .insert(storage, applied.inits.clone());
+                    }
+                }
+                MemberKind::Field => {
+                    if m.is_static {
+                        static_inits.insert(m.key.clone(), applied.inits.clone());
+                        static_post.insert(m.key.clone(), applied.extra.clone());
+                    } else if let Some(d) = &class_def
+                        .class
+                        .as_ref()
+                        .and_then(|i| i.private_methods.deco.as_ref())
+                    {
+                        d.field_inits
+                            .borrow_mut()
+                            .insert(m.key.clone(), applied.inits.clone());
+                        d.field_post
+                            .borrow_mut()
+                            .insert(m.key.clone(), applied.extra.clone());
+                    }
+                }
+            }
+            if m.kind != MemberKind::Field {
+                if m.is_static {
+                    static_extra.extend(applied.extra.iter().cloned());
+                } else if let Some(d) = &class_def
+                    .class
+                    .as_ref()
+                    .and_then(|i| i.private_methods.deco.as_ref())
+                {
+                    d.instance_extra
+                        .borrow_mut()
+                        .extend(applied.extra.iter().cloned());
+                }
+            }
+        }
+        for f in &static_extra {
+            self.call(f, &ctor, &[])?;
+        }
+        let class_extra = Rc::new(RefCell::new(Vec::new()));
+        let ctor_final = if class_decs.is_empty() {
+            ctor.clone()
+        } else {
+            let c = self.apply_class_decorators(
+                &class_decs,
+                ctor.clone(),
+                &name,
+                &metadata,
+                &class_extra,
+            )?;
+            if let Some(n) = &name {
+                cscope.declare(n, c.clone(), false);
+            }
+            c
+        };
         for d in deferred {
             match d {
+                Deferred::Accessor(key, value) => {
+                    let v = match value {
+                        Some(e) => self.eval(e, &static_scope)?,
+                        None => Value::Undefined,
+                    };
+                    let v = match static_inits.get(&key) {
+                        Some(inits) => self.run_initializers(&inits.clone(), &ctor, v)?,
+                        None => v,
+                    };
+                    self.private_add(&ctor_obj, &key, v)?;
+                }
                 Deferred::Field(key, value) => {
                     let v = match value {
                         Some(e) => {
@@ -335,11 +616,18 @@ impl Interp {
                         }
                         None => Value::Undefined,
                     };
+                    let v = match static_inits.get(&key) {
+                        Some(inits) => self.run_initializers(&inits.clone(), &ctor, v)?,
+                        None => v,
+                    };
                     if &*key == "prototype" {
                         return self
                             .throw_error("TypeError", "Cannot redefine property: prototype");
                     }
                     put(&ctor_obj, &key, v);
+                    for f in static_post.get(&key).cloned().unwrap_or_default() {
+                        self.call(&f, &ctor, &[])?;
+                    }
                 }
                 Deferred::Private(key, value, p) => {
                     let v = match value {
@@ -354,7 +642,14 @@ impl Interp {
                         }
                         None => Value::Undefined,
                     };
+                    let v = match static_inits.get(&key) {
+                        Some(inits) => self.run_initializers(&inits.clone(), &ctor, v)?,
+                        None => v,
+                    };
                     self.private_add(&ctor_obj, &key, v)?;
+                    for f in static_post.get(&key).cloned().unwrap_or_default() {
+                        self.call(&f, &ctor, &[])?;
+                    }
                 }
                 Deferred::Block(block) => {
                     let inner = Scope::new(Some(static_scope.clone()));
@@ -363,7 +658,12 @@ impl Interp {
                 }
             }
         }
-        Ok(ctor)
+        // `addInitializer` callbacks of the class decorators run once the class is fully defined
+        let extra: Vec<Value> = class_extra.borrow().clone();
+        for f in extra {
+            self.call(&f, &ctor_final, &[])?;
+        }
+        Ok(ctor_final)
     }
 
     /// `Object`-like natives that behave as plain base constructors (safe to extend).
@@ -374,7 +674,13 @@ impl Interp {
         let (def, methods) = match &*co.kind.borrow() {
             Kind::Closure { def, .. } => match &def.class {
                 Some(info)
-                    if !info.fields.is_empty() || !info.private_methods.borrow().is_empty() =>
+                    if !info.fields.is_empty()
+                        || !info.private_methods.borrow().is_empty()
+                        || info
+                            .private_methods
+                            .deco
+                            .as_ref()
+                            .is_some_and(|d| !d.instance_extra.borrow().is_empty()) =>
                 {
                     (def.clone(), info.private_methods.borrow().clone())
                 }
@@ -407,6 +713,13 @@ impl Interp {
         let frame = Scope::new(Some(scope));
         frame.kind.set(SK_VAR | SK_FIELD);
         frame.set_this(this.clone());
+        // `addInitializer` callbacks of decorated methods and accessors run before the fields
+        if let Some(d) = &info.private_methods.deco {
+            let extra: Vec<Value> = d.instance_extra.borrow().clone();
+            for f in extra {
+                self.call(&f, this, &[])?;
+            }
+        }
         for (key, init) in fields {
             let v = match init {
                 Some(e) => {
@@ -421,6 +734,15 @@ impl Interp {
                     v
                 }
                 None => Value::Undefined,
+            };
+            let v = match info
+                .private_methods
+                .deco
+                .as_ref()
+                .and_then(|d| d.field_inits.borrow().get(key).cloned())
+            {
+                Some(inits) => self.run_initializers(&inits, this, v)?,
+                None => v,
             };
             let Value::Object(target) = this else {
                 return Ok(());
@@ -445,6 +767,14 @@ impl Interp {
                         &format!("Cannot define property {key}, object is not extensible"),
                     );
                 }
+            }
+            let post = info
+                .private_methods
+                .deco
+                .as_ref()
+                .and_then(|d| d.field_post.borrow().get(key).cloned());
+            for f in post.unwrap_or_default() {
+                self.call(&f, this, &[])?;
             }
         }
         Ok(())
@@ -809,6 +1139,52 @@ impl Interp {
         match e {
             a::Expr::OptChain(oc) => self.eval_opt(oc, scope),
             other => Ok(Some(self.eval(other, scope)?)),
+        }
+    }
+}
+
+/// Defines (or, for a decorator's replacement, redefines) a method, getter, setter or `accessor` pair of the class:
+/// public ones on the prototype or the constructor, private ones on the constructor or in the per-instance list.
+#[allow(clippy::too_many_arguments)]
+fn install_element(
+    ctor_obj: &Obj,
+    proto: &Obj,
+    class_def: &Rc<FuncDef>,
+    key: &Rc<str>,
+    private: bool,
+    is_static: bool,
+    value: Option<Value>,
+    get: Option<Value>,
+    set: Option<Value>,
+) {
+    if !private {
+        let target = if is_static { ctor_obj } else { proto };
+        match value {
+            Some(f) => put_hidden(target, key, f),
+            None => define_accessor(target, key, get, set, false),
+        }
+    } else if is_static {
+        install_private_method(ctor_obj, key, value, get, set);
+    } else if let Some(info) = &class_def.class {
+        let mut list = info.private_methods.borrow_mut();
+        match list.iter_mut().find(|m| &m.key == key) {
+            Some(m) => {
+                if value.is_some() {
+                    m.value = value;
+                }
+                if get.is_some() {
+                    m.get = get;
+                }
+                if set.is_some() {
+                    m.set = set;
+                }
+            }
+            None => list.push(PrivMethod {
+                key: key.clone(),
+                value,
+                get,
+                set,
+            }),
         }
     }
 }

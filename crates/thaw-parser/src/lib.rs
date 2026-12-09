@@ -219,6 +219,8 @@ pub fn parse_javascript_with_source_map(source: &str) -> Result<(Module, Lrc<Sou
 fn es_syntax() -> EsSyntax {
     EsSyntax {
         explicit_resource_management: true,
+        decorators: true,
+        auto_accessors: true,
         ..Default::default()
     }
 }

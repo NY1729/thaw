@@ -188,8 +188,13 @@ impl<I: Tokens> Parser<I> {
             expect!(self, Token::RParen);
             expr
         } else {
+            // IdentifierReference: `yield` and `await` are identifiers outside generators / async code
+            let ctx = self.ctx();
             let expr = self
-                .parse_ident(false, false)
+                .parse_ident(
+                    !ctx.contains(Context::InGenerator),
+                    !ctx.contains(Context::InAsync),
+                )
                 .map(Expr::from)
                 .map(Box::new)?;
 
