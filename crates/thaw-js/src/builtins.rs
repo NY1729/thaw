@@ -4958,7 +4958,23 @@ pub(crate) fn mark_error_proto(it: &mut Interp) {
         return;
     };
     if let Ok(Value::Object(proto)) = it.get(&ctor, "prototype") {
-        proto.error_proto.set(true);
+        proto.error_proto.set(1);
+    }
+    // a NativeError prototype inherits from Error.prototype but has no [[ErrorData]] itself
+    for name in [
+        "EvalError",
+        "RangeError",
+        "ReferenceError",
+        "SyntaxError",
+        "TypeError",
+        "URIError",
+    ] {
+        let Some(c) = it.lookup(&it.global.clone(), name) else {
+            continue;
+        };
+        if let Ok(Value::Object(proto)) = it.get(&c, "prototype") {
+            proto.error_proto.set(2);
+        }
     }
 }
 
@@ -4990,9 +5006,12 @@ pub(crate) fn to_integer_or_inf(it: &mut Interp, v: &Value) -> R<f64> {
 }
 
 pub(crate) fn is_error_instance(o: &Obj) -> bool {
+    if o.error_proto.get() == 2 {
+        return false;
+    }
     let mut cur = o.proto.borrow().clone();
     while let Some(c) = cur {
-        if c.error_proto.get() {
+        if c.error_proto.get() != 0 {
             return true;
         }
         cur = c.proto.borrow().clone();
