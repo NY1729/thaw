@@ -5,9 +5,9 @@
 fn class_alias_wrappers_are_released_and_keep_identity_while_held() {
     // 20000 aliased instances must not accumulate (wrapper, callbacks and native pin are released
     // once nothing references the alias); while an alias is held, re-aliasing returns the same object.
-    // INTERIM PIN: a wrapper with extras (`held.tag`) is kept in a strong set in dynamic_prelude.js
-    // (thawExtrasPinned) because its JS shadow target is the only store of `tag`. The `extra kept ...`
-    // line after 20000 churned aliases fails if that pin is removed before extras have native storage.
+    // The extra of a wrapper (`held.tag`) lives in a record the host keeps per native object (host.rs
+    // NATIVE_EXTRAS), so the wrapper itself is collectable; the `extra kept ...` line after 20000 churned aliases
+    // fails if the extras are lost with the wrapper.
     let source = r#"
 class Dog { name: string = 'd'; legs: number = 4; }
 class Puppy extends Dog { age: number = 1; }

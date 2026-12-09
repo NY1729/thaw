@@ -3867,6 +3867,7 @@ fn default_realm_prelude_check(it: &mut Interp) -> Result<(), HostError> {
         .lookup(&it.global.clone(), "__thaw_json_host_enumerate")
         .is_none()
     {
+        install_extras_pin(it);
         it.run_sloppy(include_str!("dynamic_prelude.js"))
             .map_err(|c| classify(it, c))?;
     }
@@ -4759,6 +4760,72 @@ thread_local! {
         RefCell::new(HashMap::new());
     /// Registry size at which dead weak wrappers are next purged (amortized).
     static NATIVE_PURGE_AT: Cell<usize> = const { Cell::new(1024) };
+    /// Native pointer -> `(package, record)`: the extras a class instance gained through an `any` alias, kept by the
+    /// record (`{ target, positions, .. }`, see `__thaw_adopt_extras`) of the wrapper that holds them. The table holds
+    /// the record strongly but the allocation only weakly (no `ArenaRoot`): it lasts exactly as long as the native
+    /// object, is rebuilt onto a new wrapper when the old one died, and is pruned after the reset that reclaims it.
+    static NATIVE_EXTRAS: RefCell<HashMap<usize, (usize, Value)>> = RefCell::new(HashMap::new());
+    /// Records of reclaimed objects, released outside the arena reset (a reset hook may not run engine code).
+    static EXTRAS_DROPPED: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Metadata reset hook: forgets the extras of every native object the reset reclaimed.
+fn extras_reset_hook(tracing: bool) {
+    let _ = NATIVE_EXTRAS.try_with(|extras| {
+        let Ok(mut extras) = extras.try_borrow_mut() else {
+            return;
+        };
+        let dead: Vec<usize> = extras
+            .keys()
+            .copied()
+            .filter(|&pointer| !tracing || thaw_arena::was_reclaimed(pointer))
+            .collect();
+        for pointer in dead {
+            if let Some((_, record)) = extras.remove(&pointer) {
+                let _ = EXTRAS_DROPPED.try_with(|q| q.borrow_mut().push(record));
+            }
+        }
+    });
+}
+
+/// Releases the records `extras_reset_hook` queued.
+fn drain_dropped_extras() {
+    let dropped = EXTRAS_DROPPED.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    drop(dropped);
+}
+
+/// Declares the host-internal global `__thaw_extras_pin(wrapper, record)` (once per realm): the extras of the native
+/// object `wrapper` is the canonical wrapper of now live in `record` until that object is reclaimed.
+fn install_extras_pin(it: &mut Interp) {
+    const NAME: &str = "__thaw_extras_pin";
+    if it.lookup(&it.global.clone(), NAME).is_some() {
+        return;
+    }
+    let pin = it.native(|it, _, args| {
+        let (Value::Object(wrapper), record) = (crate::arg(args, 0), crate::arg(args, 1)) else {
+            return Ok(Value::Undefined);
+        };
+        let Some((pointer, _)) = live_native_owners(&wrapper).into_iter().next() else {
+            return Ok(Value::Undefined);
+        };
+        let owner = NATIVE_OBJECTS.with(|m| {
+            let m = m.borrow();
+            NATIVE_LAYOUTS.with(|l| {
+                l.borrow()
+                    .get(&pointer)?
+                    .iter()
+                    .find_map(|layout| m.get(&(pointer, layout.clone())).map(|e| e.0))
+            })
+        });
+        if let Some(owner) = owner {
+            thaw_arena::register_metadata_reset_hook(extras_reset_hook);
+            drain_dropped_extras();
+            NATIVE_EXTRAS.with(|e| e.borrow_mut().insert(pointer, (owner, record)));
+        }
+        let _ = it;
+        Ok(Value::Undefined)
+    });
+    it.global.declare(NAME, pin, false);
 }
 
 /// The prefix of a class identity name (the chain of class names follows it).
@@ -4894,7 +4961,8 @@ pub extern "C" fn thaw_tjs_intern_native_object(
         }
         let (owner, candidate) =
             slot(candidate_handle).ok_or_else(|| stale_handle(candidate_handle))?;
-        Ok(NATIVE_OBJECTS.with(|m| {
+        let mut adopted = false;
+        let handle = NATIVE_OBJECTS.with(|m| {
             let mut m = m.borrow_mut();
             if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
                 eprintln!("[tjs] intern_native_object ptr={pointer:?} layout={layout:?}");
@@ -4924,14 +4992,44 @@ pub extern "C" fn thaw_tjs_intern_native_object(
                 // SAFETY: the compiler passes a live arena allocation; the root pins it.
                 let root = thaw_arena::ArenaRoot::new(pointer as usize);
                 m.insert(key.clone(), (owner, WrapperRef::new(&candidate), root));
+                adopted = true;
             }
             let entry = &m[&key];
-            let value = entry.1.get().unwrap_or(candidate);
+            let value = entry.1.get().unwrap_or(candidate.clone());
             store_handle(entry.0, value)
-        }))
+        });
+        // A new wrapper of an object that already gained extras takes them over from the record of the old wrapper.
+        if adopted {
+            adopt_native_extras(pointer as usize, &candidate);
+        }
+        Ok(handle)
     })());
     thaw_tjs_release_handle(candidate_handle as i64);
     result
+}
+
+/// Moves the extras recorded for the native object at `pointer` onto its new canonical wrapper `candidate`.
+fn adopt_native_extras(pointer: usize, candidate: &Value) {
+    drain_dropped_extras();
+    let Some((owner, old)) = NATIVE_EXTRAS.with(|e| e.borrow().get(&pointer).cloned()) else {
+        return;
+    };
+    let record = with_package(owner, |p| {
+        let it = &mut p.interp;
+        default_realm_prelude_check(it)?;
+        let helper = it
+            .lookup(&it.global.clone(), "__thaw_adopt_extras")
+            .unwrap_or(Value::Undefined);
+        it.call(
+            &helper,
+            &Value::Undefined,
+            &[candidate.clone(), old.clone()],
+        )
+        .map_err(|c| classify(it, c))
+    });
+    if let Ok(record @ Value::Object(_)) = record {
+        NATIVE_EXTRAS.with(|e| e.borrow_mut().insert(pointer, (owner, record)));
+    }
 }
 
 /// Host query 21: the native owner pointer (lowercase hex) of an interned native wrapper, under any
@@ -5000,23 +5098,14 @@ pub extern "C" fn thaw_tjs_native_object_pointer(
 
 /// The own enumerable keys a class-instance `any` alias gained beyond the class's declared fields, as JSON text
 /// (`{"k":v,..}` in own-key order), for the native object at `pointer`. Null when the object has no alias wrapper
-/// or no extras. The extras live on the canonical wrapper in `NATIVE_OBJECTS`, which also pins the allocation, so
-/// they last exactly as long as the native object. The caller destroys the text (`thaw_cstring_destroy`).
+/// or no extras. The extras live in the record in `NATIVE_EXTRAS`, which lasts exactly as long as the native object. The caller destroys the text (`thaw_cstring_destroy`).
 #[no_mangle]
 pub extern "C" fn thaw_tjs_native_extras_json(pointer: *const c_void) -> *mut c_char {
     if pointer.is_null() {
         return ptr::null_mut();
     }
     let pointer = pointer as usize;
-    let wrapper = NATIVE_OBJECTS.with(|m| {
-        let m = m.borrow();
-        NATIVE_LAYOUTS.with(|l| {
-            l.borrow().get(&pointer)?.iter().find_map(|layout| {
-                m.get(&(pointer, layout.clone()))
-                    .and_then(|(owner, value, _)| Some((*owner, value.get()?)))
-            })
-        })
-    });
+    let wrapper = NATIVE_EXTRAS.with(|e| e.borrow().get(&pointer).cloned());
     let Some((owner, value)) = wrapper else {
         return ptr::null_mut();
     };
@@ -8426,6 +8515,7 @@ struct HostTls {
     live_by_object: HashMap<usize, Vec<u64>>,
     native_objects: HashMap<(usize, String), NativeWrapper>,
     native_owners: HashMap<usize, Vec<(usize, String)>>,
+    native_extras: HashMap<usize, (usize, Value)>,
     last_frame: Option<(String, String)>,
     watches: Vec<Watch>,
     heap: crate::heap_limit::State,
@@ -8462,6 +8552,7 @@ pub(crate) fn park_host_tls(key: usize) {
         live_by_object: LIVE_BY_OBJECT.with(|c| std::mem::take(&mut *c.borrow_mut())),
         native_objects: NATIVE_OBJECTS.with(|c| std::mem::take(&mut *c.borrow_mut())),
         native_owners: NATIVE_OWNERS.with(|c| std::mem::take(&mut *c.borrow_mut())),
+        native_extras: NATIVE_EXTRAS.with(|c| std::mem::take(&mut *c.borrow_mut())),
         last_frame: LAST_FRAME.with(|c| std::mem::take(&mut *c.borrow_mut())),
         watches: WATCHES.with(|c| std::mem::take(&mut *c.borrow_mut())),
         heap: crate::heap_limit::take(),
@@ -8502,6 +8593,7 @@ pub(crate) fn adopt_host_tls(key: usize) {
         live_by_object,
         native_objects,
         native_owners,
+        native_extras,
         last_frame,
         watches,
         heap,
@@ -8530,6 +8622,7 @@ pub(crate) fn adopt_host_tls(key: usize) {
     drop(LIVE_BY_OBJECT.with(|c| c.replace(live_by_object)));
     drop(NATIVE_OBJECTS.with(|c| c.replace(native_objects)));
     drop(NATIVE_OWNERS.with(|c| c.replace(native_owners)));
+    drop(NATIVE_EXTRAS.with(|c| c.replace(native_extras)));
     drop(LAST_FRAME.with(|c| c.replace(last_frame)));
     drop(WATCHES.with(|c| c.replace(watches)));
 }
