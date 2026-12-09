@@ -125,6 +125,114 @@ fn ka_contract_collection_replacer_keeps_custom_properties() {
     );
 }
 
+/// A second alias of a native array is a canonical-wrapper lookup hit. The hit's lease moves to the caller
+/// (`jsvalue_expr_is_fresh`): a wrong mark here is a use-after-free or double release under the engine's
+/// GC stress, or a leak that the bounded variant sees.
+///
+/// A native array or collection reaches JS as a live view when it is a timer argument; passing the same
+/// native value to two timers makes the second view a lookup hit (the array views also arise as class
+/// fields read through an `any` alias, the collection views only here).
+fn alias_twice_program(make: &str, read: &str, iterations: u32, measure: bool) -> String {
+    let (before, after) = if measure {
+        (
+            "const before = process.resourceUsage().maxRSS;",
+            "console.log(\"grown under 100MB\", process.resourceUsage().maxRSS - before < 100 * 1024);",
+        )
+    } else {
+        ("", "")
+    };
+    format!(
+        r#"async function main(): Promise<void> {{
+  let total = 0;
+  {before}
+  for (let i = 0; i < {iterations}; i++) {{
+    {make}
+    let first: any = undefined;
+    setTimeout((x: any) => {{ first = x; }}, 0, native);
+    await new Promise<void>((resolve) => setTimeout((x: any) => {{
+      if (first === x) total += {read}; else total += 1000000;
+      resolve();
+    }}, 0, native));
+  }}
+  console.log("total", total);
+  {after}
+}}
+"#
+    )
+}
+
+#[test]
+fn array_view_aliased_twice_survives_gc_stress() {
+    let source = alias_twice_program(
+        "const native: number[] = [i, i + 1, i + 2];",
+        "x.length + x[1] - i",
+        1500,
+        false,
+    );
+    assert_eq!(
+        compile_and_run_with_env(&source, "array_view_alias_twice_stress", &[("THAW_JS_GC_STRESS", "1")]),
+        "total 6000\n"
+    );
+}
+
+#[test]
+fn collection_view_aliased_twice_survives_gc_stress() {
+    let source = alias_twice_program(
+        "const native = new Map<string, number>(); native.set('k', i);",
+        "x.size + x.get('k') - i",
+        1500,
+        false,
+    );
+    assert_eq!(
+        compile_and_run_with_env(&source, "collection_view_alias_twice_stress", &[("THAW_JS_GC_STRESS", "1")]),
+        "total 1500\n"
+    );
+}
+
+/// An array field of a class instance read twice through an `any` alias: the second read is a lookup hit of
+/// the array view. Bounded growth of the process peak catches a leaked lease (the view, its callbacks);
+/// the stress variant catches a double release. (The timer-argument route above has its own per-timer
+/// growth of about 16KB, so it cannot carry a growth bound.)
+fn field_array_alias_twice_program(iterations: u32) -> String {
+    format!(
+        r#"class Box {{ items: number[]; constructor(i: number) {{ this.items = [i, i + 1, i + 2]; }} }}
+function main(): void {{
+  let total = 0;
+  const before = process.resourceUsage().maxRSS;
+  for (let i = 0; i < {iterations}; i++) {{
+    const a: any = new Box(i);
+    const x: any = a.items;
+    const y: any = a.items;
+    if (x !== y) total += 1000000;
+    total += x.length + y[1] - i;
+  }}
+  console.log("total", total);
+  console.log("grown under 100MB", process.resourceUsage().maxRSS - before < 100 * 1024);
+}}
+"#
+    )
+}
+
+#[test]
+fn array_field_view_aliased_twice_stays_bounded() {
+    assert_eq!(
+        compile_and_run(&field_array_alias_twice_program(30000), "array_field_view_alias_twice_bounded"),
+        "total 120000\ngrown under 100MB true\n"
+    );
+}
+
+#[test]
+fn array_field_view_aliased_twice_survives_gc_stress() {
+    assert_eq!(
+        compile_and_run_with_env(
+            &field_array_alias_twice_program(1500),
+            "array_field_view_alias_twice_stress",
+            &[("THAW_JS_GC_STRESS", "1")]
+        ),
+        "total 6000\ngrown under 100MB true\n"
+    );
+}
+
 #[test]
 fn native_collection_views_iterate_live_across_mutations() {
     assert_eq!(compile_and_run(r##"async function main(): Promise<void> {

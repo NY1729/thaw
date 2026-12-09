@@ -11247,6 +11247,69 @@ fn release_all_handles_drops_every_live_handle_and_reports_the_count() {
     assert_eq!(crate::host::thaw_tjs_release_all_handles(), 0);
 }
 
+/// A slot whose 20-bit generation is exhausted is retired, not wrapped: after more than 2^20 reuses of one
+/// slot, the very first (long dead) id of that slot must not come back to life under a new occupant.
+#[test]
+fn handle_slot_generation_exhaustion_retires_the_slot() {
+    use crate::host::{
+        handle_is_live, store_handle, thaw_tjs_release_handle, thaw_tjs_retain_handle,
+    };
+    let first = store_handle(0, Value::Number(0.0));
+    thaw_tjs_release_handle(first);
+    let before = crate::host::HANDLES.with(|h| h.borrow().len());
+    let mut live = 0;
+    for i in 0..1_200_000u32 {
+        live = store_handle(0, Value::Number(i as f64));
+        assert!(
+            !handle_is_live(first),
+            "the stale id came back at iteration {i}"
+        );
+        thaw_tjs_release_handle(live);
+    }
+    assert_eq!(thaw_tjs_retain_handle(first), 0);
+    assert_eq!(thaw_tjs_retain_handle(live), 0);
+    let after = crate::host::HANDLES.with(|h| h.borrow().len());
+    assert!(
+        after <= before + 2,
+        "{before} -> {after}: the retired slot is replaced by one new slot"
+    );
+}
+
+/// Released handle slots are reused (the tables stay small under churn) and a released id stays dead
+/// after its slot is handed to a new value: it cannot be retained, released again, or read as the new value.
+#[test]
+fn released_handle_slots_are_reused_and_old_ids_stay_dead() {
+    use crate::host::{
+        handle_is_live, slot, store_handle, thaw_tjs_release_handle, thaw_tjs_retain_handle,
+    };
+    let first = store_handle(0, Value::Number(1.0));
+    assert_eq!(thaw_tjs_release_handle(first), 1);
+    let second = store_handle(0, Value::Number(2.0));
+    assert_ne!(first, second, "the reused slot has a new generation");
+    assert_eq!(
+        (first & 0xffff_ffff),
+        (second & 0xffff_ffff),
+        "the slot was reused"
+    );
+    assert!(!handle_is_live(first) && handle_is_live(second));
+    assert_eq!(thaw_tjs_retain_handle(first), 0);
+    assert_eq!(thaw_tjs_release_handle(first), 0);
+    assert!(
+        handle_is_live(second),
+        "the stale release did not touch the new occupant"
+    );
+    assert!(matches!(slot(first as u64), Some((_, Value::Undefined))));
+    assert!(matches!(slot(second as u64), Some((_, Value::Number(n))) if n == 2.0));
+    thaw_tjs_release_handle(second);
+    let before = crate::host::HANDLES.with(|h| h.borrow().len());
+    for i in 0..100_000 {
+        let id = store_handle(0, Value::Number(i as f64));
+        thaw_tjs_release_handle(id);
+    }
+    let after = crate::host::HANDLES.with(|h| h.borrow().len());
+    assert!(after <= before + 1, "{before} -> {after}");
+}
+
 // Native uncaught/unhandled reports reach the `process` listeners registered in this realm.
 #[test]
 fn native_reports_emit_to_registered_process_listeners() {
