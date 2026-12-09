@@ -6292,14 +6292,31 @@ impl Interp {
         let Some(proto) = self.function_prototype() else {
             return;
         };
-        // one getter and one setter for both properties, as V8 shares %ThrowTypeError%
-        let get = self.native(|it, this, args_unused| {
-            let _ = args_unused;
-            if sloppy_ordinary_fn(this) {
-                // `caller`: the sloppy function whose frame sits right below the innermost active call of `this`
+        // one getter and one setter for both properties: the realm's %ThrowTypeError% (a sloppy function's own
+        // `arguments`/`caller` shadow them, so only the other receivers ever get here)
+        let get = self.throw_type_error_fn();
+        let set = get.clone();
+        for name in ["arguments", "caller"] {
+            define_accessor(&proto, name, Some(get.clone()), Some(set.clone()), false);
+        }
+    }
+
+    /// The realm's %ThrowTypeError%: frozen, `length` 0 then `name` "", both non-configurable; created on first use.
+    pub(crate) fn throw_type_error_fn(&mut self) -> Value {
+        if self.rt.args_thrower.is_none() {
+            // V8 gives a sloppy ordinary function its own legacy props: as a receiver it reads the calling sloppy
+            // function (the getter, no arguments) or ignores the write (the setter); everything else throws
+            let t = self.native(|it, this, args| {
                 let Value::Object(me) = this else {
-                    return Ok(Value::Null);
+                    return it.throw_error("TypeError", LEGACY_CALLER_MSG);
                 };
+                if !sloppy_ordinary_obj(me) {
+                    return it.throw_error("TypeError", LEGACY_CALLER_MSG);
+                }
+                if !args.is_empty() {
+                    return Ok(Value::Undefined);
+                }
+                // `caller`: the sloppy function whose frame sits right below the innermost active call of `this`
                 let frames = &it.call_frames;
                 let caller = frames
                     .iter()
@@ -6308,20 +6325,17 @@ impl Interp {
                     .and_then(|i| frames[i].2.clone())
                     .filter(sloppy_ordinary_obj);
                 Ok(caller.map_or(Value::Null, Value::Object))
-            } else {
-                it.throw_error("TypeError", LEGACY_CALLER_MSG)
-            }
-        });
-        let set = self.native(|it, this, _| {
-            if sloppy_ordinary_fn(this) {
-                Ok(Value::Undefined)
-            } else {
-                it.throw_error("TypeError", LEGACY_CALLER_MSG)
-            }
-        });
-        for name in ["arguments", "caller"] {
-            define_accessor(&proto, name, Some(get.clone()), Some(set.clone()), false);
+            });
+            self.rt.args_thrower = Some(t);
         }
+        let t = self.rt.args_thrower.clone().expect("set above");
+        if let Value::Object(f) = &t {
+            // `length` 0 then `name` "", both non-configurable; (re)applied after the builtin table has shaped natives
+            put_with(f, "length", Value::Number(0.0), false, false, false);
+            put_with(f, "name", Value::str(""), false, false, false);
+            f.ext.set(1);
+        }
+        t
     }
 
     /// True when `f` is the intrinsic `Function.prototype[Symbol.hasInstance]` (the native `instanceof` path
@@ -6333,12 +6347,7 @@ impl Interp {
 
 const LEGACY_CALLER_MSG: &str = "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them";
 
-/// True for a sloppy ordinary function: not strict, not an arrow, class, method, generator or async function.
-fn sloppy_ordinary_fn(v: &Value) -> bool {
-    matches!(v, Value::Object(o) if sloppy_ordinary_obj(o))
-}
-
-/// `sloppy_ordinary_fn` for an object: the only closures that V8 gives own `arguments`/`caller`.
+/// True for a sloppy ordinary function (not strict, arrow, class, method, generator or async): the only closures that V8 gives own `arguments`/`caller`.
 pub(crate) fn sloppy_ordinary_obj(o: &Obj) -> bool {
     matches!(
         &*o.kind.borrow(),

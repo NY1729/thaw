@@ -2491,6 +2491,7 @@ impl Interp {
         web_console::install(&mut it);
         crate::mem_trace::mem_trace_report("console");
         it.apply_builtin_table();
+        it.throw_type_error_fn();
         crate::mem_trace::mem_trace_report("builtin-table");
         it.mark_methods_non_constructors();
         // Array.prototype methods are generic: a wrapper object (`new Boolean(true)` with `length`) is their receiver itself
@@ -2694,19 +2695,7 @@ impl Interp {
             put_with(&o, &key, values, true, false, true);
         }
         if strict {
-            if self.rt.args_thrower.is_none() {
-                let t = self.native(|it, _, _| {
-                    it.throw_error("TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
-                });
-                // %ThrowTypeError%: frozen, `length` 0 then `name` "", both non-configurable
-                if let Value::Object(f) = &t {
-                    put_with(f, "length", Value::Number(0.0), false, false, false);
-                    put_with(f, "name", Value::str(""), false, false, false);
-                    f.ext.set(1);
-                }
-                self.rt.args_thrower = Some(t);
-            }
-            let t = self.rt.args_thrower.clone();
+            let t = Some(self.throw_type_error_fn());
             let mut props = o.raw_props.borrow_mut();
             push_prop(
                 &o,
@@ -10311,3 +10300,5 @@ mod host_symbol_tests {
         assert!(!host_symbol(c"malloc").is_null());
     }
 }
+#[cfg(test)]
+mod throw_type_error_tests;
