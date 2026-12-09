@@ -1,0 +1,963 @@
+// Lambda lifting of classes declared inside a function that capture locals of that function.
+//
+// `function f(label: string) { class Made { tag(): string { return label; } } return new Made(); }` becomes a
+// module-level class `Made__thaw_local1` that receives the captured values (and a per-evaluation token) as hidden
+// leading constructor arguments, keeps them in hidden private fields, and is constructed with them at every
+// `new Made(...)`. Each evaluation of the declaration takes a fresh token, so `x instanceof Made` between two
+// evaluations (a class declared in a loop, a function called twice) is false as in JavaScript.
+//
+// Only captures that are never reassigned (a for-loop header update excepted) are lifted by value; anything else
+// (reassigned captures, captured functions or classes, statics that read captures, nested `function` bodies that
+// read captures) keeps the explicit "captures a local" diagnostic. See `class_capture_report`.
+//
+// This file is `include!`d into `lower.rs` after `local_classes.rs`.
+
+const CAPTURE_FIELD_PREFIX: &str = "__thaw_cap_";
+
+fn capture_snippet_module(text: &str) -> Module {
+    thaw_parser::parse_typescript(text).expect("compiler-generated class lifting snippet parses")
+}
+
+fn capture_snippet_stmt(text: &str) -> Stmt {
+    match capture_snippet_module(text).body.remove(0) {
+        ModuleItem::Stmt(statement) => statement,
+        ModuleItem::ModuleDecl(_) => unreachable!("snippet is a statement"),
+    }
+}
+
+fn capture_snippet_expr(text: &str) -> Expr {
+    match capture_snippet_stmt(&format!("({text});")) {
+        Stmt::Expr(statement) => match *statement.expr {
+            Expr::Paren(paren) => *paren.expr,
+            other => other,
+        },
+        _ => unreachable!("snippet is an expression"),
+    }
+}
+
+fn capture_snippet_member(text: &str) -> ClassMember {
+    match capture_snippet_stmt(&format!("class __ThawSnippet {{ {text} }}")) {
+        Stmt::Decl(Decl::Class(mut declaration)) => declaration.class.body.remove(0),
+        _ => unreachable!("snippet is a class member"),
+    }
+}
+
+fn capture_private_name(name: &str) -> String {
+    format!("{CAPTURE_FIELD_PREFIX}{name}")
+}
+
+#[derive(Clone, Default)]
+struct CaptureBinding {
+    type_ann: Option<Box<swc_ecma_ast::TsTypeAnn>>,
+}
+
+/// The bindings of one function scope and the names assigned anywhere inside it (closures included).
+#[derive(Default)]
+struct CaptureScope {
+    vars: HashMap<String, CaptureBinding>,
+    callables: HashSet<String>,
+    assigned: HashSet<String>,
+    declared: HashSet<String>,
+}
+
+#[derive(Default)]
+struct CaptureBindings {
+    vars: HashMap<String, CaptureBinding>,
+    callables: HashSet<String>,
+    /// Variables declared by a plain `let x = ...` / `var x` / `const x` declarator (not parameters).
+    declared: HashSet<String>,
+}
+
+impl Visit for CaptureBindings {
+    fn visit_var_declarator(&mut self, declarator: &swc_ecma_ast::VarDeclarator) {
+        if let Pat::Ident(binding) = &declarator.name {
+            self.declared.insert(binding.id.sym.to_string());
+            self.vars.insert(
+                binding.id.sym.to_string(),
+                CaptureBinding { type_ann: binding.type_ann.clone() },
+            );
+        }
+        declarator.visit_children_with(self);
+    }
+    fn visit_param(&mut self, parameter: &swc_ecma_ast::Param) {
+        if let Pat::Ident(binding) = &parameter.pat {
+            self.vars.insert(
+                binding.id.sym.to_string(),
+                CaptureBinding { type_ann: binding.type_ann.clone() },
+            );
+        }
+        parameter.visit_children_with(self);
+    }
+    fn visit_binding_ident(&mut self, binding: &swc_ecma_ast::BindingIdent) {
+        self.vars.entry(binding.id.sym.to_string()).or_insert_with(|| CaptureBinding { type_ann: binding.type_ann.clone() });
+    }
+    fn visit_fn_decl(&mut self, declaration: &FnDecl) {
+        self.callables.insert(declaration.ident.sym.to_string());
+    }
+    fn visit_class_decl(&mut self, declaration: &ClassDecl) {
+        self.callables.insert(declaration.ident.sym.to_string());
+    }
+    fn visit_simple_assign_target(&mut self, target: &SimpleAssignTarget) {
+        if !matches!(target, SimpleAssignTarget::Ident(_)) {
+            target.visit_children_with(self);
+        }
+    }
+    fn visit_function(&mut self, _: &swc_ecma_ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &swc_ecma_ast::ArrowExpr) {}
+    fn visit_class(&mut self, _: &swc_ecma_ast::Class) {}
+}
+
+#[derive(Default)]
+struct CaptureAssigned {
+    names: HashSet<String>,
+    /// Loop-header variables whose `update` expression (`i++`) is not a reassignment of the per-iteration binding.
+    header_names: Vec<HashSet<String>>,
+    in_update: bool,
+}
+
+impl CaptureAssigned {
+    fn note(&mut self, name: &str) {
+        if self.in_update && self.header_names.last().is_some_and(|names| names.contains(name)) {
+            return;
+        }
+        self.names.insert(name.to_string());
+    }
+}
+
+impl Visit for CaptureAssigned {
+    fn visit_assign_expr(&mut self, assignment: &swc_ecma_ast::AssignExpr) {
+        match &assignment.left {
+            // `x = ...` reassigns `x`; `x.f = ...` / `x[i] = ...` only mutates the object it holds
+            AssignTarget::Simple(SimpleAssignTarget::Ident(binding)) => self.note(binding.id.sym.as_ref()),
+            AssignTarget::Simple(_) => {}
+            AssignTarget::Pat(pattern) => {
+                let mut bindings = BoundAndMentioned::default();
+                pattern.visit_with(&mut bindings);
+                for name in bindings.mentioned.iter().chain(bindings.bound.iter()) {
+                    self.note(name);
+                }
+            }
+        }
+        assignment.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, update: &swc_ecma_ast::UpdateExpr) {
+        if let Expr::Ident(ident) = update.arg.as_ref() {
+            self.note(ident.sym.as_ref());
+        }
+        update.visit_children_with(self);
+    }
+    fn visit_for_stmt(&mut self, statement: &swc_ecma_ast::ForStmt) {
+        let mut declared = ScopeBindings::default();
+        if let Some(swc_ecma_ast::VarDeclOrExpr::VarDecl(declaration)) = &statement.init {
+            declaration.visit_with(&mut declared);
+        }
+        statement.init.visit_with(self);
+        statement.test.visit_with(self);
+        self.header_names.push(declared.0);
+        self.in_update = true;
+        statement.update.visit_with(self);
+        self.in_update = false;
+        self.header_names.pop();
+        statement.body.visit_with(self);
+    }
+}
+
+fn capture_scope(parameters: &[&Pat], body: Option<&swc_ecma_ast::FunctionBody>) -> CaptureScope {
+    let mut bindings = CaptureBindings::default();
+    for pattern in parameters {
+        if let Pat::Ident(binding) = pattern {
+            bindings.vars.insert(binding.id.sym.to_string(), CaptureBinding { type_ann: binding.type_ann.clone() });
+        } else {
+            pattern.visit_with(&mut bindings);
+        }
+    }
+    if let Some(body) = body {
+        body.visit_with(&mut bindings);
+    }
+    let mut assigned = CaptureAssigned::default();
+    if let Some(body) = body {
+        body.visit_with(&mut assigned);
+    }
+    CaptureScope { vars: bindings.vars, callables: bindings.callables, assigned: assigned.names, declared: bindings.declared }
+}
+
+/// Names of the enclosing function's reassigned `let` variables that a class declared anywhere inside it reads:
+/// those are shared mutable state between the function and the class instances, so they are boxed in a cell.
+fn boxable_captures(scope: &CaptureScope, body: &swc_ecma_ast::FunctionBody) -> Vec<String> {
+    #[derive(Default)]
+    struct ClassMentions(HashSet<String>);
+    impl Visit for ClassMentions {
+        fn visit_class(&mut self, class: &swc_ecma_ast::Class) {
+            let mut usage = BoundAndMentioned::default();
+            class.visit_with(&mut usage);
+            self.0.extend(usage.mentioned.into_iter().filter(|name| !usage.bound.contains(name)));
+        }
+    }
+    let mut mentions = ClassMentions::default();
+    body.visit_with(&mut mentions);
+    let mut names = scope
+        .assigned
+        .iter()
+        .filter(|name| scope.declared.contains(*name) && mentions.0.contains(*name) && !scope.callables.contains(*name))
+        .cloned()
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+/// The element type of a cell for `declaration`: a simple annotation, else the literal initialiser's type, else `any`.
+fn cell_element_type(
+    binding: &CaptureBinding,
+    init: Option<&Expr>,
+    types: &HashMap<String, CaptureBinding>,
+) -> &'static str {
+    let keyword_type = |annotation: &swc_ecma_ast::TsTypeAnn| match annotation.type_ann.as_ref() {
+        swc_ecma_ast::TsType::TsKeywordType(keyword) => match keyword.kind {
+            TsKeywordTypeKind::TsNumberKeyword => "number",
+            TsKeywordTypeKind::TsStringKeyword => "string",
+            TsKeywordTypeKind::TsBooleanKeyword => "boolean",
+            _ => "any",
+        },
+        _ => "any",
+    };
+    if let Some(annotation) = &binding.type_ann {
+        return keyword_type(annotation);
+    }
+    match init {
+        Some(Expr::Lit(Lit::Num(_))) => "number",
+        Some(Expr::Lit(Lit::Str(_))) => "string",
+        Some(Expr::Lit(Lit::Bool(_))) => "boolean",
+        // `let count = start;` takes the declared type of the variable it copies
+        Some(Expr::Ident(source)) => types
+            .get(source.sym.as_ref())
+            .and_then(|binding| binding.type_ann.as_deref())
+            .map_or("any", keyword_type),
+        _ => "any",
+    }
+}
+
+/// Moves reassigned captured variables into `__ThawCell` objects: the declaration allocates the cell, every read
+/// is `name.v` and every write is `name.v = ...`.
+struct CaptureBoxRewriter<'a> {
+    names: &'a HashSet<String>,
+    types: &'a HashMap<String, CaptureBinding>,
+    /// The cell element types that were allocated.
+    used: Vec<&'static str>,
+}
+
+impl CaptureBoxRewriter<'_> {
+    fn cell_access(name: &str) -> Expr {
+        capture_snippet_expr(&format!("{name}.v"))
+    }
+}
+
+impl VisitMut for CaptureBoxRewriter<'_> {
+    fn visit_mut_var_declarator(&mut self, declarator: &mut swc_ecma_ast::VarDeclarator) {
+        // the element type is read from the declaration as written, before its initialiser is rewritten
+        let element = match &declarator.name {
+            Pat::Ident(binding) if self.names.contains(binding.id.sym.as_ref()) => Some(cell_element_type(
+                &CaptureBinding { type_ann: binding.type_ann.clone() },
+                declarator.init.as_deref(),
+                self.types,
+            )),
+            _ => None,
+        };
+        declarator.init.visit_mut_with(self);
+        let (Pat::Ident(binding), Some(element)) = (&mut declarator.name, element) else { return };
+        self.used.push(element);
+        let init = match declarator.init.take() {
+            Some(expression) => expression,
+            None => Box::new(capture_snippet_expr("undefined")),
+        };
+        let mut cell = capture_snippet_expr(&format!("new __ThawCell_{element}(0)"));
+        if let Expr::New(new) = &mut cell {
+            new.args = Some(vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: init }]);
+        }
+        declarator.init = Some(Box::new(cell));
+        let annotation = capture_snippet_stmt(&format!("let __thaw_cell: __ThawCell_{element};"));
+        if let Stmt::Decl(Decl::Var(mut declaration)) = annotation {
+            if let Pat::Ident(snippet) = &mut declaration.decls[0].name {
+                binding.type_ann = snippet.type_ann.take();
+            }
+        }
+    }
+
+    fn visit_mut_expr(&mut self, expression: &mut Expr) {
+        if let Expr::Ident(ident) = expression {
+            if self.names.contains(ident.sym.as_ref()) {
+                *expression = Self::cell_access(ident.sym.as_ref());
+            }
+            return;
+        }
+        expression.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_assign_expr(&mut self, assignment: &mut swc_ecma_ast::AssignExpr) {
+        assignment.right.visit_mut_with(self);
+        match &mut assignment.left {
+            AssignTarget::Simple(SimpleAssignTarget::Ident(binding)) => {
+                if self.names.contains(binding.id.sym.as_ref()) {
+                    if let Expr::Member(member) = Self::cell_access(binding.id.sym.as_ref()) {
+                        assignment.left = AssignTarget::Simple(SimpleAssignTarget::Member(member));
+                    }
+                }
+            }
+            other => other.visit_mut_with(self),
+        }
+    }
+
+    fn visit_mut_prop(&mut self, property: &mut Prop) {
+        if let Prop::Shorthand(ident) = property {
+            if self.names.contains(ident.sym.as_ref()) {
+                let key = PropName::Ident(IdentName::new(ident.sym.clone(), ident.span));
+                *property = Prop::KeyValue(KeyValueProp { key, value: Box::new(Self::cell_access(ident.sym.as_ref())) });
+                return;
+            }
+        }
+        property.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_function(&mut self, function: &mut swc_ecma_ast::Function) {
+        // a nested function that declares the same name has its own variable
+        let mut bindings = ScopeBindings::default();
+        for parameter in &function.params {
+            parameter.visit_with(&mut bindings);
+        }
+        if let Some(body) = &function.body {
+            body.visit_with(&mut bindings);
+        }
+        if bindings.0.iter().any(|name| self.names.contains(name)) {
+            return;
+        }
+        function.visit_mut_children_with(self);
+    }
+}
+
+/// Rewrites every use of a lifted class in its enclosing statements.
+struct CaptureUseRewriter<'a> {
+    old: &'a str,
+    new: &'a str,
+    /// Hidden leading constructor arguments, in constructor order (captured locals, then tokens).
+    arguments: &'a [String],
+    token: &'a str,
+    token_method: &'a str,
+}
+
+impl VisitMut for CaptureUseRewriter<'_> {
+    fn visit_mut_expr(&mut self, expression: &mut Expr) {
+        match expression {
+            Expr::New(new) if matches!(new.callee.as_ref(), Expr::Ident(callee) if callee.sym == *self.old) => {
+                new.args.get_or_insert_with(Vec::new).visit_mut_with(self);
+                let mut arguments = self
+                    .arguments
+                    .iter()
+                    .map(|name| swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(capture_snippet_expr(name)) })
+                    .collect::<Vec<_>>();
+                arguments.append(new.args.as_mut().expect("arguments present"));
+                new.args = Some(arguments);
+                *new.callee = capture_snippet_expr(self.new);
+            }
+            Expr::Bin(binary)
+                if binary.op == BinaryOp::InstanceOf
+                    && matches!(binary.right.as_ref(), Expr::Ident(class) if class.sym == *self.old) =>
+            {
+                binary.left.visit_mut_with(self);
+                let left = std::mem::replace(binary.left.as_mut(), Expr::Invalid(swc_ecma_ast::Invalid { span: swc_common::DUMMY_SP }));
+                *expression = match &left {
+                    // a plain identifier has no side effects to repeat: `x instanceof C && x.token() === tok`
+                    Expr::Ident(ident) => {
+                        let text = ident.sym.to_string();
+                        Expr::Paren(swc_ecma_ast::ParenExpr {
+                            span: swc_common::DUMMY_SP,
+                            expr: Box::new(capture_snippet_expr(&format!(
+                                "{text} instanceof {} && {text}.{}() === {}",
+                                self.new, self.token_method, self.token
+                            ))),
+                        })
+                    }
+                    _ => Expr::Call(swc_ecma_ast::CallExpr {
+                        span: swc_common::DUMMY_SP,
+                        ctxt: Default::default(),
+                        callee: Callee::Expr(Box::new(capture_snippet_expr(&format!(
+                            "((__thaw_probe: any): boolean => __thaw_probe instanceof {} && __thaw_probe.{}() === {})",
+                            self.new, self.token_method, self.token
+                        )))),
+                        args: vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(left) }],
+                        type_args: None,
+                    }),
+                };
+            }
+            Expr::Ident(ident) if ident.sym == *self.old => {
+                ident.sym = self.new.into();
+            }
+            _ => expression.visit_mut_children_with(self),
+        }
+    }
+
+    fn visit_mut_ts_type_ref(&mut self, reference: &mut swc_ecma_ast::TsTypeRef) {
+        reference.visit_mut_children_with(self);
+        if let swc_ecma_ast::TsEntityName::Ident(identifier) = &mut reference.type_name {
+            if identifier.sym == *self.old {
+                identifier.sym = self.new.into();
+            }
+        }
+    }
+}
+
+/// Replaces captured identifiers inside a class member by the hidden private field.
+struct CaptureFieldReplacer<'a> {
+    names: &'a HashSet<String>,
+}
+
+impl VisitMut for CaptureFieldReplacer<'_> {
+    fn visit_mut_expr(&mut self, expression: &mut Expr) {
+        if let Expr::Ident(ident) = expression {
+            if self.names.contains(ident.sym.as_ref()) {
+                *expression = capture_snippet_expr(&format!("this.#{}", capture_private_name(ident.sym.as_ref())));
+            }
+            return;
+        }
+        expression.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_prop(&mut self, property: &mut Prop) {
+        if let Prop::Shorthand(ident) = property {
+            if self.names.contains(ident.sym.as_ref()) {
+                let key = PropName::Ident(IdentName::new(ident.sym.clone(), ident.span));
+                let value = capture_snippet_expr(&format!("this.#{}", capture_private_name(ident.sym.as_ref())));
+                *property = Prop::KeyValue(KeyValueProp { key, value: Box::new(value) });
+                return;
+            }
+        }
+        property.visit_mut_children_with(self);
+    }
+}
+
+/// Whether any non-arrow function expression (its own `this`) inside `class` mentions one of `names`.
+fn capture_in_nested_function(class: &swc_ecma_ast::Class, names: &HashSet<String>) -> bool {
+    struct Finder<'a> {
+        names: &'a HashSet<String>,
+        found: bool,
+    }
+    impl Visit for Finder<'_> {
+        fn visit_fn_expr(&mut self, expression: &swc_ecma_ast::FnExpr) {
+            let mut usage = BoundAndMentioned::default();
+            expression.visit_with(&mut usage);
+            if usage.mentioned.iter().any(|name| self.names.contains(name) && !usage.bound.contains(name)) {
+                self.found = true;
+            }
+        }
+        fn visit_fn_decl(&mut self, declaration: &FnDecl) {
+            let mut usage = BoundAndMentioned::default();
+            declaration.visit_with(&mut usage);
+            if usage.mentioned.iter().any(|name| self.names.contains(name) && !usage.bound.contains(name)) {
+                self.found = true;
+            }
+        }
+    }
+    let mut finder = Finder { names, found: false };
+    class.visit_with(&mut finder);
+    finder.found
+}
+
+struct LiftedCaptureClass {
+    /// The constructor parameters the class had before the hidden ones were prepended.
+    original_params: Vec<ParamOrTsParamProp>,
+    /// Constructor-order hidden arguments at every `new` site (captured locals and tokens).
+    arguments: Vec<String>,
+    token: String,
+    token_method: String,
+}
+
+struct CaptureLifter {
+    scopes: Vec<CaptureScope>,
+    lifted: Vec<ModuleItem>,
+    lifted_classes: HashMap<String, LiftedCaptureClass>,
+    /// The constructor parameters of every module-level and lifted class (an implicit constructor forwards them).
+    class_ctor_params: HashMap<String, Vec<ParamOrTsParamProp>>,
+    next: usize,
+    /// Element types of the cells allocated for boxed variables: the module needs `__ThawCell_<type>` classes.
+    cell_types: BTreeSet<&'static str>,
+}
+
+impl CaptureLifter {
+    /// Boxes the reassigned variables of `body` that a class declared inside it reads; true when anything changed.
+    fn box_assigned_captures(&mut self, scope: &CaptureScope, body: &mut swc_ecma_ast::FunctionBody) -> bool {
+        let boxed = boxable_captures(scope, body);
+        if boxed.is_empty() {
+            return false;
+        }
+        let names: HashSet<String> = boxed.into_iter().collect();
+        let mut rewriter = CaptureBoxRewriter { names: &names, types: &scope.vars, used: Vec::new() };
+        body.visit_mut_with(&mut rewriter);
+        self.cell_types.extend(rewriter.used);
+        true
+    }
+
+    fn lookup(&self, name: &str) -> Option<&CaptureScope> {
+        self.scopes.iter().rev().find(|scope| scope.vars.contains_key(name) || scope.callables.contains(name))
+    }
+
+    /// The lifted replacement of `declaration`, or `None` when it captures nothing liftable.
+    fn lift(&mut self, declaration: &ClassDecl) -> Option<(ClassDecl, Stmt, String, LiftedCaptureClass)> {
+        let class = &declaration.class;
+        let original = declaration.ident.sym.to_string();
+        let mut usage = BoundAndMentioned::default();
+        class.visit_with(&mut usage);
+        let mut own = usage
+            .mentioned
+            .iter()
+            .filter(|name| **name != original && !usage.bound.contains(*name) && !self.lifted_classes.contains_key(*name))
+            .filter(|name| self.lookup(name).is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        own.sort();
+        // a class extending a lifted class passes that class's hidden arguments through
+        let base = match class.super_class.as_deref() {
+            Some(Expr::Ident(base)) => self.lifted_classes.get(base.sym.as_ref()),
+            _ => None,
+        };
+        let base_arguments = base.map(|base| base.arguments.clone()).unwrap_or_default();
+        if own.is_empty() && base_arguments.is_empty() {
+            return None;
+        }
+        let mut bindings = HashMap::new();
+        for name in &own {
+            let scope = self.lookup(name)?;
+            if scope.callables.contains(name) || scope.assigned.contains(name) {
+                return None;
+            }
+            bindings.insert(name.clone(), scope.vars.get(name)?.clone());
+        }
+        let names: HashSet<String> = own.iter().cloned().collect();
+        if capture_in_nested_function(class, &names) {
+            return None;
+        }
+        // statics are per-evaluation state when they read captures
+        for member in &class.body {
+            let reads_capture = |member: &ClassMember| {
+                let mut member_usage = BoundAndMentioned::default();
+                member.visit_with(&mut member_usage);
+                member_usage.mentioned.iter().any(|name| names.contains(name))
+            };
+            match member {
+                ClassMember::ClassProp(property) if property.is_static && reads_capture(member) => return None,
+                ClassMember::Method(method) if method.is_static && reads_capture(member) => return None,
+                ClassMember::StaticBlock(_) => return None,
+                _ => {}
+            }
+        }
+        self.next += 1;
+        let id = self.next;
+        // the `__thaw_` suffix is what class name display strips (as for `Box__thaw_f64`): `constructor.name` is `Made`
+        let lifted_name = format!("{original}__thaw_lifted{id}");
+        let token = format!("__thaw_tok_{id}");
+        let token_method = format!("__thaw_tokof_{id}");
+        // hidden constructor arguments: base chain first, then own captures, then own token
+        let mut arguments = base_arguments;
+        for name in &own {
+            if !arguments.contains(name) {
+                arguments.push(name.clone());
+            }
+        }
+        arguments.push(token.clone());
+        let original_params = class
+            .body
+            .iter()
+            .find_map(|member| match member {
+                ClassMember::Constructor(constructor) => Some(constructor.params.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| match class.super_class.as_deref() {
+                Some(Expr::Ident(base_ident)) => self.class_ctor_params.get(base_ident.sym.as_ref()).cloned().unwrap_or_default(),
+                _ => Vec::new(),
+            });
+        let mut lifted = class.as_ref().clone();
+        let mut members = Vec::new();
+        // hidden fields (own captures and own token only; inherited ones live in the base)
+        let mut hidden = own.clone();
+        hidden.push(token.clone());
+        for name in &hidden {
+            let type_ann = if *name == token {
+                None
+            } else {
+                bindings.get(name).and_then(|binding| binding.type_ann.clone())
+            };
+            let mut member = capture_snippet_member(&format!(
+                "#{}: {};",
+                capture_private_name(name),
+                if *name == token { "number" } else { "any" }
+            ));
+            if let (ClassMember::PrivateProp(property), Some(type_ann)) = (&mut member, type_ann) {
+                property.type_ann = Some(type_ann);
+            }
+            members.push(member);
+        }
+        members.push(capture_snippet_member(&format!(
+            "{token_method}(): number {{ return this.#{}; }}",
+            capture_private_name(&token)
+        )));
+        let replacer_names: HashSet<String> = own.iter().cloned().collect();
+        // locate the constructor
+        let mut constructor_index = None;
+        for (index, member) in lifted.body.iter().enumerate() {
+            if matches!(member, ClassMember::Constructor(_)) {
+                constructor_index = Some(index);
+            }
+        }
+        let mut moved_initializers: Vec<Stmt> = Vec::new();
+        for member in &mut lifted.body {
+            match member {
+                ClassMember::Constructor(_) => {}
+                ClassMember::ClassProp(property) if !property.is_static => {
+                    let mentions = property.value.as_ref().is_some_and(|value| {
+                        let mut value_usage = BoundAndMentioned::default();
+                        value.visit_with(&mut value_usage);
+                        value_usage.mentioned.iter().any(|name| names.contains(name))
+                    });
+                    if mentions {
+                        let key = match &property.key {
+                            PropName::Ident(key) => key.sym.to_string(),
+                            _ => return None,
+                        };
+                        let value = property.value.take().expect("checked");
+                        // evaluated in the constructor, where the captured names are the constructor parameters
+                        let statement = capture_snippet_stmt(&format!("this.{key} = 0;"));
+                        let Stmt::Expr(mut statement) = statement else { unreachable!() };
+                        if let Expr::Assign(assign) = statement.expr.as_mut() {
+                            assign.right = value;
+                        }
+                        moved_initializers.push(Stmt::Expr(statement));
+                    }
+                }
+                other => other.visit_mut_with(&mut CaptureFieldReplacer { names: &replacer_names }),
+            }
+        }
+        // constructor: hidden leading parameters, hidden field assignments, moved initializers
+        let parameter = |name: &str| -> swc_ecma_ast::ParamOrTsParamProp {
+            let type_text = if name == token || name.starts_with("__thaw_tok_") { "number" } else { "any" };
+            let text = format!("class __ThawSnippet {{ constructor({name}: {type_text}) {{}} }}");
+            let Stmt::Decl(Decl::Class(mut snippet)) = capture_snippet_stmt(&text) else { unreachable!() };
+            let ClassMember::Constructor(mut constructor) = snippet.class.body.remove(0) else { unreachable!() };
+            let mut parameter = constructor.params.remove(0);
+            if let ParamOrTsParamProp::Param(param) = &mut parameter {
+                if let (Pat::Ident(binding), Some(binding_type)) = (&mut param.pat, bindings.get(name).and_then(|b| b.type_ann.clone())) {
+                    binding.type_ann = Some(binding_type);
+                }
+            }
+            parameter
+        };
+        let assigns = hidden
+            .iter()
+            .map(|name| capture_snippet_stmt(&format!("this.#{} = {name};", capture_private_name(name))))
+            .collect::<Vec<_>>();
+        let super_arguments = base.map(|base| base.arguments.clone()).unwrap_or_default();
+        match constructor_index {
+            Some(index) => {
+                let ClassMember::Constructor(constructor) = &mut lifted.body[index] else { unreachable!() };
+                let mut parameters = arguments.iter().map(|name| parameter(name)).collect::<Vec<_>>();
+                parameters.append(&mut constructor.params);
+                constructor.params = parameters;
+                let body = constructor.body.as_mut()?;
+                let mut position = 0;
+                if class.super_class.is_some() {
+                    // the first statement must be the `super(...)` call
+                    let Some(Stmt::Expr(first)) = body.stmts.first_mut() else { return None };
+                    let Expr::Call(call) = first.expr.as_mut() else { return None };
+                    if !matches!(call.callee, Callee::Super(_)) {
+                        return None;
+                    }
+                    let mut forwarded = super_arguments
+                        .iter()
+                        .map(|name| swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(capture_snippet_expr(name)) })
+                        .collect::<Vec<_>>();
+                    forwarded.append(&mut call.args);
+                    call.args = forwarded;
+                    position = 1;
+                }
+                let mut inserted = assigns;
+                inserted.extend(moved_initializers);
+                body.stmts.splice(position..position, inserted);
+            }
+            None => {
+                let mut text = String::from("class __ThawSnippet { constructor(");
+                let mut first = true;
+                for name in &arguments {
+                    if !first {
+                        text.push_str(", ");
+                    }
+                    first = false;
+                    text.push_str(&format!("{name}: any"));
+                }
+                // the implicit constructor of a derived class forwards the base constructor's own parameters
+                let inherited = match class.super_class.as_deref() {
+                    Some(Expr::Ident(base_ident)) => self.class_ctor_params.get(base_ident.sym.as_ref())?.clone(),
+                    Some(_) => return None,
+                    None => Vec::new(),
+                };
+                let mut inherited_names = Vec::new();
+                for parameter in &inherited {
+                    match parameter {
+                        ParamOrTsParamProp::Param(param) => match &param.pat {
+                            Pat::Ident(binding) => inherited_names.push(binding.id.sym.to_string()),
+                            _ => return None,
+                        },
+                        ParamOrTsParamProp::TsParamProp(_) => return None,
+                    }
+                }
+                text.push_str(") {");
+                if class.super_class.is_some() {
+                    let mut forwarded = super_arguments.clone();
+                    forwarded.extend(inherited_names.iter().cloned());
+                    text.push_str(&format!(" super({});", forwarded.join(", ")));
+                }
+                text.push_str(" } }");
+                let Stmt::Decl(Decl::Class(mut snippet)) = capture_snippet_stmt(&text) else { unreachable!() };
+                let ClassMember::Constructor(mut constructor) = snippet.class.body.remove(0) else { unreachable!() };
+                for (slot, name) in constructor.params.iter_mut().zip(&arguments) {
+                    if let ParamOrTsParamProp::Param(param) = slot {
+                        if let Pat::Ident(binding) = &mut param.pat {
+                            binding.type_ann = if *name == token || name.starts_with("__thaw_tok_") {
+                                capture_snippet_param_type("number")
+                            } else {
+                                bindings.get(name).and_then(|b| b.type_ann.clone())
+                            }
+                            .or(binding.type_ann.take());
+                        }
+                    }
+                }
+                constructor.params.extend(inherited);
+                let body = constructor.body.as_mut().expect("snippet constructor has a body");
+                let position = usize::from(class.super_class.is_some());
+                let mut inserted = assigns;
+                inserted.extend(moved_initializers);
+                body.stmts.splice(position..position, inserted);
+                lifted.body.insert(0, ClassMember::Constructor(constructor));
+            }
+        }
+        // static `name`, unless the class declares one
+        // (or an instance member called `name`, which the static member would shadow in the member tables)
+        let has_name = lifted.body.iter().any(|member| match member {
+            ClassMember::ClassProp(property) => matches!(&property.key, PropName::Ident(key) if key.sym == *"name"),
+            ClassMember::Method(method) => matches!(&method.key, PropName::Ident(key) if key.sym == *"name"),
+            _ => false,
+        });
+        if !has_name {
+            members.push(static_name_member(&original));
+        }
+        lifted.body.extend(members);
+        let class_declaration = ClassDecl {
+            ident: swc_ecma_ast::Ident::new_no_ctxt(lifted_name.as_str().into(), declaration.ident.span),
+            declare: false,
+            class: Box::new(lifted),
+        };
+        let token_statement = capture_snippet_stmt(&format!("const {token}: number = __ThawClassTokens.next();"));
+        Some((
+            class_declaration,
+            token_statement,
+            lifted_name,
+            LiftedCaptureClass { original_params, arguments, token, token_method },
+        ))
+    }
+}
+
+fn capture_snippet_param_type(keyword: &str) -> Option<Box<swc_ecma_ast::TsTypeAnn>> {
+    let Stmt::Decl(Decl::Class(mut snippet)) = capture_snippet_stmt(&format!("class __ThawSnippet {{ constructor(x: {keyword}) {{}} }}")) else {
+        unreachable!()
+    };
+    let ClassMember::Constructor(mut constructor) = snippet.class.body.remove(0) else { unreachable!() };
+    match constructor.params.remove(0) {
+        ParamOrTsParamProp::Param(param) => match param.pat {
+            Pat::Ident(binding) => binding.type_ann,
+            _ => None,
+        },
+        ParamOrTsParamProp::TsParamProp(_) => None,
+    }
+}
+
+impl VisitMut for CaptureLifter {
+    fn visit_mut_function(&mut self, function: &mut swc_ecma_ast::Function) {
+        let parameters = function.params.iter().map(|parameter| &parameter.pat).collect::<Vec<_>>();
+        let mut scope = capture_scope(&parameters, function.body.as_ref());
+        if let Some(body) = function.body.as_mut() {
+            if self.box_assigned_captures(&scope, body) {
+                let parameters = function.params.iter().map(|parameter| &parameter.pat).collect::<Vec<_>>();
+                scope = capture_scope(&parameters, function.body.as_ref());
+            }
+        }
+        self.scopes.push(scope);
+        function.visit_mut_children_with(self);
+        self.scopes.pop();
+    }
+
+    fn visit_mut_arrow_expr(&mut self, arrow: &mut swc_ecma_ast::ArrowExpr) {
+        let parameters = arrow.params.iter().collect::<Vec<_>>();
+        let body = match arrow.body.as_ref() {
+            swc_ecma_ast::ArrowFunctionBody::FunctionBody(block) => Some(block),
+            swc_ecma_ast::ArrowFunctionBody::Expr(_) => None,
+        };
+        let mut scope = capture_scope(&parameters, body);
+        if let swc_ecma_ast::ArrowFunctionBody::FunctionBody(block) = arrow.body.as_mut() {
+            if self.box_assigned_captures(&scope, block) {
+                let parameters = arrow.params.iter().collect::<Vec<_>>();
+                let body = match arrow.body.as_ref() {
+                    swc_ecma_ast::ArrowFunctionBody::FunctionBody(block) => Some(block),
+                    swc_ecma_ast::ArrowFunctionBody::Expr(_) => None,
+                };
+                scope = capture_scope(&parameters, body);
+            }
+        }
+        self.scopes.push(scope);
+        arrow.visit_mut_children_with(self);
+        self.scopes.pop();
+    }
+
+    /// A class expression that captures locals (`return class { l = label }`) becomes a constructor function that
+    /// binds the captures and a fresh per-evaluation token: `new C(args)` on the returned value runs
+    /// `new Lifted(captures, token, args)` (a constructor function that returns an object yields that object).
+    fn visit_mut_expr(&mut self, expression: &mut Expr) {
+        expression.visit_mut_children_with(self);
+        if self.scopes.is_empty() {
+            return;
+        }
+        let Expr::Class(class_expr) = expression else { return };
+        let name = class_expr.ident.as_ref().map(|ident| ident.sym.to_string()).unwrap_or_default();
+        // the class body must not refer to the class by its own name (that reference would need the captures)
+        if !name.is_empty() {
+            let mut usage = BoundAndMentioned::default();
+            class_expr.class.visit_with(&mut usage);
+            if usage.mentioned.contains(&name) {
+                return;
+            }
+        }
+        let declaration = ClassDecl {
+            ident: swc_ecma_ast::Ident::new_no_ctxt(name.as_str().into(), swc_common::DUMMY_SP),
+            declare: false,
+            class: class_expr.class.clone(),
+        };
+        let Some((lifted, _token_statement, lifted_name, info)) = self.lift(&declaration) else { return };
+        // the constructor function takes the class's own constructor parameters
+        let mut parameter_names = Vec::new();
+        for parameter in &info.original_params {
+            match parameter {
+                ParamOrTsParamProp::Param(param) => match &param.pat {
+                    Pat::Ident(binding) => parameter_names.push(binding.id.sym.to_string()),
+                    _ => return,
+                },
+                ParamOrTsParamProp::TsParamProp(_) => return,
+            }
+        }
+        let mut forwarded = info.arguments.clone();
+        forwarded.extend(parameter_names);
+        let text = format!(
+            "((__thaw_ctor_token: number) => function (): {lifted_name} {{ return new {lifted_name}({}); }})(__ThawClassTokens.next())",
+            forwarded.join(", ").replace(&info.token, "__thaw_ctor_token")
+        );
+        let mut constructor = capture_snippet_expr(&text);
+        // give the function the class's constructor parameters
+        if let Expr::Call(call) = &mut constructor {
+            if let Callee::Expr(callee) = &mut call.callee {
+                if let Expr::Paren(paren) = callee.as_mut() {
+                    if let Expr::Arrow(arrow) = paren.expr.as_mut() {
+                        if let swc_ecma_ast::ArrowFunctionBody::Expr(body) = arrow.body.as_mut() {
+                            if let Expr::Fn(function) = body.as_mut() {
+                                function.function.params = info
+                                    .original_params
+                                    .iter()
+                                    .filter_map(|parameter| match parameter {
+                                        ParamOrTsParamProp::Param(param) => Some(param.clone()),
+                                        ParamOrTsParamProp::TsParamProp(_) => None,
+                                    })
+                                    .collect();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.lifted.push(ModuleItem::Stmt(Stmt::Decl(Decl::Class(lifted))));
+        self.class_ctor_params.insert(lifted_name.clone(), info.original_params.clone());
+        self.lifted_classes.insert(lifted_name, info);
+        *expression = constructor;
+    }
+
+    fn visit_mut_stmts(&mut self, statements: &mut Vec<Stmt>) {
+        statements.visit_mut_children_with(self);
+        if self.scopes.is_empty() {
+            return;
+        }
+        let mut index = 0;
+        while index < statements.len() {
+            let Stmt::Decl(Decl::Class(declaration)) = &statements[index] else {
+                index += 1;
+                continue;
+            };
+            let declaration = declaration.clone();
+            let Some((lifted, token_statement, lifted_name, info)) = self.lift(&declaration) else {
+                index += 1;
+                continue;
+            };
+            let original = declaration.ident.sym.to_string();
+            statements[index] = token_statement;
+            let mut rewriter = CaptureUseRewriter {
+                old: &original,
+                new: &lifted_name,
+                arguments: &info.arguments,
+                token: &info.token,
+                token_method: &info.token_method,
+            };
+            for statement in statements.iter_mut() {
+                statement.visit_mut_with(&mut rewriter);
+            }
+            self.lifted.push(ModuleItem::Stmt(Stmt::Decl(Decl::Class(lifted))));
+            self.class_ctor_params.insert(lifted_name.clone(), info.original_params.clone());
+            self.lifted_classes.insert(lifted_name, info);
+            index += 1;
+        }
+    }
+}
+
+fn lift_capturing_classes(module: &Module) -> Module {
+    let mut class_ctor_params: HashMap<String, Vec<ParamOrTsParamProp>> = HashMap::new();
+    for item in &module.body {
+        if let ModuleItem::Stmt(Stmt::Decl(Decl::Class(declaration))) = item {
+            let params = declaration.class.body.iter().find_map(|member| match member {
+                ClassMember::Constructor(constructor) => Some(constructor.params.clone()),
+                _ => None,
+            });
+            let inherited = match declaration.class.super_class.as_deref() {
+                Some(Expr::Ident(base)) => class_ctor_params.get(base.sym.as_ref()).cloned(),
+                _ => Some(Vec::new()),
+            };
+            if let Some(params) = params.or(inherited) {
+                class_ctor_params.insert(declaration.ident.sym.to_string(), params);
+            }
+        }
+    }
+    let mut lifter = CaptureLifter {
+        scopes: Vec::new(),
+        lifted: Vec::new(),
+        lifted_classes: HashMap::new(),
+        class_ctor_params,
+        next: 0,
+        cell_types: BTreeSet::new(),
+    };
+    let mut result = module.clone();
+    result.visit_mut_with(&mut lifter);
+    if lifter.lifted.is_empty() && lifter.cell_types.is_empty() {
+        return result;
+    }
+    let mut body = vec![ModuleItem::Stmt(capture_snippet_stmt(
+        "class __ThawClassTokens { static n: number = 0; static next(): number { __ThawClassTokens.n = __ThawClassTokens.n + 1; return __ThawClassTokens.n; } }",
+    ))];
+    // one non-generic cell class per element type (a generic cell cannot specialise for `any`)
+    for element in &lifter.cell_types {
+        body.push(ModuleItem::Stmt(capture_snippet_stmt(&format!(
+            "class __ThawCell_{element} {{ v: {element}; constructor(v: {element}) {{ this.v = v; }} }}"
+        ))));
+    }
+    body.append(&mut lifter.lifted);
+    body.append(&mut result.body);
+    result.body = body;
+    result
+}

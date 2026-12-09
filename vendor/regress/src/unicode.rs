@@ -390,6 +390,25 @@ pub(crate) fn unicode_property_from_str(
     name: Option<UnicodePropertyName>,
     unicode_sets: bool,
 ) -> Option<PropertyEscapeKind> {
+    // `Script=Unknown` / `Script_Extensions=Unknown` (Zzzz): every code point no script claims
+    #[cfg(feature = "std")]
+    if matches!(
+        name,
+        Some(UnicodePropertyName::Script | UnicodePropertyName::ScriptExtensions)
+    ) && matches!(s, "Unknown" | "Zzzz")
+    {
+        static UNKNOWN: std::sync::OnceLock<Vec<Interval>> = std::sync::OnceLock::new();
+        let ranges = UNKNOWN.get_or_init(|| {
+            let mut all = CodePointSet::default();
+            for v in crate::unicodetables::ALL_SCRIPTS {
+                all.add_set(CodePointSet::from_sorted_disjoint_intervals(
+                    script_value_ranges(v).to_vec(),
+                ));
+            }
+            all.inverted().intervals().to_vec()
+        });
+        return Some(PropertyEscapeKind::CharacterClass(ranges.as_slice()));
+    }
     match name {
         Some(UnicodePropertyName::GeneralCategory) => Some(PropertyEscapeKind::CharacterClass(
             general_category_property_value_ranges(
