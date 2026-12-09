@@ -9958,8 +9958,6 @@ mod builtin_source_tests;
 #[cfg(test)]
 mod builtin_table_tests;
 #[cfg(test)]
-mod scope_odds_tests;
-#[cfg(test)]
 mod callsite_tests;
 #[cfg(test)]
 mod coercion_abrupt_tests;
@@ -10079,6 +10077,8 @@ mod registry_tests;
 mod resizable_buffer_tests;
 #[cfg(test)]
 mod sab_tests;
+#[cfg(test)]
+mod scope_odds_tests;
 #[cfg(test)]
 mod shadow_realm_tests;
 #[cfg(test)]
