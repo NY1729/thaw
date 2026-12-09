@@ -4602,3 +4602,27 @@ function main(): void {
 "##
     );
 }
+
+#[test]
+fn class_projection_callbacks_of_one_signature_share_their_adapter() {
+    // Every field of a class projected to `any` registers getter/setter/define callbacks; the napi adapter and
+    // pending-guard wrapper depend only on the signature, so a 12-class chain must not get one pair per callback.
+    let mut source = String::new();
+    for i in 0..12 {
+        let base = if i > 0 { format!(" extends C{}", i - 1) } else { String::new() };
+        source.push_str(&format!("class C{i}{base} {{ v{i}: number = {i}; }}\n"));
+    }
+    source.push_str("function main(): void { const x: any = new C11(); console.log(x instanceof C11, x.v11); }\n");
+    let module = thaw_parser::parse_typescript(&source).unwrap();
+    let program = thaw_hir::lower_module(&module).unwrap();
+    let context = Context::create();
+    let mut compiler = HirCompiler::new(&context, "shared_callback_adapters");
+    compiler.compile_program(&program).unwrap();
+    let ir = compiler.print_to_string();
+    let adapters = ir.matches("\ndefine internal ptr @__thaw_napi_value_callback_").count();
+    let guards = ir.matches("\ndefine internal ptr @__thaw_callback_pending_guard_").count();
+    let lambdas = ir.matches("\ndefine internal i64 @__thaw_lambda_").count();
+    assert!(lambdas > 150, "the projections must still register their callbacks ({lambdas})");
+    // before the sharing there was one adapter and one guard per registered callback (about one per lambda)
+    assert!(adapters * 2 <= lambdas && guards * 2 <= lambdas, "adapters {adapters}, guards {guards}, lambdas {lambdas}");
+}

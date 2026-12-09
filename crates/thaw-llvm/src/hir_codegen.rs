@@ -626,6 +626,11 @@ pub struct HirCompiler<'ctx> {
     validating_native_argument: bool,
     /// Trailing arguments of the native callback being registered that Node lets a caller omit (see `optional_native_args`).
     optional_native_args: Vec<bool>,
+    /// The value-callback adapter (and promise finisher) already generated for a signature: the adapter's body
+    /// depends only on the signature and a few flags (the closure arrives as its runtime context), so every
+    /// callback of one signature shares it instead of getting its own copy (see `compile_value_callback_from_closure`).
+    value_callback_cache:
+        std::collections::HashMap<String, (PointerValue<'ctx>, Option<PointerValue<'ctx>>)>,
     /// Set by `__thaw_json_as_bytes` for the next array decode (see `compile_json_to_native_array`).
     json_array_as_bytes: bool,
     /// Fresh native scalar handles and projection ledgers owned by active typed
@@ -979,6 +984,7 @@ impl<'ctx> HirCompiler<'ctx> {
             compiling_js_dynamic_arguments: false,
             validating_native_argument: false,
             optional_native_args: Vec::new(),
+            value_callback_cache: std::collections::HashMap::new(),
             json_array_as_bytes: false,
             fresh_event_key_argument_scopes: Vec::new(),
             live_native_projection: None,

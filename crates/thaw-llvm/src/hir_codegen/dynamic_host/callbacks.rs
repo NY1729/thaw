@@ -1055,8 +1055,45 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(descriptors)
     }
 
+    /// The adapter for one callback signature is generated once: its body reads the closure from its runtime
+    /// context parameter, so callbacks that only differ in the closure (every getter/setter/define callback of
+    /// every class projection) share one adapter and one pending-guard wrapper.
     #[allow(clippy::too_many_arguments)]
     fn compile_value_callback_from_closure(
+        &mut self,
+        closure: PointerValue<'ctx>,
+        params: &[HirType],
+        ret: &HirType,
+        defer_promise: bool,
+        rest_start: Option<usize>,
+        graph_mode: bool,
+        graph_wire: bool,
+        method_mode: bool,
+    ) -> Result<
+        (
+            PointerValue<'ctx>,
+            PointerValue<'ctx>,
+            Option<PointerValue<'ctx>>,
+        ),
+        String,
+    > {
+        let key = format!(
+            "{params:?}|{ret:?}|{defer_promise}|{rest_start:?}|{graph_mode}|{graph_wire}|{method_mode}|{:?}|{}",
+            self.optional_native_args, self.compiling_js_dynamic_arguments,
+        );
+        if let Some(&(adapter, finish)) = self.value_callback_cache.get(&key) {
+            self.optional_native_args.clear();
+            return Ok((adapter, closure, finish));
+        }
+        let (adapter, closure, finish) = self.compile_value_callback_adapter(
+            closure, params, ret, defer_promise, rest_start, graph_mode, graph_wire, method_mode,
+        )?;
+        self.value_callback_cache.insert(key, (adapter, finish));
+        Ok((adapter, closure, finish))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_value_callback_adapter(
         &mut self,
         closure: PointerValue<'ctx>,
         params: &[HirType],
