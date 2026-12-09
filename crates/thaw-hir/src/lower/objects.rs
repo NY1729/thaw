@@ -5589,7 +5589,9 @@ impl<'a> FnLowerer<'a> {
         let mut methods = self.signatures.keys()
             .filter_map(|symbol| {
                 let name = symbol.strip_prefix(&prefix)?;
-                (!name.is_empty() && !name.contains("__thaw") && !name.contains('\u{1e}'))
+                // the evaluation token method of a lifted class is projected: the engine reads it to link the instance to its
+                // evaluation's prototype
+                (!name.is_empty() && (!name.contains("__thaw") || (name.starts_with("__thaw_tokof_") && !name.contains("__thaw_unbound"))) && !name.contains('\u{1e}'))
                     .then(|| (name.to_string(), symbol.clone()))
             })
             .collect::<Vec<_>>();
