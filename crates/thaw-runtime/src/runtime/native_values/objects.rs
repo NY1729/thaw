@@ -341,9 +341,31 @@ const PROPERTY_WRITABLE: u8 = 1;
 const PROPERTY_ENUMERABLE: u8 = 2;
 const PROPERTY_CONFIGURABLE: u8 = 4;
 const PROPERTY_DEFAULT: u8 = PROPERTY_WRITABLE | PROPERTY_ENUMERABLE | PROPERTY_CONFIGURABLE;
+/// Reported by `thaw_object_property_flags` for a declared field an `any` alias deleted (`delete p.name`).
+const PROPERTY_ABSENT: u8 = 8;
+/// A request to `thaw_object_{can_,}set_property_flags` that deletes the field (the alias `delete`).
+const PROPERTY_DELETE_REQUEST: u8 = 8;
+/// A request that makes a deleted field present again (a write through the alias); it ranks last.
+const PROPERTY_RESTORE_REQUEST: u8 = 16;
+
+fn object_field_absent(object: *const u8, property: &str) -> bool {
+    ANY_FIELD_DELETED.get()
+        && OBJECT_CLASS_IDENTITIES.with(|stored| {
+            stored.borrow().get(&(object as usize)).is_some_and(|metadata| metadata.hidden_markers.contains(property))
+        })
+}
 
 fn object_can_set_property_flags(object: *const u8, property: &str, requested: u8) -> bool {
-    if object.is_null() || requested & !PROPERTY_DEFAULT != 0 {
+    if object.is_null() {
+        return false;
+    }
+    if requested == PROPERTY_RESTORE_REQUEST {
+        return true;
+    }
+    if requested == PROPERTY_DELETE_REQUEST {
+        return object_property_flags(object, property) & PROPERTY_CONFIGURABLE != 0;
+    }
+    if requested & !PROPERTY_DEFAULT != 0 {
         return false;
     }
     let current = object_property_flags(object, property);
@@ -364,6 +386,11 @@ fn object_flag_tables_empty() -> bool {
 /// A zero result is a valid fully restricted property; callers establish
 /// existence from the allocation's trusted field layout before querying.
 fn object_property_flags(object: *const u8, property: &str) -> u8 {
+    let absent = if object_field_absent(object, property) { PROPERTY_ABSENT } else { 0 };
+    absent | object_present_property_flags(object, property)
+}
+
+fn object_present_property_flags(object: *const u8, property: &str) -> u8 {
     if object_flag_tables_empty() { return PROPERTY_DEFAULT; }
     let mut flags = OBJECT_PROPERTY_FLAGS.with(|stored| stored.borrow()
         .get(&(object as usize)).and_then(|fields| fields.get(property)).copied()
@@ -380,7 +407,7 @@ fn object_property_flags(object: *const u8, property: &str) -> u8 {
 /// `property` points to a live native string; `object` is an opaque identity.
 pub unsafe extern "C" fn thaw_object_property_flags(object: *const u8, property: *const c_char) -> u8 {
     if object.is_null() || property.is_null() { return 0; }
-    if object_flag_tables_empty() { return PROPERTY_DEFAULT; }
+    if object_flag_tables_empty() && !ANY_FIELD_DELETED.get() { return PROPERTY_DEFAULT; }
     let Ok(property) = thaw_arena::NativeStr::from_ptr(property).to_str() else { return 0; };
     object_property_flags(object, property)
 }
@@ -396,8 +423,16 @@ pub unsafe extern "C" fn thaw_object_set_property_flags(
     object: *const u8, property: *const c_char, requested: u8,
 ) -> bool {
     if property.is_null() { return false; }
+    let property_ptr = property;
     let Ok(property) = thaw_arena::NativeStr::from_ptr(property).to_str() else { return false; };
     if !object_can_set_property_flags(object, property, requested) { return false; }
+    if requested == PROPERTY_DELETE_REQUEST {
+        return thaw_object_delete_field(object, property_ptr);
+    }
+    if requested == PROPERTY_RESTORE_REQUEST {
+        thaw_object_field_restore(object, property_ptr);
+        return true;
+    }
     thaw_arena::register_metadata_reset_hook(prune_object_states);
     OBJECT_PROPERTY_FLAGS.with(|stored| {
         stored.borrow_mut().entry(object as usize).or_default()
