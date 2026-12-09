@@ -876,8 +876,9 @@ fn full_object_field_names(owner: *const u8) -> Option<Vec<String>> {
     }).collect()
 }
 
+/// Compiler-internal slots of a native layout: accessor halves and `#private` fields are never own keys.
 fn object_internal_accessor_slot(key: &str) -> bool {
-    key.starts_with("__thaw_getter_") || key.starts_with("__thaw_setter_")
+    key.starts_with("__thaw_getter_") || key.starts_with("__thaw_setter_") || key.starts_with("__thaw_private_")
 }
 
 /// Whether a stored key is a Symbol's wire text (`\u{1f}@@name`, `\u{3}<id>[:desc]`,

@@ -341,9 +341,24 @@ struct CaptureUseRewriter<'a> {
     arguments: &'a [String],
     token: &'a str,
     token_method: &'a str,
+    /// The per-evaluation constructor value standing for the class name outside `new`, `instanceof` and `extends`
+    /// (set when the module reads constructors or prototypes).
+    value_name: Option<&'a str>,
 }
 
 impl VisitMut for CaptureUseRewriter<'_> {
+    fn visit_mut_class(&mut self, class: &mut swc_ecma_ast::Class) {
+        // the base class of a derived class is the lifted class itself, never the constructor function
+        if let Some(Expr::Ident(base)) = class.super_class.as_deref_mut() {
+            if base.sym == *self.old {
+                base.sym = self.new.into();
+            }
+        } else if let Some(base) = class.super_class.as_mut() {
+            base.visit_mut_with(self);
+        }
+        class.body.visit_mut_with(self);
+    }
+
     fn visit_mut_expr(&mut self, expression: &mut Expr) {
         match expression {
             Expr::New(new) if matches!(new.callee.as_ref(), Expr::Ident(callee) if callee.sym == *self.old) => {
@@ -388,7 +403,24 @@ impl VisitMut for CaptureUseRewriter<'_> {
                 };
             }
             Expr::Ident(ident) if ident.sym == *self.old => {
-                ident.sym = self.new.into();
+                ident.sym = self.value_name.unwrap_or(self.new).into();
+            }
+            // `x.constructor` of a lifted instance reads the instance's own evaluation constructor: go through
+            // the dynamic view, whose prototype chain names that evaluation
+            Expr::Member(member)
+                if self.value_name.is_some()
+                    && matches!(&member.prop, MemberProp::Ident(property) if property.sym == *"constructor") =>
+            {
+                member.obj.visit_mut_with(self);
+                let object = std::mem::replace(member.obj.as_mut(), Expr::Invalid(swc_ecma_ast::Invalid { span: swc_common::DUMMY_SP }));
+                // an `any`-typed parameter makes the instance cross as its dynamic view (a cast would not)
+                *member.obj = Expr::Call(swc_ecma_ast::CallExpr {
+                    span: swc_common::DUMMY_SP,
+                    ctxt: Default::default(),
+                    callee: Callee::Expr(Box::new(capture_snippet_expr("(__thaw_probe: any): any => __thaw_probe"))),
+                    args: vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(object) }],
+                    type_args: None,
+                });
             }
             _ => expression.visit_mut_children_with(self),
         }
@@ -478,6 +510,38 @@ struct CaptureLifter {
     next: usize,
     /// Element types of the cells allocated for boxed variables: the module needs `__ThawCell_<type>` classes.
     cell_types: BTreeSet<&'static str>,
+    /// The module reads `.constructor`/`.prototype`/`getPrototypeOf`: lifted classes then get a per-evaluation
+    /// constructor value registered with the engine.
+    identity: bool,
+}
+
+/// Whether the module reads a constructor or a prototype of some value (`x.constructor`, `C.prototype`, `getPrototypeOf`).
+fn module_reads_class_identity(module: &Module) -> bool {
+    #[derive(Default)]
+    struct Probe(bool);
+    impl Visit for Probe {
+        fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+            if matches!(&member.prop, MemberProp::Ident(property) if matches!(property.sym.as_ref(), "constructor" | "prototype" | "getPrototypeOf")) {
+                self.0 = true;
+            }
+            member.visit_children_with(self);
+        }
+    }
+    let mut probe = Probe::default();
+    module.visit_with(&mut probe);
+    probe.0
+}
+
+/// Gives the first function expression below `expression` the parameters `params`.
+struct SetFunctionParams(Vec<swc_ecma_ast::Param>, bool);
+
+impl VisitMut for SetFunctionParams {
+    fn visit_mut_function(&mut self, function: &mut swc_ecma_ast::Function) {
+        if !self.1 {
+            function.params = std::mem::take(&mut self.0);
+            self.1 = true;
+        }
+    }
 }
 
 impl CaptureLifter {
@@ -849,32 +913,25 @@ impl VisitMut for CaptureLifter {
         }
         let mut forwarded = info.arguments.clone();
         forwarded.extend(parameter_names);
-        let text = format!(
-            "((__thaw_ctor_token: number) => function (): {lifted_name} {{ return new {lifted_name}({}); }})(__ThawClassTokens.next())",
-            forwarded.join(", ").replace(&info.token, "__thaw_ctor_token")
-        );
+        let forwarded = forwarded.join(", ").replace(&info.token, "__thaw_ctor_token");
+        let function = format!("function (): {lifted_name} {{ return new {lifted_name}({forwarded}); }}");
+        let body = if self.identity {
+            format!("(globalThis as any).__thaw_register_eval_ctor(__thaw_ctor_token, \"{name}\", \"{lifted_name}\", {function})")
+        } else {
+            function
+        };
+        let text = format!("((__thaw_ctor_token: number) => {body})(__ThawClassTokens.next())");
         let mut constructor = capture_snippet_expr(&text);
         // give the function the class's constructor parameters
-        if let Expr::Call(call) = &mut constructor {
-            if let Callee::Expr(callee) = &mut call.callee {
-                if let Expr::Paren(paren) = callee.as_mut() {
-                    if let Expr::Arrow(arrow) = paren.expr.as_mut() {
-                        if let swc_ecma_ast::ArrowFunctionBody::Expr(body) = arrow.body.as_mut() {
-                            if let Expr::Fn(function) = body.as_mut() {
-                                function.function.params = info
-                                    .original_params
-                                    .iter()
-                                    .filter_map(|parameter| match parameter {
-                                        ParamOrTsParamProp::Param(param) => Some(param.clone()),
-                                        ParamOrTsParamProp::TsParamProp(_) => None,
-                                    })
-                                    .collect();
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let params = info
+            .original_params
+            .iter()
+            .filter_map(|parameter| match parameter {
+                ParamOrTsParamProp::Param(param) => Some(param.clone()),
+                ParamOrTsParamProp::TsParamProp(_) => None,
+            })
+            .collect();
+        constructor.visit_mut_with(&mut SetFunctionParams(params, false));
         self.lifted.push(ModuleItem::Stmt(Stmt::Decl(Decl::Class(lifted))));
         self.class_ctor_params.insert(lifted_name.clone(), info.original_params.clone());
         self.lifted_classes.insert(lifted_name, info);
@@ -899,15 +956,33 @@ impl VisitMut for CaptureLifter {
             };
             let original = declaration.ident.sym.to_string();
             statements[index] = token_statement;
+            // the per-evaluation constructor value (needs plain parameters and no statics to forward)
+            let constructor_value = format!("{lifted_name}__ctor");
+            let constructor_statement = if self.identity
+                && !declaration.class.body.iter().any(|member| matches!(member,
+                    ClassMember::ClassProp(property) if property.is_static)
+                    || matches!(member, ClassMember::Method(method) if method.is_static)
+                    || matches!(member, ClassMember::StaticBlock(_)))
+                && info.original_params.iter().all(|parameter| matches!(parameter, ParamOrTsParamProp::Param(param) if matches!(param.pat, Pat::Ident(_))))
+            {
+                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info))
+            } else {
+                None
+            };
             let mut rewriter = CaptureUseRewriter {
                 old: &original,
                 new: &lifted_name,
                 arguments: &info.arguments,
                 token: &info.token,
                 token_method: &info.token_method,
+                value_name: constructor_statement.as_ref().map(|_| constructor_value.as_str()),
             };
             for statement in statements.iter_mut() {
                 statement.visit_mut_with(&mut rewriter);
+            }
+            if let Some(statement) = constructor_statement {
+                statements.insert(index + 1, statement);
+                index += 1;
             }
             self.lifted.push(ModuleItem::Stmt(Stmt::Decl(Decl::Class(lifted))));
             self.class_ctor_params.insert(lifted_name.clone(), info.original_params.clone());
@@ -915,6 +990,34 @@ impl VisitMut for CaptureLifter {
             index += 1;
         }
     }
+}
+
+/// `const <value>: any = register(token, "Name", "Lifted", function (params): Lifted { return new Lifted(captures, token, params); })`:
+/// the constructor value of one evaluation of a lifted class, registered with the engine (see `__thaw_register_eval_ctor`).
+fn eval_constructor_statement(value: &str, original: &str, lifted_name: &str, info: &LiftedCaptureClass) -> Stmt {
+    let mut forwarded = info.arguments.clone();
+    for parameter in &info.original_params {
+        if let ParamOrTsParamProp::Param(param) = parameter {
+            if let Pat::Ident(binding) = &param.pat {
+                forwarded.push(binding.id.sym.to_string());
+            }
+        }
+    }
+    let mut statement = capture_snippet_stmt(&format!(
+        "const {value}: any = (globalThis as any).__thaw_register_eval_ctor({}, \"{original}\", \"{lifted_name}\", function (): {lifted_name} {{ return new {lifted_name}({}); }});",
+        info.token,
+        forwarded.join(", "),
+    ));
+    let params = info
+        .original_params
+        .iter()
+        .filter_map(|parameter| match parameter {
+            ParamOrTsParamProp::Param(param) => Some(param.clone()),
+            ParamOrTsParamProp::TsParamProp(_) => None,
+        })
+        .collect();
+    statement.visit_mut_with(&mut SetFunctionParams(params, false));
+    statement
 }
 
 fn lift_capturing_classes(module: &Module) -> Module {
@@ -941,6 +1044,7 @@ fn lift_capturing_classes(module: &Module) -> Module {
         class_ctor_params,
         next: 0,
         cell_types: BTreeSet::new(),
+        identity: module_reads_class_identity(module),
     };
     let mut result = module.clone();
     result.visit_mut_with(&mut lifter);
