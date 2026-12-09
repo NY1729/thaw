@@ -1434,6 +1434,7 @@ fn gc_edges_match_rc_clones_control_kinds() {
         status: std::cell::Cell::new(crate::generators::GStatus::Done),
         start: std::cell::RefCell::new(None),
         co: std::cell::RefCell::new(None),
+        is_async: true,
         queue: std::cell::RefCell::new(std::collections::VecDeque::from([(
             crate::generators::Req::Next,
             Value::Object(t.clone()),

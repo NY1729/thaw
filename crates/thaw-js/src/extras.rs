@@ -1343,8 +1343,11 @@ pub(crate) const EXTRAS_LATE: &str = r#"
   ignoringProtoAccessor(ITP, Symbol.toStringTag, 'Iterator');
   Object.setPrototypeOf(GENP, ITP);
   var MapIterP = Object.getPrototypeOf(new Map().keys()), SetIterP = Object.getPrototypeOf(new Set().values());
-  def(MapIterP, Symbol.toStringTag, 'Map Iterator');
-  def(SetIterP, Symbol.toStringTag, 'Set Iterator');
+  [[MapIterP, 'Map Iterator'], [SetIterP, 'Set Iterator']].forEach(function (p) {
+    Object.defineProperty(p[0], Symbol.toStringTag, { value: p[1], writable: false, enumerable: false, configurable: true });
+    Object.defineProperty(p[0].next, 'length', { value: 0, writable: false, enumerable: false, configurable: true });
+    Object.defineProperty(p[0].next, 'name', { value: 'next', writable: false, enumerable: false, configurable: true });
+  });
   Object.setPrototypeOf(MapIterP, ITP);
   Object.setPrototypeOf(SetIterP, ITP);
   def(globalThis, 'Iterator', Iterator);
@@ -1695,6 +1698,23 @@ pub(crate) const EXTRAS_LATE: &str = r#"
         if (r !== undefined && r !== null) r.call(this);
       },
     }[Symbol.dispose]);
+  }
+  // ---- %AsyncIteratorPrototype%[Symbol.asyncDispose] ----
+  if (Symbol.asyncDispose) {
+    var AIP = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}.prototype));
+    def(AIP, Symbol.asyncDispose, {
+      [Symbol.asyncDispose]() {
+        'use strict';
+        try {
+          var r = this.return;
+          if (r === undefined || r === null) return Promise.resolve(undefined);
+          if (typeof r !== 'function') throw new TypeError('return is not a function');
+          return Promise.resolve(r.call(this)).then(function () { return undefined; });
+        } catch (e) {
+          return Promise.reject(e);
+        }
+      },
+    }[Symbol.asyncDispose]);
   }
   // GetIteratorFlattenable(obj, reject-strings): an object that is its own iterator or has @@iterator
   function flatten(o) {
@@ -2177,7 +2197,8 @@ pub(crate) const EXTRAS_LATE: &str = r#"
         return moved;
       });
       Object.defineProperty(P, 'disposed', {
-        get: function () { return state(this).disposed; }, enumerable: false, configurable: true,
+        get: Object.getOwnPropertyDescriptor({ get disposed() { return state(this).disposed; } }, 'disposed').get,
+        enumerable: false, configurable: true,
       });
       var dispose = isAsync ? function disposeAsync() {
         var self = this, s;
