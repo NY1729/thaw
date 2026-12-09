@@ -5619,9 +5619,15 @@ unsafe extern "C" fn server_set_number_option(
         "headersTimeout" => (*record).headers_timeout = value,
         "requestTimeout" => {
             (*record).request_timeout = value;
-            // Node: headersTimeout defaults to min(60000, requestTimeout) when requestTimeout is set (0 disables).
-            if value > 0.0 && (*record).headers_timeout > value {
-                (*record).headers_timeout = value;
+            // Node: headersTimeout defaults to min(60000, requestTimeout) when it was not given itself (so a
+            // requestTimeout of 0 also disables the header timeout).
+            let headers_given = SERVER_OPTIONS.lock().is_ok_and(|table| {
+                table.iter().any(|(state_id, option, _)| {
+                    *state_id == closure.context as usize && option == "headersTimeout"
+                })
+            });
+            if !headers_given {
+                (*record).headers_timeout = value.min(60000.0);
             }
         }
         "timeout" => (*record).timeout = value,

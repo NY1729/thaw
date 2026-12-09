@@ -4776,6 +4776,23 @@ impl<'a> FnLowerer<'a> {
             return self.lower_call(&routed);
         }
 
+        // `http.createServer(listener, ignored)`: Node treats a function first argument as the listener and ignores
+        // the rest (`typeof options === 'function'`), while the native signature takes the listener alone.
+        // ponytail: the ignored argument is dropped unevaluated; only side-effect-free forms are dropped.
+        if callee_name == "createServer"
+            && call.args.len() == 2
+            && call.args.iter().all(|arg| arg.spread.is_none())
+            && !matches!(call.args[0].expr.as_ref(), Expr::Object(_))
+            && matches!(call.args[1].expr.as_ref(), Expr::Lit(_) | Expr::Ident(_) | Expr::Object(_))
+            && self.signatures.get(&callee_name).is_some_and(|signature| {
+                matches!(signature.params.as_slice(), [HirType::Function(..) | HirType::CallableFunction(..)])
+            })
+        {
+            let mut trimmed = call.clone();
+            trimmed.args.truncate(1);
+            return self.lower_call(&trimmed);
+        }
+
         // `http.createServer(options, listener?)`: the native server takes only the listener, so the
         // options literal is dropped; `shouldUpgradeCallback` goes to the `__thaw_setShouldUpgrade` setter and the
         // plain-valued options to `__thaw_setNumberOption`, both chained on the server.
@@ -4833,6 +4850,8 @@ impl<'a> FnLowerer<'a> {
             let arg = |expr: Expr| swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(expr) };
             let mut server = Expr::Call(routed);
             let mut server_timeouts: Vec<(String, String, HirExpr)> = Vec::new();
+            // Option values the dynamic (Json) server must also expose as properties; see below.
+            let mut json_properties: Vec<(String, Expr)> = Vec::new();
             if let Some(should_upgrade) = should_upgrade {
                 server = chain(server, "__thaw_setShouldUpgrade", vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: should_upgrade }]);
             }
@@ -4889,11 +4908,37 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     value
                 };
+                if matches!(name.as_str(), "headersTimeout" | "requestTimeout" | "keepAliveTimeout" | "timeout") {
+                    json_properties.push((name.clone(), value.clone()));
+                }
                 let name_literal = Expr::Lit(Lit::Str(swc_ecma_ast::Str { span: call.span, value: name.as_str().into(), raw: None }));
                 server = chain(server, "__thaw_setNumberOption", vec![arg(name_literal), arg(value)]);
             }
+            // Node derives `headersTimeout = min(60000, requestTimeout)` when only `requestTimeout` is given.
+            if !json_properties.iter().any(|(name, _)| name == "headersTimeout") {
+                if let Some((_, request)) = json_properties.iter().find(|(name, _)| name == "requestTimeout").cloned() {
+                    let number = |value: f64| Expr::Lit(Lit::Num(swc_ecma_ast::Number { span: call.span, value, raw: None }));
+                    json_properties.push((
+                        "headersTimeout".into(),
+                        Expr::Cond(swc_ecma_ast::CondExpr {
+                            span: call.span,
+                            test: Box::new(Expr::Bin(swc_ecma_ast::BinExpr {
+                                span: call.span,
+                                op: swc_ecma_ast::BinaryOp::Lt,
+                                left: Box::new(request.clone()),
+                                right: Box::new(number(60000.0)),
+                            })),
+                            cons: Box::new(request),
+                            alt: Box::new(number(60000.0)),
+                        }),
+                    ));
+                }
+            }
             let lowered_server = self.lower_expr(&server)?;
-            if server_timeouts.is_empty() { return Ok(lowered_server); }
+            // A server that lowers to a dynamic (Json) value is a snapshot of the native record: the setters change
+            // the native state but not the snapshot, so the option properties are written onto it as well.
+            let server_is_json = matches!(self.infer_expr_type(&lowered_server)?, HirType::Json);
+            if server_timeouts.is_empty() && !server_is_json { return Ok(lowered_server); }
             let server_type = self.infer_expr_type(&lowered_server)?;
             let mut body = Vec::new();
             for (_, local, lowered) in &server_timeouts {
@@ -4925,9 +4970,34 @@ impl<'a> FnLowerer<'a> {
                     Vec::new(),
                 ));
             }
-            body.push(HirStmt::Return(Some(lowered_server)));
+            let mut json_local = None;
+            let returned = if server_is_json {
+                let local = format!("__thaw_server_json_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(local.clone(), HirType::Json);
+                body.push(HirStmt::Let(local.clone(), HirType::Json, lowered_server));
+                for (name, value) in json_properties {
+                    let assignment = Expr::Assign(swc_ecma_ast::AssignExpr {
+                        span: call.span,
+                        op: swc_ecma_ast::AssignOp::Assign,
+                        left: swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Member(MemberExpr {
+                            span: call.span,
+                            obj: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(local.as_str().into(), call.span))),
+                            prop: MemberProp::Ident(swc_ecma_ast::IdentName::new(name.as_str().into(), call.span)),
+                        })),
+                        right: Box::new(value),
+                    });
+                    body.push(HirStmt::Expr(self.lower_expr(&assignment)?));
+                }
+                json_local = Some(local.clone());
+                HirExpr::Var(local)
+            } else {
+                lowered_server
+            };
+            body.push(HirStmt::Return(Some(returned)));
             // The locals are bound inside the block; they must not be captured from the enclosing scope.
             for (_, local, _) in &server_timeouts { self.scope.remove(local); }
+            if let Some(local) = &json_local { self.scope.remove(local); }
             return Ok(self.block_as_expr(HirExpr::Block(body), server_type));
         }
 
