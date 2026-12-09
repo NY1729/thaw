@@ -680,6 +680,19 @@ impl<'a> FnLowerer<'a> {
         if !fields.iter().any(|(name, _)| name.starts_with("__thaw_class_identity_\u{1e}")) {
             return Ok(static_result);
         }
+        // The Json result is decoded into `result_type`: a nullable, optional or nullish member has no decoding from a
+        // bare Json value (it is a field of an object, where a missing key tells undefined from null).
+        fn decodes_from_json(ty: &HirType) -> bool {
+            match ty {
+                HirType::Optional(_) | HirType::Nullable(_) | HirType::Nullish(_) => false,
+                HirType::Array(element) => decodes_from_json(element),
+                HirType::Tuple(elements) | HirType::Union(elements) => elements.iter().all(decodes_from_json),
+                _ => true,
+            }
+        }
+        if !decodes_from_json(result_type) {
+            return Ok(static_result);
+        }
         let json = self.coerce_to_declared(&HirType::Json, object.clone())?;
         let Ok(extras) = with_extras(self, json).and_then(|e| self.coerce_to_declared(result_type, e)) else {
             return Ok(static_result);
