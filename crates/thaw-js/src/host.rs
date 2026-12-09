@@ -1721,9 +1721,56 @@ struct CompiledCallback {
     /// The realm the callback was first marshalled into, kept while that package is live so every later
     /// marshalling of the same closure reuses its cached function object (`Interp::callback_values`).
     owner: Option<usize>,
-    /// Keeps the closure environment alive for as long as JS may call it.
-    _root: thaw_arena::ArenaRoot,
+    /// Keeps the closure environment alive for as long as JS may call it. `None` once a releasable
+    /// callback was released.
+    _root: Option<thaw_arena::ArenaRoot>,
+    /// A graph callback is handed to JS as a function and cached weakly: when that function is
+    /// dropped the slot is released (its pin dropped, its id reused).
+    releasable: bool,
+    /// False for a released slot waiting on the free list.
+    live: bool,
+    /// The thread that took the pin (pins are thread-local): only that thread may drop it.
+    thread: std::thread::ThreadId,
 }
+
+/// Held by the JS function of a releasable callback; releases the callback slot when it is dropped.
+struct CallbackLease(usize);
+
+impl Drop for CallbackLease {
+    fn drop(&mut self) {
+        release_callback(self.0);
+    }
+}
+
+fn release_callback(id: usize) {
+    // The pin is dropped outside the lock.
+    let _root = {
+        let Ok(mut callbacks) = CALLBACKS.lock() else {
+            return;
+        };
+        let Some(c) = callbacks.get_mut(id) else {
+            return;
+        };
+        if !c.live {
+            return;
+        }
+        c.live = false;
+        c.adapter = 0;
+        c.context = 0;
+        c.identity = 0;
+        let root = c._root.take();
+        let same_thread = c.thread == std::thread::current().id();
+        CALLBACK_FREE.lock().unwrap().push(id);
+        (root, same_thread)
+    };
+    // A pin taken on another thread cannot be released here: leak it, as an unreleased callback does.
+    if !_root.1 {
+        std::mem::forget(_root.0);
+    }
+}
+
+/// Released callback slots, reused by the next registration.
+static CALLBACK_FREE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 // SAFETY: the table is only appended to and read, and no entry is ever dropped, so its `ArenaRoot` pins
 // are never released on a thread other than the one that took them. Coroutine threads dispatch these
@@ -4634,8 +4681,66 @@ pub extern "C" fn thaw_tjs_error_from_tagged_handle(value: *const c_char) -> Han
     })())
 }
 
+/// The wrapper of a native object, held weakly when it is an object so that it (and its pin on the
+/// native allocation) is dropped once nothing else references it.
+enum WrapperRef {
+    Weak(Weak<crate::ObjData>),
+    Strong(Value),
+}
+
+impl WrapperRef {
+    fn new(v: &Value) -> Self {
+        match v {
+            Value::Object(o) => WrapperRef::Weak(Rc::downgrade(o)),
+            other => WrapperRef::Strong(other.clone()),
+        }
+    }
+    fn get(&self) -> Option<Value> {
+        match self {
+            WrapperRef::Weak(w) => w.upgrade().map(Value::Object),
+            WrapperRef::Strong(v) => Some(v.clone()),
+        }
+    }
+    fn is_live(&self) -> bool {
+        match self {
+            WrapperRef::Weak(w) => w.strong_count() > 0,
+            WrapperRef::Strong(_) => true,
+        }
+    }
+}
+
 /// `(owning package, wrapper, pin on the native allocation)`.
-type NativeWrapper = (usize, Value, thaw_arena::ArenaRoot);
+type NativeWrapper = (usize, WrapperRef, thaw_arena::ArenaRoot);
+
+/// Drops registry entries whose wrapper is gone, releasing their pins on the native allocations.
+fn purge_dead_native_wrappers(m: &mut HashMap<(usize, String), NativeWrapper>) {
+    let dead: Vec<(usize, String)> = m
+        .iter()
+        .filter(|(_, e)| !e.1.is_live())
+        .map(|(k, _)| k.clone())
+        .collect();
+    if dead.is_empty() {
+        return;
+    }
+    for key in &dead {
+        m.remove(key);
+        NATIVE_LAYOUTS.with(|l| {
+            let mut l = l.borrow_mut();
+            if let Some(v) = l.get_mut(&key.0) {
+                v.retain(|x| x != &key.1);
+                if v.is_empty() {
+                    l.remove(&key.0);
+                }
+            }
+        });
+    }
+    NATIVE_OWNERS.with(|o| {
+        o.borrow_mut().retain(|_, pairs| {
+            pairs.retain(|p| m.contains_key(p));
+            !pairs.is_empty()
+        });
+    });
+}
 
 thread_local! {
     /// The canonical wrapper of each projected native object: `(pointer, layout)` -> `(package, wrapper)`.
@@ -4652,6 +4757,8 @@ thread_local! {
     /// `layoutContains` does.
     static NATIVE_LAYOUTS: RefCell<HashMap<usize, Vec<String>>> =
         RefCell::new(HashMap::new());
+    /// Registry size at which dead weak wrappers are next purged (amortized).
+    static NATIVE_PURGE_AT: Cell<usize> = const { Cell::new(1024) };
 }
 
 /// The prefix of a class identity name (the chain of class names follows it).
@@ -4766,7 +4873,9 @@ pub extern "C" fn thaw_tjs_lookup_native_object(
                     "[tjs] lookup_native_object ptr={pointer:?} layout={layout:?} -> {outcome}"
                 );
             }
-            entry.map_or(0, |(owner, value, _)| store_handle(*owner, value.clone()))
+            entry
+                .and_then(|(owner, value, _)| Some((*owner, value.get()?)))
+                .map_or(0, |(owner, value)| store_handle(owner, value))
         }))
     })())
 }
@@ -4791,6 +4900,15 @@ pub extern "C" fn thaw_tjs_intern_native_object(
                 eprintln!("[tjs] intern_native_object ptr={pointer:?} layout={layout:?}");
             }
             let key = (pointer as usize, layout);
+            NATIVE_PURGE_AT.with(|at| {
+                if m.len() >= at.get() {
+                    purge_dead_native_wrappers(&mut m);
+                    at.set((m.len() * 2).max(1024));
+                }
+            });
+            if m.get(&key).is_some_and(|e| !e.1.is_live()) {
+                purge_dead_native_wrappers(&mut m);
+            }
             if !m.contains_key(&key) {
                 NATIVE_LAYOUTS.with(|l| {
                     l.borrow_mut().entry(key.0).or_default().push(key.1.clone());
@@ -4805,10 +4923,11 @@ pub extern "C" fn thaw_tjs_intern_native_object(
                 }
                 // SAFETY: the compiler passes a live arena allocation; the root pins it.
                 let root = thaw_arena::ArenaRoot::new(pointer as usize);
-                m.insert(key.clone(), (owner, candidate, root));
+                m.insert(key.clone(), (owner, WrapperRef::new(&candidate), root));
             }
             let entry = &m[&key];
-            store_handle(entry.0, entry.1.clone())
+            let value = entry.1.get().unwrap_or(candidate);
+            store_handle(entry.0, value)
         }))
     })());
     thaw_tjs_release_handle(candidate_handle as i64);
@@ -4821,15 +4940,25 @@ fn native_owner_pointer_hex(v: &Value) -> String {
     let Value::Object(obj) = v else {
         return String::new();
     };
-    NATIVE_OWNERS.with(|o| {
-        o.borrow()
-            .get(&(Rc::as_ptr(obj) as usize))
-            .and_then(|owners| {
-                owners
-                    .iter()
-                    .find(|(_, layout)| layout_contains(layout, ""))
+    live_native_owners(obj)
+        .iter()
+        .find(|(_, layout)| layout_contains(layout, ""))
+        .map_or_else(String::new, |(pointer, _)| format!("{pointer:x}"))
+}
+
+/// The `(pointer, layout)` pairs `obj` is the live canonical wrapper of. A dead wrapper's address
+/// can be reused, so each pair is checked against the registry entry's own wrapper.
+fn live_native_owners(obj: &Obj) -> Vec<(usize, String)> {
+    let address = Rc::as_ptr(obj) as usize;
+    let pairs = NATIVE_OWNERS.with(|o| o.borrow().get(&address).cloned().unwrap_or_default());
+    NATIVE_OBJECTS.with(|m| {
+        let m = m.borrow();
+        pairs
+            .into_iter()
+            .filter(|p| {
+                matches!(m.get(p), Some((_, WrapperRef::Weak(w), _)) if std::ptr::eq(w.as_ptr(), Rc::as_ptr(obj)))
             })
-            .map_or_else(String::new, |(pointer, _)| format!("{pointer:x}"))
+            .collect()
     })
 }
 
@@ -4850,26 +4979,22 @@ pub extern "C" fn thaw_tjs_native_object_pointer(
         let Some(Value::Object(obj)) = value else {
             return Ok(0);
         };
-        Ok(NATIVE_OWNERS.with(|o| {
-            let o = o.borrow();
-            let owners = o.get(&(Rc::as_ptr(&obj) as usize));
+        Ok({
+            let owners = live_native_owners(&obj);
             if trace {
-                for (pointer, layout) in owners.into_iter().flatten() {
+                for (pointer, layout) in &owners {
                     eprintln!("[tjs]   owner ptr={pointer:?} layout={layout:?}");
                 }
             }
             let result = owners
-                .and_then(|owners| {
-                    owners
-                        .iter()
-                        .find(|(_, layout)| layout_contains(layout, &expected))
-                })
+                .iter()
+                .find(|(_, layout)| layout_contains(layout, &expected))
                 .map_or(0, |(pointer, _)| *pointer as i64);
             if trace {
                 eprintln!("[tjs]   result={result:?}");
             }
             result
-        }))
+        })
     })())
 }
 
@@ -6126,11 +6251,13 @@ fn register_callback(
     let mut callbacks = CALLBACKS.lock().unwrap();
     let (adapter, context) = (adapter as usize, context as usize);
     if let Some(id) = callbacks.iter().position(|c| {
-        (if identity != 0 && c.identity != 0 {
-            c.identity == identity
-        } else {
-            c.adapter == adapter && c.context == context
-        }) && c.params == params
+        c.live
+            && (if identity != 0 && c.identity != 0 {
+                c.identity == identity
+            } else {
+                c.adapter == adapter && c.context == context
+            })
+            && c.params == params
             && c.graph == graph
             && c.finish == finish
             && c.has_rest == has_rest
@@ -6139,7 +6266,7 @@ fn register_callback(
     }) {
         return id as i64;
     }
-    callbacks.push(CompiledCallback {
+    let entry = CompiledCallback {
         adapter,
         context,
         identity,
@@ -6150,8 +6277,16 @@ fn register_callback(
         mask,
         method,
         owner: None,
-        _root: thaw_arena::ArenaRoot::new(context),
-    });
+        _root: Some(thaw_arena::ArenaRoot::new(context)),
+        releasable: graph,
+        live: true,
+        thread: std::thread::current().id(),
+    };
+    if let Some(id) = CALLBACK_FREE.lock().unwrap().pop() {
+        callbacks[id] = entry;
+        return id as i64;
+    }
+    callbacks.push(entry);
     callbacks.len() as i64 - 1
 }
 
@@ -6262,7 +6397,19 @@ fn callback_value(it: &mut Interp, id: usize) -> Value {
     if let Some(v) = it.callback_values.get(&id) {
         return v.clone();
     }
-    let function = it.native(move |it, this, args| call_compiled(it, id, this, args));
+    if let Some(o) = it.callback_weak.get(&id).and_then(Weak::upgrade) {
+        return Value::Object(o);
+    }
+    let releasable = CALLBACKS
+        .lock()
+        .unwrap()
+        .get(id)
+        .is_some_and(|c| c.releasable && c.live);
+    let lease = releasable.then(|| Rc::new(CallbackLease(id)));
+    let function = it.native(move |it, this, args| {
+        let _held = &lease;
+        call_compiled(it, id, this, args)
+    });
     if let Value::Object(o) = &function {
         // marks a compiled function so `construct_with` runs it as an ordinary function, not a builtin
         crate::put_hidden(o, "@@hostcb", Value::Bool(true));
@@ -6288,7 +6435,18 @@ fn callback_value(it: &mut Interp, id: usize) -> Value {
         );
         crate::put_hidden(o, "__thaw_label__", Value::str(&label));
     }
-    it.callback_values.insert(id, function.clone());
+    match (&function, releasable) {
+        (Value::Object(o), true) => {
+            if it.callback_weak.len() >= it.callback_weak_purge_at {
+                it.callback_weak.retain(|_, w| w.strong_count() > 0);
+                it.callback_weak_purge_at = (it.callback_weak.len() * 2).max(1024);
+            }
+            it.callback_weak.insert(id, Rc::downgrade(o));
+        }
+        _ => {
+            it.callback_values.insert(id, function.clone());
+        }
+    }
     function
 }
 

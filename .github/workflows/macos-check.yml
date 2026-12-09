@@ -51,6 +51,11 @@ jobs:
           fi
           echo "$prefix/bin" >> "$GITHUB_PATH"
           echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
+          # The release tarball's static libraries hold LLVM 22 bitcode (LTO objects) that Apple's ld (LLVM 17) cannot
+          # read; link with the lld from the same LLVM, whose built-in LTO reads them (and add the SDK libc++: the LLVM tarball libc++.dylib does not re-export libc++abi for lld, and LTO-generated code needs new/delete; the rpath finds that dylib at run time). RUSTFLAGS replaces the
+          # `.cargo/config.toml` rustflags, so repeat force-frame-pointers.
+          ls "$prefix/bin" | grep -i lld || true
+          echo "RUSTFLAGS=-C force-frame-pointers=yes -C link-arg=-fuse-ld=$prefix/bin/ld64.lld -C link-arg=$(xcrun --show-sdk-path)/usr/lib/libc++.tbd -C link-arg=-Wl,-rpath,$prefix/lib" >> "$GITHUB_ENV"
       - name: cargo check
         run: |
           set -o pipefail
