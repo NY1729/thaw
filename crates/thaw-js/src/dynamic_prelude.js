@@ -159,6 +159,22 @@
     return bound;
   };
   globalThis.__thaw_json_host_instanceof = (value, constructor) => value instanceof constructor;
+  // Per-evaluation class identity of a lifted class that captures locals: token -> the prototype that evaluation's
+  // instances inherit from (it inherits the lifted class's own prototype and names the evaluation's constructor).
+  // ponytail: one entry per evaluation is kept for the life of the program; weak refs once evaluations must be collected.
+  const thawEvalPrototypes = new thawGraphMapConstructor();
+  thawGraphDefineProperty(globalThis, '__thaw_register_eval_ctor', {
+    value: (token, name, liftedName, constructor) => {
+      // linked below to the lifted class's wrapper prototype chain when its first instance is projected
+      const proto = thawGraphObjectCreate(Object.prototype);
+      thawGraphDefineProperty(proto, 'constructor', { value: constructor, writable: true, configurable: true });
+      thawGraphDefineProperty(constructor, 'prototype', { value: proto, writable: false, enumerable: false, configurable: false });
+      thawGraphDefineProperty(constructor, 'name', { value: name, configurable: true });
+      thawGraphApply(thawGraphMapSet, thawEvalPrototypes, [token, proto]);
+      return constructor;
+    },
+    writable: false, configurable: false,
+  });
   // Stand-in class prototypes by suffix ancestry (`Derived\u001fBase`), shared by all wrappers.
   const thawProjectionChains = new thawGraphMapConstructor();
   // Class-instance wrapper -> its declared-key positions (a WeakMap: the wrappers are held weakly by the native-object table).
@@ -342,8 +358,32 @@
         }
         } finally { syncing = false; }
       };
+      // A lifted class that captures locals carries its evaluation token: the wrapper inherits from that
+      // evaluation's prototype (so `x.constructor` and `x instanceof F` are per evaluation). The token is read
+      // on first use of the constructor or prototype, once the wrapper is interned (its methods need the owner).
+      let evalLinked = !(isClass && real === 0);
+      const linkEval = () => {
+        if (evalLinked) return;
+        evalLinked = true;
+        if (thawEvalPrototypes.size === 0) return;
+        const own = thawGraphReflectOwnKeys(chain[0]);
+        for (let i = 0; i < own.length; i++) {
+          if (typeof own[i] === 'string' && thawGraphApply(thawStringStartsWith, own[i], ['__thaw_tokof_'])) {
+            let token;
+            try { token = wrapper[own[i]](); } catch (error) { evalLinked = false; return; }
+            const proto = thawGraphApply(thawGraphMapGet, thawEvalPrototypes, [token]);
+            if (proto !== undefined) {
+              thawGraphObjectSetPrototypeOf(proto, chain[0]);
+              thawGraphObjectSetPrototypeOf(target, proto);
+            }
+            return;
+          }
+        }
+      };
       wrapper = new thawGraphProxy(target, {
+        getPrototypeOf() { linkEval(); return thawGraphGetPrototypeOf(target); },
         get(_target, key, receiver) {
+          if (key === 'constructor') linkEval();
           sync();
           const index = thawGraphApply(thawGraphMapGet, positions, [key]);
           if (index === undefined) return thawGraphReflectGet(target, key, receiver);
