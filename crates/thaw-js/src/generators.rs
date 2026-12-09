@@ -485,6 +485,50 @@ impl Interp {
         }
     }
 
+    /// One AsyncFromSyncIterator step as `for await` sees it: `valueWrapper = PromiseResolve(%Promise%, value)`
+    /// whose settlement resolves the step's own promise one tick later, which is then awaited (two ticks and two
+    /// constructor lookups for a promise value). Yields the awaited value.
+    pub(crate) fn async_from_sync_value(&mut self, value: Value) -> R<Value> {
+        let step = self.new_promise();
+        let wrapper = match self.promise_resolve_value(value) {
+            Ok(w) => w,
+            // an abrupt PromiseResolve rejects the step's promise, which is still awaited
+            Err(Ctl::Throw(e)) => {
+                self.reject_promise(&step, e);
+                return self.await_value(Value::Object(step));
+            }
+            Err(e) => return Err(e),
+        };
+        let (s1, s2) = (step.clone(), step.clone());
+        let on_ful = self.native(move |it, _, a| {
+            it.resolve_promise(&s1, arg(a, 0))?;
+            Ok(Value::Undefined)
+        });
+        let on_rej = self.native(move |it, _, a| {
+            it.reject_promise(&s2, arg(a, 0));
+            Ok(Value::Undefined)
+        });
+        self.promise_then_native(&Value::Object(wrapper), on_ful, on_rej);
+        self.await_value(Value::Object(step))
+    }
+
+    /// AsyncIteratorClose body: `GetMethod(iterator, "return")`, its call, the await and the object check.
+    pub(crate) fn async_iterator_close(&mut self, iterator: &Value) -> R<()> {
+        let ret = self.get(iterator, "return")?;
+        if matches!(ret, Value::Undefined | Value::Null) {
+            return Ok(());
+        }
+        if !ret.is_callable() {
+            return self.throw_error("TypeError", "iterator.return is not a function");
+        }
+        let r = self.call(&ret, iterator, &[])?;
+        let r = self.await_value(r)?;
+        if !matches!(r, Value::Object(_)) {
+            return self.throw_error("TypeError", "Iterator result is not an object");
+        }
+        Ok(())
+    }
+
     /// `(iterator, next)` of a `Symbol.asyncIterator` iterable; `None` if it has none.
     pub(crate) fn get_async_iterator(&mut self, iterable: &Value) -> R<Option<(Value, Value)>> {
         if !matches!(iterable, Value::Object(_)) {
@@ -554,6 +598,8 @@ impl Interp {
                 Resume::Return(v) => {
                     let rf = self.get(&iter, "return")?;
                     if !rf.is_callable() {
+                        // an async generator awaits the value it returns past an iterator without `return`
+                        let v = if agen { self.await_value(v)? } else { v };
                         return Err(Ctl::Return(v));
                     }
                     let r = self.call(&rf, &iter, &[v])?;
@@ -571,6 +617,7 @@ impl Interp {
                         return Err(Ctl::Return(value));
                     }
                     received = self.yield_inner_result(&iter, r, agen, async_iter)?;
+                    received = self.unwrap_resumption(agen, received)?;
                     continue;
                 }
             };
@@ -588,6 +635,20 @@ impl Interp {
                 };
             }
             received = self.yield_inner_result(&iter, r, agen, async_iter)?;
+            received = self.unwrap_resumption(agen, received)?;
+        }
+    }
+
+    /// AsyncGeneratorUnwrapYieldResumption: a `return` resumption of an async generator awaits its value; a
+    /// rejection becomes a throw completion at the yield.
+    fn unwrap_resumption(&mut self, agen: bool, r: Resume) -> R<Resume> {
+        match r {
+            Resume::Return(v) if agen => match self.await_value(v) {
+                Ok(v) => Ok(Resume::Return(v)),
+                Err(Ctl::Throw(e)) => Ok(Resume::Throw(e)),
+                Err(e) => Err(e),
+            },
+            other => Ok(other),
         }
     }
 
