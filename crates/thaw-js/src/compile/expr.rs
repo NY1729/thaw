@@ -70,7 +70,10 @@ pub(crate) fn compile(g: &mut Gen, e: &a::Expr) -> CG<Ex> {
     match e {
         // a fresh RegExp object per evaluation, as `Interp::eval` does
         a::Expr::Lit(a::Lit::Regex(r)) => {
-            let (src, flags) = (r.exp.to_string(), r.flags.to_string());
+            let (src, flags) = (
+                crate::builtins::from_source(&r.exp).into_owned(),
+                r.flags.to_string(),
+            );
             Ok(mk_ex(move |it, _| bx(it.new_regexp(&src, &flags))))
         }
         a::Expr::Lit(l) => Ok(lit(lit_value(l)?)),
