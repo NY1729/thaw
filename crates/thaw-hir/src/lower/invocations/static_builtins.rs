@@ -5810,8 +5810,36 @@ impl<'a> FnLowerer<'a> {
                         return self.wrap_call_argument_bindings(result, &bindings);
                     }
                     if object.sym == *"Object" && property.sym == *"assign" {
-                        let (arguments, bindings) =
+                        let (mut arguments, bindings) =
                             self.lower_native_spread_values(&call.args, "Object.assign")?;
+                        // A class instance cannot grow new fields in its fixed layout: when a source carries a
+                        // key the class does not declare, the instance is assigned through its live dynamic
+                        // projection (same object identity, methods and `instanceof`), exactly like an `any`.
+                        if arguments.len() > 1 {
+                            if let HirType::Object(target_fields) = self.infer_expr_type(&arguments[0])? {
+                                if target_fields.first().is_some_and(|(marker, _)| marker.starts_with("__thaw_class_identity_\u{1e}")) {
+                                    let mut every_source_fits = true;
+                                    for source in &arguments[1..] {
+                                        every_source_fits &= match self.infer_expr_type(source)? {
+                                            HirType::Object(fields) => enumerable_field_order(&fields).into_iter().all(|index| {
+                                                let (name, ty) = &fields[index];
+                                                target_fields.iter().any(|(target_name, target_ty)| {
+                                                    target_name == name
+                                                        && (target_ty == ty
+                                                            || matches!(target_ty, HirType::Optional(payload) if payload.as_ref() == ty))
+                                                })
+                                            }),
+                                            _ => false,
+                                        };
+                                    }
+                                    if !every_source_fits {
+                                        // Exactly `const a: any = instance; Object.assign(a, ...)`: the `any` view
+                                        // writes through to the native object and returns itself.
+                                        arguments[0] = self.coerce_to_declared(&HirType::Json, arguments[0].clone())?;
+                                    }
+                                }
+                            }
+                        }
                         let Some((target, sources)) = arguments.split_first() else {
                             return Err("`Object.assign` expects at least one argument".into());
                         };
