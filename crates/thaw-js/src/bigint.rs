@@ -318,7 +318,7 @@ impl Interp {
             let b = this_big(it, this)?;
             let radix = match arg(args, 0) {
                 Value::Undefined => 10,
-                v => it.num(&v) as u32,
+                v => it.tonum(&v)? as u32,
             };
             if !(2..=36).contains(&radix) {
                 return it.throw_error("RangeError", "toString() radix must be between 2 and 36");
