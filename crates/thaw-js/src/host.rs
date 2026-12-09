@@ -4873,6 +4873,45 @@ pub extern "C" fn thaw_tjs_native_object_pointer(
     })())
 }
 
+/// The own enumerable keys a class-instance `any` alias gained beyond the class's declared fields, as JSON text
+/// (`{"k":v,..}` in own-key order), for the native object at `pointer`. Null when the object has no alias wrapper
+/// or no extras. The extras live on the canonical wrapper in `NATIVE_OBJECTS`, which also pins the allocation, so
+/// they last exactly as long as the native object. The caller destroys the text (`thaw_cstring_destroy`).
+#[no_mangle]
+pub extern "C" fn thaw_tjs_native_extras_json(pointer: *const c_void) -> *mut c_char {
+    if pointer.is_null() {
+        return ptr::null_mut();
+    }
+    let pointer = pointer as usize;
+    let wrapper = NATIVE_OBJECTS.with(|m| {
+        let m = m.borrow();
+        NATIVE_LAYOUTS.with(|l| {
+            l.borrow().get(&pointer)?.iter().find_map(|layout| {
+                m.get(&(pointer, layout.clone()))
+                    .map(|(owner, value, _)| (*owner, value.clone()))
+            })
+        })
+    });
+    let Some((owner, value)) = wrapper else {
+        return ptr::null_mut();
+    };
+    let text = with_package(owner, |p| {
+        let it = &mut p.interp;
+        default_realm_prelude_check(it)?;
+        let helper = it
+            .lookup(&it.global.clone(), "__thaw_native_extras_json")
+            .unwrap_or(Value::Undefined);
+        let answer = it
+            .call(&helper, &Value::Undefined, &[value])
+            .map_err(|c| classify(it, c))?;
+        Ok(it.to_str(&answer).to_string())
+    });
+    match text {
+        Ok(text) if !text.is_empty() => thaw_arena::owned_string(text),
+        _ => ptr::null_mut(),
+    }
+}
+
 /// As [`thaw_tjs_call_selected_method_graph_result`], the result kept as a new handle.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_call_selected_method_handle_graph_args_result(

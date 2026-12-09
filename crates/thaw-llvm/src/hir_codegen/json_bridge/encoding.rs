@@ -847,6 +847,50 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(phi.as_basic_value())
     }
 
+    /// Appends the extra own keys that an `any` alias of the class instance `object` gained to its JSON object
+    /// `json` (the engine answers with their JSON text; the weak symbol is null in a program without thaw-js).
+    fn compile_merge_class_alias_extras(
+        &mut self,
+        object: PointerValue<'ctx>,
+        json: PointerValue<'ctx>,
+    ) -> Result<(), String> {
+        let Some(query) = self.module.get_function("thaw_tjs_native_extras_json") else {
+            return Ok(());
+        };
+        let function = self.current_function();
+        let ask = self.context.append_basic_block(function, "class_alias_extras_ask");
+        let merge = self.context.append_basic_block(function, "class_alias_extras_merge");
+        let done = self.context.append_basic_block(function, "class_alias_extras_done");
+        let linked = self.builder.build_is_not_null(query.as_global_value().as_pointer_value(), "extras_symbol_linked")
+            .map_err(|error| error.to_string())?;
+        self.builder.build_conditional_branch(linked, ask, done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(ask);
+        let text = self.builder.build_call(query, &[object.into()], "class_alias_extras_text")
+            .map_err(|error| error.to_string())?.try_as_basic_value().basic()
+            .ok_or("extras query returned no value")?.into_pointer_value();
+        let found = self.builder.build_is_not_null(text, "class_alias_extras_found")
+            .map_err(|error| error.to_string())?;
+        self.builder.build_conditional_branch(found, merge, done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(merge);
+        let extras = self.builder.build_call(
+            self.module.get_function("thaw_json_parse").unwrap(), &[text.into()], "class_alias_extras_json",
+        ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
+            .ok_or("extras parse returned no value")?;
+        self.builder.build_call(
+            self.module.get_function("thaw_json_object_assign").unwrap(), &[json.into(), extras.into()],
+            "class_alias_extras_merge_into",
+        ).map_err(|error| error.to_string())?;
+        self.builder.build_call(
+            self.module.get_function("thaw_json_destroy").unwrap(), &[extras.into()], "class_alias_extras_release",
+        ).map_err(|error| error.to_string())?;
+        self.builder.build_call(
+            self.module.get_function("thaw_cstring_destroy").unwrap(), &[text.into()], "class_alias_extras_text_release",
+        ).map_err(|error| error.to_string())?;
+        self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(done);
+        Ok(())
+    }
+
     fn compile_native_object_to_json_monomorphic(
         &mut self,
         object: PointerValue<'ctx>,
@@ -994,7 +1038,28 @@ impl<'ctx> HirCompiler<'ctx> {
             self.builder.build_store(slot, initial).map_err(|error| error.to_string())?;
             ranks.push((index, slot));
         }
-        for _ in 0..ranks.len() {
+        // A selection sort over the runtime ranks, emitted as a real loop: one copy of the field writes instead of
+        // one copy per round (n rounds of n writes made the generated code, and the memory to build it, grow with the
+        // cube of the field count). A round that finds no remaining key leaves the loop.
+        let round_slot = self.builder.build_alloca(i64_type, "native_order_round")
+            .map_err(|error| error.to_string())?;
+        self.builder.build_store(round_slot, i64_type.const_zero())
+            .map_err(|error| error.to_string())?;
+        let round_function = self.current_function();
+        let round_head = self.context.append_basic_block(round_function, "native_order_round_head");
+        let round_body = self.context.append_basic_block(round_function, "native_order_round_body");
+        let rounds_done = self.context.append_basic_block(round_function, "native_order_rounds_done");
+        self.builder.build_unconditional_branch(round_head).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(round_head);
+        let round = self.builder.build_load(i64_type, round_slot, "native_order_round_index")
+            .map_err(|error| error.to_string())?.into_int_value();
+        let more_rounds = self.builder.build_int_compare(
+            IntPredicate::ULT, round, i64_type.const_int(ranks.len() as u64, false), "native_order_more_rounds",
+        ).map_err(|error| error.to_string())?;
+        self.builder.build_conditional_branch(more_rounds, round_body, rounds_done)
+            .map_err(|error| error.to_string())?;
+        self.builder.position_at_end(round_body);
+        {
             let mut minimum = i64_type.const_int(i64::MAX as u64, false);
             for (_, slot) in &ranks {
                 let rank = self.builder.build_load(i64_type, *slot, "native_field_rank")
@@ -1013,7 +1078,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 IntPredicate::EQ, minimum, i64_type.const_int(i64::MAX as u64, false),
                 "native_order_no_more_keys",
             ).map_err(|error| error.to_string())?;
-            self.builder.build_conditional_branch(absent, done, check)
+            self.builder.build_conditional_branch(absent, rounds_done, check)
                 .map_err(|error| error.to_string())?;
             self.builder.position_at_end(check);
             for (index, slot) in &ranks {
@@ -1056,7 +1121,24 @@ impl<'ctx> HirCompiler<'ctx> {
             self.builder.build_unconditional_branch(done)
                 .map_err(|error| error.to_string())?;
             self.builder.position_at_end(done);
+            let next_round = self.builder.build_int_add(round, i64_type.const_int(1, false), "native_order_next_round")
+                .map_err(|error| error.to_string())?;
+            self.builder.build_store(round_slot, next_round).map_err(|error| error.to_string())?;
+            self.builder.build_unconditional_branch(round_head).map_err(|error| error.to_string())?;
         }
+        self.builder.position_at_end(rounds_done);
+        }
+        // Own keys a class instance gained through an `any` alias (`p.z = 5`) live on that alias's wrapper in the
+        // JS engine; ask for them when the engine is part of the program.
+        if date_identity.is_none()
+            && fields.first().is_some_and(|(marker, _)| {
+                marker.starts_with("__thaw_class_identity_\u{1e}")
+                    && !marker["__thaw_class_identity_\u{1e}".len()..]
+                        .split('\u{1f}')
+                        .any(thaw_hir::is_error_family_name)
+            })
+        {
+            self.compile_merge_class_alias_extras(object, json.into_pointer_value())?;
         }
         // `q.stack = text` on a record with no `stack` slot lives in the runtime side table
         // (see `thaw_object_stack_assign`); an assigned one is an own enumerable key.
