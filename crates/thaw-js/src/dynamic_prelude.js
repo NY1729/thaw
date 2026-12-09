@@ -51,6 +51,10 @@
   const thawProjectedReceiverHas = WeakSet.prototype.has;
   const thawProjectedReceiverAdd = WeakSet.prototype.add;
   const thawNapiWeakSetAdd = WeakSet.prototype.add;
+  // A wrapper that holds keys outside the native layout (the JS shadow target is their only store) is
+  // pinned here: every other wrapper is held weakly and rebuilt on demand (host.rs NATIVE_OBJECTS).
+  const thawExtrasPinned = new Set();
+  const thawExtrasPin = Set.prototype.add;
   const thawOriginSerialGet = WeakMap.prototype.get;
   const thawOriginSerialSet = WeakMap.prototype.set;
   const thawClassProjectionSet = WeakMap.prototype.set;
@@ -322,9 +326,15 @@
           sync();
           const index = thawGraphApply(thawGraphMapGet, positions, [key]);
           // A key outside the fixed native layout lives on the JS shadow target only.
-          if (index === undefined) return thawGraphReflectSet(target, key, value);
+          if (index === undefined) {
+            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            return thawGraphReflectSet(target, key, value);
+          }
           if (accessors[index]) return thawGraphReflectSet(target, key, value, receiver);
-          if (isClass && methods[index]) return thawGraphReflectSet(target, key, value);
+          if (isClass && methods[index]) {
+            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            return thawGraphReflectSet(target, key, value);
+          }
           if (!(flags(wireKeys[index]) & 1)) return false;
           write(index, value);
           return true;
@@ -362,8 +372,14 @@
         defineProperty(_target, key, descriptor) {
           sync();
           const index = thawGraphApply(thawGraphMapGet, positions, [key]);
-          if (index === undefined) return thawGraphReflectDefineProperty(target, key, descriptor);
-          if (isClass && methods[index]) return thawGraphReflectDefineProperty(target, key, descriptor);
+          if (index === undefined) {
+            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            return thawGraphReflectDefineProperty(target, key, descriptor);
+          }
+          if (isClass && methods[index]) {
+            thawGraphApply(thawExtrasPin, thawExtrasPinned, [wrapper]);
+            return thawGraphReflectDefineProperty(target, key, descriptor);
+          }
           const before = thawGraphReflectGetOwnPropertyDescriptor(target, key);
           const updated = { ...descriptor };
           if (!accessors[index]) {
