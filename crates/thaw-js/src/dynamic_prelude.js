@@ -269,35 +269,62 @@
     writable: false, configurable: false,
   });
   thawGraphDefineProperty(globalThis, '__thaw_native_layout_wrapper', {
-    value: id => thawGraphApply(globalThis.__thaw_object_with_native_getters, undefined,
-      thawGraphApply(thawGraphMapGet, thawNativeLayouts, [id])),
+    value: id => {
+      const entry = thawGraphApply(thawGraphMapGet, thawNativeLayouts, [id]);
+      return thawGraphApply(globalThis.__thaw_object_with_native_getters, entry, entry.template);
+    },
     writable: false, configurable: false,
   });
   thawGraphDefineProperty(globalThis, '__thaw_object_with_native_getters', {
-    value: (...all) => {
+    value: function (...all) {
       // A numeric first argument is the compile site: its arguments become that site's shared template.
       let template = all;
+      // `this` is the site's entry when a later wrapper is built from it: what is derived from the template alone
+      // (keys, positions, class names) is computed once per site.
+      let entry = this;
       if (typeof all[0] === 'number') {
         template = thawGraphApply(thawGraphArraySlice, all, [1]);
-        thawGraphApply(thawGraphMapSet, thawNativeLayouts, [all[0], template]);
+        entry = { template, shared: undefined };
+        thawGraphApply(thawGraphMapSet, thawNativeLayouts, [all[0], entry]);
       }
-      const [wireKeys, readable, writable, accessors, methods, ...rest] = template;
-      // Symbol-keyed members arrive as wire text (`\u001f@@name`, registered/unique
-      // symbol text): the JS-visible keys are the mapped Symbols, native callbacks keep wire text.
-      const keys = thawGraphApply(thawGraphArrayMap, wireKeys, [thawPropertyKey]);
-      // A class instance passes its class name before the callbacks: its method
-      // keys become non-enumerable members of a prototype that names the class.
-      const ancestry = typeof rest[0] === 'string' ? rest[0] : undefined;
-      const callbacks = ancestry === undefined ? rest : thawGraphApply(thawGraphArraySlice, rest, [1]);
+      let shared = entry !== undefined && entry !== globalThis && typeof entry === 'object' ? entry.shared : undefined;
+      if (shared === undefined) {
+        const [wireKeys, readable, writable, accessors, methods, ...rest] = template;
+        // Symbol-keyed members arrive as wire text (`\u001f@@name`, registered/unique
+        // symbol text): the JS-visible keys are the mapped Symbols, native callbacks keep wire text.
+        const sharedKeys = thawGraphApply(thawGraphArrayMap, wireKeys, [thawPropertyKey]);
+        // A class instance passes its class name before the callbacks: its method
+        // keys become non-enumerable members of a prototype that names the class.
+        const sharedAncestry = typeof rest[0] === 'string' ? rest[0] : undefined;
+        const sharedPositions = new thawGraphMapConstructor();
+        for (let i = 0; i < sharedKeys.length; i++) thawGraphApply(thawGraphMapSet, sharedPositions, [sharedKeys[i], i]);
+        const sharedCallbacks = sharedAncestry === undefined ? rest : thawGraphApply(thawGraphArraySlice, rest, [1]);
+        const sharedState = thawGraphApply(thawGraphArraySlice, sharedCallbacks, [sharedKeys.length * 2]);
+        let sharedHasAccessor = false;
+        for (let i = 0; i < sharedKeys.length; i++) if (accessors[i]) sharedHasAccessor = true;
+        shared = {
+          wireKeys, readable, writable, accessors, methods, state: sharedState,
+          defineWrites: thawGraphApply(thawGraphArraySlice, sharedState, [8]),
+          hasAccessor: sharedHasAccessor && true, closedAccessors: accessors[sharedKeys.length] !== true,
+          keys: sharedKeys, ancestry: sharedAncestry, positions: sharedPositions,
+          callbacks: sharedCallbacks,
+          names: undefined, displayName: sharedAncestry,
+        };
+        if (entry !== undefined && entry !== globalThis && typeof entry === 'object' && entry.template === template) entry.shared = shared;
+      }
+      const { wireKeys, readable, writable, accessors, methods } = shared;
+      const keys = shared.keys;
+      const ancestry = shared.ancestry;
+      const callbacks = shared.callbacks;
       const isClass = ancestry !== undefined;
       const target = {};
-      let displayName = ancestry;
+      let displayName = shared.displayName;
       // `chain[k]` is the prototype of `names[k]`; `real` is the first level with a real JS class.
       let names;
       let chain;
       let real;
       if (isClass) {
-        names = thawGraphApply(thawStringSplit, ancestry, ['\u001f']);
+        names = shared.names ??= thawGraphApply(thawStringSplit, ancestry, ['\u001f']);
         const display = name => {
           // Module-scoped classes are mangled `__thawmod<N>_Name`.
           if (thawGraphApply(thawStringStartsWith, name, ['__thawmod'])) {
@@ -306,7 +333,7 @@
           }
           return name;
         };
-        displayName = display(names[0]);
+        displayName = shared.displayName = display(names[0]);
         // A real class keeps `instanceof` and `constructor` exact and its own chain covers the
         // ancestors above it. Levels below it get named stand-ins, cached per suffix ancestry so
         // every wrapper of the class shares one chain.
@@ -336,9 +363,8 @@
         }
         thawGraphObjectSetPrototypeOf(target, chain[0]);
       }
-      const positions = new thawGraphMapConstructor();
+      const positions = shared.positions;
       for (let i = 0; i < keys.length; i++) {
-        thawGraphApply(thawGraphMapSet, positions, [keys[i], i]);
         // A class method is a prototype member in Node: it is reachable through `get`/`in`
         // below but is not an own property of the instance.
         if (isClass && methods[i]) {
@@ -369,11 +395,11 @@
           });
         }
       }
-      const state = thawGraphApply(thawGraphArraySlice, callbacks, [keys.length * 2]);
+      const state = shared.state;
       // state: extensible, sealed, frozen, setState, propertyFlags, setFlags, canFlags, clean (optional), then one
       // defining write per field
       const [extensible, sealed, frozen, setState, propertyFlags, setFlags, canFlags, clean] = state;
-      const defineWrites = thawGraphApply(thawGraphArraySlice, state, [8]);
+      const defineWrites = shared.defineWrites;
       let wrapper;
       const record = { target, positions, methods, isClass, protos: undefined };
       let extrasPinned = false;
@@ -622,9 +648,7 @@
           return true;
         },
       });
-      let hasAccessor = false;
-      for (let i = 0; i < keys.length; i++) if (accessors[i]) hasAccessor = true;
-      if (!hasAccessor && accessors[keys.length] !== true) thawGraphApply(thawNapiWeakSetAdd, thawNativeWrapperSet, [wrapper]);
+      if (!shared.hasAccessor && shared.closedAccessors) thawGraphApply(thawNapiWeakSetAdd, thawNativeWrapperSet, [wrapper]);
       thawGraphApply(thawProjectedReceiverAdd, thawProjectedReceivers, [wrapper]);
       thawGraphApply(thawClassProjectionSet, thawProjectionRecords, [wrapper, record]);
       if (isClass) thawGraphApply(thawClassProjectionSet, thawEvalLinkers, [wrapper, linkEval]);
