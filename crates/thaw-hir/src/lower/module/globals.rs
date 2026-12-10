@@ -122,7 +122,7 @@ fn lower_top_level_initializers(
         ModuleItem::Stmt(Stmt::Decl(Decl::Var(declaration))) => Some(declaration.as_ref()),
         _ => None,
     }));
-    for item in &module.body {
+    for (item_index, item) in module.body.iter().enumerate() {
         if let ModuleItem::Stmt(Stmt::Expr(statement)) = item {
             if statement.span == swc_common::DUMMY_SP {
                 if let Expr::Lit(Lit::Str(value)) = statement.expr.as_ref() {
@@ -387,12 +387,23 @@ fn lower_top_level_initializers(
                 | Decl::TsModule(_),
             )) => {}
             ModuleItem::Stmt(statement) => {
-                steps.extend(
-                    lowerer
-                        .lower_stmt_seq(statement)?
-                        .into_iter()
-                        .map(HirInitStep::Statement),
-                );
+                // A closure in this statement may name a global declared LATER (`setImmediate(() =>
+                // clearImmediate(b)); const b = setImmediate(..)`): it runs after both stores.
+                let later_names = declared_names(module.body[item_index + 1..].iter().filter_map(|item| match item {
+                    ModuleItem::Stmt(Stmt::Decl(Decl::Var(declaration))) => Some(declaration.as_ref()),
+                    _ => None,
+                }));
+                // Expression statements only: a block could read the name directly, before its store.
+                let later_names = if matches!(statement, Stmt::Expr(_)) { later_names } else { Vec::new() };
+                let seeded = seed_forward_globals(&mut lowerer, &later_names, global_types);
+                let lowered = lowerer.lower_stmt_seq(statement);
+                unseed_forward_globals(&mut lowerer, &seeded);
+                if let Stmt::Expr(expression) = statement {
+                    if let Some(early) = mentions_outside_closures(&expression.expr, &seeded) {
+                        return Err(format!("unknown variable `{early}`"));
+                    }
+                }
+                steps.extend(lowered?.into_iter().map(HirInitStep::Statement));
             }
             ModuleItem::ModuleDecl(_) => {
                 return Err("import/export declarations are not supported yet".into())
