@@ -4071,9 +4071,6 @@ impl<'a> FnLowerer<'a> {
             if matches!(callee_name.as_str(), "setTimeout" | "setInterval" | "setImmediate") {
                 note_timer_callback(&callee_name, &call.args);
             }
-            let binding = format!("__thaw_global_timer_{}", self.next_binding);
-            self.next_binding += 1;
-            self.scope.insert(binding.clone(), HirType::JsValue);
             let timer_handle = matches!(
                 callee_name.as_str(),
                 "setTimeout" | "setInterval" | "setImmediate"
@@ -4084,27 +4081,21 @@ impl<'a> FnLowerer<'a> {
                 "setImmediate" => Some(1),
                 _ => None,
             };
-            let result = self.lower_dynamic_value_call(
-                &binding,
+            // The callee is an inline fresh lookup, not a bound local: the call releases its lease itself.
+            let callee = HirExpr::Call(
+                Box::new(HirExpr::Var("getDynamicValue".into())),
+                vec![HirExpr::Lit(HirLit::Str(if callee_name == "__thaw_adopt_socket" {
+                    // the socket must come from the user-visible `node:net` realm (`instanceof net.Socket`)
+                    "node:net::__thaw_adopt_socket".to_string()
+                } else {
+                    callee_name
+                }))],
+            );
+            return self.lower_dynamic_value_call_expr(
+                callee,
                 &call.args,
                 expected_return_hint.as_ref().or(timer_handle.as_ref()),
                 native_views_from,
-            )?;
-            return self.wrap_call_argument_bindings(
-                result,
-                &[(
-                    binding,
-                    HirType::JsValue,
-                    HirExpr::Call(
-                        Box::new(HirExpr::Var("getDynamicValue".into())),
-                        vec![HirExpr::Lit(HirLit::Str(if callee_name == "__thaw_adopt_socket" {
-                            // the socket must come from the user-visible `node:net` realm (`instanceof net.Socket`)
-                            "node:net::__thaw_adopt_socket".to_string()
-                        } else {
-                            callee_name
-                        }))],
-                    ),
-                )],
             );
         }
 
@@ -4115,21 +4106,12 @@ impl<'a> FnLowerer<'a> {
             && !self.scope.contains_key(&callee_name)
             && !self.signatures.contains_key(&callee_name)
         {
-            let binding = format!("__thaw_global_date_{}", self.next_binding);
-            self.next_binding += 1;
-            self.scope.insert(binding.clone(), HirType::JsValue);
-            let result = self.lower_dynamic_value_call(&binding, &call.args, Some(&HirType::Str), None)?;
-            return self.wrap_call_argument_bindings(
-                HirExpr::JsonAsString(Box::new(result)),
-                &[(
-                    binding,
-                    HirType::JsValue,
-                    HirExpr::Call(
-                        Box::new(HirExpr::Var("getDynamicValue".into())),
-                        vec![HirExpr::Lit(HirLit::Str(callee_name))],
-                    ),
-                )],
+            let callee = HirExpr::Call(
+                Box::new(HirExpr::Var("getDynamicValue".into())),
+                vec![HirExpr::Lit(HirLit::Str(callee_name))],
             );
+            let result = self.lower_dynamic_value_call_expr(callee, &call.args, Some(&HirType::Str), None)?;
+            return Ok(HirExpr::JsonAsString(Box::new(result)));
         }
 
         // Native callbacks crossing into JS engine need a live projection for

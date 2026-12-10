@@ -800,9 +800,15 @@ pub extern "C" fn thaw_object_copy_state(source: *const u8, target: *const u8) -
     true
 }
 
-/// Queries extensible (0), sealed (1), or frozen (2) state.
+/// Queries extensible (0), sealed (1), or frozen (2) state, or (3) whether the object is still entirely default:
+/// no integrity state, no descriptor flags and no alias-deleted field anywhere (a wrapper then has nothing to sync).
 #[no_mangle]
 pub extern "C" fn thaw_object_state(object: *const u8, query: u8) -> bool {
+    if query == 3 {
+        return !ANY_FIELD_DELETED.get()
+            && OBJECT_STATES.with(|states| states.borrow().get(&(object as usize)).is_none_or(|flags| *flags == 0))
+            && OBJECT_PROPERTY_FLAGS.with(|stored| !stored.borrow().contains_key(&(object as usize)));
+    }
     let flags = OBJECT_STATES.with(|states| {
         states
             .borrow()
@@ -1246,6 +1252,20 @@ mod object_state_tests {
             OBJECT_CLASS_IDENTITIES.with(|table| assert!(table.try_borrow_mut().is_ok()));
             assert!(thaw_object_set_state(&RESET_FRESH_OBJECT, 3));
         }
+    }
+
+    #[test]
+    fn object_state_query_three_reports_an_entirely_default_object() {
+        static UNTOUCHED: u8 = 0;
+        static FROZEN_OBJECT: u8 = 0;
+        std::thread::spawn(|| {
+            assert!(thaw_object_state(&UNTOUCHED, 3));
+            assert!(thaw_object_set_state(&FROZEN_OBJECT, 3));
+            assert!(!thaw_object_state(&FROZEN_OBJECT, 3));
+            assert!(thaw_object_state(&UNTOUCHED, 3));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
