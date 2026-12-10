@@ -5277,6 +5277,28 @@ fn cheerio_undici_is_stubbed_with_a_clear_error() {
     assert!(e.contains("undici is not available"), "{e}");
 }
 
+#[test]
+fn cheerio_undici_stub_comes_from_a_single_parse() {
+    let parts = crate::scan::parse_bundle(CHEERIO_UNDICI).ok().unwrap();
+    let stubs = parts
+        .factories
+        .iter()
+        .filter(|(k, _)| k == "thaw-js:undici-unavailable")
+        .count();
+    assert_eq!(stubs, 1);
+    assert_eq!(
+        parts.require_maps["cheerio/index.js"]["undici"],
+        "thaw-js:undici-unavailable"
+    );
+    // a bundle that only looks like cheerio's (no require of `undici/`) keeps no stub factory
+    let plain = CHEERIO_UNDICI.replace(r#""undici": "undici/index.js""#, "");
+    let parts = crate::scan::parse_bundle(&plain).ok().unwrap();
+    assert!(parts
+        .factories
+        .iter()
+        .all(|(k, _)| k != "thaw-js:undici-unavailable"));
+}
+
 use crate::host::Native;
 
 // A package bundle that embeds the retired-engine form of `node:worker_threads` (crates/thaw-registry builtins/system/workers.rs:
