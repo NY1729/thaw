@@ -1335,6 +1335,15 @@ impl<'a> FnLowerer<'a> {
                     let sparse_callback = self.expression_may_be_sparse_array(&member.obj);
                     let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
                     let array_type = self.infer_expr_type(&receiver)?;
+                    // A dynamic receiver the syntactic Json check missed (`lookup(..) ?? []`).
+                    if array_type == HirType::Json {
+                        return self.lower_json_dynamic_method_call_with_receiver(
+                            receiver,
+                            member.span,
+                            "map",
+                            &call.args,
+                        );
+                    }
                     if let HirType::Union(elements) = &array_type {
                         if elements.iter().all(|element| matches!(element, HirType::Array(_)))
                             && call.args.iter().all(|argument| argument.spread.is_none())
