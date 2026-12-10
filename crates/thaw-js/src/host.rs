@@ -1564,7 +1564,8 @@ impl Package {
                     // a rejection stays a (rejected) promise here: the native side settles its promise with it
                     match settled_now(it, r.clone()) {
                         Err(HostError::Thrown(_))
-                            if it.is_promise(&r) && matches!(it.promise_state(&r), Some(Err(_))) =>
+                            if it.is_promise(&r)
+                                && matches!(it.promise_state(&r), Some(Err(_))) =>
                         {
                             r
                         }
