@@ -132,6 +132,8 @@ struct FnLowerer<'a> {
     /// Names assigned somewhere after an uninitialized `let x: T;` in the
     /// same statement list (definite-assignment approximation).
     assigned_later: HashSet<Symbol>,
+    /// `name -> type` a self-referencing declaration must pre-bind on its retry (see `lower_var_decl_inner`).
+    recursive_type_hints: HashMap<Symbol, HirType>,
     awaited_bindings: HashSet<Symbol>,
     /// `name -> property` pairs assigned as `name.prop = ...` anywhere in a statement list (JS entries grow object literals).
     member_assignments: HashSet<(Symbol, Symbol)>,
