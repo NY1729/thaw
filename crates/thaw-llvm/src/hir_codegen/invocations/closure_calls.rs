@@ -465,12 +465,31 @@ impl<'ctx> HirCompiler<'ctx> {
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let function_type = self.function_type(params, ret)?;
         let closure = self.compile_expr(callee)?.into_pointer_value();
+        // A `Json` argument is borrowed by the callee. A fresh box the argument expression made (an object
+        // literal, a string literal, `undefined`) is destroyed after the call when the result cannot alias it:
+        // every `res.writeHead(200, { .. })` on a native response leaked its headers object.
+        let releases_json_args = matches!(
+            ret,
+            HirType::Void | HirType::Bool | HirType::F64 | HirType::Str | HirType::Recursive(_)
+        ) && params.contains(&HirType::Json);
+        if releases_json_args {
+            self.begin_owned_json_discard_frame();
+        }
         let mut compiled_args = vec![BasicMetadataValueEnum::from(closure)];
-        compiled_args.extend(
-            args.iter()
-                .map(|arg| self.compile_expr(arg).map(BasicMetadataValueEnum::from))
-                .collect::<Result<Vec<_>, _>>()?,
-        );
+        let compiled = args
+            .iter()
+            .map(|arg| self.compile_expr(arg).map(BasicMetadataValueEnum::from))
+            .collect::<Result<Vec<_>, _>>();
+        let compiled = match compiled {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                if releases_json_args {
+                    self.owned_json_discard_frames.pop();
+                }
+                return Err(error);
+            }
+        };
+        compiled_args.extend(compiled);
         self.guard_callable_closure(closure, "Value is not a function")?;
         let function_pointer = self
             .builder
@@ -498,6 +517,14 @@ impl<'ctx> HirCompiler<'ctx> {
                 .ok_or_else(|| format!("function value `{name}` does not return a value"))?
         };
         self.branch_on_pending_exception()?;
+        if releases_json_args {
+            for (param, argument) in params.iter().zip(&compiled_args[1..]) {
+                if let (HirType::Json, BasicMetadataValueEnum::PointerValue(pointer)) = (param, argument) {
+                    self.release_fresh_owned_json_operand((*pointer).into())?;
+                }
+            }
+            self.owned_json_discard_frames.pop();
+        }
         // `compiled_args[0]` is the closure itself; the rest line up with `args`.
         self.record_borrowed_jsvalue_args(args, &compiled_args[1..]);
         Ok(value)

@@ -184,6 +184,33 @@ impl<'ctx> HirCompiler<'ctx> {
                 if let (BasicValueEnum::IntValue(handle), Some(function)) = (value, builder.get_insert_block().and_then(|b| b.get_parent())) {
                     self.captured_js_retains.push((function, handle));
                 }
+                // The cell's own lease: remember it so releasing the local drops it too (a closure's capture
+                // of a local that is only borrowed otherwise leaks one lease per execution).
+                if let Some(function) = builder.get_insert_block().and_then(|b| b.get_parent()) {
+                    let key = (function.get_name().to_string_lossy().into_owned(), name.to_string());
+                    let flag = match self.js_promotion_retain_flags.get(&key) {
+                        Some(flag) => *flag,
+                        None => {
+                            let entry = function.get_first_basic_block().ok_or("function has no entry block")?;
+                            let entry_builder = self.context.create_builder();
+                            match entry.get_first_instruction() {
+                                Some(first) => entry_builder.position_before(&first),
+                                None => entry_builder.position_at_end(entry),
+                            }
+                            let flag = entry_builder
+                                .build_alloca(self.context.bool_type(), "js_promotion_retained")
+                                .map_err(|error| error.to_string())?;
+                            entry_builder
+                                .build_store(flag, self.context.bool_type().const_zero())
+                                .map_err(|error| error.to_string())?;
+                            self.js_promotion_retain_flags.insert(key, flag);
+                            flag
+                        }
+                    };
+                    builder
+                        .build_store(flag, self.context.bool_type().const_int(1, false))
+                        .map_err(|error| error.to_string())?;
+                }
                 None
             }
         } else {
