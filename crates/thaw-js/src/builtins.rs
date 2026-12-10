@@ -1274,10 +1274,15 @@ impl Interp {
                 } else {
                     split_astral_pattern(source)
                 };
-                let compiled = match regress::Regex::with_flags(
+                let traced = crate::mem_trace::startup_trace_on().then(std::time::Instant::now);
+                let compiled = regress::Regex::with_flags(
                     split_source.as_deref().unwrap_or(source),
                     engine_flags.as_str(),
-                ) {
+                );
+                if let Some(t) = traced {
+                    crate::mem_trace::startup_acc("regex compile", t.elapsed());
+                }
+                let compiled = match compiled {
                     Ok(r) => Rc::new(r),
                     Err(e) => {
                         return self.throw_error(

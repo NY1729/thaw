@@ -119,6 +119,13 @@ pub fn startup_mark(label: &str) {
     let now = Instant::now();
     let (first, last) = MARKS.with(|m| m.get()).unwrap_or((now, now));
     MARKS.with(|m| m.set(Some((first, now))));
+    if label.ends_with(": end") {
+        ACC.with(|a| {
+            for (what, ms, n) in a.borrow().iter() {
+                eprintln!("[startup] total {what}: {ms:.1} ms over {n}");
+            }
+        });
+    }
     if label == "after-build" {
         let (t, b, n) = PARSE.with(|p| p.get());
         eprintln!(
@@ -621,4 +628,28 @@ pub(crate) fn note_parse(d: std::time::Duration, bytes: usize) {
         let (t, b, n) = p.get();
         p.set((t + d.as_secs_f64() * 1e3, b + bytes, n + 1));
     });
+}
+
+thread_local! {
+    static ACC: std::cell::RefCell<Vec<(&'static str, f64, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Start-up trace: adds `d` to the running total of `what` (printed by the next `startup_mark` ending in `end`).
+pub(crate) fn startup_acc(what: &'static str, d: std::time::Duration) {
+    ACC.with(|a| {
+        let mut a = a.borrow_mut();
+        match a.iter_mut().find(|e| e.0 == what) {
+            Some(e) => {
+                e.1 += d.as_secs_f64() * 1e3;
+                e.2 += 1;
+            }
+            None => a.push((what, d.as_secs_f64() * 1e3, 1)),
+        }
+    });
+}
+
+/// `THAW_JS_STARTUP_TRACE` is set (the caller skips its timers otherwise).
+pub(crate) fn startup_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("THAW_JS_STARTUP_TRACE").is_some())
 }

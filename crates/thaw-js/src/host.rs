@@ -1122,6 +1122,7 @@ impl Loader {
         let Some(&(_, lo, hi)) = self.parts.lazy.iter().find(|(k, _, _)| k == key) else {
             return Ok(None);
         };
+        let traced = crate::mem_trace::startup_trace_on().then(std::time::Instant::now);
         let text = &self.parts.source[lo..hi];
         // `(function ...)` one byte earlier, so every span is the one the node has in the whole text
         let module = match thaw_parser::parse_script_snippet(&format!("({text})"), lo as u32) {
@@ -1141,11 +1142,18 @@ impl Loader {
         if matches!(&self.commonjs_contexts, Some(keys) if !keys.contains(key)) {
             crate::scan::make_strict(&mut func);
         }
+        if let Some(t) = traced {
+            crate::mem_trace::startup_acc("lazy factory parse", t.elapsed());
+        }
+        let traced = crate::mem_trace::startup_trace_on().then(std::time::Instant::now);
         let saved = std::mem::replace(&mut it.run_id, self.run_id);
         it.annotate_function(&mut func);
         let scope = it.global.clone();
         let made = it.function_value(None, &func, &scope);
         it.run_id = saved;
+        if let Some(t) = traced {
+            crate::mem_trace::startup_acc("lazy factory annotate+instantiate", t.elapsed());
+        }
         let made = made?;
         self.lazy_made
             .borrow_mut()
