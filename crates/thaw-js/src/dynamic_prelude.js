@@ -326,8 +326,10 @@
         }
       }
       const state = thawGraphApply(thawGraphArraySlice, callbacks, [keys.length * 2]);
-      const [extensible, sealed, frozen, setState, propertyFlags, setFlags, canFlags] = state;
-      const defineWrites = thawGraphApply(thawGraphArraySlice, state, [7]);
+      // state: extensible, sealed, frozen, setState, propertyFlags, setFlags, canFlags, clean (optional), then one
+      // defining write per field
+      const [extensible, sealed, frozen, setState, propertyFlags, setFlags, canFlags, clean] = state;
+      const defineWrites = thawGraphApply(thawGraphArraySlice, state, [8]);
       const stateReceiver = thawGraphObjectCreate(null);
       let wrapper;
       const record = { target, positions, methods, isClass };
@@ -357,8 +359,16 @@
       // so use a private empty holder instead.
       const flags = key => thawGraphNumber(thawGraphApply(propertyFlags, stateReceiver, [key]));
       let syncing = false;
+      let syncedClean = false;
       const sync = () => {
         if (syncing) return;
+        // An object whose native state is still entirely default (and was synced so) has nothing to bring over.
+        if (clean !== undefined) {
+          if (thawGraphApply(clean, stateReceiver, [])) {
+            if (syncedClean) return;
+            syncedClean = true;
+          } else syncedClean = false;
+        }
         syncing = true;
         try {
         // A direct native Object.freeze/seal/preventExtensions can run after
