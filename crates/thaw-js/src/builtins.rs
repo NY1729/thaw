@@ -1873,7 +1873,8 @@ impl Interp {
                 .map(|u| (Value::Str(units_str(&[u]).into()), true)),
             _ => None,
         };
-        if let Some((v, enumerable)) = string_own {
+        // (String.prototype keeps real own slots for these, which the builtin table pass fills in)
+        if let (Some((v, enumerable)), false) = (string_own, Rc::ptr_eq(o, &self.string_proto)) {
             let cur = Prop {
                 key: key.into(),
                 slot: Slot::Data(v),
