@@ -3590,7 +3590,12 @@ impl WireOut {
 
     /// A live object's handle node, recorded in `seen` so a second occurrence in this wire reuses it.
     fn lease_object(&mut self, v: &Value, id: u64) -> String {
-        let token = self.lease_known_object(id);
+        // a Symbol is an object here, but its `typeof` is `symbol`: it keeps the plain token (and its decoder query)
+        let token = if crate::is_symbol_object(v) {
+            self.lease(id)
+        } else {
+            self.lease_known_object(id)
+        };
         if let Value::Object(o) = v {
             self.seen.push((Rc::as_ptr(o), self.nodes.len() - 1));
         }
