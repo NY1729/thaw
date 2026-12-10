@@ -4048,6 +4048,12 @@ impl Interp {
         if self.proxy_set(o, key, &value, target, strict)? {
             return Ok(());
         }
+        // a String object's indices and `length` are read-only: the write is refused before any define
+        let string_fixed = matches!(&*o.kind.borrow(), Kind::Wrapper(Value::Str(s))
+            if key == "length" || array_index(key).is_some_and(|i| i < s.len16()));
+        if string_fixed {
+            return self.refuse_write(strict, o, key, Refusal::ReadOnly);
+        }
         if o.args_mapped.get() {
             o.args_write(key, &value);
         }
@@ -10147,6 +10153,8 @@ mod sab_tests;
 mod scope_odds_tests;
 #[cfg(test)]
 mod shadow_realm_tests;
+#[cfg(test)]
+mod singleton_misc_tests;
 #[cfg(test)]
 mod size_tests;
 #[cfg(test)]

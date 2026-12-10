@@ -456,7 +456,7 @@ fn plain_brand(o: &Obj) -> &'static str {
             _ => {}
         }
     }
-    if hidden("__target") {
+    if hidden("@@wrtarget") {
         return "WeakRef";
     }
     if hidden("__buf") {
@@ -1202,18 +1202,17 @@ fn put_regexp_slots(o: &Obj, source: &str, flags: &str) {
 
 /// `anonymous(params) {body}` for the `Function` constructor family: the last argument is the body,
 /// the others join with `,` into the parameter list (Function / GeneratorFunction / AsyncFunction).
-pub(crate) fn dynamic_function_source(it: &mut Interp, args: &[Value]) -> String {
-    let (body, params) = match args.split_last() {
-        Some((b, p)) => (
-            it.to_str(b),
-            p.iter()
-                .map(|v| it.to_str(v).to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        ),
-        None => ("".into(), String::new()),
+pub(crate) fn dynamic_function_source(it: &mut Interp, args: &[Value]) -> R<String> {
+    // each argument is converted in order (parameters first, the body last); an abrupt ToString propagates
+    let Some((b, p)) = args.split_last() else {
+        return Ok("anonymous(\n) {\n\n}".into());
     };
-    format!("anonymous({params}\n) {{\n{body}\n}}")
+    let mut params = Vec::with_capacity(p.len());
+    for v in p {
+        params.push(it.try_to_str(v)?.to_string());
+    }
+    let body = it.try_to_str(b)?;
+    Ok(format!("anonymous({}\n) {{\n{body}\n}}", params.join(",")))
 }
 
 /// `(max group nesting, capture group count)` of regex `src`. Escapes and character classes are skipped.
@@ -1863,6 +1862,27 @@ impl Interp {
                 }
                 coerced_len = Some(n);
             }
+        }
+        // a String object's indices and `length` are fixed (non-writable, non-configurable) data properties
+        let string_own = match &*o.kind.borrow() {
+            Kind::Wrapper(Value::Str(st)) if key == "length" => {
+                Some((Value::Number(st.len16() as f64), false))
+            }
+            Kind::Wrapper(Value::Str(st)) => array_index(key)
+                .and_then(|i| st.unit_at(i))
+                .map(|u| (Value::Str(units_str(&[u]).into()), true)),
+            _ => None,
+        };
+        // (String.prototype keeps real own slots for these, which the builtin table pass fills in)
+        if let (Some((v, enumerable)), false) = (string_own, Rc::ptr_eq(o, &self.string_proto)) {
+            let cur = Prop {
+                key: key.into(),
+                slot: Slot::Data(v),
+                enumerable,
+                writable: false,
+                configurable: false,
+            };
+            return Ok(redefine_allowed(&cur, &d));
         }
         // array elements and `length` have no Prop: their attributes derive from the object flags
         let arr_current = match &*o.kind.borrow() {
@@ -3312,7 +3332,7 @@ impl Interp {
             )))
         });
         let function = self.native(|it, _, args| {
-            let src = dynamic_function_source(it, args);
+            let src = dynamic_function_source(it, args)?;
             it.eval_function(&format!("function {src}"))
         });
         g.declare(
@@ -4207,7 +4227,9 @@ impl Interp {
         self.set_native(&sp, "substr", |it, this, args| {
             let s = this_str(it, this, "substr")?;
             let total = s.len16();
+            // ToIntegerOrInfinity first: -1.1 counts from the end as -1, and -0.5 as 0
             let n = it.tonum(&arg(args, 0))?;
+            let n = if n.is_nan() { 0.0 } else { n.trunc() };
             let from = if n < 0.0 {
                 (total as f64 + n).max(0.0) as usize
             } else {
@@ -4215,7 +4237,11 @@ impl Interp {
             };
             let len = match arg(args, 1) {
                 Value::Undefined => total - from,
-                v => (it.tonum(&v)?.max(0.0) as usize).min(total - from),
+                v => {
+                    let l = it.tonum(&v)?;
+                    let l = if l.is_nan() { 0.0 } else { l.trunc() };
+                    (l.max(0.0) as usize).min(total - from)
+                }
             };
             Ok(Value::Str(s.slice_units(from, from + len).into()))
         });
@@ -6013,6 +6039,7 @@ impl Interp {
             Value::Object(o) => crate::typed::typed_own_key(o, &key).unwrap_or_else(|| {
                 find_own(o, &key).is_some_and(|(_, e)| e)
                     || matches!(&*o.kind.borrow(), Kind::Array(items) if array_index(&key).is_some_and(|i| array_has_index(o, items, i)))
+                    || matches!(&*o.kind.borrow(), Kind::Wrapper(Value::Str(st)) if array_index(&key).is_some_and(|i| i < st.len16()))
             }),
             _ => false,
         })
