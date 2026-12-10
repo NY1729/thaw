@@ -2415,6 +2415,7 @@ include!("tests/external_classes.rs");
 include!("tests/overload_inference.rs");
 include!("tests/http_server_options_dynamic.rs");
 include!("tests/http_connection_event.rs");
+include!("tests/self_reference_forward_bindings.rs");
 include!("tests/shim_pruning.rs");
 include!("tests/x.rs");
 include!("tests/native_request_pause.rs");

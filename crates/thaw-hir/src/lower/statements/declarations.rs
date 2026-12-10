@@ -62,16 +62,34 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let Expr::Call(call) = expression else {
-            return false;
+        let args: &[swc_ecma_ast::ExprOrSpread] = match expression {
+            Expr::Call(call) => &call.args,
+            // `new Readable({ read() { rs.push(..) } })`: the constructor's callbacks see the binding too.
+            Expr::New(new_expr) => new_expr.args.as_deref().unwrap_or(&[]),
+            _ => return false,
         };
         let mentions = |expr: &Expr| {
             let mut finder = Finder { name, found: false };
             expr.visit_with(&mut finder);
             finder.found
         };
-        call.args.iter().any(|argument| match argument.expr.as_ref() {
+        args.iter().any(|argument| match argument.expr.as_ref() {
             Expr::Arrow(_) | Expr::Fn(_) => mentions(&argument.expr),
+            // An options object whose methods/callbacks mention the binding.
+            Expr::Object(object) => object.props.iter().any(|property| match property {
+                swc_ecma_ast::PropOrSpread::Prop(property) => match property.as_ref() {
+                    swc_ecma_ast::Prop::Method(_) | swc_ecma_ast::Prop::Getter(_) | swc_ecma_ast::Prop::Setter(_) => {
+                        let mut finder = Finder { name, found: false };
+                        property.visit_with(&mut finder);
+                        finder.found
+                    }
+                    swc_ecma_ast::Prop::KeyValue(pair) => {
+                        matches!(pair.value.as_ref(), Expr::Arrow(_) | Expr::Fn(_)) && mentions(&pair.value)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }),
             // `wrap(() => { server.address() })`: a forwarding wrapper keeps the callback.
             Expr::Call(wrapper) => wrapper
                 .args
@@ -79,6 +97,39 @@ impl<'a> FnLowerer<'a> {
                 .any(|inner| matches!(inner.expr.as_ref(), Expr::Arrow(_) | Expr::Fn(_)) && mentions(&inner.expr)),
             _ => false,
         })
+    }
+
+    /// A call/constructor initializer holding a closure anywhere inside it (an options object's callbacks, a
+    /// wrapper's argument, a chained call's receiver) that mentions `name`.
+    fn initializer_nested_closure_references(expression: &Expr, name: &str) -> bool {
+        use swc_ecma_visit::{Visit, VisitWith};
+
+        struct Finder<'a> {
+            name: &'a str,
+            closure_depth: usize,
+            found: bool,
+        }
+        impl Visit for Finder<'_> {
+            fn visit_ident(&mut self, identifier: &swc_ecma_ast::Ident) {
+                self.found |= self.closure_depth > 0 && identifier.sym == self.name;
+            }
+            fn visit_arrow_expr(&mut self, arrow: &swc_ecma_ast::ArrowExpr) {
+                self.closure_depth += 1;
+                arrow.visit_children_with(self);
+                self.closure_depth -= 1;
+            }
+            fn visit_function(&mut self, function: &swc_ecma_ast::Function) {
+                self.closure_depth += 1;
+                function.visit_children_with(self);
+                self.closure_depth -= 1;
+            }
+        }
+        if !matches!(expression, Expr::Call(_) | Expr::New(_)) {
+            return false;
+        }
+        let mut finder = Finder { name, closure_depth: 0, found: false };
+        expression.visit_with(&mut finder);
+        finder.found
     }
 
     fn initializer_closure_references(expression: &Expr, name: &str) -> bool {
@@ -862,6 +913,19 @@ impl<'a> FnLowerer<'a> {
                     {
                         Some(HirType::Function(vec![HirType::Json; arrow.params.len()], Box::new(HirType::Json)))
                     }
+                    // `const f = function again() { ..again.. }`: same untyped signature for a recursive named expression.
+                    Expr::Fn(function)
+                        if implicit_any()
+                            && var_decl.kind == VarDeclKind::Const
+                            && named_function_is_recursive(function)
+                            && !function.function.is_async
+                            && !function.function.is_generator
+                            && function.function.type_params.is_none()
+                            && function.function.return_type.is_none()
+                            && function.function.params.iter().all(|param| matches!(&param.pat, Pat::Ident(binding) if binding.type_ann.is_none())) =>
+                    {
+                        Some(HirType::Function(vec![HirType::Json; function.function.params.len()], Box::new(HirType::Json)))
+                    }
                     _ => None,
                 });
                 let source_annotation = annotated.clone();
@@ -872,10 +936,14 @@ impl<'a> FnLowerer<'a> {
                 let annotated = annotated.map(|ty| storage_type(binding.id.span, ty));
                 let recursive_binding_type = if Self::initializer_callback_references(init, &name)
                     || (annotated.is_some() && Self::initializer_closure_references(init, &name))
+                    || (annotated.is_none() && Self::initializer_nested_closure_references(init, &name))
                 {
                     // The callback is lowered now, against this pre-bound type, so it must equal the final storage
                     // type of the initializer (checked below). The initializer's own type is predicted here.
                     let predicted = (|| {
+                        if matches!(init, Expr::New(_)) {
+                            return self.trial_initializer_type(init, &name);
+                        }
                         let Expr::Call(call) = init else {
                             return None;
                         };
@@ -937,6 +1005,13 @@ impl<'a> FnLowerer<'a> {
                             )
                             })
                     })();
+                    // A shape the predictor does not know (a chained call, a wrapped callback): type the initializer
+                    // once with the name left dynamic.
+                    let predicted = predicted.or_else(|| {
+                        (annotated.is_none() && Self::initializer_nested_closure_references(init, &name))
+                            .then(|| self.trial_initializer_type(init, &name))
+                            .flatten()
+                    });
                     // The pre-bound type must be the storage type the value ends up with.
                     let predicted = predicted.map(|ty| storage_type(binding.id.span, ty));
                     match annotated.clone() {
