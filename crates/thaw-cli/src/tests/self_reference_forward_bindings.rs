@@ -72,3 +72,32 @@ setTimeout(function again() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "done 3\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn chained_call_initializer_whose_callback_reads_its_own_binding() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-chained_self_binding-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import * as http from "node:http";
+const server = http.createServer((q, r) => { r.end("x"); });
+server.listen(0, () => {
+  const port = (server.address() as any).port;
+  const req = http
+    .request({ port }, (res) => {
+      console.log("status", res.statusCode, typeof req.destroyed);
+      res.resume();
+      res.on("end", () => { server.close(); });
+    })
+    .on("error", () => {});
+  req.end();
+});
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "status 200 boolean\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
