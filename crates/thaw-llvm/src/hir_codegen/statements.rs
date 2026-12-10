@@ -834,6 +834,7 @@ impl<'ctx> HirCompiler<'ctx> {
             }
 
             HirStmt::Throw(expr) => {
+                self.compiled_throw = true;
                 let val = self.compile_throw_text(expr)?;
                 self.builder
                     .build_store(self.pending_exception().as_pointer_value(), val)
@@ -852,6 +853,7 @@ impl<'ctx> HirCompiler<'ctx> {
             }
 
             HirStmt::Try(body, catch_name, catch_body, hidden_tag) => {
+                self.compiled_throw = true;
                 self.compile_try(body, catch_name, catch_body, hidden_tag.as_deref())
             }
             HirStmt::Finally(body, suspended) => {

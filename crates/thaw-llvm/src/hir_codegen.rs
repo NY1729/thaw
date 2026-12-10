@@ -605,6 +605,10 @@ pub struct HirCompiler<'ctx> {
     /// The program calls `Object.freeze`/`seal`/`preventExtensions`, so native-array
     /// mutations consult the object-state table (otherwise no array can be locked).
     tracks_object_integrity: bool,
+    /// A `throw` statement was compiled, so an uncaught error may need the Node-style inspector.
+    compiled_throw: bool,
+    /// The program builds an Error value (`new Error(..)` and friends) somewhere.
+    builds_error_values: bool,
     /// Non-arrow Json receivers and live Json literals create owned boxes
     /// that may escape through generated globals or captured arena cells.
     tracks_owned_json_roots: bool,
@@ -977,6 +981,8 @@ impl<'ctx> HirCompiler<'ctx> {
             projects_native_objects: false,
             tracks_physical_object_layouts: false,
             tracks_object_integrity: false,
+            compiled_throw: false,
+            builds_error_values: false,
             tracks_owned_json_roots: false,
             terminal_had_exception: None,
             arena_polls: Vec::new(),
@@ -1027,6 +1033,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 || hir_contains_non_arrow_this_value(program);
         self.tracks_physical_object_layouts =
             hir_contains_named_call(program, "__thaw_register_native_object_layout");
+        self.builds_error_values = hir_contains_named_call(program, "__thaw_error_frame");
         self.tracks_object_integrity =
             hir_contains_named_call(program, "__thaw_object_set_state_and_return");
         self.declare_runtime_builtins();
