@@ -3007,7 +3007,7 @@ pub(crate) fn decode_wire_for(wire: &str, handle: u64) -> Result<(usize, Value),
 }
 
 fn decode_wire_in(wire: &str, callee: Option<usize>) -> Result<(usize, Value), String> {
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js decode: {wire}");
     }
     let Native::Object(top) = Native::from_json(wire).map_err(|e| e.to_string())? else {
@@ -3275,7 +3275,7 @@ pub extern "C" fn thaw_tjs_get_property_json_key_result(
 ) -> HandleResult {
     handle_result((|| {
         let (key, symbolic) = json_key_or_symbol(key_json)?;
-        if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+        if trace_wire() {
             eprintln!("thaw-js get({handle}, {key})");
         }
         on_handle(handle, |p, owner, v| {
@@ -3573,6 +3573,14 @@ impl WireOut {
         format!("{{\"r\":{}}}", self.nodes.len() - 1)
     }
 
+    /// As [`lease`](Self::lease) for a handle known to hold an object or function (never a BigInt), so the decoder
+    /// skips its `typeof` query.
+    fn lease_known_object(&mut self, id: u64) -> String {
+        self.leases.push(id);
+        self.nodes.push(format!("{{\"hdo\":{id}}}"));
+        format!("{{\"r\":{}}}", self.nodes.len() - 1)
+    }
+
     /// The node an object already has in this wire (its first occurrence), so a repeat is a back-reference.
     fn node_of(&self, v: &Value) -> Option<usize> {
         let Value::Object(o) = v else { return None };
@@ -3582,7 +3590,7 @@ impl WireOut {
 
     /// A live object's handle node, recorded in `seen` so a second occurrence in this wire reuses it.
     fn lease_object(&mut self, v: &Value, id: u64) -> String {
-        let token = self.lease(id);
+        let token = self.lease_known_object(id);
         if let Value::Object(o) = v {
             self.seen.push((Rc::as_ptr(o), self.nodes.len() - 1));
         }
@@ -3784,7 +3792,7 @@ impl WireOut {
 
 /// Register `wire` with the arena so the decoder accepts its leases (the producer-side grant).
 fn graph_ok(wire: String) -> ThawResult {
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js wire: {wire}");
     }
     let ptr = thaw_arena::owned_string(wire);
@@ -3816,7 +3824,7 @@ pub(crate) fn graph_result(r: Result<String, String>) -> ThawResult {
 /// not assimilated), a primitive is copied.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_capture_handle_graph_result(handle: u64) -> ThawResult {
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!(
             "thaw-js capture handle={handle} thread={:?}",
             std::thread::current().id()
@@ -4093,7 +4101,7 @@ fn array_buffer_bytes_json(v: &Value) -> String {
 /// 32 Object.prototype.toString tag, 33 array hole indices.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> ThawResult {
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js host_query({handle}, {operation})");
     }
     text_result(on_handle(handle, |p, _, v| {
@@ -4301,7 +4309,7 @@ pub extern "C" fn thaw_tjs_host_date_set_result(_handle: u64, _timestamp: f64) -
 /// 1 and 2 keys, 3 values); the elements of the returned array stay live handles.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_host_enumerate_result(handle: u64, operation: u8) -> ThawResult {
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js host_enumerate({handle}, {operation})");
     }
     graph_result(on_handle(handle, |p, owner, v| {
@@ -5006,7 +5014,7 @@ pub extern "C" fn thaw_tjs_lookup_native_object(
                         .and_then(|actual| m.get(&(pointer, actual.clone())))
                 })
             });
-            if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+            if trace_wire() {
                 let outcome = if entry.is_some() { "hit" } else { "miss" };
                 eprintln!(
                     "[tjs] lookup_native_object ptr={pointer:?} layout={layout:?} -> {outcome}"
@@ -5036,7 +5044,7 @@ pub extern "C" fn thaw_tjs_intern_native_object(
         let mut adopted = false;
         let handle = NATIVE_OBJECTS.with(|m| {
             let mut m = m.borrow_mut();
-            if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+            if trace_wire() {
                 eprintln!("[tjs] intern_native_object ptr={pointer:?} layout={layout:?}");
             }
             let key = (pointer as usize, layout);
@@ -5150,7 +5158,7 @@ pub extern "C" fn thaw_tjs_native_object_pointer(
     handle_result((|| {
         let expected = cstr(expected_layout).ok_or("native object pointer requires a layout")?;
         let value = slot(handle).map(|(_, v)| v);
-        let trace = std::env::var_os("THAW_JS_TRACE_WIRE").is_some();
+        let trace = trace_wire();
         if trace {
             eprintln!("[tjs] native_object_pointer handle={handle} expected_layout={expected:?}");
         }
@@ -5250,7 +5258,7 @@ pub extern "C" fn thaw_tjs_call_selected_method_handle_graph_args_result(
 #[no_mangle]
 pub extern "C" fn thaw_tjs_get_global(name: *const c_char) -> i64 {
     let Some(name) = cstr(name) else { return 0 };
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js get_global({name})");
     }
     let found = (|| -> Result<Option<(usize, Value)>, HostError> {
@@ -5290,7 +5298,7 @@ pub extern "C" fn thaw_tjs_get_global(name: *const c_char) -> i64 {
             store_handle(package, value)
         }
         _ => {
-            if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+            if trace_wire() {
                 eprintln!("thaw-js get_global: `{name}` is not defined");
             }
             0
@@ -5845,7 +5853,7 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
         exception_object_like: 0,
         error: ptr::null_mut(),
     };
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js iterator_step({iterator}, {mode})");
     }
     let outcome: Result<Result<i64, (i64, bool)>, String> = (|| {
@@ -6494,7 +6502,7 @@ fn register_graph_callback(
 ) -> HandleResult {
     // The compiler announces the closure identity right before this call (see `thaw_tjs_callback_identity`).
     let identity = PENDING_IDENTITY.with(|p| p.replace(0));
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!(
             "thaw-js register: params {param_count} mask {jsvalue_param_mask:#x} method {method}"
         );
@@ -6997,7 +7005,7 @@ pub(crate) fn original_js_exception_with(
     } else {
         packet.bigint
     };
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!(
             "thaw-js exc packet: tag={:#x} object={:#x} pending={:#x} native={:#x} aggregate={:#x} native_text={:#x} lookup={:#x} bigint={:#x} thread={:?}",
             packet.tag, packet.object, packet.pending, packet.native, packet.aggregate, packet.native_text, id, packet.bigint, std::thread::current().id()
@@ -7076,7 +7084,7 @@ pub(crate) fn take_callback_result(
         unsafe { thaw_arena::destroy_string(result) };
         s
     };
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js callback result: {out:?}");
     }
     if let Some(original) = packet.as_deref().and_then(original_js_exception) {
@@ -7192,7 +7200,7 @@ fn call_compiled_graph(
     let token = format!("{{\"r\":{root}}}");
     let leases = out.leases.clone();
     let wire = thaw_arena::owned_string(out.finish(token));
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         // SAFETY: `wire` is a fresh arena-owned string, read before it is handed to the adapter.
         let text = unsafe { std::ffi::CStr::from_ptr(wire) }.to_string_lossy();
         eprintln!("thaw-js callback wire: {text}");
@@ -7753,7 +7761,7 @@ fn call_compiled(it: &mut Interp, id: usize, this: &Value, args: &[Value]) -> R<
         unsafe { thaw_arena::destroy_string(result) };
         s
     };
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js callback({id}) result: {out:?} args={}", args.len());
     }
     if let Some(original) = packet.as_deref().and_then(original_js_exception) {
@@ -9829,7 +9837,7 @@ pub extern "C" fn thaw_tjs_call_typed_result(
             Some(rest) => (true, rest),
             None => (false, symbol),
         };
-        if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+        if trace_wire() {
             eprintln!("thaw-js call: {symbol} {args}");
         }
         LAST_THROWN.with(|t| t.borrow_mut().take());
@@ -10126,7 +10134,7 @@ mod live_result_lease_tests {
 
         let (token, out) = token_of(&mut it, &live);
         assert_eq!(token, "{\"r\":0}");
-        assert_eq!(out.nodes, vec![format!("{{\"hdl\":{id}}}")]);
+        assert_eq!(out.nodes, vec![format!("{{\"hdo\":{id}}}")]);
         assert_eq!(out.leases, vec![id]);
         assert_eq!(
             HANDLE_REFS.with(|r| r.borrow()[(id as usize & 0xffff_ffff) - 1]),
@@ -10198,7 +10206,7 @@ mod live_result_lease_tests {
             out.nodes
         );
         assert_eq!(out.leases.len(), 1, "{:?}", out.leases);
-        assert_eq!(out.nodes[1], format!("{{\"hdl\":{}}}", out.leases[0]));
+        assert_eq!(out.nodes[1], format!("{{\"hdo\":{}}}", out.leases[0]));
         thaw_tjs_release_handle(out.leases[0] as i64);
     }
 
@@ -10300,8 +10308,8 @@ mod live_result_lease_tests {
             "{:?}",
             out.nodes
         );
-        assert_eq!(out.nodes[1], format!("{{\"hdl\":{}}}", out.leases[0]));
-        assert_eq!(out.nodes[2], format!("{{\"hdl\":{}}}", out.leases[1]));
+        assert_eq!(out.nodes[1], format!("{{\"hdo\":{}}}", out.leases[0]));
+        assert_eq!(out.nodes[2], format!("{{\"hdo\":{}}}", out.leases[1]));
         for id in &out.leases {
             thaw_tjs_release_handle(*id as i64);
         }
