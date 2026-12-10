@@ -13,12 +13,68 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::host::for_other_realms;
-use crate::{Interp, Origin, Value};
+use crate::{Interp, Obj, Origin, Value};
+
+/// The published bindings. Dropped at thread exit it leaks its values: freeing them would run object drops that
+/// touch other thread-locals already destroyed ("thread local panicked on drop").
+#[derive(Default)]
+struct Store(Vec<(Rc<str>, Value)>);
+
+impl std::ops::Deref for Store {
+    type Target = Vec<(Rc<str>, Value)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Store {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.0));
+    }
+}
 
 thread_local! {
     /// The published global bindings in first-write order.
-    static SHARED: RefCell<Vec<(Rc<str>, Value)>> = const { RefCell::new(Vec::new()) };
+    static SHARED: RefCell<Store> = RefCell::new(Store::default());
 }
+
+/// The fetch / streams / URL / text-codec classes every package realm shares (the first realm to load supplies them).
+const WEB_CLASSES: &[&str] = &[
+    "Headers",
+    "Request",
+    "Response",
+    "FormData",
+    "fetch",
+    "Blob",
+    "File",
+    "URL",
+    "URLSearchParams",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamDefaultController",
+    "ReadableByteStreamController",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamBYOBRequest",
+    "WritableStream",
+    "WritableStreamDefaultWriter",
+    "WritableStreamDefaultController",
+    "TransformStream",
+    "TransformStreamDefaultController",
+    "ByteLengthQueuingStrategy",
+    "CountQueuingStrategy",
+    "TextEncoder",
+    "TextDecoder",
+    "TextEncoderStream",
+    "TextDecoderStream",
+    "CompressionStream",
+    "DecompressionStream",
+];
 
 /// Internal helpers (`__thaw_*`) are per realm: never published.
 fn publishable(name: &str) -> bool {
@@ -58,11 +114,45 @@ fn remove_shared(it: &mut Interp, name: &str) {
 }
 
 impl Interp {
+    /// The published global objects (and each one's `prototype`): shared by every package realm, so no realm's
+    /// teardown may empty them.
+    pub(crate) fn shared_global_objects(&mut self) -> Vec<Obj> {
+        // `try_with`: a realm dropped during thread exit finds the store gone
+        let values: Vec<Value> = SHARED
+            .try_with(|s| s.borrow().iter().map(|(_, v)| v.clone()).collect())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for v in values {
+            let Value::Object(o) = &v else { continue };
+            out.push(o.clone());
+            if let Ok(Value::Object(p)) = self.get(&v, "prototype") {
+                out.push(p);
+            }
+        }
+        out
+    }
+
     /// Makes this realm a registry-package realm: it publishes its global writes from now on, and the names
     /// already published by other realms are applied to it (call after its own prelude init).
     pub(crate) fn enable_shared_globals(&mut self) {
         self.share_globals = true;
-        let entries = SHARED.with(|s| s.borrow().clone());
+        // Node has one set of web-platform classes per process; each package realm builds its own from the same
+        // prelude, so a `Headers` made by one package failed `instanceof Headers` in another (`@hono/node-server`
+        // then dropped every header of a Hono response). The first realm's classes become the process's.
+        SHARED.with(|s| {
+            let mut s = s.borrow_mut();
+            for name in WEB_CLASSES {
+                if s.iter().any(|(n, _)| &**n == *name) {
+                    continue;
+                }
+                if let Some(b) = self.global.vars.borrow().get(name) {
+                    if b.origin != Origin::Lexical && !matches!(b.value, Value::Undefined) {
+                        s.push(((*name).into(), b.value.clone()));
+                    }
+                }
+            }
+        });
+        let entries = SHARED.with(|s| s.borrow().to_vec());
         for (name, value) in &entries {
             apply_shared(self, name, value);
         }

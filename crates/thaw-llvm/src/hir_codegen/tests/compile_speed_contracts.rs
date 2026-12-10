@@ -80,3 +80,18 @@ fn call_free_leaf_functions_drop_the_stack_guard_and_may_inline() {
     assert!(leaf.print_to_string().to_string().contains("br i1 false"), "{}", leaf.print_to_string());
     assert!(!recursive.print_to_string().to_string().contains("br i1 false"));
 }
+
+#[test]
+fn error_inspector_is_linked_only_for_programs_that_can_throw() {
+    let plain = compile_speed_ir("function main(): void { console.log(\"hi\"); }");
+    assert!(!plain.contains("call void @thaw_runtime_set_error_inspector"), "{plain}");
+    let throwing = compile_speed_ir("function main(): void { throw new Error(\"boom\"); }");
+    assert!(throwing.contains("call void @thaw_runtime_set_error_inspector"), "{throwing}");
+    for source in [
+        "function main(): void { console.log(new Error(\"q\")); }",
+        "async function main(): Promise<void> { await Promise.resolve(1); }",
+    ] {
+        let ir = compile_speed_ir(source);
+        assert!(ir.contains("call void @thaw_runtime_set_error_inspector"), "{source}\n{ir}");
+    }
+}
