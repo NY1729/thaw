@@ -598,11 +598,63 @@ pub(crate) fn to_source(s: &str) -> std::borrow::Cow<'_, str> {
         return s.into();
     }
     let mut out = String::with_capacity(s.len() + 8);
+    // a lone unit after an odd run of backslashes is an identity escape (`\<lone>`): the backslash is folded into
+    // the marker, spelt in lowercase so that [`from_source`] can tell the two forms apart
+    let mut run = 0usize;
     for c in s.chars() {
         match lone_unit(c) {
-            Some(u) => out.push_str(&format!("\\u{u:04X}")),
-            None => out.push(c),
+            Some(u) if run % 2 == 1 => {
+                out.pop();
+                out.push_str(&format!("\\u{{{u:x}}}"));
+                run = 0;
+            }
+            Some(u) => {
+                out.push_str(&format!("\\u{{{u:X}}}"));
+                run = 0;
+            }
+            None => {
+                run = if c == '\\' { run + 1 } else { 0 };
+                out.push(c);
+            }
         }
+    }
+    out.into()
+}
+
+/// The inverse of [`to_source`]'s markers in a regexp literal's or template's raw text: `\u{D800}` goes back to the
+/// lone char and `\u{d800}` to `\` plus the lone char, so `.source` and `raw` show what was written.
+pub(crate) fn from_source(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains("\\u{") {
+        return s.into();
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let (mut i, mut run) = (0usize, 0usize);
+    while i < b.len() {
+        // `\u{` + 4 hex digits (a surrogate) + `}`, its backslash unescaped
+        if b[i] == b'\\'
+            && run % 2 == 0
+            && b[i..].starts_with(b"\\u{")
+            && b.len() >= i + 8
+            && b[i + 7] == b'}'
+        {
+            if let Ok(u) = u32::from_str_radix(&s[i + 3..i + 7], 16) {
+                if (0xD800..=0xDFFF).contains(&u) {
+                    let upper = s[i + 3..i + 7].chars().all(|c| !c.is_ascii_lowercase());
+                    if !upper {
+                        out.push('\\');
+                    }
+                    out.push(lone_char(u));
+                    i += 8;
+                    run = 0;
+                    continue;
+                }
+            }
+        }
+        run = if b[i] == b'\\' { run + 1 } else { 0 };
+        let ch = s[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out.into()
 }
@@ -2912,7 +2964,7 @@ impl Interp {
                         it.proxy_integrity_helper("__thaw_proxy_integrity", &arg(args, 0), true)?;
                         return Ok(arg(args, 0));
                     }
-                    if matches!(&*o.kind.borrow(), Kind::Typed(t) if t.cur_len() > 0) {
+                    if matches!(&*o.kind.borrow(), Kind::Typed(t) if t.cur_len() > 0 || t.rz) {
                         return it.throw_error(
                             "TypeError",
                             "Cannot freeze array buffer views with elements",
@@ -3634,10 +3686,25 @@ impl Interp {
         });
         self.set_native(&ap, "join", |it, this, args| {
             it.array_this(this, "join")?;
+            // a typed array's length is read before the separator coerces (user code may resize the buffer)
+            let typed_len = match this {
+                Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Typed(_)) => {
+                    let l = it.get(this, "length")?;
+                    Some(it.num(&l) as usize)
+                }
+                _ => None,
+            };
             let sep = match arg(args, 0) {
                 Value::Undefined => ",".into(),
                 v => it.to_str(&v),
             };
+            if let Some(n) = typed_len {
+                let mut items = Vec::with_capacity(n);
+                for k in 0..n {
+                    items.push(it.get_index(this, k)?);
+                }
+                return Ok(Value::Str(it.join_items(&items, &sep)?.into()));
+            }
             Ok(Value::Str(it.try_join(this, &sep)?))
         });
         for (name, last) in [("indexOf", false), ("lastIndexOf", true)] {
@@ -3646,7 +3713,7 @@ impl Interp {
                 // an object `fromIndex` runs user code (ToNumber may throw or mutate the array): the spec-order path
                 if hole_reads_chain(it, this)
                     || matches!(arg(args, 1), Value::Object(_))
-                    || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_)))
+                    || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
                 {
                     return generic_array_search(it, this, args, u8::from(last));
                 }
@@ -3693,7 +3760,7 @@ impl Interp {
             it.array_this(this, "includes")?;
             if hole_reads_chain(it, this)
                 || matches!(arg(args, 1), Value::Object(_))
-                || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_) | Kind::Typed(_)))
+                || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
             {
                 return generic_array_search(it, this, args, 2);
             }
@@ -4958,7 +5025,23 @@ pub(crate) fn mark_error_proto(it: &mut Interp) {
         return;
     };
     if let Ok(Value::Object(proto)) = it.get(&ctor, "prototype") {
-        proto.error_proto.set(true);
+        proto.error_proto.set(1);
+    }
+    // a NativeError prototype inherits from Error.prototype but has no [[ErrorData]] itself
+    for name in [
+        "EvalError",
+        "RangeError",
+        "ReferenceError",
+        "SyntaxError",
+        "TypeError",
+        "URIError",
+    ] {
+        let Some(c) = it.lookup(&it.global.clone(), name) else {
+            continue;
+        };
+        if let Ok(Value::Object(proto)) = it.get(&c, "prototype") {
+            proto.error_proto.set(2);
+        }
     }
 }
 
@@ -4990,9 +5073,12 @@ pub(crate) fn to_integer_or_inf(it: &mut Interp, v: &Value) -> R<f64> {
 }
 
 pub(crate) fn is_error_instance(o: &Obj) -> bool {
+    if o.error_proto.get() == 2 {
+        return false;
+    }
     let mut cur = o.proto.borrow().clone();
     while let Some(c) = cur {
-        if c.error_proto.get() {
+        if c.error_proto.get() != 0 {
             return true;
         }
         cur = c.proto.borrow().clone();
@@ -5808,6 +5894,8 @@ impl Interp {
             {
                 true
             }
+            // a primitive symbol's wrapper has no own property (its `description` lives on the prototype)
+            Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Symbol { .. }) => false,
             Value::Object(o) => {
                 crate::typed::typed_own_key(o, &key).unwrap_or_else(|| find_own(o, &key).is_some()
                     || synth_fn_own(o, &key).is_some()
@@ -6297,14 +6385,31 @@ impl Interp {
         let Some(proto) = self.function_prototype() else {
             return;
         };
-        // one getter and one setter for both properties, as V8 shares %ThrowTypeError%
-        let get = self.native(|it, this, args_unused| {
-            let _ = args_unused;
-            if sloppy_ordinary_fn(this) {
-                // `caller`: the sloppy function whose frame sits right below the innermost active call of `this`
+        // one getter and one setter for both properties: the realm's %ThrowTypeError% (a sloppy function's own
+        // `arguments`/`caller` shadow them, so only the other receivers ever get here)
+        let get = self.throw_type_error_fn();
+        let set = get.clone();
+        for name in ["arguments", "caller"] {
+            define_accessor(&proto, name, Some(get.clone()), Some(set.clone()), false);
+        }
+    }
+
+    /// The realm's %ThrowTypeError%: frozen, `length` 0 then `name` "", both non-configurable; created on first use.
+    pub(crate) fn throw_type_error_fn(&mut self) -> Value {
+        if self.rt.args_thrower.is_none() {
+            // V8 gives a sloppy ordinary function its own legacy props: as a receiver it reads the calling sloppy
+            // function (the getter, no arguments) or ignores the write (the setter); everything else throws
+            let t = self.native(|it, this, args| {
                 let Value::Object(me) = this else {
-                    return Ok(Value::Null);
+                    return it.throw_error("TypeError", LEGACY_CALLER_MSG);
                 };
+                if !sloppy_ordinary_obj(me) {
+                    return it.throw_error("TypeError", LEGACY_CALLER_MSG);
+                }
+                if !args.is_empty() {
+                    return Ok(Value::Undefined);
+                }
+                // `caller`: the sloppy function whose frame sits right below the innermost active call of `this`
                 let frames = &it.call_frames;
                 let caller = frames
                     .iter()
@@ -6313,20 +6418,17 @@ impl Interp {
                     .and_then(|i| frames[i].2.clone())
                     .filter(sloppy_ordinary_obj);
                 Ok(caller.map_or(Value::Null, Value::Object))
-            } else {
-                it.throw_error("TypeError", LEGACY_CALLER_MSG)
-            }
-        });
-        let set = self.native(|it, this, _| {
-            if sloppy_ordinary_fn(this) {
-                Ok(Value::Undefined)
-            } else {
-                it.throw_error("TypeError", LEGACY_CALLER_MSG)
-            }
-        });
-        for name in ["arguments", "caller"] {
-            define_accessor(&proto, name, Some(get.clone()), Some(set.clone()), false);
+            });
+            self.rt.args_thrower = Some(t);
         }
+        let t = self.rt.args_thrower.clone().expect("set above");
+        if let Value::Object(f) = &t {
+            // `length` 0 then `name` "", both non-configurable; (re)applied after the builtin table has shaped natives
+            put_with(f, "length", Value::Number(0.0), false, false, false);
+            put_with(f, "name", Value::str(""), false, false, false);
+            f.ext.set(1);
+        }
+        t
     }
 
     /// True when `f` is the intrinsic `Function.prototype[Symbol.hasInstance]` (the native `instanceof` path
@@ -6338,12 +6440,7 @@ impl Interp {
 
 const LEGACY_CALLER_MSG: &str = "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them";
 
-/// True for a sloppy ordinary function: not strict, not an arrow, class, method, generator or async function.
-fn sloppy_ordinary_fn(v: &Value) -> bool {
-    matches!(v, Value::Object(o) if sloppy_ordinary_obj(o))
-}
-
-/// `sloppy_ordinary_fn` for an object: the only closures that V8 gives own `arguments`/`caller`.
+/// True for a sloppy ordinary function (not strict, arrow, class, method, generator or async): the only closures that V8 gives own `arguments`/`caller`.
 pub(crate) fn sloppy_ordinary_obj(o: &Obj) -> bool {
     matches!(
         &*o.kind.borrow(),
