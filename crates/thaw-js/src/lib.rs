@@ -10058,6 +10058,8 @@ mod fs_tests;
 #[cfg(test)]
 mod function_legacy_props_tests;
 #[cfg(test)]
+mod gc_thread_tests;
+#[cfg(test)]
 mod gc_trigger_tests;
 #[cfg(test)]
 mod gc_yup_tests;
