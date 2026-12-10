@@ -10194,6 +10194,8 @@ mod cross_interp_symbol_tests;
 #[cfg(test)]
 mod ipc_tests;
 #[cfg(test)]
+mod one_realm_tests;
+#[cfg(test)]
 mod shared_globals_tests;
 #[cfg(test)]
 mod url_tests;
