@@ -132,6 +132,7 @@ impl<'a> FnLowerer<'a> {
             member_receiver_bindings: HashSet::new(),
             called_bindings: HashSet::new(),
             assigned_later: HashSet::new(),
+            recursive_type_hints: HashMap::new(),
             awaited_bindings: HashSet::new(),
             member_assignments: HashSet::new(),
             catch_bindings: HashSet::new(),
