@@ -285,6 +285,42 @@ pub(crate) fn sweep_stale() {
     let _ = SCOPES.try_with(|r| r.borrow_mut().sweep());
 }
 
+/// The registry of the realm that is handing control to another thread (thread coroutine backend): the node lists and
+/// the trigger state. It travels with the control like the other host tables (`host::park_host_tls`), so the JS
+/// that runs on a coroutine thread registers into, and drops from, the same lists as the host thread's JS, and one
+/// collection sees the whole realm. Only one thread runs at a time, so the lists are never used by two threads at once.
+pub(crate) struct Parked {
+    objs: List<ObjData>,
+    scopes: List<Scope>,
+    due: bool,
+    due_full: bool,
+    floor: usize,
+}
+
+// SAFETY: the lists hold `Weak` handles to `Rc` nodes, which are not `Send`; the hand-off is strictly alternating
+// (see `host::SendHostTls`), so no two threads touch a node or a list at the same time.
+unsafe impl Send for Parked {}
+
+/// Moves this thread's registry out, leaving an empty one.
+pub(crate) fn take() -> Parked {
+    Parked {
+        objs: OBJS.with(|r| std::mem::replace(&mut *r.borrow_mut(), List::new())),
+        scopes: SCOPES.with(|r| std::mem::replace(&mut *r.borrow_mut(), List::new())),
+        due: DUE.with(|d| d.replace(false)),
+        due_full: DUE_FULL.with(|d| d.replace(false)),
+        floor: FLOOR.with(|f| f.replace(usize::MAX)),
+    }
+}
+
+/// Puts back a registry from `take`; the one it replaces is the empty one `take` left (or a fresh thread's).
+pub(crate) fn restore(p: Parked) {
+    let _ = OBJS.try_with(|r| *r.borrow_mut() = p.objs);
+    let _ = SCOPES.try_with(|r| *r.borrow_mut() = p.scopes);
+    DUE.with(|d| d.set(p.due));
+    DUE_FULL.with(|d| d.set(p.due_full));
+    FLOOR.with(|f| f.set(p.floor));
+}
+
 /// Registered `(objects, scopes)` on this thread, stale entries included.
 pub(crate) fn counts() -> (usize, usize) {
     let o = OBJS.try_with(|r| r.borrow().live()).unwrap_or(0);

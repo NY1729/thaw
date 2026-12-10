@@ -8600,6 +8600,10 @@ struct HostTls {
     contexts: std::mem::ManuallyDrop<HashMap<u32, crate::vm::VmSlot>>,
     sandboxes: std::mem::ManuallyDrop<HashMap<usize, crate::Obj>>,
     symbols: HashMap<u64, crate::Obj>,
+    /// The cycle collector's node registry and the WeakRef keep list (the realm's JS spans threads, so must they)
+    registry: crate::gc_registry::Parked,
+    kept: Vec<crate::Obj>,
+    tallies: [(usize, usize); 3],
 }
 
 // SAFETY: the host thread and the coroutine thread strictly alternate (each hands control to the
@@ -8639,6 +8643,9 @@ pub(crate) fn park_host_tls(key: usize) {
         contexts: crate::vm::take_contexts(),
         sandboxes: crate::vm::take_sandboxes(),
         symbols: crate::symbol_table::take_by_id(),
+        registry: crate::gc_registry::take(),
+        kept: crate::weak::take_kept(),
+        tallies: crate::mem_trace::take_tallies(),
     };
     PARKED.lock().unwrap().push((key, SendHostTls(tls)));
 }
@@ -8682,7 +8689,13 @@ pub(crate) fn adopt_host_tls(key: usize) {
         contexts,
         sandboxes,
         symbols,
+        registry,
+        kept,
+        tallies,
     } = tls;
+    crate::mem_trace::add_tallies(tallies);
+    crate::gc_registry::restore(registry);
+    crate::weak::restore_kept(kept);
     crate::symbol_table::restore_by_id(symbols);
     crate::heap_limit::restore(heap);
     // the table it replaces is empty (the other thread parked it), so discarding it runs no code
