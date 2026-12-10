@@ -15,9 +15,33 @@ use std::rc::Rc;
 use crate::host::for_other_realms;
 use crate::{Interp, Obj, Origin, Value};
 
+/// The published bindings. Dropped at thread exit it leaks its values: freeing them would run object drops that
+/// touch other thread-locals already destroyed ("thread local panicked on drop").
+#[derive(Default)]
+struct Store(Vec<(Rc<str>, Value)>);
+
+impl std::ops::Deref for Store {
+    type Target = Vec<(Rc<str>, Value)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Store {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.0));
+    }
+}
+
 thread_local! {
     /// The published global bindings in first-write order.
-    static SHARED: RefCell<Vec<(Rc<str>, Value)>> = const { RefCell::new(Vec::new()) };
+    static SHARED: RefCell<Store> = RefCell::new(Store::default());
 }
 
 /// The fetch / streams / URL / text-codec classes every package realm shares (the first realm to load supplies them).
@@ -93,8 +117,10 @@ impl Interp {
     /// The published global objects (and each one's `prototype`): shared by every package realm, so no realm's
     /// teardown may empty them.
     pub(crate) fn shared_global_objects(&mut self) -> Vec<Obj> {
-        let values: Vec<Value> =
-            SHARED.with(|s| s.borrow().iter().map(|(_, v)| v.clone()).collect());
+        // `try_with`: a realm dropped during thread exit finds the store gone
+        let values: Vec<Value> = SHARED
+            .try_with(|s| s.borrow().iter().map(|(_, v)| v.clone()).collect())
+            .unwrap_or_default();
         let mut out = Vec::new();
         for v in values {
             let Value::Object(o) = &v else { continue };
@@ -126,7 +152,7 @@ impl Interp {
                 }
             }
         });
-        let entries = SHARED.with(|s| s.borrow().clone());
+        let entries = SHARED.with(|s| s.borrow().to_vec());
         for (name, value) in &entries {
             apply_shared(self, name, value);
         }
