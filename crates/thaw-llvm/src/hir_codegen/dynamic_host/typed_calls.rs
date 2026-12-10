@@ -1898,6 +1898,39 @@ impl<'ctx> HirCompiler<'ctx> {
                 "release_scope_local",
             )
             .map_err(|error| error.to_string())?;
+        // A closure capturing this local made the shared cell take its own lease (see `js_promotion_retain_flags`).
+        if let HirExpr::Var(name) = local {
+            let function = self.current_function();
+            let key = (function.get_name().to_string_lossy().into_owned(), name.clone());
+            if let Some(flag) = self.js_promotion_retain_flags.get(&key).copied() {
+                let bool_type = self.context.bool_type();
+                let retained = self
+                    .builder
+                    .build_load(bool_type, flag, "js_promotion_was_retained")
+                    .map_err(|error| error.to_string())?
+                    .into_int_value();
+                let release = self.context.append_basic_block(function, "release_promotion_lease");
+                let done = self.context.append_basic_block(function, "promotion_lease_done");
+                self.builder
+                    .build_conditional_branch(retained, release, done)
+                    .map_err(|error| error.to_string())?;
+                self.builder.position_at_end(release);
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_tjs_release_handle").unwrap(),
+                        &[handle.into()],
+                        "release_promotion_lease_handle",
+                    )
+                    .map_err(|error| error.to_string())?;
+                self.builder
+                    .build_store(flag, bool_type.const_zero())
+                    .map_err(|error| error.to_string())?;
+                self.builder
+                    .build_unconditional_branch(done)
+                    .map_err(|error| error.to_string())?;
+                self.builder.position_at_end(done);
+            }
+        }
         Ok(self.context.f64_type().const_zero().into())
     }
 

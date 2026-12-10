@@ -262,6 +262,18 @@ pub fn reclaim_armed() -> bool {
     is_tracing() && RECLAIM_ARMED.with(Cell::get)
 }
 
+/// Whether an arena reset owns the Json boxes of this thread (`reclaim_armed`), or the thread-locals that say so are
+/// already gone (thread exit): in both cases the caller must not free such a box itself.
+pub fn json_boxes_owned_by_arena_or_exiting() -> bool {
+    match (
+        TRACING.try_with(Cell::get),
+        RECLAIM_ARMED.try_with(Cell::get),
+    ) {
+        (Ok(tracing), Ok(armed)) => tracing && armed,
+        _ => true,
+    }
+}
+
 /// Tracks references held in runtime side tables rather than native fields.
 pub fn replace_reference(owner: usize, previous: usize, next: usize) {
     if !is_tracing() {
