@@ -53,3 +53,17 @@ for await (const v of walk('.')) console.log(v);
     build(&entry, &dir.join("app"), &[], &[], &[], &dir.join("registry"), &[]).unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn date_time_format_uses_a_combined_weekday_and_time_skeleton() {
+    let source = r#"const d = new Date(Date.UTC(2026, 0, 1, 13, 5));
+const opts = { weekday: 'short', minute: '2-digit', timeZone: 'America/New_York' };
+console.log(new Intl.DateTimeFormat('en-US', { ...opts, hour: 'numeric', hour12: false }).format(d));
+console.log(new Intl.DateTimeFormat('en-US', { ...opts, hour: 'numeric', hour12: true }).format(d));
+console.log(new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', day: 'numeric', hour: 'numeric', timeZone: 'UTC' }).format(d));
+"#;
+    assert_eq!(
+        build_and_run_js("intl_combined_skeleton", "main.mjs", source, None),
+        "Thu 08:05\nThu 8:05 AM\nThursday, January 1 at 1 PM\n"
+    );
+}

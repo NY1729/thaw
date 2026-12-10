@@ -512,6 +512,22 @@ pub fn create_best_pattern_for_fields(
 ) -> Option<Pattern<'static>> {
     let (date_fields, time_fields) = group_by_type(fields);
 
+    // ICU4C tries the whole skeleton first: a locale that lists a combined date+time skeleton
+    // (`EHm`, `Ehm`, ...) uses that pattern as is, with no date/time glue.
+    if !date_fields.is_empty() && !time_fields.is_empty() {
+        if let Some(matched) = find_best_skeleton(skeletons, fields) {
+            // No requested field missing (`MMMMEd` for a request with an hour would drop the hour).
+            if matched.missing_fields == 0 && matched.distance < EXTRA_FIELD {
+                let mut pattern = matched.value.clone();
+                adjust_pattern_field_lengths(fields, matched.skeleton, &mut pattern);
+                if let Some(symbol) = hour_symbol {
+                    apply_hour_symbol(&mut pattern, symbol);
+                }
+                return Some(pattern);
+            }
+        }
+    }
+
     let date_pattern = if date_fields.is_empty() {
         None
     } else {

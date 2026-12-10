@@ -158,7 +158,9 @@ def run_program(prog, a, env):
     if os.path.exists(binp):
         os.remove(binp)
     c, t = locked(wrap, a.build_timeout, [a.thaw, "build", prog, "-o", binp])
-    rc, bo, be, _, bs = sh(c, proj, env, t)
+    # A program without packages is built where it runs: its `import.meta.url` is baked in at build time, and
+    # Node's is the run directory too (build-copy-tree writes next to the program).
+    rc, bo, be, _, bs = sh(c, proj if pk else tdir, env, t)
     bto = rc == 124
     res["build_s"] = round(bs, 1)
     open(os.path.join(logs, name + ".build.log"), "w").write(bo + be)
