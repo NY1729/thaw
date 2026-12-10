@@ -56,6 +56,13 @@
   // wrapper of the same object takes the extras over (`__thaw_adopt_extras`); the wrapper itself is held weakly
   // and rebuilt on demand (host.rs NATIVE_EXTRAS / NATIVE_OBJECTS).
   const thawExtrasPinNative = globalThis.__thaw_extras_pin;
+  const thawEvalLinkOn = globalThis.__thaw_eval_link_on;
+  const thawWeakRefConstructor = WeakRef;
+  const thawWeakRefDeref = WeakRef.prototype.deref;
+  const thawGraphMapForEach = Map.prototype.forEach;
+  const thawGraphMapDelete = Map.prototype.delete;
+  // wrapper -> its evaluation linker, run when the wrapper is interned (see `__thaw_adopt_extras`)
+  const thawEvalLinkers = new WeakMap();
   const thawProjectionRecords = new WeakMap();
   const thawOriginSerialGet = WeakMap.prototype.get;
   const thawOriginSerialSet = WeakMap.prototype.set;
@@ -182,7 +189,9 @@
   };
   // Per-evaluation class identity of a lifted class that captures locals: token -> the prototype that evaluation's
   // instances inherit from (it inherits the lifted class's own prototype and names the evaluation's constructor).
-  // ponytail: one entry per evaluation is kept for the life of the program; weak refs once evaluations must be collected.
+  // Token -> WeakRef(prototype): the prototype lives as long as its constructor value or a linked instance (the
+  // instance's extras record holds it, see `linkEval`); dead entries are swept when the table doubles.
+  let thawEvalSweepAt = 256;
   const thawEvalPrototypes = new thawGraphMapConstructor();
   thawGraphDefineProperty(globalThis, '__thaw_register_eval_ctor', {
     value: (token, name, liftedName, constructor, base) => {
@@ -193,7 +202,16 @@
       thawGraphDefineProperty(constructor, 'name', { value: name, configurable: true });
       // a derived class inherits the statics of its base's constructor value
       if (typeof base === 'function') thawGraphObjectSetPrototypeOf(constructor, base);
-      thawGraphApply(thawGraphMapSet, thawEvalPrototypes, [token, proto]);
+      if (thawEvalPrototypes.size >= thawEvalSweepAt) {
+        const dead = [];
+        thawGraphApply(thawGraphMapForEach, thawEvalPrototypes, [(ref, key) => {
+          if (thawGraphApply(thawWeakRefDeref, ref, []) === undefined) thawGraphApply(thawGraphArrayPush, dead, [key]);
+        }]);
+        for (let i = 0; i < dead.length; i++) thawGraphApply(thawGraphMapDelete, thawEvalPrototypes, [dead[i]]);
+        thawEvalSweepAt = thawEvalPrototypes.size * 2 > 256 ? thawEvalPrototypes.size * 2 : 256;
+      }
+      thawGraphApply(thawGraphMapSet, thawEvalPrototypes, [token, new thawWeakRefConstructor(proto)]);
+      if (thawEvalLinkOn !== undefined) thawEvalLinkOn();
       return constructor;
     },
     writable: false, configurable: false,
@@ -203,7 +221,14 @@
   thawGraphDefineProperty(globalThis, '__thaw_adopt_extras', {
     value: (wrapper, old) => {
       const record = thawGraphApply(thawOriginSerialGet, thawProjectionRecords, [wrapper]);
+      if (old === undefined) {
+        // a new object without extras: link its evaluation prototypes now, while the constructor value is still alive
+        const link = thawGraphApply(thawOriginSerialGet, thawEvalLinkers, [wrapper]);
+        if (link !== undefined) link();
+        return undefined;
+      }
       if (record === undefined || old.target === record.target) return old;
+      record.protos = old.protos;
       const keys = thawGraphReflectOwnKeys(old.target);
       for (let i = 0; i < keys.length; i++) {
         const index = thawGraphApply(thawGraphMapGet, record.positions, [keys[i]]);
@@ -330,7 +355,7 @@
       const defineWrites = thawGraphApply(thawGraphArraySlice, state, [7]);
       const stateReceiver = thawGraphObjectCreate(null);
       let wrapper;
-      const record = { target, positions, methods, isClass };
+      const record = { target, positions, methods, isClass, protos: undefined };
       let extrasPinned = false;
       const pinExtras = () => {
         if (extrasPinned || thawExtrasPinNative === undefined) return;
@@ -406,31 +431,38 @@
       // on first use of the constructor or prototype, once the wrapper is interned (its methods need the owner).
       let evalLinked = !isClass;
       const linkEval = () => {
-        if (evalLinked || thawEvalPrototypes.size === 0) return;
+        if (evalLinked || (thawEvalPrototypes.size === 0 && record.protos === undefined)) return;
         evalLinked = true;
-        // every lifted level of the class chain has an evaluation token method `__thaw_tokof_N` (N grows with the
-        // declaration order, base first): the prototypes of the evaluations chain base -> derived above the
-        // stand-in prototype
-        const levels = [];
-        for (let i = 0; i < keys.length; i++) {
-          if (typeof keys[i] === 'string' && isClass && methods[i] && thawGraphApply(thawStringStartsWith, keys[i], ['__thaw_tokof_'])) {
-            thawGraphApply(thawGraphArrayPush, levels, [i]);
+        const used = [];
+        if (record.protos !== undefined) {
+          // a rebuilt wrapper of an object linked before: the record carries the prototypes
+          for (let i = 0; i < record.protos.length; i++) thawGraphApply(thawGraphArrayPush, used, [record.protos[i]]);
+        } else {
+          // every lifted level of the class chain has an evaluation token method `__thaw_tokof_N` (N grows with the
+          // declaration order, base first): the prototypes of the evaluations chain base -> derived above the
+          // stand-in prototype
+          for (let i = 0; i < keys.length; i++) {
+            if (typeof keys[i] !== 'string' || !isClass || !methods[i] || !thawGraphApply(thawStringStartsWith, keys[i], ['__thaw_tokof_'])) continue;
+            let token;
+            try { token = thawGraphApply(thawGraphApply(callbacks[i * 2], wrapper, []), wrapper, []); } catch (error) { evalLinked = false; return; }
+            // a wrapper read before it is interned has no owner yet: try again on the next use
+            if (typeof token !== 'number') { evalLinked = false; return; }
+            const ref = thawGraphApply(thawGraphMapGet, thawEvalPrototypes, [token]);
+            const proto = ref === undefined ? undefined : thawGraphApply(thawWeakRefDeref, ref, []);
+            if (proto !== undefined) thawGraphApply(thawGraphArrayPush, used, [proto]);
           }
         }
-        if (levels.length === 0) return;
         let parent = chain[0];
-        for (let l = 0; l < levels.length; l++) {
-          const i = levels[l];
-          let token;
-          try { token = thawGraphApply(thawGraphApply(callbacks[i * 2], wrapper, []), wrapper, []); } catch (error) { evalLinked = false; return; }
-          // a wrapper read before it is interned has no owner yet: try again on the next use
-          if (typeof token !== 'number') { evalLinked = false; return; }
-          const proto = thawGraphApply(thawGraphMapGet, thawEvalPrototypes, [token]);
-          if (proto === undefined) continue;
-          thawGraphObjectSetPrototypeOf(proto, parent);
-          parent = proto;
+        for (let i = 0; i < used.length; i++) {
+          thawGraphObjectSetPrototypeOf(used[i], parent);
+          parent = used[i];
         }
-        if (parent !== chain[0]) thawGraphObjectSetPrototypeOf(target, parent);
+        if (parent !== chain[0]) {
+          thawGraphObjectSetPrototypeOf(target, parent);
+          // the instance's extras record keeps the prototypes for as long as the native object lives
+          record.protos = used;
+          pinExtras();
+        }
       };
       wrapper = new thawGraphProxy(target, {
         getPrototypeOf() { linkEval(); return thawGraphGetPrototypeOf(target); },
@@ -571,6 +603,7 @@
       if (!hasAccessor && accessors[keys.length] !== true) thawGraphApply(thawNapiWeakSetAdd, thawNativeWrapperSet, [wrapper]);
       thawGraphApply(thawProjectedReceiverAdd, thawProjectedReceivers, [wrapper]);
       thawGraphApply(thawClassProjectionSet, thawProjectionRecords, [wrapper, record]);
+      if (isClass) thawGraphApply(thawClassProjectionSet, thawEvalLinkers, [wrapper, linkEval]);
       if (isClass) {
         thawGraphApply(thawClassProjectionSet, thawClassProjectionNames, [wrapper, displayName]);
       }
