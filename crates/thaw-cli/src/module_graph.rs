@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use thaw_parser::ast::{
-    Callee, Decl, Expr, Ident, ImportSpecifier, MemberProp, Module, ModuleDecl, ModuleExportName,
-    ModuleItem, Pat, TsEntityName, TsInterfaceDecl, TsTypeRef,
+    CallExpr, Callee, Decl, Expr, Ident, ImportSpecifier, MemberProp, Module, ModuleDecl,
+    ModuleExportName, ModuleItem, Pat, TsEntityName, TsInterfaceDecl, TsTypeRef,
 };
+use thaw_parser::common::Spanned;
 
 /// The native `node:worker_threads` plan of the build in progress (this thread): a virtual shim module standing in for
 /// `node:worker_threads` in every module of the graph, plus the rewritten source of the modules that use it.
@@ -451,6 +452,97 @@ mod relative_candidates_tests {
             [PathBuf::from("/project/src/w.json")]
         );
     }
+}
+
+/// `import('node:fs')` of a Node builtin becomes `Promise.resolve(<namespace>)` over a hoisted
+/// `import * as <namespace> from 'node:fs'`: builtins have no load-time side effects, and the static
+/// namespace has the same named + default members the dynamic import yields.
+///
+/// `await import('node:fs')` becomes the namespace itself: an alias of a static namespace keeps overload
+/// resolution per call (`ns.readFileSync(p, 'utf8')`), which a namespace read as a value loses. This is
+/// a source-text rewrite (import appended at the end, where hoisting makes it equivalent) so that every
+/// consumer of the source (registry shim arity observation, the module graph) sees the static import.
+pub(crate) fn rewrite_builtin_dynamic_imports(source: &str) -> String {
+    struct Find<'a> {
+        found: Vec<(String, String)>,
+        edits: Vec<(u32, u32, String)>,
+        offset: &'a dyn Fn(thaw_parser::common::BytePos) -> u32,
+    }
+    impl Find<'_> {
+        /// The namespace name for `import('<builtin>')`, registering the hoisted import.
+        fn namespace(&mut self, call: &CallExpr) -> Option<String> {
+            if !matches!(call.callee, Callee::Import(_))
+                || call.args.len() != 1
+                || call.args[0].spread.is_some()
+            {
+                return None;
+            }
+            let specifier = constant_string(&call.args[0].expr)?;
+            let builtin = if specifier.starts_with("node:") {
+                specifier
+            } else {
+                thaw_registry::bare_node_builtin_specifier(&specifier)?
+            };
+            let name = format!(
+                "__thaw_dynamic_import_{}",
+                builtin.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            );
+            if !self.found.iter().any(|(existing, _)| existing == &name) {
+                self.found.push((name.clone(), builtin));
+            }
+            Some(name)
+        }
+    }
+    impl Visit for Find<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            let (call, awaited) = match expr {
+                Expr::Await(awaited) => match awaited.arg.as_ref() {
+                    Expr::Call(call) => (Some(call), true),
+                    _ => (None, false),
+                },
+                Expr::Call(call) => (Some(call), false),
+                _ => (None, false),
+            };
+            if let Some(name) = call.and_then(|call| self.namespace(call)) {
+                let span = expr.span();
+                let text = if awaited {
+                    name
+                } else {
+                    format!("Promise.resolve({name})")
+                };
+                self.edits
+                    .push(((self.offset)(span.lo), (self.offset)(span.hi), text));
+                return;
+            }
+            expr.visit_children_with(self);
+        }
+    }
+    if !source.contains("import(") {
+        return source.to_string();
+    }
+    let Ok((module, map)) = thaw_parser::parse_typescript_with_source_map(source) else {
+        return source.to_string();
+    };
+    let offset = |pos: thaw_parser::common::BytePos| map.lookup_byte_offset(pos).pos.0;
+    let mut find = Find {
+        found: Vec::new(),
+        edits: Vec::new(),
+        offset: &offset,
+    };
+    module.visit_with(&mut find);
+    if find.found.is_empty() {
+        return source.to_string();
+    }
+    let mut edits = find.edits;
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    let mut out = source.to_string();
+    for (lo, hi, text) in edits {
+        out.replace_range(lo as usize..hi as usize, &text);
+    }
+    for (name, builtin) in find.found {
+        out.push_str(&format!("\nimport * as {name} from '{builtin}';"));
+    }
+    out
 }
 
 fn dependency_specifiers(module: &Module) -> Result<Vec<(String, bool, bool)>, String> {
@@ -1124,6 +1216,7 @@ fn load_module(
         },
     };
     let source = destructure_builtin_module_objects(&source);
+    let source = rewrite_builtin_dynamic_imports(&source);
     let source = match transform {
         Some(transform) => transform(&source, &path, source_override.is_some())
             .map_err(|error| format!("failed to transform `{}`: {error}", path.display()))?,

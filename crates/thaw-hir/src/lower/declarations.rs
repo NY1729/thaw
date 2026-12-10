@@ -1122,6 +1122,9 @@ fn lower_function_statements(
         };
         let return_type = return_type.as_ref().clone();
         lowerer.scope.insert(values.clone(), generated.clone());
+        // A nested lambda (an `await` inside a `yield*` branch) captures the control word by scope lookup.
+        lowerer.scope.insert(control.clone(), HirType::I64);
+        lowerer.scope.insert(error.clone(), HirType::Str);
         lowerer.scope.insert(input.clone(), input_type.clone());
         lowerer.scope.insert(returns.clone(), params[3].clone());
         lowerer
@@ -1382,6 +1385,7 @@ fn lower_function_statements(
         let captures: Vec<HirParam> = referenced
             .into_iter()
             .filter(|name| name != &control)
+            .filter(|name| name != &error)
             .filter(|name| name != &input)
             .filter(|name| name != &returns)
             .filter(|name| name != &return_request)
