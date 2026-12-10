@@ -101,3 +101,30 @@ server.listen(0, () => {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "status 200 boolean\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn closure_assigns_a_later_uninitialized_let() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-closure_assigns_later_let-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.js");
+    let source = r#"function run(register) {
+  register(function() { flowing = false; });
+  let flowing;
+  flowing = true;
+  console.log(flowing);
+  return () => flowing;
+}
+let saved;
+const get = run((f) => { saved = f; });
+saved();
+console.log(get());
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "true\nfalse\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

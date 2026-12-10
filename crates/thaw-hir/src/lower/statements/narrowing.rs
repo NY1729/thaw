@@ -814,6 +814,13 @@ impl<'a> FnLowerer<'a> {
             fn visit_binding_ident(&mut self, binding: &swc_ecma_ast::BindingIdent) {
                 self.found |= binding.id.sym == self.name.as_str();
             }
+            // `name = value` assigns the outer binding; its target is not a declaration.
+            fn visit_assign_expr(&mut self, assign: &swc_ecma_ast::AssignExpr) {
+                if !matches!(assign.left.as_simple(), Some(swc_ecma_ast::SimpleAssignTarget::Ident(_))) {
+                    assign.left.visit_with(self);
+                }
+                assign.right.visit_with(self);
+            }
         }
         impl Visit for Kinds<'_> {
             fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
@@ -846,8 +853,13 @@ impl<'a> FnLowerer<'a> {
                 continue;
             }
             let [declarator] = var.decls.as_slice() else { continue };
-            let (Pat::Ident(binding), Some(init)) = (&declarator.name, declarator.init.as_deref()) else { continue };
-            if binding.type_ann.is_some() || matches!(init, Expr::Arrow(_) | Expr::Fn(_)) {
+            let Pat::Ident(binding) = &declarator.name else { continue };
+            // `let flowing;` (no initializer) is declared up front the same way and reset by `flowing = undefined`.
+            let init = declarator.init.as_deref();
+            if binding.type_ann.is_some()
+                || matches!(init, Some(Expr::Arrow(_) | Expr::Fn(_)))
+                || (init.is_none() && var.kind != VarDeclKind::Let)
+            {
                 continue;
             }
             let name = binding.id.sym.to_string();
@@ -889,7 +901,9 @@ impl<'a> FnLowerer<'a> {
                 Some(_) => {
                     let Stmt::Decl(Decl::Var(var)) = stmt else { unreachable!() };
                     let Pat::Ident(binding) = &var.decls[0].name else { unreachable!() };
-                    let init = var.decls[0].init.clone().expect("checked above");
+                    let init = var.decls[0].init.clone().unwrap_or_else(|| {
+                        Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), var.span)))
+                    });
                     result.push(Stmt::Expr(swc_ecma_ast::ExprStmt {
                         span: var.span,
                         expr: Box::new(Expr::Assign(swc_ecma_ast::AssignExpr {
