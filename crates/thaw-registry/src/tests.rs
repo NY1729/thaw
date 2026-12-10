@@ -1454,6 +1454,7 @@ include!("tests/j_contracts.rs");
 include!("tests/l_contracts.rs");
 include!("tests/w2_contracts.rs");
 include!("tests/h2_contracts.rs");
+include!("tests/http_keepalive_http10.rs");
 
 #[test]
 fn bare_node_builtin_specifiers_gain_the_node_prefix() {
