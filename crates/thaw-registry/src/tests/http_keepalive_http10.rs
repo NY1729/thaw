@@ -12,7 +12,7 @@ fn http_server_honors_http10_keep_alive_like_node() {
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
     // (request head, Node's exact response bytes, whether Node keeps the connection open afterwards)
-    let cases: [(&str, &str, bool); 5] = [
+    let cases: [(&str, &str, bool); 6] = [
         (
             "GET /len HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\nok",
@@ -31,6 +31,11 @@ fn http_server_honors_http10_keep_alive_like_node() {
         (
             "GET /len HTTP/1.0\r\nHost: x\r\nConnection: Keep-Alive, Upgrade\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\nok",
+            true,
+        ),
+        (
+            "GET /headers HTTP/1.0\r\nHost: x\r\nConnection: Keep-Alive\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-a: 1\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\nok",
             true,
         ),
         (
@@ -83,6 +88,7 @@ fn http_server_honors_http10_keep_alive_like_node() {
                 response.sendDate = false;
                 if (request.url === '/len') { response.setHeader('Content-Length', '2'); response.end('ok'); }
                 else if (request.url === '/stream') { response.write('o'); setTimeout(function() { response.end('k'); }, 10); }
+                else if (request.url === '/headers') { response.writeHead(200, { 'content-type': 'application/json', 'x-a': '1', 'Content-Length': 2 }); response.end('ok'); }
                 else response.end('ok');
                 served++;
             });
@@ -91,7 +97,7 @@ fn http_server_honors_http10_keep_alive_like_node() {
                 server.on('error', reject);
                 server.listen(port, '127.0.0.1', function() {
                     var inspect = setInterval(function() {
-                        if (served === 5) {
+                        if (served === 6) {
                             clearInterval(inspect);
                             setTimeout(function() { sockets.forEach(function(socket) { socket.destroy(); }); server.close(function() { resolve(served); }); }, 600);
                         }
@@ -111,7 +117,7 @@ fn http_server_honors_http10_keep_alive_like_node() {
         assert_eq!(response, expected, "{request:?}");
         assert_eq!(still_open, open, "{request:?}: connection open afterwards");
     }
-    assert_eq!(served, "5");
+    assert_eq!(served, "6");
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
