@@ -732,12 +732,7 @@ impl<'ctx> HirCompiler<'ctx> {
         } else {
             fields
         };
-        // The any-layout receiver of the projection state callback matches the owner of any native layout.
-        let expected = if matches!(actual_fields, [(name, _)] if name == "__thaw_any_native_receiver") {
-            String::new()
-        } else {
-            thaw_hir::native_object_layout_token(actual_fields)
-        };
+        let expected = thaw_hir::native_object_layout_token(actual_fields);
         self.query_native_receiver(json, &expected)
     }
 
