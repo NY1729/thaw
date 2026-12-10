@@ -134,7 +134,11 @@ fn builtin_table_descriptors_match_node_and_missing_list_is_exact() {
             // accessor: names of its getter and setter
             if let Slot::Accessor { get, set } = &p.slot {
                 let (g, s) = row.name.split_once('|').unwrap_or((row.name, "-"));
-                for (half, name, len) in [(get, g, 0.0), (set, s, 1.0)] {
+                // Function.prototype.arguments/caller: spec (not V8) makes both halves the one %ThrowTypeError%,
+                // whose length is 0 (KNOWN_NODE_DIVERGENCES.md)
+                let shared = what.ends_with("Function.prototype.arguments")
+                    || what.ends_with("Function.prototype.caller");
+                for (half, name, len) in [(get, g, 0.0), (set, s, if shared { 0.0 } else { 1.0 })] {
                     let (Some(Value::Object(f)), true) = (half.as_deref(), name != "-") else {
                         continue;
                     };
