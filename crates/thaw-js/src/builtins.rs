@@ -1273,10 +1273,15 @@ impl Interp {
                 } else {
                     split_astral_pattern(source)
                 };
-                let compiled = match regress::Regex::with_flags(
+                let traced = crate::mem_trace::startup_trace_on().then(std::time::Instant::now);
+                let compiled = regress::Regex::with_flags(
                     split_source.as_deref().unwrap_or(source),
                     engine_flags.as_str(),
-                ) {
+                );
+                if let Some(t) = traced {
+                    crate::mem_trace::startup_acc("regex compile", t.elapsed());
+                }
+                let compiled = match compiled {
                     Ok(r) => Rc::new(r),
                     Err(e) => {
                         return self.throw_error(
@@ -3612,7 +3617,10 @@ impl Interp {
                     return Ok(removed.into_iter().next().unwrap_or(Value::Undefined));
                 }
                 if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
-                    return Ok(items.pop().unwrap_or(Value::Undefined));
+                    return Ok(match items.pop() {
+                        Some(Value::Hole) | None => Value::Undefined,
+                        Some(v) => v,
+                    });
                 }
             }
             Ok(Value::Undefined)
@@ -3636,10 +3644,13 @@ impl Interp {
                     return Ok(removed.into_iter().next().unwrap_or(Value::Undefined));
                 }
                 if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
-                    return Ok(if items.is_empty() {
-                        Value::Undefined
-                    } else {
-                        items.remove(0)
+                    // a hole reads as `undefined` (and must not leak as the TDZ marker)
+                    return Ok(match items.is_empty() {
+                        true => Value::Undefined,
+                        false => match items.remove(0) {
+                            Value::Hole => Value::Undefined,
+                            v => v,
+                        },
                     });
                 }
             }
@@ -3786,7 +3797,7 @@ impl Interp {
             };
             let sep = match arg(args, 0) {
                 Value::Undefined => ",".into(),
-                v => it.to_str(&v),
+                v => it.try_to_str(&v)?,
             };
             if let Some(n) = typed_len {
                 let mut items = Vec::with_capacity(n);
@@ -3803,7 +3814,7 @@ impl Interp {
                 // an object `fromIndex` runs user code (ToNumber may throw or mutate the array): the spec-order path
                 if hole_reads_chain(it, this)
                     || matches!(arg(args, 1), Value::Object(_))
-                    || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
+                    || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)))
                 {
                     return generic_array_search(it, this, args, u8::from(last));
                 }
@@ -3850,7 +3861,7 @@ impl Interp {
             it.array_this(this, "includes")?;
             if hole_reads_chain(it, this)
                 || matches!(arg(args, 1), Value::Object(_))
-                || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
+                || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)))
             {
                 return generic_array_search(it, this, args, 2);
             }
@@ -5416,9 +5427,9 @@ impl Interp {
                 let mut fast = ctor.is_none() && is_dense_array_receiver(this);
                 if fast {
                     for v in std::iter::once(this).chain(args.iter()) {
-                        if let Value::Object(_) = v {
-                            let spread = it.get(v, &key)?;
-                            if !matches!(spread, Value::Undefined) || !is_dense_array_receiver(v) {
+                        if let Value::Object(o) = v {
+                            // no getter runs here: the spec path reads `@@isConcatSpreadable` exactly once per item
+                            if !is_dense_array_receiver(v) || chain_has_key(o, &key) {
                                 fast = false;
                                 break;
                             }
@@ -5680,6 +5691,18 @@ fn generic_array_mutator(it: &mut Interp, this: &Value, args: &[Value], which: &
     }
 }
 
+/// Whether `key` is an own or inherited property of `o` (a Proxy on the chain counts as present).
+fn chain_has_key(o: &Obj, key: &str) -> bool {
+    let mut cur = Some(o.clone());
+    while let Some(c) = cur {
+        if matches!(&*c.kind.borrow(), Kind::Proxy(_)) || find_own(&c, key).is_some() {
+            return true;
+        }
+        cur = c.proto.borrow().clone();
+    }
+    false
+}
+
 fn is_plain_array_receiver(this: &Value) -> bool {
     matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
 }
@@ -5892,7 +5915,21 @@ fn generic_concat(
             if matches!(&e, Value::Object(x) if crate::array_has_sparse_tail(x)) {
                 return it.throw_error("RangeError", "Invalid array length");
             }
-            let l = it.get(&e, "length")?;
+            // (a view's own `length` made by defineProperty is what concat reads: the prelude's typed-array
+            // methods keep reading the internal length through the fast path)
+            let own_len = match &e {
+                Value::Object(x) if matches!(&*x.kind.borrow(), Kind::Typed(_)) => {
+                    find_own(x, "length").and_then(|(s, _)| match s {
+                        Slot::Data(v) => Some(v),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+            let l = match own_len {
+                Some(v) => v,
+                None => it.get(&e, "length")?,
+            };
             let ln = it.tonum(&l)?;
             let len = if ln.is_nan() {
                 0.0
