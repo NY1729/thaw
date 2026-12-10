@@ -5894,12 +5894,17 @@ impl<'a> FnLowerer<'a> {
         self.next_binding += 1;
         let site_number: f64 = site_id.parse().unwrap_or(0.0);
         let site_json = |this: &mut Self| this.coerce_to_declared(&HirType::Json, HirExpr::Lit(HirLit::F64(site_number)));
+        let ready_args = self.wrap_native_value_as_json(
+            HirExpr::ArrayLit(vec![HirExpr::Lit(HirLit::F64(site_number))]),
+            HirType::Array(Box::new(HirType::F64)),
+        )?;
         let ready = HirExpr::JsonAsBool(Box::new(HirExpr::Call(
-            Box::new(HirExpr::Var("callDynamicValueWithValue".into())),
+            Box::new(HirExpr::Var("callDynamicValueMixed".into())),
             vec![
                 HirExpr::Call(Box::new(HirExpr::Var("getDynamicValue".into())),
                     vec![HirExpr::Lit(HirLit::Str("__thaw_native_layout_ready".into()))]),
-                site_json(self)?,
+                ready_args,
+                HirExpr::ArrayLit(Vec::new()),
             ],
         )));
         let fast_args = self.coerce_to_declared(&HirType::Json, HirExpr::ArrayLit(vec![
@@ -6280,9 +6285,8 @@ impl<'a> FnLowerer<'a> {
             )),
             HirStmt::Throw(HirExpr::Var(failure_name)),
         ], None));
-        // The callback handles are not consumed: the site's template keeps them for every later wrapper.
         let result = HirExpr::Call(
-            Box::new(HirExpr::Var("callDynamicValueMixedHandle".into())),
+            Box::new(HirExpr::Var("__thaw_build_native_object_wrapper".into())),
             vec![
                 HirExpr::Var(builder_name),
                 HirExpr::Var(args_name),
