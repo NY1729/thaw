@@ -14033,12 +14033,10 @@ fn lazy_bundle_runs_and_matches_the_whole_parse() {
     let good = &LAZY_FACTORIES[..2];
     let mut lazy = crate::host::Package::load(&indexed_bundle(good, "a/index.js", true)).unwrap();
     let mut eager = crate::host::Package::load(&indexed_bundle(good, "a/index.js", false)).unwrap();
-    for member in ["src"] {
-        assert_eq!(
-            format!("{:?}", lazy.get(member)),
-            format!("{:?}", eager.get(member))
-        );
-    }
+    assert_eq!(
+        format!("{:?}", lazy.get("src")),
+        format!("{:?}", eager.get("src"))
+    );
     let (l, e) = (lazy.call("where", &[]), eager.call("where", &[]));
     assert_eq!(format!("{l:?}"), format!("{e:?}"));
 }
