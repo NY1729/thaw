@@ -838,11 +838,6 @@ impl Interp {
                 self.check_own_keys(&target, &seen)?;
             }
             items
-        } else if enumerable_only {
-            self.own_keys(&target)
-                .into_iter()
-                .map(|k| Value::Str(k.into()))
-                .collect()
         } else {
             self.target_own_keys(&target)?
         };
@@ -850,11 +845,12 @@ impl Interp {
             return Ok(Some(all));
         }
         // a key is listed when its descriptor is enumerable: the getOwnPropertyDescriptor trap's, else the target's
-        let gopd = self.proxy_trap(o, "getOwnPropertyDescriptor")?;
         let allowed = self.own_keys(&target);
         let mut keep = Vec::new();
         for k in all {
             let Value::Str(s) = &k else { continue };
+            // the handler's trap is looked up afresh for every key
+            let gopd = self.proxy_trap(o, "getOwnPropertyDescriptor")?;
             let enumerable = match &gopd {
                 Some((t, h, trap)) if trap.is_callable() => {
                     let d = self.call(trap, h, &[t.clone(), k.clone()])?;

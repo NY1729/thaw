@@ -1725,6 +1725,11 @@ impl<'a> FnLowerer<'a> {
                 Ok(vec![HirStmt::Return(value)])
             }
             Stmt::Expr(expr_stmt) => {
+                // `setTimeout(function again() { ...again... }, 1);`: a recursive named function expression passed
+                // as an argument is bound as a block-scoped `const` first, which the recursive-binding path lowers.
+                if let Some(rewritten) = recursive_function_argument_block(expr_stmt) {
+                    return self.lower_stmt_seq(&rewritten);
+                }
                 let assignment = match expr_stmt.expr.as_ref() {
                     Expr::Assign(assign) => Some(assign),
                     Expr::Paren(paren) => match paren.expr.as_ref() {
@@ -3747,4 +3752,41 @@ fn hoist_js_await(value: HirExpr, name: &str) -> (Option<HirExpr>, HirExpr) {
         }
         other => (None, other),
     }
+}
+
+/// `call(.., function name() { ..name.. }, ..)` as an expression statement becomes
+/// `{ const name = function name() {..}; call(.., name, ..); }` (a function expression has no side effects, so
+/// creating it before the other arguments is unobservable).
+fn recursive_function_argument_block(statement: &swc_ecma_ast::ExprStmt) -> Option<Stmt> {
+    let Expr::Call(call) = statement.expr.as_ref() else {
+        return None;
+    };
+    let mut declarations = Vec::new();
+    let mut rewritten = call.clone();
+    for argument in &mut rewritten.args {
+        let Expr::Fn(function) = argument.expr.as_ref() else {
+            continue;
+        };
+        let Some(ident) = function.ident.as_ref().filter(|_| named_function_is_recursive(function)) else {
+            continue;
+        };
+        declarations.push(Stmt::Decl(Decl::Var(Box::new(VarDecl {
+            span: statement.span,
+            ctxt: Default::default(),
+            kind: VarDeclKind::Const,
+            declare: false,
+            decls: vec![swc_ecma_ast::VarDeclarator {
+                span: statement.span,
+                name: Pat::Ident(swc_ecma_ast::BindingIdent { id: ident.clone(), type_ann: None }),
+                init: Some(argument.expr.clone()),
+                definite: false,
+            }],
+        }))));
+        *argument.expr = Expr::Ident(ident.clone());
+    }
+    if declarations.is_empty() {
+        return None;
+    }
+    declarations.push(Stmt::Expr(swc_ecma_ast::ExprStmt { span: statement.span, expr: Box::new(Expr::Call(rewritten)) }));
+    Some(Stmt::Block(swc_ecma_ast::BlockStmt { span: statement.span, ctxt: Default::default(), stmts: declarations }))
 }
