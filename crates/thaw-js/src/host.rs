@@ -4894,6 +4894,10 @@ fn install_extras_pin(it: &mut Interp) {
         Ok(Value::Undefined)
     });
     it.global.declare("__thaw_eval_link_on", link_on, false);
+    // The change counter of native object state (see `thaw_arena::bump_object_epoch`): an alias wrapper that saw it
+    // unchanged has nothing to re-read from the native owner.
+    let epoch = it.native(|_, _, _| Ok(Value::Number(thaw_arena::object_epoch() as f64)));
+    it.global.declare("__thaw_state_epoch", epoch, false);
 }
 
 /// The prefix of a class identity name (the chain of class names follows it).
