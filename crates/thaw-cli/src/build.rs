@@ -809,6 +809,7 @@ fn build_with_native_mode_routed(
         Some((source, guard)) => (source, Some(guard)),
         None => (user_source, None),
     };
+    let user_source = module_graph::rewrite_builtin_dynamic_imports(&user_source);
     let scratch = BuildScratch::new(output)?;
     let external_native_dirs = (!embed_native_addons)
         .then(|| external_native_directories(output, &scratch))
