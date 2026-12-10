@@ -417,7 +417,8 @@ pub(crate) fn set_prototype_of(it: &mut Interp, o: &Obj, p: Option<Obj>) -> R<bo
     if same {
         return Ok(true);
     }
-    if !is_extensible(it, o)? {
+    // %Object.prototype% is an immutable-prototype exotic object
+    if Rc::ptr_eq(o, &it.object_proto) || !is_extensible(it, o)? {
         return Ok(false);
     }
     // a cycle through `o` is refused; a proxy on the new chain ends the walk (ponytail: not followed)

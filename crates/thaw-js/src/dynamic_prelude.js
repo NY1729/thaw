@@ -269,9 +269,10 @@
     writable: false, configurable: false,
   });
   thawGraphDefineProperty(globalThis, '__thaw_native_layout_wrapper', {
-    value: id => {
+    // `state` is the wrapper's own integrity/descriptor callback (it captures its owner); the rest is the site's.
+    value: (id, state) => {
       const entry = thawGraphApply(thawGraphMapGet, thawNativeLayouts, [id]);
-      return thawGraphApply(globalThis.__thaw_object_with_native_getters, entry, entry.template);
+      return thawGraphApply(globalThis.__thaw_object_with_native_getters, { entry, state }, entry.template);
     },
     writable: false, configurable: false,
   });
@@ -282,6 +283,11 @@
       // `this` is the site's entry when a later wrapper is built from it: what is derived from the template alone
       // (keys, positions, class names) is computed once per site.
       let entry = this;
+      let stateOverride;
+      if (entry !== undefined && entry !== globalThis && typeof entry === 'object' && entry.entry !== undefined) {
+        stateOverride = entry.state;
+        entry = entry.entry;
+      }
       if (typeof all[0] === 'number') {
         template = thawGraphApply(thawGraphArraySlice, all, [1]);
         entry = { template, shared: undefined };
@@ -396,9 +402,12 @@
         }
       }
       // state: the integrity/descriptor callback (see `ask`), then one defining write per field
-      const stateCallback = shared.state[0];
+      const stateCallback = stateOverride !== undefined ? stateOverride : shared.state[0];
       // operation 0..3: extensible, sealed, frozen, entirely default; 4: set the state; 5..7: get/set/can-set a flags word
-      const ask = (operation, key, bits) => thawGraphApply(stateCallback, wrapper, [operation, key === undefined ? '' : key, bits === undefined ? 0 : bits]);
+      // The callback captures its owner and has no receiver: supplying this wrapper as its JS `this` would make the
+      // graph callback encode the whole Proxy holder and recursively enter sync(), so a private empty holder is used.
+      const stateReceiver = thawGraphObjectCreate(null);
+      const ask = (operation, key, bits) => thawGraphApply(stateCallback, stateReceiver, [operation, key === undefined ? '' : key, bits === undefined ? 0 : bits]);
       const defineWrites = shared.defineWrites;
       let wrapper;
       const record = { target, positions, methods, isClass, protos: undefined };

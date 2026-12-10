@@ -1257,11 +1257,7 @@ impl<'ctx> HirCompiler<'ctx> {
         }
         let mut callback_args = vec![context.into()];
         let mut argument_json = Vec::with_capacity(params.len() + holder_offset);
-        // A receiver of any native layout (the integrity/descriptor callback of a projection): one adapter serves
-        // every layout, so the owner is recovered without a layout check.
-        let any_native_receiver = method_mode && matches!(params.first(),
-            Some(HirType::Object(fields)) if fields.len() == 1 && fields[0].0 == "__thaw_any_native_receiver");
-        let tagged_method_receiver = method_mode && !any_native_receiver && matches!(params.first(),
+        let tagged_method_receiver = method_mode && matches!(params.first(),
             Some(HirType::Object(fields)) if !fields.first().is_some_and(|(name, _)|
                 name.starts_with("__thaw_class_identity_\u{1e}")));
         let private_receiver_parameter = matches!(params.first(),
@@ -1350,11 +1346,9 @@ impl<'ctx> HirCompiler<'ctx> {
                 let HirType::Object(fields) = param else {
                     return Err("native method receiver requires an object type".into());
                 };
-                let (pointer, valid) = if any_native_receiver {
-                    self.query_native_receiver(argument, "")?
-                } else {
-                    self.query_native_object_receiver(argument, fields)?
-                };
+                let (pointer, valid) = self.query_native_object_receiver(
+                    argument, fields,
+                )?;
                 let accepted = self.context.append_basic_block(adapter, "native_method_receiver_valid");
                 let rejected = self.context.append_basic_block(adapter, "native_method_receiver_invalid");
                 self.builder.build_conditional_branch(valid, accepted, rejected)

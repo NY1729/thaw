@@ -1672,6 +1672,24 @@ impl Interp {
     }
 
     /// `Object.defineProperty`: a refused definition throws.
+    /// The string keys `Object.values/entries` examine: a Proxy's `ownKeys` result as is (each key's descriptor is
+    /// then fetched in turn, interleaved with its `get`), otherwise the object's own keys.
+    fn enumerable_own_candidates(&mut self, t: &Value) -> R<Vec<Rc<str>>> {
+        if let Value::Object(o) = t {
+            if matches!(&*o.kind.borrow(), Kind::Proxy(_)) {
+                let keys = self.proxy_own_keys(o, false)?.unwrap_or_default();
+                return Ok(keys
+                    .into_iter()
+                    .filter_map(|k| match k {
+                        Value::Str(s) => Some(s.into_rc()),
+                        _ => None,
+                    })
+                    .collect());
+            }
+        }
+        self.own_keys_checked(t)
+    }
+
     fn define_property(&mut self, target: &Value, key: &str, desc: &Value) -> R<()> {
         let Value::Object(o) = target else {
             return self.throw_error("TypeError", "Object.defineProperty called on non-object");
@@ -2013,6 +2031,10 @@ impl Interp {
         } else {
             match (&d.value, existing.map(|i| props[i].slot.clone())) {
                 (Some(v), _) => Slot::Data(v.clone()),
+                // `{writable}` alone makes the descriptor a data one: an accessor converts to `undefined`
+                (None, Some(Slot::Accessor { .. })) if d.writable.is_some() => {
+                    Slot::Data(Value::Undefined)
+                }
                 (None, Some(old)) => old,
                 (None, None) => Slot::Data(Value::Undefined),
             }
@@ -2484,18 +2506,29 @@ impl Interp {
         g.declare("Math", Value::Object(math), true);
 
         // ----- Object -----
-        let object = self.native(|it, _, args| {
-            Ok(match arg(args, 0) {
-                v @ Value::Object(_) if !crate::is_symbol_object(&v) => v,
-                v @ (Value::Number(_)
-                | Value::Str(_)
-                | Value::Bool(_)
-                | Value::BigInt(_)
-                | Value::Object(_)) => Value::Object(it.box_primitive(v)),
-                _ => Value::Object(it.plain()),
-            })
+        let me: Rc<std::cell::RefCell<Option<Obj>>> = Rc::default();
+        let object = self.native({
+            let me = me.clone();
+            move |it, _, args| {
+                // a subclass or Reflect.construct(Object, args, other): OrdinaryCreateFromConstructor, arguments ignored
+                if let (true, Some(Value::Object(nt))) = (it.rt.constructing, &it.rt.native_nt) {
+                    if !me.borrow().as_ref().is_some_and(|m| Rc::ptr_eq(m, nt)) {
+                        return Ok(Value::Object(it.plain()));
+                    }
+                }
+                Ok(match arg(args, 0) {
+                    v @ Value::Object(_) if !crate::is_symbol_object(&v) => v,
+                    v @ (Value::Number(_)
+                    | Value::Str(_)
+                    | Value::Bool(_)
+                    | Value::BigInt(_)
+                    | Value::Object(_)) => Value::Object(it.box_primitive(v)),
+                    _ => Value::Object(it.plain()),
+                })
+            }
         });
         if let Value::Object(o) = &object {
+            *me.borrow_mut() = Some(o.clone());
             put_hidden(o, "prototype", Value::Object(op.clone()));
             put_hidden(&op, "constructor", object.clone());
             self.set_native(o, "keys", |it, _, args| {
@@ -2507,10 +2540,13 @@ impl Interp {
                 let t = arg(args, 0);
                 it.require_object_coercible(&t)?;
                 let mut out = Vec::new();
-                let proxy = !matches!(&t, Value::Object(o) if !matches!(&*o.kind.borrow(), Kind::Proxy(_)) && !is_symbol_object(&t));
-                for k in it.own_keys_checked(&t)? {
+                let keys = it.enumerable_own_candidates(&t)?;
+                for k in keys {
                     // a getter may have removed a later key or made it non-enumerable
-                    if !proxy && !it.own_enumerable(&t, &Value::Str(k.clone().into()))? {
+                    if matches!(&t, Value::Object(_))
+                        && !is_symbol_object(&t)
+                        && !it.own_enumerable(&t, &Value::Str(k.clone().into()))?
+                    {
                         continue;
                     }
                     out.push(it.get(&t, &k)?);
@@ -2521,9 +2557,12 @@ impl Interp {
                 let t = arg(args, 0);
                 it.require_object_coercible(&t)?;
                 let mut out = Vec::new();
-                let proxy = !matches!(&t, Value::Object(o) if !matches!(&*o.kind.borrow(), Kind::Proxy(_)) && !is_symbol_object(&t));
-                for k in it.own_keys_checked(&t)? {
-                    if !proxy && !it.own_enumerable(&t, &Value::Str(k.clone().into()))? {
+                let keys = it.enumerable_own_candidates(&t)?;
+                for k in keys {
+                    if matches!(&t, Value::Object(_))
+                        && !is_symbol_object(&t)
+                        && !it.own_enumerable(&t, &Value::Str(k.clone().into()))?
+                    {
                         continue;
                     }
                     let v = it.get(&t, &k)?;
@@ -2633,6 +2672,12 @@ impl Interp {
                             (None, None) => true,
                             _ => false,
                         };
+                        if !same && Rc::ptr_eq(&o, &it.object_proto) {
+                            return it.throw_error(
+                                "TypeError",
+                                "Immutable prototype object 'Object.prototype' cannot have their prototype set",
+                            );
+                        }
                         if !same && restricted(&o) {
                             let label = v8_label(it, &o)?;
                             return it
@@ -2765,6 +2810,21 @@ impl Interp {
                         names.splice(0..0, head);
                     }
                 }
+                // integer indices lead, ascending (OrdinaryOwnPropertyKeys), whatever else was listed first
+                if names
+                    .iter()
+                    .any(|v| matches!(v, Value::Str(s) if array_index(s).is_some()))
+                {
+                    let (mut idx, rest): (Vec<Value>, Vec<Value>) = names
+                        .into_iter()
+                        .partition(|v| matches!(v, Value::Str(s) if array_index(s).is_some()));
+                    idx.sort_by_key(|v| match v {
+                        Value::Str(s) => array_index(s).unwrap_or(0),
+                        _ => 0,
+                    });
+                    idx.extend(rest);
+                    names = idx;
+                }
                 Ok(it.array(names))
             });
             self.set_native(o, "getOwnPropertySymbols", |it, _, args| {
@@ -2789,8 +2849,8 @@ impl Interp {
                 Ok(it.array(found))
             });
             self.set_native(o, "getOwnPropertyDescriptor", |it, _, args| {
-                let key = it.key_of(&arg(args, 1));
                 it.require_object_coercible(&arg(args, 0))?;
+                let key = it.prop_key(&arg(args, 1))?;
                 // ToObject: a primitive (a symbol included) is boxed, so a String's indices are visible
                 let boxed = it.coerce_object(&arg(args, 0));
                 let Value::Object(o) = boxed else {
@@ -2908,12 +2968,19 @@ impl Interp {
                     // key is absent, and a [[Get]] here would run inherited accessors with the wrong receiver
                     let array_virtual = matches!(&*o.kind.borrow(), Kind::Array(_))
                         && (array_index(&key).is_some() || key.as_ref() == "length");
-                    let v = if array_virtual {
-                        it.get(&arg(args, 0), &key)?
-                    } else {
-                        Value::Undefined
+                    // an own element may itself hold `undefined`: presence is the slot's, not the value's
+                    let own_elem = match (&*o.kind.borrow(), array_index(&key)) {
+                        (Kind::Array(items), Some(i)) => array_elem(&o, items, i),
+                        _ => None,
                     };
-                    if array_virtual && !matches!(v, Value::Undefined) {
+                    let v = if !array_virtual {
+                        Value::Undefined
+                    } else if let Some(v) = own_elem.clone() {
+                        v
+                    } else {
+                        it.get(&arg(args, 0), &key)?
+                    };
+                    if array_virtual && (own_elem.is_some() || !matches!(v, Value::Undefined)) {
                         let d = it.plain();
                         // elements are derived from the object-wide flags; `length` is never configurable
                         let frozen = o.frozen.get();
@@ -3062,14 +3129,17 @@ impl Interp {
             let Value::Object(p) = this else {
                 return Ok(Value::Bool(false));
             };
-            let mut cur = o.proto.borrow().clone();
-            while let Some(c) = cur {
-                if Rc::ptr_eq(&c, p) {
+            // [[GetPrototypeOf]] at each step, so a Proxy's trap is consulted
+            let mut cur = o;
+            loop {
+                let Value::Object(next) = crate::reflect::get_prototype_of(it, &cur)? else {
+                    return Ok(Value::Bool(false));
+                };
+                if Rc::ptr_eq(&next, p) {
                     return Ok(Value::Bool(true));
                 }
-                cur = c.proto.borrow().clone();
+                cur = next;
             }
-            Ok(Value::Bool(false))
         });
         self.set_native(&op, "propertyIsEnumerable", |it, this, args| {
             it.require_object_coercible(this)?;
@@ -4892,6 +4962,24 @@ impl Interp {
     /// `ObjectDefineProperties`: `ToObject(props)`, every descriptor is read first, then each is defined in order.
     fn define_properties(&mut self, target: &Value, props: &Value) -> R<()> {
         self.require_object_coercible(props)?;
+        // a Proxy source: every own key (symbols included, in [[OwnPropertyKeys]] order), each descriptor then its value
+        if let Value::Object(po) = props {
+            if matches!(&*po.kind.borrow(), Kind::Proxy(_)) {
+                let all = self.proxy_own_keys(po, false)?.unwrap_or_default();
+                let mut descs = Vec::new();
+                for k in all {
+                    if self.own_enumerable(props, &k)? {
+                        let key = self.key_of(&k);
+                        let d = self.get(props, &key)?;
+                        descs.push((k, d));
+                    }
+                }
+                for (key, d) in descs {
+                    self.define_through_proxy(target, &key, &d)?;
+                }
+                return Ok(());
+            }
+        }
         let keys: Vec<_> = self
             .own_keys_checked(props)?
             .into_iter()
