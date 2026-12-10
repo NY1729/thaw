@@ -332,6 +332,16 @@ fn collect_nodes(young: bool) -> usize {
         opaque[id] = !ok;
     }
 
+    // Extras records are ephemerons of their wrappers (see `host::extras_ephemerons`): the host table's one clone of
+    // a record counts as an edge from its wrapper, so the record is live only if a wrapper is.
+    let eph = ephemerons(&g, &mut ext);
+    let mut by_wrapper: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+    for e in &eph {
+        for &w in &e.wrappers {
+            by_wrapper.entry(w).or_default().push(e.record);
+        }
+    }
+
     let bad = ids.iter().copied().find(|&id| ext[id] < 0);
     #[cfg(test)]
     assert!(
@@ -353,18 +363,36 @@ fn collect_nodes(young: bool) -> usize {
             work.push(id);
         }
     }
-    while let Some(id) = work.pop() {
-        let Some(node) = g.node(id) else { continue };
-        // An opaque node yields no edges, so its targets keep their external count and are roots themselves.
-        node_edges(node, &mut |e| {
-            if let Some(t) = g.id_of(e) {
-                if !marked[t] {
-                    marked[t] = true;
-                    work.push(t);
-                }
-            }
-        });
+    mark(&g, &by_wrapper, &mut marked, &mut work);
+    // A record that stayed unmarked together with all its wrappers is held only by the host table and its own
+    // wrappers. It cannot be cleared (the native object may live on in compiled code, and the extras with it), but the
+    // wrappers must stop pinning that object: release the pins, and keep the records, and all they reach, as roots.
+    let marked_before = marked.clone();
+    let mut unpin = Vec::new();
+    let mut kept = Vec::new();
+    for e in &eph {
+        if !marked[e.record] && e.wrappers.iter().all(|&w| !marked[w]) {
+            unpin.push(e.pointer);
+            kept.push(e.record);
+        }
     }
+    for r in kept {
+        if !marked[r] {
+            marked[r] = true;
+            work.push(r);
+        }
+    }
+    mark(&g, &by_wrapper, &mut marked, &mut work);
+    // the objects (by address) that only the host table's records kept alive
+    let held_addrs: std::collections::HashSet<usize> = if unpin.is_empty() {
+        Default::default()
+    } else {
+        (0..g.objs.len())
+            .filter(|&id| marked[id] && !marked_before[id])
+            .filter_map(|id| g.objs[id].as_ref().map(|o| Rc::as_ptr(o) as usize))
+            .collect()
+    };
+    let held = held_addrs.len();
 
     // Garbage: registered, not marked. Take the mutable contents of each; a node that cannot be borrowed is left
     // alone (its holders then keep it, which is conservative).
@@ -452,7 +480,81 @@ fn collect_nodes(young: bool) -> usize {
     }
     drop(taken);
     drop(g);
+    if !unpin.is_empty() {
+        // What the released objects hold is freed only after the arena reclaims them, which it does on growth of its
+        // own bytes: charge the held nodes (a rough per-node size) to the next automatic reset, once per object.
+        let released = crate::host::extras_unpin(&unpin, &held_addrs);
+        thaw_arena::note_external_bytes(held / unpin.len() * released * NODE_BYTES);
+    }
     cleared
+}
+
+/// A rough size of one registered node, for the arena's growth accounting (`ObjData` plus its property storage).
+const NODE_BYTES: usize = 160;
+
+/// An extras record (`host::extras_ephemerons`) as snapshot ids: live only while one of its wrappers is.
+struct Ephemeron {
+    pointer: usize,
+    wrappers: Vec<usize>,
+    record: usize,
+}
+
+/// The host's extras ephemerons whose record and wrappers are all in this snapshot (an entry with a member outside it,
+/// as in a young collection, stays an ordinary external root). Subtracts the table's clone of each record from `ext`.
+fn ephemerons(g: &Graph, ext: &mut [isize]) -> Vec<Ephemeron> {
+    let pairs = crate::host::extras_ephemerons();
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let by_addr: std::collections::HashMap<usize, usize> = g
+        .objs
+        .iter()
+        .enumerate()
+        .filter_map(|(id, o)| Some((Rc::as_ptr(o.as_ref()?) as usize, id)))
+        .collect();
+    let mut out = Vec::new();
+    for (pointer, wrappers, record) in pairs {
+        let wrappers: Option<Vec<usize>> =
+            wrappers.iter().map(|a| by_addr.get(a).copied()).collect();
+        let (Some(wrappers), Some(&record)) = (wrappers, by_addr.get(&record)) else {
+            continue;
+        };
+        ext[record] -= 1;
+        out.push(Ephemeron {
+            pointer,
+            wrappers,
+            record,
+        });
+    }
+    out
+}
+
+/// Marks everything reachable from the nodes on `work` (an explicit worklist, so a long chain cannot overflow the
+/// stack). A marked wrapper marks the extras records it owns.
+fn mark(
+    g: &Graph,
+    by_wrapper: &std::collections::HashMap<usize, Vec<usize>>,
+    marked: &mut [bool],
+    work: &mut Vec<usize>,
+) {
+    while let Some(id) = work.pop() {
+        let Some(node) = g.node(id) else { continue };
+        // An opaque node yields no edges, so its targets keep their external count and are roots themselves.
+        node_edges(node, &mut |e| {
+            if let Some(t) = g.id_of(e) {
+                if !marked[t] {
+                    marked[t] = true;
+                    work.push(t);
+                }
+            }
+        });
+        for &r in by_wrapper.get(&id).into_iter().flatten() {
+            if !marked[r] {
+                marked[r] = true;
+                work.push(r);
+            }
+        }
+    }
 }
 
 thread_local! {
