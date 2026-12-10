@@ -1755,6 +1755,9 @@ fn release_callback(id: usize) {
             return;
         }
         c.live = false;
+        if let Ok(mut funcs) = CALLBACK_FUNCS.lock() {
+            funcs.remove(&id);
+        }
         c.adapter = 0;
         c.context = 0;
         c.identity = 0;
@@ -1771,6 +1774,12 @@ fn release_callback(id: usize) {
 
 /// Released callback slots, reused by the next registration.
 static CALLBACK_FREE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Releasable callback id -> address of the JS function object that owns its slot (`callback_value`); removed when
+/// the slot is released, so an address here is always a live function. The collector uses it to find the callbacks
+/// that only an unreachable extras record keeps alive (`extras_unpin`).
+static CALLBACK_FUNCS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 // SAFETY: the table is only appended to and read, and no entry is ever dropped, so its `ArenaRoot` pins
 // are never released on a thread other than the one that took them. Coroutine threads dispatch these
@@ -4828,6 +4837,9 @@ thread_local! {
     /// Native pointers whose extras the last resets reclaimed; their wrapper entries are forgotten by
     /// `drain_dropped_extras`.
     static EXTRAS_RECLAIMED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Native pointers whose pins `extras_unpin` made conditional or released; `repin` restores them when a wrapper
+    /// of the object is looked up again.
+    static UNPINNED: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default());
 }
 
 /// Metadata reset hook: forgets the extras of every native object the reset reclaimed.
@@ -4841,9 +4853,6 @@ fn extras_reset_hook(tracing: bool) {
             .copied()
             .filter(|&pointer| !tracing || thaw_arena::was_reclaimed(pointer))
             .collect();
-        if std::env::var_os("THAW_JS_EPH_DEBUG").is_some() {
-            eprintln!("eph-debug: reset hook tracing={tracing} table={} dead={}", extras.len(), dead.len());
-        }
         for pointer in dead {
             if let Some((_, record)) = extras.remove(&pointer) {
                 let _ = EXTRAS_DROPPED.try_with(|q| q.borrow_mut().push(record));
@@ -4864,6 +4873,12 @@ fn drain_dropped_extras() {
         return;
     }
     let mut removed = Vec::new();
+    UNPINNED.with(|u| {
+        let mut u = u.borrow_mut();
+        for pointer in &gone {
+            u.remove(pointer);
+        }
+    });
     NATIVE_OBJECTS.with(|m| {
         let mut m = m.borrow_mut();
         for pointer in gone {
@@ -4925,22 +4940,64 @@ pub(crate) fn extras_ephemerons() -> Vec<(usize, Vec<usize>, usize)> {
     out
 }
 
-/// Releases the native pin of the canonical wrappers of `pointers`: the collector found them reachable only through
-/// their own extras record. The wrappers stay interned (identity holds while the native object lives); the object
-/// is reclaimed by the next arena reset unless compiled code still references it, and that reset prunes the record
-/// (`extras_reset_hook`), after which the cycle is garbage like any other. Returns how many pins were released.
-pub(crate) fn extras_unpin(pointers: &[usize]) -> usize {
-    let pointers: std::collections::HashSet<usize> = pointers.iter().copied().collect();
+/// Stops the canonical wrappers of `pointers` from keeping their native objects alive: the collector found each
+/// wrapper reachable only through its own extras record. `held` are the addresses of the JS objects that record
+/// keeps alive. The wrappers stay interned (identity holds while the native object lives), but
+/// - the interning pin on the native object is released, and
+/// - the pin on the closure environment of each releasable callback in `held` that points at one of the objects
+///   becomes conditional (`thaw_arena::weaken_pin`): the next arena reset keeps it only if its object is live by
+///   other roots, such as compiled code that still references the instance.
+///
+/// An object compiled code does not reference is then reclaimed by that reset, which prunes the record
+/// (`extras_reset_hook`); the cycle is garbage like any other. `repin` undoes this when a wrapper of a still-live
+/// object is looked up again. Returns how many interning pins were released.
+pub(crate) fn extras_unpin(pointers: &[usize], held: &std::collections::HashSet<usize>) -> usize {
+    let set: std::collections::HashSet<usize> = pointers.iter().copied().collect();
     let released: Vec<thaw_arena::ArenaRoot> = NATIVE_OBJECTS.with(|m| {
         let Ok(mut m) = m.try_borrow_mut() else {
             return Vec::new();
         };
         m.iter_mut()
-            .filter(|((pointer, _), entry)| pointers.contains(pointer) && entry.2.pointer() != 0)
+            .filter(|((pointer, _), entry)| set.contains(pointer) && entry.2.pointer() != 0)
             .map(|(_, entry)| std::mem::replace(&mut entry.2, thaw_arena::ArenaRoot::new(0)))
             .collect()
     });
+    UNPINNED.with(|u| u.borrow_mut().extend(pointers.iter().copied()));
+    // callbacks owned by the held function objects, taken on this thread (pins are thread-local)
+    let contexts: Vec<usize> = {
+        let (Ok(funcs), Ok(callbacks)) = (CALLBACK_FUNCS.lock(), CALLBACKS.lock()) else {
+            return released.len();
+        };
+        funcs
+            .iter()
+            .filter(|(_, ptr)| held.contains(ptr))
+            .filter_map(|(&id, _)| callbacks.get(id))
+            .filter(|c| c.live && c.thread == std::thread::current().id() && c.context != 0)
+            .map(|c| c.context)
+            .collect()
+    };
+    for context in contexts {
+        thaw_arena::weaken_pin(context, pointers);
+    }
     released.len()
+}
+
+/// A wrapper of the native object at `pointer` is being handed out again: restores the pins `extras_unpin` released
+/// or made conditional, so the wrapper keeps the object alive as before.
+fn repin(pointer: usize) {
+    if !UNPINNED.with(|u| u.borrow_mut().remove(&pointer)) {
+        return;
+    }
+    thaw_arena::strengthen_pins(pointer);
+    NATIVE_OBJECTS.with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            for ((p, _), entry) in m.iter_mut() {
+                if *p == pointer && entry.2.pointer() == 0 {
+                    entry.2 = thaw_arena::ArenaRoot::new(pointer);
+                }
+            }
+        }
+    });
 }
 
 /// The package that owns the interned native object at `pointer`.
@@ -5087,6 +5144,7 @@ pub extern "C" fn thaw_tjs_lookup_native_object(
         }
         let pointer = pointer as usize;
         drain_dropped_extras();
+        repin(pointer);
         Ok(NATIVE_OBJECTS.with(|m| {
             let m = m.borrow();
             let entry = m.get(&(pointer, layout.clone())).or_else(|| {
@@ -5127,6 +5185,7 @@ pub extern "C" fn thaw_tjs_intern_native_object(
             slot(candidate_handle).ok_or_else(|| stale_handle(candidate_handle))?;
         let mut adopted = false;
         drain_dropped_extras();
+        repin(pointer as usize);
         let handle = NATIVE_OBJECTS.with(|m| {
             let mut m = m.borrow_mut();
             if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
@@ -6704,6 +6763,9 @@ fn callback_value(it: &mut Interp, id: usize) -> Value {
                 it.callback_weak_purge_at = (it.callback_weak.len() * 2).max(1024);
             }
             it.callback_weak.insert(id, Rc::downgrade(o));
+            if let Ok(mut funcs) = CALLBACK_FUNCS.lock() {
+                funcs.insert(id, Rc::as_ptr(o) as usize);
+            }
         }
         _ => {
             it.callback_values.insert(id, function.clone());

@@ -367,7 +367,7 @@ fn collect_nodes(young: bool) -> usize {
     // A record that stayed unmarked together with all its wrappers is held only by the host table and its own
     // wrappers. It cannot be cleared (the native object may live on in compiled code, and the extras with it), but the
     // wrappers must stop pinning that object: release the pins, and keep the records, and all they reach, as roots.
-    let marked_before = marked.iter().filter(|&&m| m).count();
+    let marked_before = marked.clone();
     let mut unpin = Vec::new();
     let mut kept = Vec::new();
     for e in &eph {
@@ -383,7 +383,16 @@ fn collect_nodes(young: bool) -> usize {
         }
     }
     mark(&g, &by_wrapper, &mut marked, &mut work);
-    let held = marked.iter().filter(|&&m| m).count() - marked_before;
+    // the objects (by address) that only the host table's records kept alive
+    let held_addrs: std::collections::HashSet<usize> = if unpin.is_empty() {
+        Default::default()
+    } else {
+        (0..g.objs.len())
+            .filter(|&id| marked[id] && !marked_before[id])
+            .filter_map(|id| g.objs[id].as_ref().map(|o| Rc::as_ptr(o) as usize))
+            .collect()
+    };
+    let held = held_addrs.len();
 
     // Garbage: registered, not marked. Take the mutable contents of each; a node that cannot be borrowed is left
     // alone (its holders then keep it, which is conservative).
@@ -474,17 +483,8 @@ fn collect_nodes(young: bool) -> usize {
     if !unpin.is_empty() {
         // What the released objects hold is freed only after the arena reclaims them, which it does on growth of its
         // own bytes: charge the held nodes (a rough per-node size) to the next automatic reset, once per object.
-        let released = crate::host::extras_unpin(&unpin);
-        let bytes = held / unpin.len() * released * NODE_BYTES;
-        if std::env::var_os("THAW_JS_EPH_DEBUG").is_some() {
-            eprintln!(
-                "eph-debug: unpin={} released={released} held={held} bytes={bytes} tracing={} armed={}",
-                unpin.len(),
-                thaw_arena::is_tracing(),
-                thaw_arena::reclaim_armed()
-            );
-        }
-        thaw_arena::note_external_bytes(bytes);
+        let released = crate::host::extras_unpin(&unpin, &held_addrs);
+        thaw_arena::note_external_bytes(held / unpin.len() * released * NODE_BYTES);
     }
     cleared
 }
