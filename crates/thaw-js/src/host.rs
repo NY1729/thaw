@@ -1378,16 +1378,22 @@ pub struct Package {
 }
 
 /// `bundle_js` with its worker-URL markers resolved against this bundle's own factory keys
-/// (`scan::worker_urls_to_keys`). Only a bundle that has a marker is parsed again; retired-engine never reaches this.
-fn with_worker_urls_resolved(bundle_js: &str) -> std::borrow::Cow<'_, str> {
+/// (`scan::worker_urls_to_keys`), and its parse (`parse_bundle`) when it was done to find them and the text did
+/// not change: the caller reuses it instead of parsing the same text again. Only a bundle that has a marker is
+/// parsed here; retired-engine never reaches this.
+fn with_worker_urls_resolved(
+    bundle_js: &str,
+) -> (std::borrow::Cow<'_, str>, Option<crate::scan::BundleParts>) {
     if !bundle_js.contains(crate::scan::WORKER_URL_START) {
-        return bundle_js.into();
+        return (bundle_js.into(), None);
     }
     let Ok(parts) = parse_bundle(bundle_js) else {
-        return bundle_js.into();
+        return (bundle_js.into(), None);
     };
     let keys: HashSet<&str> = parts.factories.iter().map(|(k, _)| k.as_str()).collect();
-    crate::scan::worker_urls_to_keys(bundle_js, |k| keys.contains(k))
+    let text = crate::scan::worker_urls_to_keys(bundle_js, |k| keys.contains(k));
+    let unchanged = matches!(text, std::borrow::Cow::Borrowed(_));
+    (text, unchanged.then_some(parts))
 }
 
 impl Package {
@@ -1409,13 +1415,20 @@ impl Package {
         bundle_js: &str,
         stack_bytes: usize,
     ) -> Result<Package, HostError> {
-        let resolved = with_worker_urls_resolved(bundle_js);
+        crate::mem_trace::startup_mark("load: begin");
+        let (resolved, parsed) = with_worker_urls_resolved(bundle_js);
         let bundle_js: &str = &resolved;
-        let parts = parse_bundle(bundle_js).map_err(HostError::Bundle)?;
+        crate::mem_trace::startup_mark("load: urls resolved");
+        let parts = match parsed {
+            Some(parts) => parts,
+            None => parse_bundle(bundle_js).map_err(HostError::Bundle)?,
+        };
+        crate::mem_trace::startup_mark("load: bundle parsed");
         if let Some(problem) = parts.esm_problems.iter().next() {
             return Err(HostError::Unsupported((*problem).to_string()));
         }
         let mut interp = Box::new(Interp::runtime());
+        crate::mem_trace::startup_mark("load: realm built");
         interp.share_process_state(crate::procstate::host_shared());
         interp.enable_shared_globals();
         // console output goes straight to stdout: nothing in the host drains `Interp::out`
@@ -1424,10 +1437,13 @@ impl Package {
             interp.configure_stack(stack_bytes);
         }
         crate::worker::register_bundle(&mut interp, name, bundle_js, &parts);
+        crate::mem_trace::startup_mark("load: bundle registered");
         let entry = parts.entry.clone();
         let (exports, pending) = boot_bundle(&mut interp, parts, bundle_js, name, &entry)
             .map_err(|c| classify(&mut interp, c))?;
+        crate::mem_trace::startup_mark("load: entry module booted");
         await_entry(&mut interp, pending, !name.is_empty())?;
+        crate::mem_trace::startup_mark("load: entry awaited");
         Ok(Package {
             interp,
             exports,
@@ -1439,9 +1455,12 @@ impl Package {
     /// (see [`register_bundle`]). Its modules boot on this Interp, so they share its intrinsics and globals.
     // ponytail: a member whose boot fails leaves its factories in the shared realm; the realm stays loaded.
     fn join(&mut self, name: &str, bundle_js: &str) -> Result<(), HostError> {
-        let resolved = with_worker_urls_resolved(bundle_js);
+        let (resolved, parsed) = with_worker_urls_resolved(bundle_js);
         let bundle_js: &str = &resolved;
-        let parts = parse_bundle(bundle_js).map_err(HostError::Bundle)?;
+        let parts = match parsed {
+            Some(parts) => parts,
+            None => parse_bundle(bundle_js).map_err(HostError::Bundle)?,
+        };
         if let Some(problem) = parts.esm_problems.iter().next() {
             return Err(HostError::Unsupported((*problem).to_string()));
         }
@@ -1755,6 +1774,9 @@ fn release_callback(id: usize) {
             return;
         }
         c.live = false;
+        if let Ok(mut funcs) = CALLBACK_FUNCS.lock() {
+            funcs.remove(&id);
+        }
         c.adapter = 0;
         c.context = 0;
         c.identity = 0;
@@ -1771,6 +1793,12 @@ fn release_callback(id: usize) {
 
 /// Released callback slots, reused by the next registration.
 static CALLBACK_FREE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Releasable callback id -> address of the JS function object that owns its slot (`callback_value`); removed when
+/// the slot is released, so an address here is always a live function. The collector uses it to find the callbacks
+/// that only an unreachable extras record keeps alive (`extras_unpin`).
+static CALLBACK_FUNCS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 // SAFETY: the table is only appended to and read, and no entry is ever dropped, so its `ArenaRoot` pins
 // are never released on a thread other than the one that took them. Coroutine threads dispatch these
@@ -3007,7 +3035,7 @@ pub(crate) fn decode_wire_for(wire: &str, handle: u64) -> Result<(usize, Value),
 }
 
 fn decode_wire_in(wire: &str, callee: Option<usize>) -> Result<(usize, Value), String> {
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js decode: {wire}");
     }
     let Native::Object(top) = Native::from_json(wire).map_err(|e| e.to_string())? else {
@@ -3275,7 +3303,7 @@ pub extern "C" fn thaw_tjs_get_property_json_key_result(
 ) -> HandleResult {
     handle_result((|| {
         let (key, symbolic) = json_key_or_symbol(key_json)?;
-        if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+        if trace_wire() {
             eprintln!("thaw-js get({handle}, {key})");
         }
         on_handle(handle, |p, owner, v| {
@@ -3573,6 +3601,14 @@ impl WireOut {
         format!("{{\"r\":{}}}", self.nodes.len() - 1)
     }
 
+    /// As [`lease`](Self::lease) for a handle known to hold an object or function (never a BigInt), so the decoder
+    /// skips its `typeof` query.
+    fn lease_known_object(&mut self, id: u64) -> String {
+        self.leases.push(id);
+        self.nodes.push(format!("{{\"hdo\":{id}}}"));
+        format!("{{\"r\":{}}}", self.nodes.len() - 1)
+    }
+
     /// The node an object already has in this wire (its first occurrence), so a repeat is a back-reference.
     fn node_of(&self, v: &Value) -> Option<usize> {
         let Value::Object(o) = v else { return None };
@@ -3582,7 +3618,12 @@ impl WireOut {
 
     /// A live object's handle node, recorded in `seen` so a second occurrence in this wire reuses it.
     fn lease_object(&mut self, v: &Value, id: u64) -> String {
-        let token = self.lease(id);
+        // a Symbol is an object here, but its `typeof` is `symbol`: it keeps the plain token (and its decoder query)
+        let token = if crate::is_symbol_object(v) {
+            self.lease(id)
+        } else {
+            self.lease_known_object(id)
+        };
         if let Value::Object(o) = v {
             self.seen.push((Rc::as_ptr(o), self.nodes.len() - 1));
         }
@@ -3784,7 +3825,7 @@ impl WireOut {
 
 /// Register `wire` with the arena so the decoder accepts its leases (the producer-side grant).
 fn graph_ok(wire: String) -> ThawResult {
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js wire: {wire}");
     }
     let ptr = thaw_arena::owned_string(wire);
@@ -3816,7 +3857,7 @@ pub(crate) fn graph_result(r: Result<String, String>) -> ThawResult {
 /// not assimilated), a primitive is copied.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_capture_handle_graph_result(handle: u64) -> ThawResult {
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!(
             "thaw-js capture handle={handle} thread={:?}",
             std::thread::current().id()
@@ -4093,7 +4134,7 @@ fn array_buffer_bytes_json(v: &Value) -> String {
 /// 32 Object.prototype.toString tag, 33 array hole indices.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> ThawResult {
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js host_query({handle}, {operation})");
     }
     text_result(on_handle(handle, |p, _, v| {
@@ -4301,7 +4342,7 @@ pub extern "C" fn thaw_tjs_host_date_set_result(_handle: u64, _timestamp: f64) -
 /// 1 and 2 keys, 3 values); the elements of the returned array stay live handles.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_host_enumerate_result(handle: u64, operation: u8) -> ThawResult {
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js host_enumerate({handle}, {operation})");
     }
     graph_result(on_handle(handle, |p, owner, v| {
@@ -4825,6 +4866,12 @@ thread_local! {
     /// their evaluation prototypes when interned.
     static EVAL_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EXTRAS_DROPPED: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    /// Native pointers whose extras the last resets reclaimed; their wrapper entries are forgotten by
+    /// `drain_dropped_extras`.
+    static EXTRAS_RECLAIMED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Native pointers whose pins `extras_unpin` made conditional or released; `repin` restores them when a wrapper
+    /// of the object is looked up again.
+    static UNPINNED: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default());
 }
 
 /// Metadata reset hook: forgets the extras of every native object the reset reclaimed.
@@ -4841,15 +4888,148 @@ fn extras_reset_hook(tracing: bool) {
         for pointer in dead {
             if let Some((_, record)) = extras.remove(&pointer) {
                 let _ = EXTRAS_DROPPED.try_with(|q| q.borrow_mut().push(record));
+                let _ = EXTRAS_RECLAIMED.try_with(|q| q.borrow_mut().push(pointer));
             }
         }
     });
 }
 
-/// Releases the records `extras_reset_hook` queued.
+/// Releases the records `extras_reset_hook` queued, and forgets the wrapper entries of the native objects that reset
+/// reclaimed (their address may be reused by a new object, and an unpinned entry, see `extras_unpin`, would hand out
+/// the old wrapper for it).
 fn drain_dropped_extras() {
     let dropped = EXTRAS_DROPPED.with(|q| std::mem::take(&mut *q.borrow_mut()));
     drop(dropped);
+    let gone = EXTRAS_RECLAIMED.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    if gone.is_empty() {
+        return;
+    }
+    let mut removed = Vec::new();
+    UNPINNED.with(|u| {
+        let mut u = u.borrow_mut();
+        for pointer in &gone {
+            u.remove(pointer);
+        }
+    });
+    NATIVE_OBJECTS.with(|m| {
+        let mut m = m.borrow_mut();
+        for pointer in gone {
+            let layouts = NATIVE_LAYOUTS.with(|l| l.borrow_mut().remove(&pointer));
+            for layout in layouts.into_iter().flatten() {
+                removed.extend(m.remove(&(pointer, layout)));
+            }
+        }
+        NATIVE_OWNERS.with(|o| {
+            o.borrow_mut().retain(|_, pairs| {
+                pairs.retain(|p| m.contains_key(p));
+                !pairs.is_empty()
+            });
+        });
+    });
+    drop(removed);
+}
+
+/// The extras records that are ephemerons of their wrappers, for the cycle collector: `(native pointer, canonical
+/// wrapper addresses, record address)` for each `NATIVE_EXTRAS` entry whose wrappers are all alive. The table owns the
+/// record strongly, but the record matters only while its native object lives, and a pinned wrapper is what keeps
+/// the object alive: a record reachable only from the table and from its own wrappers (an extra field that points
+/// back at the instance's alias) would keep itself alive for good. Addresses only: no `Rc` clone is made.
+pub(crate) fn extras_ephemerons() -> Vec<(usize, Vec<usize>, usize)> {
+    let mut out = Vec::new();
+    let _ = NATIVE_EXTRAS.try_with(|extras| {
+        let Ok(extras) = extras.try_borrow() else {
+            return;
+        };
+        NATIVE_OBJECTS.with(|objects| {
+            let Ok(objects) = objects.try_borrow() else {
+                return;
+            };
+            NATIVE_LAYOUTS.with(|layouts| {
+                let Ok(layouts) = layouts.try_borrow() else {
+                    return;
+                };
+                for (&pointer, (_, record)) in extras.iter() {
+                    let Value::Object(record) = record else {
+                        continue;
+                    };
+                    let mut wrappers = Vec::new();
+                    let mut alive = true;
+                    for layout in layouts.get(&pointer).into_iter().flatten() {
+                        match objects.get(&(pointer, layout.clone())) {
+                            Some((_, WrapperRef::Weak(w), _)) if w.strong_count() > 0 => {
+                                wrappers.push(w.as_ptr() as usize)
+                            }
+                            _ => alive = false,
+                        }
+                    }
+                    if alive && !wrappers.is_empty() {
+                        out.push((pointer, wrappers, Rc::as_ptr(record) as usize));
+                    }
+                }
+            });
+        });
+    });
+    out
+}
+
+/// Stops the canonical wrappers of `pointers` from keeping their native objects alive: the collector found each
+/// wrapper reachable only through its own extras record. `held` are the addresses of the JS objects that record
+/// keeps alive. The wrappers stay interned (identity holds while the native object lives), but
+/// - the interning pin on the native object is released, and
+/// - the pin on the closure environment of each releasable callback in `held` that points at one of the objects
+///   becomes conditional (`thaw_arena::weaken_pin`): the next arena reset keeps it only if its object is live by
+///   other roots, such as compiled code that still references the instance.
+///
+/// An object compiled code does not reference is then reclaimed by that reset, which prunes the record
+/// (`extras_reset_hook`); the cycle is garbage like any other. `repin` undoes this when a wrapper of a still-live
+/// object is looked up again. Returns how many interning pins were released.
+pub(crate) fn extras_unpin(pointers: &[usize], held: &std::collections::HashSet<usize>) -> usize {
+    let set: std::collections::HashSet<usize> = pointers.iter().copied().collect();
+    let released: Vec<thaw_arena::ArenaRoot> = NATIVE_OBJECTS.with(|m| {
+        let Ok(mut m) = m.try_borrow_mut() else {
+            return Vec::new();
+        };
+        m.iter_mut()
+            .filter(|((pointer, _), entry)| set.contains(pointer) && entry.2.pointer() != 0)
+            .map(|(_, entry)| std::mem::replace(&mut entry.2, thaw_arena::ArenaRoot::new(0)))
+            .collect()
+    });
+    UNPINNED.with(|u| u.borrow_mut().extend(pointers.iter().copied()));
+    // callbacks owned by the held function objects, taken on this thread (pins are thread-local)
+    let contexts: Vec<usize> = {
+        let (Ok(funcs), Ok(callbacks)) = (CALLBACK_FUNCS.lock(), CALLBACKS.lock()) else {
+            return released.len();
+        };
+        funcs
+            .iter()
+            .filter(|(_, ptr)| held.contains(ptr))
+            .filter_map(|(&id, _)| callbacks.get(id))
+            .filter(|c| c.live && c.thread == std::thread::current().id() && c.context != 0)
+            .map(|c| c.context)
+            .collect()
+    };
+    for context in contexts {
+        thaw_arena::weaken_pin(context, pointers);
+    }
+    released.len()
+}
+
+/// A wrapper of the native object at `pointer` is being handed out again: restores the pins `extras_unpin` released
+/// or made conditional, so the wrapper keeps the object alive as before.
+fn repin(pointer: usize) {
+    if !UNPINNED.with(|u| u.borrow_mut().remove(&pointer)) {
+        return;
+    }
+    thaw_arena::strengthen_pins(pointer);
+    NATIVE_OBJECTS.with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            for ((p, _), entry) in m.iter_mut() {
+                if *p == pointer && entry.2.pointer() == 0 {
+                    entry.2 = thaw_arena::ArenaRoot::new(pointer);
+                }
+            }
+        }
+    });
 }
 
 /// The package that owns the interned native object at `pointer`.
@@ -4995,6 +5175,8 @@ pub extern "C" fn thaw_tjs_lookup_native_object(
             return Err("native object lookup requires pointer and layout".to_string());
         }
         let pointer = pointer as usize;
+        drain_dropped_extras();
+        repin(pointer);
         Ok(NATIVE_OBJECTS.with(|m| {
             let m = m.borrow();
             let entry = m.get(&(pointer, layout.clone())).or_else(|| {
@@ -5006,7 +5188,7 @@ pub extern "C" fn thaw_tjs_lookup_native_object(
                         .and_then(|actual| m.get(&(pointer, actual.clone())))
                 })
             });
-            if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+            if trace_wire() {
                 let outcome = if entry.is_some() { "hit" } else { "miss" };
                 eprintln!(
                     "[tjs] lookup_native_object ptr={pointer:?} layout={layout:?} -> {outcome}"
@@ -5034,9 +5216,11 @@ pub extern "C" fn thaw_tjs_intern_native_object(
         let (owner, candidate) =
             slot(candidate_handle).ok_or_else(|| stale_handle(candidate_handle))?;
         let mut adopted = false;
+        drain_dropped_extras();
+        repin(pointer as usize);
         let handle = NATIVE_OBJECTS.with(|m| {
             let mut m = m.borrow_mut();
-            if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+            if trace_wire() {
                 eprintln!("[tjs] intern_native_object ptr={pointer:?} layout={layout:?}");
             }
             let key = (pointer as usize, layout);
@@ -5150,7 +5334,7 @@ pub extern "C" fn thaw_tjs_native_object_pointer(
     handle_result((|| {
         let expected = cstr(expected_layout).ok_or("native object pointer requires a layout")?;
         let value = slot(handle).map(|(_, v)| v);
-        let trace = std::env::var_os("THAW_JS_TRACE_WIRE").is_some();
+        let trace = trace_wire();
         if trace {
             eprintln!("[tjs] native_object_pointer handle={handle} expected_layout={expected:?}");
         }
@@ -5250,7 +5434,7 @@ pub extern "C" fn thaw_tjs_call_selected_method_handle_graph_args_result(
 #[no_mangle]
 pub extern "C" fn thaw_tjs_get_global(name: *const c_char) -> i64 {
     let Some(name) = cstr(name) else { return 0 };
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js get_global({name})");
     }
     let found = (|| -> Result<Option<(usize, Value)>, HostError> {
@@ -5290,7 +5474,7 @@ pub extern "C" fn thaw_tjs_get_global(name: *const c_char) -> i64 {
             store_handle(package, value)
         }
         _ => {
-            if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+            if trace_wire() {
                 eprintln!("thaw-js get_global: `{name}` is not defined");
             }
             0
@@ -5845,7 +6029,7 @@ pub extern "C" fn thaw_tjs_iterator_step_exact_result(
         exception_object_like: 0,
         error: ptr::null_mut(),
     };
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js iterator_step({iterator}, {mode})");
     }
     let outcome: Result<Result<i64, (i64, bool)>, String> = (|| {
@@ -6494,7 +6678,7 @@ fn register_graph_callback(
 ) -> HandleResult {
     // The compiler announces the closure identity right before this call (see `thaw_tjs_callback_identity`).
     let identity = PENDING_IDENTITY.with(|p| p.replace(0));
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!(
             "thaw-js register: params {param_count} mask {jsvalue_param_mask:#x} method {method}"
         );
@@ -6611,6 +6795,9 @@ fn callback_value(it: &mut Interp, id: usize) -> Value {
                 it.callback_weak_purge_at = (it.callback_weak.len() * 2).max(1024);
             }
             it.callback_weak.insert(id, Rc::downgrade(o));
+            if let Ok(mut funcs) = CALLBACK_FUNCS.lock() {
+                funcs.insert(id, Rc::as_ptr(o) as usize);
+            }
         }
         _ => {
             it.callback_values.insert(id, function.clone());
@@ -6997,7 +7184,7 @@ pub(crate) fn original_js_exception_with(
     } else {
         packet.bigint
     };
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!(
             "thaw-js exc packet: tag={:#x} object={:#x} pending={:#x} native={:#x} aggregate={:#x} native_text={:#x} lookup={:#x} bigint={:#x} thread={:?}",
             packet.tag, packet.object, packet.pending, packet.native, packet.aggregate, packet.native_text, id, packet.bigint, std::thread::current().id()
@@ -7076,7 +7263,7 @@ pub(crate) fn take_callback_result(
         unsafe { thaw_arena::destroy_string(result) };
         s
     };
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js callback result: {out:?}");
     }
     if let Some(original) = packet.as_deref().and_then(original_js_exception) {
@@ -7192,7 +7379,7 @@ fn call_compiled_graph(
     let token = format!("{{\"r\":{root}}}");
     let leases = out.leases.clone();
     let wire = thaw_arena::owned_string(out.finish(token));
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         // SAFETY: `wire` is a fresh arena-owned string, read before it is handed to the adapter.
         let text = unsafe { std::ffi::CStr::from_ptr(wire) }.to_string_lossy();
         eprintln!("thaw-js callback wire: {text}");
@@ -7753,7 +7940,7 @@ fn call_compiled(it: &mut Interp, id: usize, this: &Value, args: &[Value]) -> R<
         unsafe { thaw_arena::destroy_string(result) };
         s
     };
-    if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+    if trace_wire() {
         eprintln!("thaw-js callback({id}) result: {out:?} args={}", args.len());
     }
     if let Some(original) = packet.as_deref().and_then(original_js_exception) {
@@ -8604,6 +8791,10 @@ struct HostTls {
     contexts: std::mem::ManuallyDrop<HashMap<u32, crate::vm::VmSlot>>,
     sandboxes: std::mem::ManuallyDrop<HashMap<usize, crate::Obj>>,
     symbols: HashMap<u64, crate::Obj>,
+    /// The cycle collector's node registry and the WeakRef keep list (the realm's JS spans threads, so must they)
+    registry: crate::gc_registry::Parked,
+    kept: Vec<crate::Obj>,
+    tallies: [(usize, usize); 3],
 }
 
 // SAFETY: the host thread and the coroutine thread strictly alternate (each hands control to the
@@ -8643,6 +8834,9 @@ pub(crate) fn park_host_tls(key: usize) {
         contexts: crate::vm::take_contexts(),
         sandboxes: crate::vm::take_sandboxes(),
         symbols: crate::symbol_table::take_by_id(),
+        registry: crate::gc_registry::take(),
+        kept: crate::weak::take_kept(),
+        tallies: crate::mem_trace::take_tallies(),
     };
     PARKED.lock().unwrap().push((key, SendHostTls(tls)));
 }
@@ -8686,7 +8880,13 @@ pub(crate) fn adopt_host_tls(key: usize) {
         contexts,
         sandboxes,
         symbols,
+        registry,
+        kept,
+        tallies,
     } = tls;
+    crate::mem_trace::add_tallies(tallies);
+    crate::gc_registry::restore(registry);
+    crate::weak::restore_kept(kept);
     crate::symbol_table::restore_by_id(symbols);
     crate::heap_limit::restore(heap);
     // the table it replaces is empty (the other thread parked it), so discarding it runs no code
@@ -9378,7 +9578,13 @@ pub extern "C" fn thaw_tjs_register(name: *const c_char, bundle: *const c_char) 
     if std::env::var_os("THAW_JS_TRACE").is_some() {
         eprintln!("thaw-js: loading package `{name}`");
     }
-    match register_bundle(name.clone(), &src) {
+    crate::mem_trace::startup_mark(&format!(
+        "register `{name}`: begin ({} KB source)",
+        src.len() / 1024
+    ));
+    let registered = register_bundle(name.clone(), &src);
+    crate::mem_trace::startup_mark(&format!("register `{name}`: end"));
+    match registered {
         Ok(()) => 1,
         Err(e) => {
             eprintln!("thaw-js: failed to load package `{name}`: {e}");
@@ -9829,7 +10035,7 @@ pub extern "C" fn thaw_tjs_call_typed_result(
             Some(rest) => (true, rest),
             None => (false, symbol),
         };
-        if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
+        if trace_wire() {
             eprintln!("thaw-js call: {symbol} {args}");
         }
         LAST_THROWN.with(|t| t.borrow_mut().take());
@@ -10126,7 +10332,7 @@ mod live_result_lease_tests {
 
         let (token, out) = token_of(&mut it, &live);
         assert_eq!(token, "{\"r\":0}");
-        assert_eq!(out.nodes, vec![format!("{{\"hdl\":{id}}}")]);
+        assert_eq!(out.nodes, vec![format!("{{\"hdo\":{id}}}")]);
         assert_eq!(out.leases, vec![id]);
         assert_eq!(
             HANDLE_REFS.with(|r| r.borrow()[(id as usize & 0xffff_ffff) - 1]),
@@ -10198,7 +10404,7 @@ mod live_result_lease_tests {
             out.nodes
         );
         assert_eq!(out.leases.len(), 1, "{:?}", out.leases);
-        assert_eq!(out.nodes[1], format!("{{\"hdl\":{}}}", out.leases[0]));
+        assert_eq!(out.nodes[1], format!("{{\"hdo\":{}}}", out.leases[0]));
         thaw_tjs_release_handle(out.leases[0] as i64);
     }
 
@@ -10300,8 +10506,8 @@ mod live_result_lease_tests {
             "{:?}",
             out.nodes
         );
-        assert_eq!(out.nodes[1], format!("{{\"hdl\":{}}}", out.leases[0]));
-        assert_eq!(out.nodes[2], format!("{{\"hdl\":{}}}", out.leases[1]));
+        assert_eq!(out.nodes[1], format!("{{\"hdo\":{}}}", out.leases[0]));
+        assert_eq!(out.nodes[2], format!("{{\"hdo\":{}}}", out.leases[1]));
         for id in &out.leases {
             thaw_tjs_release_handle(*id as i64);
         }

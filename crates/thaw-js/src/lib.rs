@@ -4048,6 +4048,12 @@ impl Interp {
         if self.proxy_set(o, key, &value, target, strict)? {
             return Ok(());
         }
+        // a String object's indices and `length` are read-only: the write is refused before any define
+        let string_fixed = matches!(&*o.kind.borrow(), Kind::Wrapper(Value::Str(s))
+            if key == "length" || array_index(key).is_some_and(|i| i < s.len16()));
+        if string_fixed {
+            return self.refuse_write(strict, o, key, Refusal::ReadOnly);
+        }
         if o.args_mapped.get() {
             o.args_write(key, &value);
         }
@@ -5922,7 +5928,12 @@ impl Interp {
         if too_nested(source) {
             return self.throw_error("RangeError", STACK_OVERFLOW);
         }
-        self.run_parsed(source, thaw_parser::parse_javascript(source), true)
+        let t = std::time::Instant::now();
+        let parsed = thaw_parser::parse_javascript(source);
+        if self.builtin_pending {
+            mem_trace::note_parse(t.elapsed(), source.len());
+        }
+        self.run_parsed(source, parsed, true)
     }
 
     /// [`run`](Self::run) for a main file. Node runs a plain `.js` main as a sloppy CommonJS script, so it is
@@ -10055,6 +10066,8 @@ mod arguments_mapped_tests;
 #[cfg(test)]
 mod array_exotic_tests;
 #[cfg(test)]
+mod array_misc_tests;
+#[cfg(test)]
 mod array_proto_tests;
 #[cfg(test)]
 mod arraybuffer_detach_tests;
@@ -10108,6 +10121,8 @@ mod for_in_proxy_tests;
 mod fs_tests;
 #[cfg(test)]
 mod function_legacy_props_tests;
+#[cfg(test)]
+mod gc_thread_tests;
 #[cfg(test)]
 mod gc_trigger_tests;
 #[cfg(test)]
@@ -10206,6 +10221,8 @@ mod scope_odds_tests;
 mod script_odds_tests;
 #[cfg(test)]
 mod shadow_realm_tests;
+#[cfg(test)]
+mod singleton_misc_tests;
 #[cfg(test)]
 mod size_tests;
 #[cfg(test)]

@@ -45,6 +45,22 @@ thread_local! {
     static CLOSURE: Tally = const { Tally::new() };
 }
 
+/// Moves this thread's live/total counts out at a coroutine hand-off (`host::park_host_tls`), so the counts follow the
+/// realm's JS across threads instead of wrapping on the thread that drops a node another thread created.
+pub(crate) fn take_tallies() -> [(usize, usize); 3] {
+    [&OBJ, &SCOPE, &CLOSURE].map(|t| t.with(|t| (t.live.take(), t.total.take())))
+}
+
+/// Adds counts from `take_tallies` to this thread's.
+pub(crate) fn add_tallies(parked: [(usize, usize); 3]) {
+    for (t, (live, total)) in [&OBJ, &SCOPE, &CLOSURE].into_iter().zip(parked) {
+        t.with(|t| {
+            t.live.set(t.live.get().wrapping_add(live));
+            t.total.set(t.total.get().wrapping_add(total));
+        });
+    }
+}
+
 /// An `ObjData` was created; `closure` when it is a function object (`Kind::Closure`).
 pub(crate) fn obj_created(closure: bool) {
     OBJ.with(Tally::created);
@@ -104,7 +120,37 @@ pub fn mem_trace_line(label: &str) -> String {
 
 /// Prints `mem_trace_line(label)` to stderr when `THAW_JS_MEM_TRACE` is set; does nothing otherwise.
 /// With `THAW_JS_HEAP_STATS` set too, the `exit` report adds a census of the live objects (`heap_census`).
+/// `THAW_JS_STARTUP_TRACE`: one stderr line per mark with the milliseconds since the first mark and since the last
+/// (start-up attribution; every `mem_trace_report` label is also a mark).
+pub fn startup_mark(label: &str) {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("THAW_JS_STARTUP_TRACE").is_some()) {
+        return;
+    }
+    thread_local! {
+        static MARKS: std::cell::Cell<Option<(Instant, Instant)>> = const { std::cell::Cell::new(None) };
+    }
+    let now = Instant::now();
+    let (first, last) = MARKS.with(|m| m.get()).unwrap_or((now, now));
+    MARKS.with(|m| m.set(Some((first, now))));
+    if label == "after-build" {
+        let (t, b, n) = PARSE.with(|p| p.get());
+        eprintln!(
+            "[startup] builtin parse total {t:.1} ms over {n} runs, {} KB",
+            b / 1024
+        );
+    }
+    eprintln!(
+        "[startup] {:8.2} ms  +{:7.2}  {label}",
+        (now - first).as_secs_f64() * 1e3,
+        (now - last).as_secs_f64() * 1e3
+    );
+}
+
 pub fn mem_trace_report(label: &str) {
+    startup_mark(label);
     if std::env::var_os("THAW_JS_MEM_TRACE").is_some() {
         eprintln!("{}", mem_trace_line(label));
         if (label == "exit" || label == "teardown-before")
@@ -579,4 +625,16 @@ fn heap_referrers(sig: &str) {
             ext(*n)
         );
     }
+}
+
+thread_local! {
+    static PARSE: std::cell::Cell<(f64, usize, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
+}
+
+/// Start-up trace: the time spent parsing builtin (prelude) text, summed; reported by `startup_mark("after-build")`.
+pub(crate) fn note_parse(d: std::time::Duration, bytes: usize) {
+    PARSE.with(|p| {
+        let (t, b, n) = p.get();
+        p.set((t + d.as_secs_f64() * 1e3, b + bytes, n + 1));
+    });
 }
