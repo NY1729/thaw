@@ -860,6 +860,8 @@ thread_local! {
 /// While alive, `thaw_arena_reset_if_grown` does nothing on this thread. Held by the embedded JS engine around a
 /// call into compiled code: that frame owns Json boxes no reset root covers, and a nested event-loop drain
 /// (a synchronous `await` of a JS promise) would otherwise reclaim them under it.
+/// Nothing is deferred past the hold: the engine's outermost event-loop turn (no compiled frame below it, hence no
+/// hold) still resets once the arena has grown, so a long callback only delays reclamation until it returns.
 pub struct ResetHold(());
 
 impl ResetHold {
