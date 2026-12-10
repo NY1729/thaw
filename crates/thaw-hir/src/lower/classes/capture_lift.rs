@@ -914,7 +914,10 @@ impl VisitMut for CaptureLifter {
             }
         }
         self.scopes.push(scope);
+        // constructor values are local to the function that declares them
+        let outer_values = self.value_names.clone();
         function.visit_mut_children_with(self);
+        self.value_names = outer_values;
         self.scopes.pop();
     }
 
@@ -936,7 +939,10 @@ impl VisitMut for CaptureLifter {
             }
         }
         self.scopes.push(scope);
+        // constructor values are local to the function that declares them
+        let outer_values = self.value_names.clone();
         arrow.visit_mut_children_with(self);
+        self.value_names = outer_values;
         self.scopes.pop();
     }
 
@@ -1022,14 +1028,26 @@ impl VisitMut for CaptureLifter {
             statements[index] = token_statement;
             // the per-evaluation constructor value (needs plain parameters and no statics to forward)
             let constructor_value = format!("{lifted_name}__ctor");
-            let constructor_statement = if (self.identity || !info.statics.is_empty())
+            // an earlier rewrite turned `extends Base` into `extends <lifted Base>`: find its constructor value either way
+            let base_value = match declaration.class.super_class.as_deref() {
+                Some(Expr::Ident(base)) => {
+                    let lifted_value = format!("{}__ctor", base.sym);
+                    self.value_names
+                        .get(base.sym.as_ref())
+                        .cloned()
+                        .or_else(|| self.value_names.values().find(|value| **value == lifted_value).cloned())
+                }
+                _ => None,
+            };
+            let inherits_value = base_value.is_some();
+            let constructor_statement = if (self.identity || !info.statics.is_empty() || inherits_value)
                 && !(declaration.class.body.iter().any(|member| matches!(member,
                     ClassMember::ClassProp(property) if property.is_static)
                     || matches!(member, ClassMember::Method(method) if method.is_static)
                     || matches!(member, ClassMember::StaticBlock(_))) && info.statics.is_empty())
                 && info.original_params.iter().all(|parameter| matches!(parameter, ParamOrTsParamProp::Param(param) if matches!(param.pat, Pat::Ident(_))))
             {
-                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info, &self.value_names))
+                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info, &self.value_names, base_value.as_deref()))
             } else {
                 None
             };
@@ -1074,6 +1092,7 @@ fn eval_constructor_statement(
     lifted_name: &str,
     info: &LiftedCaptureClass,
     value_names: &HashMap<String, String>,
+    base_value: Option<&str>,
 ) -> Stmt {
     // the class's own name stands for this very constructor value
     let mut forwarded: Vec<String> = info
@@ -1089,9 +1108,10 @@ fn eval_constructor_statement(
         }
     }
     let mut statement = capture_snippet_stmt(&format!(
-        "const {value}: any = (globalThis as any).__thaw_register_eval_ctor({}, \"{original}\", \"{lifted_name}\", function (): {lifted_name} {{ return new {lifted_name}({}); }});",
+        "const {value}: any = (globalThis as any).__thaw_register_eval_ctor({}, \"{original}\", \"{lifted_name}\", function (): {lifted_name} {{ return new {lifted_name}({}); }}, {});",
         info.token,
         forwarded.join(", "),
+        base_value.unwrap_or("undefined"),
     ));
     let params = info
         .original_params
