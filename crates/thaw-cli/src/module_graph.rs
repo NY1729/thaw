@@ -72,14 +72,41 @@ fn destructure_builtin_module_objects(source: &str) -> String {
     if names.is_empty() {
         return source.to_string();
     }
+    // (module names, edits, byte offset, `local -> ns.member` aliases of const bindings, inside a `const`)
     struct Find<'a>(
         &'a HashSet<String>,
         Vec<(u32, u32, String)>,
         &'a dyn Fn(thaw_parser::common::BytePos) -> u32,
+        Vec<(String, String)>,
+        bool,
     );
     impl Visit for Find<'_> {
+        fn visit_var_decl(&mut self, decl: &thaw_parser::ast::VarDecl) {
+            let outer = std::mem::replace(
+                &mut self.4,
+                decl.kind == thaw_parser::ast::VarDeclKind::Const,
+            );
+            decl.visit_children_with(self);
+            self.4 = outer;
+        }
         fn visit_var_declarator(&mut self, declarator: &VarDeclarator) {
             declarator.visit_children_with(self);
+            // `const f = fs.readFileSync`: calls of `f` are read as `fs.readFileSync(..)` below
+            if let (Pat::Ident(local), Some(Expr::Member(member))) =
+                (&declarator.name, declarator.init.as_deref())
+            {
+                if let (Expr::Ident(namespace), MemberProp::Ident(prop)) =
+                    (member.obj.as_ref(), &member.prop)
+                {
+                    if self.4 && self.0.contains(namespace.sym.as_ref()) {
+                        self.3.push((
+                            local.id.sym.to_string(),
+                            format!("{}.{}", namespace.sym, prop.sym),
+                        ));
+                    }
+                }
+                return;
+            }
             let (Pat::Object(object), Some(init)) = (&declarator.name, declarator.init.as_deref())
             else {
                 return;
@@ -89,28 +116,78 @@ fn destructure_builtin_module_objects(source: &str) -> String {
                 return;
             }
             let mut reads = Vec::new();
+            let mut aliases = Vec::new();
             for property in &object.props {
                 match property {
                     ObjectPatProp::Assign(p) if p.value.is_none() => {
-                        reads.push(format!("{0} = {1}.{0}", p.key.id.sym, namespace.sym))
+                        reads.push(format!("{0} = {1}.{0}", p.key.id.sym, namespace.sym));
+                        aliases.push((
+                            p.key.id.sym.to_string(),
+                            format!("{}.{}", namespace.sym, p.key.id.sym),
+                        ));
                     }
                     ObjectPatProp::KeyValue(p) => match (&p.key, p.value.as_ref()) {
                         (PropName::Ident(key), Pat::Ident(local)) => {
-                            reads.push(format!("{} = {}.{}", local.id.sym, namespace.sym, key.sym))
+                            reads.push(format!("{} = {}.{}", local.id.sym, namespace.sym, key.sym));
+                            aliases.push((
+                                local.id.sym.to_string(),
+                                format!("{}.{}", namespace.sym, key.sym),
+                            ));
                         }
                         _ => return,
                     },
                     _ => return,
                 }
             }
+            if self.4 {
+                self.3.extend(aliases);
+            }
             let (lo, hi) = ((self.2)(declarator.span.lo), (self.2)(declarator.span.hi));
             self.1.push((lo, hi, reads.join(", ")));
         }
     }
+    // How many times each name is bound: an alias is only followed when its name has one binding.
+    #[derive(Default)]
+    struct Bindings(HashMap<String, usize>);
+    impl Visit for Bindings {
+        fn visit_binding_ident(&mut self, ident: &thaw_parser::ast::BindingIdent) {
+            *self.0.entry(ident.id.sym.to_string()).or_default() += 1;
+        }
+    }
+    // `f(..)` of an alias becomes `ns.member(..)`: the registry then sees the call's real arity, so an
+    // overloaded builtin resolves per call (an alias used as a value keeps only its first overload).
+    struct Calls<'a>(
+        &'a HashMap<String, String>,
+        Vec<(u32, u32, String)>,
+        &'a dyn Fn(thaw_parser::common::BytePos) -> u32,
+    );
+    impl Visit for Calls<'_> {
+        fn visit_call_expr(&mut self, call: &CallExpr) {
+            call.visit_children_with(self);
+            if let Callee::Expr(callee) = &call.callee {
+                if let Expr::Ident(id) = callee.as_ref() {
+                    if let Some(target) = self.0.get(id.sym.as_ref()) {
+                        self.1
+                            .push(((self.2)(id.span.lo), (self.2)(id.span.hi), target.clone()));
+                    }
+                }
+            }
+        }
+    }
     let offset = |pos: thaw_parser::common::BytePos| map.lookup_byte_offset(pos).pos.0;
-    let mut find = Find(&names, Vec::new(), &offset);
+    let mut find = Find(&names, Vec::new(), &offset, Vec::new(), false);
     module.visit_with(&mut find);
+    let mut bindings = Bindings::default();
+    module.visit_with(&mut bindings);
+    let aliases: HashMap<String, String> = find
+        .3
+        .drain(..)
+        .filter(|(local, _)| bindings.0.get(local) == Some(&1))
+        .collect();
+    let mut calls = Calls(&aliases, Vec::new(), &offset);
+    module.visit_with(&mut calls);
     let mut edits = find.1;
+    edits.extend(calls.1);
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut out = source.to_string();
     for (lo, hi, text) in edits {
@@ -1215,8 +1292,9 @@ fn load_module(
                 .map_err(|error| format!("failed to read `{}`: {error}", path.display()))?,
         },
     };
-    let source = destructure_builtin_module_objects(&source);
+    // dynamic imports first: `const { readFileSync } = await import('node:fs')` then reads like a static namespace
     let source = rewrite_builtin_dynamic_imports(&source);
+    let source = destructure_builtin_module_objects(&source);
     let source = match transform {
         Some(transform) => transform(&source, &path, source_override.is_some())
             .map_err(|error| format!("failed to transform `{}`: {error}", path.display()))?,
