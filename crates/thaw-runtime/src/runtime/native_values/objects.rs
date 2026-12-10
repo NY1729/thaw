@@ -173,6 +173,7 @@ pub unsafe extern "C" fn thaw_object_delete_field(object: *const u8, key: *const
     }
     thaw_arena::register_metadata_reset_hook(prune_object_states);
     ANY_FIELD_DELETED.set(true);
+    thaw_arena::bump_object_epoch();
     OBJECT_CLASS_IDENTITIES.with(|stored| {
         let mut stored = stored.borrow_mut();
         let metadata = stored.entry_mut(object as usize);
@@ -223,6 +224,7 @@ pub unsafe extern "C" fn thaw_object_field_restore(object: *const u8, key: *cons
         if stored.get(&(object as usize)).is_some_and(|metadata| metadata.hidden_markers.contains(key)) {
             let metadata = stored.entry_mut(object as usize);
             if metadata.hidden_markers.remove(key) {
+                thaw_arena::bump_object_epoch();
                 metadata.readded.push(key.to_owned());
                 if let Some(order) = metadata.own_key_order.as_mut() {
                     order.push(key.to_owned());
@@ -434,6 +436,7 @@ pub unsafe extern "C" fn thaw_object_set_property_flags(
         return true;
     }
     thaw_arena::register_metadata_reset_hook(prune_object_states);
+    thaw_arena::bump_object_epoch();
     OBJECT_PROPERTY_FLAGS.with(|stored| {
         stored.borrow_mut().entry(object as usize).or_default()
             .insert(property.to_owned(), requested);
@@ -458,6 +461,7 @@ pub unsafe extern "C" fn thaw_object_can_set_property_flags(
 /// A dynamic JSON object's last shared handle has been dropped.
 #[no_mangle]
 pub extern "C" fn thaw_object_clear_state(object: *const u8) {
+    thaw_arena::bump_object_epoch();
     let _ = OBJECT_STATES.try_with(|states| {
         states.borrow_mut().remove(&(object as usize));
     });
@@ -627,6 +631,7 @@ pub unsafe extern "C" fn thaw_object_hide_marker(
         if stored.get(&(object as usize)).is_some_and(|known| known.hidden_markers.contains(marker) && known.own_key_order.is_none()) {
             return;
         }
+        thaw_arena::bump_object_epoch();
         let metadata = stored.entry_mut(object as usize);
         metadata.hidden_markers.insert(intern(marker));
         if let Some(order) = metadata.own_key_order.as_mut() {
@@ -656,6 +661,7 @@ pub unsafe extern "C" fn thaw_object_reveal_marker(
         if !stored.get(&(object as usize)).is_some_and(|metadata| metadata.hidden_markers.contains(marker)) {
             return false;
         }
+        thaw_arena::bump_object_epoch();
         let metadata = stored.entry_mut(object as usize);
         metadata.hidden_markers.remove(marker);
         if let Some(order) = metadata.own_key_order.as_mut() {
@@ -767,6 +773,7 @@ pub extern "C" fn thaw_object_set_state(object: *const u8, operation: u8) -> boo
         _ => return false,
     };
     thaw_arena::register_metadata_reset_hook(prune_object_states);
+    thaw_arena::bump_object_epoch();
     OBJECT_STATES.with(|states| {
         *states.borrow_mut().entry(object as usize).or_default() |= flags;
     });
@@ -794,6 +801,7 @@ pub extern "C" fn thaw_object_copy_state(source: *const u8, target: *const u8) -
         return false;
     };
     thaw_arena::register_metadata_reset_hook(prune_object_states);
+    thaw_arena::bump_object_epoch();
     OBJECT_STATES.with(|states| {
         *states.borrow_mut().entry(target as usize).or_default() |= flags;
     });
@@ -1151,6 +1159,7 @@ pub unsafe extern "C" fn thaw_object_describer(owner: *const u8) -> *mut u8 {
 }
 
 fn clear_object_states() {
+    thaw_arena::bump_object_epoch();
     OBJECT_STATES.with(|states| states.borrow_mut().clear());
     OBJECT_ACCESSORS.with(|accessors| accessors.borrow_mut().clear());
     OBJECT_PROPERTY_FLAGS.with(|flags| flags.borrow_mut().clear());
@@ -1163,6 +1172,7 @@ fn clear_object_states() {
 /// An external (Rust-owned) record at `[base, base + length)` was freed: forget every per-address entry in it, so a
 /// new record at the same address never matches a stale layout, projector or state.
 fn prune_external_object_states(base: usize, length: usize) {
+    thaw_arena::bump_object_epoch();
     let inside = |pointer: &usize| *pointer >= base && *pointer - base < length;
     let _ = OBJECT_STATES.try_with(|states| {
         if let Ok(mut table) = states.try_borrow_mut() {
@@ -1203,6 +1213,7 @@ fn prune_external_object_states(base: usize, length: usize) {
 
 fn prune_object_states(tracing: bool) {
     if !tracing { clear_object_states(); return; }
+    thaw_arena::bump_object_epoch();
     OBJECT_STATES.with(|states| states.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
     OBJECT_ACCESSORS.with(|accessors| accessors.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
     OBJECT_PROPERTY_FLAGS.with(|flags| flags.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
@@ -1215,6 +1226,68 @@ fn prune_object_states(tracing: bool) {
 #[cfg(test)]
 mod object_state_tests {
     use super::*;
+
+    fn bumps(action: impl FnOnce()) -> bool {
+        let before = thaw_arena::object_epoch();
+        action();
+        thaw_arena::object_epoch() != before
+    }
+
+    /// Every native write to the integrity/flag/deleted-field state must advance the epoch alias wrappers compare.
+    #[test]
+    fn every_object_state_writer_advances_the_epoch() {
+        let object = 0x1000usize as *const u8;
+        let other = 0x2000usize as *const u8;
+        let name = std::ffi::CString::new("a").unwrap();
+        assert!(bumps(|| { thaw_object_set_state(object, 1); }));
+        assert!(bumps(|| { thaw_object_set_state(object, 3); }));
+        assert!(bumps(|| { thaw_object_copy_state(object, other); }));
+        assert!(bumps(|| unsafe { assert!(thaw_object_set_property_flags(other, name.as_ptr(), 2)); }));
+        assert!(bumps(|| unsafe { assert!(thaw_object_set_property_flags(0x3000 as *const u8, name.as_ptr(), PROPERTY_DELETE_REQUEST)); }));
+        assert!(bumps(|| unsafe { thaw_object_field_restore(0x3000 as *const u8, name.as_ptr()); }));
+        assert!(bumps(|| { thaw_object_clear_state(object); }));
+        assert!(bumps(|| prune_object_states(false)));
+        assert!(bumps(|| prune_external_object_states(0x10, 8)));
+    }
+
+    /// A writer added later without an epoch bump would leave wrappers serving a stale view: every function that
+    /// mutates the state tables (or the alias-deleted markers) must call `bump_object_epoch`.
+    #[test]
+    fn every_function_that_mutates_object_state_bumps_the_epoch() {
+        let source = include_str!("objects.rs");
+        let mutators = [
+            "OBJECT_STATES.with(|states| {\n        *states.borrow_mut()",
+            "OBJECT_STATES.with(|states| states.borrow_mut()",
+            "states.borrow_mut().remove(",
+            "OBJECT_PROPERTY_FLAGS.with(|stored| {\n        stored.borrow_mut()",
+            "ANY_FIELD_DELETED.set(",
+            "hidden_markers.insert(intern(key))",
+            "hidden_markers.remove(key)",
+            "hidden_markers.insert(intern(marker))",
+            "hidden_markers.remove(marker)",
+        ];
+        let tests_start = source.find("mod object_state_tests").unwrap();
+        let production = &source[..tests_start];
+        let mut functions: Vec<&str> = Vec::new();
+        let mut start = 0;
+        for (index, _) in production.match_indices("\n") {
+            let line = &production[index + 1..];
+            let top_level = ["fn ", "pub fn ", "pub unsafe extern", "pub extern", "unsafe fn ", "pub unsafe fn "]
+                .iter().any(|prefix| line.starts_with(prefix));
+            if top_level {
+                functions.push(&production[start..index]);
+                start = index;
+            }
+        }
+        functions.push(&production[start..]);
+        let mut missed = Vec::new();
+        for function in functions {
+            if mutators.iter().any(|pattern| function.contains(pattern)) && !function.contains("bump_object_epoch()") {
+                missed.push(function.lines().find(|l| l.contains("fn ")).unwrap_or("?").to_owned());
+            }
+        }
+        assert!(missed.is_empty(), "object-state writers without an epoch bump: {missed:?}");
+    }
 
     #[test]
     fn a_freed_external_record_leaves_no_layout_for_a_new_record_at_its_address() {
