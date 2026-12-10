@@ -5924,9 +5924,10 @@ impl<'a> FnLowerer<'a> {
             ],
             HirType::F64, Box::new(state_body),
         );
-        let site_id = format!("{}", self.next_binding);
-        self.next_binding += 1;
-        let site_number: f64 = site_id.parse().unwrap_or(0.0);
+        // Unique across every lowering of the process (nested projections are lowered with their own counters).
+        static NATIVE_LAYOUT_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let site_number = NATIVE_LAYOUT_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64;
+        let site_id = format!("{site_number}");
         let site_json = |this: &mut Self| this.coerce_to_declared(&HirType::Json, HirExpr::Lit(HirLit::F64(site_number)));
         let ready_args = self.wrap_native_value_as_json(
             HirExpr::ArrayLit(vec![HirExpr::Lit(HirLit::F64(site_number))]),
