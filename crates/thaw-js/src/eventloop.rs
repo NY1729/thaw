@@ -1412,7 +1412,7 @@ impl Interp {
         if !(1.0..=TIMEOUT_MAX).contains(&delay) {
             delay = 1.0;
         }
-        if self.rt.seq % 256 == 0 && std::env::var_os("THAW_JS_TIMER_TRACE").is_some() {
+        if self.rt.seq.is_multiple_of(256) && std::env::var_os("THAW_JS_TIMER_TRACE").is_some() {
             eprintln!(
                 "timer-trace seq={} timers={} immediates={} cleared={}",
                 self.rt.seq,
