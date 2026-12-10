@@ -993,9 +993,12 @@ const withPrototype = fn => Object.defineProperty(fn, 'prototype', { value: Obje
     };
     Object.defineProperties(TransformStream.prototype, streamSides);
     globalThis.TransformStreamDefaultController = TransformStreamDefaultController;
+    // These classes are shared by every package realm, so a byte source may come from another realm: brand checks, not instanceof.
+    const isArrayBuffer = v => v instanceof ArrayBuffer || Object.prototype.toString.call(v) === '[object ArrayBuffer]';
+    const isUint8Array = v => v instanceof Uint8Array || (ArrayBuffer.isView(v) && v[Symbol.toStringTag] === 'Uint8Array');
     const streamBytes = (value, allowShared = false) => {
       const shared = buffer => typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer;
-      if (value instanceof ArrayBuffer || (allowShared && shared(value))) return new Uint8Array(value);
+      if (isArrayBuffer(value) || (allowShared && shared(value))) return new Uint8Array(value);
       if (ArrayBuffer.isView(value) && (allowShared || !shared(value.buffer))) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
       return null;
     };
@@ -1125,6 +1128,9 @@ const withPrototype = fn => Object.defineProperty(fn, 'prototype', { value: Obje
     const bytesBodyStream = bytes => new ReadableStream({ start(controller) { if (bytes.byteLength) controller.enqueue(bytes); controller.close(); } });
     let multipartSequence = 0;
     const multipartEscape = value => String(value).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
+    // shared across package realms: a byte source may come from another realm, so brand checks, not instanceof
+    const isArrayBuffer = v => v instanceof ArrayBuffer || Object.prototype.toString.call(v) === '[object ArrayBuffer]';
+    const isUint8Array = v => v instanceof Uint8Array || (ArrayBuffer.isView(v) && v[Symbol.toStringTag] === 'Uint8Array');
     const multipartBody = value => {
       const boundary = `----thaw-formdata-${++multipartSequence}`;
       const stream = new ReadableStream({
@@ -1151,14 +1157,14 @@ const withPrototype = fn => Object.defineProperty(fn, 'prototype', { value: Obje
       if (value instanceof Blob) return { stream: new ReadableStream({ async start(controller) { const bytes = await value.bytes(); if (bytes.byteLength) controller.enqueue(bytes); controller.close(); } }), type: value.type || null };
       if (value instanceof FormData) return multipartBody(value);
       if (value instanceof URLSearchParams) { const bytes = Uint8Array.from(encodeUtf8(value.toString())); return { stream: bytesBodyStream(bytes), type: 'application/x-www-form-urlencoded;charset=UTF-8' }; }
-      if (value instanceof ArrayBuffer) return { stream: bytesBodyStream(new Uint8Array(value.slice(0))), type: null };
+      if (isArrayBuffer(value)) return { stream: bytesBodyStream(new Uint8Array(value.slice(0))), type: null };
       if (ArrayBuffer.isView(value)) return { stream: bytesBodyStream(new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength))), type: null };
       return { stream: bytesBodyStream(Uint8Array.from(encodeUtf8(String(value)))), type: 'text/plain;charset=UTF-8' };
     };
     // A body chunk must be a Uint8Array; its bytes are copied on receipt because
     // the producer may reuse the buffer for its next chunk.
     const bodyChunkBytes = value => {
-      if (!(value instanceof Uint8Array)) throw new TypeError('Received non-Uint8Array chunk');
+      if (!isUint8Array(value)) throw new TypeError('Received non-Uint8Array chunk');
       return value.slice();
     };
     const consumeResponseBody = async response => {

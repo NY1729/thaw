@@ -52,3 +52,48 @@ fn response_request_and_streams_are_shared_by_every_package_realm() {
     assert_eq!(js(b, "String(res.status)"), "201");
     assert_eq!(js(b, "String(fetch === globalThis.fetch)"), "true");
 }
+
+#[test]
+fn a_realm_that_fails_to_boot_leaves_the_shared_classes_usable_in_the_others() {
+    let a = load("globalThis.made = new Headers({ 'x-a': '1' });");
+    // the second realm adopts A's classes, fails in its init and is torn down
+    assert!(Package::load_named("b", &bundle("throw new Error('boom');"), 0).is_err());
+    assert_eq!(
+        js(
+            a,
+            "typeof Error + typeof Object + String(made instanceof Headers)"
+        ),
+        "functionfunctiontrue"
+    );
+    assert_eq!(
+        js(
+            a,
+            "new Headers({ 'y': '2' }).get('y') + new Response('t').status"
+        ),
+        "2200"
+    );
+    let c = load("");
+    assert_eq!(js(c, "String(made instanceof Headers)"), "true");
+}
+
+#[test]
+fn a_body_chunk_made_in_another_realm_is_accepted() {
+    // the shared Response/ReadableStream close over the first realm's Uint8Array; a chunk from realm b is not an
+    // `instanceof` of it (`@hono/node-server` feeds request bodies from its own realm's Buffers)
+    let _a = load("");
+    let b = load("");
+    js(
+        b,
+        "var out = 'pending'; new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array([104, 105])); c.close(); } })).text().then(t => { out = t; }, e => { out = 'err ' + e.message; }); 0",
+    );
+    drain(b);
+    assert_eq!(js(b, "out"), "hi");
+}
+
+fn drain(handle: usize) {
+    with_package(handle, |p| {
+        p.interp().run_event_loop().expect("event loop");
+        Ok(())
+    })
+    .expect("package call");
+}

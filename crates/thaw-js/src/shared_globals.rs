@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::host::for_other_realms;
-use crate::{Interp, Origin, Value};
+use crate::{Interp, Obj, Origin, Value};
 
 thread_local! {
     /// The published global bindings in first-write order.
@@ -90,6 +90,22 @@ fn remove_shared(it: &mut Interp, name: &str) {
 }
 
 impl Interp {
+    /// The published global objects (and each one's `prototype`): shared by every package realm, so no realm's
+    /// teardown may empty them.
+    pub(crate) fn shared_global_objects(&mut self) -> Vec<Obj> {
+        let values: Vec<Value> =
+            SHARED.with(|s| s.borrow().iter().map(|(_, v)| v.clone()).collect());
+        let mut out = Vec::new();
+        for v in values {
+            let Value::Object(o) = &v else { continue };
+            out.push(o.clone());
+            if let Ok(Value::Object(p)) = self.get(&v, "prototype") {
+                out.push(p);
+            }
+        }
+        out
+    }
+
     /// Makes this realm a registry-package realm: it publishes its global writes from now on, and the names
     /// already published by other realms are applied to it (call after its own prelude init).
     pub(crate) fn enable_shared_globals(&mut self) {

@@ -10240,6 +10240,11 @@ impl Interp {
         for o in &self.vm_shared {
             seen_objs.insert(Rc::as_ptr(o));
         }
+        // the classes the package realms share belong to every realm that reads them: this realm's teardown must not
+        // empty them (nor the scopes their methods close over) while another realm still uses them
+        for o in self.shared_global_objects() {
+            seen_objs.insert(Rc::as_ptr(&o));
+        }
         // the prototype the thread's symbols inherit from stays intact for the other Interps that use them
         if let Some(p) = symbol_table::shared_proto() {
             seen_objs.insert(Rc::as_ptr(&p));
