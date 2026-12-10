@@ -1624,6 +1624,11 @@ impl<'a> FnLowerer<'a> {
                             self.stored_arrow_initializer = false;
                         }
                         let value = value?;
+                        // `return voidCall()` in a function whose result is inferred is `voidCall(); return;`,
+                        // so it does not mix with the other paths' bare/implicit returns.
+                        if ret_type == HirType::Dynamic && self.infer_expr_type(&value)? == HirType::Void {
+                            return Ok(vec![HirStmt::Expr(value), HirStmt::Return(None)]);
+                        }
                         // An async function with an inferred result adopts a returned
                         // promise (`return p` behaves as `return await p`).
                         if self.async_return && ret_type == HirType::Dynamic {
@@ -1649,13 +1654,11 @@ impl<'a> FnLowerer<'a> {
                                     HirStmt::Return(None),
                                 ]);
                             }
-                            if value_type != HirType::Void {
-                                return Ok(vec![
-                                    HirStmt::Expr(value),
-                                    HirStmt::Return(None),
-                                ]);
-                            }
-                            Some(value)
+                            // `return voidCall()` is `voidCall(); return;`, so it does not mix with bare returns.
+                            return Ok(vec![
+                                HirStmt::Expr(value),
+                                HirStmt::Return(None),
+                            ]);
                         } else {
                             // A `for...of` element of an array that may be sparse reads as
                             // `Optional<T>`; a native `number`/`string` return takes it the
@@ -2454,7 +2457,7 @@ impl<'a> FnLowerer<'a> {
                     // owner array, so read the canonical Json array rather
                     // than indexing only the tuple's typed native prefix.
                     if matches!(&values_type, HirType::Tuple(elements)
-                        if elements.iter().all(Self::spread_json_encodable_type))
+                        if elements.iter().all(Self::iteration_json_encodable_type))
                     {
                         values = self.coerce_to_declared(&HirType::Json, values)?;
                         values_type = HirType::Json;
@@ -2493,7 +2496,11 @@ impl<'a> FnLowerer<'a> {
                             (element, false)
                         }
                         HirType::Json => (HirType::Json, true),
-                        _ => return Err("`for...of` currently requires a typed array".into()),
+                        other => {
+                            return Err(format!(
+                                "`for...of` currently requires a typed array, got {other:?}"
+                            ))
+                        }
                     };
                     let (mut item_type, await_item) = if for_of.is_await {
                         match &element {

@@ -3743,6 +3743,63 @@ pub fn annotate_escaping_record_bindings(module: &Module) -> Module {
     module
 }
 
+/// JS programs: `const out = {}` that is later written through a computed, non-literal key
+/// (`out[key] = v`) is a string-keyed map, not a fixed record. Annotating the binding `any` makes it
+/// the shared Json object, as `const out: any = {}`.
+pub fn annotate_computed_key_record_bindings(module: &Module) -> Module {
+    use std::collections::HashSet;
+    use swc_ecma_ast::*;
+    use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+    #[derive(Default)]
+    struct Collect(HashSet<String>);
+    impl Visit for Collect {
+        fn visit_assign_expr(&mut self, assign: &AssignExpr) {
+            assign.visit_children_with(self);
+            if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {
+                if let (Expr::Ident(object), MemberProp::Computed(computed)) =
+                    (member.obj.as_ref(), &member.prop)
+                {
+                    if !matches!(computed.expr.as_ref(), Expr::Lit(Lit::Str(_) | Lit::Num(_))) {
+                        self.0.insert(object.sym.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut collect = Collect::default();
+    module.visit_with(&mut collect);
+    if collect.0.is_empty() {
+        return module.clone();
+    }
+    struct Annotate<'a>(&'a HashSet<String>);
+    impl VisitMut for Annotate<'_> {
+        fn visit_mut_var_decl(&mut self, var: &mut VarDecl) {
+            var.visit_mut_children_with(self);
+            if var.kind == VarDeclKind::Var || var.declare {
+                return;
+            }
+            for declarator in &mut var.decls {
+                let Pat::Ident(binding) = &mut declarator.name else { continue };
+                if binding.type_ann.is_none()
+                    && self.0.contains(binding.id.sym.as_ref())
+                    && matches!(declarator.init.as_deref(), Some(Expr::Object(_)))
+                {
+                    binding.type_ann = Some(Box::new(TsTypeAnn {
+                        span: swc_common::DUMMY_SP,
+                        type_ann: Box::new(TsType::TsKeywordType(TsKeywordType {
+                            span: swc_common::DUMMY_SP,
+                            kind: TsKeywordTypeKind::TsAnyKeyword,
+                        })),
+                    }));
+                }
+            }
+        }
+    }
+    let mut module = module.clone();
+    module.visit_mut_with(&mut Annotate(&collect.0));
+    module
+}
+
 /// JS programs: a `{}` written as a field of an object literal (`{ params: {} }`) is later filled in
 /// dynamically (`ctx.params = { ...groups }`). A fixed empty record would drop those keys, so the
 /// field is an `any` object, as `({}) as any`.
