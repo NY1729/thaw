@@ -1501,6 +1501,51 @@ if (isMainThread) {
 }
 
 #[test]
+fn native_worker_alias_wrapper_sees_state_changes_made_in_the_worker_after_it_synced() {
+    // The alias wrapper's epoch-based skip of its native re-sync is per thread: a wrapper used inside a worker must
+    // observe a seal/freeze applied in that worker after it already read the object.
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_alias_epoch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let source = r#"import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+class Dog { name: string = 'd'; age: number = 3; }
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("message", (message: string) => {
+    console.log(message);
+  });
+  worker.on("exit", (code: number) => {
+    console.log("worker exit", code);
+  });
+} else {
+  const q = new Dog();
+  const p: any = q;
+  const lines: string[] = [];
+  lines.push(Object.keys(p).join(',') + ' ' + Object.isFrozen(p) + ' ' + p.name);
+  Object.seal(q);
+  lines.push(Object.isSealed(p) + ' ' + Object.isFrozen(p));
+  try { delete p.name; lines.push('deleted'); } catch (e) { lines.push('threw'); }
+  Object.freeze(q);
+  lines.push(Object.isFrozen(p) + ' ' + p.name);
+  try { p.age = 9; lines.push('wrote'); } catch (e) { lines.push('threw'); }
+  lines.push(String(p.age));
+  parentPort!.postMessage(lines.join('\n'));
+}
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "name,age false d\ntrue false\nthrew\ntrue d\nthrew\n3\nworker exit 0\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn native_worker_threads_forward_an_uncaught_error_then_exit_1() {
     let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_forward_an_uncaught_error_then_exit_1-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
