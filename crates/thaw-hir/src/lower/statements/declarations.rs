@@ -804,8 +804,16 @@ impl<'a> FnLowerer<'a> {
                     })
                     .transpose()?;
                 // A local `any[]` starting empty is a dynamic array (a builder/cursor): holding it as `Json` keeps nested arrays
-                // pushed into it shared (a native `Array(Json)` boxes each element by copy).
-                let annotated = if matches!(init, Expr::Array(array) if array.elems.is_empty()) && binding.type_ann.as_ref().is_some_and(|annotation| matches!(
+                // pushed into it shared (a native `Array(Json)` boxes each element by copy). So is an alias of such an array
+                // (`const b: any[] = rows`): decoding it to a native copy would make `b.push(x)` invisible through `rows`.
+                let dynamic_array_init = match init {
+                    Expr::Array(array) => array.elems.is_empty(),
+                    Expr::Ident(alias) => {
+                        matches!(self.scope.get(&self.resolve_binding(alias.sym.as_ref())), Some(HirType::Json))
+                    }
+                    _ => false,
+                };
+                let annotated = if dynamic_array_init && binding.type_ann.as_ref().is_some_and(|annotation| matches!(
                     annotation.type_ann.as_ref(),
                     TsType::TsArrayType(array) if matches!(
                         array.elem_type.as_ref(),

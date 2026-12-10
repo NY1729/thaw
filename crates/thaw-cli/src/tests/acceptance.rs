@@ -293,6 +293,52 @@ fn builds_and_runs_instanceof_against_a_local_class() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An `any[]` local declared from another `any[]` local is the same array (a mutation through either shows through the
+/// other), as in Node; it used to decode a native copy when the source started as an empty literal.
+#[test]
+fn builds_and_runs_any_array_aliases_like_node() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-any-array-alias-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("main.ts");
+    let output = dir.join("app");
+    std::fs::write(
+        &source,
+        r#"function main(): void {
+  const r1: any[] = [];
+  const b1: any = r1; b1.push(4);
+  console.log("anyalias", r1.length);
+  const r2: any[] = [];
+  r2.push(9);
+  const b2: any[] = r2; b2.push(4);
+  console.log("pushed-then-alias", r2.length, b2.length);
+  const r3: any[] = [];
+  const b3: any[] = r3; b3.push(4);
+  console.log("emptyalias", r3.length, b3.length);
+  const r4: any[] = [0];
+  const b4: any[] = r4; b4.push(4);
+  console.log("litalias", r4.length, b4.length);
+  const r5: any[] = [];
+  r5.push(1); r5.push(2);
+  const b5 = r5; b5.push(4);
+  console.log("inferred", r5.length);
+  const r6: any[] = [];
+  const b6: any[] = r6;
+  r6.push(1);
+  console.log("other-direction", b6.length, JSON.stringify(b6));
+}
+"#,
+    )
+    .unwrap();
+    build(&source, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout),
+        "anyalias 1\npushed-then-alias 2 2\nemptyalias 1 1\nlitalias 2 2\ninferred 3\nother-direction 1 [1]\n"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `pop` and `shift` on an `any[]` work in place and print what Node prints: the removed element, `undefined` for an
 /// empty array or a hole, the new length, aliases, and a few thousand of them in a loop (they were quadratic).
 #[test]
