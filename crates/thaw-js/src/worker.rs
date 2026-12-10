@@ -200,7 +200,7 @@ pub(crate) fn register_bundle(
     text: &str,
     parts: &crate::scan::BundleParts,
 ) {
-    let keys = parts.factories.iter().map(|(key, _)| key.clone()).collect();
+    let keys = parts.factory_keys().map(String::from).collect();
     it.worker.bundles.push(LoadedBundle {
         package: package.to_string(),
         text: Arc::from(text),
