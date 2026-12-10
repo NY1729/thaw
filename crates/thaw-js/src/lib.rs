@@ -10004,6 +10004,8 @@ mod arguments_mapped_tests;
 #[cfg(test)]
 mod array_exotic_tests;
 #[cfg(test)]
+mod array_misc_tests;
+#[cfg(test)]
 mod array_proto_tests;
 #[cfg(test)]
 mod arraybuffer_detach_tests;
