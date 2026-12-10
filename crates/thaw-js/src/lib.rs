@@ -10001,6 +10001,8 @@ mod async_ticks_tests;
 #[cfg(test)]
 mod buffer_members_tests;
 #[cfg(test)]
+mod buffer_native_search_tests;
+#[cfg(test)]
 mod builtin_integrity_tests;
 #[cfg(test)]
 mod builtin_members_tests;
