@@ -2174,7 +2174,6 @@ fn destroy_promise_box(promise: *mut ThawPromise) {
     if source.rejected
         && !source.handled
         && !source.reported_unhandled
-        && !PURGING_ASYNC_STATE.try_with(Cell::get).unwrap_or(true)
     {
         source.reported_unhandled = true;
         let record = UnhandledRejection {
@@ -2507,9 +2506,6 @@ thread_local! {
     /// Rejections of Promises dropped (e.g. a discarded `Promise.reject(...)` statement) before any
     /// handler attached: reported at the next poll like a live unhandled rejection.
     static ORPHANED_REJECTIONS: RefCell<Vec<UnhandledRejection>> = const { RefCell::new(Vec::new()) };
-    /// Set while `purge_pending_async_state` abandons pending work: the Promises it frees were never going to be
-    /// observed, so their rejections are not reported and must not keep their reasons alive.
-    static PURGING_ASYNC_STATE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn collect_unhandled_rejections() -> Vec<UnhandledRejection> {
@@ -2534,4 +2530,10 @@ fn collect_unhandled_rejections() -> Vec<UnhandledRejection> {
     });
     orphaned.extend(active);
     orphaned
+}
+
+/// Drops the queued orphan rejections (and the arena roots that keep their reasons alive): called when pending async
+/// state is abandoned, so a reason cannot outlive the arena reset that follows.
+fn clear_orphaned_rejections() {
+    let _ = ORPHANED_REJECTIONS.try_with(|orphaned| orphaned.borrow_mut().clear());
 }
