@@ -714,6 +714,40 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(())
     }
 
+    /// Whether the module can create or receive an error value (a Promise, a runtime error API, or an
+    /// error-tagged string constant such as `new Error(..)` builds on). Conservative: only a program that provably
+    /// never touches one (a plain `console.log`) skips the Node-style inspector.
+    fn module_may_hold_error_values(&self) -> bool {
+        // `main` itself arms these for every program.
+        const PLAIN: [&str; 12] = [
+            "thaw_promise_drain_unhandled_text_result", "thaw_promise_set_rejection_handled_reporter_result",
+            "thaw_promise_set_unhandled_reporter_text_result", "thaw_promise_take_report_activity",
+            "thaw_promise_take_unhandled_failure", "thaw_runtime_async_work_pending",
+            "thaw_error_to_string", "thaw_error_frame", "thaw_error_console_text", "thaw_error_console_inspect",
+            "thaw_error_inspect", "thaw_runtime_set_error_inspector",
+        ];
+        let mut function = self.module.get_first_function();
+        while let Some(f) = function {
+            function = f.get_next_function();
+            let name = f.get_name().to_string_lossy();
+            let tracked = (name.starts_with("thaw_error_") && !PLAIN.contains(&name.as_ref()))
+                || name.contains("promise") || name.contains("Promise") || name.contains("async");
+            if tracked && f.as_global_value().as_pointer_value().get_first_use().is_some() {
+                return true;
+            }
+        }
+        let mut global = self.module.get_first_global();
+        while let Some(g) = global {
+            global = g.get_next_global();
+            if let Some(inkwell::values::BasicValueEnum::ArrayValue(text)) = g.get_initializer() {
+                if !text.is_null() && text.is_const_string() && text.as_const_string().is_some_and(|bytes| bytes.windows(2).any(|pair| pair[0] == 1 && pair[1].is_ascii_alphabetic())) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn new_c_main(&mut self) -> (FunctionValue<'ctx>, BasicBlock<'ctx>) {
         let i32_type = self.context.i32_type();
         let main_type = i32_type.fn_type(&[], false);
@@ -744,6 +778,21 @@ impl<'ctx> HirCompiler<'ctx> {
             )
         });
         self.builder.build_call(register_fn, &[limit_slot.into()], "stack_guard_register").unwrap();
+        // The Node-style inspector (and the JSON machinery behind it) is linked only for a program that touches an
+        // error API; otherwise an uncaught error prints its plain `Name: message` line.
+        let rich_errors = self.compiled_throw
+            || self.builds_error_values
+            || self.uses_thaw_js
+            || self.module_may_hold_error_values();
+        if rich_errors {
+            let inspector = self.module.get_function("thaw_error_console_inspect").unwrap()
+                .as_global_value().as_pointer_value();
+            let inspector = self.builder.build_ptr_to_int(inspector, self.context.i64_type(), "error_inspector").unwrap();
+            self.builder.build_call(
+                self.module.get_function("thaw_runtime_set_error_inspector").unwrap(),
+                &[inspector.into()], "set_error_inspector",
+            ).unwrap();
+        }
         // Native code that calls a user callback (an `http.Server` handler) learns through this slot that it threw.
         self.builder
             .build_call(
