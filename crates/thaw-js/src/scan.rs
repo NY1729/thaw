@@ -396,6 +396,17 @@ impl BundleParts {
     }
 }
 
+/// The factory that replaces cheerio's `undici` (see [`stub_cheerio_undici`]).
+fn undici_stub_text() -> String {
+    format!(
+        "module.exports = (function(require){{ var __thaw_bundle_factories = {{ \"{UNDICI_STUB_KEY}\": function(module, exports) {{ \
+         module.exports = new Proxy({{}}, {{ get: function(_, k) {{ \
+         if (k === '__esModule') return true; if (typeof k === 'symbol' || k === 'then') return undefined; \
+         return function() {{ throw new Error('undici is not available on the thaw-js runtime (cheerio.fromURL): ' + String(k)); }}; \
+         }} }}); }} }}; }})(globalThis.require);"
+    )
+}
+
 fn parse_bundle_raw(source: &str) -> Result<BundleParts, String> {
     if let Some((native, problems, pure, esm_keys, esm_specs)) =
         crate::esm::native_bundle_to_factories(source)?

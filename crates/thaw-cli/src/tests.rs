@@ -2412,10 +2412,12 @@ fn node_compat_manifest_covers_each_public_builtin_family() {
 include!("tests/jit_exports.rs");
 include!("tests/jit_analysis.rs");
 include!("tests/external_classes.rs");
+include!("tests/dynamic_value_lowering.rs");
 include!("tests/overload_inference.rs");
 include!("tests/http_server_options_dynamic.rs");
 include!("tests/http_connection_event.rs");
 include!("tests/self_reference_forward_bindings.rs");
+include!("tests/node_builtin_argument_validation.rs");
 include!("tests/shim_pruning.rs");
 include!("tests/x.rs");
 include!("tests/native_request_pause.rs");

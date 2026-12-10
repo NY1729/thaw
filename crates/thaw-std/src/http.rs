@@ -3673,6 +3673,13 @@ impl Drop for SocketObject {
 
 impl Drop for RequestContext {
     fn drop(&mut self) {
+        // The Node-shaped request Json (`headers`, `rawHeaders`, ...) is owned here: nothing else frees it (an
+        // arena reset only does when reclaim is armed, and it is not at thread exit).
+        if !thaw_arena::json_boxes_owned_by_arena_or_exiting() {
+            for json in self._request_json.drain(..) {
+                drop(unsafe { Box::from_raw(json) });
+            }
+        }
         thaw_arena::unregister_external_allocation(self as *mut RequestContext as usize);
     }
 }
