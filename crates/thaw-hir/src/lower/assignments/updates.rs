@@ -99,6 +99,10 @@ impl<'a> FnLowerer<'a> {
                     false,
                 )
             }
+            Target::Var(name) => {
+                self.record_binding_write(&name);
+                (Target::Var(name), false)
+            }
             _ => return Err("unsupported JSON update target".into()),
         };
         let current = match &target {
@@ -738,6 +742,11 @@ impl<'a> FnLowerer<'a> {
             Target::Prop(_, HirType::Object(fields), field) => fields
                 .iter()
                 .any(|(name, ty)| name == field && ty == &HirType::Json),
+            // A plain variable holding a dynamic value (`let n = workerData.lo; n++`).
+            Target::Var(name) => matches!(
+                self.scope.get(name),
+                Some(HirType::Json | HirType::JsValue)
+            ),
             _ => false,
         };
         if has_json_update_target {

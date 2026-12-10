@@ -67,6 +67,12 @@ impl<'a> FnLowerer<'a> {
                         Ok(Target::Dictionary(object, Box::new(key), HirType::Json))
                     }
                     HirType::F64 => Ok(Target::JsonIndex(object, Box::new(key))),
+                    // ponytail: a dynamic key is stringified (ToPropertyKey); a number key into a Json array
+                    // lands as a string property, add a runtime branch if that is ever observed.
+                    HirType::Json => {
+                        let key = self.coerce_primitive_to_string(key)?;
+                        Ok(Target::Dictionary(object, Box::new(key), HirType::Json))
+                    }
                     other => Err(format!(
                         "JSON assignment key must be string or number, got {other:?}"
                     )),

@@ -4,18 +4,13 @@ binary-parse.mjs	BUILD-FAIL	error: unsupported on thaw-js: Promise callback has 
 build-copy-tree.mjs	DIFF	tree line 1: node=d dist thaw=<eof>
 build-gzip.mjs	RUN-FAIL	TypeError: The "callback" argument must be of type function. Received undefined
 build-manifest-hash.mjs	BUILD-FAIL	error: unsupported on thaw-js: generator return type Dynamic has no default value
-cli-parseargs.mjs	BUILD-FAIL	error: unsupported on thaw-js: `.map()` requires a homogeneous array, got Json
 cli-readline-file.mjs	BUILD-FAIL	error: unsupported on thaw-js: unknown variable `__thaw_namespace_1000001`
-config-loader.mjs	BUILD-FAIL	error: unsupported on thaw-js: computed object assignment key must be a string literal
 dates-intl.mjs	DIFF	stdout line 5: node=Thu 08:05 thaw=Thu, 08:05
 fs-ops.mjs	RUN-FAIL	TypeError: Invalid JavaScript method receiver
-fsm-emitter.mjs	DIFF	stdout line 3: node=paid --ship--> shipped thaw=finished!
 log-pipeline.mjs	BUILD-FAIL	error: unsupported on thaw-js: class `__thawmod0_LineSplit` extends the external JavaScript class `node:stream::Transform`, which AOT classes cannot subclass yet (supported builtin bases: Map, Set, Ar
 server-rest-json.mjs	BUILD-FAIL	error: unsupported on thaw-js: destructuring requires a fixed-shape object or tuple, got JsValue
 server-static.mjs	DIFF	stdout line 6: node=closed thaw=GET / 200 text/html; charset=utf-8 "<p>index</p>"
 task-runner.mjs	BUILD-FAIL	error: unsupported on thaw-js: cannot infer Promise type from resolve argument: unknown variable `code`
 text-templating.mjs	BUILD-FAIL	error: unsupported on thaw-js: `.map()` requires a homogeneous array, got Json
-timers-scheduler.mjs	DIFF	stdout line 3: node=AbortError ABORT_ERR thaw=[ 'micro', 'tick', 'immediate' ] imm
 ts-inventory.ts	BUILD-FAIL	error: unsupported on thaw-js: unsupported type annotation TsTypeQuery(TsTypeQuery { span: 30222..30237, expr_name: TsEntityName(Ident(Ident { span: 30229..30237, ctxt: #0, sym: "Category", optional: 
-worker-eval-channel.mjs	DIFF	stdout line 1: node=[ { echo: 2 }, { echo: 4 }, { echo: 6 }, { echo: 8 } ] 10 0 thaw=[] 0 undefined
 worker-fanout.mjs	BUILD-FAIL	error: unsupported on thaw-js: cannot infer the return type of function `__thawmod0_isPrime`; add an explicit return annotation at bytes 24807..24938

@@ -626,6 +626,10 @@ impl<'a> FnLowerer<'a> {
             return ty == HirType::Json;
         }
         let call_returns_json = |call: &CallExpr, awaited: bool| -> bool {
+            // `(await import('m'))` is a dynamic module namespace.
+            if matches!(call.callee, Callee::Import(_)) {
+                return awaited;
+            }
             let Callee::Expr(callee) = &call.callee else { return false };
             match callee.as_ref() {
                 Expr::Ident(ident) => {
@@ -690,7 +694,18 @@ impl<'a> FnLowerer<'a> {
                 swc_ecma_ast::BinaryOp::LogicalOr
                     | swc_ecma_ast::BinaryOp::LogicalAnd
                     | swc_ecma_ast::BinaryOp::NullishCoalescing
-            ) => self.json_receiver_candidate(&bin.left) && self.json_receiver_candidate(&bin.right),
+            ) => {
+                // `dynamic ?? []` / `dynamic || {}`: an empty literal default keeps the value dynamic.
+                let empty_default = matches!(
+                    bin.right.as_ref(),
+                    Expr::Array(array) if array.elems.is_empty()
+                ) || matches!(
+                    bin.right.as_ref(),
+                    Expr::Object(object) if object.props.is_empty()
+                );
+                self.json_receiver_candidate(&bin.left)
+                    && (empty_default || self.json_receiver_candidate(&bin.right))
+            }
             _ => false,
         }
     }
