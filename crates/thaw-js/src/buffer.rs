@@ -157,6 +157,88 @@ impl Interp {
             ))
         });
         g.declare("__thaw_latin1_decode", f, true);
+        // (haystack, needle (typed array or a byte number), from, last) -> first index at or after `from`
+        // (last: the last index at or before it) where the needle's bytes occur, else -1
+        let f = self.native(|it, _, a| {
+            let Some(h) = Self::typed_of(&arg(a, 0)) else {
+                return it.throw_error("TypeError", "argument must be a typed array");
+            };
+            let needle: Vec<u8> = match Self::typed_of(&arg(a, 1)) {
+                Some(n) => n.window(),
+                None => vec![it.num(&arg(a, 1)) as i64 as u8],
+            };
+            let last = arg(a, 3).truthy();
+            let from = it.num(&arg(a, 2));
+            let d = h.data.borrow();
+            let hay = &d[h.off..h.off + h.cur_len() * h.ty.size()];
+            if needle.len() > hay.len() {
+                return Ok(Value::Number(-1.0));
+            }
+            let max_start = hay.len() - needle.len();
+            let found = if last {
+                let from = if from.is_nan() {
+                    max_start as f64
+                } else {
+                    from.floor()
+                };
+                if from < 0.0 {
+                    None
+                } else {
+                    let hi = (from as usize).min(max_start);
+                    (0..=hi)
+                        .rev()
+                        .find(|&i| hay[i..i + needle.len()] == needle[..])
+                }
+            } else {
+                let from = if from.is_nan() {
+                    0.0
+                } else {
+                    from.floor().max(0.0)
+                };
+                if from > max_start as f64 {
+                    None
+                } else if needle.len() == 1 {
+                    let lo = from as usize;
+                    hay[lo..]
+                        .iter()
+                        .position(|&b| b == needle[0])
+                        .map(|i| i + lo)
+                } else {
+                    let lo = from as usize;
+                    hay[lo..]
+                        .windows(needle.len())
+                        .position(|w| w == &needle[..])
+                        .map(|i| i + lo)
+                }
+            };
+            Ok(Value::Number(found.map_or(-1.0, |i| i as f64)))
+        });
+        g.declare("__thaw_bytes_find", f, true);
+        // (a, b, ts, te, ss, se) -> Node's compareOffset of a[ss, se) against b[ts, te): -1, 0 or 1
+        let f = self.native(|it, _, a| {
+            let (Some(x), Some(y)) = (Self::typed_of(&arg(a, 0)), Self::typed_of(&arg(a, 1)))
+            else {
+                return it.throw_error("TypeError", "argument must be a typed array");
+            };
+            let (ts, te, ss, se) = (
+                it.num(&arg(a, 2)).max(0.0) as usize,
+                it.num(&arg(a, 3)).max(0.0) as usize,
+                it.num(&arg(a, 4)).max(0.0) as usize,
+                it.num(&arg(a, 5)).max(0.0) as usize,
+            );
+            let (xb, yb) = (x.window(), y.window());
+            let (sl, tl) = (se.saturating_sub(ss), te.saturating_sub(ts));
+            let n = sl
+                .min(tl)
+                .min(xb.len().saturating_sub(ss))
+                .min(yb.len().saturating_sub(ts));
+            let order = match xb[ss.min(xb.len())..][..n].cmp(&yb[ts.min(yb.len())..][..n]) {
+                std::cmp::Ordering::Equal => sl.cmp(&tl),
+                o => o,
+            };
+            Ok(Value::Number(order as i8 as f64))
+        });
+        g.declare("__thaw_bytes_cmp", f, true);
         // btoa: `undefined` when a character is above U+00FF
         let f = self.native(|it, _, a| {
             let s = it.to_str(&arg(a, 0));
@@ -306,7 +388,7 @@ pub(crate) const BUFFER_PRELUDE: &str = r#"
     return new U8(out);
   }
   def(Buffer, 'from', function (v, a, b) {
-    if (typeof v === 'string') return wrap(fromString(v, a));
+    if (typeof v === 'string') return wrap(a === undefined ? enc8(v) : fromString(v, a));
     // no length: a view to the buffer's end (length-tracking when it is resizable, as in Node)
     if (isAB(v)) return wrap(new U8(v, a === undefined ? 0 : a, b));
     if (ArrayBuffer.isView(v)) return wrap(new U8(v));
@@ -367,8 +449,10 @@ pub(crate) const BUFFER_PRELUDE: &str = r#"
     if (total === undefined || total !== total) { total = 0; for (var n = 0; n < items.length; n++) total += items[n].length; }
     var out = Buffer.alloc(total), pos = 0;
     for (var j = 0; j < items.length && pos < total; j++) {
-      var item = items[j];
-      for (var k = 0; k < item.length && pos < total; k++) out[pos++] = item[k];
+      var item = items[j], room = total - pos;
+      if (item.length > room) item = item.subarray(0, room);
+      out.set(item, pos);
+      pos += item.length;
     }
     return out;
   });
@@ -377,12 +461,7 @@ pub(crate) const BUFFER_PRELUDE: &str = r#"
     e.code = 'ERR_INVALID_ARG_TYPE';
     return e;
   }
-  function cmpBytes(a, b, ts, te, ss, se) {
-    // Node's compareOffset over a[ss, se) and b[ts, te)
-    var sl = se - ss, tl = te - ts, n = Math.min(sl, tl, a.length - ss, b.length - ts);
-    for (var i = 0; i < n; i++) if (a[ss + i] !== b[ts + i]) return a[ss + i] < b[ts + i] ? -1 : 1;
-    return sl < tl ? -1 : sl > tl ? 1 : 0;
-  }
+  var cmpBytes = function (a, b, ts, te, ss, se) { return __thaw_bytes_cmp(a, b, ts, te, ss, se); };
   def(Buffer, 'compare', function (a, b) {
     if (!(a instanceof Uint8Array)) throw argType('buf1', 'an instance of Buffer or Uint8Array', a);
     if (!(b instanceof Uint8Array)) throw argType('buf2', 'an instance of Buffer or Uint8Array', b);
@@ -395,6 +474,7 @@ pub(crate) const BUFFER_PRELUDE: &str = r#"
     start = start === undefined ? 0 : Math.max(0, start);
     end = end === undefined ? this.length : Math.min(this.length, end);
     if (end <= start) return '';
+    if (enc === undefined) return dec8(this, start, end);
     enc = normEnc(enc);
     var i, s = '';
     if (enc === 'utf8') return dec8(this, start, end);
@@ -438,8 +518,7 @@ pub(crate) const BUFFER_PRELUDE: &str = r#"
     ts = ts || 0; ss = ss || 0; se = se === undefined ? this.length : se;
     var n = Math.min(se - ss, target.length - ts);
     if (n <= 0) return 0;
-    var tmp = Array.from(this.subarray(ss, ss + n));
-    for (var i = 0; i < n; i++) target[ts + i] = tmp[i];
+    target.set(this.subarray(ss, ss + n), ts);
     return n;
   });
   def(P, 'slice', function (s, e) { return this.subarray(s, e); });
@@ -464,16 +543,10 @@ pub(crate) const BUFFER_PRELUDE: &str = r#"
     return this;
   });
   function search(buf, v, from, enc, last) {
-    var needle = typeof v === 'number' ? [v & 255] : typeof v === 'string' ? fromString(v, enc) : v;
+    var needle = typeof v === 'number' ? v & 255 : typeof v === 'string' ? fromString(v, enc) : v;
     from = from === undefined ? (last ? buf.length : 0) : (from < 0 ? Math.max(buf.length + from, 0) : from);
-    if (needle.length === 0) return Math.min(from, buf.length);
-    var lo = last ? Math.min(from, buf.length - needle.length) : from, i, j;
-    if (last) {
-      for (i = lo; i >= 0; i--) { for (j = 0; j < needle.length && buf[i + j] === needle[j]; j++); if (j === needle.length) return i; }
-    } else {
-      for (i = lo; i + needle.length <= buf.length; i++) { for (j = 0; j < needle.length && buf[i + j] === needle[j]; j++); if (j === needle.length) return i; }
-    }
-    return -1;
+    if (typeof needle !== 'number' && needle.length === 0) return Math.min(from, buf.length);
+    return __thaw_bytes_find(buf, needle, from, last);
   }
   def(P, 'indexOf', function (v, from, enc) { return search(this, v, typeof from === 'string' ? undefined : from, typeof from === 'string' ? from : enc, false); });
   def(P, 'lastIndexOf', function (v, from, enc) { return search(this, v, typeof from === 'string' ? undefined : from, typeof from === 'string' ? from : enc, true); });
@@ -735,7 +808,9 @@ pub(crate) const BUFFER_PRELUDE: &str = r#"
     return writeOf(this, normEnc(encoding || 'utf8'), string, offset, length);
   });
 
-  def(P, 'subarray', function subarray(start, end) { return U8.prototype.subarray.call(this, start, end); });
+  // Node builds the view directly (a FastBuffer), whatever `constructor`/`Symbol.species` say: no species lookup
+  var nativeSub = __thaw_ta_nsub;
+  def(P, 'subarray', function subarray(start, end) { return nativeSub.call(this, start, end); });
   def(P, 'toLocaleString', P.toString);
   def(P, 'inspect', function inspect(recurseTimes, ctx) {
     var n = Math.min(50, this.length), rem = this.length - 50, s = '';
