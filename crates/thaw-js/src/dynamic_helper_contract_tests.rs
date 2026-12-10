@@ -333,10 +333,7 @@ fn object_literal_method_and_accessor_wrappers_see_an_undefined_receiver() {
 /// `NATIVE_EXTRAS`), not on a pinned wrapper.
 #[test]
 fn projection_wrappers_are_collectable() {
-    // a wrapper and its handler form a cycle: only the cycle collector frees it, and the thread backend has none
-    if !crate::gc::enabled() {
-        return;
-    }
+    // a wrapper and its handler form a cycle: only the cycle collector frees it
     let mut it = default_realm();
     let src = r#"
       globalThis.mk = (mode) => {

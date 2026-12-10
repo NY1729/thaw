@@ -1774,6 +1774,9 @@ fn release_callback(id: usize) {
             return;
         }
         c.live = false;
+        if let Ok(mut funcs) = CALLBACK_FUNCS.lock() {
+            funcs.remove(&id);
+        }
         c.adapter = 0;
         c.context = 0;
         c.identity = 0;
@@ -1790,6 +1793,12 @@ fn release_callback(id: usize) {
 
 /// Released callback slots, reused by the next registration.
 static CALLBACK_FREE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Releasable callback id -> address of the JS function object that owns its slot (`callback_value`); removed when
+/// the slot is released, so an address here is always a live function. The collector uses it to find the callbacks
+/// that only an unreachable extras record keeps alive (`extras_unpin`).
+static CALLBACK_FUNCS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 // SAFETY: the table is only appended to and read, and no entry is ever dropped, so its `ArenaRoot` pins
 // are never released on a thread other than the one that took them. Coroutine threads dispatch these
@@ -4857,6 +4866,12 @@ thread_local! {
     /// their evaluation prototypes when interned.
     static EVAL_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EXTRAS_DROPPED: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    /// Native pointers whose extras the last resets reclaimed; their wrapper entries are forgotten by
+    /// `drain_dropped_extras`.
+    static EXTRAS_RECLAIMED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Native pointers whose pins `extras_unpin` made conditional or released; `repin` restores them when a wrapper
+    /// of the object is looked up again.
+    static UNPINNED: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default());
 }
 
 /// Metadata reset hook: forgets the extras of every native object the reset reclaimed.
@@ -4873,15 +4888,148 @@ fn extras_reset_hook(tracing: bool) {
         for pointer in dead {
             if let Some((_, record)) = extras.remove(&pointer) {
                 let _ = EXTRAS_DROPPED.try_with(|q| q.borrow_mut().push(record));
+                let _ = EXTRAS_RECLAIMED.try_with(|q| q.borrow_mut().push(pointer));
             }
         }
     });
 }
 
-/// Releases the records `extras_reset_hook` queued.
+/// Releases the records `extras_reset_hook` queued, and forgets the wrapper entries of the native objects that reset
+/// reclaimed (their address may be reused by a new object, and an unpinned entry, see `extras_unpin`, would hand out
+/// the old wrapper for it).
 fn drain_dropped_extras() {
     let dropped = EXTRAS_DROPPED.with(|q| std::mem::take(&mut *q.borrow_mut()));
     drop(dropped);
+    let gone = EXTRAS_RECLAIMED.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    if gone.is_empty() {
+        return;
+    }
+    let mut removed = Vec::new();
+    UNPINNED.with(|u| {
+        let mut u = u.borrow_mut();
+        for pointer in &gone {
+            u.remove(pointer);
+        }
+    });
+    NATIVE_OBJECTS.with(|m| {
+        let mut m = m.borrow_mut();
+        for pointer in gone {
+            let layouts = NATIVE_LAYOUTS.with(|l| l.borrow_mut().remove(&pointer));
+            for layout in layouts.into_iter().flatten() {
+                removed.extend(m.remove(&(pointer, layout)));
+            }
+        }
+        NATIVE_OWNERS.with(|o| {
+            o.borrow_mut().retain(|_, pairs| {
+                pairs.retain(|p| m.contains_key(p));
+                !pairs.is_empty()
+            });
+        });
+    });
+    drop(removed);
+}
+
+/// The extras records that are ephemerons of their wrappers, for the cycle collector: `(native pointer, canonical
+/// wrapper addresses, record address)` for each `NATIVE_EXTRAS` entry whose wrappers are all alive. The table owns the
+/// record strongly, but the record matters only while its native object lives, and a pinned wrapper is what keeps
+/// the object alive: a record reachable only from the table and from its own wrappers (an extra field that points
+/// back at the instance's alias) would keep itself alive for good. Addresses only: no `Rc` clone is made.
+pub(crate) fn extras_ephemerons() -> Vec<(usize, Vec<usize>, usize)> {
+    let mut out = Vec::new();
+    let _ = NATIVE_EXTRAS.try_with(|extras| {
+        let Ok(extras) = extras.try_borrow() else {
+            return;
+        };
+        NATIVE_OBJECTS.with(|objects| {
+            let Ok(objects) = objects.try_borrow() else {
+                return;
+            };
+            NATIVE_LAYOUTS.with(|layouts| {
+                let Ok(layouts) = layouts.try_borrow() else {
+                    return;
+                };
+                for (&pointer, (_, record)) in extras.iter() {
+                    let Value::Object(record) = record else {
+                        continue;
+                    };
+                    let mut wrappers = Vec::new();
+                    let mut alive = true;
+                    for layout in layouts.get(&pointer).into_iter().flatten() {
+                        match objects.get(&(pointer, layout.clone())) {
+                            Some((_, WrapperRef::Weak(w), _)) if w.strong_count() > 0 => {
+                                wrappers.push(w.as_ptr() as usize)
+                            }
+                            _ => alive = false,
+                        }
+                    }
+                    if alive && !wrappers.is_empty() {
+                        out.push((pointer, wrappers, Rc::as_ptr(record) as usize));
+                    }
+                }
+            });
+        });
+    });
+    out
+}
+
+/// Stops the canonical wrappers of `pointers` from keeping their native objects alive: the collector found each
+/// wrapper reachable only through its own extras record. `held` are the addresses of the JS objects that record
+/// keeps alive. The wrappers stay interned (identity holds while the native object lives), but
+/// - the interning pin on the native object is released, and
+/// - the pin on the closure environment of each releasable callback in `held` that points at one of the objects
+///   becomes conditional (`thaw_arena::weaken_pin`): the next arena reset keeps it only if its object is live by
+///   other roots, such as compiled code that still references the instance.
+///
+/// An object compiled code does not reference is then reclaimed by that reset, which prunes the record
+/// (`extras_reset_hook`); the cycle is garbage like any other. `repin` undoes this when a wrapper of a still-live
+/// object is looked up again. Returns how many interning pins were released.
+pub(crate) fn extras_unpin(pointers: &[usize], held: &std::collections::HashSet<usize>) -> usize {
+    let set: std::collections::HashSet<usize> = pointers.iter().copied().collect();
+    let released: Vec<thaw_arena::ArenaRoot> = NATIVE_OBJECTS.with(|m| {
+        let Ok(mut m) = m.try_borrow_mut() else {
+            return Vec::new();
+        };
+        m.iter_mut()
+            .filter(|((pointer, _), entry)| set.contains(pointer) && entry.2.pointer() != 0)
+            .map(|(_, entry)| std::mem::replace(&mut entry.2, thaw_arena::ArenaRoot::new(0)))
+            .collect()
+    });
+    UNPINNED.with(|u| u.borrow_mut().extend(pointers.iter().copied()));
+    // callbacks owned by the held function objects, taken on this thread (pins are thread-local)
+    let contexts: Vec<usize> = {
+        let (Ok(funcs), Ok(callbacks)) = (CALLBACK_FUNCS.lock(), CALLBACKS.lock()) else {
+            return released.len();
+        };
+        funcs
+            .iter()
+            .filter(|(_, ptr)| held.contains(ptr))
+            .filter_map(|(&id, _)| callbacks.get(id))
+            .filter(|c| c.live && c.thread == std::thread::current().id() && c.context != 0)
+            .map(|c| c.context)
+            .collect()
+    };
+    for context in contexts {
+        thaw_arena::weaken_pin(context, pointers);
+    }
+    released.len()
+}
+
+/// A wrapper of the native object at `pointer` is being handed out again: restores the pins `extras_unpin` released
+/// or made conditional, so the wrapper keeps the object alive as before.
+fn repin(pointer: usize) {
+    if !UNPINNED.with(|u| u.borrow_mut().remove(&pointer)) {
+        return;
+    }
+    thaw_arena::strengthen_pins(pointer);
+    NATIVE_OBJECTS.with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            for ((p, _), entry) in m.iter_mut() {
+                if *p == pointer && entry.2.pointer() == 0 {
+                    entry.2 = thaw_arena::ArenaRoot::new(pointer);
+                }
+            }
+        }
+    });
 }
 
 /// The package that owns the interned native object at `pointer`.
@@ -5027,6 +5175,8 @@ pub extern "C" fn thaw_tjs_lookup_native_object(
             return Err("native object lookup requires pointer and layout".to_string());
         }
         let pointer = pointer as usize;
+        drain_dropped_extras();
+        repin(pointer);
         Ok(NATIVE_OBJECTS.with(|m| {
             let m = m.borrow();
             let entry = m.get(&(pointer, layout.clone())).or_else(|| {
@@ -5066,6 +5216,8 @@ pub extern "C" fn thaw_tjs_intern_native_object(
         let (owner, candidate) =
             slot(candidate_handle).ok_or_else(|| stale_handle(candidate_handle))?;
         let mut adopted = false;
+        drain_dropped_extras();
+        repin(pointer as usize);
         let handle = NATIVE_OBJECTS.with(|m| {
             let mut m = m.borrow_mut();
             if trace_wire() {
@@ -6643,6 +6795,9 @@ fn callback_value(it: &mut Interp, id: usize) -> Value {
                 it.callback_weak_purge_at = (it.callback_weak.len() * 2).max(1024);
             }
             it.callback_weak.insert(id, Rc::downgrade(o));
+            if let Ok(mut funcs) = CALLBACK_FUNCS.lock() {
+                funcs.insert(id, Rc::as_ptr(o) as usize);
+            }
         }
         _ => {
             it.callback_values.insert(id, function.clone());
@@ -8636,6 +8791,10 @@ struct HostTls {
     contexts: std::mem::ManuallyDrop<HashMap<u32, crate::vm::VmSlot>>,
     sandboxes: std::mem::ManuallyDrop<HashMap<usize, crate::Obj>>,
     symbols: HashMap<u64, crate::Obj>,
+    /// The cycle collector's node registry and the WeakRef keep list (the realm's JS spans threads, so must they)
+    registry: crate::gc_registry::Parked,
+    kept: Vec<crate::Obj>,
+    tallies: [(usize, usize); 3],
 }
 
 // SAFETY: the host thread and the coroutine thread strictly alternate (each hands control to the
@@ -8675,6 +8834,9 @@ pub(crate) fn park_host_tls(key: usize) {
         contexts: crate::vm::take_contexts(),
         sandboxes: crate::vm::take_sandboxes(),
         symbols: crate::symbol_table::take_by_id(),
+        registry: crate::gc_registry::take(),
+        kept: crate::weak::take_kept(),
+        tallies: crate::mem_trace::take_tallies(),
     };
     PARKED.lock().unwrap().push((key, SendHostTls(tls)));
 }
@@ -8718,7 +8880,13 @@ pub(crate) fn adopt_host_tls(key: usize) {
         contexts,
         sandboxes,
         symbols,
+        registry,
+        kept,
+        tallies,
     } = tls;
+    crate::mem_trace::add_tallies(tallies);
+    crate::gc_registry::restore(registry);
+    crate::weak::restore_kept(kept);
     crate::symbol_table::restore_by_id(symbols);
     crate::heap_limit::restore(heap);
     // the table it replaces is empty (the other thread parked it), so discarding it runs no code

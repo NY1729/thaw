@@ -138,6 +138,8 @@ impl Interp {
         });
         self.set_native(&np, "toExponential", |it, this, args| {
             let n = crate::builtins::this_number_value(it, this, "toExponential")?;
+            // -0 prints as 0 (only a value below zero takes a sign)
+            let n = if n == 0.0 { 0.0 } else { n };
             let digits = arg(args, 0);
             let d = crate::builtins::to_integer_or_inf(it, &digits)?;
             if !n.is_finite() {
