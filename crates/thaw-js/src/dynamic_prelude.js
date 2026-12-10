@@ -330,7 +330,6 @@
       // defining write per field
       const [extensible, sealed, frozen, setState, propertyFlags, setFlags, canFlags, clean] = state;
       const defineWrites = thawGraphApply(thawGraphArraySlice, state, [8]);
-      const stateReceiver = thawGraphObjectCreate(null);
       let wrapper;
       const record = { target, positions, methods, isClass };
       let extrasPinned = false;
@@ -352,19 +351,15 @@
       const write = (index, value) => thawGraphApply(callbacks[index * 2 + 1], wrapper, [value]);
       const defineWrite = (index, value, requested) =>
         thawGraphApply(defineWrites[index], wrapper, [value, requested]);
-      // State callbacks capture the native pointer and have no receiver.
-      // Supplying this wrapper as their JS `this` would make the graph
-      // callback encode the whole Proxy holder and recursively enter sync().
-      // The generated callback is non-strict: `null` would become globalThis,
-      // so use a private empty holder instead.
-      const flags = key => thawGraphNumber(thawGraphApply(propertyFlags, stateReceiver, [key]));
+      // State callbacks take their owner as the receiver, like the field callbacks (the wrapper resolves to its native owner).
+      const flags = key => thawGraphNumber(thawGraphApply(propertyFlags, wrapper, [key]));
       let syncing = false;
       let syncedClean = false;
       const sync = () => {
         if (syncing) return;
         // An object whose native state is still entirely default (and was synced so) has nothing to bring over.
         if (clean !== undefined) {
-          if (thawGraphApply(clean, stateReceiver, [])) {
+          if (thawGraphApply(clean, wrapper, [])) {
             if (syncedClean) return;
             syncedClean = true;
           } else syncedClean = false;
@@ -375,8 +370,8 @@
         // this wrapper was created. Bring the Proxy target into the same
         // state before reporting descriptors or extensibility; Proxy
         // invariants require the target to carry non-configurable flags.
-        const nativeFrozen = thawGraphApply(frozen, stateReceiver, []);
-        const nativeSealed = nativeFrozen || thawGraphApply(sealed, stateReceiver, []);
+        const nativeFrozen = thawGraphApply(frozen, wrapper, []);
+        const nativeSealed = nativeFrozen || thawGraphApply(sealed, wrapper, []);
         for (let i = 0; i < keys.length; i++) {
           if (isClass && methods[i]) continue;
           const key = keys[i];
@@ -406,7 +401,7 @@
             thawGraphReflectDefineProperty(target, key, update);
           }
         }
-        if (!thawGraphApply(extensible, stateReceiver, [])) {
+        if (!thawGraphApply(extensible, wrapper, [])) {
           thawGraphReflectPreventExtensions(target);
         }
         } finally { syncing = false; }
@@ -474,7 +469,7 @@
           }
           if (flags(wireKeys[index]) & 8) {
             // Writing a deleted field adds it back (last in key order).
-            thawGraphApply(setFlags, stateReceiver, [wireKeys[index], 16]);
+            thawGraphApply(setFlags, wrapper, [wireKeys[index], 16]);
             sync();
           }
           if (!(flags(wireKeys[index]) & 1)) return false;
@@ -490,8 +485,8 @@
             // A configurable data field of a class instance is deleted on the native owner (it turns absent).
             if (!isClass || accessors[index]) return false;
             if (flags(wireKeys[index]) & 8) return true;
-            if (!thawGraphApply(canFlags, stateReceiver, [wireKeys[index], 8])) return false;
-            if (!thawGraphApply(setFlags, stateReceiver, [wireKeys[index], 8])) return false;
+            if (!thawGraphApply(canFlags, wrapper, [wireKeys[index], 8])) return false;
+            if (!thawGraphApply(setFlags, wrapper, [wireKeys[index], 8])) return false;
             sync();
             return true;
           }
@@ -513,10 +508,10 @@
             writable: descriptor.writable, enumerable: descriptor.enumerable,
             configurable: descriptor.configurable };
         },
-        isExtensible() { sync(); return thawGraphApply(extensible, stateReceiver, []); },
+        isExtensible() { sync(); return thawGraphApply(extensible, wrapper, []); },
         preventExtensions() {
           sync();
-          if (!thawGraphApply(setState, stateReceiver, [keys.length ? 1 : 3])) return false;
+          if (!thawGraphApply(setState, wrapper, [keys.length ? 1 : 3])) return false;
           return thawGraphReflectPreventExtensions(target);
         },
         defineProperty(_target, key, descriptor) {
@@ -531,7 +526,7 @@
             return thawGraphReflectDefineProperty(target, key, descriptor);
           }
           if (!accessors[index] && flags(wireKeys[index]) & 8) {
-            thawGraphApply(setFlags, stateReceiver, [wireKeys[index], 16]);
+            thawGraphApply(setFlags, wrapper, [wireKeys[index], 16]);
             sync();
           }
           const before = thawGraphReflectGetOwnPropertyDescriptor(target, key);
@@ -547,7 +542,7 @@
           const requested = ((updated.writable ?? before.writable) ? 1 : 0)
             | ((updated.enumerable ?? before.enumerable) ? 2 : 0)
             | ((updated.configurable ?? before.configurable) ? 4 : 0);
-          if (!thawGraphApply(canFlags, stateReceiver, [wireKeys[index], requested])) return false;
+          if (!thawGraphApply(canFlags, wrapper, [wireKeys[index], requested])) return false;
           // Check the JS target transition without changing it. The native
           // value write may still throw; committing target attributes first
           // would leave the alias with a descriptor the owner never accepted.
@@ -569,10 +564,10 @@
           // becomes non-configurable and non-writable, Proxy invariants need
           // its actual stored value, including for an attributes-only update.
           if (!accessors[index]) updated.value = value(index);
-          if (!thawGraphApply(setFlags, stateReceiver, [wireKeys[index], requested])) return false;
+          if (!thawGraphApply(setFlags, wrapper, [wireKeys[index], requested])) return false;
           if (!thawGraphReflectDefineProperty(target, key, updated)) return false;
-          if (thawGraphObjectIsFrozen(target)) thawGraphApply(setState, stateReceiver, [3]);
-          else if (thawGraphObjectIsSealed(target)) thawGraphApply(setState, stateReceiver, [2]);
+          if (thawGraphObjectIsFrozen(target)) thawGraphApply(setState, wrapper, [3]);
+          else if (thawGraphObjectIsSealed(target)) thawGraphApply(setState, wrapper, [2]);
           return true;
         },
       });

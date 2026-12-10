@@ -6146,45 +6146,43 @@ impl<'a> FnLowerer<'a> {
         // These callbacks read the same pointer-keyed integrity state used by
         // direct native Object/Reflect operations. The JS wrapper must never
         // infer native extensibility from its own shadow target alone.
+        // The state callbacks take their owner as the call-time receiver (like the field callbacks), so they hold no
+        // per-object capture and can be shared by every wrapper of the layout.
+        let receiver_param = || HirParam { name: this_name.into(), ty: source_type.clone() };
+        let register_state = |lambda: HirExpr| HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_register_native_method_callback_graph".into())), vec![lambda]);
+        let push_callback = |callbacks: &str, callback: HirExpr| HirStmt::Expr(HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_array_push".into())),
+            vec![HirExpr::Var(callbacks.to_string()), callback],
+        ));
         for query in 0..3 {
             let state = HirExpr::Lambda(
-                vec![HirParam { name: source_name.clone(), ty: source_type.clone() }],
-                Vec::new(), HirType::Bool,
+                Vec::new(), vec![receiver_param()], HirType::Bool,
                 Box::new(HirExpr::Call(
                     Box::new(HirExpr::Var("__thaw_object_state".into())),
-                    vec![HirExpr::Var(source_name.clone()), HirExpr::Lit(HirLit::F64(query as f64))],
+                    vec![HirExpr::Var(this_name.into()), HirExpr::Lit(HirLit::F64(query as f64))],
                 )),
             );
-            body.push(HirStmt::Expr(HirExpr::Call(
-                Box::new(HirExpr::Var("__thaw_array_push".into())),
-                vec![HirExpr::Var(callbacks_name.clone()), HirExpr::Call(
-                    Box::new(HirExpr::Var("registerNativeCallbackGraph".into())), vec![state],
-                )],
-            )));
+            body.push(push_callback(&callbacks_name, register_state(state)));
         }
         let operation_name = format!("__thaw_native_integrity_op_{}", self.next_binding);
         self.next_binding += 1;
         let state_update = HirExpr::Lambda(
-            vec![HirParam { name: source_name.clone(), ty: source_type.clone() }],
-            vec![HirParam { name: operation_name.clone(), ty: HirType::F64 }],
+            Vec::new(),
+            vec![receiver_param(), HirParam { name: operation_name.clone(), ty: HirType::F64 }],
             HirType::Bool,
             Box::new(HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_object_set_state".into())),
-                vec![HirExpr::Var(source_name.clone()), HirExpr::Var(operation_name)],
+                vec![HirExpr::Var(this_name.into()), HirExpr::Var(operation_name)],
             )),
         );
-        body.push(HirStmt::Expr(HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_array_push".into())),
-            vec![HirExpr::Var(callbacks_name.clone()), HirExpr::Call(
-                Box::new(HirExpr::Var("registerNativeCallbackGraph".into())), vec![state_update],
-            )],
-        )));
+        body.push(push_callback(&callbacks_name, register_state(state_update)));
         let key_name = format!("__thaw_native_descriptor_key_{}", self.next_binding);
         self.next_binding += 1;
         let flags_name = format!("__thaw_native_descriptor_flags_{}", self.next_binding);
         self.next_binding += 1;
         let descriptor_callback = |operation: usize| {
-            let mut params = vec![HirParam { name: key_name.clone(), ty: HirType::Str }];
+            let mut params = vec![receiver_param(), HirParam { name: key_name.clone(), ty: HirType::Str }];
             let (name, ret) = if operation != 0 {
                 params.push(HirParam { name: flags_name.clone(), ty: HirType::F64 });
                 (if operation == 1 {
@@ -6193,38 +6191,23 @@ impl<'a> FnLowerer<'a> {
                     "__thaw_object_can_set_property_flags"
                 }, HirType::Bool)
             } else { ("__thaw_object_property_flags", HirType::F64) };
-            let mut arguments = vec![HirExpr::Var(source_name.clone()), HirExpr::Var(key_name.clone())];
+            let mut arguments = vec![HirExpr::Var(this_name.into()), HirExpr::Var(key_name.clone())];
             if operation != 0 { arguments.push(HirExpr::Var(flags_name.clone())); }
-            HirExpr::Lambda(
-                vec![HirParam { name: source_name.clone(), ty: source_type.clone() }],
-                params, ret,
-                Box::new(HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments)),
-            )
+            HirExpr::Lambda(Vec::new(), params, ret,
+                Box::new(HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments)))
         };
         for operation in 0..3 {
-            body.push(HirStmt::Expr(HirExpr::Call(
-                Box::new(HirExpr::Var("__thaw_array_push".into())),
-                vec![HirExpr::Var(callbacks_name.clone()), HirExpr::Call(
-                    Box::new(HirExpr::Var("registerNativeCallbackGraph".into())),
-                    vec![descriptor_callback(operation)],
-                )],
-            )));
+            body.push(push_callback(&callbacks_name, register_state(descriptor_callback(operation))));
         }
         // "Still entirely default" (state query 3): lets the wrapper skip its per-operation sync.
         let clean = HirExpr::Lambda(
-            vec![HirParam { name: source_name.clone(), ty: source_type.clone() }],
-            Vec::new(), HirType::Bool,
+            Vec::new(), vec![receiver_param()], HirType::Bool,
             Box::new(HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_object_state".into())),
-                vec![HirExpr::Var(source_name.clone()), HirExpr::Lit(HirLit::F64(3.0))],
+                vec![HirExpr::Var(this_name.into()), HirExpr::Lit(HirLit::F64(3.0))],
             )),
         );
-        body.push(HirStmt::Expr(HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_array_push".into())),
-            vec![HirExpr::Var(callbacks_name.clone()), HirExpr::Call(
-                Box::new(HirExpr::Var("registerNativeCallbackGraph".into())), vec![clean],
-            )],
-        )));
+        body.push(push_callback(&callbacks_name, register_state(clean)));
         body.extend(self.lower_ordered_fixed_field_statements(
             HirExpr::Var(source_name.clone()), fields, define_actions,
         )?);
