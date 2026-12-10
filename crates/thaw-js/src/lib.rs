@@ -5915,7 +5915,12 @@ impl Interp {
         if too_nested(source) {
             return self.throw_error("RangeError", STACK_OVERFLOW);
         }
-        self.run_parsed(source, thaw_parser::parse_javascript(source), true)
+        let t = std::time::Instant::now();
+        let parsed = thaw_parser::parse_javascript(source);
+        if self.builtin_pending {
+            mem_trace::note_parse(t.elapsed(), source.len());
+        }
+        self.run_parsed(source, parsed, true)
     }
 
     /// [`run`](Self::run) for a main file. Node runs a plain `.js` main as a sloppy CommonJS script, so it is

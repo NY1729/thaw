@@ -1378,16 +1378,22 @@ pub struct Package {
 }
 
 /// `bundle_js` with its worker-URL markers resolved against this bundle's own factory keys
-/// (`scan::worker_urls_to_keys`). Only a bundle that has a marker is parsed again; retired-engine never reaches this.
-fn with_worker_urls_resolved(bundle_js: &str) -> std::borrow::Cow<'_, str> {
+/// (`scan::worker_urls_to_keys`), and its parse (`parse_bundle`) when it was done to find them and the text did
+/// not change: the caller reuses it instead of parsing the same text again. Only a bundle that has a marker is
+/// parsed here; retired-engine never reaches this.
+fn with_worker_urls_resolved(
+    bundle_js: &str,
+) -> (std::borrow::Cow<'_, str>, Option<crate::scan::BundleParts>) {
     if !bundle_js.contains(crate::scan::WORKER_URL_START) {
-        return bundle_js.into();
+        return (bundle_js.into(), None);
     }
     let Ok(parts) = parse_bundle(bundle_js) else {
-        return bundle_js.into();
+        return (bundle_js.into(), None);
     };
     let keys: HashSet<&str> = parts.factories.iter().map(|(k, _)| k.as_str()).collect();
-    crate::scan::worker_urls_to_keys(bundle_js, |k| keys.contains(k))
+    let text = crate::scan::worker_urls_to_keys(bundle_js, |k| keys.contains(k));
+    let unchanged = matches!(text, std::borrow::Cow::Borrowed(_));
+    (text, unchanged.then_some(parts))
 }
 
 impl Package {
@@ -1409,13 +1415,20 @@ impl Package {
         bundle_js: &str,
         stack_bytes: usize,
     ) -> Result<Package, HostError> {
-        let resolved = with_worker_urls_resolved(bundle_js);
+        crate::mem_trace::startup_mark("load: begin");
+        let (resolved, parsed) = with_worker_urls_resolved(bundle_js);
         let bundle_js: &str = &resolved;
-        let parts = parse_bundle(bundle_js).map_err(HostError::Bundle)?;
+        crate::mem_trace::startup_mark("load: urls resolved");
+        let parts = match parsed {
+            Some(parts) => parts,
+            None => parse_bundle(bundle_js).map_err(HostError::Bundle)?,
+        };
+        crate::mem_trace::startup_mark("load: bundle parsed");
         if let Some(problem) = parts.esm_problems.iter().next() {
             return Err(HostError::Unsupported((*problem).to_string()));
         }
         let mut interp = Box::new(Interp::runtime());
+        crate::mem_trace::startup_mark("load: realm built");
         interp.share_process_state(crate::procstate::host_shared());
         interp.enable_shared_globals();
         // console output goes straight to stdout: nothing in the host drains `Interp::out`
@@ -1424,10 +1437,13 @@ impl Package {
             interp.configure_stack(stack_bytes);
         }
         crate::worker::register_bundle(&mut interp, name, bundle_js, &parts);
+        crate::mem_trace::startup_mark("load: bundle registered");
         let entry = parts.entry.clone();
         let (exports, pending) = boot_bundle(&mut interp, parts, bundle_js, name, &entry)
             .map_err(|c| classify(&mut interp, c))?;
+        crate::mem_trace::startup_mark("load: entry module booted");
         await_entry(&mut interp, pending, !name.is_empty())?;
+        crate::mem_trace::startup_mark("load: entry awaited");
         Ok(Package {
             interp,
             exports,
@@ -1439,9 +1455,12 @@ impl Package {
     /// (see [`register_bundle`]). Its modules boot on this Interp, so they share its intrinsics and globals.
     // ponytail: a member whose boot fails leaves its factories in the shared realm; the realm stays loaded.
     fn join(&mut self, name: &str, bundle_js: &str) -> Result<(), HostError> {
-        let resolved = with_worker_urls_resolved(bundle_js);
+        let (resolved, parsed) = with_worker_urls_resolved(bundle_js);
         let bundle_js: &str = &resolved;
-        let parts = parse_bundle(bundle_js).map_err(HostError::Bundle)?;
+        let parts = match parsed {
+            Some(parts) => parts,
+            None => parse_bundle(bundle_js).map_err(HostError::Bundle)?,
+        };
         if let Some(problem) = parts.esm_problems.iter().next() {
             return Err(HostError::Unsupported((*problem).to_string()));
         }
@@ -9391,7 +9410,13 @@ pub extern "C" fn thaw_tjs_register(name: *const c_char, bundle: *const c_char) 
     if std::env::var_os("THAW_JS_TRACE").is_some() {
         eprintln!("thaw-js: loading package `{name}`");
     }
-    match register_bundle(name.clone(), &src) {
+    crate::mem_trace::startup_mark(&format!(
+        "register `{name}`: begin ({} KB source)",
+        src.len() / 1024
+    ));
+    let registered = register_bundle(name.clone(), &src);
+    crate::mem_trace::startup_mark(&format!("register `{name}`: end"));
+    match registered {
         Ok(()) => 1,
         Err(e) => {
             eprintln!("thaw-js: failed to load package `{name}`: {e}");
