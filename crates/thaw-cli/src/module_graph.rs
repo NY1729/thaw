@@ -453,6 +453,64 @@ mod relative_candidates_tests {
     }
 }
 
+/// `import('node:fs')` of a Node builtin becomes `Promise.resolve(<namespace>)` over a hoisted
+/// `import * as <namespace> from 'node:fs'`: builtins have no load-time side effects, and the static
+/// namespace has the same named + default members the dynamic import yields.
+fn rewrite_builtin_dynamic_imports(module: &mut Module) {
+    struct Rewrite {
+        found: Vec<(String, String)>,
+    }
+    impl VisitMut for Rewrite {
+        fn visit_mut_expr(&mut self, expr: &mut Expr) {
+            expr.visit_mut_children_with(self);
+            let Expr::Call(call) = expr else { return };
+            if !matches!(call.callee, Callee::Import(_))
+                || call.args.len() != 1
+                || call.args[0].spread.is_some()
+            {
+                return;
+            }
+            let Some(specifier) = constant_string(&call.args[0].expr) else {
+                return;
+            };
+            let builtin = if specifier.starts_with("node:") {
+                Some(specifier.clone())
+            } else {
+                thaw_registry::bare_node_builtin_specifier(&specifier)
+            };
+            let Some(builtin) = builtin else { return };
+            let name = format!(
+                "__thaw_dynamic_import_{}",
+                builtin.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            );
+            let snippet = format!("Promise.resolve({name})");
+            let Ok(parsed) = thaw_parser::parse_typescript(&snippet) else {
+                return;
+            };
+            let Some(ModuleItem::Stmt(thaw_parser::ast::Stmt::Expr(statement))) =
+                parsed.body.into_iter().next()
+            else {
+                return;
+            };
+            if !self.found.iter().any(|(existing, _)| existing == &name) {
+                self.found.push((name, builtin));
+            }
+            *expr = *statement.expr;
+        }
+    }
+    let mut rewrite = Rewrite { found: Vec::new() };
+    module.visit_mut_with(&mut rewrite);
+    let mut imports = Vec::new();
+    for (name, builtin) in rewrite.found {
+        if let Ok(parsed) =
+            thaw_parser::parse_typescript(&format!("import * as {name} from '{builtin}';"))
+        {
+            imports.extend(parsed.body);
+        }
+    }
+    module.body.splice(0..0, imports);
+}
+
 fn dependency_specifiers(module: &Module) -> Result<Vec<(String, bool, bool)>, String> {
     let mut specs = Vec::new();
     let mut runtime = HashSet::new();
@@ -1148,6 +1206,7 @@ fn load_module(
             path.display()
         )
     })?;
+    rewrite_builtin_dynamic_imports(&mut module);
     for item in &mut module.body {
         let ModuleItem::ModuleDecl(decl) = item else {
             continue;

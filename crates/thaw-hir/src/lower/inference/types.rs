@@ -11,6 +11,24 @@
 /// handlers annotated `{ method; url; statusCode; body }` after
 /// `IncomingMessage` grew an `on` member.
 ///
+/// `actual` equals `expected` where `expected` still holds the unresolved `Dynamic` placeholder
+/// (a parameter inferred from a call site that has not converged): `Dynamic` stands for any type,
+/// also under `Array`, `Promise` and `Function`.
+fn equal_with_dynamic_placeholders(expected: &HirType, actual: &HirType) -> bool {
+    match (expected, actual) {
+        (HirType::Dynamic, _) => true,
+        (HirType::Array(e), HirType::Array(a)) | (HirType::Promise(e), HirType::Promise(a)) => {
+            equal_with_dynamic_placeholders(e, a)
+        }
+        (HirType::Function(ep, er), HirType::Function(ap, ar)) => {
+            ep.len() == ap.len()
+                && ep.iter().zip(ap).all(|(e, a)| equal_with_dynamic_placeholders(e, a))
+                && equal_with_dynamic_placeholders(er, ar)
+        }
+        _ => expected == actual,
+    }
+}
+
 fn callback_param_compatible(expected: &HirType, actual: &HirType) -> bool {
     if expected == actual {
         return true;
@@ -339,6 +357,7 @@ impl<'a> FnLowerer<'a> {
             || matches!((expected, &actual), (HirType::Function(expected_params, expected_ret),
                     HirType::Function(actual_params, _))
                 if **expected_ret == HirType::Dynamic && expected_params == actual_params)
+            || (matches!(expected, HirType::Function(..)) && equal_with_dynamic_placeholders(expected, &actual))
             || (*expected == HirType::Str && matches!(actual, HirType::StrLiteral(_)))
             || match (expected, value) {
                 (HirType::Tuple(types), HirExpr::ArrayLit(values)) => {
