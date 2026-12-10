@@ -20,6 +20,38 @@ thread_local! {
     static SHARED: RefCell<Vec<(Rc<str>, Value)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The fetch / streams / URL / text-codec classes every package realm shares (the first realm to load supplies them).
+const WEB_CLASSES: &[&str] = &[
+    "Headers",
+    "Request",
+    "Response",
+    "FormData",
+    "fetch",
+    "Blob",
+    "File",
+    "URL",
+    "URLSearchParams",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamDefaultController",
+    "ReadableByteStreamController",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamBYOBRequest",
+    "WritableStream",
+    "WritableStreamDefaultWriter",
+    "WritableStreamDefaultController",
+    "TransformStream",
+    "TransformStreamDefaultController",
+    "ByteLengthQueuingStrategy",
+    "CountQueuingStrategy",
+    "TextEncoder",
+    "TextDecoder",
+    "TextEncoderStream",
+    "TextDecoderStream",
+    "CompressionStream",
+    "DecompressionStream",
+];
+
 /// Internal helpers (`__thaw_*`) are per realm: never published.
 fn publishable(name: &str) -> bool {
     !name.starts_with("__thaw_")
@@ -62,6 +94,22 @@ impl Interp {
     /// already published by other realms are applied to it (call after its own prelude init).
     pub(crate) fn enable_shared_globals(&mut self) {
         self.share_globals = true;
+        // Node has one set of web-platform classes per process; each package realm builds its own from the same
+        // prelude, so a `Headers` made by one package failed `instanceof Headers` in another (`@hono/node-server`
+        // then dropped every header of a Hono response). The first realm's classes become the process's.
+        SHARED.with(|s| {
+            let mut s = s.borrow_mut();
+            for name in WEB_CLASSES {
+                if s.iter().any(|(n, _)| &**n == *name) {
+                    continue;
+                }
+                if let Some(b) = self.global.vars.borrow().get(name) {
+                    if b.origin != Origin::Lexical && !matches!(b.value, Value::Undefined) {
+                        s.push(((*name).into(), b.value.clone()));
+                    }
+                }
+            }
+        });
         let entries = SHARED.with(|s| s.borrow().clone());
         for (name, value) in &entries {
             apply_shared(self, name, value);
