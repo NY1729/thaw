@@ -78,3 +78,48 @@ console.log(text.match(/\d+(?=ms)/g).map(Number));
         "[ 12, 5 ]\n"
     );
 }
+
+#[test]
+fn return_of_a_void_call_next_to_an_implicit_return() {
+    let source = r#"const send = (s) => { console.log(s); };
+function f(a) {
+  if (a === 1) return send('one');
+  if (a === 2) return a > 1 ? send('two') : send('x');
+  send('other');
+}
+f(1); f(2); f(3);
+"#;
+    assert_eq!(
+        build_and_run_js("void_return", "main.mjs", source, None),
+        "one\ntwo\nother\n"
+    );
+}
+
+#[test]
+fn for_of_over_records_holding_a_process_property() {
+    let source = r#"const tasks = [
+  { name: 'echo', cmd: 'echo', args: ['hello'] },
+  { name: 'node-eval', cmd: process.execPath, args: ['-e', 'x'] },
+  { name: 'missing', cmd: 'nope', args: [] },
+];
+for (const t of tasks) console.log(t.name, typeof t.cmd, t.args.length);
+"#;
+    assert_eq!(
+        build_and_run_js("tuple_for_of", "main.mjs", source, None),
+        "echo string 1\nnode-eval string 2\nmissing string 0\n"
+    );
+}
+
+#[test]
+fn promise_resolver_passed_as_a_zero_argument_callback() {
+    let source = r#"import http from 'node:http';
+const server = http.createServer((q, s) => s.end('x'));
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
+console.log(typeof server.address().port);
+server.close();
+"#;
+    assert_eq!(
+        build_and_run_js("resolver_callback", "main.mjs", source, None),
+        "number\n"
+    );
+}

@@ -368,6 +368,27 @@ impl<'a> FnLowerer<'a> {
         self.wrap_call_argument_bindings(body, &[(source_name, tuple_type, source)])
     }
 
+    /// Like `spread_json_encodable_type`, but a `JsValue` leaf (`process.platform` in a record literal)
+    /// is read through its Json snapshot, which is what `for...of` over a tuple needs.
+    // ponytail: a JsValue holding a function or class instance snapshots lossily; typed access to it
+    // would need a per-member bridge.
+    fn iteration_json_encodable_type(ty: &HirType) -> bool {
+        match ty {
+            HirType::JsValue => true,
+            HirType::Array(element)
+            | HirType::Optional(element)
+            | HirType::Nullable(element)
+            | HirType::Nullish(element) => Self::iteration_json_encodable_type(element),
+            HirType::Tuple(members) | HirType::Union(members) => {
+                members.iter().all(Self::iteration_json_encodable_type)
+            }
+            HirType::Object(fields) => fields
+                .iter()
+                .all(|(_, ty)| Self::iteration_json_encodable_type(ty)),
+            other => Self::spread_json_encodable_type(other),
+        }
+    }
+
     /// True when every leaf of `ty` has a canonical Json encoding, so a tuple
     /// of such members can be read through the Json array path.
     fn spread_json_encodable_type(ty: &HirType) -> bool {
