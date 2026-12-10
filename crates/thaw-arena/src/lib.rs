@@ -853,6 +853,34 @@ pub(crate) fn chunk_count() -> usize {
     current + retained
 }
 
+thread_local! {
+    static RESET_HOLDS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// While alive, `thaw_arena_reset_if_grown` does nothing on this thread. Held by the embedded JS engine around a
+/// call into compiled code: that frame owns Json boxes no reset root covers, and a nested event-loop drain
+/// (a synchronous `await` of a JS promise) would otherwise reclaim them under it.
+pub struct ResetHold(());
+
+impl ResetHold {
+    pub fn new() -> Self {
+        RESET_HOLDS.with(|holds| holds.set(holds.get() + 1));
+        ResetHold(())
+    }
+}
+
+impl Default for ResetHold {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ResetHold {
+    fn drop(&mut self) {
+        let _ = RESET_HOLDS.try_with(|holds| holds.set(holds.get().saturating_sub(1)));
+    }
+}
+
 /// Reclaims at a quiescent point of a long-lived program (an event loop turn
 /// with no native frame holding arena pointers), the counterpart of the
 /// per-invocation reset in Lambda programs. It only acts when tracing is on --
@@ -861,7 +889,7 @@ pub(crate) fn chunk_count() -> usize {
 /// bytes so a large live graph is not re-marked on every turn.
 #[no_mangle]
 pub extern "C" fn thaw_arena_reset_if_grown() {
-    if !is_tracing() {
+    if !is_tracing() || RESET_HOLDS.with(Cell::get) != 0 {
         return;
     }
     // THAW_ARENA_STRESS=N: test-only forced reset every Nth call.
