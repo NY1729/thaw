@@ -6201,7 +6201,6 @@ impl<'a> FnLowerer<'a> {
         }
         // "Still entirely default" (state query 3): lets the wrapper skip its per-operation sync.
         let clean = HirExpr::Lambda(
-<<<<<<< HEAD
             Vec::new(), vec![receiver_param()], HirType::Bool,
             Box::new(HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_object_state".into())),
@@ -6209,21 +6208,6 @@ impl<'a> FnLowerer<'a> {
             )),
         );
         body.push(push_callback(&callbacks_name, register_state(clean)));
-=======
-            vec![HirParam { name: source_name.clone(), ty: source_type.clone() }],
-            Vec::new(), HirType::Bool,
-            Box::new(HirExpr::Call(
-                Box::new(HirExpr::Var("__thaw_object_state".into())),
-                vec![HirExpr::Var(source_name.clone()), HirExpr::Lit(HirLit::F64(3.0))],
-            )),
-        );
-        body.push(HirStmt::Expr(HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_array_push".into())),
-            vec![HirExpr::Var(callbacks_name.clone()), HirExpr::Call(
-                Box::new(HirExpr::Var("registerNativeCallbackGraph".into())), vec![clean],
-            )],
-        )));
->>>>>>> origin/main
         body.extend(self.lower_ordered_fixed_field_statements(
             HirExpr::Var(source_name.clone()), fields, define_actions,
         )?);
