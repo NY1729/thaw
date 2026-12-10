@@ -104,7 +104,37 @@ pub fn mem_trace_line(label: &str) -> String {
 
 /// Prints `mem_trace_line(label)` to stderr when `THAW_JS_MEM_TRACE` is set; does nothing otherwise.
 /// With `THAW_JS_HEAP_STATS` set too, the `exit` report adds a census of the live objects (`heap_census`).
+/// `THAW_JS_STARTUP_TRACE`: one stderr line per mark with the milliseconds since the first mark and since the last
+/// (start-up attribution; every `mem_trace_report` label is also a mark).
+pub fn startup_mark(label: &str) {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("THAW_JS_STARTUP_TRACE").is_some()) {
+        return;
+    }
+    thread_local! {
+        static MARKS: std::cell::Cell<Option<(Instant, Instant)>> = const { std::cell::Cell::new(None) };
+    }
+    let now = Instant::now();
+    let (first, last) = MARKS.with(|m| m.get()).unwrap_or((now, now));
+    MARKS.with(|m| m.set(Some((first, now))));
+    if label == "after-build" {
+        let (t, b, n) = PARSE.with(|p| p.get());
+        eprintln!(
+            "[startup] builtin parse total {t:.1} ms over {n} runs, {} KB",
+            b / 1024
+        );
+    }
+    eprintln!(
+        "[startup] {:8.2} ms  +{:7.2}  {label}",
+        (now - first).as_secs_f64() * 1e3,
+        (now - last).as_secs_f64() * 1e3
+    );
+}
+
 pub fn mem_trace_report(label: &str) {
+    startup_mark(label);
     if std::env::var_os("THAW_JS_MEM_TRACE").is_some() {
         eprintln!("{}", mem_trace_line(label));
         if (label == "exit" || label == "teardown-before")
@@ -579,4 +609,16 @@ fn heap_referrers(sig: &str) {
             ext(*n)
         );
     }
+}
+
+thread_local! {
+    static PARSE: std::cell::Cell<(f64, usize, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
+}
+
+/// Start-up trace: the time spent parsing builtin (prelude) text, summed; reported by `startup_mark("after-build")`.
+pub(crate) fn note_parse(d: std::time::Duration, bytes: usize) {
+    PARSE.with(|p| {
+        let (t, b, n) = p.get();
+        p.set((t + d.as_secs_f64() * 1e3, b + bytes, n + 1));
+    });
 }
