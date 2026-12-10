@@ -675,6 +675,12 @@ fn host_value_from_owned_handle(handle: u64) -> Option<Value> {
 }
 
 fn host_value_from_borrowed_handle(handle: u64) -> Option<Value> {
+    host_value_from_borrowed_handle_kind(handle, false)
+}
+
+/// `known_object`: the wire says the handle holds an object or function, which is never a BigInt, so the `typeof`
+/// round trip is skipped.
+fn host_value_from_borrowed_handle_kind(handle: u64, known_object: bool) -> Option<Value> {
     if handle == 0 {
         return Some(napi_undefined_value());
     }
@@ -686,6 +692,9 @@ fn host_value_from_borrowed_handle(handle: u64) -> Option<Value> {
         handle,
         release: ops.release,
     };
+    if known_object {
+        return Some(Value::Host(Rc::new(lease)));
+    }
     if host_query(&lease, 0)?.as_str() == "bigint" {
         let decimal = host_query(&lease, 10)?;
         if !canonical_bigint_decimal(&decimal) {
@@ -5668,12 +5677,19 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 )]),
                 Some(lease),
             ))
-        } else if let Some(handle) = fields.get(b"hdl".as_slice()).and_then(Value::as_f64) {
+        } else if let Some(handle) = fields
+            .get(b"hdl".as_slice())
+            .or_else(|| fields.get(b"hdo".as_slice()))
+            .and_then(Value::as_f64)
+        {
             if !handle.is_finite() || handle <= 0.0 || handle.fract() != 0.0 {
                 return None;
             }
             if HOST_OPERATIONS.with(|slot| slot.get()).is_some() {
-                host_value_from_borrowed_handle(handle as u64)?
+                host_value_from_borrowed_handle_kind(
+                    handle as u64,
+                    fields.contains_key(b"hdo".as_slice()),
+                )?
             } else {
                 let marker = Value::shared_object(indexmap::IndexMap::from([(
                     b"__thaw_js_handle_id__".to_vec(),
@@ -5787,6 +5803,7 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 || graph_field(description, b"s").is_some()
                 || graph_field(description, b"re").is_some()
                 || graph_field(description, b"hdl").is_some()
+                || graph_field(description, b"hdo").is_some()
                 || graph_field(description, b"b").is_some()
             {
                 if let Some(identity) = object_identity_key(node) {
