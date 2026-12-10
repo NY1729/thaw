@@ -5888,6 +5888,56 @@ impl<'a> FnLowerer<'a> {
                 ),
             ]);
         }
+        // Every callback of the wrapper takes its owner as the receiver, so the whole template (metadata and
+        // callbacks) is shared by the wrappers of this site: once the realm holds it, a wrapper is one engine call.
+        let site_id = format!("{}", self.next_binding);
+        self.next_binding += 1;
+        let site_number: f64 = site_id.parse().unwrap_or(0.0);
+        let site_json = |this: &mut Self| this.coerce_to_declared(&HirType::Json, HirExpr::Lit(HirLit::F64(site_number)));
+        let ready = HirExpr::JsonAsBool(Box::new(HirExpr::Call(
+            Box::new(HirExpr::Var("callDynamicValueWithValue".into())),
+            vec![
+                HirExpr::Call(Box::new(HirExpr::Var("getDynamicValue".into())),
+                    vec![HirExpr::Lit(HirLit::Str("__thaw_native_layout_ready".into()))]),
+                site_json(self)?,
+            ],
+        )));
+        let fast_args = self.coerce_to_declared(&HirType::Json, HirExpr::ArrayLit(vec![
+            HirExpr::Lit(HirLit::F64(site_number)),
+        ]))?;
+        let fast_args_name = format!("__thaw_native_layout_args_{site_id}");
+        let fast_callbacks_name = format!("__thaw_native_layout_callbacks_{site_id}");
+        let fast_builder_name = format!("__thaw_native_layout_builder_{site_id}");
+        self.scope.insert(fast_args_name.clone(), HirType::Json);
+        self.scope.insert(fast_callbacks_name.clone(), HirType::Array(Box::new(HirType::JsValue)));
+        self.scope.insert(fast_builder_name.clone(), HirType::JsValue);
+        body.push(HirStmt::If(
+            ready,
+            vec![
+                HirStmt::Let(fast_builder_name.clone(), HirType::JsValue,
+                    HirExpr::Call(Box::new(HirExpr::Var("getDynamicValue".into())),
+                        vec![HirExpr::Lit(HirLit::Str("__thaw_native_layout_wrapper".into()))])),
+                HirStmt::Let(fast_args_name.clone(), HirType::Json, fast_args),
+                HirStmt::Let(fast_callbacks_name.clone(), HirType::Array(Box::new(HirType::JsValue)),
+                    HirExpr::ArrayLit(Vec::new())),
+                HirStmt::Return(Some(HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_intern_native_object".into())),
+                    vec![
+                        HirExpr::Var(source_name.clone()),
+                        HirExpr::Lit(HirLit::Str(layout.clone())),
+                        HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_build_native_object_wrapper".into())),
+                            vec![
+                                HirExpr::Var(fast_builder_name),
+                                HirExpr::Var(fast_args_name),
+                                HirExpr::Var(fast_callbacks_name),
+                            ],
+                        ),
+                    ],
+                ))),
+            ],
+            Vec::new(),
+        ));
         body.extend([
             HirStmt::Let(keys_name.clone(), HirType::Array(Box::new(HirType::Str)),
                 HirExpr::ArrayLit(Vec::new())),
@@ -5973,7 +6023,7 @@ impl<'a> FnLowerer<'a> {
             &HirType::Json,
             HirExpr::Var(methods_name),
         )?;
-        let mut argument_list = vec![keys, readable, writable, accessors, methods];
+        let mut argument_list = vec![site_json(self)?, keys, readable, writable, accessors, methods];
         if class_methods {
             // The class name tells the builder to expose the methods as
             // non-enumerable prototype members of a named class.
@@ -6230,8 +6280,9 @@ impl<'a> FnLowerer<'a> {
             )),
             HirStmt::Throw(HirExpr::Var(failure_name)),
         ], None));
+        // The callback handles are not consumed: the site's template keeps them for every later wrapper.
         let result = HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_build_native_object_wrapper".into())),
+            Box::new(HirExpr::Var("callDynamicValueMixedHandle".into())),
             vec![
                 HirExpr::Var(builder_name),
                 HirExpr::Var(args_name),

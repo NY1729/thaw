@@ -26,6 +26,7 @@
   const thawGraphSetConstructor = Set;
   const thawGraphMapSet = Map.prototype.set;
   const thawGraphMapGet = Map.prototype.get;
+  const thawGraphMapHas = Map.prototype.has;
   const thawGraphGetPrototypeOf = Reflect.getPrototypeOf;
   const thawGraphReflectGet = Reflect.get;
   const thawGraphReflectSet = Reflect.set;
@@ -261,8 +262,26 @@
     },
     writable: false, configurable: false,
   });
+  // The templates of the fixed-layout wrappers: per compile site, the metadata and callbacks every wrapper of it shares.
+  const thawNativeLayouts = new thawGraphMapConstructor();
+  thawGraphDefineProperty(globalThis, '__thaw_native_layout_ready', {
+    value: id => thawGraphApply(thawGraphMapHas, thawNativeLayouts, [id]),
+    writable: false, configurable: false,
+  });
+  thawGraphDefineProperty(globalThis, '__thaw_native_layout_wrapper', {
+    value: id => thawGraphApply(globalThis.__thaw_object_with_native_getters, undefined,
+      thawGraphApply(thawGraphMapGet, thawNativeLayouts, [id])),
+    writable: false, configurable: false,
+  });
   thawGraphDefineProperty(globalThis, '__thaw_object_with_native_getters', {
-    value: (wireKeys, readable, writable, accessors, methods, ...rest) => {
+    value: (...all) => {
+      // A numeric first argument is the compile site: its arguments become that site's shared template.
+      let template = all;
+      if (typeof all[0] === 'number') {
+        template = thawGraphApply(thawGraphArraySlice, all, [1]);
+        thawGraphApply(thawGraphMapSet, thawNativeLayouts, [all[0], template]);
+      }
+      const [wireKeys, readable, writable, accessors, methods, ...rest] = template;
       // Symbol-keyed members arrive as wire text (`\u001f@@name`, registered/unique
       // symbol text): the JS-visible keys are the mapped Symbols, native callbacks keep wire text.
       const keys = thawGraphApply(thawGraphArrayMap, wireKeys, [thawPropertyKey]);
