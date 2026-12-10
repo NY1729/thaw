@@ -58,6 +58,7 @@
   // and rebuilt on demand (host.rs NATIVE_EXTRAS / NATIVE_OBJECTS).
   const thawExtrasPinNative = globalThis.__thaw_extras_pin;
   const thawEvalLinkOn = globalThis.__thaw_eval_link_on;
+  const thawStateEpoch = globalThis.__thaw_state_epoch || (() => NaN);
   const thawWeakRefConstructor = WeakRef;
   const thawWeakRefDeref = WeakRef.prototype.deref;
   const thawGraphMapForEach = Map.prototype.forEach;
@@ -433,16 +434,19 @@
       // State callbacks take their owner as the receiver, like the field callbacks (the wrapper resolves to its native owner).
       const flags = key => thawGraphNumber(ask(5, key));
       let syncing = false;
-      let syncedClean = false;
+      // The native state epoch this wrapper last brought over: while it is unchanged nothing can differ.
+      let syncedEpoch = -1;
+      // A new wrapper's shadow target starts with the default descriptors, so a still-default native owner needs no first pass.
+      let syncedClean = true;
       const sync = () => {
         if (syncing) return;
+        const epoch = thawStateEpoch();
+        if (epoch === syncedEpoch) return;
         // An object whose native state is still entirely default (and was synced so) has nothing to bring over.
-        {
-          if (ask(3)) {
-            if (syncedClean) return;
-            syncedClean = true;
-          } else syncedClean = false;
-        }
+        if (ask(3)) {
+          if (syncedClean) { syncedEpoch = epoch; return; }
+          syncedClean = true;
+        } else syncedClean = false;
         syncing = true;
         try {
         // A direct native Object.freeze/seal/preventExtensions can run after
@@ -483,6 +487,7 @@
         if (!ask(0)) {
           thawGraphReflectPreventExtensions(target);
         }
+        syncedEpoch = epoch;
         } finally { syncing = false; }
       };
       // A lifted class that captures locals carries its evaluation token: the wrapper inherits from that
