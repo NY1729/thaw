@@ -480,36 +480,24 @@ fn collect(young: bool) -> usize {
     }
     let _guard = InGc;
     crate::weak::release_kept();
+    // nodes dropped by a coroutine thread after it handed the registry back (thread backend) left dead entries
+    if !young {
+        gc_registry::sweep_stale();
+    }
     let cleared = collect_nodes(young);
     drop(_guard);
     crate::mem_trace::mem_trace_report("collect");
     cleared
 }
 
+/// Kept for the tests that used to override the backend check: the collector is on everywhere now.
 #[cfg(test)]
-static FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn force_enabled() {}
 
-/// Test override: enables the collector regardless of the backend.
-#[cfg(test)]
-pub(crate) fn force_enabled() {
-    FORCED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(test)]
-fn forced() -> bool {
-    FORCED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(not(test))]
-fn forced() -> bool {
-    false
-}
-
-/// Whether `collect_cycles` may run. Decided once per process: the costack backend is in use (see
-/// `co::stack_default`); with the thread backend the collector is off.
+/// Whether `collect_cycles` may run: on both coroutine backends. The thread backend works because the node registry
+/// travels with the control at every hand-off (`host::park_host_tls`), so a collection sees the realm's whole graph.
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    forced() || *ON.get_or_init(crate::co::stack_default)
+    true
 }
 
 /// The automatic trigger's floor: a collection is due once a registry list holds this many live nodes (then at

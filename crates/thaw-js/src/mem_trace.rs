@@ -45,6 +45,22 @@ thread_local! {
     static CLOSURE: Tally = const { Tally::new() };
 }
 
+/// Moves this thread's live/total counts out at a coroutine hand-off (`host::park_host_tls`), so the counts follow the
+/// realm's JS across threads instead of wrapping on the thread that drops a node another thread created.
+pub(crate) fn take_tallies() -> [(usize, usize); 3] {
+    [&OBJ, &SCOPE, &CLOSURE].map(|t| t.with(|t| (t.live.take(), t.total.take())))
+}
+
+/// Adds counts from `take_tallies` to this thread's.
+pub(crate) fn add_tallies(parked: [(usize, usize); 3]) {
+    for (t, (live, total)) in [&OBJ, &SCOPE, &CLOSURE].into_iter().zip(parked) {
+        t.with(|t| {
+            t.live.set(t.live.get().wrapping_add(live));
+            t.total.set(t.total.get().wrapping_add(total));
+        });
+    }
+}
+
 /// An `ObjData` was created; `closure` when it is a function object (`Kind::Closure`).
 pub(crate) fn obj_created(closure: bool) {
     OBJ.with(Tally::created);
