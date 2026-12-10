@@ -4821,6 +4821,9 @@ thread_local! {
     /// object, is rebuilt onto a new wrapper when the old one died, and is pruned after the reset that reclaims it.
     static NATIVE_EXTRAS: RefCell<HashMap<usize, (usize, Value)>> = RefCell::new(HashMap::new());
     /// Records of reclaimed objects, released outside the arena reset (a reset hook may not run engine code).
+    /// Set once a per-evaluation class constructor was registered: new class-instance wrappers are then linked to
+    /// their evaluation prototypes when interned.
+    static EVAL_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EXTRAS_DROPPED: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -4849,6 +4852,19 @@ fn drain_dropped_extras() {
     drop(dropped);
 }
 
+/// The package that owns the interned native object at `pointer`.
+fn owner_of(pointer: usize) -> Option<usize> {
+    NATIVE_OBJECTS.with(|m| {
+        let m = m.borrow();
+        NATIVE_LAYOUTS.with(|l| {
+            l.borrow()
+                .get(&pointer)?
+                .iter()
+                .find_map(|layout| m.get(&(pointer, layout.clone())).map(|e| e.0))
+        })
+    })
+}
+
 /// Declares the host-internal global `__thaw_extras_pin(wrapper, record)` (once per realm): the extras of the native
 /// object `wrapper` is the canonical wrapper of now live in `record` until that object is reclaimed.
 fn install_extras_pin(it: &mut Interp) {
@@ -4863,15 +4879,7 @@ fn install_extras_pin(it: &mut Interp) {
         let Some((pointer, _)) = live_native_owners(&wrapper).into_iter().next() else {
             return Ok(Value::Undefined);
         };
-        let owner = NATIVE_OBJECTS.with(|m| {
-            let m = m.borrow();
-            NATIVE_LAYOUTS.with(|l| {
-                l.borrow()
-                    .get(&pointer)?
-                    .iter()
-                    .find_map(|layout| m.get(&(pointer, layout.clone())).map(|e| e.0))
-            })
-        });
+        let owner = owner_of(pointer);
         if let Some(owner) = owner {
             thaw_arena::register_metadata_reset_hook(extras_reset_hook);
             drain_dropped_extras();
@@ -4881,6 +4889,11 @@ fn install_extras_pin(it: &mut Interp) {
         Ok(Value::Undefined)
     });
     it.global.declare(NAME, pin, false);
+    let link_on = it.native(|_, _, _| {
+        EVAL_LINK.with(|f| f.set(true));
+        Ok(Value::Undefined)
+    });
+    it.global.declare("__thaw_eval_link_on", link_on, false);
 }
 
 /// The prefix of a class identity name (the chain of class names follows it).
@@ -5066,8 +5079,16 @@ pub extern "C" fn thaw_tjs_intern_native_object(
 /// Moves the extras recorded for the native object at `pointer` onto its new canonical wrapper `candidate`.
 fn adopt_native_extras(pointer: usize, candidate: &Value) {
     drain_dropped_extras();
-    let Some((owner, old)) = NATIVE_EXTRAS.with(|e| e.borrow().get(&pointer).cloned()) else {
+    let existing = NATIVE_EXTRAS.with(|e| e.borrow().get(&pointer).cloned());
+    if existing.is_none() && !EVAL_LINK.with(|f| f.get()) {
         return;
+    }
+    let (owner, old) = match existing {
+        Some(entry) => entry,
+        None => match owner_of(pointer) {
+            Some(owner) => (owner, Value::Undefined),
+            None => return,
+        },
     };
     let record = with_package(owner, |p| {
         let it = &mut p.interp;
