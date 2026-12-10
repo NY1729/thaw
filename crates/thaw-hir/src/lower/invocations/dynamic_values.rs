@@ -59,10 +59,15 @@ impl<'a> FnLowerer<'a> {
                         HirExpr::Call(callee, args)
                             if matches!(callee.as_ref(), HirExpr::Var(name) if name == "registerNativeCallback") =>
                         {
-                            HirExpr::Call(
-                                Box::new(HirExpr::Var("registerNativeCallbackGraph".into())),
-                                args,
-                            )
+                            // The registration is a fresh lease: hand it to the Json argument instead of leaving a
+                            // borrowed copy for the arena (which an async loop never resets).
+                            return Ok(HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_json_from_consumed_dynamic".into())),
+                                vec![HirExpr::Call(
+                                    Box::new(HirExpr::Var("registerNativeCallbackGraph".into())),
+                                    args,
+                                )],
+                            ));
                         }
                         other => other,
                     }
@@ -72,6 +77,12 @@ impl<'a> FnLowerer<'a> {
                 self.coerce_to_declared(&HirType::Json, value)
             })
             .collect::<Result<Vec<_>, String>>()?;
+        // A fresh consumed projection (a native array/collection view handed to a timer) is an owned Box that the
+        // generated `Array<Json>` wrapper would leave to the arena: it holds a Host lease until the arena resets,
+        // which an async loop never reaches. The owned argument array destroys each Box once it is cloned in.
+        if values.iter().any(Self::is_owned_consumed_dynamic_json) {
+            return Ok(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_argument_array".into())), values));
+        }
         self.coerce_to_declared(&HirType::Json, HirExpr::ArrayLit(values))
     }
 
@@ -130,6 +141,18 @@ impl<'a> FnLowerer<'a> {
         expected: Option<&HirType>,
         native_views_from: Option<usize>,
     ) -> Result<HirExpr, String> {
+        self.lower_dynamic_value_call_expr(HirExpr::Var(callee.into()), args, expected, native_views_from)
+    }
+
+    /// Like `lower_dynamic_value_call` with an arbitrary callee expression: an inline `getDynamicValue(..)` callee
+    /// is a fresh lease that the call releases itself (`compile_with_owned_inline_dynamic_callee`).
+    pub(in crate::lower) fn lower_dynamic_value_call_expr(
+        &mut self,
+        callee: HirExpr,
+        args: &[swc_ecma_ast::ExprOrSpread],
+        expected: Option<&HirType>,
+        native_views_from: Option<usize>,
+    ) -> Result<HirExpr, String> {
         let values = self.dynamic_call_args_json(args, native_views_from)?;
         Ok(HirExpr::Call(
             Box::new(HirExpr::Var(
@@ -140,7 +163,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 .into(),
             )),
-            vec![HirExpr::Var(callee.into()), values],
+            vec![callee, values],
         ))
     }
 
