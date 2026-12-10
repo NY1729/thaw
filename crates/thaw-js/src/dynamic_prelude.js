@@ -355,7 +355,10 @@
       // defining write per field
       const stateCallback = state[0];
       // operation 0..3: extensible, sealed, frozen, entirely default; 4: set the state; 5..7: get/set/can-set a flags word
-      const ask = (operation, key, bits) => thawGraphApply(stateCallback, wrapper, [operation, key === undefined ? '' : key, bits === undefined ? 0 : bits]);
+      // The callback captures its owner and has no receiver: supplying this wrapper as its JS `this` would make the
+      // graph callback encode the whole Proxy holder and recursively enter sync(), so a private empty holder is used.
+      const stateReceiver = thawGraphObjectCreate(null);
+      const ask = (operation, key, bits) => thawGraphApply(stateCallback, stateReceiver, [operation, key === undefined ? '' : key, bits === undefined ? 0 : bits]);
       const defineWrites = thawGraphApply(thawGraphArraySlice, state, [1]);
       let wrapper;
       const record = { target, positions, methods, isClass, protos: undefined };

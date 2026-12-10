@@ -6146,17 +6146,17 @@ impl<'a> FnLowerer<'a> {
         // These callbacks read the same pointer-keyed integrity state used by
         // direct native Object/Reflect operations. The JS wrapper must never
         // infer native extensibility from its own shadow target alone.
-        // One receiver-based callback answers every integrity/descriptor operation (one adapter per layout instead of
-        // eight, and no per-object capture, so every wrapper of a site shares it): `operation` 0..=3 query the
-        // object state (extensible, sealed, frozen, entirely default), 4 sets it (`flags` is the state), 5 reads a
-        // property's flags, 6 sets them and 7 asks whether they can be set. Booleans answer 1 or 0.
+        // One callback answers every integrity/descriptor operation (one adapter per signature instead of eight):
+        // `operation` 0..=3 query the object state (extensible, sealed, frozen, entirely default), 4 sets it
+        // (`flags` is the state), 5 reads a property's flags, 6 sets them and 7 asks whether they can be set.
+        // Booleans answer 1 or 0. It captures its owner, so it is registered once per wrapper.
         let operation_name = format!("__thaw_native_state_op_{}", self.next_binding);
         self.next_binding += 1;
         let key_name = format!("__thaw_native_state_key_{}", self.next_binding);
         self.next_binding += 1;
         let flags_name = format!("__thaw_native_state_flags_{}", self.next_binding);
         self.next_binding += 1;
-        let this = || HirExpr::Var(this_name.into());
+        let this = || HirExpr::Var(source_name.clone());
         let flag = |expr: HirExpr| HirExpr::Conditional(
             Box::new(expr), Box::new(HirExpr::Lit(HirLit::F64(1.0))), Box::new(HirExpr::Lit(HirLit::F64(0.0))), HirType::F64);
         let call = |name: &str, arguments: Vec<HirExpr>|
@@ -6176,11 +6176,8 @@ impl<'a> FnLowerer<'a> {
                 Box::new(is_operation(value)), Box::new(answer), Box::new(state_body), HirType::F64);
         }
         let state = HirExpr::Lambda(
-            Vec::new(),
+            vec![HirParam { name: source_name.clone(), ty: source_type.clone() }],
             vec![
-                // any native layout: one adapter serves every projected layout
-                HirParam { name: this_name.into(), ty: HirType::Object(vec![
-                    ("__thaw_any_native_receiver".to_string(), HirType::Bool)]) },
                 HirParam { name: operation_name.clone(), ty: HirType::F64 },
                 HirParam { name: key_name.clone(), ty: HirType::Str },
                 HirParam { name: flags_name.clone(), ty: HirType::F64 },
@@ -6190,7 +6187,7 @@ impl<'a> FnLowerer<'a> {
         body.push(HirStmt::Expr(HirExpr::Call(
             Box::new(HirExpr::Var("__thaw_array_push".into())),
             vec![HirExpr::Var(callbacks_name.clone()), HirExpr::Call(
-                Box::new(HirExpr::Var("__thaw_register_native_method_callback_graph".into())), vec![state])],
+                Box::new(HirExpr::Var("registerNativeCallbackGraph".into())), vec![state])],
         )));
         body.extend(self.lower_ordered_fixed_field_statements(
             HirExpr::Var(source_name.clone()), fields, define_actions,
