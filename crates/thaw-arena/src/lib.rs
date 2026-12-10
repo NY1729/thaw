@@ -20,6 +20,8 @@ pub use stats::{
 };
 mod string_cache;
 mod strings;
+#[cfg(test)]
+mod weak_pin_tests;
 pub use string_cache::{lookup as cached_string, set_oracle as set_string_cache_oracle, Cached};
 pub use strings::*;
 pub mod error_wire;
@@ -133,6 +135,9 @@ thread_local! {
         RefCell::new(HashMap::new());
     static TRACING: Cell<bool> = const { Cell::new(false) };
     static PINNED: RefCell<BTreeMap<usize, usize>> = const { RefCell::new(BTreeMap::new()) };
+    /// Pins made conditional by `weaken_pin`: pinned address -> (how many of its pins are conditional, the live
+    /// allocations (bases) that make them count).
+    static WEAK_PINS: RefCell<BTreeMap<usize, (usize, Vec<usize>)>> = const { RefCell::new(BTreeMap::new()) };
     static RESET_HOOKS: RefCell<Vec<fn(bool)>> = const { RefCell::new(Vec::new()) };
     static METADATA_RESET_HOOKS: RefCell<Vec<fn(bool)>> = const { RefCell::new(Vec::new()) };
     static LAST_METADATA_HOOK: Cell<usize> = const { Cell::new(0) };
@@ -222,12 +227,75 @@ impl Drop for ArenaRoot {
             let mut pinned = pinned.borrow_mut();
             if let Some(count) = pinned.get_mut(&self.0) {
                 *count -= 1;
-                if *count == 0 {
+                let left = *count;
+                if left == 0 {
                     pinned.remove(&self.0);
                 }
+                let _ = WEAK_PINS.try_with(|weak| {
+                    let mut weak = weak.borrow_mut();
+                    if let Some(entry) = weak.get_mut(&self.0) {
+                        entry.0 = entry.0.min(left);
+                        if entry.0 == 0 {
+                            weak.remove(&self.0);
+                        }
+                    }
+                });
             }
         });
     }
+}
+
+/// Makes the pin on `context` (one `ArenaRoot`) conditional: until `strengthen_pins` or the pin's release, a reset
+/// roots `context` only if one of the allocations that its own words point at, among `owners`, is live by other roots.
+/// For a pin held on behalf of an object (a callback closure environment of an object's wrapper) that must not keep
+/// that object alive by itself. Returns false, changing nothing, when `context` is not pinned, is not a traced
+/// allocation, or mentions none of `owners` (the pin then stays unconditional).
+pub fn weaken_pin(context: usize, owners: &[usize]) -> bool {
+    let Some((base, record)) = locate_allocation(context) else {
+        return false;
+    };
+    let mut found = Vec::new();
+    for offset in (0..record.size.saturating_sub(std::mem::size_of::<usize>() - 1))
+        .step_by(std::mem::size_of::<usize>())
+    {
+        let word = unsafe { ((base + offset) as *const usize).read_unaligned() };
+        for &owner in owners {
+            if let Some((owner_base, _)) = locate_allocation(owner) {
+                if word >= owner_base
+                    && locate_allocation(word).is_some_and(|(b, _)| b == owner_base)
+                {
+                    found.push(owner_base);
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        return false;
+    }
+    let pinned = PINNED.with(|p| p.borrow().get(&context).copied().unwrap_or(0));
+    WEAK_PINS.with(|weak| {
+        let mut weak = weak.borrow_mut();
+        let entry = weak.entry(context).or_default();
+        if entry.0 >= pinned {
+            return false;
+        }
+        entry.0 += 1;
+        entry.1.extend(found);
+        entry.1.sort_unstable();
+        entry.1.dedup();
+        true
+    })
+}
+
+/// Undoes `weaken_pin` for every pin that was conditional on `owner` (its allocation base, or any address in it).
+pub fn strengthen_pins(owner: usize) {
+    let owner = locate_allocation(owner).map_or(owner, |(base, _)| base);
+    WEAK_PINS.with(|weak| {
+        weak.borrow_mut().retain(|_, (_, owners)| {
+            owners.retain(|&o| o != owner);
+            !owners.is_empty()
+        })
+    });
 }
 
 /// Enables invocation tracing before module initialization allocates values.
@@ -260,6 +328,18 @@ pub fn note_external_bytes(bytes: usize) {
 /// True when tracing is on and a reset is going to run (see `arm_reclaim`).
 pub fn reclaim_armed() -> bool {
     is_tracing() && RECLAIM_ARMED.with(Cell::get)
+}
+
+/// Whether an arena reset owns the Json boxes of this thread (`reclaim_armed`), or the thread-locals that say so are
+/// already gone (thread exit): in both cases the caller must not free such a box itself.
+pub fn json_boxes_owned_by_arena_or_exiting() -> bool {
+    match (
+        TRACING.try_with(Cell::get),
+        RECLAIM_ARMED.try_with(Cell::get),
+    ) {
+        (Ok(tracing), Ok(armed)) => tracing && armed,
+        _ => true,
+    }
 }
 
 /// Tracks references held in runtime side tables rather than native fields.
@@ -1094,7 +1174,14 @@ fn reset_inner() {
         // example, a Json binding Box plus its root token). Visit the slot
         // address as an owner node as well as visiting its current contents.
         pending.extend(roots.iter().copied());
-        PINNED.with(|pinned| pending.extend(pinned.borrow().keys().copied()));
+        // A conditional pin (`weaken_pin`) is a root only for the part of its count that is not conditional; the
+        // conditional part is added below once its owner proved live.
+        let weak_pins = WEAK_PINS.with(|weak| weak.borrow().clone());
+        PINNED.with(|pinned| {
+            pending.extend(pinned.borrow().iter().filter_map(|(&key, &count)| {
+                (count > weak_pins.get(&key).map_or(0, |w| w.0)).then_some(key)
+            }))
+        });
         // A conservative stack scan also accepts a one-past-the-end pointer (a loop induction
         // variable), which belongs to the allocation just before it.
         STACK_ROOTS.with(|words| {
@@ -1104,51 +1191,73 @@ fn reset_inner() {
         let mut live = AddrSet::default();
         let mut owners = AddrSet::default();
         let mut generations = HashSet::new();
-        while let Some(pointer) = pending.pop() {
-            let found = nearest(pointer);
-            if owners.insert(pointer) {
-                REFERENCES.with(|references| {
-                    if let Some(children) = references.borrow().get(&pointer) {
-                        pending.extend(children);
+        let mut activated: HashSet<usize> = HashSet::new();
+        'mark: loop {
+            while let Some(pointer) = pending.pop() {
+                let found = nearest(pointer);
+                if owners.insert(pointer) {
+                    REFERENCES.with(|references| {
+                        if let Some(children) = references.borrow().get(&pointer) {
+                            pending.extend(children);
+                        }
+                    });
+                    if let Some((base, record)) = found {
+                        if pointer - base < record.size && record.serial != 0 {
+                            let identity = AllocationId {
+                                base,
+                                serial: record.serial,
+                            };
+                            ALLOCATION_REFERENCES.with(|references| {
+                                if let Some(children) =
+                                    references.borrow().get(&(identity, pointer))
+                                {
+                                    pending.extend(children);
+                                }
+                            });
+                        }
                     }
-                });
-                if let Some((base, record)) = found {
-                    if pointer - base < record.size && record.serial != 0 {
-                        let identity = AllocationId {
-                            base,
-                            serial: record.serial,
-                        };
-                        ALLOCATION_REFERENCES.with(|references| {
-                            if let Some(children) = references.borrow().get(&(identity, pointer)) {
-                                pending.extend(children);
-                            }
-                        });
+                }
+                let Some((start, record)) = found else {
+                    continue;
+                };
+                let size = record.size;
+                if pointer - start >= size || !live.insert(start) {
+                    continue;
+                }
+                generations.insert(record.generation);
+                for offset in (0..size.saturating_sub(std::mem::size_of::<usize>() - 1))
+                    .step_by(std::mem::size_of::<usize>())
+                {
+                    // Most words are numbers; only one inside an address range worth a lookup
+                    // (the arena, or a side-table owner such as a Json Box) is queued.
+                    let word = unsafe { ((start + offset) as *const usize).read_unaligned() };
+                    if (word >= arena_lo && word <= arena_hi)
+                        || (word >= refs_lo && word <= refs_hi)
+                    {
+                        pending.push(word);
                     }
                 }
             }
-            let Some((start, record)) = found else {
-                continue;
-            };
-            let size = record.size;
-            if pointer - start >= size || !live.insert(start) {
-                continue;
-            }
-            generations.insert(record.generation);
-            for offset in (0..size.saturating_sub(std::mem::size_of::<usize>() - 1))
-                .step_by(std::mem::size_of::<usize>())
-            {
-                // Most words are numbers; only one inside an address range worth a lookup
-                // (the arena, or a side-table owner such as a Json Box) is queued.
-                let word = unsafe { ((start + offset) as *const usize).read_unaligned() };
-                if (word >= arena_lo && word <= arena_hi) || (word >= refs_lo && word <= refs_hi) {
-                    pending.push(word);
+            // A conditional pin counts once one of its owners is live by the other roots; its words may make more live.
+            for (&key, (_, owners_of)) in &weak_pins {
+                if !activated.contains(&key) && owners_of.iter().any(|o| live.contains(o)) {
+                    activated.insert(key);
+                    pending.push(key);
                 }
+            }
+            if pending.is_empty() {
+                break 'mark;
             }
         }
         if let Some(phase) = phase {
             stats::MARK_NS.with(|c| c.set(c.get() + phase.elapsed().as_nanos() as u64));
         }
         let phase = stats::stats_enabled().then(std::time::Instant::now);
+        // A conditional pin whose owners are all gone (the address may be reused) becomes an ordinary pin again.
+        WEAK_PINS.with(|weak| {
+            weak.borrow_mut()
+                .retain(|_, (_, owners_of)| owners_of.iter().any(|o| live.contains(o)))
+        });
         REFERENCES.with(|references| {
             references
                 .borrow_mut()

@@ -327,7 +327,15 @@ fn compile_and_run_raw_once(
     )
     .unwrap();
     // Routed mode, as thaw-cli sets it (HIR lowering reads a thread-local, the compiler a field).
-    let program = thaw_hir::lower_module(&module).unwrap();
+    let mut program = thaw_hir::lower_module(&module).unwrap();
+    // `("THAW_TEST_RELEASE_LOCALS", "1")` in `envs` runs the pass thaw-cli applies after lowering (it drops the
+    // handle lease of a `JsValue` local), for the lease-leak tests.
+    if envs
+        .iter()
+        .any(|(key, _)| *key == "THAW_TEST_RELEASE_LOCALS")
+    {
+        thaw_hir::release_jsvalue_locals(&mut program);
+    }
     // THAW_TEST_HIR=<file> writes the lowered HIR (debug aid next to THAW_TEST_IR)
     if let Some(path) = std::env::var_os("THAW_TEST_HIR") {
         std::fs::write(path, format!("{program:#?}")).unwrap();

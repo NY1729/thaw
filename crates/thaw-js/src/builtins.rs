@@ -456,7 +456,7 @@ fn plain_brand(o: &Obj) -> &'static str {
             _ => {}
         }
     }
-    if hidden("__target") {
+    if hidden("@@wrtarget") {
         return "WeakRef";
     }
     if hidden("__buf") {
@@ -1202,18 +1202,17 @@ fn put_regexp_slots(o: &Obj, source: &str, flags: &str) {
 
 /// `anonymous(params) {body}` for the `Function` constructor family: the last argument is the body,
 /// the others join with `,` into the parameter list (Function / GeneratorFunction / AsyncFunction).
-pub(crate) fn dynamic_function_source(it: &mut Interp, args: &[Value]) -> String {
-    let (body, params) = match args.split_last() {
-        Some((b, p)) => (
-            it.to_str(b),
-            p.iter()
-                .map(|v| it.to_str(v).to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        ),
-        None => ("".into(), String::new()),
+pub(crate) fn dynamic_function_source(it: &mut Interp, args: &[Value]) -> R<String> {
+    // each argument is converted in order (parameters first, the body last); an abrupt ToString propagates
+    let Some((b, p)) = args.split_last() else {
+        return Ok("anonymous(\n) {\n\n}".into());
     };
-    format!("anonymous({params}\n) {{\n{body}\n}}")
+    let mut params = Vec::with_capacity(p.len());
+    for v in p {
+        params.push(it.try_to_str(v)?.to_string());
+    }
+    let body = it.try_to_str(b)?;
+    Ok(format!("anonymous({}\n) {{\n{body}\n}}", params.join(",")))
 }
 
 /// `(max group nesting, capture group count)` of regex `src`. Escapes and character classes are skipped.
@@ -1863,6 +1862,27 @@ impl Interp {
                 }
                 coerced_len = Some(n);
             }
+        }
+        // a String object's indices and `length` are fixed (non-writable, non-configurable) data properties
+        let string_own = match &*o.kind.borrow() {
+            Kind::Wrapper(Value::Str(st)) if key == "length" => {
+                Some((Value::Number(st.len16() as f64), false))
+            }
+            Kind::Wrapper(Value::Str(st)) => array_index(key)
+                .and_then(|i| st.unit_at(i))
+                .map(|u| (Value::Str(units_str(&[u]).into()), true)),
+            _ => None,
+        };
+        // (String.prototype keeps real own slots for these, which the builtin table pass fills in)
+        if let (Some((v, enumerable)), false) = (string_own, Rc::ptr_eq(o, &self.string_proto)) {
+            let cur = Prop {
+                key: key.into(),
+                slot: Slot::Data(v),
+                enumerable,
+                writable: false,
+                configurable: false,
+            };
+            return Ok(redefine_allowed(&cur, &d));
         }
         // array elements and `length` have no Prop: their attributes derive from the object flags
         let arr_current = match &*o.kind.borrow() {
@@ -3312,7 +3332,7 @@ impl Interp {
             )))
         });
         let function = self.native(|it, _, args| {
-            let src = dynamic_function_source(it, args);
+            let src = dynamic_function_source(it, args)?;
             it.eval_function(&format!("function {src}"))
         });
         g.declare(
@@ -3592,7 +3612,10 @@ impl Interp {
                     return Ok(removed.into_iter().next().unwrap_or(Value::Undefined));
                 }
                 if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
-                    return Ok(items.pop().unwrap_or(Value::Undefined));
+                    return Ok(match items.pop() {
+                        Some(Value::Hole) | None => Value::Undefined,
+                        Some(v) => v,
+                    });
                 }
             }
             Ok(Value::Undefined)
@@ -3616,10 +3639,13 @@ impl Interp {
                     return Ok(removed.into_iter().next().unwrap_or(Value::Undefined));
                 }
                 if let Kind::Array(items) = &mut *o.kind.borrow_mut() {
-                    return Ok(if items.is_empty() {
-                        Value::Undefined
-                    } else {
-                        items.remove(0)
+                    // a hole reads as `undefined` (and must not leak as the TDZ marker)
+                    return Ok(match items.is_empty() {
+                        true => Value::Undefined,
+                        false => match items.remove(0) {
+                            Value::Hole => Value::Undefined,
+                            v => v,
+                        },
                     });
                 }
             }
@@ -3766,7 +3792,7 @@ impl Interp {
             };
             let sep = match arg(args, 0) {
                 Value::Undefined => ",".into(),
-                v => it.to_str(&v),
+                v => it.try_to_str(&v)?,
             };
             if let Some(n) = typed_len {
                 let mut items = Vec::with_capacity(n);
@@ -3783,7 +3809,7 @@ impl Interp {
                 // an object `fromIndex` runs user code (ToNumber may throw or mutate the array): the spec-order path
                 if hole_reads_chain(it, this)
                     || matches!(arg(args, 1), Value::Object(_))
-                    || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
+                    || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)))
                 {
                     return generic_array_search(it, this, args, u8::from(last));
                 }
@@ -3830,7 +3856,7 @@ impl Interp {
             it.array_this(this, "includes")?;
             if hole_reads_chain(it, this)
                 || matches!(arg(args, 1), Value::Object(_))
-                || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
+                || !matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)))
             {
                 return generic_array_search(it, this, args, 2);
             }
@@ -4207,7 +4233,9 @@ impl Interp {
         self.set_native(&sp, "substr", |it, this, args| {
             let s = this_str(it, this, "substr")?;
             let total = s.len16();
+            // ToIntegerOrInfinity first: -1.1 counts from the end as -1, and -0.5 as 0
             let n = it.tonum(&arg(args, 0))?;
+            let n = if n.is_nan() { 0.0 } else { n.trunc() };
             let from = if n < 0.0 {
                 (total as f64 + n).max(0.0) as usize
             } else {
@@ -4215,7 +4243,11 @@ impl Interp {
             };
             let len = match arg(args, 1) {
                 Value::Undefined => total - from,
-                v => (it.tonum(&v)?.max(0.0) as usize).min(total - from),
+                v => {
+                    let l = it.tonum(&v)?;
+                    let l = if l.is_nan() { 0.0 } else { l.trunc() };
+                    (l.max(0.0) as usize).min(total - from)
+                }
             };
             Ok(Value::Str(s.slice_units(from, from + len).into()))
         });
@@ -5390,9 +5422,9 @@ impl Interp {
                 let mut fast = ctor.is_none() && is_dense_array_receiver(this);
                 if fast {
                     for v in std::iter::once(this).chain(args.iter()) {
-                        if let Value::Object(_) = v {
-                            let spread = it.get(v, &key)?;
-                            if !matches!(spread, Value::Undefined) || !is_dense_array_receiver(v) {
+                        if let Value::Object(o) = v {
+                            // no getter runs here: the spec path reads `@@isConcatSpreadable` exactly once per item
+                            if !is_dense_array_receiver(v) || chain_has_key(o, &key) {
                                 fast = false;
                                 break;
                             }
@@ -5654,6 +5686,18 @@ fn generic_array_mutator(it: &mut Interp, this: &Value, args: &[Value], which: &
     }
 }
 
+/// Whether `key` is an own or inherited property of `o` (a Proxy on the chain counts as present).
+fn chain_has_key(o: &Obj, key: &str) -> bool {
+    let mut cur = Some(o.clone());
+    while let Some(c) = cur {
+        if matches!(&*c.kind.borrow(), Kind::Proxy(_)) || find_own(&c, key).is_some() {
+            return true;
+        }
+        cur = c.proto.borrow().clone();
+    }
+    false
+}
+
 fn is_plain_array_receiver(this: &Value) -> bool {
     matches!(this, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_) | Kind::Proxy(_)))
 }
@@ -5866,7 +5910,21 @@ fn generic_concat(
             if matches!(&e, Value::Object(x) if crate::array_has_sparse_tail(x)) {
                 return it.throw_error("RangeError", "Invalid array length");
             }
-            let l = it.get(&e, "length")?;
+            // (a view's own `length` made by defineProperty is what concat reads: the prelude's typed-array
+            // methods keep reading the internal length through the fast path)
+            let own_len = match &e {
+                Value::Object(x) if matches!(&*x.kind.borrow(), Kind::Typed(_)) => {
+                    find_own(x, "length").and_then(|(s, _)| match s {
+                        Slot::Data(v) => Some(v),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+            let l = match own_len {
+                Some(v) => v,
+                None => it.get(&e, "length")?,
+            };
             let ln = it.tonum(&l)?;
             let len = if ln.is_nan() {
                 0.0
@@ -6013,6 +6071,7 @@ impl Interp {
             Value::Object(o) => crate::typed::typed_own_key(o, &key).unwrap_or_else(|| {
                 find_own(o, &key).is_some_and(|(_, e)| e)
                     || matches!(&*o.kind.borrow(), Kind::Array(items) if array_index(&key).is_some_and(|i| array_has_index(o, items, i)))
+                    || matches!(&*o.kind.borrow(), Kind::Wrapper(Value::Str(st)) if array_index(&key).is_some_and(|i| i < st.len16()))
             }),
             _ => false,
         })

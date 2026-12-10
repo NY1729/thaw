@@ -138,8 +138,11 @@ fn fresh_init(expr: &HirExpr) -> bool {
     match expr {
         HirExpr::AwaitPromise(inner, HirType::JsValue) => matches!(inner.as_ref(),
             HirExpr::Call(callee, _) if matches!(callee.as_ref(), HirExpr::Var(n) if n == "__thaw_js_await_handle")),
+        // `new X(..)` of a dynamic class is as fresh (+1) as a call result
         HirExpr::Call(callee, _) => matches!(callee.as_ref(), HirExpr::Var(n)
-            if n.starts_with("callDynamic") || n.starts_with("__thaw_call_selected_dynamic")),
+            if n.starts_with("callDynamic")
+                || n.starts_with("constructDynamicValue")
+                || n.starts_with("__thaw_call_selected_dynamic")),
         _ => false,
     }
 }

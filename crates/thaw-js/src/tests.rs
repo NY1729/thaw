@@ -3552,12 +3552,12 @@ fn handle_intrinsics_read_properties_call_methods_and_capture_graphs() {
     assert!(call.error.is_null());
     assert_eq!(
         text(call.value),
-        format!(r#"{{"root":{{"r":0}},"nodes":[{{"hdl":{id}}}],"leases":[{id}],"napiLeases":[]}}"#)
+        format!(r#"{{"root":{{"r":0}},"nodes":[{{"hdo":{id}}}],"leases":[{id}],"napiLeases":[]}}"#)
     );
 
     // an object stays a handle when captured; a missing handle reports an error
     let captured = thaw_tjs_capture_handle_graph_result(id);
-    assert!(text(captured.value).contains(r#""hdl""#));
+    assert!(text(captured.value).contains(r#""hdo""#));
     assert!(!thaw_tjs_get_property_result(9999, key.as_ptr())
         .error
         .is_null());
@@ -5277,6 +5277,28 @@ fn cheerio_undici_is_stubbed_with_a_clear_error() {
     assert!(e.contains("undici is not available"), "{e}");
 }
 
+#[test]
+fn cheerio_undici_stub_comes_from_a_single_parse() {
+    let parts = crate::scan::parse_bundle(CHEERIO_UNDICI).ok().unwrap();
+    let stubs = parts
+        .factories
+        .iter()
+        .filter(|(k, _)| k == "thaw-js:undici-unavailable")
+        .count();
+    assert_eq!(stubs, 1);
+    assert_eq!(
+        parts.require_maps["cheerio/index.js"]["undici"],
+        "thaw-js:undici-unavailable"
+    );
+    // a bundle that only looks like cheerio's (no require of `undici/`) keeps no stub factory
+    let plain = CHEERIO_UNDICI.replace(r#""undici": "undici/index.js""#, "");
+    let parts = crate::scan::parse_bundle(&plain).ok().unwrap();
+    assert!(parts
+        .factories
+        .iter()
+        .all(|(k, _)| k != "thaw-js:undici-unavailable"));
+}
+
 use crate::host::Native;
 
 // A package bundle that embeds the retired-engine form of `node:worker_threads` (crates/thaw-registry builtins/system/workers.rs:
@@ -5392,9 +5414,11 @@ unsafe extern "C" fn graph_adapter(
         .unwrap()
         .to_string();
     assert!(unsafe { thaw_arena::take_owned_graph_wire(wire) });
+    // a live object crosses as `{"hdo":id}` (an object or function handle) or `{"hdl":id}`
     let id = text
-        .split("\"hdl\":")
-        .nth(1)
+        .split_once("\"hdo\":")
+        .or_else(|| text.split_once("\"hdl\":"))
+        .map(|(_, rest)| rest)
         .and_then(|rest| rest.split('}').next())
         .and_then(|n| n.parse::<i64>().ok())
         .expect("the object argument is a handle lease");
@@ -5490,6 +5514,8 @@ unsafe extern "C" fn mask_adapter(
         .to_string();
     assert!(unsafe { thaw_arena::take_owned_graph_wire(wire) });
     let mut shown = Vec::new();
+    // an object handle is `{"hdo":id}`, any other handle `{"hdl":id}`
+    let text = text.replace("\"hdo\":", "\"hdl\":");
     for part in text.split("\"hdl\":").skip(1) {
         let id: i64 = part.split('}').next().unwrap().parse().unwrap();
         let value = crate::host::thaw_tjs_handle_to_string(id as u64);

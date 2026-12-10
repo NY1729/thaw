@@ -144,7 +144,7 @@ impl Interp {
         for (name, keyword, instances) in kinds {
             let proto = new_obj(Some(fp.clone()), Kind::Plain);
             let ctor = self.native(move |it, _, args| {
-                let src = crate::builtins::dynamic_function_source(it, args);
+                let src = crate::builtins::dynamic_function_source(it, args)?;
                 it.eval_function(&format!("{keyword} {src}"))
             });
             let Value::Object(c) = &ctor else {

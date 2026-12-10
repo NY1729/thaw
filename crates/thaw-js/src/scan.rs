@@ -245,18 +245,17 @@ fn stub_cheerio_undici(parts: &mut BundleParts) -> Result<(), String> {
             }
         }
     }
+    // `parse_bundle` appended the stub to the text it parsed when the bundle looked like cheerio's: one parse
+    let appended = parts.factories.iter().any(|(k, _)| k == UNDICI_STUB_KEY);
     if !hit {
+        parts.factories.retain(|(k, _)| k != UNDICI_STUB_KEY);
         return Ok(());
     }
-    let stub = format!(
-        "module.exports = (function(require){{ var __thaw_bundle_factories = {{ \"{UNDICI_STUB_KEY}\": function(module, exports) {{ \
-         module.exports = new Proxy({{}}, {{ get: function(_, k) {{ \
-         if (k === '__esModule') return true; if (typeof k === 'symbol' || k === 'then') return undefined; \
-         return function() {{ throw new Error('undici is not available on the thaw-js runtime (cheerio.fromURL): ' + String(k)); }}; \
-         }} }}); }} }}; }})(globalThis.require);"
-    );
+    if appended {
+        return Ok(());
+    }
     // re-parse source + stub so the stub factory's spans index the text the interpreter keeps
-    let mut combined = parse_factories(&format!("{}\n{stub}", parts.source))?;
+    let mut combined = parse_factories(&format!("{}\n{}", parts.source, undici_stub_text()))?;
     combined.esm_problems = std::mem::take(&mut parts.esm_problems);
     combined.esm_keys = std::mem::take(&mut parts.esm_keys);
     combined.esm_specs = std::mem::take(&mut parts.esm_specs);
@@ -265,6 +264,17 @@ fn stub_cheerio_undici(parts: &mut BundleParts) -> Result<(), String> {
     combined.group = parts.group.take();
     *parts = combined;
     Ok(())
+}
+
+/// The factory that replaces cheerio's `undici` (see [`stub_cheerio_undici`]).
+fn undici_stub_text() -> String {
+    format!(
+        "module.exports = (function(require){{ var __thaw_bundle_factories = {{ \"{UNDICI_STUB_KEY}\": function(module, exports) {{ \
+         module.exports = new Proxy({{}}, {{ get: function(_, k) {{ \
+         if (k === '__esModule') return true; if (typeof k === 'symbol' || k === 'then') return undefined; \
+         return function() {{ throw new Error('undici is not available on the thaw-js runtime (cheerio.fromURL): ' + String(k)); }}; \
+         }} }}); }} }}; }})(globalThis.require);"
+    )
 }
 
 fn parse_bundle_raw(source: &str) -> Result<BundleParts, String> {
@@ -301,6 +311,10 @@ fn parse_bundle_raw(source: &str) -> Result<BundleParts, String> {
         parts.esm_keys = esm_keys.into_iter().collect();
         parts.esm_specs = esm_specs;
         return Ok(parts);
+    }
+    // a bundle that looks like cheerio's carries the `undici` stub in the same parse (`stub_cheerio_undici`)
+    if source.contains("\"cheerio/") && source.contains("\"undici/") {
+        return parse_factories(&format!("{source}\n{}", undici_stub_text()));
     }
     parse_factories(source)
 }

@@ -34,7 +34,7 @@ pub(crate) const EXTRAS: &str = r#"
     return r;
   });
   var objToString = Object.prototype.toString;
-  def(AP, 'toString', function toString() { var o = arrThis(this, 'toString'), j = o.join; return typeof j === 'function' ? j.call(o) : objToString.call(o); });
+  def(AP, 'toString', function toString() { 'use strict'; var o = arrThis(this, 'toString'), j = o.join; return typeof j === 'function' ? j.call(o) : objToString.call(o); });
   def(AP, 'entries', function () { var r = []; for (var i = 0; i < this.length; i++) r.push([i, this[i]]); return r; });
   def(AP, 'keys', function () { var r = []; for (var i = 0; i < this.length; i++) r.push(i); return r; });
   def(AP, 'values', function () { return this.slice(); });
@@ -519,11 +519,11 @@ pub(crate) const EXTRAS: &str = r#"
   WeakRef = function WeakRef(target) {
     if (new.target === undefined && !(this instanceof WeakRef)) throw new TypeError("Constructor WeakRef requires 'new'");
     if (!canBeHeldWeakly(target)) throw new TypeError('WeakRef: invalid target');
-    def(this, '__target', wrNew(target));
+    def(this, '@@wrtarget', wrNew(target));
   };
   def(WeakRef.prototype, 'deref', function deref() {
     if (!weakBrand(this, 'WeakRef')) throw new TypeError('Method WeakRef.prototype.deref called on incompatible receiver ' + String(this));
-    return wrDeref(this.__target);
+    return wrDeref(this['@@wrtarget']);
   });
   def(WeakRef.prototype, 'constructor', WeakRef);
   def(WeakRef.prototype, Symbol.toStringTag, 'WeakRef');
@@ -555,15 +555,15 @@ pub(crate) const EXTRAS: &str = r#"
 
   // ----- iterators over arrays / strings, matchAll, normalize, misc numeric helpers -----
   var IterProto = {};
-  def(IterProto, Symbol.iterator, function () { return this; });
+  def(IterProto, Symbol.iterator, function () { 'use strict'; return this; });
   // One prototype per iterator kind (%ArrayIteratorPrototype% and friends): a shared `next` reads the
   // state kept on each iterator under the internal '@@it' key.
-  var iterProtos = {};
+  var iterProtos = {}, hasOwnIt = Object.prototype.hasOwnProperty;
   function iterProto(tag) {
     if (iterProtos[tag]) return iterProtos[tag];
     var p = Object.create(IterProto);
     def(p, 'next', function next() {
-      var s = this !== null && this !== undefined ? this['@@it'] : undefined;
+      var s = this !== null && this !== undefined && hasOwnIt.call(this, '@@it') ? this['@@it'] : undefined;
       if (!s) throw new TypeError('Method ' + tag + '.prototype.next called on incompatible receiver ' + String(this));
       if (s.live !== undefined) {
         // an array iterator: reads the live array on each step; `live` becomes null once it is done
@@ -610,7 +610,14 @@ pub(crate) const EXTRAS: &str = r#"
   var unscopableNames = ['at', 'copyWithin', 'entries', 'fill', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'includes', 'keys', 'toReversed', 'toSorted', 'toSpliced', 'values'];
   for (var u = 0; u < unscopableNames.length; u++) unscopables[unscopableNames[u]] = true;
   Object.defineProperty(AP, Symbol.unscopables, { value: unscopables, writable: false, enumerable: false, configurable: true });
-  def(SP, Symbol.iterator, function () { 'use strict'; return makeIter(Array.from(thisStr(this, '[Symbol.iterator]')), 'String Iterator'); });
+  def(SP, Symbol.iterator, function () { 'use strict'; var str = thisStr(this, '[Symbol.iterator]'), cps = [];
+    // code points by index, not Array.from: that would re-enter a user-defined String.prototype[Symbol.iterator]
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i), d;
+      if (c >= 0xD800 && c < 0xDC00 && i + 1 < str.length && (d = str.charCodeAt(i + 1)) >= 0xDC00 && d < 0xE000) { cps.push(str.slice(i, i + 2)); i++; }
+      else cps.push(str[i]);
+    }
+    return makeIter(cps, 'String Iterator'); });
   Object.defineProperty(Object.prototype, '__proto__', {
     get: function () { 'use strict'; return Object.getPrototypeOf(this); },
     set: function (p) {
@@ -2092,8 +2099,12 @@ pub(crate) const EXTRAS_LATE: &str = r#"
       var target = new.target === undefined ? SuppressedError : new.target;
       var o = Reflect.construct(Error, message === undefined ? [] : [message], target);
       Object.setPrototypeOf(o, protoFrom(target, SuppressedError));
+      // `error` and `suppressed` follow `message` directly: `stack` (set by the Error constructor) moves behind them
+      var stackDesc = Object.getOwnPropertyDescriptor(o, 'stack');
+      if (stackDesc && stackDesc.configurable) delete o.stack;
       Object.defineProperty(o, 'error', { value: error, writable: true, enumerable: false, configurable: true });
       Object.defineProperty(o, 'suppressed', { value: suppressed, writable: true, enumerable: false, configurable: true });
+      if (stackDesc && stackDesc.configurable) Object.defineProperty(o, 'stack', stackDesc);
       return o;
     }
     Object.setPrototypeOf(SuppressedError, Error);
