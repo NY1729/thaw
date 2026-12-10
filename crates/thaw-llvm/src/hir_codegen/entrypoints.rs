@@ -740,7 +740,7 @@ impl<'ctx> HirCompiler<'ctx> {
         while let Some(g) = global {
             global = g.get_next_global();
             if let Some(inkwell::values::BasicValueEnum::ArrayValue(text)) = g.get_initializer() {
-                if !text.is_null() && text.is_const_string() && text.get_string_constant().is_some_and(|text| text.to_bytes().windows(2).any(|pair| pair[0] == 1 && pair[1].is_ascii_alphabetic())) {
+                if !text.is_null() && text.is_const_string() && text.as_const_string().is_some_and(|bytes| bytes.windows(2).any(|pair| pair[0] == 1 && pair[1].is_ascii_alphabetic())) {
                     return true;
                 }
             }
