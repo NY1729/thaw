@@ -4825,6 +4825,9 @@ thread_local! {
     /// their evaluation prototypes when interned.
     static EVAL_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EXTRAS_DROPPED: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    /// Native pointers whose extras the last resets reclaimed; their wrapper entries are forgotten by
+    /// `drain_dropped_extras`.
+    static EXTRAS_RECLAIMED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Metadata reset hook: forgets the extras of every native object the reset reclaimed.
@@ -4838,18 +4841,106 @@ fn extras_reset_hook(tracing: bool) {
             .copied()
             .filter(|&pointer| !tracing || thaw_arena::was_reclaimed(pointer))
             .collect();
+        if std::env::var_os("THAW_JS_EPH_DEBUG").is_some() {
+            eprintln!("eph-debug: reset hook tracing={tracing} table={} dead={}", extras.len(), dead.len());
+        }
         for pointer in dead {
             if let Some((_, record)) = extras.remove(&pointer) {
                 let _ = EXTRAS_DROPPED.try_with(|q| q.borrow_mut().push(record));
+                let _ = EXTRAS_RECLAIMED.try_with(|q| q.borrow_mut().push(pointer));
             }
         }
     });
 }
 
-/// Releases the records `extras_reset_hook` queued.
+/// Releases the records `extras_reset_hook` queued, and forgets the wrapper entries of the native objects that reset
+/// reclaimed (their address may be reused by a new object, and an unpinned entry, see `extras_unpin`, would hand out
+/// the old wrapper for it).
 fn drain_dropped_extras() {
     let dropped = EXTRAS_DROPPED.with(|q| std::mem::take(&mut *q.borrow_mut()));
     drop(dropped);
+    let gone = EXTRAS_RECLAIMED.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    if gone.is_empty() {
+        return;
+    }
+    let mut removed = Vec::new();
+    NATIVE_OBJECTS.with(|m| {
+        let mut m = m.borrow_mut();
+        for pointer in gone {
+            let layouts = NATIVE_LAYOUTS.with(|l| l.borrow_mut().remove(&pointer));
+            for layout in layouts.into_iter().flatten() {
+                removed.extend(m.remove(&(pointer, layout)));
+            }
+        }
+        NATIVE_OWNERS.with(|o| {
+            o.borrow_mut().retain(|_, pairs| {
+                pairs.retain(|p| m.contains_key(p));
+                !pairs.is_empty()
+            });
+        });
+    });
+    drop(removed);
+}
+
+/// The extras records that are ephemerons of their wrappers, for the cycle collector: `(native pointer, canonical
+/// wrapper addresses, record address)` for each `NATIVE_EXTRAS` entry whose wrappers are all alive. The table owns the
+/// record strongly, but the record matters only while its native object lives, and a pinned wrapper is what keeps
+/// the object alive: a record reachable only from the table and from its own wrappers (an extra field that points
+/// back at the instance's alias) would keep itself alive for good. Addresses only: no `Rc` clone is made.
+pub(crate) fn extras_ephemerons() -> Vec<(usize, Vec<usize>, usize)> {
+    let mut out = Vec::new();
+    let _ = NATIVE_EXTRAS.try_with(|extras| {
+        let Ok(extras) = extras.try_borrow() else {
+            return;
+        };
+        NATIVE_OBJECTS.with(|objects| {
+            let Ok(objects) = objects.try_borrow() else {
+                return;
+            };
+            NATIVE_LAYOUTS.with(|layouts| {
+                let Ok(layouts) = layouts.try_borrow() else {
+                    return;
+                };
+                for (&pointer, (_, record)) in extras.iter() {
+                    let Value::Object(record) = record else {
+                        continue;
+                    };
+                    let mut wrappers = Vec::new();
+                    let mut alive = true;
+                    for layout in layouts.get(&pointer).into_iter().flatten() {
+                        match objects.get(&(pointer, layout.clone())) {
+                            Some((_, WrapperRef::Weak(w), _)) if w.strong_count() > 0 => {
+                                wrappers.push(w.as_ptr() as usize)
+                            }
+                            _ => alive = false,
+                        }
+                    }
+                    if alive && !wrappers.is_empty() {
+                        out.push((pointer, wrappers, Rc::as_ptr(record) as usize));
+                    }
+                }
+            });
+        });
+    });
+    out
+}
+
+/// Releases the native pin of the canonical wrappers of `pointers`: the collector found them reachable only through
+/// their own extras record. The wrappers stay interned (identity holds while the native object lives); the object
+/// is reclaimed by the next arena reset unless compiled code still references it, and that reset prunes the record
+/// (`extras_reset_hook`), after which the cycle is garbage like any other. Returns how many pins were released.
+pub(crate) fn extras_unpin(pointers: &[usize]) -> usize {
+    let pointers: std::collections::HashSet<usize> = pointers.iter().copied().collect();
+    let released: Vec<thaw_arena::ArenaRoot> = NATIVE_OBJECTS.with(|m| {
+        let Ok(mut m) = m.try_borrow_mut() else {
+            return Vec::new();
+        };
+        m.iter_mut()
+            .filter(|((pointer, _), entry)| pointers.contains(pointer) && entry.2.pointer() != 0)
+            .map(|(_, entry)| std::mem::replace(&mut entry.2, thaw_arena::ArenaRoot::new(0)))
+            .collect()
+    });
+    released.len()
 }
 
 /// The package that owns the interned native object at `pointer`.
@@ -4991,6 +5082,7 @@ pub extern "C" fn thaw_tjs_lookup_native_object(
             return Err("native object lookup requires pointer and layout".to_string());
         }
         let pointer = pointer as usize;
+        drain_dropped_extras();
         Ok(NATIVE_OBJECTS.with(|m| {
             let m = m.borrow();
             let entry = m.get(&(pointer, layout.clone())).or_else(|| {
@@ -5030,6 +5122,7 @@ pub extern "C" fn thaw_tjs_intern_native_object(
         let (owner, candidate) =
             slot(candidate_handle).ok_or_else(|| stale_handle(candidate_handle))?;
         let mut adopted = false;
+        drain_dropped_extras();
         let handle = NATIVE_OBJECTS.with(|m| {
             let mut m = m.borrow_mut();
             if std::env::var_os("THAW_JS_TRACE_WIRE").is_some() {
