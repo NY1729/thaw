@@ -128,3 +128,29 @@ console.log(get());
     assert_eq!(String::from_utf8_lossy(&result.stdout), "true\nfalse\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn closure_calls_a_later_function_that_reads_literal_lets() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-closure_calls_later_function-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.js");
+    let source = r#"function run(register) {
+  register(function() { flow(); });
+  let chunks = 3;
+  function flow() {
+    while (chunks-- > 0) console.log("chunk", chunks);
+  }
+}
+let saved;
+run((f) => { saved = f; });
+saved();
+"#;
+    std::fs::write(&entry, source).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "chunk 2\nchunk 1\nchunk 0\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
