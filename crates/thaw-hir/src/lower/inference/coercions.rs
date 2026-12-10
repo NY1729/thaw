@@ -1100,7 +1100,7 @@ impl<'a> FnLowerer<'a> {
         let HirType::Function(declared_params, declared_ret) = declared else {
             return Ok(None);
         };
-        if declared_ret.as_ref() != &HirType::Void {
+        if self.keep_async_callbacks || declared_ret.as_ref() != &HirType::Void {
             return Ok(None);
         }
         let Ok(HirType::Function(actual_params, actual_ret)) = self.infer_expr_type(value) else {
