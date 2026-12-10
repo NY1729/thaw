@@ -2227,6 +2227,7 @@ pub(crate) const TYPED_PRELUDE: &str = r#"
     var orig = TP[n];
     if (typeof orig !== 'function') return;
     def(TP, n, { [n]: function () {
+      'use strict';
       if (n !== 'toString' && !isTA(this)) throw new TypeError('this is not a typed array.');
       if (mutating[n] && __thaw_ta_imm(this)) throw new TypeError('Cannot modify an immutable ArrayBuffer');
       if (gone(this)) throw new TypeError('Cannot perform %TypedArray%.prototype.' + detachedNames[n] + ' on a detached ArrayBuffer');

@@ -34,7 +34,7 @@ pub(crate) const EXTRAS: &str = r#"
     return r;
   });
   var objToString = Object.prototype.toString;
-  def(AP, 'toString', function toString() { var o = arrThis(this, 'toString'), j = o.join; return typeof j === 'function' ? j.call(o) : objToString.call(o); });
+  def(AP, 'toString', function toString() { 'use strict'; var o = arrThis(this, 'toString'), j = o.join; return typeof j === 'function' ? j.call(o) : objToString.call(o); });
   def(AP, 'entries', function () { var r = []; for (var i = 0; i < this.length; i++) r.push([i, this[i]]); return r; });
   def(AP, 'keys', function () { var r = []; for (var i = 0; i < this.length; i++) r.push(i); return r; });
   def(AP, 'values', function () { return this.slice(); });
