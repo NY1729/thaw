@@ -4,7 +4,6 @@ binary-parse.mjs	BUILD-FAIL	error: unsupported on thaw-js: Promise callback has 
 build-copy-tree.mjs	DIFF	tree line 1: node=d dist thaw=<eof>
 build-gzip.mjs	RUN-FAIL	TypeError: The "callback" argument must be of type function. Received undefined
 build-manifest-hash.mjs	BUILD-FAIL	error: unsupported on thaw-js: generator return type Dynamic has no default value
-cli-readline-file.mjs	BUILD-FAIL	error: unsupported on thaw-js: unknown variable `__thaw_namespace_1000001`
 fs-ops.mjs	RUN-FAIL	TypeError: Invalid JavaScript method receiver
 log-pipeline.mjs	BUILD-FAIL	error: unsupported on thaw-js: class `__thawmod0_LineSplit` extends the external JavaScript class `node:stream::Transform`, which AOT classes cannot subclass yet (supported builtin bases: Map, Set, Ar
 server-rest-json.mjs	BUILD-FAIL	error: unsupported on thaw-js: destructuring requires a fixed-shape object or tuple, got JsValue

@@ -67,3 +67,19 @@ console.log(new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', d
         "Thu 08:05\nThu 8:05 AM\nThursday, January 1 at 1 PM\n"
     );
 }
+
+#[test]
+fn dynamic_import_of_a_builtin_resolves_overloads_per_call() {
+    // Node prints `string string object true`: the namespace of `await import('node:fs')` must pick the
+    // `(path, encoding)` overload per call, not the first declared one.
+    let source = r#"const ns = await import('node:fs');
+const a = ns.readFileSync('main.mjs', 'utf8');
+const b = ns.readFileSync('main.mjs', { encoding: 'utf8' });
+const c = ns.readFileSync('main.mjs');
+console.log(typeof a, typeof b, typeof c, a.length > 100);
+"#;
+    assert_eq!(
+        build_and_run_js("dyn_import_overload", "main.mjs", source, None),
+        "string string object true\n"
+    );
+}
