@@ -3681,13 +3681,21 @@ impl Interp {
                 if let Kind::Wrapper(Value::Str(s)) = &*o.kind.borrow() {
                     keys.extend((0..builtins::str_len(s)).map(|i| Rc::from(i.to_string())));
                 }
-                let own: Vec<Rc<str>> = o
+                let mut own: Vec<Rc<str>> = o
                     .raw_props
                     .borrow()
                     .iter()
                     .filter(|p| p.enumerable && !p.key.starts_with("@@sym:"))
                     .map(|p| p.key.clone())
                     .collect();
+                // a function's `length` / `name` are created first, even when a script made them real later
+                if matches!(&*o.kind.borrow(), Kind::Closure { .. }) {
+                    own.sort_by_key(|k| match &**k {
+                        "length" => 0,
+                        "name" => 1,
+                        _ => 2,
+                    });
+                }
                 keys.extend(order_keys(own));
                 keys
             }
@@ -10096,6 +10104,8 @@ mod net_tests;
 mod node_twin_rest_tests;
 #[cfg(test)]
 mod node_twin_tests;
+#[cfg(test)]
+mod object_misc_tests;
 #[cfg(test)]
 mod optional_call_super_tests;
 #[cfg(test)]
