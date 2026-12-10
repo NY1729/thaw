@@ -1,8 +1,8 @@
 {
  "areas": {
   "annexB/built-ins": {
-   "pass": 217,
-   "fail": 15,
+   "pass": 230,
+   "fail": 2,
    "skip": 9
   },
   "annexB/language": {
@@ -16,13 +16,13 @@
    "skip": 0
   },
   "built-ins/AggregateError": {
-   "pass": 19,
-   "fail": 6,
+   "pass": 25,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Array": {
-   "pass": 3064,
-   "fail": 19,
+   "pass": 3076,
+   "fail": 7,
    "skip": 0
   },
   "built-ins/ArrayBuffer": {
@@ -36,13 +36,13 @@
    "skip": 0
   },
   "built-ins/AsyncDisposableStack": {
-   "pass": 101,
-   "fail": 3,
+   "pass": 104,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/AsyncFromSyncIteratorPrototype": {
-   "pass": 33,
-   "fail": 5,
+   "pass": 38,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/AsyncFunction": {
@@ -56,13 +56,13 @@
    "skip": 0
   },
   "built-ins/AsyncGeneratorPrototype": {
-   "pass": 38,
-   "fail": 10,
+   "pass": 48,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/AsyncIteratorPrototype": {
-   "pass": 4,
-   "fail": 9,
+   "pass": 13,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Atomics": {
@@ -71,8 +71,8 @@
    "skip": 2
   },
   "built-ins/BigInt": {
-   "pass": 75,
-   "fail": 2,
+   "pass": 77,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Boolean": {
@@ -91,13 +91,13 @@
    "skip": 8
   },
   "built-ins/DisposableStack": {
-   "pass": 92,
-   "fail": 1,
+   "pass": 93,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Error": {
-   "pass": 56,
-   "fail": 2,
+   "pass": 58,
+   "fail": 0,
    "skip": 35
   },
   "built-ins/FinalizationRegistry": {
@@ -106,8 +106,8 @@
    "skip": 0
   },
   "built-ins/Function": {
-   "pass": 504,
-   "fail": 5,
+   "pass": 506,
+   "fail": 3,
    "skip": 0
   },
   "built-ins/GeneratorFunction": {
@@ -121,8 +121,8 @@
    "skip": 0
   },
   "built-ins/Infinity": {
-   "pass": 5,
-   "fail": 1,
+   "pass": 6,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Iterator": {
@@ -141,23 +141,23 @@
    "skip": 0
   },
   "built-ins/MapIteratorPrototype": {
-   "pass": 8,
-   "fail": 3,
+   "pass": 11,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Math": {
-   "pass": 326,
-   "fail": 1,
+   "pass": 327,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/NaN": {
-   "pass": 5,
-   "fail": 1,
+   "pass": 6,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/NativeErrors": {
-   "pass": 87,
-   "fail": 7,
+   "pass": 94,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Number": {
@@ -166,13 +166,13 @@
    "skip": 0
   },
   "built-ins/Object": {
-   "pass": 3396,
-   "fail": 15,
+   "pass": 3397,
+   "fail": 14,
    "skip": 0
   },
   "built-ins/Promise": {
-   "pass": 728,
-   "fail": 4,
+   "pass": 732,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Proxy": {
@@ -186,8 +186,8 @@
    "skip": 0
   },
   "built-ins/RegExp": {
-   "pass": 1860,
-   "fail": 19,
+   "pass": 1874,
+   "fail": 5,
    "skip": 0
   },
   "built-ins/RegExpStringIteratorPrototype": {
@@ -201,8 +201,8 @@
    "skip": 0
   },
   "built-ins/SetIteratorPrototype": {
-   "pass": 8,
-   "fail": 3,
+   "pass": 11,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/ShadowRealm": {
@@ -226,13 +226,13 @@
    "skip": 0
   },
   "built-ins/SuppressedError": {
-   "pass": 20,
-   "fail": 2,
+   "pass": 21,
+   "fail": 1,
    "skip": 0
   },
   "built-ins/Symbol": {
-   "pass": 91,
-   "fail": 7,
+   "pass": 98,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Temporal": {
@@ -241,8 +241,8 @@
    "skip": 0
   },
   "built-ins/ThrowTypeError": {
-   "pass": 7,
-   "fail": 7,
+   "pass": 14,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/TypedArray": {
@@ -256,8 +256,8 @@
    "skip": 0
   },
   "built-ins/Uint8Array": {
-   "pass": 67,
-   "fail": 3,
+   "pass": 70,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/WeakMap": {
@@ -276,23 +276,23 @@
    "skip": 0
   },
   "built-ins/decodeURI": {
-   "pass": 52,
-   "fail": 3,
+   "pass": 55,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/decodeURIComponent": {
-   "pass": 53,
-   "fail": 3,
+   "pass": 56,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/encodeURI": {
-   "pass": 23,
-   "fail": 8,
+   "pass": 31,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/encodeURIComponent": {
-   "pass": 23,
-   "fail": 8,
+   "pass": 31,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/eval": {
@@ -306,13 +306,13 @@
    "skip": 0
   },
   "built-ins/isFinite": {
-   "pass": 8,
-   "fail": 7,
+   "pass": 15,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/isNaN": {
-   "pass": 8,
-   "fail": 7,
+   "pass": 15,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/parseFloat": {
@@ -321,13 +321,13 @@
    "skip": 0
   },
   "built-ins/parseInt": {
-   "pass": 52,
-   "fail": 3,
+   "pass": 55,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/undefined": {
-   "pass": 6,
-   "fail": 2,
+   "pass": 8,
+   "fail": 0,
    "skip": 0
   },
   "language/arguments-object": {
@@ -376,8 +376,8 @@
    "skip": 0
   },
   "language/expressions": {
-   "pass": 11136,
-   "fail": 4,
+   "pass": 11137,
+   "fail": 3,
    "skip": 16
   },
   "language/function-code": {
@@ -396,8 +396,8 @@
    "skip": 0
   },
   "language/identifier-resolution": {
-   "pass": 13,
-   "fail": 1,
+   "pass": 14,
+   "fail": 0,
    "skip": 0
   },
   "language/identifiers": {
@@ -421,8 +421,8 @@
    "skip": 0
   },
   "language/literals": {
-   "pass": 532,
-   "fail": 4,
+   "pass": 536,
+   "fail": 0,
    "skip": 0
   },
   "language/module-code": {
@@ -456,13 +456,13 @@
    "skip": 0
   },
   "language/statements": {
-   "pass": 9368,
-   "fail": 13,
+   "pass": 9378,
+   "fail": 3,
    "skip": 18
   },
   "language/types": {
-   "pass": 110,
-   "fail": 3,
+   "pass": 113,
+   "fail": 0,
    "skip": 0
   },
   "language/white-space": {
@@ -471,11 +471,11 @@
    "skip": 0
   }
  },
- "commit": "f3a1df5f364c88ee819278325c431d3fad8368ff",
+ "commit": "eef37d5ae63705cdce64ce20cbd431793225f8b9",
  "test262": "2a1ade303f72d3de80565c921d685222405c32ce",
  "totals": {
-  "pass": 48458,
-  "fail": 230,
+  "pass": 48636,
+  "fail": 52,
   "skip": 115
  }
 }

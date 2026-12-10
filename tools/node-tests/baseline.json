@@ -57,10 +57,10 @@
    "timeout": 0
   },
   "buffer": {
-   "pass": 29,
-   "fail": 18,
+   "pass": 30,
+   "fail": 17,
    "build-fail": 7,
-   "runtime-fail": 10,
+   "runtime-fail": 9,
    "crash": 1,
    "timeout": 0
   },
@@ -209,12 +209,12 @@
    "timeout": 0
   },
   "http": {
-   "pass": 113,
-   "fail": 226,
-   "build-fail": 79,
-   "runtime-fail": 119,
-   "crash": 1,
-   "timeout": 27
+   "pass": 128,
+   "fail": 211,
+   "build-fail": 74,
+   "runtime-fail": 111,
+   "crash": 2,
+   "timeout": 24
   },
   "icu": {
    "pass": 1,
@@ -321,9 +321,9 @@
    "timeout": 1
   },
   "pipe": {
-   "pass": 1,
-   "fail": 7,
-   "build-fail": 3,
+   "pass": 2,
+   "fail": 6,
+   "build-fail": 2,
    "runtime-fail": 4,
    "crash": 0,
    "timeout": 0
@@ -347,8 +347,8 @@
   "querystring": {
    "pass": 0,
    "fail": 3,
-   "build-fail": 1,
-   "runtime-fail": 2,
+   "build-fail": 0,
+   "runtime-fail": 3,
    "crash": 0,
    "timeout": 0
   },
@@ -361,12 +361,12 @@
    "timeout": 0
   },
   "readable": {
-   "pass": 2,
-   "fail": 3,
+   "pass": 1,
+   "fail": 4,
    "build-fail": 3,
    "runtime-fail": 0,
    "crash": 0,
-   "timeout": 0
+   "timeout": 1
   },
   "regression": {
    "pass": 1,
@@ -433,9 +433,9 @@
    "timeout": 0
   },
   "stream": {
-   "pass": 38,
-   "fail": 116,
-   "build-fail": 54,
+   "pass": 39,
+   "fail": 115,
+   "build-fail": 53,
    "runtime-fail": 60,
    "crash": 0,
    "timeout": 2
@@ -585,10 +585,10 @@
    "timeout": 0
   }
  },
- "commit": "221860adc322c7b1a6fc72391e703b4f00c7ba77",
+ "commit": "80bf63319",
  "node": "bd96dfbf0361576724b65322046e2ca9f9609cb9",
  "totals": {
-  "pass": 446,
-  "fail": 705
+  "pass": 463,
+  "fail": 688
  }
 }
