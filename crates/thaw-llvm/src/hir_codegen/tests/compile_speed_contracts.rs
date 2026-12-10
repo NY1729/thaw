@@ -87,4 +87,11 @@ fn error_inspector_is_linked_only_for_programs_that_can_throw() {
     assert!(!plain.contains("call void @thaw_runtime_set_error_inspector"), "{plain}");
     let throwing = compile_speed_ir("function main(): void { throw new Error(\"boom\"); }");
     assert!(throwing.contains("call void @thaw_runtime_set_error_inspector"), "{throwing}");
+    for source in [
+        "function main(): void { console.log(new Error(\"q\")); }",
+        "async function main(): Promise<void> { await Promise.resolve(1); }",
+    ] {
+        let ir = compile_speed_ir(source);
+        assert!(ir.contains("call void @thaw_runtime_set_error_inspector"), "{source}\n{ir}");
+    }
 }
