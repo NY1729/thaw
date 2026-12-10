@@ -40,6 +40,9 @@ pub struct BundleParts {
     pub source: String,
     pub entry: String,
     pub factories: Vec<(String, a::Function)>,
+    /// Factories whose text is parsed on first use ([`parse_bundle_lazy`]): key and byte range of the function text
+    /// in `source`. Disjoint from `factories`; empty for a bundle parsed whole.
+    pub lazy: Vec<(String, usize, usize)>,
     pub require_maps: HashMap<String, HashMap<String, String>>,
     /// `__thaw_bundle_realm = {key, member}`: this bundle is a view of the realm `key` (a `node:path`
     /// family spec); `member` is the export path of the view (`posix`, `win32`, or empty for the root).
@@ -200,9 +203,7 @@ fn substitute_builtin_factory(
     if !parts.factories.iter().any(|(k, _)| k == key) {
         return Ok(());
     }
-    let stub = format!(
-        "module.exports = (function(require){{ var __thaw_bundle_factories = {{ \"{key}\": function(module, exports, require) {{ {body} }} }}; }})(globalThis.require);"
-    );
+    let stub = builtin_factory_stub(key, body);
     let mut combined = parse_factories(&format!("{}\n{stub}", parts.source))?;
     let mut seen = HashSet::new();
     let mut kept: Vec<_> = combined
@@ -226,6 +227,13 @@ fn substitute_builtin_factory(
     Ok(())
 }
 
+/// The text that defines factory `key` as `body` (see [`substitute_builtin_factory`]).
+fn builtin_factory_stub(key: &str, body: &str) -> String {
+    format!(
+        "module.exports = (function(require){{ var __thaw_bundle_factories = {{ \"{key}\": function(module, exports, require) {{ {body} }} }}; }})(globalThis.require);"
+    )
+}
+
 const UNDICI_STUB_KEY: &str = "thaw-js:undici-unavailable";
 
 /// cheerio requires `undici` only for `fromURL` (fetch/WebAssembly llhttp/MessagePort/net stack). thaw-js does
@@ -233,18 +241,7 @@ const UNDICI_STUB_KEY: &str = "thaw-js:undici-unavailable";
 /// so the rest of cheerio (`load`, selectors, manipulation) runs and the scan no longer sees undici.
 // ponytail: fromURL/fromBuffer-over-network is unsupported on thaw-js; a native undici replacement would lift it.
 fn stub_cheerio_undici(parts: &mut BundleParts) -> Result<(), String> {
-    let mut hit = false;
-    for (requirer, map) in parts.require_maps.iter_mut() {
-        if !requirer.starts_with("cheerio/") {
-            continue;
-        }
-        for target in map.values_mut() {
-            if target.starts_with("undici/") {
-                *target = UNDICI_STUB_KEY.to_string();
-                hit = true;
-            }
-        }
-    }
+    let hit = point_cheerio_at_undici_stub(&mut parts.require_maps);
     // `parse_bundle` appended the stub to the text it parsed when the bundle looked like cheerio's: one parse
     let appended = parts.factories.iter().any(|(k, _)| k == UNDICI_STUB_KEY);
     if !hit {
@@ -266,6 +263,25 @@ fn stub_cheerio_undici(parts: &mut BundleParts) -> Result<(), String> {
     Ok(())
 }
 
+/// Points cheerio's requires of `undici` at the stub; whether any did.
+fn point_cheerio_at_undici_stub(
+    require_maps: &mut HashMap<String, HashMap<String, String>>,
+) -> bool {
+    let mut hit = false;
+    for (requirer, map) in require_maps.iter_mut() {
+        if !requirer.starts_with("cheerio/") {
+            continue;
+        }
+        for target in map.values_mut() {
+            if target.starts_with("undici/") {
+                *target = UNDICI_STUB_KEY.to_string();
+                hit = true;
+            }
+        }
+    }
+    hit
+}
+
 /// The factory that replaces cheerio's `undici` (see [`stub_cheerio_undici`]).
 fn undici_stub_text() -> String {
     format!(
@@ -275,6 +291,109 @@ fn undici_stub_text() -> String {
          return function() {{ throw new Error('undici is not available on the thaw-js runtime (cheerio.fromURL): ' + String(k)); }}; \
          }} }}); }} }}; }})(globalThis.require);"
     )
+}
+
+/// [`parse_bundle`] for a bundle the host will run: the factories the registry indexed (`__thaw_bundle_factory_spans`)
+/// are not parsed, only located; `Loader` parses each on its first `require`. `None` when the bundle has no index,
+/// the index does not match the text (the host rewrote it), or the bundle needs the whole-bundle handling of
+/// [`parse_bundle`] (ES-module payloads, an embedded `node:worker_threads`): the caller then calls `parse_bundle`.
+pub fn parse_bundle_lazy(source: &str) -> Option<BundleParts> {
+    const ANCHOR: &str = "var __thaw_bundle_factories = {\n";
+    const INDEX: &str = "\nvar __thaw_bundle_factory_spans = ";
+    if !source.contains("__thaw_bundle_factory_spans")
+        || crate::esm::native_payload(source).is_some()
+    {
+        return None;
+    }
+    let anchor = source.find(ANCHOR)?;
+    let index_at = source.rfind(INDEX).filter(|at| *at > anchor)?;
+    let json_start = index_at + INDEX.len();
+    let json = source[json_start..].lines().next()?.trim_end_matches(';');
+    let spans: Vec<(String, usize, usize, bool)> = serde_json::from_str(json).ok()?;
+    let mut lazy = Vec::with_capacity(spans.len());
+    let mut async_keys = HashSet::new();
+    let mut floor = anchor;
+    for (key, lo, hi, is_async) in spans {
+        let (lo, hi) = (anchor.checked_add(lo)?, anchor.checked_add(hi)?);
+        let text = source.get(lo..hi)?;
+        let opens = text.starts_with("function") || text.starts_with("async function");
+        // the text before it is its `key: ` and the previous factory ends before it
+        if !opens || !text.ends_with('}') || lo < floor || hi > index_at {
+            return None;
+        }
+        if !source.get(..lo)?.ends_with(": ") {
+            return None;
+        }
+        floor = hi;
+        if is_async {
+            async_keys.insert(key.clone());
+        }
+        lazy.push((key, lo, hi));
+    }
+    if lazy.is_empty() {
+        return None;
+    }
+    // the same text with each factory blanked to a `0` (newlines kept): every other position is unchanged
+    let mut bytes = source.as_bytes().to_vec();
+    for (_, lo, hi) in &lazy {
+        for (i, b) in bytes[*lo..*hi].iter_mut().enumerate() {
+            *b = if i == 0 {
+                b'0'
+            } else if matches!(*b, b'\n' | b'\r') {
+                *b
+            } else {
+                b' '
+            };
+        }
+    }
+    let skeleton = String::from_utf8(bytes).ok()?;
+    let mut parts = parse_factories_of(&skeleton, source, true).ok()?;
+    // a bundle that embeds the retired-engine `node:worker_threads` gets the thaw-js form (`substitute_builtin_factory`),
+    // and cheerio's `undici` the stub (`stub_cheerio_undici`): both small, so they join the skeleton as ordinary factories
+    let worker = lazy.iter().position(|(k, _, _)| k == "node:worker_threads");
+    let undici = point_cheerio_at_undici_stub(&mut parts.require_maps);
+    if worker.is_some() || undici {
+        let mut extra = String::new();
+        if undici {
+            extra.push('\n');
+            extra.push_str(&undici_stub_text());
+        }
+        if let Some(at) = worker {
+            let (key, _, _) = lazy.remove(at);
+            async_keys.remove(&key);
+            extra.push('\n');
+            extra.push_str(&builtin_factory_stub(
+                "node:worker_threads",
+                WORKER_THREADS_THAW_JS_FORM,
+            ));
+        }
+        let mut with_stubs = parse_factories_of(
+            &format!("{skeleton}{extra}"),
+            &format!("{source}{extra}"),
+            true,
+        )
+        .ok()?;
+        point_cheerio_at_undici_stub(&mut with_stubs.require_maps);
+        if worker.is_some() {
+            with_stubs
+                .require_maps
+                .insert("node:worker_threads".into(), HashMap::new());
+        }
+        parts = with_stubs;
+    }
+    parts.lazy = lazy;
+    parts.async_keys.extend(async_keys);
+    Some(parts)
+}
+
+impl BundleParts {
+    /// Every factory key, parsed or not.
+    pub fn factory_keys(&self) -> impl Iterator<Item = &str> {
+        self.factories
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .chain(self.lazy.iter().map(|(k, _, _)| k.as_str()))
+    }
 }
 
 fn parse_bundle_raw(source: &str) -> Result<BundleParts, String> {
@@ -320,7 +439,17 @@ fn parse_bundle_raw(source: &str) -> Result<BundleParts, String> {
 }
 
 fn parse_factories(source: &str) -> Result<BundleParts, String> {
-    let module = thaw_parser::parse_javascript(source)?;
+    parse_factories_of(source, source, false)
+}
+
+/// [`parse_factories`] of `parse_text`, a text whose positions are those of `source` (the lazy skeleton of
+/// [`parse_bundle_lazy`] blanks the factories it leaves out); `source` is what the result keeps.
+fn parse_factories_of(
+    parse_text: &str,
+    source: &str,
+    skeleton: bool,
+) -> Result<BundleParts, String> {
+    let module = thaw_parser::parse_javascript(parse_text)?;
     let (mut entry, mut factories, mut require_maps) = (String::new(), Vec::new(), HashMap::new());
     let mut realm = None;
     let mut group = None;
@@ -436,7 +565,7 @@ fn parse_factories(source: &str) -> Result<BundleParts, String> {
             }
         }
     }
-    if entry.is_empty() || factories.is_empty() {
+    if entry.is_empty() || (factories.is_empty() && !skeleton) {
         return Err("not a registry bundle (no entry key / factories)".into());
     }
     let async_keys = factories
@@ -449,6 +578,7 @@ fn parse_factories(source: &str) -> Result<BundleParts, String> {
         source: source.to_string(),
         entry,
         factories,
+        lazy: Vec::new(),
         require_maps,
         realm,
         group,
