@@ -2168,6 +2168,19 @@ fn settle_promise(
 }
 
 fn destroy_promise_box(promise: *mut ThawPromise) {
+    // A rejection nobody observed must still be reported once its last reference is gone (a discarded call of an
+    // async function whose body threw): hand it to the orphan list, which keeps the reason alive.
+    let source = unsafe { &mut *promise };
+    if source.rejected && !source.handled && !source.reported_unhandled {
+        source.reported_unhandled = true;
+        let record = UnhandledRejection {
+            error: source.result.unwrap_or(std::ptr::null()),
+            text: source.rejection_text.clone(),
+            diagnostic: promise_report_bytes(source),
+            _root: source.result.filter(|result| !result.is_null()).map(|result| thaw_arena::ArenaRoot::new(result as usize)),
+        };
+        let _ = ORPHANED_REJECTIONS.try_with(|orphaned| orphaned.borrow_mut().push(record));
+    }
     ACTIVE_PROMISES.with(|active| active.borrow_mut().remove(promise));
     TIMERS.with(|timers| timers.borrow_mut().retain(|timer| timer.promise != promise));
     FD_WAITS.with(|waits| waits.borrow_mut().retain(|wait| wait.promise != promise));
