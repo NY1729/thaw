@@ -730,6 +730,22 @@ fn run_reset_hooks(tracing: bool) {
     }
 }
 
+thread_local! {
+    static OBJECT_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts every change to a native object's integrity state, descriptor flags or alias-deleted fields (this
+/// thread's side tables only: they are thread-local, so no other thread can change them). Alias wrappers compare it
+/// to decide whether their cached view of that state is still current.
+pub fn bump_object_epoch() {
+    OBJECT_EPOCH.set(OBJECT_EPOCH.get().wrapping_add(1));
+}
+
+/// The current [`bump_object_epoch`] count.
+pub fn object_epoch() -> u64 {
+    OBJECT_EPOCH.get()
+}
+
 /// Registers cleanup of Rust-only side-table metadata before release callbacks.
 /// Hooks must not call Host/user code, allocate arena payloads, or reset recursively.
 pub fn register_metadata_reset_hook(hook: fn(bool)) {
