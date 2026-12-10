@@ -607,9 +607,27 @@ impl<'a> FnLowerer<'a> {
             return std::borrow::Cow::Borrowed(stmts);
         }
         let mut block_cells = Vec::new();
-        for stmt in stmts {
+        // `let chunks = 10; let seen; const out = [];`: a cell whose initializer is a plain literal can
+        // move up together with a function that names it (nothing observable runs in between).
+        let mut pure_cells: HashMap<String, usize> = HashMap::new();
+        for (index, stmt) in stmts.iter().enumerate() {
             match stmt {
                 Stmt::Decl(Decl::Var(var)) => {
+                    if let [declarator] = var.decls.as_slice() {
+                        if let Pat::Ident(binding) = &declarator.name {
+                            let pure_init = match declarator.init.as_deref() {
+                                None => var.kind == VarDeclKind::Let,
+                                Some(Expr::Lit(_)) => true,
+                                Some(Expr::Array(array)) => array.elems.is_empty(),
+                                Some(Expr::Object(object)) => object.props.is_empty(),
+                                _ => false,
+                            };
+                            if pure_init && !var.declare && binding.type_ann.is_none() {
+                                pure_cells.insert(binding.id.sym.to_string(), index);
+                                continue;
+                            }
+                        }
+                    }
                     for declarator in &var.decls {
                         Self::collect_pattern_bindings(&declarator.name, &mut block_cells);
                     }
@@ -636,6 +654,12 @@ impl<'a> FnLowerer<'a> {
         if functions.is_empty() {
             return std::borrow::Cow::Borrowed(stmts);
         }
+        let mut pulled: Vec<usize> = functions
+            .iter()
+            .flat_map(|(_, _, names)| names.iter().filter_map(|name| pure_cells.get(name).copied()))
+            .collect();
+        pulled.sort_unstable();
+        pulled.dedup();
         // Dependencies first; a cycle keeps source order for the rest.
         let sibling_names: HashSet<String> =
             functions.iter().map(|(_, name, _)| name.clone()).collect();
@@ -656,11 +680,10 @@ impl<'a> FnLowerer<'a> {
             placed.insert(functions[candidate].1.clone());
             ordered.push(candidate);
         }
-        let hoisted: HashSet<usize> = functions.iter().map(|(index, _, _)| *index).collect();
-        let mut result: Vec<Stmt> = ordered
-            .into_iter()
-            .map(|candidate| stmts[functions[candidate].0].clone())
-            .collect();
+        let mut hoisted: HashSet<usize> = functions.iter().map(|(index, _, _)| *index).collect();
+        hoisted.extend(pulled.iter().copied());
+        let mut result: Vec<Stmt> = pulled.iter().map(|&index| stmts[index].clone()).collect();
+        result.extend(ordered.into_iter().map(|candidate| stmts[functions[candidate].0].clone()));
         result.extend(
             stmts
                 .iter()
@@ -669,6 +692,101 @@ impl<'a> FnLowerer<'a> {
                 .map(|(_, stmt)| stmt.clone()),
         );
         std::borrow::Cow::Owned(result)
+    }
+
+    /// A function declaration `hoist_function_declarations` could not move to the block start (it names block
+    /// `let`/`const` cells) but that an earlier statement already mentions: JavaScript hoists it, so move it to just
+    /// before its first user when every cell it names is declared by then (`const old = ..; old.resume = () => flow();
+    /// let n = 1; function flow() { n--; old.emit() }`: literal `let`s it names come along).
+    fn hoist_blocked_functions_before_first_use(stmts: &[Stmt]) -> std::borrow::Cow<'_, [Stmt]> {
+        use swc_ecma_visit::{Visit, VisitWith};
+        #[derive(Default)]
+        struct Names(HashSet<String>);
+        impl Visit for Names {
+            fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+                self.0.insert(ident.sym.to_string());
+            }
+            fn visit_ts_type_ann(&mut self, _: &swc_ecma_ast::TsTypeAnn) {}
+        }
+        let mentions = |stmt: &Stmt| {
+            let mut names = Names::default();
+            stmt.visit_with(&mut names);
+            names.0
+        };
+        let is_pure = |var: &VarDecl| -> bool {
+            let [declarator] = var.decls.as_slice() else { return false };
+            let Pat::Ident(binding) = &declarator.name else { return false };
+            !var.declare
+                && binding.type_ann.is_none()
+                && match declarator.init.as_deref() {
+                    None => var.kind == VarDeclKind::Let,
+                    Some(Expr::Lit(_)) => true,
+                    Some(Expr::Array(array)) => array.elems.is_empty(),
+                    Some(Expr::Object(object)) => object.props.is_empty(),
+                    _ => false,
+                }
+        };
+        let mut current: Vec<Stmt> = stmts.to_vec();
+        let mut changed = false;
+        // One function per pass; a function that names another blocked function is handled on a later pass.
+        'again: loop {
+            let all: Vec<HashSet<String>> = current.iter().map(mentions).collect();
+            let mut cells: HashMap<String, (usize, bool)> = HashMap::new();
+            for (index, stmt) in current.iter().enumerate() {
+                let mut bound = Vec::new();
+                let mut pure = false;
+                match stmt {
+                    Stmt::Decl(Decl::Var(var)) => {
+                        for declarator in &var.decls {
+                            Self::collect_pattern_bindings(&declarator.name, &mut bound);
+                        }
+                        pure = is_pure(var);
+                    }
+                    Stmt::Decl(Decl::Class(class)) => bound.push(class.ident.sym.to_string()),
+                    _ => {}
+                }
+                for name in bound {
+                    cells.insert(name, (index, pure));
+                }
+            }
+            for (p, stmt) in current.iter().enumerate() {
+                let Stmt::Decl(Decl::Fn(function)) = stmt else { continue };
+                let own = function.ident.sym.to_string();
+                let Some(user) = (0..p).find(|&i| all[i].contains(&own)) else { continue };
+                let named: Vec<(usize, bool)> = all[p]
+                    .iter()
+                    .filter(|name| **name != own)
+                    .filter_map(|name| cells.get(name).copied())
+                    .collect();
+                if named.iter().any(|&(index, pure)| index >= user && !pure) {
+                    continue;
+                }
+                // Other function declarations it names stay where they are (they are hoisted separately).
+                let mut pulled: Vec<usize> = named.iter().filter(|&&(i, _)| i >= user).map(|&(i, _)| i).collect();
+                pulled.sort_unstable();
+                pulled.dedup();
+                let mut result: Vec<Stmt> = Vec::with_capacity(current.len());
+                for (index, item) in current.iter().enumerate() {
+                    if index == user {
+                        result.extend(pulled.iter().map(|&i| current[i].clone()));
+                        result.push(stmt.clone());
+                    }
+                    if index == p || pulled.contains(&index) {
+                        continue;
+                    }
+                    result.push(item.clone());
+                }
+                current = result;
+                changed = true;
+                continue 'again;
+            }
+            break;
+        }
+        if changed {
+            std::borrow::Cow::Owned(current)
+        } else {
+            std::borrow::Cow::Borrowed(stmts)
+        }
     }
 
     /// `const req = http.request(opts, onresponse); ... function onresponse() { req.x }`: a function
@@ -718,6 +836,10 @@ impl<'a> FnLowerer<'a> {
             let [declarator] = var.decls.as_slice() else { continue };
             let (Pat::Ident(binding), Some(init)) = (&declarator.name, declarator.init.as_deref()) else { continue };
             if binding.type_ann.is_some() || matches!(init, Expr::Arrow(_) | Expr::Fn(_)) {
+                continue;
+            }
+            // A plain literal keeps its declaration (and type); `hoist_function_declarations` moves it up with the function.
+            if matches!(init, Expr::Lit(_)) || matches!(init, Expr::Array(array) if array.elems.is_empty()) {
                 continue;
             }
             let name = binding.id.sym.to_string();
@@ -814,6 +936,13 @@ impl<'a> FnLowerer<'a> {
             fn visit_binding_ident(&mut self, binding: &swc_ecma_ast::BindingIdent) {
                 self.found |= binding.id.sym == self.name.as_str();
             }
+            // `name = value` assigns the outer binding; its target is not a declaration.
+            fn visit_assign_expr(&mut self, assign: &swc_ecma_ast::AssignExpr) {
+                if !matches!(assign.left.as_simple(), Some(swc_ecma_ast::SimpleAssignTarget::Ident(_))) {
+                    assign.left.visit_with(self);
+                }
+                assign.right.visit_with(self);
+            }
         }
         impl Visit for Kinds<'_> {
             fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
@@ -846,8 +975,13 @@ impl<'a> FnLowerer<'a> {
                 continue;
             }
             let [declarator] = var.decls.as_slice() else { continue };
-            let (Pat::Ident(binding), Some(init)) = (&declarator.name, declarator.init.as_deref()) else { continue };
-            if binding.type_ann.is_some() || matches!(init, Expr::Arrow(_) | Expr::Fn(_)) {
+            let Pat::Ident(binding) = &declarator.name else { continue };
+            // `let flowing;` (no initializer) is declared up front the same way and reset by `flowing = undefined`.
+            let init = declarator.init.as_deref();
+            if binding.type_ann.is_some()
+                || matches!(init, Some(Expr::Arrow(_) | Expr::Fn(_)))
+                || (init.is_none() && var.kind != VarDeclKind::Let)
+            {
                 continue;
             }
             let name = binding.id.sym.to_string();
@@ -889,7 +1023,9 @@ impl<'a> FnLowerer<'a> {
                 Some(_) => {
                     let Stmt::Decl(Decl::Var(var)) = stmt else { unreachable!() };
                     let Pat::Ident(binding) = &var.decls[0].name else { unreachable!() };
-                    let init = var.decls[0].init.clone().expect("checked above");
+                    let init = var.decls[0].init.clone().unwrap_or_else(|| {
+                        Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), var.span)))
+                    });
                     result.push(Stmt::Expr(swc_ecma_ast::ExprStmt {
                         span: var.span,
                         expr: Box::new(Expr::Assign(swc_ecma_ast::AssignExpr {
@@ -1288,6 +1424,7 @@ impl<'a> FnLowerer<'a> {
         let hoisted_closures = Self::predeclare_captured_bindings(&hoisted_closures);
         let forward = Self::forward_declare_arrows(&hoisted_closures);
         let hoisted = Self::hoist_function_declarations(&forward);
+        let hoisted = Self::hoist_blocked_functions_before_first_use(&hoisted);
         let stmts: &[Stmt] = &hoisted;
         // Straight-line TDZ: a `let`/`const` read before its declaration statement.
         #[derive(Default)]

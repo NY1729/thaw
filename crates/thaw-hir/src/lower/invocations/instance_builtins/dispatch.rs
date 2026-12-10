@@ -631,6 +631,17 @@ impl<'a> FnLowerer<'a> {
                 return awaited;
             }
             let Callee::Expr(callee) = &call.callee else { return false };
+            // `await Promise.resolve(__thaw_dynamic_import_*)`: the namespace a builtin `import()` was rewritten to.
+            if awaited {
+                if let (Expr::Member(member), [argument]) = (callee.as_ref(), call.args.as_slice()) {
+                    if matches!(member.obj.as_ref(), Expr::Ident(object) if object.sym == *"Promise")
+                        && matches!(&member.prop, MemberProp::Ident(property) if property.sym == *"resolve")
+                        && matches!(argument.expr.as_ref(), Expr::Ident(name) if name.sym.contains("__thaw_dynamic_import_"))
+                    {
+                        return true;
+                    }
+                }
+            }
             match callee.as_ref() {
                 Expr::Ident(ident) => {
                     self.signatures

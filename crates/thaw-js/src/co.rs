@@ -66,12 +66,6 @@ fn env_value() -> Option<&'static str> {
     .as_deref()
 }
 
-/// Whether the cycle collector may run: the costack backend is supported here and `THAW_JS_CO` does not name
-/// the thread backend. The answer is fixed per process (it depends only on the environment and the target).
-pub(crate) fn stack_default() -> bool {
-    STACK_SUPPORTED && env_value() != Some("thread")
-}
-
 /// The selection rule, pure so the table test can cover every input. `thread` always wins, and so does
 /// any unknown value. `stack`, unset and empty pick the costack backend where it is supported, else the
 /// thread backend.

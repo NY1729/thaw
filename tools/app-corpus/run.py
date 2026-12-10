@@ -158,7 +158,11 @@ def run_program(prog, a, env):
     if os.path.exists(binp):
         os.remove(binp)
     c, t = locked(wrap, a.build_timeout, [a.thaw, "build", prog, "-o", binp])
-    rc, bo, be, _, bs = sh(c, proj, env, t)
+    # A program without packages is built in the directory it runs in. `import.meta.url`, `import.meta.dirname` and
+    # `__filename` are fixed at build time to the source module's path (the compiled program is that module, as when Node
+    # runs the original file from any cwd), while Node was given a copy in its own run directory: building elsewhere made
+    # the two sides use different script directories, so a program that writes next to itself (build-copy-tree) diverged.
+    rc, bo, be, _, bs = sh(c, proj if pk else tdir, env, t)
     bto = rc == 124
     res["build_s"] = round(bs, 1)
     open(os.path.join(logs, name + ".build.log"), "w").write(bo + be)

@@ -24,6 +24,15 @@ pub(crate) fn release_kept() {
     drop(kept);
 }
 
+/// Moves this thread's keep list out / back in at a coroutine hand-off (`host::park_host_tls`).
+pub(crate) fn take_kept() -> Vec<Obj> {
+    KEEP.with(|k| std::mem::take(&mut *k.borrow_mut()))
+}
+
+pub(crate) fn restore_kept(kept: Vec<Obj>) {
+    drop(KEEP.with(|k| std::mem::replace(&mut *k.borrow_mut(), kept)));
+}
+
 fn keep(o: &Obj) {
     // with the collector off nothing would ever release them
     if crate::gc::enabled() {

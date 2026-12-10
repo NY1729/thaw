@@ -5954,6 +5954,24 @@ impl<'a> FnLowerer<'a> {
             } else {
                 lowered_arguments.len() != params.len()
             };
+            // A Node builtin called with too few arguments (`fs.exists()`, `net.isIP()`) is a runtime
+            // `ERR_INVALID_ARG_TYPE` in Node, not a build error: the call throws when reached.
+            if wrong_count && lowered_arguments.len() < params.len() && crate::lower::implicit_any() {
+                if let Some(signature) = signature.as_ref().filter(|signature| {
+                    signature.is_extern
+                        && matches!(dynamic_symbol(&callee_name), Some((DynamicBackend::ThawJs, _)))
+                }) {
+                    return Ok(HirExpr::ThrowValue(
+                        Box::new(HirExpr::Lit(HirLit::Str(
+                            "\u{1}TypeError\u{1}The required argument must be of type string, Buffer, URL or function. Received undefined\u{3}ERR_INVALID_ARG_TYPE".into(),
+                        ))),
+                        Box::new(HirExpr::TypedClosure(
+                            signature.ret.clone(),
+                            Box::new(Self::unreachable_value(&signature.ret)?),
+                        )),
+                    ));
+                }
+            }
             if wrong_count {
                 return Err(format!(
                     "function `{callee_name}` expects {}{} argument(s), got {}",
