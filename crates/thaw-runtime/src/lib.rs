@@ -63,8 +63,34 @@ include!("runtime/native_values/objects.rs");
 include!("runtime/native_values/bytes.rs");
 include!("runtime/abi.rs");
 
-unsafe extern "C" {
-    fn thaw_error_console_inspect(value: *const c_char) -> *const c_char;
+/// The Node-style error inspector (thaw-std). Compiled code registers it only when the program can build or
+/// print rich errors, so a program that never does keeps the JSON/inspect machinery out of its executable.
+static ERROR_INSPECTOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `console.log` of a string: ordinary text passes through; a framed or tagged Error text goes to the registered
+/// inspector (`thaw_error_to_string` without one).
+///
+/// # Safety
+/// `value` must be null or a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_error_console_text(value: *const c_char) -> *const c_char {
+    if value.is_null() || unsafe { *value } as u8 >= 0x20 || unsafe { *value } == 0 {
+        return value;
+    }
+    let inspector = ERROR_INSPECTOR.load(std::sync::atomic::Ordering::Relaxed);
+    if inspector == 0 {
+        return unsafe { thaw_error_to_string(value) };
+    }
+    let inspect: unsafe extern "C" fn(*const c_char) -> *const c_char =
+        unsafe { std::mem::transmute(inspector) };
+    unsafe { inspect(value) }
+}
+
+/// # Safety
+/// `inspector` must be `thaw_error_console_inspect`.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_runtime_set_error_inspector(inspector: usize) {
+    ERROR_INSPECTOR.store(inspector, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// One line on stderr; unlike `eprintln!` a closed pipe (EPIPE) is ignored instead of panicking, which aborts
@@ -103,7 +129,14 @@ pub unsafe extern "C" fn thaw_runtime_report_uncaught(error: *const c_char) {
     if !error.is_null() {
         // thaw-std's inspector: the plain `Name: message` line, or Node's nested form when the
         // error carries own properties or a `cause`.
-        let rendered = unsafe { thaw_error_console_inspect(error) };
+        let inspector = ERROR_INSPECTOR.load(std::sync::atomic::Ordering::Relaxed);
+        let rendered = if inspector == 0 {
+            unsafe { thaw_error_to_string(error) }
+        } else {
+            let inspect: unsafe extern "C" fn(*const c_char) -> *const c_char =
+                unsafe { std::mem::transmute(inspector) };
+            unsafe { inspect(error) }
+        };
         let text = if rendered.is_null() {
             unsafe { CStr::from_ptr(error) }.to_string_lossy()
         } else {

@@ -313,6 +313,16 @@ impl<'ctx> HirCompiler<'ctx> {
         self.module
             .add_function("getenv", getenv_type, Some(Linkage::External));
         self.module.add_function(
+            "thaw_error_console_text",
+            i8_ptr.fn_type(&[i8_ptr.into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
+            "thaw_runtime_set_error_inspector",
+            self.context.void_type().fn_type(&[self.context.i64_type().into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_runtime_report_uncaught",
             self.context.void_type().fn_type(&[i8_ptr.into()], false),
             Some(Linkage::External),

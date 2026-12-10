@@ -744,6 +744,19 @@ impl<'ctx> HirCompiler<'ctx> {
             )
         });
         self.builder.build_call(register_fn, &[limit_slot.into()], "stack_guard_register").unwrap();
+        // The Node-style inspector (and the JSON machinery behind it) is linked only for a program that touches an
+        // error API; otherwise an uncaught error prints its plain `Name: message` line.
+        let rich_errors = self.compiled_throw
+            || self.module.get_function("thaw_error_set_prop").is_some_and(|f| f.as_global_value().as_pointer_value().get_first_use().is_some());
+        if rich_errors {
+            let inspector = self.module.get_function("thaw_error_console_inspect").unwrap()
+                .as_global_value().as_pointer_value();
+            let inspector = self.builder.build_ptr_to_int(inspector, self.context.i64_type(), "error_inspector").unwrap();
+            self.builder.build_call(
+                self.module.get_function("thaw_runtime_set_error_inspector").unwrap(),
+                &[inspector.into()], "set_error_inspector",
+            ).unwrap();
+        }
         // Native code that calls a user callback (an `http.Server` handler) learns through this slot that it threw.
         self.builder
             .build_call(
