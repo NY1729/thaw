@@ -2242,6 +2242,7 @@ pub(crate) const TYPED_PRELUDE: &str = r#"
   }
   function plainCtor(C, o) { return C === DEFAULTS[o[TAG]] || (typeof Buffer === 'function' && C === Buffer); }
   var nSlice = TP.slice, nSub = TP.subarray;
+  globalThis.__thaw_ta_nsub = nSub;
   def(TP, 'slice', function (start, end) {
     if (!isTA(this)) throw new TypeError('this is not a typed array.');
     if (gone(this)) throw new TypeError('Cannot perform %TypedArray%.prototype.slice on a detached ArrayBuffer');
