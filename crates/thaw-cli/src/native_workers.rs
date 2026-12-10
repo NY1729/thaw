@@ -996,6 +996,11 @@ fn is_this_file(expr: &Expr) -> bool {
                 && matches!(call.args.as_slice(), [argument] if argument.spread.is_none() && is_import_meta(&argument.expr, "url"))
         }
         Expr::Ident(name) => name.sym == *"__filename",
+        // `new URL(import.meta.url)`: the same file as a URL object.
+        Expr::New(construction) => {
+            matches!(construction.callee.as_ref(), Expr::Ident(name) if name.sym == *"URL")
+                && matches!(construction.args.as_deref(), Some([argument]) if argument.spread.is_none() && is_import_meta(&argument.expr, "url"))
+        }
         other => is_import_meta(other, "filename"),
     }
 }

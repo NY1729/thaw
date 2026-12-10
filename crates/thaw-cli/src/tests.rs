@@ -2413,6 +2413,7 @@ include!("tests/jit_exports.rs");
 include!("tests/jit_analysis.rs");
 include!("tests/external_classes.rs");
 include!("tests/dynamic_value_lowering.rs");
+include!("tests/app_corpus_family_fixes.rs");
 include!("tests/overload_inference.rs");
 include!("tests/http_server_options_dynamic.rs");
 include!("tests/http_connection_event.rs");
