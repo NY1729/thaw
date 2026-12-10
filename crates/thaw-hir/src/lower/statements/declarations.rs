@@ -477,7 +477,37 @@ impl<'a> FnLowerer<'a> {
         Ok(statements)
     }
 
+    /// A self-referencing declaration whose pre-bound (predicted) type turned out wrong is lowered once more with the
+    /// type its initializer really has (`const req = http.request(.., () => req.x).on(..)`).
     fn lower_var_decl_inner(&mut self, var_decl: &VarDecl) -> Result<Vec<HirStmt>, String> {
+        let self_referencing = var_decl.decls.iter().any(|decl| match (&decl.name, decl.init.as_deref()) {
+            (Pat::Ident(binding), Some(init)) => {
+                binding.type_ann.is_none()
+                    && (Self::initializer_callback_references(init, binding.id.sym.as_ref())
+                        || Self::initializer_nested_closure_references(init, binding.id.sym.as_ref()))
+            }
+            _ => false,
+        });
+        if !self_referencing {
+            return self.lower_var_decl_once(var_decl);
+        }
+        let saved = (self.scope.clone(), self.bindings.clone());
+        match self.lower_var_decl_once(var_decl) {
+            Err(error) if error.contains("before its type is known") && !self.recursive_type_hints.is_empty() => {
+                self.scope = saved.0;
+                self.bindings = saved.1;
+                let retried = self.lower_var_decl_once(var_decl);
+                self.recursive_type_hints.clear();
+                retried
+            }
+            other => {
+                self.recursive_type_hints.clear();
+                other
+            }
+        }
+    }
+
+    fn lower_var_decl_once(&mut self, var_decl: &VarDecl) -> Result<Vec<HirStmt>, String> {
         let mut statements = Vec::new();
         for decl in &var_decl.decls {
             if let Pat::Ident(binding) = &decl.name {
@@ -1014,6 +1044,7 @@ impl<'a> FnLowerer<'a> {
                     });
                     // The pre-bound type must be the storage type the value ends up with.
                     let predicted = predicted.map(|ty| storage_type(binding.id.span, ty));
+                    let predicted = self.recursive_type_hints.get(&name).cloned().or(predicted);
                     match annotated.clone() {
                         Some(declared) => Some(match &predicted {
                             Some(value) => Self::live_handle_storage(declared, value),
@@ -1412,6 +1443,7 @@ impl<'a> FnLowerer<'a> {
                 };
                 if let Some(pre_bound) = &recursive_binding_type {
                     if !pre_bound.same_modulo_recursive(&storage_type) {
+                        self.recursive_type_hints.insert(name.clone(), storage_type.clone());
                         return Err(format!(
                             "`{name}` is used inside its own initializer before its type is known: the callback was typed {pre_bound:?} but the value is {storage_type:?}"
                         ));
