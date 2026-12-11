@@ -472,7 +472,7 @@ fn flush_pending(
         };
         // an earlier record at this base that is larger (see `same_base_winner`) stays
         match allocations.get(&record.base) {
-            Some(known) if known.generation == generation && known.size > fresh.size => {}
+            Some(known) if known.size > fresh.size => {}
             _ => {
                 allocations.insert(record.base, fresh);
             }
@@ -497,11 +497,26 @@ fn nearest_allocation(
         .next_back()
         .map(|(&base, &record)| (base, record));
     match (from_pending, from_table) {
-        (Some(new), Some((base, _))) if new.base >= base => {
-            Some((new.base, new.into_record(generation)))
+        (Some(new), Some((base, known))) if new.base >= base => {
+            Some(newer_or_larger(new, base, known, generation))
         }
         (Some(new), None) => Some((new.base, new.into_record(generation))),
         (_, table) => table,
+    }
+}
+
+/// A pending record against the table record at (or below) the same base: the newer wins, except that a one-byte
+/// repeat of a larger survivor's base never replaces it.
+fn newer_or_larger(
+    new: PendingAllocation,
+    table_base: usize,
+    known: AllocRecord,
+    generation: usize,
+) -> (usize, AllocRecord) {
+    if new.base == table_base && known.size > new.size {
+        (table_base, known)
+    } else {
+        (new.base, new.into_record(generation))
     }
 }
 
@@ -547,8 +562,8 @@ fn locate_allocation(pointer: usize) -> Option<(usize, AllocRecord)> {
                 .next_back()
                 .map(|(&base, &record)| (base, record));
             let (base, record) = match (from_pending, from_table) {
-                (Some(new), Some((base, _))) if new.base >= base => {
-                    (new.base, new.into_record(generation))
+                (Some(new), Some((base, known))) if new.base >= base => {
+                    newer_or_larger(new, base, known, generation)
                 }
                 (Some(new), None) => (new.base, new.into_record(generation)),
                 (_, Some(table)) => table,
@@ -1310,7 +1325,12 @@ fn reset_inner() {
                 let take_table = match (table.peek(), fresh_records.peek()) {
                     (Some(old), Some(new)) => {
                         if old.0 == new.0 {
-                            table.next();
+                            // a survivor repeated by a one-byte fresh record stays the survivor record
+                            if old.1.size > new.1.size {
+                                fresh_records.next();
+                            } else {
+                                table.next();
+                            }
                             continue;
                         }
                         old.0 < new.0
@@ -1973,6 +1993,35 @@ mod zero_size_record_tests {
             assert_eq!(unsafe { (child as *const usize).read() }, 0xC41D);
             // the same through the non-reset lookup used to attach wrappers to an owner
             assert!(contains_allocation(parent));
+            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The same repeat of a base, but the object is a survivor of an earlier reset (so it is in the table, not the
+    /// pending log) when the zero-size allocation is made.
+    #[test]
+    fn a_zero_size_allocation_does_not_hide_a_survivor_of_an_earlier_reset() {
+        std::thread::spawn(|| {
+            thaw_arena_enable_tracing();
+            let slot: &'static mut usize = Box::leak(Box::new(0usize));
+            let slot_address = slot as *mut usize;
+            unsafe { thaw_arena_register_root(slot_address) };
+            let child = thaw_arena_alloc(16, 8) as usize;
+            unsafe { (child as *mut usize).write(0xC41D) };
+            let parent = thaw_arena_alloc(16, 8) as usize;
+            unsafe { (parent as *mut usize).write(child) };
+            unsafe { slot_address.write(parent) };
+            thaw_arena_reset();
+            // the next allocation is below the survivors only if the chunk continues; whatever it is, a
+            // zero-size allocation at the parent's base must not shrink its record
+            let again = thaw_arena_alloc(0, 8) as usize;
+            if again == parent {
+                thaw_arena_reset();
+                assert!(!was_reclaimed(child), "child lost after a zero-size repeat of a survivor's base");
+                assert_eq!(unsafe { (child as *const usize).read() }, 0xC41D);
+            }
             assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
         })
         .join()
