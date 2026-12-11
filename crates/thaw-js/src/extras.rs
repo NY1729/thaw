@@ -1766,7 +1766,7 @@ pub(crate) const EXTRAS_LATE: &str = r#"
       for (;;) {
         var r, v;
         try { r = inRec.step(); if (r.done) break; v = r.value; } catch (e) { closeAll(recs, true, e); }
-        try { recs.push(flatten(v)); } catch (e) { closeAll(recs.concat([inRec]), true, e); }
+        try { recs.push(flatten(v)); } catch (e) { closeAll([inRec].concat(recs), true, e); }
       }
     } else {
       var all = Reflect.ownKeys(iterables);

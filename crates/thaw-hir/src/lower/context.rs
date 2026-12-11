@@ -86,6 +86,9 @@ struct FnLowerer<'a> {
     live_owner_constructor_token: bool,
     /// Set while lowering `x.on/once/emit/...(...)`: a `symbol` event name coerces to its unique string key.
     symbol_event_names: bool,
+    /// Set while lowering a call whose callbacks may be registered with a thaw-js emitter (`x.on(...)`, or a thaw-js typed
+    /// extern): an `async` listener keeps its Promise-returning closure, which the graph route tracks to completion.
+    keep_async_callbacks: bool,
     /// Class layouts whose method results are being projected live right now; a method
     /// handing back its own (or an enclosing) class is not projected again.
     projecting_class_methods: Vec<HirType>,
