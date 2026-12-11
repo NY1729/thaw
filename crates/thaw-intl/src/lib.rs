@@ -157,11 +157,64 @@ fn integer_option(options: &Options, key: &str) -> Option<i16> {
 }
 
 fn format_number(value: f64, locale: &str, options: &Options) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value < 0.0 { "-∞" } else { "∞" }.to_string();
+    if !value.is_finite() {
+        // The symbol takes the place of the digits of a formatted stand-in, so the style, the currency, the
+        // sign display and the locale's patterns apply to it as they do in ECMA-402. NaN carries no sign
+        // except under `always`.
+        let mut probe = options.clone();
+        for key in [
+            "minimumSignificantDigits",
+            "maximumSignificantDigits",
+            "minimumIntegerDigits",
+        ] {
+            probe.remove(key);
+        }
+        probe.insert("minimumFractionDigits".into(), "0".into());
+        probe.insert("maximumFractionDigits".into(), "0".into());
+        if value.is_nan() && probe.get("signDisplay").map(String::as_str) != Some("always") {
+            probe.insert("signDisplay".into(), "never".into());
+        }
+        let text = format_number(
+            if value == f64::NEG_INFINITY {
+                -2.0
+            } else {
+                2.0
+            },
+            locale,
+            &probe,
+        );
+        let symbol = if value.is_nan() { "NaN" } else { "∞" };
+        let start = text.find(|c: char| c.is_numeric()).unwrap_or(0);
+        let end = text[start..]
+            .find(|c: char| !c.is_numeric())
+            .map_or(text.len(), |at| start + at);
+        // a currency formatter pads to the currency's own fraction digits whatever the options say: drop them
+        let mut end = end;
+        let rest: Vec<char> = text[end..].chars().take(2).collect();
+        if rest.len() == 2
+            && !rest[0].is_whitespace()
+            && !rest[0].is_alphanumeric()
+            && rest[1].is_numeric()
+        {
+            end += rest[0].len_utf8();
+            end += text[end..]
+                .find(|c: char| !c.is_numeric())
+                .unwrap_or(text.len() - end);
+        }
+        let (mut before, mut after) = (&text[..start], &text[end..]);
+        // ICU's currency spacing puts a no-break space between a lettered currency (`USD`) and a digit only;
+        // beside `NaN` or `∞` it is not inserted. A space that is part of the locale's own pattern stays.
+        if options.get("style").map(String::as_str) == Some("currency") {
+            let mut narrow = probe.clone();
+            narrow.insert("currency".into(), "USD".into());
+            narrow.insert("currencyDisplay".into(), "narrowSymbol".into());
+            let pattern_has_space = format_number(2.0, locale, &narrow).contains('\u{a0}');
+            if !pattern_has_space {
+                before = before.strip_suffix('\u{a0}').unwrap_or(before);
+                after = after.strip_prefix('\u{a0}').unwrap_or(after);
+            }
+        }
+        return format!("{before}{symbol}{after}");
     }
     let style = options.get("style").map_or("decimal", String::as_str);
     let currency = options
@@ -257,9 +310,7 @@ fn number_parts(value: f64, locale: &str, options: &Options) -> String {
     let text = format_number(value, locale, options);
     let style = options.get("style").map_or("decimal", String::as_str);
     let mut parts: Vec<(&'static str, String)> = Vec::new();
-    if value.is_nan() {
-        parts.push(("nan", text));
-    } else {
+    {
         let mut probe = options.clone();
         probe.insert("style".into(), "decimal".into());
         probe.insert("useGrouping".into(), "true".into());
@@ -295,6 +346,12 @@ fn number_parts(value: f64, locale: &str, options: &Options) -> String {
                     i += 1;
                 }
                 parts.push((if seen_decimal { "fraction" } else { "integer" }, run));
+                continue;
+            }
+            if chars[i..].starts_with(&['N', 'a', 'N']) {
+                flush(&mut pending, &mut parts);
+                parts.push(("nan", "NaN".to_string()));
+                i += 3;
                 continue;
             }
             let between_digits = i > 0
