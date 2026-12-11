@@ -1661,7 +1661,7 @@ unsafe extern "C" fn request_body_bytes(environment: *const c_void) -> *mut u8 {
 /// byte array so an arbitrary byte sequence goes out verbatim.
 unsafe extern "C" fn response_write_bytes(environment: *const c_void, chunk: *const u8) -> bool {
     let context = request_context(environment);
-    if context.state.ended || context.abandoned {
+    if context.state.ended || context.abandoned || reject_bodyless_write(context) {
         return false;
     }
     let bytes = native_bytes_to_vec(chunk);
@@ -2479,6 +2479,13 @@ unsafe extern "C" fn response_set_header(
         crate::coded_error::invalid_header_value(&name, "undefined");
         return response_record(environment);
     }
+    if values
+        .iter()
+        .any(|value| crate::coded_error::has_invalid_header_char(value))
+    {
+        crate::coded_error::invalid_header_content(&name);
+        return response_record(environment);
+    }
     if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
         crate::coded_error::headers_sent("set");
         return response_record(environment);
@@ -2564,6 +2571,7 @@ unsafe extern "C" fn response_remove_header(
 ) -> bool {
     let context = request_context(environment);
     if context.response.headers_sent != 0 || context.headers_sent || context.state.ended {
+        crate::coded_error::headers_sent("remove");
         return false;
     }
     let name = string_from_ptr(name);
@@ -2607,6 +2615,54 @@ unsafe fn write_head_checked(
         );
         return false;
     }
+    // Node validates the whole head before it commits any of it: a bad status message, header or trailer leaves
+    // the response as it was, so the handler can fix it and carry on.
+    let shown_message = if !message.is_null() && *message != 0 {
+        Some(string_from_ptr(message))
+    } else if !context.response.status_message.is_null() {
+        Some(
+            std::ffi::CStr::from_ptr(context.response.status_message)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else {
+        None
+    };
+    if shown_message
+        .as_deref()
+        .is_some_and(crate::coded_error::has_invalid_header_char)
+    {
+        crate::coded_error::invalid_status_message();
+        return false;
+    }
+    let entries = crate::http_glue::header_entries_of(headers);
+    for (name, values) in &entries {
+        if !crate::coded_error::is_http_token(name) {
+            crate::coded_error::invalid_http_token("Header name", name);
+            return false;
+        }
+        if values
+            .iter()
+            .any(|value| crate::coded_error::has_invalid_header_char(value))
+        {
+            crate::coded_error::invalid_header_content(name);
+            return false;
+        }
+    }
+    let has_header = |wanted: &str| {
+        entries
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            || context
+                .state
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(wanted))
+    };
+    if has_header("trailer") && has_header("content-length") && !has_header("transfer-encoding") {
+        crate::coded_error::trailer_invalid();
+        return false;
+    }
     context.response.status_code = status;
     if !message.is_null() && *message != 0 {
         context._status_message = std::ffi::CStr::from_ptr(message).to_owned();
@@ -2617,7 +2673,7 @@ unsafe fn write_head_checked(
         context._status_message = CString::new("unknown").unwrap_or_default();
         context.response.status_message = context._status_message.as_ptr();
     }
-    for (name, values) in crate::http_glue::header_entries_of(headers) {
+    for (name, values) in entries {
         set_response_header(context, name, values);
     }
     context.response.headers_sent = 1;
@@ -2692,12 +2748,28 @@ unsafe extern "C" fn response_write_early_hints(
     hints: *const Value,
 ) -> bool {
     let context = request_context(environment);
+    // Node: `validateObject(hints)`, then every `link` must be `</url>; param...` (a string or an array of them).
+    if let Some(received) = crate::http_glue::non_object_received(hints) {
+        crate::coded_error::invalid_arg_type("hints", "of type object", &received);
+        return false;
+    }
     let entries = crate::http_glue::header_entries_of(hints);
     let link: Vec<String> = entries
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
         .flat_map(|(_, values)| values.clone())
         .collect();
+    if let Some(bad) = link
+        .iter()
+        .find(|value| !crate::coded_error::is_link_header_value(value))
+    {
+        crate::coded_error::invalid_arg_value(
+            "hints",
+            "must be an array or string of format \"</styles.css>; rel=preload; as=style\"",
+            &format!("'{bad}'"),
+        );
+        return false;
+    }
     if link.is_empty() {
         return true;
     }
@@ -2744,7 +2816,7 @@ unsafe extern "C" fn response_flush_headers(environment: *const c_void) -> bool 
 unsafe extern "C" fn response_write(environment: *const c_void, chunk: *const c_char) -> bool {
     let context = request_context(environment);
     // Node: a write after `end()` is `ERR_STREAM_WRITE_AFTER_END`; the connection may already serve another request.
-    if context.state.ended || context.abandoned {
+    if context.state.ended || context.abandoned || reject_bodyless_write(context) {
         return false;
     }
     let bytes = string_from_ptr(chunk).into_bytes();
@@ -2899,6 +2971,24 @@ fn strict_length_violation(context: &mut RequestContext, chunk_len: u64, ending:
     }
     context.bytes_written = total;
     false
+}
+
+/// `createServer({ rejectNonStandardBodyWrites: true })`: writing a body to a HEAD/204/304/1xx response throws
+/// `ERR_HTTP_BODY_NOT_ALLOWED` instead of being ignored. Returns whether it raised.
+fn reject_bodyless_write(context: &RequestContext) -> bool {
+    if context.connection.is_null() || !context_is_bodyless(context) {
+        return false;
+    }
+    let server = unsafe { (*context.connection).server } as usize;
+    if server == 0 || !server_flag_option(server, "rejectNonStandardBodyWrites") {
+        return false;
+    }
+    crate::coded_error::throw_coded_error(
+        "Error",
+        "ERR_HTTP_BODY_NOT_ALLOWED",
+        "Adding content for this request method or response status is not allowed.",
+    );
+    true
 }
 
 fn context_is_bodyless(context: &RequestContext) -> bool {

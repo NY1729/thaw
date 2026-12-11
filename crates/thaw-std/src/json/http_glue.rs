@@ -113,6 +113,29 @@ pub(crate) unsafe fn header_is_number(value: *const Value) -> bool {
     matches!(unsafe { value.as_ref() }, Some(Value::Number(_)))
 }
 
+/// Node's `validateObject` for a Json argument: `None` for an object, otherwise the `Received ...` text of the
+/// value (`type string ('x')`, `undefined`, `an instance of Array`, ...).
+///
+/// # Safety
+/// `value` must be null or a live Json value.
+pub(crate) unsafe fn non_object_received(value: *const Value) -> Option<String> {
+    let Some(value) = (unsafe { value.as_ref() }) else {
+        return Some("undefined".into());
+    };
+    if super::is_json_undefined(value) {
+        return Some("undefined".into());
+    }
+    match value {
+        Value::Object(_) | Value::Host(_) => None,
+        Value::Null => Some("null".into()),
+        Value::Array(_) => Some("an instance of Array".into()),
+        Value::String(text) => Some(format!("type string ('{text}')")),
+        Value::Number(number) => Some(format!("type number ({number})")),
+        Value::Bool(flag) => Some(format!("type boolean ({flag})")),
+        _ => Some("an instance of Object".into()),
+    }
+}
+
 /// One header value (scalar) or several (an array, or an engine-side array-like).
 fn header_texts(value: &Value) -> Vec<String> {
     match value {

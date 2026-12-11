@@ -561,6 +561,7 @@ thaw_object_has_class_identity
 thaw_object_has_full_layout
 thaw_object_hide_marker
 thaw_object_marker_hidden
+thaw_object_meta_register
 thaw_object_order_begin
 thaw_object_order_rank
 thaw_object_order_seed
@@ -670,6 +671,7 @@ thaw_runtime_fd_watcher_set_ref
 thaw_runtime_microtask_checkpoint
 thaw_runtime_park_ready
 thaw_runtime_poll_one
+thaw_runtime_register_exception_native_text_slot
 thaw_runtime_register_exception_slot
 thaw_runtime_report_uncaught
 thaw_runtime_report_unhandled
