@@ -209,13 +209,15 @@ fn format_number(value: f64, locale: &str, options: &Options) -> String {
         decimal.pad_end(-min_frac_resolved);
     }
     decimal.pad_start(integer_option(options, "minimumIntegerDigits").unwrap_or(1));
-    let mut digits = decimal.to_string();
-    if options
-        .get("signDisplay")
-        .is_some_and(|display| display == "never")
-    {
-        digits = digits.trim_start_matches('-').to_string();
-    }
+    let sign_display = match options.get("signDisplay").map(String::as_str) {
+        Some("never") => fixed_decimal::SignDisplay::Never,
+        Some("always") => fixed_decimal::SignDisplay::Always,
+        Some("exceptZero") => fixed_decimal::SignDisplay::ExceptZero,
+        Some("negative") => fixed_decimal::SignDisplay::Negative,
+        _ => fixed_decimal::SignDisplay::Auto,
+    };
+    decimal.apply_sign_display(sign_display);
+    let digits = decimal.to_string();
     let grouping = !matches!(
         options.get("useGrouping").map(String::as_str),
         Some("false")

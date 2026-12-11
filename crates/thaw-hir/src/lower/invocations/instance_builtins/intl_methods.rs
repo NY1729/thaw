@@ -14,7 +14,7 @@ const INTL_DATE_OPTIONS: &[&str] = &[
 
 fn intl_literal_values(key: &str) -> Option<&'static [&'static str]> {
     match key {
-        "signDisplay" => Some(&["auto", "never"]),
+        "signDisplay" => Some(&["auto", "never", "always", "exceptZero", "negative"]),
         "style" => Some(&["decimal", "percent", "currency"]),
         "timeZoneName" => Some(&["short", "long", "shortOffset", "longOffset"]),
         _ => None,
