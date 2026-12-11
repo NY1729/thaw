@@ -853,6 +853,11 @@ pub fn bump_object_epoch() {
     OBJECT_EPOCH.set(OBJECT_EPOCH.get().wrapping_add(1));
 }
 
+/// Resets completed on this thread. A value derived from arena-owned memory is stale once this changes.
+pub fn reset_count() -> u64 {
+    stats::RESETS.with(Cell::get)
+}
+
 /// The current [`bump_object_epoch`] count.
 pub fn object_epoch() -> u64 {
     OBJECT_EPOCH.get()

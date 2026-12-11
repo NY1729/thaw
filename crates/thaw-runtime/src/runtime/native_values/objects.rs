@@ -172,6 +172,7 @@ pub unsafe extern "C" fn thaw_object_delete_field(object: *const u8, key: *const
         return false;
     }
     thaw_arena::register_metadata_reset_hook(prune_object_states);
+    mark_meta_used();
     ANY_FIELD_DELETED.set(true);
     thaw_arena::bump_object_epoch();
     OBJECT_CLASS_IDENTITIES.with(|stored| {
@@ -336,6 +337,36 @@ fn intern(text: &str) -> std::rc::Rc<str> {
     })
 }
 
+/// Non-zero once any thread has recorded an accessor, descriptor flag, integrity state or deleted field. Generated
+/// code owns a one-byte slot (initially 1, i.e. "check") registered through `thaw_object_meta_register`, reads it
+/// (acquire) and skips the per-field `thaw_object_accessor` / `thaw_object_property_flags` calls while it is 0. The
+/// state is monotonic and process-wide, so it is a superset of every thread's tables; the writer sets it (seq_cst)
+/// before the first entry exists, so an object handed to another thread after that never sees a stale 0. A program
+/// that never registers a slot keeps 1 and simply makes every call.
+static META_USED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static META_SLOT: std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicU8> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// # Safety
+/// `slot` must point to a one-byte slot that lives for the whole process.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_object_meta_register(slot: *mut u8) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let slot = slot.cast::<std::sync::atomic::AtomicU8>();
+    META_SLOT.store(slot, SeqCst);
+    // a concurrent `mark_meta_used` either sees the slot above or is seen by this load
+    (*slot).store(META_USED.load(SeqCst), SeqCst);
+}
+
+fn mark_meta_used() {
+    use std::sync::atomic::Ordering::SeqCst;
+    META_USED.store(1, SeqCst);
+    let slot = META_SLOT.load(SeqCst);
+    if !slot.is_null() {
+        unsafe { (*slot).store(1, SeqCst) };
+    }
+}
+
 const NON_EXTENSIBLE: u8 = 1;
 const SEALED: u8 = 2;
 const FROZEN: u8 = 4;
@@ -436,6 +467,7 @@ pub unsafe extern "C" fn thaw_object_set_property_flags(
         return true;
     }
     thaw_arena::register_metadata_reset_hook(prune_object_states);
+    mark_meta_used();
     thaw_arena::bump_object_epoch();
     OBJECT_PROPERTY_FLAGS.with(|stored| {
         stored.borrow_mut().entry(object as usize).or_default()
@@ -773,6 +805,7 @@ pub extern "C" fn thaw_object_set_state(object: *const u8, operation: u8) -> boo
         _ => return false,
     };
     thaw_arena::register_metadata_reset_hook(prune_object_states);
+    mark_meta_used();
     thaw_arena::bump_object_epoch();
     OBJECT_STATES.with(|states| {
         *states.borrow_mut().entry(object as usize).or_default() |= flags;
@@ -801,6 +834,7 @@ pub extern "C" fn thaw_object_copy_state(source: *const u8, target: *const u8) -
         return false;
     };
     thaw_arena::register_metadata_reset_hook(prune_object_states);
+    mark_meta_used();
     thaw_arena::bump_object_epoch();
     OBJECT_STATES.with(|states| {
         *states.borrow_mut().entry(target as usize).or_default() |= flags;
@@ -849,6 +883,7 @@ pub unsafe extern "C" fn thaw_object_set_accessor(
         return false;
     };
     thaw_arena::register_metadata_reset_hook(prune_object_states);
+    mark_meta_used();
     OBJECT_ACCESSORS.with(|accessors| {
         let mut accessors = accessors.borrow_mut();
         let slot = &mut accessors
@@ -1226,6 +1261,30 @@ fn prune_object_states(tracing: bool) {
 #[cfg(test)]
 mod object_state_tests {
     use super::*;
+
+    /// A state recorded on a worker thread must reach the registered slot before the object can be handed anywhere.
+    #[test]
+    fn meta_slot_is_set_by_a_worker_thread_before_its_entry_exists() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let slot: &'static AtomicU8 = Box::leak(Box::new(AtomicU8::new(1)));
+        unsafe { thaw_object_meta_register(slot as *const AtomicU8 as *mut u8) };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let object = Box::leak(Box::new([0u64; 2])).as_ptr() as usize;
+            assert!(thaw_object_set_state(object as *const u8, 1));
+            // the registered slot is already visible to this (and any later-synchronised) thread
+            sender.send(object).unwrap();
+            slot.load(Ordering::Acquire)
+        });
+        let _object = receiver.recv().unwrap();
+        assert_eq!(slot.load(Ordering::Acquire), 1);
+        assert_eq!(worker.join().unwrap(), 1);
+        // re-registering copies the process-wide state, which is already 1
+        let late: &'static AtomicU8 = Box::leak(Box::new(AtomicU8::new(0)));
+        unsafe { thaw_object_meta_register(late as *const AtomicU8 as *mut u8) };
+        assert_eq!(late.load(Ordering::Acquire), 1);
+        META_SLOT.store(std::ptr::null_mut(), Ordering::SeqCst);
+    }
 
     fn bumps(action: impl FnOnce()) -> bool {
         let before = thaw_arena::object_epoch();

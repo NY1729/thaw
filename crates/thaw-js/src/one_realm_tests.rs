@@ -172,13 +172,13 @@ fn unloading_members_in_any_order_leaves_a_working_program() {
                 )
             })
             .collect();
-        // an isolated package (`node:*` builtins keep their own realm) beside the shared one
+        // a builtin registration joins the shared realm too
         let isolated = register(
             "node:iso",
             &package("exports.me = function () { return 'iso'; };", ""),
         );
         assert!(handles.iter().all(|h| *h == handles[0]), "one shared realm");
-        assert_ne!(isolated, handles[0]);
+        assert_eq!(isolated, handles[0]);
         for n in names {
             assert_eq!(text(&call(n, "me", &[])), n);
         }
@@ -186,8 +186,6 @@ fn unloading_members_in_any_order_leaves_a_working_program() {
         for &i in &order {
             if i == 0 {
                 thaw_tjs_unload(handles[0] as i64);
-            } else if i == 1 {
-                thaw_tjs_unload(isolated as i64);
             }
         }
         let again = register(
@@ -252,4 +250,99 @@ fn the_default_stays_one_realm_per_package() {
     let a = register("a1", &package("exports.n = 1;", ""));
     let b = register("b1", &package("exports.n = 2;", ""));
     assert_ne!(a, b);
+}
+
+#[test]
+fn the_shared_realm_does_not_mirror_its_global_writes() {
+    mode(true);
+    register("one", &package("exports.v = 1;", "exports.u = 1;"));
+    let (h, _) = resolve_export("one", "").unwrap();
+    assert!(!with_package(h, |p| Ok(p.interp.share_globals)).unwrap());
+    mode(false);
+    register("solo", &package("exports.v = 1;", "exports.u = 1;"));
+    let (h, _) = resolve_export("solo", "").unwrap();
+    assert!(with_package(h, |p| Ok(p.interp.share_globals)).unwrap());
+}
+
+/// A package whose bundle carries its own copy of the builtin `node:counter` (a counter that starts at 0).
+fn with_builtin(entry: &str) -> String {
+    format!(
+        r#"module.exports = (function(require){{
+var __thaw_bundle_factories = {{
+"p/index.js": function(module, exports, require) {{ const c = require('node:counter'); {entry} }},
+"node:counter": function(module, exports) {{ exports.n = 0; exports.bump = function () {{ return ++exports.n; }}; }}
+}};
+var __thaw_bundle_require_maps = {{ "p/index.js": {{}}, "node:counter": {{}} }};
+var __thaw_bundle_entry_key = "p/index.js";
+}})(globalThis.require);"#
+    )
+}
+
+const BUMP: &str = "exports.bump = c.bump;";
+
+#[test]
+fn a_builtin_is_one_instance_across_the_packages_of_the_shared_realm() {
+    mode(true);
+    register("one", &with_builtin(BUMP));
+    register("two", &with_builtin(BUMP));
+    assert_eq!(num(&call("one", "bump", &[])), 1.0);
+    assert_eq!(num(&call("two", "bump", &[])), 2.0);
+    assert_eq!(num(&call("one", "bump", &[])), 3.0);
+}
+
+#[test]
+fn builtins_stay_per_package_with_one_realm_each() {
+    mode(false);
+    register("one", &with_builtin(BUMP));
+    register("two", &with_builtin(BUMP));
+    assert_eq!(num(&call("one", "bump", &[])), 1.0);
+    assert_eq!(num(&call("two", "bump", &[])), 1.0);
+}
+
+#[test]
+fn unloading_the_shared_realm_drops_its_builtin_instances() {
+    mode(true);
+    let h = register("one", &with_builtin(BUMP));
+    register("two", &with_builtin(BUMP));
+    assert_eq!(num(&call("two", "bump", &[])), 1.0);
+    thaw_tjs_unload(h as i64);
+    // the next member starts a new realm with a fresh builtin
+    register("three", &with_builtin(BUMP));
+    assert_eq!(num(&call("three", "bump", &[])), 1.0);
+}
+
+#[test]
+fn a_worker_beside_shared_builtins_runs_and_leaves_them_alone() {
+    mode(true);
+    register("one", &with_builtin(BUMP));
+    assert_eq!(num(&call("one", "bump", &[])), 1.0);
+    let spawner = r#"module.exports = (function(require){ var __thaw_bundle_factories = {"a/index.js": function(module, exports, require, _u, __filename, __dirname) {
+  const c = require('node:counter');
+  if (typeof __thaw_worker_side_exports !== 'undefined') {
+    __thaw_worker_side_exports.parentPort.postMessage(c.bump());
+  } else {
+    const w = new globalThis.__thaw_worker_threads_exports.Worker(__filename, { eval: false });
+    w.on('message', (v) => { globalThis.got = 'worker saw ' + v; });
+    w.on('error', (e) => { globalThis.got = 'error ' + e.message; });
+  }
+}, "node:counter": function(module, exports) { exports.n = 0; exports.bump = function () { return ++exports.n; }; }};
+var __thaw_bundle_require_maps = {"a/index.js": {}, "node:counter": {}}; var __thaw_bundle_entry_key = "a/index.js"; })(globalThis.require);"#;
+    let handle = register("spawner", spawner);
+    let got = with_package(handle, |p| {
+        let it = p.interp();
+        it.run_event_loop().expect("event loop runs");
+        let v = it.run("String(globalThis.got)").expect("read result");
+        Ok(it.to_str(&v).to_string())
+    })
+    .unwrap();
+    assert_eq!(got, "worker saw 1");
+    // the main side's shared counter was not touched by the worker
+    assert_eq!(num(&call("one", "bump", &[])), 2.0);
+}
+
+fn num(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => *n,
+        _ => f64::NAN,
+    }
 }
