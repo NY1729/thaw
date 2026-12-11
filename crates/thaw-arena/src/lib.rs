@@ -2212,6 +2212,35 @@ mod zero_size_record_tests {
         .unwrap();
     }
 
+    /// The same repeat of a base, but the object is a survivor of an earlier reset (so it is in the table, not the
+    /// pending log) when the zero-size allocation is made.
+    #[test]
+    fn a_zero_size_allocation_does_not_hide_a_survivor_of_an_earlier_reset() {
+        std::thread::spawn(|| {
+            thaw_arena_enable_tracing();
+            let slot: &'static mut usize = Box::leak(Box::new(0usize));
+            let slot_address = slot as *mut usize;
+            unsafe { thaw_arena_register_root(slot_address) };
+            let child = thaw_arena_alloc(16, 8) as usize;
+            unsafe { (child as *mut usize).write(0xC41D) };
+            let parent = thaw_arena_alloc(16, 8) as usize;
+            unsafe { (parent as *mut usize).write(child) };
+            unsafe { slot_address.write(parent) };
+            thaw_arena_reset();
+            // the next allocation is below the survivors only if the chunk continues; whatever it is, a
+            // zero-size allocation at the parent's base must not shrink its record
+            let again = thaw_arena_alloc(0, 8) as usize;
+            if again == parent {
+                thaw_arena_reset();
+                assert!(!was_reclaimed(child), "child lost after a zero-size repeat of a survivor's base");
+                assert_eq!(unsafe { (child as *const usize).read() }, 0xC41D);
+            }
+            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+        })
+        .join()
+        .unwrap();
+    }
+
     /// More than `PENDING_SCAN_LIMIT` pending records fold into the table before a lookup: the larger record must
     /// survive that path too.
     #[test]
