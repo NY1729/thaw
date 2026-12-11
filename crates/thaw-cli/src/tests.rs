@@ -2428,6 +2428,7 @@ include!("tests/node_builtin_argument_validation.rs");
 include!("tests/fs_argument_validation.rs");
 include!("tests/net_argument_validation.rs");
 include!("tests/native_closure_json_arguments.rs");
+include!("tests/http_server_response_errors.rs");
 include!("tests/shim_pruning.rs");
 include!("tests/x.rs");
 include!("tests/native_request_pause.rs");
