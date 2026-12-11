@@ -465,14 +465,18 @@ fn flush_pending(
 ) {
     let generation = RETAINED.with(|retained| retained.borrow().len());
     for record in pending.drain(..) {
-        allocations.insert(
-            record.base,
-            AllocRecord {
-                size: record.size,
-                generation,
-                serial: record.serial,
-            },
-        );
+        let fresh = AllocRecord {
+            size: record.size,
+            generation,
+            serial: record.serial,
+        };
+        // an earlier record at this base that is larger (see `same_base_winner`) stays
+        match allocations.get(&record.base) {
+            Some(known) if known.generation == generation && known.size > fresh.size => {}
+            _ => {
+                allocations.insert(record.base, fresh);
+            }
+        }
     }
 }
 
@@ -501,6 +505,14 @@ fn nearest_allocation(
     }
 }
 
+/// Two records at one base: a zero-size allocation (recorded as one byte) made right after an object repeats that
+/// object's base. The larger record always wins, so the one-byte record can never hide the object before it (its
+/// words would stop being scanned and whatever it points to would be reclaimed); on equal sizes the newer wins. The
+/// larger record contains the one-byte one, so no pointer to that base is lost.
+fn same_base_winner(older: PendingAllocation, newer: PendingAllocation) -> PendingAllocation {
+    if older.size > newer.size { older } else { newer }
+}
+
 impl PendingAllocation {
     fn into_record(self, generation: usize) -> AllocRecord {
         AllocRecord {
@@ -526,6 +538,7 @@ fn locate_allocation(pointer: usize) -> Option<(usize, AllocRecord)> {
                 None::<PendingAllocation>,
                 |best, record| match best {
                     Some(best) if best.base > record.base => Some(best),
+                    Some(best) if best.base == record.base => Some(same_base_winner(best, *record)),
                     _ => Some(*record),
                 },
             );
@@ -1135,7 +1148,7 @@ fn reset_inner() {
         fresh.dedup_by(|later, earlier| {
             let same = later.base == earlier.base;
             if same {
-                *earlier = *later;
+                *earlier = same_base_winner(*earlier, *later);
             }
             same
         });
@@ -1930,5 +1943,109 @@ mod tests {
         let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, PAYLOAD) };
         assert!(bytes.iter().all(|&b| b == b'x'));
         drop(churn);
+    }
+}
+
+#[cfg(test)]
+mod zero_size_record_tests {
+    use super::*;
+
+    /// A zero-size allocation made right after a live object repeats that object's base. Its one-byte record must not
+    /// replace the object's own record: the object's words (here, the address of a second live object) are still
+    /// scanned by the next reset.
+    #[test]
+    fn a_zero_size_allocation_does_not_hide_the_live_object_before_it() {
+        std::thread::spawn(|| {
+            thaw_arena_enable_tracing();
+            let slot: &'static mut usize = Box::leak(Box::new(0usize));
+            let slot_address = slot as *mut usize;
+            unsafe { thaw_arena_register_root(slot_address) };
+            let child = thaw_arena_alloc(16, 8) as usize;
+            unsafe { (child as *mut usize).write(0xC41D) };
+            let parent = thaw_arena_alloc(16, 8) as usize;
+            unsafe { (parent as *mut usize).write(child) };
+            unsafe { slot_address.write(parent) };
+            let empty = thaw_arena_alloc(0, 8) as usize;
+            assert_eq!(empty, parent, "the zero-size allocation shares the parent's base");
+            thaw_arena_reset();
+            assert!(!was_reclaimed(parent), "the live parent was reclaimed");
+            assert!(!was_reclaimed(child), "the child reachable only through the parent was reclaimed");
+            assert_eq!(unsafe { (child as *const usize).read() }, 0xC41D);
+            // the same through the non-reset lookup used to attach wrappers to an owner
+            assert!(contains_allocation(parent));
+            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// More than `PENDING_SCAN_LIMIT` pending records fold into the table before a lookup: the larger record must
+    /// survive that path too.
+    #[test]
+    fn the_flush_path_keeps_the_larger_record_at_a_repeated_base() {
+        std::thread::spawn(|| {
+            thaw_arena_enable_tracing();
+            let parent = thaw_arena_alloc(16, 8) as usize;
+            let empty = thaw_arena_alloc(0, 8) as usize;
+            assert_eq!(empty, parent);
+            for _ in 0..PENDING_SCAN_LIMIT + 8 {
+                thaw_arena_alloc(8, 8);
+            }
+            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            assert!(contains_allocation(parent + 15));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Random chains of live objects with zero-size allocations dropped in at random (often straight after a live
+    /// object, so at its base): every live object keeps its bytes and its link across resets.
+    #[test]
+    fn random_zero_size_allocations_never_hide_live_objects() {
+        std::thread::spawn(|| {
+            thaw_arena_enable_tracing();
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+            let mut next = move |bound: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % bound
+            };
+            let slot: &'static mut usize = Box::leak(Box::new(0usize));
+            let slot_address = slot as *mut usize;
+            unsafe { thaw_arena_register_root(slot_address) };
+            let mut chain: Vec<usize> = Vec::new();
+            for round in 0..150 {
+                for _ in 0..1 + next(6) {
+                    let size = 16 + 8 * next(5) as usize;
+                    let node = thaw_arena_alloc(size, 8) as usize;
+                    unsafe {
+                        (node as *mut usize).write(0);
+                        (node as *mut usize).add(1).write(0xA000 + chain.len());
+                    }
+                    match chain.last() {
+                        Some(&last) => unsafe { (last as *mut usize).write(node) },
+                        None => unsafe { slot_address.write(node) },
+                    }
+                    chain.push(node);
+                    for _ in 0..next(3) {
+                        thaw_arena_alloc(0, 8);
+                    }
+                    for _ in 0..next(20) {
+                        thaw_arena_alloc(1 + next(40) as usize, 8);
+                    }
+                }
+                thaw_arena_reset();
+                let mut at = unsafe { slot_address.read() };
+                for (index, &expected) in chain.iter().enumerate() {
+                    assert_eq!(at, expected, "round {round}: link {index}");
+                    assert!(!was_reclaimed(at), "round {round}: live node {index} reclaimed");
+                    assert_eq!(unsafe { (at as *const usize).add(1).read() }, 0xA000 + index);
+                    at = unsafe { (at as *const usize).read() };
+                }
+            }
+        })
+        .join()
+        .unwrap();
     }
 }
