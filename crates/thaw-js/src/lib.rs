@@ -10144,6 +10144,8 @@ mod heap_limit_tests;
 #[cfg(test)]
 mod iterator_close_tests;
 #[cfg(test)]
+mod iterator_zip_close_tests;
+#[cfg(test)]
 mod job_barrier_tests;
 #[cfg(test)]
 mod lazy_body_tests;
@@ -10274,6 +10276,8 @@ mod costack_cap_tests;
 mod cross_interp_symbol_tests;
 #[cfg(test)]
 mod ipc_tests;
+#[cfg(test)]
+mod one_realm_tests;
 #[cfg(test)]
 mod shared_globals_tests;
 #[cfg(test)]
