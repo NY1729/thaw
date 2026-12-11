@@ -2414,6 +2414,7 @@ include!("tests/jit_analysis.rs");
 include!("tests/external_classes.rs");
 include!("tests/callback_object_with_live_field.rs");
 include!("tests/dirent_handles.rs");
+include!("tests/push_bytes_into_any_array.rs");
 include!("tests/dynamic_value_lowering.rs");
 include!("tests/top_level_fetch_response.rs");
 include!("tests/app_corpus_family_fixes.rs");
