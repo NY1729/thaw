@@ -241,10 +241,11 @@ fn format_number(value: f64, locale: &str, options: &Options) -> String {
         let min_sig = min_sig.unwrap_or(1);
         let max_sig = max_sig.unwrap_or(21);
         if !decimal.absolute.is_zero() {
-            decimal.round_with_mode(
-                decimal.absolute.nonzero_magnitude_start() - max_sig + 1,
-                HALF_EXPAND,
-            );
+            // rounding at a position below the last digit would pad the number with zeros
+            let position = decimal.absolute.nonzero_magnitude_start() - max_sig + 1;
+            if position > *decimal.absolute.magnitude_range().start() {
+                decimal.round_with_mode(position, HALF_EXPAND);
+            }
         }
         let start = if decimal.absolute.is_zero() {
             0
@@ -281,7 +282,41 @@ fn format_number(value: f64, locale: &str, options: &Options) -> String {
             let display = options
                 .get("currencyDisplay")
                 .map_or("symbol", String::as_str);
-            intl_currency_format(locale, &digits, code, display, grouping)
+            // The currency formatter rounds and pads to the currency's own fraction digits, ignoring the
+            // options. Take its pattern for a stand-in number and put the number formatted under the options
+            // in the digits' place. (`name` display pluralises on the number: the caller keeps it to the
+            // option-free case, where the formatter's own digits are the right ones.)
+            let (sign, unsigned) = match digits.chars().next() {
+                Some(c @ ('-' | '+')) => (c.to_string(), &digits[1..]),
+                _ => (String::new(), digits.as_str()),
+            };
+            if display == "name" {
+                return intl_currency_format(locale, &digits, code, display, grouping);
+            }
+            let template =
+                intl_currency_format(locale, &format!("{sign}2"), code, display, grouping)?;
+            let number = intl_number_format(locale, unsigned, grouping);
+            let start = template.find(|c: char| c.is_numeric())?;
+            let mut end = start
+                + template[start..]
+                    .find(|c: char| !c.is_numeric())
+                    .unwrap_or(template.len() - start);
+            let rest: Vec<char> = template[end..].chars().take(2).collect();
+            if rest.len() == 2
+                && !rest[0].is_whitespace()
+                && !rest[0].is_alphanumeric()
+                && rest[1].is_numeric()
+            {
+                end += rest[0].len_utf8();
+                end += template[end..]
+                    .find(|c: char| !c.is_numeric())
+                    .unwrap_or(template.len() - end);
+            }
+            Some(format!(
+                "{}{number}{}",
+                &template[..start],
+                &template[end..]
+            ))
         }),
         _ => None,
     }
