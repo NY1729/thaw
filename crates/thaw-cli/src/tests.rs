@@ -2428,6 +2428,8 @@ include!("tests/array_callable_expression.rs");
 
 include!("tests/native_http_arena.rs");
 
+include!("tests/async_callback_nested_drain.rs");
+
 include!("tests/stream_destroy_util.rs");
 
 #[test]
