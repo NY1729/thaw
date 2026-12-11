@@ -561,6 +561,7 @@ thaw_object_has_class_identity
 thaw_object_has_full_layout
 thaw_object_hide_marker
 thaw_object_marker_hidden
+thaw_object_meta_register
 thaw_object_order_begin
 thaw_object_order_rank
 thaw_object_order_seed
