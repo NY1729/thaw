@@ -1,0 +1,5 @@
+{
+  "name": "a defaulted constructor parameter of a class held as an any value",
+  "expect": "matched",
+  "source": "class C { z: number; constructor(z: number = 5) { this.z = z; } }\nfunction main(): void {\n  const k: any = C;\n  console.log(new k().z, new k(7).z);\n}\n"
+}
