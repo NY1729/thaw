@@ -1273,6 +1273,9 @@ impl FreshIndex {
     }
 }
 
+/// Survivors (base, record) and dead `(start, end)` ranges.
+type SweepResult = (Vec<(usize, AllocRecord)>, Vec<(usize, usize)>);
+
 /// Survivors (the live records, in base order) and the dead address ranges (sorted, disjoint): the extent of every
 /// fresh run minus the live allocations inside it, plus each dead record of the old table. Work is proportional to
 /// the survivors and the runs, not to the number of allocations.
@@ -1280,7 +1283,7 @@ fn sweep_by_runs(
     table: &BTreeMap<usize, AllocRecord>,
     fresh: &FreshIndex,
     live: &mut Vec<(usize, AllocRecord)>,
-) -> (Vec<(usize, AllocRecord)>, Vec<(usize, usize)>) {
+) -> SweepResult {
     live.sort_unstable_by_key(|(base, _)| *base);
     live.dedup_by_key(|(base, _)| *base);
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -1325,7 +1328,7 @@ fn reference_sweep(
     fresh: &[PendingAllocation],
     live_sorted: &[usize],
     generation: usize,
-) -> (Vec<(usize, AllocRecord)>, Vec<(usize, usize)>) {
+) -> SweepResult {
     let mut survivors = Vec::new();
     // the dead records themselves (base, end): the reference's coalesced ranges also bridge the gaps between them
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -1619,11 +1622,19 @@ fn reset_inner() {
                 &expected_ranges,
             );
         }
+        // A run's extent (and a bridged table range) can span the gap between two chunks, which holds memory the
+        // arena never handed out (malloc heap, chunk footers): keep only the bytes inside the used part of a chunk.
+        let dead_ranges = clip_to_chunks(dead_ranges, &chunk_extents());
         RECLAIMED.with(|ranges| {
             if stats::poison_enabled() {
-                for &(start, end) in &dead_ranges {
-                    // Dead memory: any later read through a stale pointer shows 0xDD.
-                    unsafe { (start as *mut u8).write_bytes(0xDD, end - start) };
+                // Dead memory: any later read through a stale pointer shows 0xDD. Per record, never per range: a
+                // run's extent can span the gap between two chunks, which holds foreign memory.
+                let dead = |base: &usize| !live.contains(base);
+                for record in fresh.records.iter().filter(|record| dead(&record.base)) {
+                    unsafe { (record.base as *mut u8).write_bytes(0xDD, record.size) };
+                }
+                for (&base, record) in allocations.iter().filter(|(base, _)| dead(base)) {
+                    unsafe { (base as *mut u8).write_bytes(0xDD, record.size) };
                 }
             }
             *ranges.borrow_mut() = dead_ranges;
@@ -1681,6 +1692,47 @@ fn reset_inner() {
     if let Some(hooks) = hooks {
         stats::HOOK_NS.with(|c| c.set(c.get() + hooks.elapsed().as_nanos() as u64));
     }
+}
+
+/// The used part (`[start, end)`) of every bump chunk, current arena and retained generations, sorted.
+fn chunk_extents() -> Vec<(usize, usize)> {
+    let mut extents = Vec::new();
+    let mut add = |bump: &mut Bump| {
+        for (pointer, length) in unsafe { bump.iter_allocated_chunks_raw() } {
+            extents.push((pointer as usize, pointer as usize + length));
+        }
+    };
+    ARENA.with(|arena| add(&mut arena.borrow_mut()));
+    RETAINED.with(|retained| retained.borrow_mut().iter_mut().for_each(&mut add));
+    extents.sort_unstable();
+    extents
+}
+
+/// `ranges` (sorted, disjoint) restricted to `chunks` (sorted, disjoint): only bytes the arena handed out stay.
+fn clip_to_chunks(ranges: Vec<(usize, usize)>, chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut clipped = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        let mut index = chunks.partition_point(|&(_, chunk_end)| chunk_end <= start);
+        while let Some(&(chunk_start, chunk_end)) = chunks.get(index) {
+            if chunk_start >= end {
+                break;
+            }
+            let (lo, hi) = (start.max(chunk_start), end.min(chunk_end));
+            if lo < hi {
+                clipped.push((lo, hi));
+            }
+            index += 1;
+        }
+    }
+    if sweep_check_enabled() {
+        for &(start, end) in &clipped {
+            assert!(
+                chunks.iter().any(|&(lo, hi)| lo <= start && end <= hi),
+                "reclaimed range {start:#x}..{end:#x} lies outside every chunk"
+            );
+        }
+    }
+    clipped
 }
 
 fn ranges_bytes(ranges: &[(usize, usize)]) -> u64 {
@@ -2302,6 +2354,52 @@ mod zero_size_record_tests {
                 locate_allocation(parent).map(|(_, record)| record.size),
                 Some(16)
             );
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Two dead runs in descending chunks with foreign memory (a registered live object) in the gap between them:
+    /// the gap must not be reclaimed.
+    #[test]
+    fn clipping_keeps_foreign_memory_between_chunks_out_of_the_reclaimed_ranges() {
+        let chunks = [(0x1000usize, 0x2000usize), (0x5000, 0x6000)];
+        // one coalesced dead range spanning both chunks and the gap, plus one ending inside the gap
+        let clipped = clip_to_chunks(vec![(0x1800, 0x5800)], &chunks);
+        assert_eq!(clipped, vec![(0x1800, 0x2000), (0x5000, 0x5800)]);
+        assert_eq!(
+            clip_to_chunks(vec![(0x0800, 0x1100), (0x2400, 0x2800)], &chunks),
+            vec![(0x1000, 0x1100)]
+        );
+    }
+
+    /// Through the real reset: a live, registered, non-arena object whose address lies between two chunks is not
+    /// reported reclaimed, and its identity-like registration survives.
+    #[test]
+    fn a_live_non_arena_address_between_descending_chunks_is_not_reclaimed() {
+        std::thread::spawn(|| {
+            thaw_arena_enable_tracing();
+            // fill several chunks so that the dead run spans chunk boundaries (bump chunks double in size)
+            let mut allocations = Vec::new();
+            for _ in 0..40_000 {
+                allocations.push(thaw_arena_alloc(512, 8) as usize);
+            }
+            let extents = chunk_extents();
+            assert!(extents.len() > 1, "needs more than one chunk");
+            let mut gap_addresses = Vec::new();
+            for pair in extents.windows(2) {
+                if pair[0].1 < pair[1].0 {
+                    gap_addresses.push(pair[0].1 + (pair[1].0 - pair[0].1) / 2);
+                }
+            }
+            assert!(!gap_addresses.is_empty(), "needs a gap between two chunks");
+            thaw_arena_reset();
+            for gap in gap_addresses {
+                assert!(
+                    !was_reclaimed(gap),
+                    "gap address {gap:#x} reported reclaimed"
+                );
+            }
         })
         .join()
         .unwrap();
