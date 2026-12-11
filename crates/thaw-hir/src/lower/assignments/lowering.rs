@@ -759,6 +759,17 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_assign(&mut self, assign: &swc_ecma_ast::AssignExpr) -> Result<HirExpr, String> {
+        // `(x as K).accessor = v` on an `any` value: a dynamic write on the bound value.
+        if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {
+            if let Some((ident, binding)) = self.rebind_any_class_cast_receiver(&member.obj)? {
+                let mut rewritten = assign.clone();
+                if let AssignTarget::Simple(SimpleAssignTarget::Member(rewritten_member)) = &mut rewritten.left {
+                    *rewritten_member.obj = ident;
+                }
+                let result = self.lower_assign(&rewritten)?;
+                return self.wrap_call_argument_bindings(result, &[binding]);
+            }
+        }
         // `Error.stackTraceLimit = n` sets the native limit `stack` generation reads.
         if assign.op == AssignOp::Assign {
             if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {
