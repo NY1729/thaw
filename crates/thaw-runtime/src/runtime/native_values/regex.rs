@@ -58,6 +58,8 @@ thread_local! {
 struct RegexMatchMeta {
     /// The `groups` Json object, built on the first read (most matches never read it); null until then.
     groups: std::cell::Cell<*mut u8>,
+    /// `thaw_arena::reset_count` when `groups` was built: an arena reset may have destroyed that Json, so it is rebuilt.
+    groups_built_at: std::cell::Cell<u64>,
     names: Vec<(String, Option<Vec<u16>>)>,
     index: f64,
     /// The subject as WTF-8, shared by every match of one `matchAll` (and cheap to clone out).
@@ -66,13 +68,15 @@ struct RegexMatchMeta {
 
 impl RegexMatchMeta {
     fn new(names: Vec<(String, Option<Vec<u16>>)>, index: f64, input: std::rc::Rc<[u8]>) -> Self {
-        Self { groups: std::cell::Cell::new(std::ptr::null_mut()), names, index, input }
+        Self { groups: std::cell::Cell::new(std::ptr::null_mut()), groups_built_at: std::cell::Cell::new(0), names, index, input }
     }
 
     /// The `groups` value, created once and then returned unchanged (like the eager one it replaces).
     fn groups(&self) -> *mut u8 {
-        if self.groups.get().is_null() {
+        let now = thaw_arena::reset_count();
+        if self.groups.get().is_null() || self.groups_built_at.get() != now {
             self.groups.set(groups_json_pointer(self.names.clone()));
+            self.groups_built_at.set(now);
         }
         self.groups.get()
     }
@@ -133,8 +137,8 @@ fn groups_json_pointer(groups: Vec<(String, Option<Vec<u16>>)>) -> *mut u8 {
         }
     }
     // `match.groups` has a null prototype.
-    thread_local! { static NULL: *mut u8 = unsafe { thaw_json_null() }; }
-    unsafe { thaw_json_set_prototype(object, NULL.with(|null| *null)) };
+    // not cached across calls: an arena reset destroys the Json null it would point at
+    unsafe { thaw_json_set_prototype(object, thaw_json_null()) };
     object
 }
 
@@ -743,7 +747,7 @@ pub unsafe extern "C" fn thaw_regex_match_all(value: *const c_char, source: *con
         let inner = wrap_array_handle(arena_optional_string_array(matched.into_positional()));
         if inner.is_null() { return std::ptr::null_mut(); }
         store_regex_meta(inner, RegexMatchMeta {
-            groups: std::cell::Cell::new(std::ptr::null_mut()), names, index, input: input.clone(),
+            groups: std::cell::Cell::new(std::ptr::null_mut()), groups_built_at: std::cell::Cell::new(0), names, index, input: input.clone(),
         });
         inner_arrays.push(inner);
     }
@@ -947,6 +951,7 @@ mod reset_tests {
         let handle = wrap_array_handle(arena_optional_string_array(vec![Some(vec![b'a' as u16])]));
         store_regex_meta(handle, RegexMatchMeta {
             groups: std::cell::Cell::new(std::ptr::null_mut()),
+            groups_built_at: std::cell::Cell::new(0),
             names: Vec::new(),
             index: 3.0,
             input: b"input"[..].into(),
@@ -962,6 +967,7 @@ mod reset_tests {
         let handle = thaw_arena::thaw_arena_alloc(16, 8);
         store_regex_meta(handle, RegexMatchMeta {
             groups: std::cell::Cell::new(std::ptr::null_mut()),
+            groups_built_at: std::cell::Cell::new(0),
             names: Vec::new(),
             index: 3.0,
             input: b"old"[..].into(),
