@@ -21,6 +21,27 @@ fn get_prototype_of_builtin_containers_is_the_shared_prototype() {
     assert_eq!(compile_and_run(source, "r3_get_prototype_of"), "true true\ntrue\n");
 }
 
+/// `groups` is built on the first read: a read before and after an arena reset (a long allocation loop) must see a
+/// live object with the null prototype, never the Json an earlier reset destroyed.
+#[test]
+fn regex_groups_survive_an_arena_reset_and_keep_their_null_prototype() {
+    let source = r#"function main(): void {
+  const re = /(?<y>\d{4})-(?<m>\d{2})/;
+  const early = re.exec("on 2026-12 ok")!;
+  console.log(early.groups === early.groups, early.groups!.y);
+  const late = re.exec("2001-02")!;
+  for (let i = 0; i < 300000; i++) { const t = "pad" + i + "-" + i; if (t.length < 0) console.log(t); }
+  /(?<z>q)/.exec("q");
+  console.log(early.groups!.y, early.groups!.m, late.groups!.y, early.groups === early.groups);
+  console.log(late.groups);
+  console.log(early);
+}"#;
+    assert_eq!(
+        compile_and_run(source, "r3_regex_groups_reset"),
+        "true 2026\n2026 12 2001 true\n[Object: null prototype] { y: '2001', m: '02' }\n[\n  '2026-12',\n  '2026',\n  '12',\n  index: 3,\n  input: 'on 2026-12 ok',\n  groups: [Object: null prototype] { y: '2026', m: '12' }\n]\n"
+    );
+}
+
 #[test]
 fn group_by_and_regex_groups_have_null_prototypes() {
     let source = r#"function main(): void {
