@@ -9676,15 +9676,15 @@ fn register_declared(name: &str, source: &str) -> Result<(), HostError> {
 /// packages of a Node process share one global object and one set of intrinsics.
 const ONE_REALM_GROUP: &str = "thaw:one-realm";
 
-/// `THAW_JS_ONE_REALM=1`: registry packages share one realm instead of one realm each (stage S0 of the one-realm
-/// plan; the default stays one realm per package until the stage that flips it).
+/// Registry packages share one realm, as the packages of a Node process share one global object and one set of
+/// intrinsics. `THAW_JS_ISOLATED_REALMS=1` is the escape hatch: one realm per package.
 fn one_realm_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = ONE_REALM_TEST.with(Cell::get) {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("THAW_JS_ONE_REALM").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var("THAW_JS_ISOLATED_REALMS").is_ok_and(|v| v == "1"))
 }
 
 #[cfg(test)]
@@ -9706,7 +9706,7 @@ fn register_bundle(name: String, src: &str) -> Result<(), HostError> {
         return Ok(());
     }
     let realm = bundle_realm(src);
-    // one-realm mode (`THAW_JS_ONE_REALM=1`): a package with no group of its own joins the program's shared realm
+    // one-realm mode (the default): a package with no group of its own joins the program's shared realm
     let group = bundle_group(src).or_else(|| {
         (one_realm_enabled() && realm.is_none())
             .then(|| ONE_REALM_GROUP.to_string())
@@ -11982,6 +11982,7 @@ var __thaw_bundle_entry_key = "p/index.js";
 
     /// Registers `source` as package `name` (`thaw_tjs_register`) and returns its handle.
     fn register(name: &str, source: &str) -> usize {
+        ONE_REALM_TEST.with(|m| m.set(Some(false)));
         let (name_c, source_c) = (CString::new(name).unwrap(), CString::new(source).unwrap());
         assert_eq!(
             thaw_tjs_register(name_c.as_ptr(), source_c.as_ptr()),
@@ -11993,6 +11994,7 @@ var __thaw_bundle_entry_key = "p/index.js";
 
     /// Declares `source` as package `name` (`thaw_tjs_declare`), not loaded.
     fn declare(name: &str, source: &str) {
+        ONE_REALM_TEST.with(|m| m.set(Some(false)));
         let (name_c, source_c) = (CString::new(name).unwrap(), CString::new(source).unwrap());
         assert_eq!(
             thaw_tjs_declare(name_c.as_ptr(), source_c.as_ptr()),
