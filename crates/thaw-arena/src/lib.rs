@@ -2014,14 +2014,18 @@ mod zero_size_record_tests {
             unsafe { (parent as *mut usize).write(child) };
             unsafe { slot_address.write(parent) };
             thaw_arena_reset();
-            // the next allocation is below the survivors only if the chunk continues; whatever it is, a
-            // zero-size allocation at the parent's base must not shrink its record
-            let again = thaw_arena_alloc(0, 8) as usize;
-            if again == parent {
-                thaw_arena_reset();
-                assert!(!was_reclaimed(child), "child lost after a zero-size repeat of a survivor's base");
-                assert_eq!(unsafe { (child as *const usize).read() }, 0xC41D);
-            }
+            // precondition: the parent is a survivor in the table, then a one-byte record repeats its base (what a
+            // zero-size allocation made now would log), constructed directly so the test never depends on where the
+            // allocator continues
+            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            PENDING_ALLOCATIONS.with(|pending| {
+                pending.borrow_mut().push(PendingAllocation { base: parent, size: 1, serial: 0 });
+            });
+            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            thaw_arena_reset();
+            assert!(!was_reclaimed(parent), "survivor parent lost after a zero-size repeat of its base");
+            assert!(!was_reclaimed(child), "child lost after a zero-size repeat of a survivor's base");
+            assert_eq!(unsafe { (child as *const usize).read() }, 0xC41D);
             assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
         })
         .join()
