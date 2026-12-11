@@ -16,6 +16,9 @@
 // which `object-inspect` itself reimplements) -- a real
 // `util.inspect`-quality implementation is unnecessary for that.
 
+#[macro_use]
+#[path = "builtins/validators.rs"]
+mod validators;
 #[path = "builtins/core.rs"]
 mod core;
 #[path = "builtins/diagnostics.rs"]

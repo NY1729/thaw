@@ -1634,7 +1634,16 @@ impl Package {
                 let r = it.call(&f, &this, args).map_err(|c| classify(it, c))?;
                 // an awaited async export: the caller suspends on the pending marker, the host only drains jobs
                 if pending_ok {
-                    settled_now(it, r)?
+                    // a rejection stays a (rejected) promise here: the native side settles its promise with it
+                    match settled_now(it, r.clone()) {
+                        Err(HostError::Thrown(_))
+                            if it.is_promise(&r)
+                                && matches!(it.promise_state(&r), Some(Err(_))) =>
+                        {
+                            r
+                        }
+                        other => other?,
+                    }
                 } else {
                     awaited(it, r)?
                 }
@@ -9792,7 +9801,12 @@ fn register_bundle(name: String, src: &str) -> Result<(), HostError> {
     }
     // a realm's root bundle loads once, under its key; every spec of the family then aliases it
     let load_name = realm.as_ref().map_or(name.clone(), |(key, _)| key.clone());
-    let p = Package::load_named(&load_name, src, process_stack_bytes())?;
+    let mut p = Package::load_named(&load_name, src, process_stack_bytes())?;
+    // the shared realm is the program's one global: nothing to mirror into other realms, and the in-place global
+    // write fast paths stay on
+    if group.as_deref() == Some(ONE_REALM_GROUP) {
+        p.interp.share_globals = false;
+    }
     PACKAGES.with(|ps| {
         let mut ps = ps.borrow_mut();
         note_fetch_package(&p, ps.len());
@@ -10163,7 +10177,12 @@ pub extern "C" fn thaw_tjs_call_typed_result(
         };
         let out = with_package(handle, |p| {
             let r = p.call_or_get_value(&export, Some(&args), true, want_pending)?;
-            if want_pending && p.interp.is_promise(&r) && p.interp.promise_state(&r).is_none() {
+            // A rejected promise is handed over as pending too: the rejection reaches the native promise through its
+            // settler (a handler on it, `.then(_, onRejected)` / `.catch`, runs) instead of throwing at the call.
+            if want_pending
+                && p.interp.is_promise(&r)
+                && !matches!(p.interp.promise_state(&r), Some(Ok(_)))
+            {
                 return Ok(pending_marker_json(store_handle(handle, r)));
             }
             if want_handle {
