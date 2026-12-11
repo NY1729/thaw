@@ -1133,6 +1133,9 @@ pub extern "C" fn thaw_arena_reset() {
 struct FreshIndex {
     records: Vec<PendingAllocation>,
     runs: Vec<FreshRun>,
+    /// Run indices by ascending extent start, when no two run extents overlap (the normal case: chunks do not
+    /// overlap); a lookup then touches exactly one run. Empty when extents overlap (a repeated base).
+    by_start: Vec<usize>,
 }
 
 /// `records[start..end]` descend strictly by base; `lo..hi` is their address extent.
@@ -1185,7 +1188,12 @@ impl FreshIndex {
             records = sorted;
             runs = split_runs(&records);
         }
-        Self { records, runs }
+        let mut by_start: Vec<usize> = (0..runs.len()).collect();
+        by_start.sort_unstable_by_key(|&index| runs[index].lo);
+        if by_start.windows(2).any(|pair| runs[pair[0]].hi > runs[pair[1]].lo) {
+            by_start.clear();
+        }
+        Self { records, runs, by_start }
     }
 
     fn lo(&self) -> Option<usize> {
@@ -1205,7 +1213,21 @@ impl FreshIndex {
         pointer: usize,
     ) -> Option<(usize, AllocRecord)> {
         let mut best: Option<PendingAllocation> = None;
-        for run in &self.runs {
+        let candidates: &[usize] = if self.by_start.is_empty() {
+            &[]
+        } else {
+            // disjoint extents: the greatest base <= pointer is in the last run starting at or below it
+            let after = self.by_start.partition_point(|&index| self.runs[index].lo <= pointer);
+            &self.by_start[after.saturating_sub(1)..after]
+        };
+        let all_runs;
+        let runs: &mut dyn Iterator<Item = &FreshRun> = if self.by_start.is_empty() {
+            all_runs = self.runs.iter();
+            &mut { all_runs }
+        } else {
+            &mut candidates.iter().map(|&index| &self.runs[index])
+        };
+        for run in runs {
             let slice = &self.records[run.start..run.end];
             let index = slice.partition_point(|record| record.base > pointer);
             if let Some(&record) = slice.get(index) {
@@ -2272,6 +2294,86 @@ mod run_sweep_tests {
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             self.0 % bound
+        }
+    }
+
+    /// One chain `root slot -> head -> ... ` that grows by one allocation per round (so survivors of earlier resets
+    /// stay in the table while new ones come from the fresh log), next to thousands of dead allocations of mixed
+    /// sizes (including zero-size ones that repeat a base). Live objects must keep their bytes across every reset
+    /// and every dead one must be reclaimed. A closure and its captured environment are the same shape: an
+    /// allocation holding the address of another one, reachable only through a root.
+    fn exercise_rooted_chain(rounds: usize) {
+        thaw_arena_enable_tracing();
+        let slot: &'static mut usize = Box::leak(Box::new(0usize));
+        let slot_address = slot as *mut usize;
+        unsafe { thaw_arena_register_root(slot_address) };
+        let mut chain: Vec<usize> = Vec::new();
+        for round in 0..rounds {
+            // live: a node = [next, round tag]
+            let node = thaw_arena_alloc(16, 8) as usize;
+            unsafe {
+                (node as *mut usize).write(0);
+                (node as *mut usize).add(1).write(0xC0DE_0000 + round);
+            }
+            match chain.last() {
+                Some(&last) => unsafe { (last as *mut usize).write(node) },
+                None => unsafe { slot_address.write(node) },
+            }
+            chain.push(node);
+            // a zero-size allocation repeats the base of the allocation just before it and replaces that record
+            // (newest wins), so a live node must never directly precede one: put a dead filler in between
+            let mut dead = vec![thaw_arena_alloc(8, 8) as usize];
+            for i in 0..400 {
+                let size = if i % 17 == 0 { 0 } else { 1 + (i * 7 + round) % 90 };
+                let pointer = thaw_arena_alloc(size, if i % 5 == 0 { 16 } else { 8 }) as usize;
+                if pointer != 0 && size >= 8 {
+                    unsafe { (pointer as *mut usize).write(0xDEAD_0000 + i) };
+                }
+                dead.push(pointer);
+            }
+            thaw_arena_reset();
+            let mut at = unsafe { slot_address.read() };
+            for (index, &expected) in chain.iter().enumerate() {
+                assert_eq!(at, expected, "round {round}: chain link {index} moved or was lost");
+                assert!(!was_reclaimed(at), "round {round}: live node {index} was reclaimed");
+                assert_eq!(unsafe { (at as *const usize).add(1).read() }, 0xC0DE_0000 + index, "round {round}: node {index} bytes changed");
+                at = unsafe { (at as *const usize).read() };
+            }
+            for (i, pointer) in dead.iter().enumerate() {
+                assert!(
+                    // a zero-size allocation made right after a node shares its base
+                    chain.contains(pointer) || was_reclaimed(*pointer),
+                    "round {round}: dead allocation {i} at {pointer:#x} survived the reset"
+                );
+            }
+        }
+        assert_eq!(unsafe { thaw_arena_unregister_root(slot_address) }, 1);
+    }
+
+    #[test]
+    fn rooted_objects_and_closures_survive_many_resets_and_dead_ones_are_reclaimed() {
+        std::thread::spawn(|| exercise_rooted_chain(60)).join().unwrap();
+    }
+
+    /// Each worker thread has its own arena, records and roots: concurrent chains do not disturb each other, and a
+    /// result handed back to the spawning thread is still intact after the worker's resets.
+    #[test]
+    fn workers_keep_independent_arenas_across_resets_and_hand_results_back() {
+        let workers: Vec<_> = (0..4)
+            .map(|worker| {
+                std::thread::spawn(move || {
+                    exercise_rooted_chain(30 + worker);
+                    thaw_arena_enable_tracing();
+                    let result = thaw_arena_alloc(8, 8) as usize;
+                    unsafe { (result as *mut usize).write(0x600D + worker) };
+                    thaw_arena_detach_thread();
+                    result
+                })
+            })
+            .collect();
+        for (worker, handle) in workers.into_iter().enumerate() {
+            let result = handle.join().unwrap();
+            assert_eq!(unsafe { (result as *const usize).read() }, 0x600D + worker);
         }
     }
 
