@@ -580,6 +580,9 @@ fn for_in_loop(right: Ex, bind: pat::Bind, body: St) -> St {
         let keys = bx(it.for_in_keys(&target))?;
         for key in keys {
             bx(it.check_deadline())?;
+            if !bx(it.for_in_still_present(&target, &key))? {
+                continue;
+            }
             bind(it, f, Value::Str(key.into()))?;
             if let Some(out) = after_body(body(it, f)?) {
                 return Ok(out);
