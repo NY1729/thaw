@@ -175,6 +175,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
+      # every tracing arena reset also runs the reference sweep and asserts it agrees (see thaw-arena)
+      THAW_ARENA_CHECK_SWEEP: "1"
       CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -1526,6 +1528,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       # the string cache recomputes and asserts its answer on every hit (O(string length) per hit)
       THAW_CHECK_STRCACHE: "1"
+      # every tracing arena reset also runs the reference sweep and asserts it agrees (see thaw-arena)
+      THAW_ARENA_CHECK_SWEEP: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
