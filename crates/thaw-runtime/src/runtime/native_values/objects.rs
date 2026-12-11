@@ -2188,6 +2188,48 @@ mod shadow_map_tests {
         .unwrap();
     }
 
+    /// Shadow bytes of addresses the arena never handed out (live malloc'd objects, and addresses in and next to the
+    /// gaps between bump chunks) survive a reset that reclaims their arena neighbours: the reclaimed ranges are
+    /// exact, so the memset over them cannot reach these entries.
+    #[test]
+    fn shadow_entries_of_foreign_addresses_survive_a_neighbouring_reclaim() {
+        std::thread::spawn(|| {
+            clear_object_states();
+            thaw_arena::thaw_arena_enable_tracing();
+            let marker = class_marker("Leaf");
+            let boxes: Vec<*const u8> = (0..64).map(|_| Box::leak(Box::new([0u64; 2])).as_ptr() as *const u8).collect();
+            for _ in 0..40_000 {
+                thaw_arena::thaw_arena_alloc(512, 8);
+            }
+            let mut foreign: Vec<usize> = boxes.iter().map(|&pointer| pointer as usize).collect();
+            for gap in thaw_arena::foreign_addresses_between_chunks() {
+                let aligned = gap & !7;
+                foreign.extend([aligned, aligned + 8, aligned.saturating_sub(8)]);
+            }
+            assert!(foreign.len() > boxes.len(), "needs a gap between two chunks");
+            foreign.sort_unstable();
+            foreign.dedup();
+            // arena objects around them, so reclaimed ranges sit next to the foreign addresses
+            let arena_objects: Vec<usize> = (0..2_000).map(|_| thaw_arena::thaw_arena_alloc(16, 8) as usize).collect();
+            for &address in foreign.iter().chain(&arena_objects) {
+                assert!(unsafe { thaw_object_set_class_identity(address as *const u8, marker.as_ptr()) });
+            }
+            thaw_arena::thaw_arena_reset();
+            for &address in &foreign {
+                assert!(
+                    unsafe { thaw_object_has_class_identity(address as *const u8, c"Leaf".as_ptr()) },
+                    "identity of foreign address {address:#x} was wiped"
+                );
+            }
+            for &address in &arena_objects {
+                assert!(thaw_arena::was_reclaimed(address));
+                assert!(!unsafe { thaw_object_has_class_identity(address as *const u8, c"Leaf".as_ptr()) });
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
     /// Each thread has its own table: an identity set on a worker is invisible to the spawning thread at the same
     /// address and survives the worker's own resets.
     #[test]
@@ -2216,5 +2258,42 @@ mod shadow_map_tests {
             worker.join().unwrap();
         }
         assert!(unsafe { thaw_object_has_class_identity(local, c"Leaf".as_ptr()) });
+    }
+}
+
+#[cfg(test)]
+mod foreign_memory_reset_tests {
+    use super::*;
+
+    /// A live object that is not arena memory keeps its class identity and object state across a tracing reset even
+    /// when its address lies between two real bump chunks (the addresses are only table keys here, never read).
+    #[test]
+    fn identity_and_state_of_a_foreign_address_between_chunks_survive_a_reset() {
+        std::thread::spawn(|| {
+            clear_object_states();
+            thaw_arena::thaw_arena_enable_tracing();
+            let marker = std::ffi::CString::new("__thaw_class_identity_\u{1e}Leaf").unwrap();
+            // several chunks (bump chunks grow), so a descending dead run spans chunk boundaries
+            for _ in 0..40_000 {
+                thaw_arena::thaw_arena_alloc(512, 8);
+            }
+            let gaps = thaw_arena::foreign_addresses_between_chunks();
+            assert!(!gaps.is_empty(), "needs a gap between two chunks");
+            for &gap in &gaps {
+                let object = gap as *const u8;
+                assert!(unsafe { thaw_object_set_class_identity(object, marker.as_ptr()) });
+                assert!(thaw_object_set_state(object, 1));
+                assert!(!thaw_object_state(object, 3));
+            }
+            thaw_arena::thaw_arena_reset();
+            for &gap in &gaps {
+                let object = gap as *const u8;
+                assert!(!thaw_arena::was_reclaimed(gap));
+                assert!(unsafe { thaw_object_has_class_identity(object, c"Leaf".as_ptr()) }, "identity of {gap:#x} lost");
+                assert!(!thaw_object_state(object, 3), "state of {gap:#x} lost");
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

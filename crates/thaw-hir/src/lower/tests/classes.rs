@@ -3048,6 +3048,26 @@ fn lays_out_parameter_properties_before_field_initializers() {
 }
 
 #[test]
+fn a_local_class_whose_value_escapes_is_lifted_per_evaluation() {
+    // returned as a value: capturing path (one class per evaluation of `mk`)
+    let escaping = lower(
+        "class Animal { name: string = 'a'; }
+         function mk(): any { class L extends Animal { v: number = 1; } return L; }
+         function main(): void { const a = mk(), b = mk(); console.log(a === b); }",
+    );
+    let names: Vec<&str> = escaping.functions.iter().map(|function| function.name.as_str()).collect();
+    assert!(names.iter().any(|name| name.contains("L__thaw_lifted")), "{names:?}");
+    // only constructed, tested and read for statics: unchanged
+    let quiet = lower(
+        "class Animal { name: string = 'a'; }
+         function mk(): number { class L extends Animal { static n: number = 1; v: number = 1; } const l = new L(); return (l instanceof L ? 1 : 0) + L.n; }
+         function main(): void { console.log(mk()); }",
+    );
+    let names: Vec<&str> = quiet.functions.iter().map(|function| function.name.as_str()).collect();
+    assert!(!names.iter().any(|name| name.contains("__thaw_lifted")), "{names:?}");
+}
+
+#[test]
 fn class_mixins_are_specialised_per_call_site() {
     let program = lower(
         "class Base { x = 1; }
@@ -3075,8 +3095,13 @@ fn class_mixin_with_a_dynamic_or_capturing_base_is_a_clear_error() {
         ),
         (
             "class Base {} function mk(B: any, name: string) { return class extends B { who(): string { return name; } }; }
-             function main(): void { const A = mk(Base, 'a'); }",
-            "class mixin `mk` takes more than its base class",
+             function main(): void { const label = process.argv[2]; const A = mk(Base, label); }",
+            "class mixin `mk` takes the extra parameter `name`; its argument must be a literal or a module-level constant",
+        ),
+        (
+            "class Base {} const M = (B: any) => class extends B {};
+             function main(): void { const f = () => M(Base); f(); }",
+            "class mixin `M` is called where no statement can hold its class",
         ),
     ] {
         let module = thaw_parser::parse_typescript(source).unwrap();
@@ -3111,4 +3136,24 @@ fn any_cast_to_class_receiver_is_a_dynamic_member_access() {
     );
     let main = format!("{:?}", program.functions.iter().find(|function| function.name == "main").map(|function| &function.body));
     assert!(main.contains("__thaw_assert_class_identity"), "{main}");
+}
+
+#[test]
+fn exported_class_mixins_with_extra_parameters_specialise_where_they_are_called() {
+    let program = lower(
+        "class Base { x = 1; }
+         const DEPTH = 3;
+         export const Named = (B: any, label: string, depth: number) => class extends B { tag(): string { return label + depth; } };
+         export function Plain(B: any) { return class extends B { p = 1; }; }
+         const Top = Named(Base, 'top', DEPTH);
+         function inside(): void { const L = Plain(Base); new L(); for (let i = 0; i < 2; i++) { new (Named(Base, 'loop', 7))(); } }
+         function main(): void { new Top(); inside(); }",
+    );
+    let names: Vec<&str> = program.functions.iter().map(|function| function.name.as_str()).collect();
+    // a call that runs once at module level is a module-level class; calls in a function or a loop are local classes,
+    // lifted with a per-evaluation token
+    assert!(names.iter().any(|name| name.contains("__thaw_mixin_Named_0") && !name.contains("__thaw_lifted")), "{names:?}");
+    for local in ["__thaw_mixin_Plain_1", "__thaw_mixin_Named_2"] {
+        assert!(names.iter().any(|name| name.contains(local) && name.contains("__thaw_lifted")), "{local} in {names:?}");
+    }
 }
