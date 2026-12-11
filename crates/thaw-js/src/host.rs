@@ -1646,7 +1646,7 @@ impl Package {
 
     /// A member of the entry exports by (possibly dotted) path, with the same fallbacks as
     /// `Package::call_or_get` with the export fallback, for a package whose `module.exports` is the value itself.
-    fn exports_member(&mut self, path: &str) -> Result<Value, HostError> {
+    pub(crate) fn exports_member(&mut self, path: &str) -> Result<Value, HostError> {
         let (root, path) = self.select_root(path);
         let it = &mut self.interp;
         if path == NAMESPACE_VALUE {
@@ -9189,6 +9189,13 @@ pub extern "C" fn thaw_tjs_unload(handle: i64) {
             f.set(None);
         }
     });
+    // a group whose realm went away: its next member starts a new one instead of joining the dropped realm
+    GROUP_REALM.with(|m| m.borrow_mut().retain(|_, h| *h != handle as usize));
+    GROUPED.with(|g| {
+        let by_name = BY_NAME.with(|m| m.borrow().clone());
+        g.borrow_mut()
+            .retain(|name| by_name.get(name) != Some(&(handle as usize)))
+    });
 }
 
 /// Node's `-e SRC` for a compiled app that re-runs itself through `process.execPath` (the codegen
@@ -9588,7 +9595,7 @@ fn export_path(name: &str, path: &str) -> String {
 }
 
 /// The realm handle of loaded name `name` and the export path to read from it (see [`export_path`]).
-fn resolve_export(name: &str, path: &str) -> Option<(usize, String)> {
+pub(crate) fn resolve_export(name: &str, path: &str) -> Option<(usize, String)> {
     load_declared(name);
     let handle = BY_NAME.with(|m| m.borrow().get(name).copied())?;
     Some((handle, export_path(name, path)))
@@ -9718,6 +9725,27 @@ fn register_declared(name: &str, source: &str) -> Result<(), HostError> {
     result
 }
 
+/// The group every package without its own joins in one-realm mode: all of them run in one `Interp`, as the
+/// packages of a Node process share one global object and one set of intrinsics.
+const ONE_REALM_GROUP: &str = "thaw:one-realm";
+
+/// `THAW_JS_ONE_REALM=1`: registry packages share one realm instead of one realm each (stage S0 of the one-realm
+/// plan; the default stays one realm per package until the stage that flips it).
+fn one_realm_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ONE_REALM_TEST.with(Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("THAW_JS_ONE_REALM").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test pins the mode for its thread (the environment is process-wide and read once).
+    pub(crate) static ONE_REALM_TEST: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 /// Load `src` as package `name` and register it (the body of [`thaw_tjs_register`], also used by the peer
 /// fallback). A declared name that is already loaded keeps that instance: a peer's `require` and the
 /// program's own registration then share one module.
@@ -9730,8 +9758,12 @@ fn register_bundle(name: String, src: &str) -> Result<(), HostError> {
     if declared_and_loaded {
         return Ok(());
     }
-    let group = bundle_group(src);
     let realm = bundle_realm(src);
+    // one-realm mode (`THAW_JS_ONE_REALM=1`): a package with no group of its own joins the program's shared realm
+    let group = bundle_group(src).or_else(|| {
+        (one_realm_enabled() && realm.is_none() && !name.starts_with("node:"))
+            .then(|| ONE_REALM_GROUP.to_string())
+    });
     // a view of a loaded realm root (`path/posix` of `node:path`) shares that root's module, grouped or not
     if let Some((key, member)) = &realm {
         if let Some(handle) = BY_NAME.with(|m| m.borrow().get(key).copied()) {
