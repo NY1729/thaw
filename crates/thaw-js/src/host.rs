@@ -9792,10 +9792,8 @@ fn register_bundle(name: String, src: &str) -> Result<(), HostError> {
     }
     let realm = bundle_realm(src);
     // one-realm mode (`THAW_JS_ONE_REALM=1`): a package with no group of its own joins the program's shared realm
-    let group = bundle_group(src).or_else(|| {
-        (one_realm_enabled() && realm.is_none())
-            .then(|| ONE_REALM_GROUP.to_string())
-    });
+    let group = bundle_group(src)
+        .or_else(|| (one_realm_enabled() && realm.is_none()).then(|| ONE_REALM_GROUP.to_string()));
     // a view of a loaded realm root (`path/posix` of `node:path`) shares that root's module, grouped or not
     if let Some((key, member)) = &realm {
         if let Some(handle) = BY_NAME.with(|m| m.borrow().get(key).copied()) {
