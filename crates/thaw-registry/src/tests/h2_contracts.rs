@@ -431,3 +431,28 @@ return [d instanceof stream.Writable, d instanceof stream.Readable, d instanceof
         r#####"[true,true,true,true,true,true,false,false,false,false]"#####
     );
 }
+
+#[test]
+fn h2_http1_response_header_string_is_set_by_write_head() {
+    // expected: node22. `_header` is null until the head is built, then a non-empty string; light-my-request
+    // (fastify inject) relies on `if (!res._header) res._implicitHeader()` not writing the head twice.
+    assert_eq!(
+        p2c_run("h2_http1_response_header_string", r#####"const http = require('node:http'); const { Readable, Writable } = require('node:stream');
+const mk = () => { const req = new Readable({ read() {} }); req.method = 'GET'; req.headers = {}; const res = new http.ServerResponse(req); res.assignSocket(Object.assign(new Writable({ write(c, e, cb) { cb(); } }), { destroySoon() {}, setTimeout() {}, on() { return this; } })); return res; };
+const view = (r) => [r._header === null ? 'null' : typeof r._header, !!r._header, r.headersSent];
+const out = {};
+let r = mk(); r.writeHead(200); out.explicit = view(r);
+let guarded = 'skipped'; try { if (!r._header) r._implicitHeader(); } catch (e) { guarded = e.code; }
+out.guarded = guarded;
+let again; try { r.writeHead(200); } catch (e) { again = e.code; }
+out.again = again;
+r = mk(); r.write('x'); out.firstWrite = view(r);
+r = mk(); r.end(); out.endOnly = view(r);
+r = mk(); r.setHeader('a', '1'); out.setHeaderOnly = view(r);
+r = mk(); r.destroy(); out.destroyed = view(r);
+r = mk(); r.on('error', () => {}); r.writeHead(200); r.destroy(); out.explicitThenDestroy = view(r);
+return out;
+"#####),
+        r#####"{"explicit":["string",true,true],"guarded":"skipped","again":"ERR_HTTP_HEADERS_SENT","firstWrite":["string",true,true],"endOnly":["string",true,true],"setHeaderOnly":["null",false,false],"destroyed":["null",false,false],"explicitThenDestroy":["string",true,true]}"#####
+    );
+}
