@@ -455,6 +455,23 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(closure.into())
     }
 
+    /// A `Json` argument built from literals and primitive-typed values only. Such a box owns everything in it, so the
+    /// call site may destroy it after a call; a box that carries a live handle (`{ agent }`) or any other reference
+    /// may be kept by the callee (`http.request(url, { agent }, cb)` reads it for the whole request).
+    fn json_argument_is_plain_data(&self, expr: &HirExpr) -> bool {
+        match expr {
+            HirExpr::Lit(_) => true,
+            HirExpr::ObjectLit(fields) | HirExpr::JsonObjectLit(fields, _) => {
+                fields.iter().all(|(_, value)| self.json_argument_is_plain_data(value))
+            }
+            HirExpr::ArrayLit(items) => items.iter().all(|item| self.json_argument_is_plain_data(item)),
+            other => matches!(
+                self.expr_hir_type(other),
+                Some(HirType::Str | HirType::F64 | HirType::Bool | HirType::Undefined | HirType::Null)
+            ),
+        }
+    }
+
     fn compile_closure_call(
         &mut self,
         callee: &HirExpr,
@@ -471,7 +488,8 @@ impl<'ctx> HirCompiler<'ctx> {
         let releases_json_args = matches!(
             ret,
             HirType::Void | HirType::Bool | HirType::F64 | HirType::Str | HirType::Recursive(_)
-        ) && params.contains(&HirType::Json);
+        ) && params.contains(&HirType::Json)
+            && params.iter().zip(args).all(|(param, arg)| *param != HirType::Json || self.json_argument_is_plain_data(arg));
         if releases_json_args {
             self.begin_owned_json_discard_frame();
         }

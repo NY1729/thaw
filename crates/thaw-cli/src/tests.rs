@@ -2421,6 +2421,7 @@ include!("tests/http_server_options_dynamic.rs");
 include!("tests/http_connection_event.rs");
 include!("tests/self_reference_forward_bindings.rs");
 include!("tests/node_builtin_argument_validation.rs");
+include!("tests/native_closure_json_arguments.rs");
 include!("tests/shim_pruning.rs");
 include!("tests/x.rs");
 include!("tests/native_request_pause.rs");
