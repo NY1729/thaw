@@ -525,7 +525,11 @@ fn newer_or_larger(
 /// words would stop being scanned and whatever it points to would be reclaimed); on equal sizes the newer wins. The
 /// larger record contains the one-byte one, so no pointer to that base is lost.
 fn same_base_winner(older: PendingAllocation, newer: PendingAllocation) -> PendingAllocation {
-    if older.size > newer.size { older } else { newer }
+    if older.size > newer.size {
+        older
+    } else {
+        newer
+    }
 }
 
 impl PendingAllocation {
@@ -1986,14 +1990,23 @@ mod zero_size_record_tests {
             unsafe { (parent as *mut usize).write(child) };
             unsafe { slot_address.write(parent) };
             let empty = thaw_arena_alloc(0, 8) as usize;
-            assert_eq!(empty, parent, "the zero-size allocation shares the parent's base");
+            assert_eq!(
+                empty, parent,
+                "the zero-size allocation shares the parent's base"
+            );
             thaw_arena_reset();
             assert!(!was_reclaimed(parent), "the live parent was reclaimed");
-            assert!(!was_reclaimed(child), "the child reachable only through the parent was reclaimed");
+            assert!(
+                !was_reclaimed(child),
+                "the child reachable only through the parent was reclaimed"
+            );
             assert_eq!(unsafe { (child as *const usize).read() }, 0xC41D);
             // the same through the non-reset lookup used to attach wrappers to an owner
             assert!(contains_allocation(parent));
-            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            assert_eq!(
+                locate_allocation(parent).map(|(_, record)| record.size),
+                Some(16)
+            );
         })
         .join()
         .unwrap();
@@ -2017,16 +2030,35 @@ mod zero_size_record_tests {
             // precondition: the parent is a survivor in the table, then a one-byte record repeats its base (what a
             // zero-size allocation made now would log), constructed directly so the test never depends on where the
             // allocator continues
-            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            assert_eq!(
+                locate_allocation(parent).map(|(_, record)| record.size),
+                Some(16)
+            );
             PENDING_ALLOCATIONS.with(|pending| {
-                pending.borrow_mut().push(PendingAllocation { base: parent, size: 1, serial: 0 });
+                pending.borrow_mut().push(PendingAllocation {
+                    base: parent,
+                    size: 1,
+                    serial: 0,
+                });
             });
-            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            assert_eq!(
+                locate_allocation(parent).map(|(_, record)| record.size),
+                Some(16)
+            );
             thaw_arena_reset();
-            assert!(!was_reclaimed(parent), "survivor parent lost after a zero-size repeat of its base");
-            assert!(!was_reclaimed(child), "child lost after a zero-size repeat of a survivor's base");
+            assert!(
+                !was_reclaimed(parent),
+                "survivor parent lost after a zero-size repeat of its base"
+            );
+            assert!(
+                !was_reclaimed(child),
+                "child lost after a zero-size repeat of a survivor's base"
+            );
             assert_eq!(unsafe { (child as *const usize).read() }, 0xC41D);
-            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            assert_eq!(
+                locate_allocation(parent).map(|(_, record)| record.size),
+                Some(16)
+            );
         })
         .join()
         .unwrap();
@@ -2044,7 +2076,10 @@ mod zero_size_record_tests {
             for _ in 0..PENDING_SCAN_LIMIT + 8 {
                 thaw_arena_alloc(8, 8);
             }
-            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            assert_eq!(
+                locate_allocation(parent).map(|(_, record)| record.size),
+                Some(16)
+            );
             assert!(contains_allocation(parent + 15));
         })
         .join()
@@ -2092,8 +2127,14 @@ mod zero_size_record_tests {
                 let mut at = unsafe { slot_address.read() };
                 for (index, &expected) in chain.iter().enumerate() {
                     assert_eq!(at, expected, "round {round}: link {index}");
-                    assert!(!was_reclaimed(at), "round {round}: live node {index} reclaimed");
-                    assert_eq!(unsafe { (at as *const usize).add(1).read() }, 0xA000 + index);
+                    assert!(
+                        !was_reclaimed(at),
+                        "round {round}: live node {index} reclaimed"
+                    );
+                    assert_eq!(
+                        unsafe { (at as *const usize).add(1).read() },
+                        0xA000 + index
+                    );
                     at = unsafe { (at as *const usize).read() };
                 }
             }
