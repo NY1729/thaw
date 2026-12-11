@@ -951,7 +951,8 @@ fn fs_truncate_and_file_handle_sync_methods_work() {
     assert_eq!(file_count, 5);
     let path = dir.join("truncate.txt");
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Str(path.to_string_lossy().into_owned())]);
-    assert_eq!(result, r#"[4,"61626300","EBADF","RangeError","61626300"]"#);
+    // Node 22: `truncateSync(path, -1)` truncates to 0 (a negative length is clamped), it does not throw.
+    assert_eq!(result, r#"[0,"","EBADF",null,""]"#);
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
