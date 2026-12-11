@@ -2658,18 +2658,42 @@ fn json_strings_same(left: &[u8], right: &[u8]) -> bool {
 // A Box<Value> is outside thaw-arena, but generated globals/captured arena
 // cells can hold its raw pointer. Keep one arena token reachable from that
 // pointer and dispose the box when the token becomes unreachable at reset.
+/// Hasher for tables keyed by an address of this process's own allocations (never by program input, so no seed is
+/// needed): one multiply instead of SipHash. Tables keyed by JSON keys, strings or other program input must not use it.
+#[derive(Default)]
+pub(crate) struct PtrHasher(u64);
+
+impl std::hash::Hasher for PtrHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+pub(crate) type PtrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<PtrHasher>>;
+
 thread_local! {
     // The serial distinguishes an old dead root from a new Box reusing its
     // address while a Host release callback reenters this thread.
     static NEXT_ARENA_OWNED_JSON_ROOT: Cell<u64> = const { Cell::new(0) };
-    static ARENA_OWNED_JSON_ROOTS: RefCell<HashMap<usize, (usize, bool, u64)>> = RefCell::new(HashMap::new());
-    static JSON_ROOT_PINS: RefCell<HashMap<usize, (usize, bool)>> = RefCell::new(HashMap::new());
+    static ARENA_OWNED_JSON_ROOTS: RefCell<PtrMap<(usize, bool, u64)>> = RefCell::new(PtrMap::default());
+    static JSON_ROOT_PINS: RefCell<PtrMap<(usize, bool)>> = RefCell::new(PtrMap::default());
     static JSON_ROOT_LEASES: RefCell<HashMap<u64, JsonRootLease>> = RefCell::new(HashMap::new());
     static NEXT_JSON_ROOT_LEASE: Cell<u64> = const { Cell::new(0) };
     static JSON_BINDING_OWNERS: RefCell<HashMap<JsonBindingOwnerKey, JsonBindingOwnerEntry>> =
         RefCell::new(HashMap::new());
     static JSON_GLOBAL_BINDINGS: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
-    static JSON_GLOBAL_BINDING_IDS: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
+    static JSON_GLOBAL_BINDING_IDS: RefCell<PtrMap<u64>> = RefCell::new(PtrMap::default());
     static JSON_GLOBAL_CLEANUP_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 

@@ -1059,16 +1059,44 @@ impl<'ctx> HirCompiler<'ctx> {
         }
     }
 
+    /// `thaw_object_meta_used` (acquire): 0 while no accessor, descriptor flag, integrity state or deleted field
+    /// exists on any thread, so the per-field runtime lookups can be skipped.
+    pub(super) fn object_meta_used(&mut self) -> Result<inkwell::values::IntValue<'ctx>, String> {
+        let i8_type = self.context.i8_type();
+        let global = self.module.get_global("__thaw_object_meta_slot").unwrap_or_else(|| {
+            // starts at 1 ("check"): a program entry that never registers the slot stays correct
+            let global = self.module.add_global(i8_type, None, "__thaw_object_meta_slot");
+            global.set_initializer(&i8_type.const_int(1, false));
+            global.set_linkage(inkwell::module::Linkage::Internal);
+            global
+        });
+        let load = self.builder.build_load(i8_type, global.as_pointer_value(), "object_meta_used")
+            .map_err(|error| error.to_string())?;
+        let inst = load.as_instruction_value().ok_or("meta flag load is not an instruction")?;
+        inst.set_atomic_ordering(inkwell::AtomicOrdering::Acquire).map_err(|error| error.to_string())?;
+        inst.set_alignment(1).map_err(|error| error.to_string())?;
+        self.builder.build_int_compare(IntPredicate::NE, load.into_int_value(), i8_type.const_zero(), "object_meta_set")
+            .map_err(|error| error.to_string())
+    }
+
     fn compile_object_accessor(
         &mut self,
         object: PointerValue<'ctx>,
         property: &str,
         setter: bool,
     ) -> Result<PointerValue<'ctx>, String> {
+        let pointer_type = self.context.ptr_type(AddressSpace::default());
+        let used = self.object_meta_used()?;
+        let function = self.current_function();
+        let lookup = self.context.append_basic_block(function, "object_accessor_lookup");
+        let done = self.context.append_basic_block(function, "object_accessor_done");
+        let skipped_from = self.builder.get_insert_block().ok_or("no insert block")?;
+        self.builder.build_conditional_branch(used, lookup, done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(lookup);
         let property = self
             .compile_raw_string_literal(property.as_bytes())?
             .into_pointer_value();
-        self.builder
+        let found = self.builder
             .build_call(
                 self.module.get_function("thaw_object_accessor").unwrap(),
                 &[
@@ -1081,8 +1109,14 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|error| error.to_string())?
             .try_as_basic_value()
             .basic()
-            .ok_or("object accessor lookup returned no value".into())
-            .map(BasicValueEnum::into_pointer_value)
+            .ok_or("object accessor lookup returned no value")?
+            .into_pointer_value();
+        let lookup_end = self.builder.get_insert_block().ok_or("no insert block")?;
+        self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(pointer_type, "object_accessor").map_err(|error| error.to_string())?;
+        phi.add_incoming(&[(&pointer_type.const_null(), skipped_from), (&found, lookup_end)]);
+        Ok(phi.as_basic_value().into_pointer_value())
     }
 
     fn object_accessor_signature(

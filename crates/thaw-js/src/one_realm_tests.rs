@@ -253,3 +253,15 @@ fn the_default_stays_one_realm_per_package() {
     let b = register("b1", &package("exports.n = 2;", ""));
     assert_ne!(a, b);
 }
+
+#[test]
+fn the_shared_realm_does_not_mirror_its_global_writes() {
+    mode(true);
+    register("one", &package("exports.v = 1;", "exports.u = 1;"));
+    let (h, _) = resolve_export("one", "").unwrap();
+    assert!(!with_package(h, |p| Ok(p.interp.share_globals)).unwrap());
+    mode(false);
+    register("solo", &package("exports.v = 1;", "exports.u = 1;"));
+    let (h, _) = resolve_export("solo", "").unwrap();
+    assert!(with_package(h, |p| Ok(p.interp.share_globals)).unwrap());
+}

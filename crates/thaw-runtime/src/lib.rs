@@ -1236,6 +1236,23 @@ pub extern "C" fn thaw_runtime_set_pending_exception(text: *const c_char) {
     if !slot.is_null() {
         unsafe { slot.write_volatile(text) };
     }
+    // The text is a framed error string, so it is also the exception's native-text provenance: a catch that
+    // reaches it through a dynamic call (an untyped callable) must read it back as that error, not as an opaque value.
+    let native_text =
+        EXCEPTION_NATIVE_TEXT_SLOT.load(std::sync::atomic::Ordering::Acquire) as *mut *const c_char;
+    if !native_text.is_null() {
+        unsafe { native_text.write_volatile(text) };
+    }
+}
+
+/// The compiled program's native-text provenance slot (`__thaw_pending_exception_native_text`), registered next to
+/// the pending-exception slot so `thaw_runtime_set_pending_exception` can mark its text as native text.
+static EXCEPTION_NATIVE_TEXT_SLOT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[no_mangle]
+pub extern "C" fn thaw_runtime_register_exception_native_text_slot(slot: *const *const c_char) {
+    EXCEPTION_NATIVE_TEXT_SLOT.store(slot as usize, std::sync::atomic::Ordering::Release);
 }
 
 /// Called by native code right after it ran a user callback. When the callback left a pending exception this

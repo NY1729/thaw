@@ -399,6 +399,16 @@ impl<'ctx> HirCompiler<'ctx> {
 
     /// At process start: hands the runtime the names of the compiled functions.
     fn emit_stack_table_registration(&self) -> Result<(), String> {
+        // Hand the runtime the one-byte "object metadata used" slot the field accessors read.
+        if let Some(slot) = self.module.get_global("__thaw_object_meta_slot") {
+            let pointer = self.context.ptr_type(AddressSpace::default());
+            let register = self.module.get_function("thaw_object_meta_register").unwrap_or_else(|| {
+                self.module.add_function("thaw_object_meta_register",
+                    self.context.void_type().fn_type(&[pointer.into()], false), Some(inkwell::module::Linkage::External))
+            });
+            self.builder.build_call(register, &[slot.as_pointer_value().into()], "register_object_meta_slot")
+                .map_err(|error| error.to_string())?;
+        }
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             // Adapters and wrappers the compiler emits between source functions must keep the
             // frame-pointer chain unbroken, or the frames above them vanish from a stack.
