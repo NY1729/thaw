@@ -151,6 +151,14 @@ pub struct Match {
 }
 
 impl Match {
+    /// thaw: map every offset of the match through `f` (UTF-16 unit offsets to byte offsets).
+    pub fn remap(&mut self, f: impl Fn(usize) -> usize) {
+        self.range = f(self.range.start)..f(self.range.end);
+        for c in self.captures.iter_mut().flatten() {
+            *c = f(c.start)..f(c.end);
+        }
+    }
+
     /// Access a group by index, using the convention of Python's group()
     /// function. Index 0 is the total match, index 1 is the first capture
     /// group.
@@ -373,11 +381,13 @@ impl<'m> FusedIterator for NamedGroups<'m> {}
 #[derive(Debug, Clone)]
 pub struct Regex {
     cr: CompiledRegex,
+    /// thaw: a variant compiled for UTF-16 text where lone surrogates are real units (see `from_unicode_wide`).
+    wide: Option<Box<Regex>>,
 }
 
 impl From<CompiledRegex> for Regex {
     fn from(cr: CompiledRegex) -> Self {
-        Self { cr }
+        Self { cr, wide: None }
     }
 }
 
@@ -420,7 +430,32 @@ impl Regex {
             optimizer::optimize(&mut ire);
         }
         let cr = emit::emit(&ire);
-        Ok(Regex { cr })
+        Ok(Regex { cr, wide: None })
+    }
+
+    /// thaw: like `with_flags`, but for matching UTF-16 text (`find_from_utf16`): a lone surrogate unit is its own
+    /// code point (U+D800..U+DFFF) instead of the stored char U+10F800 + offset, so property escapes see it.
+    pub fn with_flags_wide<F: Into<Flags>>(pattern: &str, flags: F) -> Result<Regex, Error> {
+        let flags = flags.into();
+        let pat = pattern.chars().map(|c| match c as u32 {
+            u @ 0x10F800..=0x10FFFF => u - 0x10F800 + 0xD800,
+            u => u,
+        });
+        let mut ire = parse::try_parse_raw(pat, flags)?;
+        if !flags.no_opt {
+            optimizer::optimize(&mut ire);
+        }
+        Ok(Regex { cr: emit::emit(&ire), wide: None })
+    }
+
+    /// thaw: attach the UTF-16 variant used for text holding lone surrogates.
+    pub fn set_wide(&mut self, w: Regex) {
+        self.wide = Some(Box::new(w));
+    }
+
+    /// thaw: the UTF-16 variant, if one was attached.
+    pub fn wide(&self) -> Option<&Regex> {
+        self.wide.as_deref()
     }
 
     /// Searches `text` to find the first match.
