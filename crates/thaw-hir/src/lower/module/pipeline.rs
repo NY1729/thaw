@@ -191,6 +191,9 @@ fn class_names_referenced_as_values(
 }
 
 thread_local! {
+    /// The classes that have a class value (a token) in this program: `x instanceof k` with a dynamic `k` compares
+    /// `k` with each of these.
+    static VALUE_REFERENCED_CLASSES: RefCell<HashSet<Symbol>> = RefCell::new(HashSet::new());
     /// Definition sites recorded while lowering, moved into `HirProgram::fn_locs` at the end.
     static FN_LOCS: RefCell<HashMap<Symbol, SourceLoc>> = RefCell::new(HashMap::new());
     /// Function literals passed straight to a builtin that calls them (`[].map(x => ..)`), by start
@@ -1252,6 +1255,7 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
         return lower_normalized_module(&specialized);
     }
     let value_referenced_classes = class_names_referenced_as_values(module, &class_decls);
+    VALUE_REFERENCED_CLASSES.with(|classes| *classes.borrow_mut() = value_referenced_classes.clone());
 
     let mut signatures: HashMap<Symbol, FnSignature> = HashMap::new();
     let mut fn_decls = Vec::new();
