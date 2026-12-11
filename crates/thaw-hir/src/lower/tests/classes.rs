@@ -3074,3 +3074,23 @@ fn any_cast_to_class_receiver_is_a_dynamic_member_access() {
     let main = format!("{:?}", program.functions.iter().find(|function| function.name == "main").map(|function| &function.body));
     assert!(main.contains("__thaw_assert_class_identity"), "{main}");
 }
+
+#[test]
+fn native_number_format_lowers_literal_options_and_other_shapes_keep_the_engine_route() {
+    let native = thaw_parser::parse_typescript(
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: \"USD\" }); \
+         console.log(f.format(1.5), f.formatToParts(1.5).length); }",
+    )
+    .unwrap();
+    let program = format!("{:?}", lower_module(&native).unwrap());
+    assert!(program.contains("__thaw_intl_number_parts") && program.contains("__ThawNumberFormat_0"), "{program}");
+    for source in [
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { notation: \"compact\" }); console.log(f.format(1)); }",
+        "function main(): void { const c = \"USD\"; const f = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: c }); console.log(f.format(1)); }",
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(JSON.stringify(f.resolvedOptions())); }",
+    ] {
+        let module = thaw_parser::parse_typescript(source).unwrap();
+        let program = lower_module(&module).map(|program| format!("{program:?}")).unwrap_or_else(|error| error);
+        assert!(!program.contains("__ThawNumberFormat"), "{source}: {program}");
+    }
+}

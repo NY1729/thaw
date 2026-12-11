@@ -119,7 +119,7 @@ impl<'a> FnLowerer<'a> {
                 | "next" | "return" | "throw"
                 | "includes" | "startsWith" | "endsWith" | "equals" | "copy" | "toString"
                 | "toHex" | "toBase64" | "setFromHex" | "setFromBase64"
-                | "valueOf" | "toLocaleString" | "toLocaleDateString" | "toLocaleTimeString"
+                | "valueOf" | "toLocaleString" | "toLocaleDateString" | "toLocaleTimeString" | "__thawNumberParts"
                 | "getTime"
                 | "setTime" | "toISOString" | "getFullYear" | "getYear" | "setYear"
                 | "getMonth" | "getDate" | "getDay"
@@ -286,7 +286,7 @@ impl<'a> FnLowerer<'a> {
             | "setUTCMonth" | "setUTCDate" | "setUTCHours"
             | "setUTCMinutes" | "setUTCSeconds" | "setUTCMilliseconds"
             | "toJSON" | "toDateString" | "toTimeString" | "toUTCString"
-            | "toString" | "valueOf" | "toLocaleString"
+            | "toString" | "valueOf" | "toLocaleString" | "__thawNumberParts"
             | "toLocaleDateString" | "toLocaleTimeString") {
             let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
             // Preserve Bytes here: normalizing it to Array would change
@@ -298,7 +298,7 @@ impl<'a> FnLowerer<'a> {
             let mut bindings = vec![(receiver_name.clone(), receiver_type.clone(), receiver)];
             // The locale methods read their options object literal's source properties,
             // so their arguments must reach `lower_intl_arguments` unlowered.
-            let keep_arguments = property.sym.starts_with("toLocale");
+            let keep_arguments = property.sym.starts_with("toLocale") || property.sym == *"__thawNumberParts";
             let (arguments, spread_bindings) = if keep_arguments {
                 (Vec::new(), Vec::new())
             } else {
@@ -1196,7 +1196,7 @@ impl<'a> FnLowerer<'a> {
             }
             "toJSON" | "toDateString" | "toTimeString" | "toUTCString" | "toString"
             | "valueOf" | "equals" | "toLocaleString" | "toLocaleDateString"
-            | "toLocaleTimeString" => {
+            | "toLocaleTimeString" | "__thawNumberParts" => {
                 self.lower_native_conversion_method(member, property, call)
             }
             "copy" => self.lower_native_bytes_copy(member, call),

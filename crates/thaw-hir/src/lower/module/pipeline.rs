@@ -208,7 +208,31 @@ fn record_fn_loc(name: &str, span: swc_common::Span) {
     }
 }
 
+thread_local! {
+    /// Whether `new Intl.NumberFormat` is lowered natively, and whether the current attempt rewrote one.
+    static NATIVE_NUMBER_FORMAT: Cell<bool> = const { Cell::new(true) };
+    static NATIVE_NUMBER_FORMAT_USED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Lowers with native `Intl.NumberFormat`; if that attempt fails, lowers again without it, so a program using
+/// a member or option the native class lacks keeps its engine route (and its exact error) rather than a new one.
 pub fn lower_module(module: &Module) -> Result<HirProgram, String> {
+    NATIVE_NUMBER_FORMAT.with(|on| on.set(true));
+    NATIVE_NUMBER_FORMAT_USED.with(|used| used.set(false));
+    let first = lower_module_attempt(module);
+    if first.is_ok() || !NATIVE_NUMBER_FORMAT_USED.with(Cell::get) {
+        return first;
+    }
+    if let (Err(reason), true) = (&first, std::env::var_os("THAW_INTL_REPORT").is_some()) {
+        eprintln!("thaw: Intl.NumberFormat stays on the engine: {reason}");
+    }
+    NATIVE_NUMBER_FORMAT.with(|on| on.set(false));
+    let second = lower_module_attempt(module);
+    NATIVE_NUMBER_FORMAT.with(|on| on.set(true));
+    second
+}
+
+fn lower_module_attempt(module: &Module) -> Result<HirProgram, String> {
     // The first attempt also keeps `undefined` through returns, initialisers, container
     // writes and object literals; if that analysis changed anything and the module no
     // longer lowers, the plain analysis decides.
@@ -379,6 +403,7 @@ fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
     let merged = enum_keys_as_literals(&merged);
     let merged = promote_prototype_mutated_functions(&merged);
     let normalized = normalize_top_level_destructuring(&merged)?;
+    let normalized = native_number_formats(&normalized);
     let normalized = lift_local_classes(&normalized);
     let normalized = lift_capturing_classes(&normalized);
     let normalized = lift_local_type_declarations(&normalized);

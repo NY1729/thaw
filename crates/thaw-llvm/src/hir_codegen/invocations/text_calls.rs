@@ -754,7 +754,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     .basic()
                     .ok_or("charCodeAt returned no value".to_string());
             }
-            "__thaw_intl_compare" | "__thaw_intl_number" | "__thaw_intl_date" => {
+            "__thaw_intl_compare" | "__thaw_intl_number" | "__thaw_intl_number_parts" | "__thaw_intl_date" => {
                 // Implemented by the optional thaw-intl archive (linked only when this
                 // flag is set); the operands are already typed by HIR inference.
                 self.uses_intl = true;

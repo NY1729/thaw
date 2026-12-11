@@ -248,6 +248,103 @@ pub unsafe extern "C" fn thaw_intl_number(
     to_native(&format_number(value, &locale, &options))
 }
 
+/// `Intl.NumberFormat.prototype.formatToParts` for the styles `format_number` covers: the formatted text split
+/// into typed parts. The group and decimal symbols are learned from a probe in the same locale and options, so
+/// the split follows the locale's data rather than assuming `,` and `.`.
+fn number_parts(value: f64, locale: &str, options: &Options) -> String {
+    let text = format_number(value, locale, options);
+    let style = options.get("style").map_or("decimal", String::as_str);
+    let mut parts: Vec<(&'static str, String)> = Vec::new();
+    if value.is_nan() {
+        parts.push(("nan", text));
+    } else {
+        let mut probe = options.clone();
+        probe.insert("style".into(), "decimal".into());
+        probe.insert("useGrouping".into(), "true".into());
+        probe.insert("minimumFractionDigits".into(), "1".into());
+        probe.insert("maximumFractionDigits".into(), "1".into());
+        probe.remove("minimumSignificantDigits");
+        probe.remove("maximumSignificantDigits");
+        let sample: Vec<char> = format_number(1111111.5, locale, &probe).chars().collect();
+        let decimal = sample.len().checked_sub(2).map(|at| sample[at]);
+        let group = sample.iter().copied().find(|c| !c.is_numeric());
+        let mut seen_decimal = false;
+        let mut pending = String::new();
+        let flush = |pending: &mut String, parts: &mut Vec<(&'static str, String)>| {
+            if pending.is_empty() {
+                return;
+            }
+            let kind = if style == "currency" && !pending.chars().all(char::is_whitespace) {
+                "currency"
+            } else {
+                "literal"
+            };
+            parts.push((kind, std::mem::take(pending)));
+        };
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_numeric() {
+                flush(&mut pending, &mut parts);
+                let mut run = String::new();
+                while i < chars.len() && chars[i].is_numeric() {
+                    run.push(chars[i]);
+                    i += 1;
+                }
+                parts.push((if seen_decimal { "fraction" } else { "integer" }, run));
+                continue;
+            }
+            let between_digits = i > 0
+                && chars[i - 1].is_numeric()
+                && chars.get(i + 1).is_some_and(|next| next.is_numeric());
+            let single = match c {
+                _ if between_digits && Some(c) == decimal && !seen_decimal => {
+                    seen_decimal = true;
+                    Some("decimal")
+                }
+                _ if between_digits && Some(c) == group && !seen_decimal => Some("group"),
+                '-' | '\u{2212}' => Some("minusSign"),
+                '+' => Some("plusSign"),
+                '%' => Some("percentSign"),
+                '\u{221e}' => Some("infinity"),
+                _ if c.is_whitespace() && pending.is_empty() => Some("literal"),
+                _ => None,
+            };
+            match single {
+                Some(kind) => {
+                    flush(&mut pending, &mut parts);
+                    parts.push((kind, c.to_string()));
+                }
+                None => pending.push(c),
+            }
+            i += 1;
+        }
+        flush(&mut pending, &mut parts);
+    }
+    parts
+        .into_iter()
+        .map(|(kind, value)| format!("{kind}\u{1f}{value}"))
+        .collect::<Vec<_>>()
+        .join("\u{1e}")
+}
+
+/// `Intl.NumberFormat(locales, options).formatToParts(value)` as `type US value` records joined by RS (the
+/// generated class splits them; decoding JSON would pull the engine's JSON machinery into the program).
+///
+/// # Safety
+/// `locales` and `opts` must be null or NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_intl_number_parts(
+    value: f64,
+    locales: *const c_char,
+    opts: *const c_char,
+) -> *const c_char {
+    let locale = resolve_locale(&unsafe { text(locales) });
+    let options = parse_options(&unsafe { text(opts) });
+    to_native(&number_parts(value, &locale, &options))
+}
+
 // --------------------------------------------------------------------- date
 
 fn local_time_zone() -> String {
@@ -598,8 +695,9 @@ pub fn js_native(name: &str, a: &[String]) -> Option<String> {
 
 /// Referenced by embedders that re-export this crate's `thaw_intl_*` C symbols from their own staticlib,
 /// so the linker keeps them.
-pub fn keep_c_exports() -> [usize; 3] {
+pub fn keep_c_exports() -> [usize; 4] {
     [
+        thaw_intl_number_parts as *const () as usize,
         thaw_intl_compare as *const () as usize,
         thaw_intl_number as *const () as usize,
         thaw_intl_date as *const () as usize,
