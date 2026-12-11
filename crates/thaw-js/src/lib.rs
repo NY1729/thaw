@@ -5654,6 +5654,9 @@ impl Interp {
             }
             a::Pat::Assign(d) => {
                 let v = if matches!(value, Value::Undefined) {
+                    if let a::Pat::Ident(id) = &*d.left {
+                        hint_class_name(self, &d.right, &id.id.sym);
+                    }
                     let v = self.eval(&d.right, scope)?;
                     if let a::Pat::Ident(id) = &*d.left {
                         name_if_anonymous_def(&d.right, &v, &id.id.sym);
@@ -5716,6 +5719,7 @@ impl Interp {
                             let mut v = self.get(&value, &k)?;
                             if matches!(v, Value::Undefined) {
                                 if let Some(d) = &ap.value {
+                                    hint_class_name(self, d, &k);
                                     v = self.eval(d, scope)?;
                                     name_if_anonymous_def(d, &v, &k);
                                 }
@@ -5770,6 +5774,9 @@ impl Interp {
         let mut value = value;
         if let a::Pat::Assign(d) = pat {
             if matches!(value, Value::Undefined) {
+                if let a::Pat::Ident(id) = &*d.left {
+                    hint_class_name(self, &d.right, &id.id.sym);
+                }
                 value = self.eval(&d.right, scope)?;
                 if let a::Pat::Ident(id) = &*d.left {
                     name_if_anonymous_def(&d.right, &value, &id.id.sym);
@@ -7079,10 +7086,37 @@ impl Interp {
         }
     }
 
+    /// The `with` object that binds `name` for a reference resolved from `scope`, when one is found before any
+    /// declared binding.
+    fn resolve_with_binding(&mut self, scope: &Rc<Scope>, name: &str) -> R<Option<Obj>> {
+        let bit = name_bit(name);
+        let mut cur: Option<&Scope> = Some(scope);
+        while let Some(s) = cur {
+            if s.mask.get() & bit != 0 {
+                if let Some(o) = &s.with {
+                    if self.with_has(o, name)? {
+                        return Ok(Some(o.clone()));
+                    }
+                } else if s.vars.borrow().contains_key(name) {
+                    return Ok(None);
+                }
+            }
+            cur = s.parent.as_deref();
+        }
+        Ok(None)
+    }
+
     fn exec_var(&mut self, v: &a::VarDecl, scope: &Rc<Scope>) -> R<()> {
         let is_var = matches!(v.kind, a::VarDeclKind::Var);
         let mutable = !matches!(v.kind, a::VarDeclKind::Const);
         for d in &v.decls {
+            // `var x = init` resolves `x` before `init` runs: a `with` object that has it keeps the write
+            let with_target = match (&d.name, &d.init) {
+                (a::Pat::Ident(id), Some(_)) if is_var && scope.in_with => {
+                    self.resolve_with_binding(scope, &id.id.sym)?
+                }
+                _ => None,
+            };
             let value = match &d.init {
                 Some(e) => {
                     if let a::Pat::Ident(id) = &d.name {
@@ -7101,6 +7135,10 @@ impl Interp {
                     let name = self.intern(&id.id.sym);
                     scope.declare_rc(name, value, mutable);
                 }
+                a::Pat::Ident(id) if with_target.is_some() => {
+                    let o = Value::Object(with_target.expect("checked"));
+                    self.set_impl(&o, &id.id.sym, value, scope.strict.get())?
+                }
                 a::Pat::Ident(id) => {
                     self.assign_var(scope, &id.id.sym, value, scope.strict.get())?
                 }
@@ -7109,6 +7147,16 @@ impl Interp {
             }
         }
         Ok(())
+    }
+
+    /// A key deleted by the loop body before it is visited is skipped (a proxy is not asked again).
+    pub(crate) fn for_in_still_present(&mut self, target: &Value, key: &str) -> R<bool> {
+        match target {
+            Value::Object(o) if !matches!(&*o.kind.borrow(), Kind::Proxy(_) | Kind::Global) => {
+                self.has_property(target, key)
+            }
+            _ => Ok(true),
+        }
     }
 
     /// The names a `for-in` visits: own enumerable keys, then inherited enumerable ones (shadowed names once).
@@ -7380,11 +7428,23 @@ impl Interp {
                 Ok(())
             }
             a::Stmt::ForIn(f) => {
+                // Annex B: `for (var a = init in obj)` evaluates and assigns the initializer first
+                if let a::ForHead::VarDecl(v) = &f.left {
+                    if let (a::VarDeclKind::Var, [d]) = (&v.kind, v.decls.as_slice()) {
+                        if let Some(init) = &d.init {
+                            let value = self.eval(init, scope)?;
+                            self.bind_pattern(&d.name, value, scope, false)?;
+                        }
+                    }
+                }
                 let head_scope = self.head_tdz_scope(&f.left, scope);
                 let target = self.eval(&f.right, &head_scope)?;
                 let keys = self.for_in_keys(&target)?;
                 for key in keys {
                     self.check_deadline()?;
+                    if !self.for_in_still_present(&target, &key)? {
+                        continue;
+                    }
                     let iter = Scope::new(Some(scope.clone()));
                     self.bind_for_head(&f.left, Value::Str(key.into()), &iter)?;
                     if step(self.exec(&f.body, &iter))? {
@@ -7528,6 +7588,8 @@ impl Interp {
                         a::PropOrSpread::Prop(p) => match &**p {
                             a::Prop::KeyValue(kv) => {
                                 let k = self.prop_name(&kv.key, scope)?;
+                                let key_name = self.fn_name_of_key(&k);
+                                hint_class_name(self, &kv.value, &key_name);
                                 let v = self.eval(&kv.value, scope)?;
                                 // `__proto__: v` (identifier or string key, not computed) sets the prototype
                                 // when `v` is an object or null, and is otherwise ignored; it never creates a key
@@ -10156,6 +10218,8 @@ mod sab_tests;
 #[cfg(test)]
 mod scope_odds_tests;
 #[cfg(test)]
+mod script_odds_tests;
+#[cfg(test)]
 mod shadow_realm_tests;
 #[cfg(test)]
 mod singleton_misc_tests;
@@ -10210,6 +10274,8 @@ mod costack_cap_tests;
 mod cross_interp_symbol_tests;
 #[cfg(test)]
 mod ipc_tests;
+#[cfg(test)]
+mod one_realm_tests;
 #[cfg(test)]
 mod shared_globals_tests;
 #[cfg(test)]

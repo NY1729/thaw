@@ -100,6 +100,7 @@ impl<'a> FnLowerer<'a> {
             keep_error_record_live: false,
             live_owner_constructor_token: false,
             symbol_event_names: false,
+            keep_async_callbacks: false,
             projecting_class_methods: Vec::new(),
             dynamic_callback_parameter: None,
             text_identity_pending: false,
