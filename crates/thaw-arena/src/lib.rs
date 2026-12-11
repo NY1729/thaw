@@ -472,7 +472,7 @@ fn flush_pending(
         };
         // an earlier record at this base that is larger (see `same_base_winner`) stays
         match allocations.get(&record.base) {
-            Some(known) if known.generation == generation && known.size > fresh.size => {}
+            Some(known) if known.size > fresh.size => {}
             _ => {
                 allocations.insert(record.base, fresh);
             }
@@ -497,11 +497,26 @@ fn nearest_allocation(
         .next_back()
         .map(|(&base, &record)| (base, record));
     match (from_pending, from_table) {
-        (Some(new), Some((base, _))) if new.base >= base => {
-            Some((new.base, new.into_record(generation)))
+        (Some(new), Some((base, known))) if new.base >= base => {
+            Some(newer_or_larger(new, base, known, generation))
         }
         (Some(new), None) => Some((new.base, new.into_record(generation))),
         (_, table) => table,
+    }
+}
+
+/// A pending record against the table record at (or below) the same base: the newer wins, except that a one-byte
+/// repeat of a larger survivor's base never replaces it.
+fn newer_or_larger(
+    new: PendingAllocation,
+    table_base: usize,
+    known: AllocRecord,
+    generation: usize,
+) -> (usize, AllocRecord) {
+    if new.base == table_base && known.size > new.size {
+        (table_base, known)
+    } else {
+        (new.base, new.into_record(generation))
     }
 }
 
@@ -547,8 +562,8 @@ fn locate_allocation(pointer: usize) -> Option<(usize, AllocRecord)> {
                 .next_back()
                 .map(|(&base, &record)| (base, record));
             let (base, record) = match (from_pending, from_table) {
-                (Some(new), Some((base, _))) if new.base >= base => {
-                    (new.base, new.into_record(generation))
+                (Some(new), Some((base, known))) if new.base >= base => {
+                    newer_or_larger(new, base, known, generation)
                 }
                 (Some(new), None) => (new.base, new.into_record(generation)),
                 (_, Some(table)) => table,
@@ -1111,6 +1126,235 @@ pub extern "C" fn thaw_arena_reset() {
     }
 }
 
+/// The pending log, split into strictly descending runs. The bump arena allocates downward inside a chunk, so the
+/// log is a handful of descending runs (one per chunk, plus one whenever the direction breaks: a new chunk at a
+/// higher address, a zero-size allocation repeating a base, the first allocation after a reset). Lookups binary
+/// search each run; no sort is needed. More than `MAX_FRESH_RUNS` runs fall back to one sorted run.
+struct FreshIndex {
+    records: Vec<PendingAllocation>,
+    runs: Vec<FreshRun>,
+}
+
+/// `records[start..end]` descend strictly by base; `lo..hi` is their address extent.
+struct FreshRun {
+    start: usize,
+    end: usize,
+    lo: usize,
+    hi: usize,
+}
+
+const MAX_FRESH_RUNS: usize = 32;
+
+fn split_runs(records: &[PendingAllocation]) -> Vec<FreshRun> {
+    let mut runs: Vec<FreshRun> = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let end = record.base + record.size;
+        match runs.last_mut() {
+            Some(run) if record.base < records[index - 1].base => {
+                run.end = index + 1;
+                run.lo = run.lo.min(record.base);
+                run.hi = run.hi.max(end);
+            }
+            _ => runs.push(FreshRun { start: index, end: index + 1, lo: record.base, hi: end }),
+        }
+    }
+    runs
+}
+
+/// The records sorted by base, a repeated base keeping the newest (the reference ordering).
+fn sorted_fresh(log: &[PendingAllocation]) -> Vec<PendingAllocation> {
+    let mut sorted = log.to_vec();
+    sorted.sort_by_key(|record| record.base);
+    sorted.dedup_by(|later, earlier| {
+        let same = later.base == earlier.base;
+        if same {
+            *earlier = same_base_winner(*earlier, *later);
+        }
+        same
+    });
+    sorted
+}
+
+impl FreshIndex {
+    fn new(mut records: Vec<PendingAllocation>) -> Self {
+        let mut runs = split_runs(&records);
+        if runs.len() > MAX_FRESH_RUNS {
+            // one descending run, a repeated base keeping the newest
+            let mut sorted = sorted_fresh(&records);
+            sorted.reverse();
+            records = sorted;
+            runs = split_runs(&records);
+        }
+        Self { records, runs }
+    }
+
+    fn lo(&self) -> Option<usize> {
+        self.runs.iter().map(|run| run.lo).min()
+    }
+
+    fn hi(&self) -> Option<usize> {
+        self.runs.iter().map(|run| run.hi).max()
+    }
+
+    /// The same answer as `nearest_allocation` over the sorted records: the allocation with the greatest base
+    /// `<= pointer` (the newest record on a tie), whether or not it contains `pointer`.
+    fn nearest(
+        &self,
+        allocations: &BTreeMap<usize, AllocRecord>,
+        generation: usize,
+        pointer: usize,
+    ) -> Option<(usize, AllocRecord)> {
+        let mut best: Option<PendingAllocation> = None;
+        for run in &self.runs {
+            let slice = &self.records[run.start..run.end];
+            let index = slice.partition_point(|record| record.base > pointer);
+            if let Some(&record) = slice.get(index) {
+                // a repeated base: the larger record wins, the later (newer) run on equal sizes
+                best = Some(match best {
+                    Some(current) if current.base > record.base => current,
+                    Some(current) if current.base == record.base => same_base_winner(current, record),
+                    _ => record,
+                });
+            }
+        }
+        let from_table = allocations
+            .range(..=pointer)
+            .next_back()
+            .map(|(&base, &record)| (base, record));
+        match (best, from_table) {
+            (Some(new), Some((base, known))) if new.base >= base => {
+                Some(newer_or_larger(new, base, known, generation))
+            }
+            (Some(new), None) => Some((new.base, new.into_record(generation))),
+            (_, table) => table,
+        }
+    }
+}
+
+/// Survivors (the live records, in base order) and the dead address ranges (sorted, disjoint): the extent of every
+/// fresh run minus the live allocations inside it, plus each dead record of the old table. Work is proportional to
+/// the survivors and the runs, not to the number of allocations.
+fn sweep_by_runs(
+    table: &BTreeMap<usize, AllocRecord>,
+    fresh: &FreshIndex,
+    live: &mut Vec<(usize, AllocRecord)>,
+) -> (Vec<(usize, AllocRecord)>, Vec<(usize, usize)>) {
+    live.sort_unstable_by_key(|(base, _)| *base);
+    live.dedup_by_key(|(base, _)| *base);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for run in &fresh.runs {
+        let mut from = run.lo;
+        let mut index = live.partition_point(|(base, _)| *base < run.lo);
+        while index < live.len() && live[index].0 < run.hi {
+            let (base, record) = live[index];
+            if base > from {
+                ranges.push((from, base));
+            }
+            from = from.max(base + record.size);
+            index += 1;
+        }
+        if from < run.hi {
+            ranges.push((from, run.hi));
+        }
+    }
+    for (&base, record) in table {
+        if live.binary_search_by_key(&base, |(live_base, _)| *live_base).is_err() {
+            ranges.push((base, base + record.size));
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    (live.clone(), merged)
+}
+
+/// The sweep the runs replaced: every record, old and fresh, in base order (a fresh record replaces a table record
+/// with the same base); live ones survive, dead ones form the reclaimed ranges. Kept as the cross-check.
+fn reference_sweep(
+    table: &BTreeMap<usize, AllocRecord>,
+    fresh: &[PendingAllocation],
+    live_sorted: &[usize],
+    generation: usize,
+) -> (Vec<(usize, AllocRecord)>, Vec<(usize, usize)>) {
+    let mut survivors = Vec::new();
+    // the dead records themselves (base, end): the reference's coalesced ranges also bridge the gaps between them
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut next_live = 0;
+    let mut table = table.iter().map(|(&base, &record)| (base, record)).peekable();
+    let mut fresh_records = fresh
+        .iter()
+        .map(|record| (record.base, record.into_record(generation)))
+        .peekable();
+    loop {
+        let take_table = match (table.peek(), fresh_records.peek()) {
+            (Some(old), Some(new)) => {
+                if old.0 == new.0 {
+                    // a survivor repeated by a one-byte fresh record stays the survivor record
+                    if old.1.size > new.1.size {
+                        fresh_records.next();
+                    } else {
+                        table.next();
+                    }
+                    continue;
+                }
+                old.0 < new.0
+            }
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let (base, record) = if take_table { table.next() } else { fresh_records.next() }
+            .expect("peeked record");
+        while next_live < live_sorted.len() && live_sorted[next_live] < base {
+            next_live += 1;
+        }
+        if live_sorted.get(next_live) == Some(&base) {
+            survivors.push((base, record));
+        } else {
+            ranges.push((base, base + record.size));
+        }
+    }
+    (survivors, ranges)
+}
+
+/// Panics unless the run-based sweep kept exactly the reference survivors, reclaims every byte the reference
+/// reclaims, and reclaims nothing a survivor occupies.
+fn check_sweep_equivalence(
+    survivors: &[(usize, AllocRecord)],
+    ranges: &[(usize, usize)],
+    expected_survivors: &[(usize, AllocRecord)],
+    expected_ranges: &[(usize, usize)],
+) {
+    let key = |list: &[(usize, AllocRecord)]| -> Vec<(usize, usize, usize, u64)> {
+        list.iter().map(|(base, r)| (*base, r.size, r.generation, r.serial)).collect()
+    };
+    assert_eq!(key(survivors), key(expected_survivors), "survivor sets differ");
+    for &(start, end) in expected_ranges {
+        let covering = ranges.partition_point(|&(s, _)| s <= start).checked_sub(1).map(|i| ranges[i]);
+        assert!(
+            covering.is_some_and(|(s, e)| s <= start && end <= e),
+            "reference range {start:#x}..{end:#x} is not reclaimed"
+        );
+    }
+    for &(base, record) in survivors {
+        let after = ranges.partition_point(|&(s, _)| s < base + record.size);
+        let overlaps = after.checked_sub(1).is_some_and(|i| ranges[i].1 > base);
+        assert!(!overlaps, "survivor {base:#x} (+{}) is inside a reclaimed range", record.size);
+    }
+}
+
+/// `THAW_ARENA_CHECK_SWEEP=1` (and every test build) cross-checks each tracing reset against the reference sweep.
+fn sweep_check_enabled() -> bool {
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test)
+        || *CHECK.get_or_init(|| std::env::var("THAW_ARENA_CHECK_SWEEP").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 fn reset_inner() {
     let Some(_reset_guard) = ResetGuard::acquire() else {
         return;
@@ -1141,27 +1385,31 @@ fn reset_inner() {
         let mut allocations = allocations.borrow_mut();
         // Allocations since the last settle are sorted once and consulted in place; only the
         // live ones are ever inserted into the ordered map.
-        let mut fresh = PENDING_ALLOCATIONS.with(|fresh| std::mem::take(&mut *fresh.borrow_mut()));
-        stats::PEAK_PENDING.with(|c| c.set(c.get().max(fresh.len() as u64)));
-        fresh.sort_by_key(|record| record.base);
-        // A repeated base (a zero-size allocation) keeps the newest record, as a map insert did.
-        fresh.dedup_by(|later, earlier| {
-            let same = later.base == earlier.base;
-            if same {
-                *earlier = same_base_winner(*earlier, *later);
-            }
-            same
-        });
+        let fresh_log = PENDING_ALLOCATIONS.with(|fresh| std::mem::take(&mut *fresh.borrow_mut()));
+        stats::PEAK_PENDING.with(|c| c.set(c.get().max(fresh_log.len() as u64)));
+        let check = sweep_check_enabled();
+        let reference_fresh = check.then(|| sorted_fresh(&fresh_log));
+        let fresh = FreshIndex::new(fresh_log);
         let current_generation = RETAINED.with(|retained| retained.borrow().len());
-        let nearest =
-            |pointer: usize| nearest_allocation(&allocations, &fresh, current_generation, pointer);
+        let nearest = |pointer: usize| {
+            let found = fresh.nearest(&allocations, current_generation, pointer);
+            if let Some(sorted) = &reference_fresh {
+                let expected = nearest_allocation(&allocations, sorted, current_generation, pointer);
+                assert_eq!(
+                    found.map(|(base, record)| (base, record.size, record.serial)),
+                    expected.map(|(base, record)| (base, record.size, record.serial)),
+                    "run lookup disagrees with the sorted lookup at {pointer:#x}"
+                );
+            }
+            found
+        };
         // `arena_hi` is inclusive: a one-past-the-end pointer still resolves to its allocation.
         let arena_lo = allocations
             .keys()
             .next()
             .copied()
             .into_iter()
-            .chain(fresh.first().map(|record| record.base))
+            .chain(fresh.lo())
             .min()
             .unwrap_or(usize::MAX);
         let arena_hi = allocations
@@ -1169,7 +1417,7 @@ fn reset_inner() {
             .next_back()
             .map(|(&base, record)| base + record.size)
             .into_iter()
-            .chain(fresh.iter().map(|record| record.base + record.size).max())
+            .chain(fresh.hi())
             .max()
             .unwrap_or(0);
         let (refs_lo, refs_hi) = REFERENCES.with(|references| {
@@ -1202,6 +1450,7 @@ fn reset_inner() {
         });
         let phase = stats::stats_enabled().then(std::time::Instant::now);
         let mut live = AddrSet::default();
+        let mut live_records: Vec<(usize, AllocRecord)> = Vec::new();
         let mut owners = AddrSet::default();
         let mut generations = HashSet::new();
         let mut activated: HashSet<usize> = HashSet::new();
@@ -1238,6 +1487,7 @@ fn reset_inner() {
                     continue;
                 }
                 generations.insert(record.generation);
+                live_records.push((start, record));
                 for offset in (0..size.saturating_sub(std::mem::size_of::<usize>() - 1))
                     .step_by(std::mem::size_of::<usize>())
                 {
@@ -1287,63 +1537,23 @@ fn reset_inner() {
                     })
             });
         });
-        // Every record, old and fresh, in base order (a fresh record replaces a table record
-        // with the same base): live ones form the new table, dead ones the reclaimed ranges.
-        let mut survivors = Vec::new();
-        // Records come in base order, so the live starts are walked in step instead of hashed.
-        let mut live_sorted: Vec<usize> = live.iter().copied().collect();
-        live_sorted.sort_unstable();
-        let mut next_live = 0;
-        let mut after_survivor = true;
+        // Survivors are the live records; everything else the fresh runs and the old table held is dead.
+        let (survivors, dead_ranges) = sweep_by_runs(&allocations, &fresh, &mut live_records);
+        if let Some(sorted) = &reference_fresh {
+            let mut live_starts: Vec<usize> = live.iter().copied().collect();
+            live_starts.sort_unstable();
+            let (expected_survivors, expected_ranges) =
+                reference_sweep(&allocations, sorted, &live_starts, current_generation);
+            check_sweep_equivalence(&survivors, &dead_ranges, &expected_survivors, &expected_ranges);
+        }
         RECLAIMED.with(|ranges| {
-            let mut ranges = ranges.borrow_mut();
-            ranges.clear();
-            let mut table = allocations
-                .iter()
-                .map(|(&base, &record)| (base, record))
-                .peekable();
-            let mut fresh_records = fresh
-                .iter()
-                .map(|record| (record.base, record.into_record(current_generation)))
-                .peekable();
-            loop {
-                let take_table = match (table.peek(), fresh_records.peek()) {
-                    (Some(old), Some(new)) => {
-                        if old.0 == new.0 {
-                            table.next();
-                            continue;
-                        }
-                        old.0 < new.0
-                    }
-                    (Some(_), None) => true,
-                    (None, Some(_)) => false,
-                    (None, None) => break,
-                };
-                let (base, record) = if take_table {
-                    table.next()
-                } else {
-                    fresh_records.next()
-                }
-                .expect("peeked record");
-                while next_live < live_sorted.len() && live_sorted[next_live] < base {
-                    next_live += 1;
-                }
-                if live_sorted.get(next_live) == Some(&base) {
-                    survivors.push((base, record));
-                    after_survivor = true;
-                } else {
-                    if stats::poison_enabled() {
-                        // Dead memory: any later read through a stale pointer shows 0xDD.
-                        unsafe { (base as *mut u8).write_bytes(0xDD, record.size) };
-                    }
-                    // Dead records with no survivor between them form one range.
-                    match ranges.last_mut() {
-                        Some(last) if !after_survivor => last.1 = base + record.size,
-                        _ => ranges.push((base, base + record.size)),
-                    }
-                    after_survivor = false;
+            if stats::poison_enabled() {
+                for &(start, end) in &dead_ranges {
+                    // Dead memory: any later read through a stale pointer shows 0xDD.
+                    unsafe { (start as *mut u8).write_bytes(0xDD, end - start) };
                 }
             }
+            *ranges.borrow_mut() = dead_ranges;
         });
         let live_bytes: u64 = survivors.iter().map(|(_, r)| r.size as u64).sum();
         stats::LIVE_AFTER_RESET.with(|c| c.set(live_bytes));
@@ -1352,6 +1562,7 @@ fn reset_inner() {
         *allocations = survivors.into_iter().collect();
         // Keep a modest buffer for the next cycle's records: regrowing it from empty (and
         // faulting its pages in again) every reset costs more than the 3 MB it holds.
+        let mut fresh = fresh.records;
         fresh.clear();
         fresh.shrink_to(RETAINED_PENDING_RECORDS);
         PENDING_ALLOCATIONS.with(|pending| {
@@ -2047,5 +2258,79 @@ mod zero_size_record_tests {
         })
         .join()
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod run_sweep_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % bound
+        }
+    }
+
+    /// Random pending logs (descending runs, repeated bases, zero-size records), old survivors and live sets: the
+    /// run-based sweep and lookup must agree with the sorted reference on every one.
+    #[test]
+    fn run_based_sweep_matches_the_sorted_reference() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for round in 0..3000 {
+            let mut log = Vec::new();
+            let mut serial = 0;
+            let runs = 1 + rng.next(if round % 7 == 0 { 40 } else { 4 });
+            for run in 0..runs {
+                // chunks never overlap: every run gets its own address region
+                let mut top = 0x10_0000 + run as usize * 0x2_0000 + 0x1_0000;
+                for _ in 0..rng.next(30) {
+                    let size = rng.next(48) as usize;
+                    top = top.saturating_sub(size.max(1) + rng.next(3) as usize * 8).max(0x1000);
+                    serial += 1;
+                    log.push(PendingAllocation { base: top, size: size.max(1), serial });
+                }
+                if rng.next(4) == 0 {
+                    if let Some(&last) = log.last() {
+                        // the same base again, as a zero-size allocation does
+                        serial += 1;
+                        log.push(PendingAllocation { base: last.base, size: 1, serial });
+                    }
+                }
+            }
+            let mut table = BTreeMap::new();
+            for _ in 0..rng.next(6) {
+                let base = 0x80_0000 + rng.next(64) as usize * 0x100;
+                table.insert(base, AllocRecord { size: 1 + rng.next(64) as usize, generation: 0, serial: 1000 + base as u64 });
+            }
+            let sorted = sorted_fresh(&log);
+            let generation = 1;
+            let index = FreshIndex::new(log.clone());
+            for _ in 0..40 {
+                let pointer = 0x800 + rng.next(0x90_0000) as usize;
+                let found = index.nearest(&table, generation, pointer).map(|(b, r)| (b, r.size, r.serial));
+                let expected = nearest_allocation(&table, &sorted, generation, pointer).map(|(b, r)| (b, r.size, r.serial));
+                assert_eq!(found, expected, "round {round} pointer {pointer:#x}");
+            }
+            let mut live: Vec<(usize, AllocRecord)> = Vec::new();
+            for record in &sorted {
+                if rng.next(4) == 0 {
+                    live.push((record.base, record.into_record(generation)));
+                }
+            }
+            for (&base, &record) in &table {
+                if rng.next(3) == 0 && !live.iter().any(|(b, _)| *b == base) {
+                    live.push((base, record));
+                }
+            }
+            let mut live_starts: Vec<usize> = live.iter().map(|(b, _)| *b).collect();
+            live_starts.sort_unstable();
+            let (survivors, ranges) = sweep_by_runs(&table, &index, &mut live);
+            let (expected_survivors, expected_ranges) = reference_sweep(&table, &sorted, &live_starts, generation);
+            check_sweep_equivalence(&survivors, &ranges, &expected_survivors, &expected_ranges);
+        }
     }
 }
