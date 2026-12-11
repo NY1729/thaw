@@ -3088,6 +3088,9 @@ fn native_number_format_lowers_literal_options_and_other_shapes_keep_the_engine_
         "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { notation: \"compact\" }); console.log(f.format(1)); }",
         "function main(): void { const c = \"USD\"; const f = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: c }); console.log(f.format(1)); }",
         "function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(JSON.stringify(f.resolvedOptions())); }",
+        "function main(): void { const f: any = new Intl.NumberFormat(\"en-US\"); console.log(f.format(1)); }",
+        "function show(f: any): string { return f.format(1); } function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(show(f)); }",
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(f instanceof Intl.NumberFormat); }",
     ] {
         let module = thaw_parser::parse_typescript(source).unwrap();
         let program = lower_module(&module).map(|program| format!("{program:?}")).unwrap_or_else(|error| error);

@@ -8,6 +8,8 @@
 /// The generated classes still to be placed at the top of the module.
 struct NativeNumberFormats {
     classes: Vec<ModuleItem>,
+    /// `const f = new Intl.NumberFormat(..)` bindings used only as `f.format` / `f.formatToParts`.
+    bindings: HashSet<String>,
 }
 
 impl NativeNumberFormats {
@@ -68,17 +70,53 @@ impl NativeNumberFormats {
     }
 }
 
-impl swc_ecma_visit::VisitMut for NativeNumberFormats {
-    fn visit_mut_expr(&mut self, expr: &mut Expr) {
-        expr.visit_mut_children_with(self);
-        let Expr::New(new) = expr else { return };
-        let Expr::Member(member) = new.callee.as_ref() else { return };
-        let (Expr::Ident(namespace), MemberProp::Ident(class)) = (member.obj.as_ref(), &member.prop) else {
-            return;
-        };
-        if namespace.sym != *"Intl" || class.sym != *"NumberFormat" {
-            return;
+fn is_intl_number_format(expr: &Expr) -> bool {
+    let Expr::New(new) = expr else { return false };
+    let Expr::Member(member) = new.callee.as_ref() else { return false };
+    matches!((member.obj.as_ref(), &member.prop),
+        (Expr::Ident(namespace), MemberProp::Ident(class)) if namespace.sym == *"Intl" && class.sym == *"NumberFormat")
+}
+
+fn is_number_format_method(prop: &MemberProp) -> bool {
+    matches!(prop, MemberProp::Ident(name) if name.sym == *"format" || name.sym == *"formatToParts")
+}
+
+/// Finds the `const f = new Intl.NumberFormat(..)` candidates and drops any whose name is used in another way
+/// (passed on, typed `any`, `instanceof`, reassigned, `f.resolvedOptions()`...): such a formatter keeps the engine.
+struct NumberFormatBindings {
+    candidates: HashSet<String>,
+    rejected: HashSet<String>,
+}
+
+impl Visit for NumberFormatBindings {
+    fn visit_var_declarator(&mut self, declarator: &swc_ecma_ast::VarDeclarator) {
+        if let (Pat::Ident(binding), Some(init)) = (&declarator.name, &declarator.init) {
+            if binding.type_ann.is_none() && is_intl_number_format(init) {
+                self.candidates.insert(binding.id.sym.to_string());
+                init.visit_with(self);
+                return;
+            }
         }
+        declarator.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, member: &MemberExpr) {
+        if let Expr::Ident(name) = member.obj.as_ref() {
+            if is_number_format_method(&member.prop) {
+                return;
+            }
+            self.rejected.insert(name.sym.to_string());
+        }
+        member.visit_children_with(self);
+    }
+    fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+        self.rejected.insert(ident.sym.to_string());
+    }
+    fn visit_binding_ident(&mut self, _: &swc_ecma_ast::BindingIdent) {}
+}
+
+impl NativeNumberFormats {
+    fn rewrite(&mut self, expr: &mut Expr) {
+        let Expr::New(new) = expr else { return };
         let Some((locale, options)) = Self::arguments(new.args.as_deref().unwrap_or(&[])) else { return };
         let name = format!("__ThawNumberFormat_{}", self.classes.len());
         let source = format!(
@@ -99,12 +137,35 @@ impl swc_ecma_visit::VisitMut for NativeNumberFormats {
     }
 }
 
+impl swc_ecma_visit::VisitMut for NativeNumberFormats {
+    fn visit_mut_var_declarator(&mut self, declarator: &mut swc_ecma_ast::VarDeclarator) {
+        declarator.visit_mut_children_with(self);
+        if let (Pat::Ident(binding), Some(init)) = (&declarator.name, &mut declarator.init) {
+            if self.bindings.contains(binding.id.sym.as_ref()) {
+                self.rewrite(init);
+            }
+        }
+    }
+    fn visit_mut_expr(&mut self, expr: &mut Expr) {
+        expr.visit_mut_children_with(self);
+        // `new Intl.NumberFormat(..).format(x)`
+        if let Expr::Member(member) = expr {
+            if is_intl_number_format(&member.obj) && is_number_format_method(&member.prop) {
+                self.rewrite(&mut member.obj);
+            }
+        }
+    }
+}
+
 fn native_number_formats(module: &Module) -> Module {
     let mut module = module.clone();
     if !NATIVE_NUMBER_FORMAT.with(Cell::get) {
         return module;
     }
-    let mut pass = NativeNumberFormats { classes: Vec::new() };
+    let mut uses = NumberFormatBindings { candidates: HashSet::new(), rejected: HashSet::new() };
+    module.visit_with(&mut uses);
+    let bindings = uses.candidates.difference(&uses.rejected).cloned().collect();
+    let mut pass = NativeNumberFormats { classes: Vec::new(), bindings };
     module.visit_mut_with(&mut pass);
     if !pass.classes.is_empty() {
         NATIVE_NUMBER_FORMAT_USED.with(|used| used.set(true));
