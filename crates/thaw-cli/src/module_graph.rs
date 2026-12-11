@@ -98,7 +98,9 @@ fn destructure_builtin_module_objects(source: &str) -> String {
                 if let (Expr::Ident(namespace), MemberProp::Ident(prop)) =
                     (member.obj.as_ref(), &member.prop)
                 {
-                    if self.4 && self.0.contains(namespace.sym.as_ref()) {
+                    // An annotated alias (`const sleep: any = tp.setTimeout`) keeps the type its author gave it.
+                    if self.4 && local.type_ann.is_none() && self.0.contains(namespace.sym.as_ref())
+                    {
                         self.3.push((
                             local.id.sym.to_string(),
                             format!("{}.{}", namespace.sym, prop.sym),
