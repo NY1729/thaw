@@ -525,7 +525,11 @@ fn newer_or_larger(
 /// words would stop being scanned and whatever it points to would be reclaimed); on equal sizes the newer wins. The
 /// larger record contains the one-byte one, so no pointer to that base is lost.
 fn same_base_winner(older: PendingAllocation, newer: PendingAllocation) -> PendingAllocation {
-    if older.size > newer.size { older } else { newer }
+    if older.size > newer.size {
+        older
+    } else {
+        newer
+    }
 }
 
 impl PendingAllocation {
@@ -1158,7 +1162,12 @@ fn split_runs(records: &[PendingAllocation]) -> Vec<FreshRun> {
                 run.lo = run.lo.min(record.base);
                 run.hi = run.hi.max(end);
             }
-            _ => runs.push(FreshRun { start: index, end: index + 1, lo: record.base, hi: end }),
+            _ => runs.push(FreshRun {
+                start: index,
+                end: index + 1,
+                lo: record.base,
+                hi: end,
+            }),
         }
     }
     runs
@@ -1190,10 +1199,17 @@ impl FreshIndex {
         }
         let mut by_start: Vec<usize> = (0..runs.len()).collect();
         by_start.sort_unstable_by_key(|&index| runs[index].lo);
-        if by_start.windows(2).any(|pair| runs[pair[0]].hi > runs[pair[1]].lo) {
+        if by_start
+            .windows(2)
+            .any(|pair| runs[pair[0]].hi > runs[pair[1]].lo)
+        {
             by_start.clear();
         }
-        Self { records, runs, by_start }
+        Self {
+            records,
+            runs,
+            by_start,
+        }
     }
 
     fn lo(&self) -> Option<usize> {
@@ -1217,7 +1233,9 @@ impl FreshIndex {
             &[]
         } else {
             // disjoint extents: the greatest base <= pointer is in the last run starting at or below it
-            let after = self.by_start.partition_point(|&index| self.runs[index].lo <= pointer);
+            let after = self
+                .by_start
+                .partition_point(|&index| self.runs[index].lo <= pointer);
             &self.by_start[after.saturating_sub(1)..after]
         };
         let all_runs;
@@ -1234,7 +1252,9 @@ impl FreshIndex {
                 // a repeated base: the larger record wins, the later (newer) run on equal sizes
                 best = Some(match best {
                     Some(current) if current.base > record.base => current,
-                    Some(current) if current.base == record.base => same_base_winner(current, record),
+                    Some(current) if current.base == record.base => {
+                        same_base_winner(current, record)
+                    }
                     _ => record,
                 });
             }
@@ -1280,7 +1300,10 @@ fn sweep_by_runs(
         }
     }
     for (&base, record) in table {
-        if live.binary_search_by_key(&base, |(live_base, _)| *live_base).is_err() {
+        if live
+            .binary_search_by_key(&base, |(live_base, _)| *live_base)
+            .is_err()
+        {
             ranges.push((base, base + record.size));
         }
     }
@@ -1307,7 +1330,10 @@ fn reference_sweep(
     // the dead records themselves (base, end): the reference's coalesced ranges also bridge the gaps between them
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut next_live = 0;
-    let mut table = table.iter().map(|(&base, &record)| (base, record)).peekable();
+    let mut table = table
+        .iter()
+        .map(|(&base, &record)| (base, record))
+        .peekable();
     let mut fresh_records = fresh
         .iter()
         .map(|record| (record.base, record.into_record(generation)))
@@ -1330,8 +1356,12 @@ fn reference_sweep(
             (None, Some(_)) => false,
             (None, None) => break,
         };
-        let (base, record) = if take_table { table.next() } else { fresh_records.next() }
-            .expect("peeked record");
+        let (base, record) = if take_table {
+            table.next()
+        } else {
+            fresh_records.next()
+        }
+        .expect("peeked record");
         while next_live < live_sorted.len() && live_sorted[next_live] < base {
             next_live += 1;
         }
@@ -1353,11 +1383,20 @@ fn check_sweep_equivalence(
     expected_ranges: &[(usize, usize)],
 ) {
     let key = |list: &[(usize, AllocRecord)]| -> Vec<(usize, usize, usize, u64)> {
-        list.iter().map(|(base, r)| (*base, r.size, r.generation, r.serial)).collect()
+        list.iter()
+            .map(|(base, r)| (*base, r.size, r.generation, r.serial))
+            .collect()
     };
-    assert_eq!(key(survivors), key(expected_survivors), "survivor sets differ");
+    assert_eq!(
+        key(survivors),
+        key(expected_survivors),
+        "survivor sets differ"
+    );
     for &(start, end) in expected_ranges {
-        let covering = ranges.partition_point(|&(s, _)| s <= start).checked_sub(1).map(|i| ranges[i]);
+        let covering = ranges
+            .partition_point(|&(s, _)| s <= start)
+            .checked_sub(1)
+            .map(|i| ranges[i]);
         assert!(
             covering.is_some_and(|(s, e)| s <= start && end <= e),
             "reference range {start:#x}..{end:#x} is not reclaimed"
@@ -1366,7 +1405,11 @@ fn check_sweep_equivalence(
     for &(base, record) in survivors {
         let after = ranges.partition_point(|&(s, _)| s < base + record.size);
         let overlaps = after.checked_sub(1).is_some_and(|i| ranges[i].1 > base);
-        assert!(!overlaps, "survivor {base:#x} (+{}) is inside a reclaimed range", record.size);
+        assert!(
+            !overlaps,
+            "survivor {base:#x} (+{}) is inside a reclaimed range",
+            record.size
+        );
     }
 }
 
@@ -1374,7 +1417,9 @@ fn check_sweep_equivalence(
 fn sweep_check_enabled() -> bool {
     static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(test)
-        || *CHECK.get_or_init(|| std::env::var("THAW_ARENA_CHECK_SWEEP").is_ok_and(|v| !v.is_empty() && v != "0"))
+        || *CHECK.get_or_init(|| {
+            std::env::var("THAW_ARENA_CHECK_SWEEP").is_ok_and(|v| !v.is_empty() && v != "0")
+        })
 }
 
 fn reset_inner() {
@@ -1416,7 +1461,8 @@ fn reset_inner() {
         let nearest = |pointer: usize| {
             let found = fresh.nearest(&allocations, current_generation, pointer);
             if let Some(sorted) = &reference_fresh {
-                let expected = nearest_allocation(&allocations, sorted, current_generation, pointer);
+                let expected =
+                    nearest_allocation(&allocations, sorted, current_generation, pointer);
                 assert_eq!(
                     found.map(|(base, record)| (base, record.size, record.serial)),
                     expected.map(|(base, record)| (base, record.size, record.serial)),
@@ -1566,7 +1612,12 @@ fn reset_inner() {
             live_starts.sort_unstable();
             let (expected_survivors, expected_ranges) =
                 reference_sweep(&allocations, sorted, &live_starts, current_generation);
-            check_sweep_equivalence(&survivors, &dead_ranges, &expected_survivors, &expected_ranges);
+            check_sweep_equivalence(
+                &survivors,
+                &dead_ranges,
+                &expected_survivors,
+                &expected_ranges,
+            );
         }
         RECLAIMED.with(|ranges| {
             if stats::poison_enabled() {
@@ -2199,14 +2250,23 @@ mod zero_size_record_tests {
             unsafe { (parent as *mut usize).write(child) };
             unsafe { slot_address.write(parent) };
             let empty = thaw_arena_alloc(0, 8) as usize;
-            assert_eq!(empty, parent, "the zero-size allocation shares the parent's base");
+            assert_eq!(
+                empty, parent,
+                "the zero-size allocation shares the parent's base"
+            );
             thaw_arena_reset();
             assert!(!was_reclaimed(parent), "the live parent was reclaimed");
-            assert!(!was_reclaimed(child), "the child reachable only through the parent was reclaimed");
+            assert!(
+                !was_reclaimed(child),
+                "the child reachable only through the parent was reclaimed"
+            );
             assert_eq!(unsafe { (child as *const usize).read() }, 0xC41D);
             // the same through the non-reset lookup used to attach wrappers to an owner
             assert!(contains_allocation(parent));
-            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            assert_eq!(
+                locate_allocation(parent).map(|(_, record)| record.size),
+                Some(16)
+            );
         })
         .join()
         .unwrap();
@@ -2232,10 +2292,16 @@ mod zero_size_record_tests {
             let again = thaw_arena_alloc(0, 8) as usize;
             if again == parent {
                 thaw_arena_reset();
-                assert!(!was_reclaimed(child), "child lost after a zero-size repeat of a survivor's base");
+                assert!(
+                    !was_reclaimed(child),
+                    "child lost after a zero-size repeat of a survivor's base"
+                );
                 assert_eq!(unsafe { (child as *const usize).read() }, 0xC41D);
             }
-            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            assert_eq!(
+                locate_allocation(parent).map(|(_, record)| record.size),
+                Some(16)
+            );
         })
         .join()
         .unwrap();
@@ -2253,7 +2319,10 @@ mod zero_size_record_tests {
             for _ in 0..PENDING_SCAN_LIMIT + 8 {
                 thaw_arena_alloc(8, 8);
             }
-            assert_eq!(locate_allocation(parent).map(|(_, record)| record.size), Some(16));
+            assert_eq!(
+                locate_allocation(parent).map(|(_, record)| record.size),
+                Some(16)
+            );
             assert!(contains_allocation(parent + 15));
         })
         .join()
@@ -2301,8 +2370,14 @@ mod zero_size_record_tests {
                 let mut at = unsafe { slot_address.read() };
                 for (index, &expected) in chain.iter().enumerate() {
                     assert_eq!(at, expected, "round {round}: link {index}");
-                    assert!(!was_reclaimed(at), "round {round}: live node {index} reclaimed");
-                    assert_eq!(unsafe { (at as *const usize).add(1).read() }, 0xA000 + index);
+                    assert!(
+                        !was_reclaimed(at),
+                        "round {round}: live node {index} reclaimed"
+                    );
+                    assert_eq!(
+                        unsafe { (at as *const usize).add(1).read() },
+                        0xA000 + index
+                    );
                     at = unsafe { (at as *const usize).read() };
                 }
             }
@@ -2353,7 +2428,11 @@ mod run_sweep_tests {
             // node's base and must not hide the node's record
             let mut dead = Vec::new();
             for i in 0..400 {
-                let size = if i % 17 == 0 { 0 } else { 1 + (i * 7 + round) % 90 };
+                let size = if i % 17 == 0 {
+                    0
+                } else {
+                    1 + (i * 7 + round) % 90
+                };
                 let pointer = thaw_arena_alloc(size, if i % 5 == 0 { 16 } else { 8 }) as usize;
                 if pointer != 0 && size >= 8 {
                     unsafe { (pointer as *mut usize).write(0xDEAD_0000 + i) };
@@ -2363,9 +2442,19 @@ mod run_sweep_tests {
             thaw_arena_reset();
             let mut at = unsafe { slot_address.read() };
             for (index, &expected) in chain.iter().enumerate() {
-                assert_eq!(at, expected, "round {round}: chain link {index} moved or was lost");
-                assert!(!was_reclaimed(at), "round {round}: live node {index} was reclaimed");
-                assert_eq!(unsafe { (at as *const usize).add(1).read() }, 0xC0DE_0000 + index, "round {round}: node {index} bytes changed");
+                assert_eq!(
+                    at, expected,
+                    "round {round}: chain link {index} moved or was lost"
+                );
+                assert!(
+                    !was_reclaimed(at),
+                    "round {round}: live node {index} was reclaimed"
+                );
+                assert_eq!(
+                    unsafe { (at as *const usize).add(1).read() },
+                    0xC0DE_0000 + index,
+                    "round {round}: node {index} bytes changed"
+                );
                 at = unsafe { (at as *const usize).read() };
             }
             for (i, pointer) in dead.iter().enumerate() {
@@ -2381,7 +2470,9 @@ mod run_sweep_tests {
 
     #[test]
     fn rooted_objects_and_closures_survive_many_resets_and_dead_ones_are_reclaimed() {
-        std::thread::spawn(|| exercise_rooted_chain(60)).join().unwrap();
+        std::thread::spawn(|| exercise_rooted_chain(60))
+            .join()
+            .unwrap();
     }
 
     /// Each worker thread has its own arena, records and roots: concurrent chains do not disturb each other, and a
@@ -2420,30 +2511,50 @@ mod run_sweep_tests {
                 let mut top = 0x10_0000 + run as usize * 0x2_0000 + 0x1_0000;
                 for _ in 0..rng.next(30) {
                     let size = rng.next(48) as usize;
-                    top = top.saturating_sub(size.max(1) + rng.next(3) as usize * 8).max(0x1000);
+                    top = top
+                        .saturating_sub(size.max(1) + rng.next(3) as usize * 8)
+                        .max(0x1000);
                     serial += 1;
-                    log.push(PendingAllocation { base: top, size: size.max(1), serial });
+                    log.push(PendingAllocation {
+                        base: top,
+                        size: size.max(1),
+                        serial,
+                    });
                 }
                 if rng.next(4) == 0 {
                     if let Some(&last) = log.last() {
                         // the same base again, as a zero-size allocation does
                         serial += 1;
-                        log.push(PendingAllocation { base: last.base, size: 1, serial });
+                        log.push(PendingAllocation {
+                            base: last.base,
+                            size: 1,
+                            serial,
+                        });
                     }
                 }
             }
             let mut table = BTreeMap::new();
             for _ in 0..rng.next(6) {
                 let base = 0x80_0000 + rng.next(64) as usize * 0x100;
-                table.insert(base, AllocRecord { size: 1 + rng.next(64) as usize, generation: 0, serial: 1000 + base as u64 });
+                table.insert(
+                    base,
+                    AllocRecord {
+                        size: 1 + rng.next(64) as usize,
+                        generation: 0,
+                        serial: 1000 + base as u64,
+                    },
+                );
             }
             let sorted = sorted_fresh(&log);
             let generation = 1;
             let index = FreshIndex::new(log.clone());
             for _ in 0..40 {
                 let pointer = 0x800 + rng.next(0x90_0000) as usize;
-                let found = index.nearest(&table, generation, pointer).map(|(b, r)| (b, r.size, r.serial));
-                let expected = nearest_allocation(&table, &sorted, generation, pointer).map(|(b, r)| (b, r.size, r.serial));
+                let found = index
+                    .nearest(&table, generation, pointer)
+                    .map(|(b, r)| (b, r.size, r.serial));
+                let expected = nearest_allocation(&table, &sorted, generation, pointer)
+                    .map(|(b, r)| (b, r.size, r.serial));
                 assert_eq!(found, expected, "round {round} pointer {pointer:#x}");
             }
             let mut live: Vec<(usize, AllocRecord)> = Vec::new();
@@ -2460,7 +2571,8 @@ mod run_sweep_tests {
             let mut live_starts: Vec<usize> = live.iter().map(|(b, _)| *b).collect();
             live_starts.sort_unstable();
             let (survivors, ranges) = sweep_by_runs(&table, &index, &mut live);
-            let (expected_survivors, expected_ranges) = reference_sweep(&table, &sorted, &live_starts, generation);
+            let (expected_survivors, expected_ranges) =
+                reference_sweep(&table, &sorted, &live_starts, generation);
             check_sweep_equivalence(&survivors, &ranges, &expected_survivors, &expected_ranges);
         }
     }
