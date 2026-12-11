@@ -10206,6 +10206,8 @@ mod regexp_dup_names_tests;
 #[cfg(test)]
 mod regexp_local_flags_tests;
 #[cfg(test)]
+mod regexp_lone_property_tests;
+#[cfg(test)]
 mod regexp_proto_tests;
 #[cfg(test)]
 mod regexp_statics_tests;
