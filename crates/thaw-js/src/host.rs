@@ -53,7 +53,17 @@ impl std::fmt::Display for HostError {
 pub const RUNTIME_ENV_PRELUDE_HEAD: &str =
     "(function(defaults) { var env = globalThis.process.env,";
 
+thread_local! {
+    /// One-realm mode: the `node:*` builtin modules the shared realm has instantiated, by key. Every member
+    /// bundle carries its own copy of a builtin's factory; they all resolve to the first instance.
+    static SHARED_BUILTINS: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
+    /// True while a member of the one-realm group boots: its loader shares builtins through `SHARED_BUILTINS`.
+    static SHARING_BUILTINS: Cell<bool> = const { Cell::new(false) };
+}
+
 struct Loader {
+    /// Builtins (`node:*`) are instantiated once per realm, not once per bundle (`SHARED_BUILTINS`).
+    shares_builtins: bool,
     parts: BundleParts,
     factories: HashMap<String, Value>,
     cache: RefCell<HashMap<String, Value>>,
@@ -734,6 +744,12 @@ fn load_module(loader: &Rc<Loader>, it: &mut Interp, key: &str) -> R<Value> {
             link_check(loader, it, key)?;
         }
     }
+    let cached = cached.or_else(|| {
+        let shared = loader.shares_builtins && !commonjs && !declared && key.starts_with("node:");
+        let m = shared.then(|| SHARED_BUILTINS.with(|b| b.borrow().get(key).cloned()))??;
+        loader.cache.borrow_mut().insert(key.to_string(), m.clone());
+        Some(m)
+    });
     if let Some(m) = cached {
         // a failed ES module stays failed: every later require rethrows its evaluation error (Node caches it)
         let failed = loader.failed.borrow().get(key).cloned();
@@ -796,6 +812,9 @@ fn load_module(loader: &Rc<Loader>, it: &mut Interp, key: &str) -> R<Value> {
             .cache
             .borrow_mut()
             .insert(key.to_string(), module.clone());
+        if loader.shares_builtins && key.starts_with("node:") {
+            SHARED_BUILTINS.with(|b| b.borrow_mut().insert(key.to_string(), module.clone()));
+        }
     }
     let (l, k) = (loader.clone(), key.to_string());
     let require = it.native(move |it, _, args| {
@@ -1148,6 +1167,7 @@ fn make_loader(
         .collect();
     let cache_obj = Value::Object(it.plain());
     let loader = Rc::new(Loader {
+        shares_builtins: SHARING_BUILTINS.with(Cell::get),
         parts,
         factories,
         cache: RefCell::new(HashMap::new()),
@@ -9115,6 +9135,9 @@ pub extern "C" fn thaw_tjs_unload(handle: i64) {
     });
     // a group whose realm went away: its next member starts a new one instead of joining the dropped realm
     GROUP_REALM.with(|m| m.borrow_mut().retain(|_, h| *h != handle as usize));
+    if !GROUP_REALM.with(|m| m.borrow().contains_key(ONE_REALM_GROUP)) {
+        SHARED_BUILTINS.with(|b| b.borrow_mut().clear());
+    }
     GROUPED.with(|g| {
         let by_name = BY_NAME.with(|m| m.borrow().clone());
         g.borrow_mut()
@@ -9685,7 +9708,7 @@ fn register_bundle(name: String, src: &str) -> Result<(), HostError> {
     let realm = bundle_realm(src);
     // one-realm mode (`THAW_JS_ONE_REALM=1`): a package with no group of its own joins the program's shared realm
     let group = bundle_group(src).or_else(|| {
-        (one_realm_enabled() && realm.is_none() && !name.starts_with("node:"))
+        (one_realm_enabled() && realm.is_none())
             .then(|| ONE_REALM_GROUP.to_string())
     });
     // a view of a loaded realm root (`path/posix` of `node:path`) shares that root's module, grouped or not
@@ -9702,7 +9725,10 @@ fn register_bundle(name: String, src: &str) -> Result<(), HostError> {
             let load_name = realm
                 .as_ref()
                 .map_or(name.as_str(), |(key, _)| key.as_str());
-            with_package(handle, |p| p.join(load_name, src))?;
+            SHARING_BUILTINS.with(|c| c.set(group.as_deref() == Some(ONE_REALM_GROUP)));
+            let joined = with_package(handle, |p| p.join(load_name, src));
+            SHARING_BUILTINS.with(|c| c.set(false));
+            joined?;
             GROUPED.with(|g| g.borrow_mut().insert(load_name.to_string()));
             if let Some((key, member)) = realm {
                 alias_name(key.clone(), handle, "");
@@ -9716,7 +9742,10 @@ fn register_bundle(name: String, src: &str) -> Result<(), HostError> {
     }
     // a realm's root bundle loads once, under its key; every spec of the family then aliases it
     let load_name = realm.as_ref().map_or(name.clone(), |(key, _)| key.clone());
-    let mut p = Package::load_named(&load_name, src, process_stack_bytes())?;
+    SHARING_BUILTINS.with(|c| c.set(group.as_deref() == Some(ONE_REALM_GROUP)));
+    let loaded = Package::load_named(&load_name, src, process_stack_bytes());
+    SHARING_BUILTINS.with(|c| c.set(false));
+    let mut p = loaded?;
     // the shared realm is the program's one global: nothing to mirror into other realms, and the in-place global
     // write fast paths stay on
     if group.as_deref() == Some(ONE_REALM_GROUP) {
