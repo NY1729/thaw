@@ -3046,3 +3046,16 @@ fn lays_out_parameter_properties_before_field_initializers() {
     let names: Vec<&str> = fields.iter().skip(1).map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["val", "next"]);
 }
+
+#[test]
+fn an_exported_class_is_a_base_for_derived_and_local_classes() {
+    for (label, source) in [
+        ("local", "export class Base { x = 1; } function f(): void { class L extends Base { y = 2; } new L(); } function main(): void { f(); }"),
+        ("derived", "export class Base { x = 1; } class D extends Base { y = 2; } function main(): void { new D(); }"),
+        ("exported derived", "export class Base { x = 1; } export class D extends Base { y = 2; } function main(): void { new D(); }"),
+        ("capturing local", "export class Base { x = 1; } function f(t: string): void { class L extends Base { y: string = t; } new L(); } function main(): void { f('a'); }"),
+    ] {
+        let module = thaw_parser::parse_typescript(source).unwrap();
+        lower_module(&module).unwrap_or_else(|error| panic!("{label}: {error}"));
+    }
+}
