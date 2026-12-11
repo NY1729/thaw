@@ -8583,6 +8583,8 @@ fn run_loop_or_fail(setup: impl FnOnce() + Send + 'static) -> i32 {
     std::thread::Builder::new()
         .stack_size(16 << 20)
         .spawn(move || {
+            // tests that use this are about packages with a realm each
+            crate::host::ONE_REALM_TEST.with(|m| m.set(Some(false)));
             setup();
             let _ = sender.send(crate::host::thaw_tjs_run_event_loop());
         })
@@ -8602,6 +8604,8 @@ fn run_loop_or_fail(setup: impl FnOnce() + Send + 'static) -> i32 {
 pub(crate) static ZLIB_GLOBAL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn zlib_global_guard() -> std::sync::MutexGuard<'static, ()> {
+    // these tests are about realms of separate packages sharing one process-global table: keep a realm each
+    crate::host::ONE_REALM_TEST.with(|m| m.set(Some(false)));
     ZLIB_GLOBAL_TESTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
