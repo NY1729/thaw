@@ -506,6 +506,7 @@ pub fn lower_module_with_source_map(
 include!("lower/normalize.rs");
 
 include!("lower/classes/normalization.rs");
+include!("lower/classes/escaping_locals.rs");
 include!("lower/classes/local_classes.rs");
 include!("lower/classes/capture_lift.rs");
 include!("lower/classes/implicit_fields.rs");
