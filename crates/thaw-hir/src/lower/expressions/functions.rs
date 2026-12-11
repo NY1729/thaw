@@ -222,6 +222,12 @@ impl<'a> FnLowerer<'a> {
             lowered
         } else if *expected == HirType::Json {
             self.lower_expr_with_expected_type(init, Some(expected))
+        } else if *expected == HirType::JsValue && matches!(init, Expr::Await(_)) {
+            // `await fetch(..)` asks for the realm's `Response` through this hint (see `Expr::Await`).
+            let saved = self.expected_return_hint.replace(HirType::JsValue);
+            let lowered = self.lower_expr(init);
+            self.expected_return_hint = saved;
+            lowered
         } else {
             self.lower_expr(init)
         };

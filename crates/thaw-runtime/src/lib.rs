@@ -371,6 +371,7 @@ fn purge_pending_async_state() {
     TIMERS.with(|timers| timers.borrow_mut().clear());
     NATIVE_TIMERS.with(|timers| timers.borrow_mut().clear());
     FD_WAITS.with(|waits| waits.borrow_mut().clear());
+    clear_orphaned_rejections();
     ACTIVE_PROMISE_JOINS.with(|count| count.set(0));
     PROMISE_REPORT_ACTIVITY.with(|activity| activity.set(0));
     set_invocation_deadline(None);

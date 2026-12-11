@@ -1408,7 +1408,12 @@ impl<'a> FnLowerer<'a> {
                     for (position, value) in arguments.into_iter().enumerate() {
                         let name = format!("__thaw_{label}_value_{position}_{}", self.next_binding);
                         self.next_binding += 1;
-                        let value_type = self.infer_expr_type(&value)?;
+                        // A byte buffer keeps its `Bytes` tag in the binding: normalized to `Array(F64)` it would be
+                        // inserted into an `any[]` as a number array read through the wrong record layout.
+                        let value_type = match self.infer_expr_type_inner(&value) {
+                            Ok(HirType::Bytes) => HirType::Bytes,
+                            _ => self.infer_expr_type(&value)?,
+                        };
                         self.scope.insert(name.clone(), value_type.clone());
                         value_names.push(name.clone());
                         bindings.push((name, value_type, value));
