@@ -95,6 +95,7 @@ impl<'ctx> HirCompiler<'ctx> {
             loop_promotions: std::mem::take(&mut self.loop_promotion_scopes),
             active_async_completion: self.active_async_completion.take(),
             thaw_js_call_arguments: std::mem::take(&mut self.thaw_js_call_arguments),
+            compiling_js_dynamic_arguments: std::mem::take(&mut self.compiling_js_dynamic_arguments),
         }
     }
 
@@ -120,6 +121,10 @@ impl<'ctx> HirCompiler<'ctx> {
             thaw_js_call_arguments: std::mem::replace(
                 &mut self.thaw_js_call_arguments,
                 next.thaw_js_call_arguments,
+            ),
+            compiling_js_dynamic_arguments: std::mem::replace(
+                &mut self.compiling_js_dynamic_arguments,
+                next.compiling_js_dynamic_arguments,
             ),
         }
     }

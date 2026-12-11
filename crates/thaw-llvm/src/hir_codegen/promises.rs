@@ -478,6 +478,7 @@ impl<'ctx> HirCompiler<'ctx> {
             loop_promotions: self.loop_promotion_scopes.clone(),
             active_async_completion: self.active_async_completion,
             thaw_js_call_arguments: self.thaw_js_call_arguments,
+            compiling_js_dynamic_arguments: self.compiling_js_dynamic_arguments,
         };
         let saved_for_iteration_frame_slots = self.for_iteration_frame_slots.clone();
         let saved_catch_native_text = self.catch_native_text.clone();
@@ -721,6 +722,7 @@ impl<'ctx> HirCompiler<'ctx> {
             loop_promotions: self.loop_promotion_scopes.clone(),
             active_async_completion: self.active_async_completion,
             thaw_js_call_arguments: self.thaw_js_call_arguments,
+            compiling_js_dynamic_arguments: self.compiling_js_dynamic_arguments,
         };
         let saved_for_iteration_frame_slots = self.for_iteration_frame_slots.clone();
         let saved_catch_native_text = self.catch_native_text.clone();

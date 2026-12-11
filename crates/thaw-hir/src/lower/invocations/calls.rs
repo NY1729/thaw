@@ -694,9 +694,13 @@ impl<'a> FnLowerer<'a> {
         let event_method = matches!(&call.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Member(member)
             if matches!(&member.prop, MemberProp::Ident(name)
                 if matches!(name.sym.as_ref(), "on" | "once" | "off" | "emit" | "addListener" | "removeListener" | "listenerCount"))));
+        let thaw_js_extern = matches!(&call.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Ident(name)
+            if name.sym.starts_with("__thaw_typed_")));
         let outer_symbol_event_names = std::mem::replace(&mut self.symbol_event_names, event_method);
+        let outer_keep_async_callbacks = std::mem::replace(&mut self.keep_async_callbacks, event_method || thaw_js_extern);
         let lowered = self.lower_call_unread(call);
         self.symbol_event_names = outer_symbol_event_names;
+        self.keep_async_callbacks = outer_keep_async_callbacks;
         let lowered = lowered?;
         // `readDynamicValue` reads a `JsValue` handle into data; an operand that is already
         // `Json` (a thaw-js typed result) is that data, so reading it is the identity.

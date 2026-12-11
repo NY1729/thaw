@@ -1089,6 +1089,57 @@ impl<'a> FnLowerer<'a> {
             .map(Some)
     }
 
+    /// An `async` callback handed to a `=> void` slot: the caller of the slot never looks at a result, so the
+    /// wrapper makes the call an expression statement, which drops the returned promise's external reference
+    /// (the running body keeps the promise alive until it settles; an unobserved rejection is still reported).
+    fn adapt_async_callback_to_void(
+        &mut self,
+        declared: &HirType,
+        value: &HirExpr,
+    ) -> Result<Option<HirExpr>, String> {
+        let HirType::Function(declared_params, declared_ret) = declared else {
+            return Ok(None);
+        };
+        if self.keep_async_callbacks || declared_ret.as_ref() != &HirType::Void {
+            return Ok(None);
+        }
+        let Ok(HirType::Function(actual_params, actual_ret)) = self.infer_expr_type(value) else {
+            return Ok(None);
+        };
+        if actual_params != *declared_params || !matches!(*actual_ret, HirType::Promise(_)) {
+            return Ok(None);
+        }
+        let id = self.next_binding;
+        self.next_binding += 1;
+        let callback_name = format!("__thaw_void_slot_callback_{id}");
+        let callback_type = HirType::Function(actual_params.clone(), actual_ret);
+        self.scope.insert(callback_name.clone(), callback_type.clone());
+        let params: Vec<HirParam> = declared_params.iter().enumerate()
+            .map(|(index, ty)| HirParam { name: format!("__thaw_void_slot_arg_{id}_{index}"), ty: ty.clone() })
+            .collect();
+        let call = HirExpr::Call(
+            Box::new(HirExpr::Var(callback_name.clone())),
+            params.iter().map(|param| HirExpr::Var(param.name.clone())).collect(),
+        );
+        let adapter = HirExpr::Lambda(
+            vec![HirParam { name: callback_name.clone(), ty: callback_type.clone() }],
+            params,
+            HirType::Void,
+            Box::new(HirExpr::Block(vec![HirStmt::Expr(call)])),
+        );
+        // The thunk is a second closure for the same callback: record it as an alias so `emitter.on(fn)` followed by
+        // `emitter.off(fn)` (and `===`, Map/Set keys) still see one identity.
+        let closure = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_closure_alias".into())),
+            vec![
+                HirExpr::TypedClosure(declared.clone(), Box::new(adapter)),
+                HirExpr::Var(callback_name.clone()),
+            ],
+        );
+        self.wrap_call_argument_bindings(closure, &[(callback_name, callback_type, value.clone())])
+            .map(Some)
+    }
+
     /// A property-key argument of a dynamic-object builtin (`Object.defineProperty`,
     /// `Object.getOwnPropertyDescriptor`, `hasOwnProperty`). A symbol key becomes its
     /// wire-text key (`__thaw_symbol_key`, the computed-key rule); anything else coerces
@@ -1226,6 +1277,9 @@ impl<'a> FnLowerer<'a> {
             return Ok(adapted);
         }
         if let Some(adapted) = self.adapt_callback_result_to_json(declared, &value)? {
+            return Ok(adapted);
+        }
+        if let Some(adapted) = self.adapt_async_callback_to_void(declared, &value)? {
             return Ok(adapted);
         }
         // An observed read of a maybe-uninitialised class field arrives with
