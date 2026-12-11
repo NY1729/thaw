@@ -1850,3 +1850,40 @@ mod identity_table_oracle_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod foreign_memory_reset_tests {
+    use super::*;
+
+    /// A live object that is not arena memory keeps its class identity and object state across a tracing reset even
+    /// when its address lies between two real bump chunks (the addresses are only table keys here, never read).
+    #[test]
+    fn identity_and_state_of_a_foreign_address_between_chunks_survive_a_reset() {
+        std::thread::spawn(|| {
+            clear_object_states();
+            thaw_arena::thaw_arena_enable_tracing();
+            let marker = std::ffi::CString::new("__thaw_class_identity_\u{1e}Leaf").unwrap();
+            // several chunks (bump chunks grow), so a descending dead run spans chunk boundaries
+            for _ in 0..40_000 {
+                thaw_arena::thaw_arena_alloc(512, 8);
+            }
+            let gaps = thaw_arena::foreign_addresses_between_chunks();
+            assert!(!gaps.is_empty(), "needs a gap between two chunks");
+            for &gap in &gaps {
+                let object = gap as *const u8;
+                assert!(unsafe { thaw_object_set_class_identity(object, marker.as_ptr()) });
+                assert!(thaw_object_set_state(object, 1));
+                assert!(!thaw_object_state(object, 3));
+            }
+            thaw_arena::thaw_arena_reset();
+            for &gap in &gaps {
+                let object = gap as *const u8;
+                assert!(!thaw_arena::was_reclaimed(gap));
+                assert!(unsafe { thaw_object_has_class_identity(object, c"Leaf".as_ptr()) }, "identity of {gap:#x} lost");
+                assert!(!thaw_object_state(object, 3), "state of {gap:#x} lost");
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}

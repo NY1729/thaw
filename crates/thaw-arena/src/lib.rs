@@ -1708,6 +1708,16 @@ fn chunk_extents() -> Vec<(usize, usize)> {
     extents
 }
 
+/// Test support: one address strictly inside each gap between two bump chunks (memory the arena never handed out).
+#[doc(hidden)]
+pub fn foreign_addresses_between_chunks() -> Vec<usize> {
+    chunk_extents()
+        .windows(2)
+        .filter(|pair| pair[0].1 < pair[1].0)
+        .map(|pair| pair[0].1 + (pair[1].0 - pair[0].1) / 2)
+        .collect()
+}
+
 /// `ranges` (sorted, disjoint) restricted to `chunks` (sorted, disjoint): only bytes the arena handed out stay.
 fn clip_to_chunks(ranges: Vec<(usize, usize)>, chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut clipped = Vec::with_capacity(ranges.len());
