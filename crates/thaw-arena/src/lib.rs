@@ -2320,9 +2320,9 @@ mod run_sweep_tests {
                 None => unsafe { slot_address.write(node) },
             }
             chain.push(node);
-            // a zero-size allocation repeats the base of the allocation just before it and replaces that record
-            // (newest wins), so a live node must never directly precede one: put a dead filler in between
-            let mut dead = vec![thaw_arena_alloc(8, 8) as usize];
+            // the first loop iteration is a zero-size allocation made directly after the live node: it repeats the
+            // node's base and must not hide the node's record
+            let mut dead = Vec::new();
             for i in 0..400 {
                 let size = if i % 17 == 0 { 0 } else { 1 + (i * 7 + round) % 90 };
                 let pointer = thaw_arena_alloc(size, if i % 5 == 0 { 16 } else { 8 }) as usize;
