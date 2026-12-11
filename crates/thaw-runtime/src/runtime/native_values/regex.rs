@@ -56,9 +56,26 @@ thread_local! {
 }
 
 struct RegexMatchMeta {
-    groups: *mut u8,
+    /// The `groups` Json object, built on the first read (most matches never read it); null until then.
+    groups: std::cell::Cell<*mut u8>,
+    names: Vec<(String, Option<Vec<u16>>)>,
     index: f64,
-    input: Vec<u8>,
+    /// The subject as WTF-8, shared by every match of one `matchAll` (and cheap to clone out).
+    input: std::rc::Rc<[u8]>,
+}
+
+impl RegexMatchMeta {
+    fn new(names: Vec<(String, Option<Vec<u16>>)>, index: f64, input: std::rc::Rc<[u8]>) -> Self {
+        Self { groups: std::cell::Cell::new(std::ptr::null_mut()), names, index, input }
+    }
+
+    /// The `groups` value, created once and then returned unchanged (like the eager one it replaces).
+    fn groups(&self) -> *mut u8 {
+        if self.groups.get().is_null() {
+            self.groups.set(groups_json_pointer(self.names.clone()));
+        }
+        self.groups.get()
+    }
 }
 
 fn reset_regex_meta(tracing: bool) {
@@ -119,6 +136,13 @@ fn groups_json_pointer(groups: Vec<(String, Option<Vec<u16>>)>) -> *mut u8 {
     thread_local! { static NULL: *mut u8 = unsafe { thaw_json_null() }; }
     unsafe { thaw_json_set_prototype(object, NULL.with(|null| *null)) };
     object
+}
+
+/// The WTF-8 subject a match remembers: an ASCII subject is its own encoding (no UTF-16 round trip); anything else
+/// is the canonical re-encoding of the decoded units, as before.
+unsafe fn subject_input(value: *const c_char, text: &[u16]) -> std::rc::Rc<[u8]> {
+    let raw = unsafe { CStr::from_ptr(value) }.to_bytes();
+    if raw.is_ascii() { raw.into() } else { wtf8_encode_utf16(text).into() }
 }
 
 /// Decode every native string as UTF-16, retaining lone surrogate code units.
@@ -471,15 +495,15 @@ pub unsafe extern "C" fn thaw_regex_exec(source: *const c_char, flags: *const c_
     let text = unsafe { regex_units(value) };
     let flags = unsafe { CStr::from_ptr(flags) }.to_string_lossy();
     let start = last_index_to_length(last_index);
-    let Some(matched) = with_compiled_regex(&source, &flags, |regex| {
+    let Some(mut matched) = with_compiled_regex(&source, &flags, |regex| {
         compiled_match(regex, &text, &flags, start)
             .filter(|matched| !flags.contains('y') || matched.start == start)
     }).flatten() else { return std::ptr::null_mut(); };
     let index = matched.start as f64;
-    let groups = groups_json_pointer(matched.names.clone());
+    let names = std::mem::take(&mut matched.names);
     let result = wrap_array_handle(arena_optional_string_array(matched.into_positional()));
     if !result.is_null() {
-        store_regex_meta(result, RegexMatchMeta { groups, index, input: wtf8_encode_utf16(&text) });
+        store_regex_meta(result, RegexMatchMeta::new(names, index, unsafe { subject_input(value, &text) }));
     }
     result
 }
@@ -523,7 +547,7 @@ pub unsafe extern "C" fn thaw_regex_exec_groups(matches: *const u8) -> *mut u8 {
         stored
             .borrow()
             .get(&(matches as usize))
-            .map_or_else(|| unsafe { thaw_json_undefined() }, |meta| meta.groups)
+            .map_or_else(|| unsafe { thaw_json_undefined() }, |meta| meta.groups())
     })
 }
 
@@ -579,7 +603,7 @@ pub unsafe extern "C" fn thaw_regex_exec_input(matches: *const u8) -> *const c_c
 /// `matches` must be null or an array handle; `json` a live Json value.
 pub unsafe extern "C" fn thaw_regex_console_wrap(matches: *const u8, json: *mut u8) -> *mut u8 {
     let Some((index, input, groups)) = REGEX_META.with(|stored| {
-        stored.borrow().get(&(matches as usize)).map(|meta| (meta.index, meta.input.clone(), meta.groups))
+        stored.borrow().get(&(matches as usize)).map(|meta| (meta.index, meta.input.clone(), meta.groups()))
     }) else { return json };
     let object = unsafe { thaw_json_object_new() };
     let input = thaw_arena::arena_string(&input);
@@ -645,7 +669,7 @@ pub unsafe extern "C" fn thaw_regex_match(value: *const c_char, source: *const c
                 .filter(|matched| !sticky || matched.start == start);
             match matched {
                 Some(matched) => {
-                    let meta = (groups_json_pointer(matched.names.clone()), matched.start as f64);
+                    let meta = (matched.names.clone(), matched.start as f64);
                     (matched.into_positional(), Some(meta))
                 }
                 None => (Vec::new(), None),
@@ -655,8 +679,8 @@ pub unsafe extern "C" fn thaw_regex_match(value: *const c_char, source: *const c
     if matches.is_empty() { return std::ptr::null_mut(); }
     let result = wrap_array_handle(arena_optional_string_array(matches));
     if !result.is_null() {
-        if let Some((groups, index)) = meta {
-            store_regex_meta(result, RegexMatchMeta { groups, index, input: wtf8_encode_utf16(&text) });
+        if let Some((names, index)) = meta {
+            store_regex_meta(result, RegexMatchMeta::new(names, index, unsafe { subject_input(value, &text) }));
         }
     }
     result
@@ -711,14 +735,15 @@ pub unsafe extern "C" fn thaw_regex_match_all(value: *const c_char, source: *con
         }
         matches
     }) else { return std::ptr::null_mut(); };
+    let input = unsafe { subject_input(value, &text) };
     let mut inner_arrays = Vec::with_capacity(matches.len());
     for matched in matches {
         let index = matched.start as f64;
-        let groups = groups_json_pointer(matched.names.clone());
+        let names = matched.names.clone();
         let inner = wrap_array_handle(arena_optional_string_array(matched.into_positional()));
         if inner.is_null() { return std::ptr::null_mut(); }
         store_regex_meta(inner, RegexMatchMeta {
-            groups, index, input: wtf8_encode_utf16(&text),
+            groups: std::cell::Cell::new(std::ptr::null_mut()), names, index, input: input.clone(),
         });
         inner_arrays.push(inner);
     }
@@ -900,12 +925,31 @@ mod reset_tests {
     }
 
     #[test]
+    fn match_input_is_the_subject_for_ascii_and_non_ascii_text() {
+        for subject in ["id 12-abc", "caf\u{e9} 12-\u{1F600}x", "lone \u{1F600}"] {
+            let (text, pattern, flags) = (
+                thaw_arena::arena_string(subject.as_bytes()),
+                thaw_arena::arena_string(b"(\\d+)-(\\w+)|lone"),
+                thaw_arena::arena_string(b"u"),
+            );
+            let result = unsafe { thaw_regex_exec(pattern, flags, text, 0.0) };
+            if result.is_null() { continue; }
+            let input = unsafe { thaw_regex_exec_input(result) };
+            assert_eq!(unsafe { CStr::from_ptr(input) }.to_str().unwrap(), subject);
+            let all = unsafe { thaw_regex_match_all(text, pattern, thaw_arena::arena_string(b"gu"), 0.0) };
+            assert!(!all.is_null());
+        }
+        thaw_arena::thaw_arena_reset();
+    }
+
+    #[test]
     fn match_metadata_uses_stable_array_handle() {
         let handle = wrap_array_handle(arena_optional_string_array(vec![Some(vec![b'a' as u16])]));
         store_regex_meta(handle, RegexMatchMeta {
-            groups: std::ptr::null_mut(),
+            groups: std::cell::Cell::new(std::ptr::null_mut()),
+            names: Vec::new(),
             index: 3.0,
-            input: b"input".to_vec(),
+            input: b"input"[..].into(),
         });
         let replacement = arena_optional_string_array(vec![Some(vec![b'a' as u16]), Some(vec![b'x' as u16])]);
         unsafe { handle.cast::<*mut u8>().write_unaligned(replacement) };
@@ -917,9 +961,10 @@ mod reset_tests {
     fn match_metadata_expires_with_its_arena_handle() {
         let handle = thaw_arena::thaw_arena_alloc(16, 8);
         store_regex_meta(handle, RegexMatchMeta {
-            groups: std::ptr::null_mut(),
+            groups: std::cell::Cell::new(std::ptr::null_mut()),
+            names: Vec::new(),
             index: 3.0,
-            input: b"old".to_vec(),
+            input: b"old"[..].into(),
         });
         thaw_arena::thaw_arena_reset();
         REGEX_META.with(|stored| assert!(!stored.borrow().contains_key(&(handle as usize))));
