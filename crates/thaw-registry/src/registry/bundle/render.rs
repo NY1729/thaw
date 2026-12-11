@@ -443,6 +443,9 @@ struct MixedBundleRender {
     static_link_checks: std::collections::BTreeMap<String, Vec<(String, String, String)>>,
 }
 
+/// Total module source bytes from which a bundle carries the factory index.
+const LAZY_FACTORY_INDEX_MIN: usize = 256 * 1024;
+
 fn render_bundle(main_key: &str, modules: &[BundledModule]) -> String {
     render_bundle_mode(main_key, modules, None)
 }
@@ -465,7 +468,10 @@ fn render_bundle_mode(main_key: &str, modules: &[BundledModule], mixed: Option<&
     out.push_str("var __thaw_bundle_edges = Object.create(null);\n");
     out.push_str("var __thaw_bundle_star_linkers = Object.create(null);\n");
     out.push_str("var __thaw_bundle_edge_version = 0;\n");
+    // anchor of the factory index: the runtime parses a bundle's factories lazily from these spans
+    let anchor = out.len();
     out.push_str("var __thaw_bundle_factories = {\n");
+    let mut spans: Vec<serde_json::Value> = Vec::new();
     for module in modules {
         if mixed.is_some_and(|route| route.native_keys.contains(&module.key)) {
             out.push_str(&format!(
@@ -475,21 +481,34 @@ fn render_bundle_mode(main_key: &str, modules: &[BundledModule], mixed: Option<&
             continue;
         }
         let asynchronous = if module.async_module { "async " } else { "" };
-        if let Some(origin) = &module.origin_parameter {
-            out.push_str(&format!(
-                "{}: function({origin}) {{ return {asynchronous}function(module, exports, require, requireAsync, __filename, __dirname, __thaw_require) {{\n{}\n}}; }},\n",
-                js_string_literal(&module.key),
-                module.source,
-            ));
+        let key = js_string_literal(&module.key);
+        let (head, tail) = if let Some(origin) = &module.origin_parameter {
+            (
+                format!("function({origin}) {{ return {asynchronous}function(module, exports, require, requireAsync, __filename, __dirname, __thaw_require) {{\n"),
+                "\n}; }",
+            )
         } else {
-            out.push_str(&format!(
-                "{}: {asynchronous}function(module, exports, require, requireAsync, __filename, __dirname, __thaw_require) {{\n{}\n}},\n",
-                js_string_literal(&module.key),
-                module.source,
-            ));
-        }
+            (
+                format!("{asynchronous}function(module, exports, require, requireAsync, __filename, __dirname, __thaw_require) {{\n"),
+                "\n}",
+            )
+        };
+        out.push_str(&key);
+        out.push_str(": ");
+        let start = out.len() - anchor;
+        out.push_str(&head);
+        out.push_str(&module.source);
+        out.push_str(tail);
+        spans.push(serde_json::json!([module.key, start, out.len() - anchor, module.async_module]));
+        out.push_str(",\n");
     }
     out.push_str("};\n");
+    // `[key, start, end, async]` of each factory's function text, in bytes from the `var __thaw_bundle_factories`
+    // line (a line the host may prepend to is why the offsets are relative); a host that cannot validate it parses the
+    // whole bundle. Only a bundle big enough for lazy parsing to pay: small ones (the node builtins) keep their text.
+    if modules.iter().map(|m| m.source.len()).sum::<usize>() >= LAZY_FACTORY_INDEX_MIN {
+        out.push_str(&format!("var __thaw_bundle_factory_spans = {};\n", serde_json::Value::Array(spans)));
+    }
 
     out.push_str("var __thaw_bundle_import_maps = {\n");
     for module in modules {
@@ -948,6 +967,38 @@ mod static_link_runtime_regressions {
         let text = unsafe { std::ffi::CStr::from_ptr(result) }.to_string_lossy().into_owned();
         unsafe { drop(std::ffi::CString::from_raw(result.cast_mut())); }
         assert_eq!(text, "[true,true,true,true,true,true,true,true,true,true,true,true,true]");
+    }
+
+    #[test]
+    fn factory_span_index_locates_each_factory_text() {
+        let module = |key: &str, source: &str, imports: Vec<(String, String)>| super::BundledModule {
+            key: key.into(), source: source.into(), source_name: thaw_parser::common::FileName::Custom(key.into()),
+            export_graph: None, origin_parameter: None, requires: imports.clone(), imports,
+            known_packages: vec![], static_esm_specs: vec![], has_esm: false, has_top_level_await: false,
+            commonjs_context: true, native_esm_context: false, uses_legacy_bundle_globals: true,
+            has_nonliteral_module_load: false, uses_import_meta: false, async_module: false, source_path: None,
+        };
+        let modules = vec![
+            module("main", "exports.a = 1; // }\nexports.b = '},\\n\"x\": function(';", vec![]),
+            module("dep/index.js", "module.exports = 2;", vec![]),
+        ];
+        // small bundles carry no index (the node builtin bundles are pinned byte for byte)
+        assert!(!super::render_bundle("main", &modules).contains("__thaw_bundle_factory_spans"));
+        let mut modules = modules;
+        modules.push(module("big/index.js", &"var x = 1;\n".repeat(30_000), vec![]));
+        let bundle = super::render_bundle("main", &modules);
+        let anchor = bundle.find("var __thaw_bundle_factories = {\n").unwrap();
+        let index = bundle.rfind("\nvar __thaw_bundle_factory_spans = ").unwrap();
+        let json = bundle[index + "\nvar __thaw_bundle_factory_spans = ".len()..].lines().next().unwrap();
+        let spans: Vec<(String, usize, usize, bool)> = serde_json::from_str(json.trim_end_matches(';')).unwrap();
+        assert_eq!(spans.len(), 3);
+        for ((key, lo, hi, _), module) in spans.iter().zip(&modules) {
+            let text = &bundle[anchor + lo..anchor + hi];
+            assert_eq!(key, &module.key);
+            assert!(text.starts_with("function(module, exports, require"), "{text}");
+            assert!(text.ends_with(&format!("{}\n}}", module.source)), "{text}");
+            assert!(bundle[..anchor + lo].ends_with(": "));
+        }
     }
 
     #[test]

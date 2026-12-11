@@ -2412,13 +2412,21 @@ fn node_compat_manifest_covers_each_public_builtin_family() {
 include!("tests/jit_exports.rs");
 include!("tests/jit_analysis.rs");
 include!("tests/external_classes.rs");
+include!("tests/builtin_function_aliases.rs");
+include!("tests/callback_object_with_live_field.rs");
+include!("tests/dirent_handles.rs");
+include!("tests/thaw_js_rejected_promise.rs");
+include!("tests/push_bytes_into_any_array.rs");
 include!("tests/dynamic_value_lowering.rs");
+include!("tests/top_level_fetch_response.rs");
 include!("tests/app_corpus_family_fixes.rs");
 include!("tests/overload_inference.rs");
 include!("tests/http_server_options_dynamic.rs");
 include!("tests/http_connection_event.rs");
 include!("tests/self_reference_forward_bindings.rs");
 include!("tests/node_builtin_argument_validation.rs");
+include!("tests/fs_argument_validation.rs");
+include!("tests/native_closure_json_arguments.rs");
 include!("tests/shim_pruning.rs");
 include!("tests/x.rs");
 include!("tests/native_request_pause.rs");
@@ -2427,6 +2435,8 @@ include!("tests/http_pipelined_garbage.rs");
 include!("tests/array_callable_expression.rs");
 
 include!("tests/native_http_arena.rs");
+
+include!("tests/async_callback_nested_drain.rs");
 
 include!("tests/stream_destroy_util.rs");
 

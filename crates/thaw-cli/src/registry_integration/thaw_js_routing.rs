@@ -432,6 +432,12 @@ fn thaw_js_keeps_js_value(package: &str) -> bool {
     package == "node:vm"
 }
 
+/// Builtin functions whose `JsValue` result stays a live handle although the package is a `node:` builtin:
+/// `readdir*` with `withFileTypes` returns `Dirent` objects whose methods a plain-data copy would lose.
+fn thaw_js_live_result(package: &str, function: &str) -> bool {
+    matches!(package, "node:fs" | "node:fs/promises") && matches!(function, "readdirSync" | "readdir")
+}
+
 /// Whether a generated `declare function __thaw_typed_tjs_*` line only mentions types that cross the
 /// thaw-js JSON boundary: `number`, `string`, `boolean`, `Json`, `void`, `null`, `undefined`, its own
 /// type parameters, unions/array/object-literal shapes of those, and an opaque `JsValue` (a type the

@@ -1,8 +1,8 @@
 {
  "areas": {
   "annexB/built-ins": {
-   "pass": 230,
-   "fail": 2,
+   "pass": 232,
+   "fail": 0,
    "skip": 9
   },
   "annexB/language": {
@@ -21,8 +21,8 @@
    "skip": 0
   },
   "built-ins/Array": {
-   "pass": 3076,
-   "fail": 7,
+   "pass": 3083,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/ArrayBuffer": {
@@ -31,8 +31,8 @@
    "skip": 0
   },
   "built-ins/ArrayIteratorPrototype": {
-   "pass": 26,
-   "fail": 1,
+   "pass": 27,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/AsyncDisposableStack": {
@@ -106,8 +106,8 @@
    "skip": 0
   },
   "built-ins/Function": {
-   "pass": 506,
-   "fail": 3,
+   "pass": 509,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/GeneratorFunction": {
@@ -126,8 +126,8 @@
    "skip": 0
   },
   "built-ins/Iterator": {
-   "pass": 681,
-   "fail": 3,
+   "pass": 683,
+   "fail": 1,
    "skip": 0
   },
   "built-ins/JSON": {
@@ -161,13 +161,13 @@
    "skip": 0
   },
   "built-ins/Number": {
-   "pass": 339,
-   "fail": 1,
+   "pass": 340,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Object": {
-   "pass": 3397,
-   "fail": 14,
+   "pass": 3411,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Promise": {
@@ -176,8 +176,8 @@
    "skip": 0
   },
   "built-ins/Proxy": {
-   "pass": 309,
-   "fail": 1,
+   "pass": 310,
+   "fail": 0,
    "skip": 1
   },
   "built-ins/Reflect": {
@@ -216,18 +216,18 @@
    "skip": 0
   },
   "built-ins/String": {
-   "pass": 1222,
-   "fail": 1,
+   "pass": 1223,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/StringIteratorPrototype": {
-   "pass": 6,
-   "fail": 1,
+   "pass": 7,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/SuppressedError": {
-   "pass": 21,
-   "fail": 1,
+   "pass": 22,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/Symbol": {
@@ -266,8 +266,8 @@
    "skip": 0
   },
   "built-ins/WeakRef": {
-   "pass": 28,
-   "fail": 1,
+   "pass": 29,
+   "fail": 0,
    "skip": 0
   },
   "built-ins/WeakSet": {
@@ -351,8 +351,8 @@
    "skip": 0
   },
   "language/computed-property-names": {
-   "pass": 47,
-   "fail": 1,
+   "pass": 48,
+   "fail": 0,
    "skip": 0
   },
   "language/destructuring": {
@@ -471,11 +471,11 @@
    "skip": 0
   }
  },
- "commit": "eef37d5ae63705cdce64ce20cbd431793225f8b9",
+ "commit": "b6d2d6f83d2e358daabad2fbf80324314aa804a4",
  "test262": "2a1ade303f72d3de80565c921d685222405c32ce",
  "totals": {
-  "pass": 48636,
-  "fail": 52,
+  "pass": 48672,
+  "fail": 16,
   "skip": 115
  }
 }

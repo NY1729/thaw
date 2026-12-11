@@ -1988,7 +1988,15 @@ impl<I: Tokens> Parser<I> {
             return self.parse_flow_match_stmt(start);
         }
 
-        if cur == Token::Await && (include_decl || top_level) {
+        // `await` followed by `=` (or a label colon, `;`, `,` ...) is an identifier in a script
+        let await_is_ident = cur == Token::Await
+            && !self.ctx().intersects(Context::InAsync.union(Context::Module))
+            && !self.ctx().contains(Context::CanBeModule)
+            && peek!(self).is_some_and(|t| {
+                t.is_assign_op()
+                    || matches!(t, Token::Colon | Token::Semi | Token::Comma | Token::RParen | Token::Dot)
+            });
+        if cur == Token::Await && !await_is_ident && (include_decl || top_level) {
             let handled_by_explicit_program =
                 top_level && self.program_parse_mode == ProgramParseMode::None;
             if handled_by_explicit_program {

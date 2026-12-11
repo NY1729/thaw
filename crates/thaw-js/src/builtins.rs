@@ -548,6 +548,32 @@ pub(crate) fn push_scalar(out: &mut String, cp: char) {
     }
 }
 
+/// The first match at or after byte `start`. A regexp with a UTF-16 variant (unicode property escapes) matches
+/// text holding lone surrogates over its UTF-16 units, so `\p{Cs}` and friends see the surrogate itself.
+pub(crate) fn find_first(re: &regress::Regex, s: &str, start: usize) -> Option<regress::Match> {
+    let Some(w) = re.wide().filter(|_| has_high_plane(s)) else {
+        return re.find_from(s, start).next();
+    };
+    let units: Vec<u16> = s
+        .chars()
+        .flat_map(|c| {
+            let mut b = [0u16; 2];
+            let n = match lone_unit(c) {
+                Some(u) => {
+                    b[0] = u;
+                    1
+                }
+                None => c.encode_utf16(&mut b).len(),
+            };
+            b.into_iter().take(n)
+        })
+        .collect();
+    let su = byte_to_unit_with(s, false, start);
+    let mut m = w.find_from_utf16(&units, su).next()?;
+    m.remap(|u| unit_to_byte_with(s, false, u));
+    Some(m)
+}
+
 /// Whether `s` holds a char >= `LONE` (UTF-8 `F4 8F ..`); the byte scan is the cheap pre-filter.
 #[inline]
 fn has_high_plane(s: &str) -> bool {
@@ -1273,11 +1299,28 @@ impl Interp {
                 } else {
                     split_astral_pattern(source)
                 };
-                let compiled = match regress::Regex::with_flags(
+                let traced = crate::mem_trace::startup_trace_on().then(std::time::Instant::now);
+                let compiled = regress::Regex::with_flags(
                     split_source.as_deref().unwrap_or(source),
                     engine_flags.as_str(),
-                ) {
-                    Ok(r) => Rc::new(r),
+                );
+                if let Some(t) = traced {
+                    crate::mem_trace::startup_acc("regex compile", t.elapsed());
+                }
+                let compiled = match compiled {
+                    Ok(mut r) => {
+                        // property escapes must see lone surrogates as themselves (UTF-16 variant)
+                        if (engine_flags.contains('u') || engine_flags.contains('v'))
+                            && (source.contains("\\p") || source.contains("\\P"))
+                        {
+                            if let Ok(w) =
+                                regress::Regex::with_flags_wide(source, engine_flags.as_str())
+                            {
+                                r.set_wide(w);
+                            }
+                        }
+                        Rc::new(r)
+                    }
                     Err(e) => {
                         return self.throw_error(
                             "SyntaxError",
@@ -1400,10 +1443,7 @@ impl Interp {
             return Ok(Value::Null);
         }
         let start = unit_to_byte_with(s, ascii, last);
-        let found = re
-            .find_from(s, start)
-            .next()
-            .filter(|m| !sticky || m.start() == start);
+        let found = find_first(re, s, start).filter(|m| !sticky || m.start() == start);
         let Some(m) = found else {
             if global || sticky {
                 self.set_last_index(re_obj, 0.0)?;
@@ -4402,7 +4442,7 @@ impl Interp {
                 } else {
                     let (mut p, mut q) = (0usize, 0usize);
                     while q < s.len() {
-                        let Some(m) = re.find_from(&s, q).next() else {
+                        let Some(m) = find_first(&re, &s, q) else {
                             break;
                         };
                         let (st, e) = (m.start(), m.end());
