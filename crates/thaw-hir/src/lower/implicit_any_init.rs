@@ -7,6 +7,14 @@ fn implicit_any_initializer_type(kind: VarDeclKind, init: &Expr) -> Option<HirTy
         return None;
     }
     match init {
+        // `const r = await fetch(url)`: the realm's `Response`, a live handle (`r.status`, `await r.json()`).
+        Expr::Await(awaited)
+            if matches!(awaited.arg.as_ref(), Expr::Call(call)
+                if matches!(&call.callee, swc_ecma_ast::Callee::Expr(callee)
+                    if matches!(callee.as_ref(), Expr::Ident(name) if name.sym.as_ref() == "fetch"))) =>
+        {
+            Some(HirType::JsValue)
+        }
         Expr::Array(array) if array.elems.is_empty() => Some(HirType::Array(Box::new(HirType::Json))),
         Expr::Lit(Lit::Null(_)) if kind != VarDeclKind::Const => Some(HirType::Json),
         Expr::Ident(ident) if kind != VarDeclKind::Const && ident.sym.as_ref() == "undefined" => {
