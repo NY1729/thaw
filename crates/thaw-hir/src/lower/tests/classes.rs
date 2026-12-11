@@ -3084,6 +3084,12 @@ fn native_number_format_lowers_literal_options_and_other_shapes_keep_the_engine_
     .unwrap();
     let program = format!("{:?}", lower_module(&native).unwrap());
     assert!(program.contains("__thaw_intl_number_parts") && program.contains("__ThawNumberFormat_0"), "{program}");
+    // a native formatter beside an engine one (`any` holder) is all or nothing
+    let mixed = thaw_parser::parse_typescript(
+        "function main(): void { const e: any = new Intl.NumberFormat(\"en-US\"); const n = new Intl.NumberFormat(\"en-US\"); console.log(e.format(1), n.format(1)); }",
+    )
+    .unwrap();
+    assert!(!format!("{:?}", lower_module(&mixed).unwrap()).contains("__ThawNumberFormat"));
     for source in [
         "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { notation: \"compact\" }); console.log(f.format(1)); }",
         "function main(): void { const c = \"USD\"; const f = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: c }); console.log(f.format(1)); }",

@@ -157,7 +157,18 @@ impl swc_ecma_visit::VisitMut for NativeNumberFormats {
     }
 }
 
+/// Counts the `new Intl.NumberFormat(..)` expressions the rewrite left in place.
+struct RemainingNumberFormats(usize);
+
+impl Visit for RemainingNumberFormats {
+    fn visit_expr(&mut self, expr: &Expr) {
+        self.0 += usize::from(is_intl_number_format(expr));
+        expr.visit_children_with(self);
+    }
+}
+
 fn native_number_formats(module: &Module) -> Module {
+    let original = module.clone();
     let mut module = module.clone();
     if !NATIVE_NUMBER_FORMAT.with(Cell::get) {
         return module;
@@ -167,6 +178,12 @@ fn native_number_formats(module: &Module) -> Module {
     let bindings = uses.candidates.difference(&uses.rejected).cloned().collect();
     let mut pass = NativeNumberFormats { classes: Vec::new(), bindings };
     module.visit_mut_with(&mut pass);
+    // all or nothing: a program that still has an engine `Intl.NumberFormat` beside a native one stays on the engine
+    let mut remaining = RemainingNumberFormats(0);
+    module.visit_with(&mut remaining);
+    if remaining.0 > 0 {
+        return original;
+    }
     if !pass.classes.is_empty() {
         NATIVE_NUMBER_FORMAT_USED.with(|used| used.set(true));
         pass.classes.append(&mut module.body);
