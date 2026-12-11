@@ -30,7 +30,7 @@ function __thawArgType(name, expected, value) {
   return error;
 }
 function __thawArgValue(name, value, reason) {
-  var shown = typeof value === 'string' ? "'" + value + "'" : typeof value === 'symbol' ? String(value) : typeof value === 'object' && value !== null ? '[object]' : String(value);
+  var shown = typeof value === 'string' ? "'" + value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, function(c) { return '\\x' + ('0' + c.charCodeAt(0).toString(16)).slice(-2).toUpperCase(); }) + "'" : typeof value === 'symbol' ? String(value) : typeof value === 'object' && value !== null ? '[object]' : String(value);
   var error = new TypeError("The " + (name.indexOf('.') < 0 ? "argument '" : "property '") + name + "' " + (reason || 'is invalid') + '. Received ' + shown);
   error.code = 'ERR_INVALID_ARG_VALUE';
   return error;
@@ -89,6 +89,45 @@ function __thawValidateOneOf(value, name, allowed) {
     throw __thawArgValue(name, value, 'must be one of: ' + allowed.map(function(item) { return typeof item === 'string' ? "'" + item + "'" : String(item); }).join(', '));
   }
   return value;
+}
+// A TCP/UDP port: an integer 0..65535 as a number or numeric string (Node's `validatePort`).
+function __thawValidatePort(port, name, allowZero) {
+  if (name === undefined) name = 'Port';
+  if ((typeof port !== 'number' && typeof port !== 'string') || (typeof port === 'string' && port.trim().length === 0) || +port !== (+port >>> 0) || port > 65535 || (port === 0 && allowZero === false)) {
+    var error = new RangeError(name + ' should be >= ' + (allowZero === false ? 1 : 0) + ' and < 65536. Received ' + __thawReceived(port) + '.');
+    error.code = 'ERR_SOCKET_BAD_PORT';
+    throw error;
+  }
+  return port | 0;
+}
+// A chunk handed to `write()` of a byte stream (Node's `_write` argument check).
+function __thawValidateChunk(chunk) {
+  if (chunk === null) {
+    var nullError = new TypeError('May not write null values to stream');
+    nullError.code = 'ERR_STREAM_NULL_VALUES';
+    throw nullError;
+  }
+  if (typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) throw __thawArgType('chunk', 'of type string or an instance of Buffer, TypedArray, or DataView', chunk);
+  return chunk;
+}
+function __thawValidateAbortSignal(signal, name) {
+  if (signal !== undefined && (signal === null || typeof signal !== 'object' || !('aborted' in signal))) throw __thawArgType(name, 'an instance of AbortSignal', signal);
+}
+// A timer duration: a non-negative finite number (Node's `getTimerDuration`).
+function __thawTimerDuration(value, name) {
+  if (typeof value !== 'number') throw __thawArgType(name, 'of type number', value);
+  if (value < 0 || !isFinite(value)) throw __thawOutOfRange(name, 'a non-negative finite number', value);
+  return value;
+}
+function __thawMissingArgs(expected) {
+  var error = new TypeError('The ' + expected + ' must be specified');
+  error.code = 'ERR_MISSING_ARGS';
+  return error;
+}
+function __thawInvalidIp(value) {
+  var error = new TypeError('Invalid IP address: ' + value);
+  error.code = 'ERR_INVALID_IP_ADDRESS';
+  return error;
 }
 // A file mode: a uint32 or an octal string (Node's `parseFileMode`).
 function __thawParseFileMode(value, name, fallback) {
