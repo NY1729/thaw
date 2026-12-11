@@ -1367,7 +1367,8 @@ fn typed_dynamic_declaration(
             // An unclassifiable return (an interface such as `Holder`) also lowers to `JsValue`
             // below, so it must stay a live handle too. `any`/`unknown` render as `Json` already,
             // and the promise-payload case is rewritten to `Promise<JsValue>` by `thaw_js_promise_ret`.
-            let keep_ret_js_value = !real.starts_with("node:")
+            let keep_ret_js_value = (!real.starts_with("node:")
+                || thaw_js_live_result(real, &function.name))
                 && match &function.ret {
                     thaw_bridge::DtsType::Native(thaw_hir::HirType::JsValue) => true,
                     // a callable result with plain parameters and return (`customAlphabet(...): (size?) => string`)

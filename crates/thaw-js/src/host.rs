@@ -56,6 +56,10 @@ pub const RUNTIME_ENV_PRELUDE_HEAD: &str =
 struct Loader {
     parts: BundleParts,
     factories: HashMap<String, Value>,
+    /// Factories of `parts.lazy` already parsed and instantiated (see [`Loader::factory`]).
+    lazy_made: RefCell<HashMap<String, Value>>,
+    /// The run id the bundle's text is registered under (`Interp::sources`): positions of a lazily parsed factory.
+    run_id: u32,
     cache: RefCell<HashMap<String, Value>>,
     /// The JS `require.cache` object every module's `require` and every created require share.
     cache_obj: Value,
@@ -292,7 +296,7 @@ fn split_suffix(key: &str) -> (&str, &str) {
 /// whose name holds a `?`/`#` is its own key).
 fn base_of<'a>(loader: &Loader, key: &'a str) -> &'a str {
     let (head, _) = split_suffix(key);
-    if head.len() != key.len() && loader.factories.contains_key(head) {
+    if head.len() != key.len() && loader.has_factory(head) {
         head
     } else {
         key
@@ -588,7 +592,7 @@ fn peer_known(spec: &str) -> bool {
 fn builtin_key(loader: &Loader, spec: &str) -> Option<String> {
     let name = spec.strip_prefix("node:").unwrap_or(spec);
     let key = format!("node:{name}");
-    (loader.factories.contains_key(&key) || key == "node:crypto").then_some(key)
+    (loader.has_factory(&key) || key == "node:crypto").then_some(key)
 }
 
 /// Node's link phase for a native ES-module graph: every static specifier of every module reachable from `root` must
@@ -690,7 +694,7 @@ fn peek_exports(loader: &Rc<Loader>, it: &mut Interp, key: &str) -> R<Value> {
     if let Some(module) = known {
         return it.get(&module, "exports");
     }
-    if !is_esm(loader, key) || !loader.factories.contains_key(base_of(loader, key)) {
+    if !is_esm(loader, key) || !loader.has_factory(base_of(loader, key)) {
         return load_module(loader, it, key);
     }
     let module = Value::Object(it.plain());
@@ -742,12 +746,11 @@ fn load_module(loader: &Rc<Loader>, it: &mut Interp, key: &str) -> R<Value> {
         }
         return it.get(&m, "exports");
     }
-    let Some(factory) = loader
-        .factories
-        .get(key)
-        .or_else(|| loader.factories.get(base_of(loader, key)))
-        .cloned()
-    else {
+    let found = match loader.factory(it, key)? {
+        Some(f) => Some(f),
+        None => loader.factory(it, base_of(loader, key))?,
+    };
+    let Some(factory) = found else {
         // ponytail: only the crypto stand-in is a builtin module; add others as packages need them
         if matches!(key, "node:crypto" | "crypto") {
             // an accessor until first read (node_crypto/mod.rs): read it as a property so the load runs
@@ -1092,6 +1095,73 @@ fn install_fetch_transport(it: &mut Interp, loader: &Rc<Loader>) -> R<()> {
     Ok(())
 }
 
+/// [`parse_bundle`] for a bundle about to run: its indexed factories stay unparsed until first required.
+fn parse_for_load(bundle_js: &str) -> Result<BundleParts, String> {
+    match crate::scan::parse_bundle_lazy(bundle_js) {
+        Some(parts) => Ok(parts),
+        None => parse_bundle(bundle_js),
+    }
+}
+
+impl Loader {
+    /// Whether the bundle has a factory `key` (parsed or not).
+    fn has_factory(&self, key: &str) -> bool {
+        self.factories.contains_key(key) || self.parts.lazy.iter().any(|(k, _, _)| k == key)
+    }
+
+    /// The factory function of `key`. A lazily located one (`parse_bundle_lazy`) is parsed here, on first use, at its
+    /// original position in the bundle text, and annotated and instantiated like the eagerly parsed ones.
+    fn factory(&self, it: &mut Interp, key: &str) -> R<Option<Value>> {
+        use thaw_parser::ast as a;
+        if let Some(f) = self.factories.get(key) {
+            return Ok(Some(f.clone()));
+        }
+        if let Some(f) = self.lazy_made.borrow().get(key) {
+            return Ok(Some(f.clone()));
+        }
+        let Some(&(_, lo, hi)) = self.parts.lazy.iter().find(|(k, _, _)| k == key) else {
+            return Ok(None);
+        };
+        let traced = crate::mem_trace::startup_trace_on().then(std::time::Instant::now);
+        let text = &self.parts.source[lo..hi];
+        // `(function ...)` one byte earlier, so every span is the one the node has in the whole text
+        let module = match thaw_parser::parse_script_snippet(&format!("({text})"), lo as u32) {
+            Ok(module) => module,
+            Err(e) => return it.throw_error("SyntaxError", &e),
+        };
+        let Some(a::ModuleItem::Stmt(a::Stmt::Expr(e))) = module.body.into_iter().next() else {
+            return it.throw_error("SyntaxError", "a bundle factory is not a function");
+        };
+        let a::Expr::Paren(p) = *e.expr else {
+            return it.throw_error("SyntaxError", "a bundle factory is not a function");
+        };
+        let a::Expr::Fn(f) = *p.expr else {
+            return it.throw_error("SyntaxError", "a bundle factory is not a function");
+        };
+        let mut func = *f.function;
+        if matches!(&self.commonjs_contexts, Some(keys) if !keys.contains(key)) {
+            crate::scan::make_strict(&mut func);
+        }
+        if let Some(t) = traced {
+            crate::mem_trace::startup_acc("lazy factory parse", t.elapsed());
+        }
+        let traced = crate::mem_trace::startup_trace_on().then(std::time::Instant::now);
+        let saved = std::mem::replace(&mut it.run_id, self.run_id);
+        it.annotate_function(&mut func);
+        let scope = it.global.clone();
+        let made = it.function_value(None, &func, &scope);
+        it.run_id = saved;
+        if let Some(t) = traced {
+            crate::mem_trace::startup_acc("lazy factory annotate+instantiate", t.elapsed());
+        }
+        let made = made?;
+        self.lazy_made
+            .borrow_mut()
+            .insert(key.to_string(), made.clone());
+        Ok(Some(made))
+    }
+}
+
 /// The [`Loader`] of the factories of `parts` (package `name`), nothing evaluated yet.
 fn make_loader(
     it: &mut Interp,
@@ -1111,6 +1181,7 @@ fn make_loader(
             v.as_object()
                 .map(|o| o.keys().cloned().collect::<HashSet<String>>())
         });
+    let run_id = it.run_id;
     for (key, func) in parts.factories.iter_mut() {
         // an ES-module factory is strict code (its top-level `this` is undefined, not the global object)
         if matches!(&commonjs_contexts, Some(keys) if !keys.contains(key)) {
@@ -1150,6 +1221,8 @@ fn make_loader(
     let loader = Rc::new(Loader {
         parts,
         factories,
+        lazy_made: RefCell::new(HashMap::new()),
+        run_id,
         cache: RefCell::new(HashMap::new()),
         cache_obj,
         addon: RefCell::new(None),
@@ -1180,10 +1253,10 @@ fn make_loader(
         let run = it.eval_function(&format!("function () {{ {line} }}"))?;
         it.call(&run, &Value::Undefined, &[])?;
     }
-    if loader.parts.entry == "node:module" || loader.factories.contains_key("node:module") {
+    if loader.parts.entry == "node:module" || loader.has_factory("node:module") {
         install_module_loader(it, &loader, bundle_js)?;
     }
-    if loader.factories.contains_key("node:http") {
+    if loader.has_factory("node:http") {
         install_fetch_transport(it, &loader)?;
     }
     Ok(loader)
@@ -1387,10 +1460,10 @@ fn with_worker_urls_resolved(
     if !bundle_js.contains(crate::scan::WORKER_URL_START) {
         return (bundle_js.into(), None);
     }
-    let Ok(parts) = parse_bundle(bundle_js) else {
+    let Ok(parts) = parse_for_load(bundle_js) else {
         return (bundle_js.into(), None);
     };
-    let keys: HashSet<&str> = parts.factories.iter().map(|(k, _)| k.as_str()).collect();
+    let keys: HashSet<&str> = parts.factory_keys().collect();
     let text = crate::scan::worker_urls_to_keys(bundle_js, |k| keys.contains(k));
     let unchanged = matches!(text, std::borrow::Cow::Borrowed(_));
     (text, unchanged.then_some(parts))
@@ -1421,7 +1494,7 @@ impl Package {
         crate::mem_trace::startup_mark("load: urls resolved");
         let parts = match parsed {
             Some(parts) => parts,
-            None => parse_bundle(bundle_js).map_err(HostError::Bundle)?,
+            None => parse_for_load(bundle_js).map_err(HostError::Bundle)?,
         };
         crate::mem_trace::startup_mark("load: bundle parsed");
         if let Some(problem) = parts.esm_problems.iter().next() {
@@ -1459,7 +1532,7 @@ impl Package {
         let bundle_js: &str = &resolved;
         let parts = match parsed {
             Some(parts) => parts,
-            None => parse_bundle(bundle_js).map_err(HostError::Bundle)?,
+            None => parse_for_load(bundle_js).map_err(HostError::Bundle)?,
         };
         if let Some(problem) = parts.esm_problems.iter().next() {
             return Err(HostError::Unsupported((*problem).to_string()));
@@ -7898,6 +7971,9 @@ fn native_promise_state(_promise: usize) -> u8 {
 fn native_promise_mark_handled(_promise: usize) {}
 
 fn call_compiled(it: &mut Interp, id: usize, this: &Value, args: &[Value]) -> R<Value> {
+    // The compiled callback's frame holds Json boxes (its decoded arguments, fresh call arguments) that no arena
+    // root covers; a nested drain from inside it (a synchronous await of JS work) must not reset the arena.
+    let _hold = thaw_arena::ResetHold::new();
     let Some((adapter, context, params, graph, finish, has_rest, mask, method)) =
         CALLBACKS.lock().unwrap().get(id).map(|c| {
             (
