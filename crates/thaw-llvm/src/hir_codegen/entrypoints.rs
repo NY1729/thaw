@@ -801,6 +801,13 @@ impl<'ctx> HirCompiler<'ctx> {
                 "register_exception_slot",
             )
             .unwrap();
+        self.builder
+            .build_call(
+                self.module.get_function("thaw_runtime_register_exception_native_text_slot").unwrap(),
+                &[self.pending_exception_native_text().as_pointer_value().into()],
+                "register_exception_native_text_slot",
+            )
+            .unwrap();
         let reporter = if self.uses_thaw_js {
             self.module
                 .get_function("thaw_tjs_emit_unhandled_rejection_result")
