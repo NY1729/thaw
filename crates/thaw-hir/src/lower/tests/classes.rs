@@ -3046,3 +3046,29 @@ fn lays_out_parameter_properties_before_field_initializers() {
     let names: Vec<&str> = fields.iter().skip(1).map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["val", "next"]);
 }
+
+#[test]
+fn constructor_property_reads_lower_for_instances_and_builtin_values() {
+    for access in [
+        "new B().constructor === B",
+        "new A().constructor.name",
+        "(new B() as A).constructor === B",
+        "({ a: 1 }).constructor === Object",
+        "(1).constructor === Number",
+        "\"s\".constructor === String",
+        "new Map<string, number>().constructor === Map",
+    ] {
+        let source = format!(
+            "class A {{ x = 1; }} class B extends A {{ y = 2; }} function main(): void {{ console.log({access}); }}"
+        );
+        let module = thaw_parser::parse_typescript(&source).unwrap();
+        lower_module(&module).unwrap_or_else(|error| panic!("{access}: {error}"));
+    }
+    // a per-evaluation lifted local class has no one fixed constructor: still the build error, not a wrong answer
+    let module = thaw_parser::parse_typescript(
+        "function mk(tag: string) { class L { t: string = tag; } return new L(); }
+         function main(): void { const x = mk(\"a\"); console.log(x.constructor === x.constructor); }",
+    )
+    .unwrap();
+    assert!(lower_module(&module).unwrap_err().contains("constructor"));
+}
