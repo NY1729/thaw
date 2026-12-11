@@ -32,3 +32,25 @@ fn group_by_and_regex_groups_have_null_prototypes() {
         "[Object: null prototype] { a: [ 1, 3 ], b: [ 2 ] }\n[Object: null prototype] { n: 'x' }\n"
     );
 }
+
+#[test]
+fn r3_class_identity_survives_arena_resets_for_instanceof_and_method_calls() {
+    let source = r##"class Base { constructor(public n: number) {} get(): number { return this.n; } }
+class Leaf extends Base { tag(): string { return "leaf" + this.n; } }
+async function main(): Promise<void> {
+  const keep = new Leaf(7);
+  const plain: any = { n: 1 };
+  let ok = 0;
+  for (let i = 0; i < 30; i++) {
+    const churn: Leaf[] = [];
+    for (let j = 0; j < 200; j++) churn.push(new Leaf(j));
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    if (keep instanceof Leaf && keep instanceof Base && !(plain instanceof Base) && keep.get() === 7 && keep.tag() === "leaf7" && churn[199].tag() === "leaf199") ok++;
+  }
+  console.log(ok, keep instanceof Leaf, keep.tag(), new Leaf(3).get());
+}"##;
+    assert_eq!(
+        compile_and_run(source, "r3_class_identity_survives_arena_resets"),
+        "30 true leaf7 3\n"
+    );
+}

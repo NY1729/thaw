@@ -458,6 +458,16 @@ pub fn was_reclaimed(pointer: usize) -> bool {
     })
 }
 
+/// Calls `visit(start, end)` for every address range the last reset reclaimed (sorted, disjoint).
+pub fn for_each_reclaimed(mut visit: impl FnMut(usize, usize)) {
+    RECLAIMED.with(|ranges| {
+        ranges
+            .borrow()
+            .iter()
+            .for_each(|&(start, end)| visit(start, end))
+    });
+}
+
 /// Moves every pending allocation into `ALLOCATIONS`.
 fn flush_pending(
     allocations: &mut BTreeMap<usize, AllocRecord>,
