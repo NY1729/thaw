@@ -10,7 +10,7 @@ edition = "2024"
 readme = "README.md"
 
 [features]
-default = ["backend-pikevm", "std"]
+default = ["backend-pikevm", "std", "utf16"]
 
 std = ["memchr/std"]
 
