@@ -2828,6 +2828,17 @@ impl<'a> FnLowerer<'a> {
                         });
                     }
                 }
+                // `(x as K).m()` on an `any` value: a dynamic call on the bound value, not a native-class call.
+                if let Some((ident, binding)) = self.rebind_any_class_cast_receiver(&member.obj)? {
+                    let mut rewritten = call.clone();
+                    if let Callee::Expr(callee) = &mut rewritten.callee {
+                        if let Expr::Member(rewritten_member) = callee.as_mut() {
+                            *rewritten_member.obj = ident;
+                        }
+                    }
+                    let result = self.lower_call(&rewritten)?;
+                    return self.wrap_call_argument_bindings(result, &[binding]);
+                }
                 let receiver_type = self.infer_member_receiver_type(&member.obj);
                 // `stack.filter(..).map(..)`: the receiver is another species result; bind it so
                 // the call sees its class (and wraps its own result in turn).
