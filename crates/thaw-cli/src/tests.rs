@@ -2412,6 +2412,7 @@ fn node_compat_manifest_covers_each_public_builtin_family() {
 include!("tests/jit_exports.rs");
 include!("tests/jit_analysis.rs");
 include!("tests/external_classes.rs");
+include!("tests/dirent_handles.rs");
 include!("tests/dynamic_value_lowering.rs");
 include!("tests/app_corpus_family_fixes.rs");
 include!("tests/overload_inference.rs");
@@ -2428,6 +2429,8 @@ include!("tests/http_pipelined_garbage.rs");
 include!("tests/array_callable_expression.rs");
 
 include!("tests/native_http_arena.rs");
+
+include!("tests/async_callback_nested_drain.rs");
 
 include!("tests/stream_destroy_util.rs");
 
