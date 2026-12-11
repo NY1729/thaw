@@ -694,9 +694,13 @@ impl<'a> FnLowerer<'a> {
         let event_method = matches!(&call.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Member(member)
             if matches!(&member.prop, MemberProp::Ident(name)
                 if matches!(name.sym.as_ref(), "on" | "once" | "off" | "emit" | "addListener" | "removeListener" | "listenerCount"))));
+        let thaw_js_extern = matches!(&call.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Ident(name)
+            if name.sym.starts_with("__thaw_typed_")));
         let outer_symbol_event_names = std::mem::replace(&mut self.symbol_event_names, event_method);
+        let outer_keep_async_callbacks = std::mem::replace(&mut self.keep_async_callbacks, event_method || thaw_js_extern);
         let lowered = self.lower_call_unread(call);
         self.symbol_event_names = outer_symbol_event_names;
+        self.keep_async_callbacks = outer_keep_async_callbacks;
         let lowered = lowered?;
         // `readDynamicValue` reads a `JsValue` handle into data; an operand that is already
         // `Json` (a thaw-js typed result) is that data, so reading it is the identity.
@@ -2823,6 +2827,17 @@ impl<'a> FnLowerer<'a> {
                             type_args: None,
                         });
                     }
+                }
+                // `(x as K).m()` on an `any` value: a dynamic call on the bound value, not a native-class call.
+                if let Some((ident, binding)) = self.rebind_any_class_cast_receiver(&member.obj)? {
+                    let mut rewritten = call.clone();
+                    if let Callee::Expr(callee) = &mut rewritten.callee {
+                        if let Expr::Member(rewritten_member) = callee.as_mut() {
+                            *rewritten_member.obj = ident;
+                        }
+                    }
+                    let result = self.lower_call(&rewritten)?;
+                    return self.wrap_call_argument_bindings(result, &[binding]);
                 }
                 let receiver_type = self.infer_member_receiver_type(&member.obj);
                 // `stack.filter(..).map(..)`: the receiver is another species result; bind it so

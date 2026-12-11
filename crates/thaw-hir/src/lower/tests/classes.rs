@@ -3046,3 +3046,69 @@ fn lays_out_parameter_properties_before_field_initializers() {
     let names: Vec<&str> = fields.iter().skip(1).map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["val", "next"]);
 }
+
+#[test]
+fn class_mixins_are_specialised_per_call_site() {
+    let program = lower(
+        "class Base { x = 1; }
+         const Loud = (B: any) => class extends B { loud(): string { return 'l'; } };
+         function Tagged<T extends new (...a: any[]) => Base>(B: T) { return class extends B { tag = 't'; }; }
+         const C = Loud(Tagged(Base));
+         const D = Loud(Base);
+         class Final extends Tagged(Base) {}
+         function main(): void { new C(); new D(); new Final(); }",
+    );
+    let names: Vec<&str> = program.functions.iter().map(|function| function.name.as_str()).collect();
+    // three call sites of `Loud`/`Tagged` that reach a base class: Tagged, Loud (outer), Loud, Tagged
+    for expected in ["__thaw_mixin_Tagged_0", "__thaw_mixin_Loud_1", "__thaw_mixin_Loud_2", "__thaw_mixin_Tagged_3"] {
+        assert!(names.iter().any(|name| name.contains(expected)), "{expected} in {names:?}");
+    }
+}
+
+#[test]
+fn class_mixin_with_a_dynamic_or_capturing_base_is_a_clear_error() {
+    for (source, fragment) in [
+        (
+            "class Base {} const M = (B: any) => class extends B {};
+             function main(): void { const d: any = Math.random() > 2 ? Base : Object; const D = M(d); }",
+            "class mixin `M` needs a class declared at module level",
+        ),
+        (
+            "class Base {} function mk(B: any, name: string) { return class extends B { who(): string { return name; } }; }
+             function main(): void { const A = mk(Base, 'a'); }",
+            "class mixin `mk` takes more than its base class",
+        ),
+    ] {
+        let module = thaw_parser::parse_typescript(source).unwrap();
+        let error = lower_module(&module).unwrap_err();
+        assert!(error.contains(fragment), "{error}");
+    }
+}
+
+#[test]
+fn any_cast_to_class_receiver_is_a_dynamic_member_access() {
+    // `(x as K).m()` / `.accessor = v` on an `any` value must not take the native-class path: the receiver is a
+    // dynamic value, so the identity guard (which threw "Incompatible class accessor receiver") is not emitted.
+    for access in [
+        "(a as P).m()",
+        "(<P>a).m()",
+        "(a as unknown as P).m()",
+        "(a as Box<number>).get()",
+        "(a as P).dbl = 4",
+    ] {
+        let source = format!(
+            "class P {{ x = 1; m(): number {{ return this.x; }} get dbl(): number {{ return 1; }} set dbl(v: number) {{}} }}
+             class Box<T> {{ v: T; constructor(v: T) {{ this.v = v; }} get(): T {{ return this.v; }} }}
+             function main(): void {{ const a: any = new P(); {access}; }}"
+        );
+        let program = lower(&source);
+        let main = format!("{:?}", program.functions.iter().find(|function| function.name == "main").map(|function| &function.body));
+        assert!(!main.contains("__thaw_assert_class_identity"), "{access}: {main}");
+    }
+    // a typed receiver keeps the native-class call and its guard
+    let program = lower(
+        "class P { x = 1; m(): number { return this.x; } } function main(): void { const p = new P(); (p as P).m(); }",
+    );
+    let main = format!("{:?}", program.functions.iter().find(|function| function.name == "main").map(|function| &function.body));
+    assert!(main.contains("__thaw_assert_class_identity"), "{main}");
+}

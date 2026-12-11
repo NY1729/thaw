@@ -441,6 +441,8 @@ struct CodegenScopeContext<'ctx> {
     loop_promotions: Vec<LoopPromotionScope<'ctx>>,
     active_async_completion: Option<PointerValue<'ctx>>,
     thaw_js_call_arguments: bool,
+    /// A closure body compiled while a thaw-js call's arguments are marshaled is not itself such an argument.
+    compiling_js_dynamic_arguments: bool,
 }
 
 macro_rules! isolated_codegen_scope {

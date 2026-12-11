@@ -13985,3 +13985,115 @@ fn shared_property_names_keep_every_key_semantic() {
         "6000 17997000"
     );
 }
+
+/// A registry-shaped bundle of `factories` (key, function text), with the `__thaw_bundle_factory_spans` index
+/// when `indexed` (the layout `render_bundle_mode` writes).
+fn indexed_bundle(factories: &[(&str, &str)], entry: &str, indexed: bool) -> String {
+    let mut out = String::from("module.exports = (function(require) {\nvar __thaw_bundle_x = 1;\n");
+    let anchor = out.len();
+    out.push_str("var __thaw_bundle_factories = {\n");
+    let mut spans = Vec::new();
+    for (key, text) in factories {
+        out.push_str(&format!("\"{key}\": "));
+        let lo = out.len() - anchor;
+        out.push_str(text);
+        spans.push(format!("[\"{key}\",{lo},{},false]", out.len() - anchor));
+        out.push_str(",\n");
+    }
+    out.push_str("};\n");
+    if indexed {
+        out.push_str(&format!(
+            "var __thaw_bundle_factory_spans = [{}];\n",
+            spans.join(",")
+        ));
+    }
+    out.push_str("var __thaw_bundle_require_maps = { \"a/index.js\": {\"./b\": \"b/index.js\", \"./bad\": \"bad/index.js\"}, \"b/index.js\": {}, \"bad/index.js\": {}, };\n");
+    out.push_str(&format!(
+        "var __thaw_bundle_entry_key = \"{entry}\";\n}})(globalThis.require);"
+    ));
+    out
+}
+
+const LAZY_FACTORIES: &[(&str, &str)] = &[
+    (
+        "a/index.js",
+        "function(module, exports, require) {\n  var b = require('./b');\n  exports.sum = function (x) { return b.add(x, 1); };\n  exports.src = b.add.toString();\n  exports.where = function () { return new Error('here').stack.split('\\n')[1]; };\n  exports.loadBad = function () { try { require('./bad'); return 'no error'; } catch (e) { return e.name; } };\n}",
+    ),
+    (
+        "b/index.js",
+        "function(module, exports, require) {\n  exports.add = function (x, y) { return x + y; };\n}",
+    ),
+    ("bad/index.js", "function(module, exports, require) {\n  var = ;\n}"),
+];
+
+#[test]
+fn lazy_bundle_runs_and_matches_the_whole_parse() {
+    let lazy_text = indexed_bundle(LAZY_FACTORIES, "a/index.js", true);
+    let eager_text = indexed_bundle(LAZY_FACTORIES, "a/index.js", false);
+    // the whole parse rejects the bad module; a lazy load only fails when it is required
+    assert!(crate::scan::parse_bundle(&lazy_text).is_err());
+    assert!(crate::scan::parse_bundle_lazy(&lazy_text).is_some());
+    assert!(crate::scan::parse_bundle_lazy(&eager_text).is_none());
+    let mut p = crate::host::Package::load(&lazy_text).unwrap();
+    assert!(matches!(p.call("sum", &[Native::Number(2.0)]), Ok(Native::Number(n)) if n == 3.0));
+    assert!(matches!(p.call("loadBad", &[]), Ok(Native::Str(s)) if s == "SyntaxError"));
+    // the same bundle without the bad module: source text and stack positions equal the whole parse's
+    let good = &LAZY_FACTORIES[..2];
+    let mut lazy = crate::host::Package::load(&indexed_bundle(good, "a/index.js", true)).unwrap();
+    let mut eager = crate::host::Package::load(&indexed_bundle(good, "a/index.js", false)).unwrap();
+    assert_eq!(
+        format!("{:?}", lazy.get("src")),
+        format!("{:?}", eager.get("src"))
+    );
+    let (l, e) = (lazy.call("where", &[]), eager.call("where", &[]));
+    assert_eq!(format!("{l:?}"), format!("{e:?}"));
+}
+
+#[test]
+fn lazy_index_that_does_not_match_the_text_falls_back_to_the_whole_parse() {
+    let text = indexed_bundle(&LAZY_FACTORIES[..2], "a/index.js", true);
+    // an edit inside the first factory moves every later offset: the index no longer describes the text
+    let shifted = text.replacen("exports.sum", "exports.sumx", 1);
+    assert!(crate::scan::parse_bundle_lazy(&shifted).is_none());
+    let mut p = crate::host::Package::load(&shifted).unwrap();
+    assert!(matches!(p.call("sumx", &[Native::Number(2.0)]), Ok(Native::Number(n)) if n == 3.0));
+    // a line the host puts before the bundle does not matter: offsets are relative
+    let prefixed = format!("/* host line */\n{text}");
+    assert!(crate::scan::parse_bundle_lazy(&prefixed).is_some());
+}
+
+#[test]
+fn lazy_bundle_substitutes_worker_threads_and_stubs_undici_like_the_whole_parse() {
+    let factories = [
+        (
+            "cheerio/index.js",
+            "function(module, exports, require) {\n  var u = require('undici'); exports.n = 1;\n}",
+        ),
+        (
+            "undici/index.js",
+            "function(module, exports, require) {\n  exports.q = 2;\n}",
+        ),
+        (
+            "node:worker_threads",
+            "function(module, exports, require) {\n  require('node:stream'); exports.old = 1;\n}",
+        ),
+    ];
+    let text = indexed_bundle(&factories, "cheerio/index.js", true)
+        .replace(
+            "var __thaw_bundle_require_maps = {",
+            "var __thaw_bundle_require_maps = { \"cheerio/index.js\": {\"undici\": \"undici/index.js\"}, \"node:worker_threads\": {\"node:stream\": \"x\"},",
+        );
+    let lazy = crate::scan::parse_bundle_lazy(&text).expect("indexed");
+    let whole = crate::scan::parse_bundle(&text).ok().unwrap();
+    assert_eq!(lazy.require_maps, whole.require_maps);
+    let mut a: Vec<&str> = lazy.factory_keys().collect();
+    let mut b: Vec<&str> = whole.factory_keys().collect();
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    assert!(lazy.lazy.iter().all(|(k, _, _)| k != "node:worker_threads"));
+    assert!(lazy
+        .factories
+        .iter()
+        .any(|(k, _)| k == "node:worker_threads"));
+}
