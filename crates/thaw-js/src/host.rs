@@ -7962,6 +7962,9 @@ fn native_promise_state(_promise: usize) -> u8 {
 fn native_promise_mark_handled(_promise: usize) {}
 
 fn call_compiled(it: &mut Interp, id: usize, this: &Value, args: &[Value]) -> R<Value> {
+    // The compiled callback's frame holds Json boxes (its decoded arguments, fresh call arguments) that no arena
+    // root covers; a nested drain from inside it (a synchronous await of JS work) must not reset the arena.
+    let _hold = thaw_arena::ResetHold::new();
     let Some((adapter, context, params, graph, finish, has_rest, mask, method)) =
         CALLBACKS.lock().unwrap().get(id).map(|c| {
             (
