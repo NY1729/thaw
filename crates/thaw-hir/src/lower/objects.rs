@@ -3004,7 +3004,12 @@ impl<'a> FnLowerer<'a> {
         let ty = self.infer_expr_type(&lowered)?;
         let builtin = match &ty {
             HirType::F64 => Some("Number"),
-            HirType::Str | HirType::StrLiteral(_) => Some("String"),
+            // an Error value is also a `Str` here (its constructor is `error_constructor_value`'s business)
+            HirType::Str | HirType::StrLiteral(_)
+                if matches!(peel_parens(receiver), Expr::Lit(_) | Expr::Tpl(_)) =>
+            {
+                Some("String")
+            }
             HirType::Bool => Some("Boolean"),
             HirType::BigInt => Some("BigInt"),
             HirType::Map(..) => Some("Map"),
