@@ -3062,3 +3062,31 @@ fn instanceof_accepts_a_class_value_held_in_a_loop_or_destructured_binding() {
         lower_module(&module).unwrap_or_else(|error| panic!("{label}: {error}"));
     }
 }
+
+#[test]
+fn any_cast_to_class_receiver_is_a_dynamic_member_access() {
+    // `(x as K).m()` / `.accessor = v` on an `any` value must not take the native-class path: the receiver is a
+    // dynamic value, so the identity guard (which threw "Incompatible class accessor receiver") is not emitted.
+    for access in [
+        "(a as P).m()",
+        "(<P>a).m()",
+        "(a as unknown as P).m()",
+        "(a as Box<number>).get()",
+        "(a as P).dbl = 4",
+    ] {
+        let source = format!(
+            "class P {{ x = 1; m(): number {{ return this.x; }} get dbl(): number {{ return 1; }} set dbl(v: number) {{}} }}
+             class Box<T> {{ v: T; constructor(v: T) {{ this.v = v; }} get(): T {{ return this.v; }} }}
+             function main(): void {{ const a: any = new P(); {access}; }}"
+        );
+        let program = lower(&source);
+        let main = format!("{:?}", program.functions.iter().find(|function| function.name == "main").map(|function| &function.body));
+        assert!(!main.contains("__thaw_assert_class_identity"), "{access}: {main}");
+    }
+    // a typed receiver keeps the native-class call and its guard
+    let program = lower(
+        "class P { x = 1; m(): number { return this.x; } } function main(): void { const p = new P(); (p as P).m(); }",
+    );
+    let main = format!("{:?}", program.functions.iter().find(|function| function.name == "main").map(|function| &function.body));
+    assert!(main.contains("__thaw_assert_class_identity"), "{main}");
+}

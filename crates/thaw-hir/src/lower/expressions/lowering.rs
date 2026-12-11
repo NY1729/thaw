@@ -7218,6 +7218,47 @@ impl<'a> FnLowerer<'a> {
 
     /// `buffer as any`: a byte buffer asserted to `any` is the `any` value (a `Value::Bytes`
     /// aliasing the view), not a still-typed buffer.
+    /// The native class type an assertion annotation names (`K`, `K<number>`), else `None`.
+    pub(in crate::lower) fn native_class_cast_type(&self, type_ann: &TsType) -> Option<HirType> {
+        if !matches!(type_ann, TsType::TsTypeRef(_)) {
+            return None;
+        }
+        let target = lower_ts_type(type_ann, self.interfaces, self.generic_interfaces).ok()?;
+        matches!(&target, HirType::Object(fields)
+            if fields.iter().any(|(name, _)| name.starts_with("__thaw_class_identity_")))
+        .then_some(target)
+    }
+
+    /// `(x as K).member` where `x` is an `any` value: such a value is a dynamic snapshot linked to its
+    /// native owner, and `const z: K = x` keeps it dynamic (calls on it reach the owner by name). The cast
+    /// therefore must not make the member access a native-class access (its receiver is not a native
+    /// pointer, so the identity guard threw "Incompatible class accessor receiver"). Binds `x` once and
+    /// returns the identifier to use as the receiver with its binding; `None` when `obj` is not such a cast.
+    pub(in crate::lower) fn rebind_any_class_cast_receiver(
+        &mut self,
+        obj: &Expr,
+    ) -> Result<Option<AnyCastReceiver>, String> {
+        let annotation = match peel_parens(obj) {
+            Expr::TsAs(assertion) => &assertion.type_ann,
+            Expr::TsTypeAssertion(assertion) => &assertion.type_ann,
+            _ => return Ok(None),
+        };
+        if self.native_class_cast_type(annotation).is_none() {
+            return Ok(None);
+        }
+        let operand = peel_type_wrappers(obj);
+        let lowered = self.lower_expr(operand)?;
+        let ty = self.infer_expr_type(&lowered)?;
+        if !matches!(ty, HirType::Json | HirType::JsValue | HirType::Dynamic) {
+            return Ok(None);
+        }
+        let name = format!("__thaw_any_cast_receiver_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), ty.clone());
+        let ident = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(name.as_str().into(), operand.span()));
+        Ok(Some((ident, (name, ty, lowered))))
+    }
+
     fn bytes_as_any(&mut self, value: HirExpr, type_ann: &TsType) -> Result<HirExpr, String> {
         if any_like_assertion_target(type_ann) == Some(false) && self.infer_expr_type_inner(&value)?.is_bytes() {
             return self.coerce_to_declared(&HirType::Json, value);
@@ -7430,6 +7471,9 @@ pub(in crate::lower) fn peel_parens(mut expr: &Expr) -> &Expr {
 }
 
 /// Looks through parentheses and erased TS wrappers (`x as T`, `<T>x`, `x!`, `x as const`).
+/// The identifier an `any` value was rebound to and its binding (`rebind_any_class_cast_receiver`).
+type AnyCastReceiver = (Expr, (String, HirType, HirExpr));
+
 pub(in crate::lower) fn peel_type_wrappers(mut expr: &Expr) -> &Expr {
     loop {
         expr = match expr {
