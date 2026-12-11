@@ -10144,6 +10144,8 @@ mod heap_limit_tests;
 #[cfg(test)]
 mod iterator_close_tests;
 #[cfg(test)]
+mod iterator_zip_close_tests;
+#[cfg(test)]
 mod job_barrier_tests;
 #[cfg(test)]
 mod lazy_body_tests;
