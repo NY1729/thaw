@@ -2412,6 +2412,7 @@ fn node_compat_manifest_covers_each_public_builtin_family() {
 include!("tests/jit_exports.rs");
 include!("tests/jit_analysis.rs");
 include!("tests/external_classes.rs");
+include!("tests/dirent_handles.rs");
 include!("tests/dynamic_value_lowering.rs");
 include!("tests/app_corpus_family_fixes.rs");
 include!("tests/overload_inference.rs");
