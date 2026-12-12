@@ -2847,7 +2847,7 @@ impl<'a> FnLowerer<'a> {
                         && self.signatures.get(&class_constructor_symbol(class_name))
                             .is_some_and(|constructor| has_js_base(&constructor.ret))
                     {
-                        return self.lower_dynamic_value_method_call(&member.obj, &property, &call.args, None);
+                        return self.lower_dynamic_value_method_call(&member.obj, &property, &call.args, Some(&HirType::JsValue));
                     }
                 }
                 // `(x as K).m()` on an `any` value: a dynamic call on the bound value, not a native-class call.

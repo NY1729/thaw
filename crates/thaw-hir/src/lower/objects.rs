@@ -4237,6 +4237,20 @@ impl<'a> FnLowerer<'a> {
                         ))
                     }
                     HirType::Object(fields) => {
+                        // A property the class (or its AOT ancestors) does not declare lives on the JS base instance.
+                        if has_js_base(&obj_ty)
+                            && prop.sym.as_ref() != NATIVE_BASE_FIELD
+                            && !fields.iter().any(|(name, _)| name == prop.sym.as_ref())
+                            && self.class_instance_accessor_owner(&obj_ty, prop.sym.as_ref()).is_none()
+                            && !fields.iter().any(|(name, _)| name == &format!("__thaw_getter_{}", prop.sym.as_ref()))
+                            && !class_name_from_type(&obj_ty).is_some_and(|class| {
+                                self.signatures.contains_key(&class_method_symbol(class, prop.sym.as_ref()))
+                            })
+                        {
+                            let mut forwarded = member.clone();
+                            *forwarded.obj = native_base_member((*member.obj).clone());
+                            return self.lower_member_read(&forwarded);
+                        }
                         // `this.field` of a class with a JS base, read while `super()` is still running (the
                         // base constructor called an override): only `any`/optional fields read `undefined`.
                         let pre_super_this = (has_js_base(&obj_ty)
