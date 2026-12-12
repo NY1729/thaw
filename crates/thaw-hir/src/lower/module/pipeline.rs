@@ -2149,6 +2149,11 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
                     };
                     (vec![HirType::Optional(Box::new(iterable))], None)
                 }
+                // `extends <JS-realm class>` without a constructor takes `...args: Json[]` for the base.
+                None if imported_class_key(base.sym.as_ref()).is_some() => (
+                    vec![HirType::Array(Box::new(HirType::Json))],
+                    Some(HirType::Json),
+                ),
                 None => {
                     return Err(format!(
                         "derived class `{derived_name}` has no constructor signature for `{}`",

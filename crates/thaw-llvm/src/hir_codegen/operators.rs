@@ -444,6 +444,8 @@ impl<'ctx> HirCompiler<'ctx> {
                         // output, but observed to segfault.
                         "getDynamicValue"
                         | "constructDynamicValue"
+                        | thaw_hir::compiler_helpers::CONSTRUCT_DERIVED
+                        | thaw_hir::compiler_helpers::AOT_CLASS_HANDLE
                         | "callDynamicMethodHandle"
                         | "callDynamicMethodHandleRaw"
                         | thaw_hir::compiler_helpers::CALL_SELECTED_DYNAMIC_METHOD_HANDLE

@@ -174,25 +174,22 @@ fn collect_native_classes<'a>(
                 ) {
                     // A class imported from a JavaScript-realm package reaches here as its
                     // generated constructor symbol (`__thaw_class_ctor_<hex of "$new$Name">`).
-                    let external = base_name.strip_prefix("__thaw_class_ctor_").and_then(|hex| {
-                        let bytes = (0..hex.len() / 2)
-                            .map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16))
-                            .collect::<Result<Vec<_>, _>>()
-                            .ok()?;
-                        String::from_utf8(bytes).ok()?.strip_prefix("$new$").map(str::to_owned)
-                    });
-                    if let Some(external) = external {
+                    // (`imported_class_key` recovers `<pkg>::<Class>`; family 2, see
+                    // `module/js_base.rs` for the IR shape.)
+                    if let Some(key) = imported_class_key(base_name) {
+                        identities.push(key);
+                        inherited_fields.push((NATIVE_BASE_FIELD.to_string(), HirType::JsValue));
+                        inherited_fields.push((NEW_TARGET_FIELD.to_string(), HirType::JsValue));
+                    } else {
                         return Err(format!(
-                            "class `{name}` extends the external JavaScript class `{external}`, which AOT classes cannot subclass yet (supported builtin bases: Map, Set, Array, Date, RegExp, Error, and EventEmitter from node:events)"
+                            "class `{name}` extends unknown native class `{base_name}`"
                         ));
                     }
-                    return Err(format!(
-                        "class `{name}` extends unknown native class `{base_name}`"
-                    ));
+                } else {
+                    identities.push(base_name.to_string());
+                    inherited_fields.push(("message".to_string(), HirType::Str));
+                    inherited_fields.push(("name".to_string(), HirType::Str));
                 }
-                identities.push(base_name.to_string());
-                inherited_fields.push(("message".to_string(), HirType::Str));
-                inherited_fields.push(("name".to_string(), HirType::Str));
             } else {
                 resolve_layout(
                     base_name,

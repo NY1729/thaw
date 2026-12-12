@@ -3019,12 +3019,13 @@ fn date_and_regexp_subclasses_wrap_the_native_object() {
 
 #[test]
 fn external_javascript_class_bases_get_a_named_diagnostic() {
+    // A package-qualified JS-realm base is subclassable now (family 2); one without a `<pkg>::` key is not.
     let module = thaw_parser::parse_typescript(
         "class C extends __thaw_class_ctor_246e6577245472616e73666f726d {} function main(): void { new C(); }",
     )
     .unwrap();
     let error = lower_module(&module).unwrap_err();
-    assert!(error.contains("external JavaScript class `Transform`"), "{error}");
+    assert!(error.contains("extends unknown native class"), "{error}");
 }
 
 #[test]

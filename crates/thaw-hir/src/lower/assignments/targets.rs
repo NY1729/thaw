@@ -136,6 +136,22 @@ impl<'a> FnLowerer<'a> {
                 return self.lower_member_target_from_receiver(member, object, base);
             }
         }
+        // `this.x = v` / `this[k] = v` where a class extending a JS-realm class declares no `x`:
+        // the property lives on the hidden JS base instance.
+        if has_js_base(&object_type) {
+            let is_own = matches!(&member.prop, MemberProp::Ident(prop)
+                if prop.sym.as_ref() == NATIVE_BASE_FIELD
+                    || Self::class_receiver_has_own_field(&object_type, prop.sym.as_ref())
+                    || self.class_instance_accessor_owner(&object_type, prop.sym.as_ref()).is_some());
+            if !is_own {
+                let object = HirExpr::PropAccess(
+                    Box::new(object),
+                    object_type,
+                    NATIVE_BASE_FIELD.to_string(),
+                );
+                return self.lower_member_target_from_receiver(member, object, HirType::JsValue);
+            }
+        }
         match &member.prop {
             MemberProp::Computed(computed) => {
                 self.lower_computed_target_from_receiver(object, object_type, computed)
