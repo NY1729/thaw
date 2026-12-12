@@ -154,12 +154,63 @@ thread_local! {
     static SAFEPOINT_STACK_BASE: Cell<usize> = const { Cell::new(0) };
     /// Spare-capacity allocations (arrays grown by `push`): address -> total
     /// bytes. Addresses are reused after a reset, so every reset clears it.
-    static CAPACITIES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+    static CAPACITIES: RefCell<Capacities> = RefCell::new(Capacities::default());
+}
+
+/// Multiplicative hasher for address keys (never program input, so no collision-flooding concern).
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// Spare-capacity table with a one-entry cache: a push loop grows one buffer, so nearly every lookup is the last one.
+#[derive(Default)]
+struct Capacities {
+    last: (usize, usize),
+    table: HashMap<usize, usize, std::hash::BuildHasherDefault<AddressHasher>>,
+}
+
+impl Capacities {
+    fn get(&mut self, address: usize) -> usize {
+        if self.last.0 == address {
+            return self.last.1;
+        }
+        let size = self.table.get(&address).copied().unwrap_or(0);
+        if size != 0 {
+            self.last = (address, size);
+        }
+        size
+    }
+
+    fn insert(&mut self, address: usize, size: usize) {
+        self.table.insert(address, size);
+        self.last = (address, size);
+    }
+
+    fn clear(&mut self) {
+        self.table.clear();
+        self.last = (0, 0);
+    }
 }
 
 /// Total bytes of a spare-capacity allocation registered at `pointer`, or 0.
 pub fn allocation_capacity(pointer: *const u8) -> usize {
-    CAPACITIES.with(|c| c.borrow().get(&(pointer as usize)).copied().unwrap_or(0))
+    CAPACITIES.with(|c| c.borrow_mut().get(pointer as usize))
 }
 
 /// Allocates like `thaw_arena_alloc` and records `size` as growable capacity.
@@ -1816,6 +1867,21 @@ mod external_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spare_capacity_lookup_survives_interleaved_buffers_and_clears_on_reset() {
+        let first = alloc_with_capacity(64, 8);
+        let second = alloc_with_capacity(128, 8);
+        let plain = thaw_arena_alloc(32, 8);
+        assert_eq!(allocation_capacity(first), 64);
+        assert_eq!(allocation_capacity(second), 128);
+        assert_eq!(allocation_capacity(first), 64);
+        assert_eq!(allocation_capacity(plain), 0);
+        assert_eq!(allocation_capacity(std::ptr::null()), 0);
+        thaw_arena_reset();
+        assert_eq!(allocation_capacity(first), 0);
+        assert_eq!(allocation_capacity(second), 0);
+    }
 
     #[test]
     fn stats_count_allocations_and_resets() {
