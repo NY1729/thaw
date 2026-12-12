@@ -1,0 +1,5 @@
+{
+  "name": "constructor and prototype of an AOT instance seen from JS and from AOT match Node",
+  "expect": "matched",
+  "source": "class A { v = 1; m(): number { return 2; } }\nfunction main(): void {\n  const a = new A();\n  const x: any = a;\n  console.log(x.constructor === A, a.constructor === A, x.constructor.name);\n  const probe = new Function(\"o\", \"return [o.constructor.name, typeof o.constructor, o.constructor === Object]\");\n  console.log(JSON.stringify(probe(a)));\n  const same = new Function(\"o\", \"C\", \"return [o.constructor === C, Object.getPrototypeOf(o) === C.prototype, o instanceof C]\");\n  console.log(JSON.stringify(same(a, A)));\n  console.log(Object.getPrototypeOf(a) === A.prototype);\n  const info = new Function(\"C\", \"return [typeof C, C.name, typeof C.prototype, typeof C.prototype.m]\");\n  console.log(JSON.stringify(info(A)));\n  const own = new Function(\"C\", \"const o = new C(); return [o.v, Object.keys(o).join(), String(o), Object.prototype.toString.call(o)]\");\n  console.log(JSON.stringify(own(A)));\n}\n"
+}

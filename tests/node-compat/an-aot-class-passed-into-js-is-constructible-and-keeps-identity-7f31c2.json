@@ -1,0 +1,5 @@
+{
+  "name": "an AOT class passed into JS is constructible, keeps one identity and its methods, even when named get",
+  "expect": "matched",
+  "source": "class A { v: number; constructor(v: number) { this.v = v; } get(): number { return this.v; } }\nfunction useCtor(C: any): any { return new C(5); }\nfunction main(): void {\n  const o = useCtor(A);\n  console.log(o.get(), o instanceof A, o.v);\n  const f = new Function(\"C\", \"return new C(7)\");\n  console.log((f(A) as any).get());\n  const m = new Map<string, any>();\n  m.set(\"a\", A);\n  const C = m.get(\"a\");\n  console.log(new C() instanceof A, C === A, C.name);\n  const h: any = new Function(\"C\", \"return { make: () => new C(), cls: C }\")(A);\n  console.log(h.cls === A, h.make() instanceof A, h.make().constructor === h.cls);\n  const g = new Function(\"C\", \"return [C.s, C.f()]\");\n  class S { static s = 9; static f(): number { return 3; } }\n  console.log(JSON.stringify(g(S)));\n}\n"
+}
