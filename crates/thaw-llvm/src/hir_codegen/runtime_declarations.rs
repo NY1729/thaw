@@ -296,6 +296,11 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_intl_number_parts",
+            i8_ptr.fn_type(&[f64_type.into(), i8_ptr.into(), i8_ptr.into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_intl_date",
             i8_ptr.fn_type(&[f64_type.into(), i8_ptr.into(), i8_ptr.into(), f64_type.into()], false),
             Some(Linkage::External),

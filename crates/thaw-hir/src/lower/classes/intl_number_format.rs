@@ -1,0 +1,193 @@
+// Native `Intl.NumberFormat`: a `new Intl.NumberFormat(locale?, { literal options })` becomes a use of a
+// generated class whose `format` and `formatToParts` call the thaw-intl number primitives with the locale
+// and options baked in as literals (the same path `toLocaleString` takes), so the program needs no engine.
+// Anything outside that shape (a non-literal locale or option value, a spread, `Intl` shadowed) is left
+// untouched and keeps routing to the engine; an option or member the native path does not know is then a
+// lowering error of the generated class, which also falls back to the engine rather than formatting wrongly.
+// ponytail: `Intl` shadowed by a local binding is not detected here; the HIR rejects that site later.
+/// The generated classes still to be placed at the top of the module.
+struct NativeNumberFormats {
+    classes: Vec<ModuleItem>,
+    /// `const f = new Intl.NumberFormat(..)` bindings used only as `f.format` / `f.formatToParts`.
+    bindings: HashSet<String>,
+}
+
+impl NativeNumberFormats {
+    fn plain_text(text: &str) -> bool {
+        text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
+    }
+
+    /// `("locale-literal-or-undefined", "{ key: literal, ... }")` as source text; `None` if not literal.
+    fn arguments(args: &[swc_ecma_ast::ExprOrSpread]) -> Option<(String, String)> {
+        if args.len() > 2 || args.iter().any(|argument| argument.spread.is_some()) {
+            return None;
+        }
+        let locale = match args.first().map(|argument| argument.expr.as_ref()) {
+            None => "undefined".to_string(),
+            Some(Expr::Ident(name)) if name.sym == *"undefined" => "undefined".to_string(),
+            Some(Expr::Lit(Lit::Str(text))) => {
+                let text = text.value.to_string_lossy().into_owned();
+                if !Self::plain_text(&text) {
+                    return None;
+                }
+                format!("\"{text}\"")
+            }
+            Some(_) => return None,
+        };
+        let mut options = Vec::new();
+        match args.get(1).map(|argument| argument.expr.as_ref()) {
+            None => {}
+            Some(Expr::Object(literal)) => {
+                for property in &literal.props {
+                    let PropOrSpread::Prop(property) = property else { return None };
+                    let Prop::KeyValue(KeyValueProp { key, value }) = property.as_ref() else { return None };
+                    let key = match key {
+                        PropName::Ident(name) => name.sym.to_string(),
+                        PropName::Str(name) => name.value.to_string_lossy().into_owned(),
+                        _ => return None,
+                    };
+                    if !Self::plain_text(&key) {
+                        return None;
+                    }
+                    let value = match value.as_ref() {
+                        Expr::Lit(Lit::Str(text)) => {
+                            let text = text.value.to_string_lossy().into_owned();
+                            if !Self::plain_text(&text) {
+                                return None;
+                            }
+                            format!("\"{text}\"")
+                        }
+                        Expr::Lit(Lit::Num(number)) => format!("{}", number.value),
+                        Expr::Lit(Lit::Bool(flag)) => flag.value.to_string(),
+                        _ => return None,
+                    };
+                    options.push(format!("\"{key}\": {value}"));
+                }
+            }
+            Some(_) => return None,
+        }
+        Some((locale, format!("{{ {} }}", options.join(", "))))
+    }
+}
+
+fn is_intl_number_format(expr: &Expr) -> bool {
+    let Expr::New(new) = expr else { return false };
+    let Expr::Member(member) = new.callee.as_ref() else { return false };
+    matches!((member.obj.as_ref(), &member.prop),
+        (Expr::Ident(namespace), MemberProp::Ident(class)) if namespace.sym == *"Intl" && class.sym == *"NumberFormat")
+}
+
+fn is_number_format_method(prop: &MemberProp) -> bool {
+    matches!(prop, MemberProp::Ident(name) if name.sym == *"format" || name.sym == *"formatToParts")
+}
+
+/// Finds the `const f = new Intl.NumberFormat(..)` candidates and drops any whose name is used in another way
+/// (passed on, typed `any`, `instanceof`, reassigned, `f.resolvedOptions()`...): such a formatter keeps the engine.
+struct NumberFormatBindings {
+    candidates: HashSet<String>,
+    rejected: HashSet<String>,
+}
+
+impl Visit for NumberFormatBindings {
+    fn visit_var_declarator(&mut self, declarator: &swc_ecma_ast::VarDeclarator) {
+        if let (Pat::Ident(binding), Some(init)) = (&declarator.name, &declarator.init) {
+            if binding.type_ann.is_none() && is_intl_number_format(init) {
+                self.candidates.insert(binding.id.sym.to_string());
+                init.visit_with(self);
+                return;
+            }
+        }
+        declarator.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, member: &MemberExpr) {
+        if let Expr::Ident(name) = member.obj.as_ref() {
+            if is_number_format_method(&member.prop) {
+                return;
+            }
+            self.rejected.insert(name.sym.to_string());
+        }
+        member.visit_children_with(self);
+    }
+    fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+        self.rejected.insert(ident.sym.to_string());
+    }
+    fn visit_binding_ident(&mut self, _: &swc_ecma_ast::BindingIdent) {}
+}
+
+impl NativeNumberFormats {
+    fn rewrite(&mut self, expr: &mut Expr) {
+        let Expr::New(new) = expr else { return };
+        let Some((locale, options)) = Self::arguments(new.args.as_deref().unwrap_or(&[])) else { return };
+        let name = format!("__ThawNumberFormat_{}", self.classes.len());
+        let source = format!(
+            "class {name} {{
+               format(x: number): string {{ return x.toLocaleString({locale}, {options}); }}
+               formatToParts(x: number): {{ type: string; value: string }}[] {{
+                 const out: {{ type: string; value: string }}[] = [];
+                 for (const record of x.__thawNumberParts({locale}, {options}).split(\"\\u001e\")) {{
+                   const at = record.indexOf(\"\\u001f\");
+                   if (at > 0) out.push({{ type: record.slice(0, at), value: record.slice(at + 1) }});
+                 }}
+                 return out;
+               }}
+             }}"
+        );
+        self.classes.extend(capture_snippet_module(&source).body);
+        *expr = capture_snippet_expr(&format!("new {name}()"));
+    }
+}
+
+impl swc_ecma_visit::VisitMut for NativeNumberFormats {
+    fn visit_mut_var_declarator(&mut self, declarator: &mut swc_ecma_ast::VarDeclarator) {
+        declarator.visit_mut_children_with(self);
+        if let (Pat::Ident(binding), Some(init)) = (&declarator.name, &mut declarator.init) {
+            if self.bindings.contains(binding.id.sym.as_ref()) {
+                self.rewrite(init);
+            }
+        }
+    }
+    fn visit_mut_expr(&mut self, expr: &mut Expr) {
+        expr.visit_mut_children_with(self);
+        // `new Intl.NumberFormat(..).format(x)`
+        if let Expr::Member(member) = expr {
+            if is_intl_number_format(&member.obj) && is_number_format_method(&member.prop) {
+                self.rewrite(&mut member.obj);
+            }
+        }
+    }
+}
+
+/// Counts the `new Intl.NumberFormat(..)` expressions the rewrite left in place.
+struct RemainingNumberFormats(usize);
+
+impl Visit for RemainingNumberFormats {
+    fn visit_expr(&mut self, expr: &Expr) {
+        self.0 += usize::from(is_intl_number_format(expr));
+        expr.visit_children_with(self);
+    }
+}
+
+fn native_number_formats(module: &Module) -> Module {
+    let original = module.clone();
+    let mut module = module.clone();
+    if !NATIVE_NUMBER_FORMAT.with(Cell::get) {
+        return module;
+    }
+    let mut uses = NumberFormatBindings { candidates: HashSet::new(), rejected: HashSet::new() };
+    module.visit_with(&mut uses);
+    let bindings = uses.candidates.difference(&uses.rejected).cloned().collect();
+    let mut pass = NativeNumberFormats { classes: Vec::new(), bindings };
+    module.visit_mut_with(&mut pass);
+    // all or nothing: a program that still has an engine `Intl.NumberFormat` beside a native one stays on the engine
+    let mut remaining = RemainingNumberFormats(0);
+    module.visit_with(&mut remaining);
+    if remaining.0 > 0 {
+        return original;
+    }
+    if !pass.classes.is_empty() {
+        NATIVE_NUMBER_FORMAT_USED.with(|used| used.set(true));
+        pass.classes.append(&mut module.body);
+        module.body = pass.classes;
+    }
+    module
+}

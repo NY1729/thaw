@@ -14,7 +14,7 @@ const INTL_DATE_OPTIONS: &[&str] = &[
 
 fn intl_literal_values(key: &str) -> Option<&'static [&'static str]> {
     match key {
-        "signDisplay" => Some(&["auto", "never"]),
+        "signDisplay" => Some(&["auto", "never", "always", "exceptZero", "negative"]),
         "style" => Some(&["decimal", "percent", "currency"]),
         "timeZoneName" => Some(&["short", "long", "shortOffset", "longOffset"]),
         _ => None,
@@ -58,6 +58,29 @@ impl<'a> FnLowerer<'a> {
         let concat = |left: HirExpr, right: HirExpr| {
             HirExpr::Call(Box::new(HirExpr::Var("__thaw_string_concat".into())), vec![left, right])
         };
+        // `currencyDisplay: "name"` pluralises on the formatted number, which the native formatter only gets right
+        // for its own default digits: with digit options (or a display that is not a literal) the engine decides.
+        let digit_options = ["minimumFractionDigits", "maximumFractionDigits", "minimumSignificantDigits", "maximumSignificantDigits"];
+        let mut has_digits = false;
+        let mut name_display = false;
+        for property in &literal.props {
+            if let PropOrSpread::Prop(property) = property {
+                if let Prop::KeyValue(KeyValueProp { key, value }) = property.as_ref() {
+                    let name = match key {
+                        PropName::Ident(name) => name.sym.to_string(),
+                        PropName::Str(name) => name.value.to_string_lossy().into_owned(),
+                        _ => String::new(),
+                    };
+                    has_digits |= digit_options.contains(&name.as_str());
+                    if name == "currencyDisplay" {
+                        name_display |= !matches!(value.as_ref(), Expr::Lit(Lit::Str(text)) if text.value != *"name");
+                    }
+                }
+            }
+        }
+        if has_digits && name_display {
+            return Err(format!("native `{label}` does not combine currencyDisplay: \"name\" with digit options"));
+        }
         for property in &literal.props {
             let PropOrSpread::Prop(property) = property else {
                 return Err(format!("native `{label}` does not support spread options"));

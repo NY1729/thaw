@@ -223,8 +223,11 @@ impl StoragePlan {
 /// dynamic-storage boundary in the same normalized storage graph used by
 /// `lower_module`.
 pub fn jit_calls_requiring_dynamic_storage(module: &Module) -> Result<HashSet<Symbol>, String> {
-    let normalized = normalize_module_for_lowering(module)?;
-    Ok(StoragePlan::analyze(&normalized)?.jit_calls_requiring_dynamic_storage())
+    // the generated native Intl classes are not user code: analyse the module as written
+    let previous = NATIVE_NUMBER_FORMAT.with(|on| on.replace(false));
+    let normalized = normalize_module_for_lowering(module);
+    NATIVE_NUMBER_FORMAT.with(|on| on.set(previous));
+    Ok(StoragePlan::analyze(&normalized?)?.jit_calls_requiring_dynamic_storage())
 }
 
 /// Properties every object inherits from `Object.prototype` (and the legacy accessors): a read of one through a

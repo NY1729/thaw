@@ -1,0 +1,5 @@
+{
+  "name": "a native Intl.NumberFormat beside an any-held one used in callbacks formats like Node",
+  "expect": "matched",
+  "source": "function main(): void {\n  const vals: number[] = [1650, 999999];\n  const e: any = new Intl.NumberFormat(\"en-US\", { style: \"percent\" });\n  console.log(vals.map((v) => e.format(v)).join(\" | \"));\n  const n = new Intl.NumberFormat(\"en-US\", { style: \"percent\" });\n  console.log(vals.map((v) => n.format(v)).join(\" | \"));\n}\n"
+}

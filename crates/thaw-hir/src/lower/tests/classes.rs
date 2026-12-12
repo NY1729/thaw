@@ -3181,6 +3181,35 @@ fn any_cast_to_class_receiver_is_a_dynamic_member_access() {
 }
 
 #[test]
+fn native_number_format_lowers_literal_options_and_other_shapes_keep_the_engine_route() {
+    let native = thaw_parser::parse_typescript(
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: \"USD\" }); \
+         console.log(f.format(1.5), f.formatToParts(1.5).length); }",
+    )
+    .unwrap();
+    let program = format!("{:?}", lower_module(&native).unwrap());
+    assert!(program.contains("__thaw_intl_number_parts") && program.contains("__ThawNumberFormat_0"), "{program}");
+    // a native formatter beside an engine one (`any` holder) is all or nothing
+    let mixed = thaw_parser::parse_typescript(
+        "function main(): void { const e: any = new Intl.NumberFormat(\"en-US\"); const n = new Intl.NumberFormat(\"en-US\"); console.log(e.format(1), n.format(1)); }",
+    )
+    .unwrap();
+    assert!(!format!("{:?}", lower_module(&mixed).unwrap()).contains("__ThawNumberFormat"));
+    for source in [
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { notation: \"compact\" }); console.log(f.format(1)); }",
+        "function main(): void { const c = \"USD\"; const f = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: c }); console.log(f.format(1)); }",
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(JSON.stringify(f.resolvedOptions())); }",
+        "function main(): void { const f: any = new Intl.NumberFormat(\"en-US\"); console.log(f.format(1)); }",
+        "function show(f: any): string { return f.format(1); } function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(show(f)); }",
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(f instanceof Intl.NumberFormat); }",
+    ] {
+        let module = thaw_parser::parse_typescript(source).unwrap();
+        let program = lower_module(&module).map(|program| format!("{program:?}")).unwrap_or_else(|error| error);
+        assert!(!program.contains("__ThawNumberFormat"), "{source}: {program}");
+    }
+}
+
+#[test]
 fn exported_class_mixins_with_extra_parameters_specialise_where_they_are_called() {
     let program = lower(
         "class Base { x = 1; }
