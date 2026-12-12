@@ -230,6 +230,9 @@ fn lower_class_constructor(
                     ),
                     other => return Err(format!("defaulted constructor parameter needs an undefined-capable ABI type, got {other:?}")),
                 };
+                // a class used as an `any` value takes its parameters as `Json`: decode the provided one to the declared type
+                lowerer.scope.insert(raw.name.clone(), raw.ty.clone());
+                let provided = lowerer.coerce_to_declared(&parameter.ty, provided)?;
                 HirExpr::Conditional(
                     Box::new(missing),
                     Box::new(default_value),
