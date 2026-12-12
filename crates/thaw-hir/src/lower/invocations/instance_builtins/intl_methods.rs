@@ -5,7 +5,14 @@ const INTL_COMPARE_OPTIONS: &[&str] = &["sensitivity", "ignorePunctuation", "num
 const INTL_NUMBER_OPTIONS: &[&str] = &[
     "style", "currency", "currencyDisplay", "minimumIntegerDigits", "minimumFractionDigits",
     "maximumFractionDigits", "minimumSignificantDigits", "maximumSignificantDigits",
-    "useGrouping", "signDisplay",
+    "useGrouping", "signDisplay", "notation", "compactDisplay",
+];
+/// Locales whose compact notation matches Node 22 for the probe values (thousands to quadrillions, negatives,
+/// NaN, Infinity), short and long.
+const NATIVE_COMPACT_LOCALES: &[&str] = &[
+    "en-US", "en-GB", "en-AU", "en-CA", "de-DE", "fr-FR", "es-ES", "ja-JP", "zh-CN", 
+    "pt-BR", "it-IT", "ko-KR", "hi-IN", "nl-NL", "sv-SE", "pl-PL", "tr-TR", "th-TH", "id-ID", "vi-VN",
+    "he-IL", "uk-UA", "cs-CZ",
 ];
 const INTL_DATE_OPTIONS: &[&str] = &[
     "weekday", "era", "year", "month", "day", "hour", "minute", "second", "hour12", "hourCycle",
@@ -14,6 +21,8 @@ const INTL_DATE_OPTIONS: &[&str] = &[
 
 fn intl_literal_values(key: &str) -> Option<&'static [&'static str]> {
     match key {
+        "notation" => Some(&["standard", "compact"]),
+        "compactDisplay" => Some(&["short", "long"]),
         "signDisplay" => Some(&["auto", "never", "always", "exceptZero", "negative"]),
         "style" => Some(&["decimal", "percent", "currency"]),
         "timeZoneName" => Some(&["short", "long", "shortOffset", "longOffset"]),
@@ -63,6 +72,9 @@ impl<'a> FnLowerer<'a> {
         let digit_options = ["minimumFractionDigits", "maximumFractionDigits", "minimumSignificantDigits", "maximumSignificantDigits"];
         let mut has_digits = false;
         let mut name_display = false;
+        let mut compact = false;
+        let mut other_style = false;
+        let mut int_or_grouping = false;
         for property in &literal.props {
             if let PropOrSpread::Prop(property) = property {
                 if let Prop::KeyValue(KeyValueProp { key, value }) = property.as_ref() {
@@ -72,11 +84,30 @@ impl<'a> FnLowerer<'a> {
                         _ => String::new(),
                     };
                     has_digits |= digit_options.contains(&name.as_str());
+                    int_or_grouping |= matches!(name.as_str(), "minimumIntegerDigits" | "useGrouping");
+                    let literal_is = |wanted: &str| matches!(value.as_ref(), Expr::Lit(Lit::Str(text)) if text.value == *wanted);
+                    if name == "notation" {
+                        compact |= !literal_is("standard");
+                    }
+                    if name == "style" {
+                        other_style |= !literal_is("decimal");
+                    }
                     if name == "currencyDisplay" {
                         name_display |= !matches!(value.as_ref(), Expr::Lit(Lit::Str(text)) if text.value != *"name");
                     }
                 }
             }
+        }
+        // compact notation is native for the decimal style with the pattern's own precision only
+        // and only for locales whose compact patterns were checked against Node (others, such as en-IN's lakh and
+        // crore or ru's plural forms, stay on the engine)
+        let checked_locale = matches!(arguments.first().map(|argument| argument.expr.as_ref()),
+            Some(Expr::Lit(Lit::Str(tag))) if NATIVE_COMPACT_LOCALES.iter().any(|known| tag.value == **known));
+        if compact && !checked_locale {
+            return Err(format!("native `{label}` supports compact notation only for checked locales"));
+        }
+        if compact && (has_digits || other_style || int_or_grouping) {
+            return Err(format!("native `{label}` does not combine compact notation with a style or digit options"));
         }
         if has_digits && name_display {
             return Err(format!("native `{label}` does not combine currencyDisplay: \"name\" with digit options"));
