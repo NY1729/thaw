@@ -54,7 +54,6 @@ t.end({ n: 3 });
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_flush_and_final_order_matches_node() {
     extends_js_realm_check("flush_final", r##"import { Readable, Transform } from 'node:stream';
 class Trail extends Transform {
@@ -106,7 +105,6 @@ pipeline(Readable.from(['x', 'y', 'z']), new Upper(), sink, (err: any) => {
 // `undefined` there; the decided target (family 2 decisions) is `undefined` only for `any`/optional
 // fields and a clear runtime error for typed ones, so only the `any` field `opt` is read.
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_override_runs_inside_base_constructor_like_node() {
     extends_js_realm_check("ctor_override", r##"import { Transform } from 'node:stream';
 const log: string[] = [];
@@ -134,7 +132,7 @@ m.end('z');
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
+#[ignore = "AOT class values (`Mine.prototype`) have no prototype chain: `Mine.prototype.isPrototypeOf(x)` and `Object.getPrototypeOf(Mine)` are unsupported natively (follow-up: class-value prototype objects)"]
 fn extends_transform_instanceof_matrix_matches_node() {
     extends_js_realm_check("instanceof", r##"import { Transform, Readable } from 'node:stream';
 import { EventEmitter } from 'node:events';
@@ -243,7 +241,6 @@ round(0);
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_aot_subclass_chain_matches_node() {
     extends_js_realm_check("aot_chain", r##"import { Readable, Transform } from 'node:stream';
 class T extends Transform {

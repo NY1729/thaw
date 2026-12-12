@@ -3094,6 +3094,23 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
+        // `t.x` on a class extending a JS-realm class where the class declares no `x`: read the base instance.
+        if let MemberProp::Ident(property) = &member.prop {
+            if property.sym.as_ref() != NATIVE_BASE_FIELD {
+                if let Some(receiver_type) = self.infer_member_receiver_type(&member.obj) {
+                    let declared = |class: &str| self.signatures.contains_key(&class_method_symbol(class, property.sym.as_ref()));
+                    if has_js_base(&receiver_type)
+                        && !Self::class_receiver_has_own_field(&receiver_type, property.sym.as_ref())
+                        && self.class_instance_accessor_owner(&receiver_type, property.sym.as_ref()).is_none()
+                        && !class_name_from_type(&receiver_type).is_some_and(declared)
+                    {
+                        let mut forwarded = member.clone();
+                        *forwarded.obj = native_base_member((*member.obj).clone());
+                        return self.lower_member_read(&forwarded);
+                    }
+                }
+            }
+        }
         // `stack[i]` on a class extending `Array`: index the wrapped array.
         if matches!(member.prop, MemberProp::Computed(_)) {
             if let Some(receiver_type) = self.infer_member_receiver_type(&member.obj) {
