@@ -1,0 +1,5 @@
+{
+  "name": "native Intl.NumberFormat held as any keeps the engine",
+  "expect": "matched",
+  "source": "function main(): void {\n  const f: any = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: \"USD\" });\n  console.log(f.format(1234.5), f instanceof Intl.NumberFormat);\n}\n"
+}

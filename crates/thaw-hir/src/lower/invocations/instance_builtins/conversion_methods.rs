@@ -332,7 +332,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 if matches!(
                     property.sym.as_ref(),
-                    "toLocaleString" | "toLocaleDateString" | "toLocaleTimeString"
+                    "toLocaleString" | "toLocaleDateString" | "toLocaleTimeString" | "__thawNumberParts"
                 ) {
                     let receiver = self.lower_required_member_receiver(&member.obj, property.sym.as_ref())?;
                     let receiver_type = self.infer_expr_type(&receiver)?;
@@ -355,7 +355,7 @@ impl<'a> FnLowerer<'a> {
                             vec![timestamp, locales, options, HirExpr::Lit(HirLit::F64(kind))],
                         ));
                     }
-                    if property.sym != *"toLocaleString" {
+                    if property.sym != *"toLocaleString" && property.sym != *"__thawNumberParts" {
                         return Err(format!(
                             "native `.{}()` is only supported on a Date",
                             property.sym
@@ -371,8 +371,10 @@ impl<'a> FnLowerer<'a> {
                         };
                         let (locales, options) =
                             self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, ".toLocaleString()")?;
+                        // `__thawNumberParts` is the synthetic method behind a native Intl.NumberFormat's formatToParts.
+                        let native = if property.sym == *"__thawNumberParts" { "__thaw_intl_number_parts" } else { "__thaw_intl_number" };
                         return Ok(HirExpr::Call(
-                            Box::new(HirExpr::Var("__thaw_intl_number".to_string())),
+                            Box::new(HirExpr::Var(native.to_string())),
                             vec![receiver, locales, options],
                         ));
                     }
