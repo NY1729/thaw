@@ -312,7 +312,7 @@ const FACTORY: &str = r#"(function (Base, name, members) {
 /// The three arrays are live and hold `count` entries each (`names` valid C strings).
 #[no_mangle]
 pub unsafe extern "C" fn thaw_tjs_register_aot_class(
-    base: u64,
+    base_handle: u64,
     name: *const c_char,
     layout: *const c_char,
     count: u64,
@@ -346,7 +346,7 @@ pub unsafe extern "C" fn thaw_tjs_register_aot_class(
             }
             callables.push((kind, key, f));
         }
-        on_handle(base, |p, owner, ctor| {
+        on_handle(base_handle, |p, owner, ctor| {
             let it = &mut p.interp;
             let factory = it.run(FACTORY).map_err(|c| classify(it, c))?;
             let mut rows = Vec::new();
@@ -389,11 +389,12 @@ pub unsafe extern "C" fn thaw_tjs_register_aot_class(
 /// `super(args)` of an AOT class with a JS base (see the module doc).
 #[no_mangle]
 pub extern "C" fn thaw_tjs_construct_derived(
-    base: u64,
+    base_handle: u64,
     args_json: *const c_char,
-    new_target: u64,
+    new_target_handle: u64,
     aot_ptr: *const c_void,
 ) -> HandleResult {
+    let (base, new_target) = (base_handle, new_target_handle);
     handle_result((|| {
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
         let pointer = aot_ptr as usize;

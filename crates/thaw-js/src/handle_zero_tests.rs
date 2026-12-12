@@ -23,6 +23,10 @@ enum Policy {
 /// Every thaw-js extern that takes a handle-like parameter, with its policy for 0.
 const TABLE: &[(&str, Policy)] = &[
     ("thaw_tjs_call_handle_graph_result", Policy::Lenient),
+    // 0 base = `undefined`: not a constructor (a TypeError), never "invalid handle"; aot_self(0) is 0
+    ("thaw_tjs_aot_self", Policy::Lenient),
+    ("thaw_tjs_construct_derived", Policy::Lenient),
+    ("thaw_tjs_register_aot_class", Policy::Lenient),
     ("thaw_tjs_handle_is_number", Policy::Lenient),
     ("thaw_tjs_typed_element_is_number", Policy::Lenient),
     ("thaw_tjs_typed_element_number", Policy::Lenient),
@@ -178,6 +182,7 @@ const TABLE: &[(&str, Policy)] = &[
 /// The source files the extern scan reads (the thaw-js crate's own handle operations).
 const SOURCES: &[(&str, &str)] = &[
     ("host.rs", include_str!("host.rs")),
+    ("host/aot_derived.rs", include_str!("host/aot_derived.rs")),
     ("napi_eval.rs", include_str!("napi_eval.rs")),
     ("napi_ops.rs", include_str!("napi_ops.rs")),
     ("napi_props.rs", include_str!("napi_props.rs")),
@@ -296,9 +301,54 @@ fn call_with_zero(name: &str) -> Option<String> {
             assert_eq!(r.value, 0);
             text_of(r.error)
         }
+        "thaw_tjs_aot_self" => {
+            assert_eq!(crate::host::aot_derived::thaw_tjs_aot_self(0), 0);
+            String::new()
+        }
+        "thaw_tjs_construct_derived" => {
+            let r = crate::host::aot_derived::thaw_tjs_construct_derived(
+                0,
+                CString::new(r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#)
+                    .unwrap()
+                    .as_ptr(),
+                0,
+                8 as *const std::ffi::c_void,
+            );
+            text_of(r.error)
+        }
+        "thaw_tjs_register_aot_class" => {
+            let r = unsafe {
+                crate::host::aot_derived::thaw_tjs_register_aot_class(
+                    0,
+                    property.as_ptr(),
+                    layout.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            text_of(r.error)
+        }
         _ => return None,
     };
     Some(error)
+}
+
+/// Null `aot_ptr` and handle 0 for the non-handle AOT externs: no pair, no base, never a crash.
+#[test]
+fn aot_externs_treat_null_pointer_and_handle_zero_as_absent() {
+    use crate::host::aot_derived::*;
+    let null = std::ptr::null::<std::ffi::c_void>();
+    assert_eq!(thaw_tjs_aot_constructed(null), 0);
+    assert_eq!(thaw_tjs_aot_base_handle(null), 0);
+    assert_eq!(thaw_tjs_aot_self(0), 0);
+    let args = CString::new(r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap();
+    let r = thaw_tjs_construct_derived(0, args.as_ptr(), 0, null);
+    assert!(text_of(r.error).contains("requires the AOT object"));
+    // handle 0 is `undefined`: not a constructor, a plain error rather than a bad-handle rejection
+    let r = thaw_tjs_construct_derived(0, args.as_ptr(), 0, 8 as *const std::ffi::c_void);
+    assert!(!text_of(r.error).contains("invalid JavaScript handle"));
 }
 
 #[test]

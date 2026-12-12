@@ -322,3 +322,41 @@ fn unpinned_pair_is_repinned_by_marshal_out() {
     collect_and_reset();
     assert_eq!(pair_count(), 0);
 }
+
+/// A base constructor that constructs another instance of the same class before its own `init()` runs: the
+/// innermost pending entry must bind first (an inner override call never binds the outer object), and the
+/// outer `init()` after the inner `super()` returned binds the outer pair.
+#[test]
+fn nested_construction_binds_the_innermost_pending_entry() {
+    load(
+        "globalThis.__n = 0; globalThis.Nest = class Nest { constructor() { this.tag = ++__n; \
+         if (this.tag === 1) this.child = __makeChild(); this.init(); } init() {} };",
+    );
+    let seen: Rc<RefCell<Vec<(u64, usize)>>> = Rc::default();
+    let s = seen.clone();
+    let init = thunk(move |it, this, _| {
+        let tag = it.get(this, "tag")?;
+        s.borrow_mut()
+            .push((it.to_str(&tag).to_string().parse().unwrap(), self_ptr(this)));
+        Ok(Value::Undefined)
+    });
+    let base = global("Nest");
+    let class = register(base, "T", &[(0, "init", init)]);
+    let inner = fresh_aot();
+    let outer = fresh_aot();
+    let make = thunk(move |_, _, _| {
+        let b = ok(construct(base, class, inner));
+        Ok(slot(b).unwrap().1)
+    });
+    declare("__makeChild", slot(make).unwrap().1);
+    let b = ok(construct(base, class, outer));
+    declare("__outer", slot(b).unwrap().1);
+    // inner (tag 2) ran init first and saw the inner pointer; the outer init then saw the outer pointer
+    assert_eq!(seen.borrow().as_slice(), [(2, inner), (1, outer)]);
+    assert_eq!(thaw_tjs_aot_self(b) as usize, outer);
+    assert_eq!(pair_count(), 2);
+    load("if (__outer.child.tag !== 2 || __outer.child === __outer) throw new Error('child identity');");
+    let child = thaw_tjs_aot_base_handle(inner as *const c_void);
+    assert_eq!(thaw_tjs_aot_self(child as u64) as usize, inner);
+    thaw_tjs_release_handle(child);
+}
