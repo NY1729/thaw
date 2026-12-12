@@ -436,11 +436,17 @@ fn check_cpu_previous(it: &mut Interp, previous: &Value) -> R<()> {
     for key in ["user", "system"] {
         let value = it.get(previous, key)?;
         let Value::Number(n) = value else {
-            let msg = format!("The \"prevValue.{key}\" property must be of type number. Received {}", received(it, &value));
+            let msg = format!(
+                "The \"prevValue.{key}\" property must be of type number. Received {}",
+                received(it, &value)
+            );
             return Err(node_error(it, "TypeError", "ERR_INVALID_ARG_TYPE", &msg));
         };
         if n < 0.0 || !n.is_finite() {
-            let msg = format!("The property 'prevValue.{key}' is invalid. Received {}", it.to_str(&value));
+            let msg = format!(
+                "The property 'prevValue.{key}' is invalid. Received {}",
+                it.to_str(&value)
+            );
             return Err(node_error(it, "RangeError", "ERR_INVALID_ARG_VALUE", &msg));
         }
     }
@@ -1048,6 +1054,8 @@ mod tests {
                 "true\n",
                 "undefined"
             )
+            // `output` joins stdout lines with `|`
+            .replace('\n', "|")
         );
     }
 
