@@ -1112,6 +1112,7 @@ impl<'ctx> HirCompiler<'ctx> {
         String,
     > {
         let optional_args = std::mem::take(&mut self.optional_native_args);
+        let graph_native_method = graph_mode && !method_mode;
         let callback_name = format!("__thaw_napi_value_callback_{}", self.next_lambda);
         self.next_lambda += 1;
         let ptr_type = self.context.ptr_type(AddressSpace::default());
@@ -1361,7 +1362,11 @@ impl<'ctx> HirCompiler<'ctx> {
             } else if graph_mode && matches!(param, HirType::Object(fields)
                 if fields.first().is_some_and(|(name, _)| name.starts_with("__thaw_class_identity_\u{1e}"))) {
                 self.compile_json_to_native_object_argument(argument, param)
-            } else if optional_args.get(index).copied().unwrap_or(false) && *param == HirType::Str {
+            } else if (graph_native_method || optional_args.get(index).copied().unwrap_or(false))
+                && *param == HirType::Str
+            {
+                // A native method exposed through the graph wire (a live projection's `res.end()`):
+                // an omitted/`undefined`/`null` string argument is the absent default, as for a typed call.
                 self.compile_json_str_or_empty(argument)
             } else {
                 self.compile_json_value_to_native(argument.into(), param)
