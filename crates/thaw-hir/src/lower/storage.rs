@@ -2549,7 +2549,58 @@ impl FnLowerer<'_> {
     }
 }
 
+/// A native record the registry declares as writable through an `any` handle (`strictContentLength` is
+/// its marker): when it crosses into a dynamic callback it is a live accessor projection, not a snapshot.
+fn registry_live_callback_object(ty: &HirType) -> bool {
+    matches!(ty.expand(), HirType::Object(fields)
+        if fields.iter().any(|(name, _)| name == "strictContentLength"))
+}
+
 impl FnLowerer<'_> {
+    /// A native callback parameter (`createServer((req, res) => ..)`) whose argument is a dynamic function
+    /// receives each live-capable record as a live projection (reads see native state, writes reach it).
+    /// Typed callbacks are untouched; `None` when no parameter qualifies.
+    fn live_native_callback_adapter(
+        &mut self, value: &HirExpr, params: &[HirType], ret: &HirType,
+    ) -> Result<Option<HirExpr>, String> {
+        if *ret != HirType::Void || !params.iter().any(registry_live_callback_object) {
+            return Ok(None);
+        }
+        let inner_params: Vec<HirType> = params.iter()
+            .map(|ty| if registry_live_callback_object(ty) { HirType::JsValue } else { ty.clone() })
+            .collect();
+        let inner_type = HirType::Function(inner_params, Box::new(HirType::Void));
+        let json = self.coerce_to_declared_aliasing(&HirType::Json, value.clone())?;
+        let inner = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_json_decode_native_argument".into())),
+            vec![HirExpr::TypedClosure(inner_type.clone(), Box::new(json))],
+        );
+        let id = self.next_binding;
+        self.next_binding += 1;
+        let callee = format!("__thaw_live_callback_{id}");
+        self.scope.insert(callee.clone(), inner_type.clone());
+        let mut lambda_params = Vec::new();
+        let mut arguments = Vec::new();
+        for (index, ty) in params.iter().enumerate() {
+            let name = format!("__thaw_live_callback_arg_{id}_{index}");
+            self.scope.insert(name.clone(), ty.expand());
+            let argument = HirExpr::Var(name.clone());
+            arguments.push(if registry_live_callback_object(ty) {
+                self.coerce_to_declared(&HirType::JsValue, argument)?
+            } else {
+                argument
+            });
+            lambda_params.push(HirParam { name, ty: ty.clone() });
+        }
+        let call = HirExpr::Call(Box::new(HirExpr::Var(callee.clone())), arguments);
+        let lambda = HirExpr::Lambda(
+            vec![HirParam { name: callee.clone(), ty: inner_type.clone() }],
+            lambda_params, HirType::Void,
+            Box::new(HirExpr::Block(vec![HirStmt::Expr(call), HirStmt::Return(None)])),
+        );
+        self.wrap_call_argument_bindings(lambda, &[(callee, inner_type, inner)]).map(Some)
+    }
+
     fn coerce_native_ffi_argument(&mut self, value: HirExpr, declared: &HirType) -> Result<HirExpr, String> {
         fn contains_dynamic(ty: &HirType) -> bool {
             match ty {
@@ -2563,6 +2614,13 @@ impl FnLowerer<'_> {
         let actual = self.infer_expr_type(&value)?;
         if actual != *declared && !matches!(declared, HirType::Json | HirType::JsValue | HirType::Dictionary(_))
             && contains_dynamic(&actual) {
+            if actual == HirType::Json {
+                if let HirType::Function(params, ret) = declared {
+                    if let Some(adapter) = self.live_native_callback_adapter(&value, params, ret)? {
+                        return Ok(adapter);
+                    }
+                }
+            }
             let json = self.coerce_to_declared_aliasing(&HirType::Json, value)?;
             return Ok(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_decode_native_argument".into())),
                 vec![HirExpr::TypedClosure(declared.clone(), Box::new(json))]));

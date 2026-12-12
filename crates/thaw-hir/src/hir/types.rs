@@ -608,6 +608,8 @@ fn recursive_name(key: &str) -> String {
 fn canonical_nested(ty: &mut HirType) {
     match ty {
         HirType::Recursive(key) => *key = recursive_name(key),
+        // Byte erasure turns `Bytes` into `number[]` before codegen: both spellings are one layout.
+        HirType::Bytes => *ty = HirType::Array(Box::new(HirType::F64)),
         HirType::Object(_) => match recursive_key_for_unrolled(ty) {
             Some(key) => *ty = HirType::Recursive(recursive_name(&key)),
             None => canonicalize_for_token(ty),
