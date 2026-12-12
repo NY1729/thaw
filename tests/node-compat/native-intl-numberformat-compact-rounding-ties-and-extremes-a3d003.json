@@ -1,0 +1,5 @@
+{
+  "name": "native Intl.NumberFormat compact rounds ties half-expand and handles extremes",
+  "expect": "matched",
+  "source": "function main(): void {\n  const vals: number[] = [1650, 1250, 2500, 999500, 1050, -1650, 0.5, -0, 5e-324, 1.7976931348623157e308, 1e21, 2.5, 15, 1550, -1250, 1000000, 1450, 99950, 999499];\n  const a = new Intl.NumberFormat(\"en-US\", { notation: \"compact\" });\n  const b = new Intl.NumberFormat(\"en-US\", { notation: \"compact\", compactDisplay: \"long\" });\n  const c = new Intl.NumberFormat(\"de-DE\", { notation: \"compact\", signDisplay: \"always\" });\n  console.log(vals.map((v) => a.format(v).slice(0, 24)).join(\" | \"));\n  console.log(vals.map((v) => b.format(v).slice(0, 24)).join(\" | \"));\n  console.log(vals.map((v) => c.format(v).slice(0, 24)).join(\" | \"));\n}\n"
+}
