@@ -398,7 +398,27 @@ fn reject_forward_parameter_references(module: &Module) -> Result<(), String> {
     walk.error.map_or(Ok(()), Err)
 }
 
+/// `export class C {}` is the class `C` for native lowering: its `export` keyword has no effect on a program that is
+/// one module, and the class passes (layouts, local-class lifting, mixins) look for plain class declarations.
+fn unexport_class_declarations(module: &Module) -> Module {
+    let mut result = module.clone();
+    for item in &mut result.body {
+        if let ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) = item {
+            if matches!(export.decl, Decl::Class(_)) {
+                let ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) =
+                    std::mem::replace(item, ModuleItem::Stmt(Stmt::Empty(swc_ecma_ast::EmptyStmt { span: swc_common::DUMMY_SP })))
+                else {
+                    unreachable!()
+                };
+                *item = ModuleItem::Stmt(Stmt::Decl(export.decl));
+            }
+        }
+    }
+    result
+}
+
 fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
+    let module = &unexport_class_declarations(module);
     reject_forward_parameter_references(module)?;
     let merged = normalize_interface_merges(module)?;
     let merged = flatten_namespaces(&merged);
