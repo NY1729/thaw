@@ -1,4 +1,7 @@
 thaw_tjs_abstract_to_string_units_result
+thaw_tjs_aot_base_handle
+thaw_tjs_aot_constructed
+thaw_tjs_aot_self
 thaw_tjs_call
 thaw_tjs_call_graph_result
 thaw_tjs_call_handle_graph_result
@@ -20,6 +23,7 @@ thaw_tjs_call_typed_result
 thaw_tjs_callback_identity
 thaw_tjs_capture_handle_graph_result
 thaw_tjs_class_call
+thaw_tjs_construct_derived
 thaw_tjs_construct_handle_graph_args_result
 thaw_tjs_declare
 thaw_tjs_define_callback_property_key_handle_result
@@ -84,6 +88,7 @@ thaw_tjs_origin_serial
 thaw_tjs_property_predicate_json_key_result
 thaw_tjs_property_predicate_key_handle_result
 thaw_tjs_register
+thaw_tjs_register_aot_class
 thaw_tjs_register_callback
 thaw_tjs_register_napi_bridge
 thaw_tjs_register_napi_shutdown_bridge
