@@ -95,18 +95,27 @@ fn intl_numbering_system_representative(numbering_system: &str) -> Option<&'stat
 /// the compact pattern itself chooses the mantissa's precision). Falls
 /// back to `digits` unchanged if the locale/format fails to resolve.
 ///
-/// Known, documented divergence: icu4x rounds compact mantissas
-/// half-to-even, while ECMA-402's default is `halfExpand`, so an exact
-/// tie differs (`1650` -> `"1.6K"` here, `"1.7K"` in real Node); every
-/// non-tie value matches Node.
+/// icu4x rounds compact mantissas
+/// half-to-even, so ties are nudged away from zero to match ECMA-402's
+/// default `halfExpand` (`1650` -> `"1.7K"`).
 fn intl_compact_number(locale_tag: &str, digits: &str, long: bool) -> String {
     use std::str::FromStr;
 
+    // icu4x rounds the compact mantissa half-to-even, ECMA-402's default is halfExpand: a digit far below the
+    // value's own turns an exact tie into "just above half", which half-to-even rounds away from zero.
+    let plain = digits;
+    let nudged;
+    let digits = if digits.bytes().any(|byte| (b'1'..=b'9').contains(&byte)) {
+        nudged = format!("{digits}{}000000000000000000000000000001", if digits.contains('.') { "" } else { "." });
+        nudged.as_str()
+    } else {
+        digits
+    };
     let Ok(decimal) = icu_decimal::input::Decimal::from_str(digits) else {
-        return digits.to_string();
+        return plain.to_string();
     };
     let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
-        return digits.to_string();
+        return plain.to_string();
     };
     let curated_tag = resolve_curated_locale(&locale.id);
     let curated_locale: icu_locale::Locale =
@@ -137,6 +146,6 @@ fn intl_compact_number(locale_tag: &str, digits: &str, long: bool) -> String {
     };
     match formatter {
         Ok(formatter) => formatter.format(&decimal).to_string(),
-        Err(_) => digits.to_string(),
+        Err(_) => plain.to_string(),
     }
 }
