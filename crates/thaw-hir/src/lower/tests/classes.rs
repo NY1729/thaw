@@ -3048,6 +3048,26 @@ fn lays_out_parameter_properties_before_field_initializers() {
 }
 
 #[test]
+fn a_local_class_whose_value_escapes_is_lifted_per_evaluation() {
+    // returned as a value: capturing path (one class per evaluation of `mk`)
+    let escaping = lower(
+        "class Animal { name: string = 'a'; }
+         function mk(): any { class L extends Animal { v: number = 1; } return L; }
+         function main(): void { const a = mk(), b = mk(); console.log(a === b); }",
+    );
+    let names: Vec<&str> = escaping.functions.iter().map(|function| function.name.as_str()).collect();
+    assert!(names.iter().any(|name| name.contains("L__thaw_lifted")), "{names:?}");
+    // only constructed, tested and read for statics: unchanged
+    let quiet = lower(
+        "class Animal { name: string = 'a'; }
+         function mk(): number { class L extends Animal { static n: number = 1; v: number = 1; } const l = new L(); return (l instanceof L ? 1 : 0) + L.n; }
+         function main(): void { console.log(mk()); }",
+    );
+    let names: Vec<&str> = quiet.functions.iter().map(|function| function.name.as_str()).collect();
+    assert!(!names.iter().any(|name| name.contains("__thaw_lifted")), "{names:?}");
+}
+
+#[test]
 fn class_mixins_are_specialised_per_call_site() {
     let program = lower(
         "class Base { x = 1; }
