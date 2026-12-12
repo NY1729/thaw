@@ -1,0 +1,5 @@
+{
+  "name": "instanceof across realms with an AOT class on either side matches Node",
+  "expect": "matched",
+  "source": "class A { v = 1; }\nclass B extends A { w = 2; }\nfunction main(): void {\n  const c: any = A;\n  console.log(new A() instanceof c, new B() instanceof c, ({} as any) instanceof c);\n  const js: any = new Function(\"return {x:1}\")();\n  console.log(js instanceof c, js instanceof A, [1] instanceof (c as any), new Date() instanceof c);\n  const f = new Function(\"o\", \"C\", \"return o instanceof C\");\n  console.log(f(new A(), A), f({}, A), f(new Date(), A), f(new B(), A), f(new A(), B), f(new B(), B));\n  const h = new Function(\"C\", \"return new C() instanceof C\");\n  console.log(h(A));\n  const k = new Function(\"C\", \"class J {}; return new J() instanceof C\");\n  console.log(k(A));\n  const mk = new Function(\"C\", \"return new C()\");\n  console.log(mk(B) instanceof A, mk(A) instanceof B);\n  const arr: any[] = [A, B];\n  const x: any = new B();\n  console.log(arr.map((C: any) => x instanceof C).join());\n}\n"
+}

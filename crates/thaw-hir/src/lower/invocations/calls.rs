@@ -3359,7 +3359,20 @@ impl<'a> FnLowerer<'a> {
                 // path at all (`lower_dynamic_value_method_call` also
                 // requires `HirType::JsValue`, further down), regressing
                 // a working error into "call to undeclared function".
-                let receiver_type = self.peek_type_without_lowering(&member.obj);
+                let mut receiver_type = self.peek_type_without_lowering(&member.obj);
+                // `(call() as any).get()`: peek reports the assertion (`any`, or nothing), but the
+                // wrapped value may still be a live `JsValue`; ask the pure lowering of the receiver
+                // (discarded, the ordinary path re-lowers it).
+                if matches!(receiver_type, None | Some(HirType::Json))
+                    && !std::ptr::eq(peel_type_wrappers(&member.obj), member.obj.as_ref())
+                    && self
+                        .lower_expr(&member.obj)
+                        .ok()
+                        .and_then(|value| self.infer_expr_type(&value).ok())
+                        == Some(HirType::JsValue)
+                {
+                    receiver_type = Some(HirType::JsValue);
+                }
                 let private_primitive_receiver = matches!(
                     receiver_type.as_ref(),
                     Some(HirType::NonArrowReceiver(inner))
@@ -3448,7 +3461,7 @@ impl<'a> FnLowerer<'a> {
                         | "getOrInsert"
                         | "getOrInsertComputed"
                 ) && (self.receiver_is_map_or_set(&member.obj)
-                    || self.peek_type_without_lowering(&member.obj) == Some(HirType::Json)
+                    || (self.peek_type_without_lowering(&member.obj) == Some(HirType::Json) && !receiver_is_dynamic)
                     || (property.sym == *"set" && self.receiver_is_bytes(&member.obj)))
                 {
                     return self.lower_native_instance_builtin(member, property, call);
