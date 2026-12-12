@@ -2181,6 +2181,9 @@ fn generate_registry_shims_pass(
                         "declare function {typed_getter}(): {rendered};\nlet {local}: {rendered} = {typed_getter}();\n"
                     ));
                     value_targets.insert((pkg.name.clone(), value.name.clone()), local.clone());
+                    if pkg.classes.iter().any(|class| class.name == value.name) {
+                        thaw_hir::note_js_class_value_alias(&local, &format!("{}::{}", pkg.name, value.name));
+                    }
                     Some((
                         export_name,
                         runtime_getter,

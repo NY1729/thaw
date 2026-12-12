@@ -16,7 +16,6 @@ fn extends_js_realm_check(name: &str, source: &str, expected: &str) {
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_upper_case_pipe_matches_node() {
     extends_js_realm_check("upper_pipe", r##"import { Readable, Transform } from 'node:stream';
 class Upper extends Transform {
@@ -35,7 +34,6 @@ Readable.from(['ab', 'cd', 'ef']).pipe(t);
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_object_mode_high_water_mark_matches_node() {
     extends_js_realm_check("object_mode", r##"import { Transform } from 'node:stream';
 class Obj extends Transform {
@@ -86,7 +84,6 @@ Readable.from(['a', 'b']).pipe(t);
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_in_pipeline_matches_node() {
     extends_js_realm_check("pipeline", r##"import { Readable, Transform, Writable, pipeline } from 'node:stream';
 class Upper extends Transform {
@@ -174,7 +171,6 @@ console.log(T.make() instanceof T, Transform.defaultMaxListeners === (T as any).
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_errors_in_transform_match_node() {
     extends_js_realm_check("errors", r##"import { Transform } from 'node:stream';
 class Boom extends Transform {
@@ -199,7 +195,6 @@ run('C', 'throw');
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_aot_field_and_this_identity_match_node() {
     extends_js_realm_check("field_identity", r##"import { Readable, Transform } from 'node:stream';
 class Counter extends Transform {
@@ -225,7 +220,6 @@ Readable.from(['p', 'q', 'r']).pipe(t);
 // The program also prints RSS-independent output only; the leak/RSS flatness (no leak_audit
 // allowlist, ephemeron pair) is checked by the implementation's leak_audit scenario.
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_many_construct_end_cycles_match_node() {
     extends_js_realm_check("cycles", r##"import { Transform } from 'node:stream';
 class Echo extends Transform {
