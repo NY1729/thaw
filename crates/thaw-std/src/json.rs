@@ -4495,30 +4495,55 @@ fn is_unshared_tree(root: &Value) -> bool {
         return false;
     }
     let root_identity = object_identity_key(root);
-    let mut stack = vec![(root, true)];
-    while let Some((value, is_root)) = stack.pop() {
+    // Each child is judged when it is reached, so a root with many children and one still-shared child (every alias
+    // Box of a big array that other Boxes still hold elements of) stops at that child instead of queueing them all.
+    // Children are visited last to first: the most recently added element is the one most likely still shared.
+    let child_ok = |child: &Value| match child {
+        Value::Array(items) => {
+            Rc::strong_count(items) == 1
+                && Some(Rc::as_ptr(items) as usize) != root_identity
+                && items.napi_lease.borrow().is_none()
+        }
+        Value::Object(fields) => {
+            Rc::strong_count(fields) == 1
+                && Some(Rc::as_ptr(fields) as usize) != root_identity
+                && fields.napi_lease.borrow().is_none()
+        }
+        Value::Host(_) => false,
+        _ => true,
+    };
+    let root_ok = match root {
+        Value::Array(items) => items.napi_lease.borrow().is_none(),
+        Value::Object(fields) => fields.napi_lease.borrow().is_none(),
+        Value::Host(_) => false,
+        _ => true,
+    };
+    if !root_ok {
+        return false;
+    }
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
         match value {
             Value::Array(items) => {
-                let count = Rc::strong_count(items);
-                let back = !is_root && Some(Rc::as_ptr(items) as usize) == root_identity;
-                if (!is_root && count != 1) || back || items.napi_lease.borrow().is_some() {
-                    return false;
+                for child in unsafe { &*items.get() }.iter().rev() {
+                    if !child_ok(child) {
+                        return false;
+                    }
+                    if matches!(child, Value::Array(_) | Value::Object(_)) {
+                        stack.push(child);
+                    }
                 }
-                stack.extend(unsafe { &*items.get() }.iter().map(|child| (child, false)));
             }
             Value::Object(fields) => {
-                let count = Rc::strong_count(fields);
-                let back = !is_root && Some(Rc::as_ptr(fields) as usize) == root_identity;
-                if (!is_root && count != 1) || back || fields.napi_lease.borrow().is_some() {
-                    return false;
+                for child in unsafe { &*fields.get() }.values().rev() {
+                    if !child_ok(child) {
+                        return false;
+                    }
+                    if matches!(child, Value::Array(_) | Value::Object(_)) {
+                        stack.push(child);
+                    }
                 }
-                stack.extend(
-                    unsafe { &*fields.get() }
-                        .values()
-                        .map(|child| (child, false)),
-                );
             }
-            Value::Host(_) => return false,
             _ => {}
         }
     }
@@ -19523,6 +19548,244 @@ mod fused_destroy_tests {
             end.0
         );
         (after_root.0, after_root.1, end.0, end.1)
+    }
+}
+
+#[cfg(test)]
+mod lazy_walk_tests {
+    use super::*;
+
+    thread_local! {
+        static NOOP: Cell<u8> = const { Cell::new(0) };
+    }
+
+    extern "C" fn no_release(_handle: u64) -> u8 {
+        NOOP.with(|c| c.set(1));
+        1
+    }
+
+    extern "C" fn no_lease_release(_reference: u64) -> u8 {
+        1
+    }
+
+    /// The walk before it became lazy, kept as the oracle.
+    fn is_unshared_tree_reference(root: &Value) -> bool {
+        if PROTOTYPES.with(|table| !table.borrow().is_empty()) {
+            return false;
+        }
+        let root_identity = object_identity_key(root);
+        let mut stack = vec![(root, true)];
+        while let Some((value, is_root)) = stack.pop() {
+            match value {
+                Value::Array(items) => {
+                    let count = Rc::strong_count(items);
+                    let back = !is_root && Some(Rc::as_ptr(items) as usize) == root_identity;
+                    if (!is_root && count != 1) || back || items.napi_lease.borrow().is_some() {
+                        return false;
+                    }
+                    stack.extend(unsafe { &*items.get() }.iter().map(|child| (child, false)));
+                }
+                Value::Object(fields) => {
+                    let count = Rc::strong_count(fields);
+                    let back = !is_root && Some(Rc::as_ptr(fields) as usize) == root_identity;
+                    if (!is_root && count != 1) || back || fields.napi_lease.borrow().is_some() {
+                        return false;
+                    }
+                    stack.extend(
+                        unsafe { &*fields.get() }
+                            .values()
+                            .map(|child| (child, false)),
+                    );
+                }
+                Value::Host(_) => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn container(array: bool, leased: bool) -> Value {
+        let lease = leased.then(|| {
+            Rc::new(NapiLease {
+                handle: 1,
+                reference: 1,
+                release: no_lease_release,
+            })
+        });
+        if array {
+            let value = Value::shared_array(Vec::new());
+            if let Value::Array(items) = &value {
+                *items.napi_lease.borrow_mut() = lease;
+            }
+            value
+        } else {
+            Value::shared_object_with_lease(indexmap::IndexMap::new(), lease)
+        }
+    }
+
+    fn add(parent: &Value, key: usize, child: Value) {
+        match parent {
+            Value::Object(fields) => {
+                shared_object_ref_mut(fields).insert(format!("k{key}").into_bytes(), child);
+            }
+            Value::Array(items) => shared_array_ref_mut(items).push(child),
+            _ => unreachable!(),
+        }
+    }
+
+    fn agree(root: &Value, what: &str) {
+        assert_eq!(
+            is_unshared_tree(root),
+            is_unshared_tree_reference(root),
+            "{what}"
+        );
+    }
+
+    #[test]
+    fn random_graphs_agree_with_the_reference_walk() {
+        for seed in 1..=3000u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move |bound: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % bound as u64) as usize
+            };
+            let count = 1 + next(12);
+            let nodes: Vec<Value> = (0..count)
+                .map(|_| container(next(2) == 0, next(8) == 0))
+                .collect();
+            // 0: tree (children after parents), 1: DAG/aliases and cycles anywhere
+            let shape = next(2);
+            let mut held = Vec::new();
+            for (index, parent) in nodes.iter().enumerate() {
+                for edge in 0..next(4) {
+                    let target = if shape == 0 {
+                        if index + 1 >= count {
+                            continue;
+                        }
+                        index + 1 + next(count - index - 1)
+                    } else {
+                        next(count)
+                    };
+                    add(parent, edge, nodes[target].clone());
+                }
+                match next(6) {
+                    0 => add(
+                        parent,
+                        99,
+                        Value::Host(Rc::new(HostLease {
+                            handle: 1,
+                            release: no_release,
+                        })),
+                    ),
+                    1 => add(parent, 98, Value::String("s".into())),
+                    2 => add(parent, 97, Value::Null),
+                    _ => {}
+                }
+            }
+            // outside owners make some containers shared
+            for node in &nodes {
+                if next(4) == 0 {
+                    held.push(node.clone());
+                }
+            }
+            for (index, node) in nodes.iter().enumerate() {
+                agree(node, &format!("seed {seed} node {index}"));
+            }
+            // sever so nothing leaks into later seeds
+            for node in &nodes {
+                match node {
+                    Value::Array(items) => shared_array_ref_mut(items).clear(),
+                    Value::Object(fields) => shared_object_ref_mut(fields).clear(),
+                    _ => {}
+                }
+            }
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn prototype_entries_keep_the_walk_false() {
+        let object = container(false, false);
+        let prototype = container(false, false);
+        let handle = Box::into_raw(Box::new(object.clone()));
+        let proto = Box::into_raw(Box::new(prototype));
+        unsafe { thaw_json_set_prototype(handle, proto) };
+        assert!(!is_unshared_tree(&object));
+        assert!(!is_unshared_tree_reference(&object));
+        unsafe {
+            thaw_json_destroy(handle);
+            thaw_json_destroy(proto);
+        }
+    }
+
+    /// A root whose only shared child comes first in iteration order is the walk's worst case: it scans everything
+    /// (as before, minus the eager queueing) and must still answer exactly like the reference.
+    #[test]
+    fn the_shared_child_first_in_order_is_still_found() {
+        for n in [1usize, 2, 100, 5000] {
+            let root = container(true, false);
+            let first = container(false, false);
+            let outside = first.clone();
+            add(&root, 0, first);
+            for i in 1..n {
+                add(&root, i, container(false, false));
+            }
+            agree(&root, "first shared");
+            assert!(!is_unshared_tree(&root));
+            drop(outside);
+            assert!(is_unshared_tree(&root));
+            agree(&root, "none shared");
+        }
+    }
+
+    /// Timing of the worst case against the reference, printed with --nocapture (not asserted).
+    #[test]
+    #[ignore = "measurement"]
+    fn worst_case_cost() {
+        let n = 40_000;
+        let root = container(true, false);
+        let first = container(false, false);
+        let _outside = first.clone();
+        add(&root, 0, first);
+        for i in 1..n {
+            add(&root, i, container(false, false));
+        }
+        for (name, f) in [
+            (
+                "reference",
+                is_unshared_tree_reference as fn(&Value) -> bool,
+            ),
+            ("lazy", is_unshared_tree as fn(&Value) -> bool),
+        ] {
+            let start = std::time::Instant::now();
+            for _ in 0..200 {
+                assert!(!std::hint::black_box(f(&root)));
+            }
+            eprintln!("{name}: {:?} per call", start.elapsed() / 200);
+        }
+        // last-child shared (the benchmark's shape)
+        let root = container(true, false);
+        for i in 1..n {
+            add(&root, i, container(false, false));
+        }
+        let last = container(false, false);
+        let _outside = last.clone();
+        add(&root, 0, last);
+        for (name, f) in [
+            (
+                "reference",
+                is_unshared_tree_reference as fn(&Value) -> bool,
+            ),
+            ("lazy", is_unshared_tree as fn(&Value) -> bool),
+        ] {
+            let start = std::time::Instant::now();
+            for _ in 0..200 {
+                assert!(!std::hint::black_box(f(&root)));
+            }
+            eprintln!("last-shared {name}: {:?} per call", start.elapsed() / 200);
+        }
     }
 }
 
