@@ -568,6 +568,8 @@ const DYNAMIC_HELPERS: &str = r#"
 (function () {
   function put(name, fn) { Object.defineProperty(globalThis, name, { value: fn, writable: false, configurable: false, enumerable: false }); }
   put('__thaw_unary_plus', function (v) { return +v; });
+  put('__thaw_unary_minus', function (v) { return -v; });
+  put('__thaw_unary_bitnot', function (v) { return ~v; });
   put('__thaw_has_byte_length', function (v) { try { return typeof v.byteLength === 'number' ? 1 : 0; } catch (e) { return 0; } });
   put('__thaw_all_byte_views', function (list) {
     if (!Array.isArray(list)) return 0;
