@@ -585,6 +585,12 @@ fn lower_ts_type(
             )
         }
         TsType::TsTypeRef(ty_ref) => {
+            // `Intl.NumberFormat`, `Intl.DateTimeFormat`...: engine-owned objects, held as opaque handles
+            if let swc_ecma_ast::TsEntityName::TsQualifiedName(qualified) = &ty_ref.type_name {
+                if matches!(&qualified.left, swc_ecma_ast::TsEntityName::Ident(namespace) if namespace.sym == *"Intl") {
+                    return Ok(HirType::JsValue);
+                }
+            }
             let ref_name = match &ty_ref.type_name {
                 swc_ecma_ast::TsEntityName::Ident(id) => Some(id.sym.as_str()),
                 swc_ecma_ast::TsEntityName::TsQualifiedName(_) => None,

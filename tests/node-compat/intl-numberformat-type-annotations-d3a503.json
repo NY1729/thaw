@@ -1,0 +1,5 @@
+{
+  "name": "Intl.NumberFormat as a parameter, field and constructor type annotation works like Node",
+  "expect": "matched",
+  "source": "function fmt(f: Intl.NumberFormat, v: number): string { return f.format(v); }\nclass Price {\n  private readonly nf: Intl.NumberFormat;\n  constructor(locale: string) { this.nf = new Intl.NumberFormat(locale, { style: \"currency\", currency: \"EUR\" }); }\n  show(v: number): string { return this.nf.format(v); }\n}\nfunction main(): void {\n  const l = \"de-DE\";\n  console.log(fmt(new Intl.NumberFormat(l), 1234.5), new Price(\"de-DE\").show(1234.5), new Price(\"en-US\").show(1234.5));\n}\n"
+}

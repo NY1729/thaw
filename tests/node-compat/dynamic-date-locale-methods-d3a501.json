@@ -1,0 +1,5 @@
+{
+  "name": "a Date held as any formats through toLocaleDateString, toLocaleTimeString and toLocaleString like Node",
+  "expect": "matched",
+  "source": "function main(): void {\n  const d: any = new Date(Date.UTC(2020, 0, 5, 12, 30));\n  const o = { timeZone: \"UTC\", year: \"numeric\", month: \"long\", day: \"numeric\" };\n  console.log(d.toLocaleDateString(\"de-DE\", { timeZone: \"UTC\", year: \"numeric\", month: \"long\", day: \"numeric\" }));\n  console.log(d.toLocaleTimeString(\"en-US\", { timeZone: \"UTC\", hour: \"2-digit\", minute: \"2-digit\" }));\n  console.log(d.toLocaleString(\"fr-FR\", { timeZone: \"UTC\", dateStyle: \"long\", timeStyle: \"short\" }));\n  const n: any = 1234.5;\n  console.log(n.toLocaleString(\"de-DE\"));\n  const list: any[] = [new Date(Date.UTC(2021, 5, 1)), 5];\n  console.log(list.map((v) => v.toLocaleString(\"en-US\", { timeZone: \"UTC\" })).join(\" | \"));\n}\n"
+}

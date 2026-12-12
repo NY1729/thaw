@@ -355,20 +355,88 @@ impl<'a> FnLowerer<'a> {
                             vec![timestamp, locales, options, HirExpr::Lit(HirLit::F64(kind))],
                         ));
                     }
+                    // A dynamic (`any`/Json) receiver: a number or a Date (recognised by its Json shape) formats through
+                    // the same native path as a statically typed one, anything else keeps its plain string form.
+                    if receiver_type == HirType::Json && property.sym != *"__thawNumberParts" {
+                        use swc_common::DUMMY_SP;
+                        use swc_ecma_ast::*;
+                        let name = format!("__thaw_locale_dynamic_{}", self.next_binding);
+                        self.next_binding += 1;
+                        self.scope.insert(name.clone(), receiver_type.clone());
+                        let label = format!(".{}()", property.sym);
+                        let plain = self.coerce_primitive_to_string(HirExpr::Var(name.clone()))?;
+                        let mut result = plain;
+                        // Date: the `{"timestamp": N}` shape a Date takes in a Json value
+                        if let Ok((locales, options)) = self.lower_intl_arguments(&call.args, INTL_DATE_OPTIONS, &label) {
+                            let kind = match property.sym.as_ref() {
+                                "toLocaleDateString" => 1.0,
+                                "toLocaleTimeString" => 2.0,
+                                _ => 0.0,
+                            };
+                            let timestamp = self.lower_expr(&Expr::Member(MemberExpr {
+                                span: DUMMY_SP,
+                                obj: Box::new(Expr::Ident(Ident::new_no_ctxt(name.clone().into(), DUMMY_SP))),
+                                prop: MemberProp::Ident(IdentName::new("timestamp".into(), DUMMY_SP)),
+                            }))?;
+                            let timestamp = self.coerce_primitive_to_number(timestamp)?;
+                            let formatted = HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_intl_date".to_string())),
+                                vec![timestamp, locales, options, HirExpr::Lit(HirLit::F64(kind))],
+                            );
+                            let is_date = HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_json_is_date_shape".to_string())),
+                                vec![HirExpr::Var(name.clone())],
+                            );
+                            result = HirExpr::Conditional(Box::new(is_date), Box::new(formatted), Box::new(result), HirType::Str);
+                        } else if property.sym != *"toLocaleString" {
+                            return Err(format!("native `.{}()` is only supported on a Date", property.sym));
+                        }
+                        if property.sym == *"toLocaleString" {
+                            // options the number formatter does not take keep what the Date branch (or the plain
+                            // string form) does
+                            if let Ok((locales, options)) =
+                                self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, &label)
+                            {
+                                let is_number = self.lower_expr(&Expr::Bin(BinExpr {
+                                    span: DUMMY_SP,
+                                    op: BinaryOp::EqEqEq,
+                                    left: Box::new(Expr::Unary(UnaryExpr {
+                                        span: DUMMY_SP,
+                                        op: UnaryOp::TypeOf,
+                                        arg: Box::new(Expr::Ident(Ident::new_no_ctxt(name.clone().into(), DUMMY_SP))),
+                                    })),
+                                    right: Box::new(Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: "number".into(), raw: None }))),
+                                }))?;
+                                let number = self.coerce_primitive_to_number(HirExpr::Var(name.clone()))?;
+                                let formatted = HirExpr::Call(
+                                    Box::new(HirExpr::Var("__thaw_intl_number".to_string())),
+                                    vec![number, locales, options],
+                                );
+                                result = HirExpr::Conditional(Box::new(is_number), Box::new(formatted), Box::new(result), HirType::Str);
+                            }
+                        }
+                        return self.wrap_call_argument_bindings(result, &[(name, receiver_type.clone(), receiver)]);
+                    }
                     if property.sym != *"toLocaleString" && property.sym != *"__thawNumberParts" {
                         return Err(format!(
                             "native `.{}()` is only supported on a Date",
                             property.sym
                         ));
                     }
-                    if matches!(receiver_type, HirType::F64 | HirType::BigInt) {
-                        // ponytail: a BigInt formats through f64, so digits beyond 2^53 round.
-                        let receiver = if receiver_type == HirType::BigInt {
-                            let text = self.coerce_primitive_to_string(receiver)?;
-                            self.coerce_primitive_to_number(text)?
-                        } else {
-                            receiver
-                        };
+                    if receiver_type == HirType::BigInt && property.sym == *"toLocaleString" {
+                        // the BigInt's own decimal digits, so nothing rounds beyond 2^53
+                        let digits = self.coerce_primitive_to_string(receiver)?;
+                        let (locales, options) =
+                            self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, ".toLocaleString()")?;
+                        return Ok(HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_intl_number_text".to_string())),
+                            vec![digits, locales, options],
+                        ));
+                    }
+                    if receiver_type == HirType::BigInt {
+                        return Err("native `.__thawNumberParts()` does not take a BigInt".to_string());
+                    }
+                    if receiver_type == HirType::F64 {
                         let (locales, options) =
                             self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, ".toLocaleString()")?;
                         // `__thawNumberParts` is the synthetic method behind a native Intl.NumberFormat's formatToParts.
@@ -451,40 +519,6 @@ impl<'a> FnLowerer<'a> {
                                 lowered,
                                 &[(name, receiver_type.clone(), receiver)],
                             );
-                        }
-                    }
-                    // A dynamic (`any`/Json) receiver: a number formats through the same native path as a
-                    // statically typed one, anything else keeps its plain string form.
-                    if receiver_type == HirType::Json && property.sym == *"toLocaleString" {
-                        use swc_common::DUMMY_SP;
-                        use swc_ecma_ast::*;
-                        let name = format!("__thaw_locale_dynamic_{}", self.next_binding);
-                        self.next_binding += 1;
-                        self.scope.insert(name.clone(), receiver_type.clone());
-                        let is_number = self.lower_expr(&Expr::Bin(BinExpr {
-                            span: DUMMY_SP,
-                            op: BinaryOp::EqEqEq,
-                            left: Box::new(Expr::Unary(UnaryExpr {
-                                span: DUMMY_SP,
-                                op: UnaryOp::TypeOf,
-                                arg: Box::new(Expr::Ident(Ident::new_no_ctxt(name.clone().into(), DUMMY_SP))),
-                            })),
-                            right: Box::new(Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: "number".into(), raw: None }))),
-                        }))?;
-                        let number = self.coerce_primitive_to_number(HirExpr::Var(name.clone()))?;
-                        // options the number formatter does not take (a Date's component options, say) keep
-                        // the plain string form this receiver always had
-                        if let Ok((locales, options)) =
-                            self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, ".toLocaleString()")
-                        {
-                            let formatted = HirExpr::Call(
-                                Box::new(HirExpr::Var("__thaw_intl_number".to_string())),
-                                vec![number, locales, options],
-                            );
-                            let plain = self.coerce_primitive_to_string(HirExpr::Var(name.clone()))?;
-                            let conditional =
-                                HirExpr::Conditional(Box::new(is_number), Box::new(formatted), Box::new(plain), HirType::Str);
-                            return self.wrap_call_argument_bindings(conditional, &[(name, receiver_type.clone(), receiver)]);
                         }
                     }
                     // String/Number/Boolean/Array: approximate locale

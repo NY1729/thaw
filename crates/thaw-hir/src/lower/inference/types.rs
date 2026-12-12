@@ -2084,7 +2084,7 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::F64, index, "charCodeAt index")?;
                         return Ok(HirType::F64);
                     }
-                    "__thaw_intl_compare" | "__thaw_intl_number" | "__thaw_intl_number_parts" | "__thaw_intl_date" => {
+                    "__thaw_intl_compare" | "__thaw_intl_number" | "__thaw_intl_number_text" | "__thaw_intl_number_parts" | "__thaw_intl_date" => {
                         let (expected, result): (&[HirType], HirType) = match name.as_str() {
                             "__thaw_intl_compare" => (
                                 &[HirType::Str, HirType::Str, HirType::Str, HirType::Str],
@@ -2093,6 +2093,7 @@ impl<'a> FnLowerer<'a> {
                             "__thaw_intl_number" | "__thaw_intl_number_parts" => {
                                 (&[HirType::F64, HirType::Str, HirType::Str], HirType::Str)
                             }
+                            "__thaw_intl_number_text" => (&[HirType::Str, HirType::Str, HirType::Str], HirType::Str),
                             _ => (
                                 &[HirType::F64, HirType::Str, HirType::Str, HirType::F64],
                                 HirType::Str,
