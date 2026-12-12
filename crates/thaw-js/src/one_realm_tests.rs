@@ -245,7 +245,7 @@ fn a_worker_started_by_one_package_runs_beside_the_other_members() {
 }
 
 #[test]
-fn the_default_stays_one_realm_per_package() {
+fn the_isolated_escape_hatch_keeps_one_realm_per_package() {
     mode(false);
     let a = register("a1", &package("exports.n = 1;", ""));
     let b = register("b1", &package("exports.n = 2;", ""));

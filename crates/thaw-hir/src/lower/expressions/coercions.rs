@@ -5867,6 +5867,54 @@ impl<'a> FnLowerer<'a> {
         self.wrap_call_argument_bindings(fallback, &[(name, HirType::JsValue, value)])
     }
 
+    /// `left instanceof right` where `right` is a class value held in a variable, array element or property.
+    /// A native class instance never inherits from the JavaScript class value, so the realm's own `instanceof`
+    /// answers false for it; the class value is one of the program's class tokens, so it is compared with each
+    /// of them (`right === C`) and the matching class decides by the instance's allocation identity. Any other
+    /// right operand (a JavaScript class, `Object`) keeps the realm's answer.
+    fn lower_instanceof_class_value(
+        &mut self,
+        left: HirExpr,
+        left_type: HirType,
+        right: HirExpr,
+        right_type: HirType,
+    ) -> Result<HirExpr, String> {
+        let mut candidates: Vec<String> = Vec::new();
+        if class_name_from_type(&left_type).is_some()
+            && matches!(right_type, HirType::Json | HirType::JsValue | HirType::Dynamic)
+        {
+            VALUE_REFERENCED_CLASSES.with(|classes| {
+                candidates.extend(classes.borrow().iter().filter(|name| {
+                    self.interfaces
+                        .get(name.as_str())
+                        .is_some_and(|ty| class_name_from_type(ty) == Some(name.as_str()))
+                        && self.signatures.contains_key(&class_constructor_symbol(name))
+                }).cloned());
+            });
+            candidates.sort();
+        }
+        if candidates.is_empty() {
+            return self.lower_host_instanceof(left, left_type, right, right_type);
+        }
+        let id = self.next_binding;
+        self.next_binding += 1;
+        let (subject, constructor) = (format!("__thaw_class_value_left_{id}"), format!("__thaw_class_value_right_{id}"));
+        self.scope.insert(subject.clone(), left_type.clone());
+        self.scope.insert(constructor.clone(), right_type.clone());
+        let mut result = self.lower_host_instanceof(
+            HirExpr::Var(subject.clone()),
+            left_type.clone(),
+            HirExpr::Var(constructor.clone()),
+            right_type.clone(),
+        )?;
+        for class in candidates.iter().rev() {
+            let same = self.lower_expr(&capture_snippet_expr(&format!("{constructor} === {class}")))?;
+            let is_instance = self.lower_expr(&capture_snippet_expr(&format!("{subject} instanceof {class}")))?;
+            result = HirExpr::Conditional(Box::new(same), Box::new(is_instance), Box::new(result), HirType::Bool);
+        }
+        self.wrap_call_argument_bindings(result, &[(subject, left_type, left), (constructor, right_type, right)])
+    }
+
     /// `left instanceof right` through the realm's own `instanceof` (custom
     /// `@@hasInstance` included) for operands that are not statically native.
     fn lower_host_instanceof(

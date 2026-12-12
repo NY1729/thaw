@@ -1,0 +1,5 @@
+{
+  "name": "Intl.NumberFormat compact notation stays on the engine",
+  "expect": "matched",
+  "source": "function main(): void {\n  const c = new Intl.NumberFormat(\"en-US\", { notation: \"compact\" });\n  console.log(c.format(1234567));\n}\n"
+}

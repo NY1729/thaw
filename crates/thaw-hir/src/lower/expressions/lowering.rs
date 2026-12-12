@@ -2072,9 +2072,12 @@ impl<'a> FnLowerer<'a> {
                     }
                     // A variable holding a constructor value (`const k: any = C`) is a
                     // dynamic right operand, not a class name.
+                    // (a loop variable or destructured binding is renamed: it is found by its resolved name, with
+                    // whatever type it holds)
                     let dynamic_class_variable = matches!(bin.right.as_ref(), Expr::Ident(name)
-                        if matches!(self.scope.get(name.sym.as_ref()), Some(HirType::JsValue | HirType::Dynamic | HirType::Json))
-                            && !self.interfaces.contains_key(name.sym.as_ref()));
+                        if self.scope.contains_key(&self.resolve_binding(name.sym.as_ref()))
+                            && !self.interfaces.contains_key(name.sym.as_ref())
+                            && !self.signatures.contains_key(&class_constructor_symbol(name.sym.as_ref())));
                     if dynamic_class_variable || !matches!(bin.right.as_ref(), Expr::Ident(_)) {
                         // A property-valued constructor needs the realm's exact
                         // instanceof semantics, including custom @@hasInstance.
@@ -2082,7 +2085,7 @@ impl<'a> FnLowerer<'a> {
                         let left_type = self.infer_expr_type(&left)?;
                         let right = self.lower_expr(&bin.right)?;
                         let right_type = self.infer_expr_type(&right)?;
-                        return self.lower_host_instanceof(left, left_type, right, right_type);
+                        return self.lower_instanceof_class_value(left, left_type, right, right_type);
                     }
                     let Expr::Ident(class) = bin.right.as_ref() else {
                         unreachable!("non-identifier instanceof RHS handled above");

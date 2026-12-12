@@ -3061,6 +3061,68 @@ fn an_exported_class_is_a_base_for_derived_and_local_classes() {
 }
 
 #[test]
+fn instanceof_accepts_a_class_value_held_in_a_loop_or_destructured_binding() {
+    for (label, body) in [
+        ("loop", "for (const c of arr) { console.log(b instanceof c); }"),
+        ("destructured", "const [k0, k1] = arr; console.log(b instanceof k0, a instanceof k1);"),
+        ("indexed", "const k = arr[1]; console.log(b instanceof k);"),
+    ] {
+        let source = format!(
+            "class A {{ x = 1; }} class B extends A {{ y = 2; }}
+             function main(): void {{ const arr: any[] = [A, B]; const a = new A(), b = new B(); {body} }}"
+        );
+        let module = thaw_parser::parse_typescript(&source).unwrap();
+        lower_module(&module).unwrap_or_else(|error| panic!("{label}: {error}"));
+    }
+}
+
+#[test]
+fn constructor_property_reads_lower_for_instances_and_builtin_values() {
+    for access in [
+        "new B().constructor === B",
+        "new A().constructor.name",
+        "(new B() as A).constructor === B",
+        "({ a: 1 }).constructor === Object",
+        "(1).constructor === Number",
+        "\"s\".constructor === String",
+        "new Map<string, number>().constructor === Map",
+    ] {
+        let source = format!(
+            "class A {{ x = 1; }} class B extends A {{ y = 2; }} function main(): void {{ console.log({access}); }}"
+        );
+        let module = thaw_parser::parse_typescript(&source).unwrap();
+        lower_module(&module).unwrap_or_else(|error| panic!("{access}: {error}"));
+    }
+    // a per-evaluation lifted local class has no one fixed constructor: still the build error, not a wrong answer
+    let module = thaw_parser::parse_typescript(
+        "function mk(tag: string) { class L { t: string = tag; } return new L(); }
+         function main(): void { const x = mk(\"a\"); console.log(x.constructor === x.constructor); }",
+    )
+    .unwrap();
+    assert!(lower_module(&module).unwrap_err().contains("constructor"));
+}
+
+#[test]
+fn a_local_class_whose_value_escapes_is_lifted_per_evaluation() {
+    // returned as a value: capturing path (one class per evaluation of `mk`)
+    let escaping = lower(
+        "class Animal { name: string = 'a'; }
+         function mk(): any { class L extends Animal { v: number = 1; } return L; }
+         function main(): void { const a = mk(), b = mk(); console.log(a === b); }",
+    );
+    let names: Vec<&str> = escaping.functions.iter().map(|function| function.name.as_str()).collect();
+    assert!(names.iter().any(|name| name.contains("L__thaw_lifted")), "{names:?}");
+    // only constructed, tested and read for statics: unchanged
+    let quiet = lower(
+        "class Animal { name: string = 'a'; }
+         function mk(): number { class L extends Animal { static n: number = 1; v: number = 1; } const l = new L(); return (l instanceof L ? 1 : 0) + L.n; }
+         function main(): void { console.log(mk()); }",
+    );
+    let names: Vec<&str> = quiet.functions.iter().map(|function| function.name.as_str()).collect();
+    assert!(!names.iter().any(|name| name.contains("__thaw_lifted")), "{names:?}");
+}
+
+#[test]
 fn class_mixins_are_specialised_per_call_site() {
     let program = lower(
         "class Base { x = 1; }
@@ -3129,6 +3191,35 @@ fn any_cast_to_class_receiver_is_a_dynamic_member_access() {
     );
     let main = format!("{:?}", program.functions.iter().find(|function| function.name == "main").map(|function| &function.body));
     assert!(main.contains("__thaw_assert_class_identity"), "{main}");
+}
+
+#[test]
+fn native_number_format_lowers_literal_options_and_other_shapes_keep_the_engine_route() {
+    let native = thaw_parser::parse_typescript(
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: \"USD\" }); \
+         console.log(f.format(1.5), f.formatToParts(1.5).length); }",
+    )
+    .unwrap();
+    let program = format!("{:?}", lower_module(&native).unwrap());
+    assert!(program.contains("__thaw_intl_number_parts") && program.contains("__ThawNumberFormat_0"), "{program}");
+    // a native formatter beside an engine one (`any` holder) is all or nothing
+    let mixed = thaw_parser::parse_typescript(
+        "function main(): void { const e: any = new Intl.NumberFormat(\"en-US\"); const n = new Intl.NumberFormat(\"en-US\"); console.log(e.format(1), n.format(1)); }",
+    )
+    .unwrap();
+    assert!(!format!("{:?}", lower_module(&mixed).unwrap()).contains("__ThawNumberFormat"));
+    for source in [
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { notation: \"compact\" }); console.log(f.format(1)); }",
+        "function main(): void { const c = \"USD\"; const f = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: c }); console.log(f.format(1)); }",
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(JSON.stringify(f.resolvedOptions())); }",
+        "function main(): void { const f: any = new Intl.NumberFormat(\"en-US\"); console.log(f.format(1)); }",
+        "function show(f: any): string { return f.format(1); } function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(show(f)); }",
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(f instanceof Intl.NumberFormat); }",
+    ] {
+        let module = thaw_parser::parse_typescript(source).unwrap();
+        let program = lower_module(&module).map(|program| format!("{program:?}")).unwrap_or_else(|error| error);
+        assert!(!program.contains("__ThawNumberFormat"), "{source}: {program}");
+    }
 }
 
 #[test]

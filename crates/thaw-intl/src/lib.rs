@@ -157,11 +157,64 @@ fn integer_option(options: &Options, key: &str) -> Option<i16> {
 }
 
 fn format_number(value: f64, locale: &str, options: &Options) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value < 0.0 { "-∞" } else { "∞" }.to_string();
+    if !value.is_finite() {
+        // The symbol takes the place of the digits of a formatted stand-in, so the style, the currency, the
+        // sign display and the locale's patterns apply to it as they do in ECMA-402. NaN carries no sign
+        // except under `always`.
+        let mut probe = options.clone();
+        for key in [
+            "minimumSignificantDigits",
+            "maximumSignificantDigits",
+            "minimumIntegerDigits",
+        ] {
+            probe.remove(key);
+        }
+        probe.insert("minimumFractionDigits".into(), "0".into());
+        probe.insert("maximumFractionDigits".into(), "0".into());
+        if value.is_nan() && probe.get("signDisplay").map(String::as_str) != Some("always") {
+            probe.insert("signDisplay".into(), "never".into());
+        }
+        let text = format_number(
+            if value == f64::NEG_INFINITY {
+                -2.0
+            } else {
+                2.0
+            },
+            locale,
+            &probe,
+        );
+        let symbol = if value.is_nan() { "NaN" } else { "∞" };
+        let start = text.find(|c: char| c.is_numeric()).unwrap_or(0);
+        let end = text[start..]
+            .find(|c: char| !c.is_numeric())
+            .map_or(text.len(), |at| start + at);
+        // a currency formatter pads to the currency's own fraction digits whatever the options say: drop them
+        let mut end = end;
+        let rest: Vec<char> = text[end..].chars().take(2).collect();
+        if rest.len() == 2
+            && !rest[0].is_whitespace()
+            && !rest[0].is_alphanumeric()
+            && rest[1].is_numeric()
+        {
+            end += rest[0].len_utf8();
+            end += text[end..]
+                .find(|c: char| !c.is_numeric())
+                .unwrap_or(text.len() - end);
+        }
+        let (mut before, mut after) = (&text[..start], &text[end..]);
+        // ICU's currency spacing puts a no-break space between a lettered currency (`USD`) and a digit only;
+        // beside `NaN` or `∞` it is not inserted. A space that is part of the locale's own pattern stays.
+        if options.get("style").map(String::as_str) == Some("currency") {
+            let mut narrow = probe.clone();
+            narrow.insert("currency".into(), "USD".into());
+            narrow.insert("currencyDisplay".into(), "narrowSymbol".into());
+            let pattern_has_space = format_number(2.0, locale, &narrow).contains('\u{a0}');
+            if !pattern_has_space {
+                before = before.strip_suffix('\u{a0}').unwrap_or(before);
+                after = after.strip_prefix('\u{a0}').unwrap_or(after);
+            }
+        }
+        return format!("{before}{symbol}{after}");
     }
     let style = options.get("style").map_or("decimal", String::as_str);
     let currency = options
@@ -188,10 +241,11 @@ fn format_number(value: f64, locale: &str, options: &Options) -> String {
         let min_sig = min_sig.unwrap_or(1);
         let max_sig = max_sig.unwrap_or(21);
         if !decimal.absolute.is_zero() {
-            decimal.round_with_mode(
-                decimal.absolute.nonzero_magnitude_start() - max_sig + 1,
-                HALF_EXPAND,
-            );
+            // rounding at a position below the last digit would pad the number with zeros
+            let position = decimal.absolute.nonzero_magnitude_start() - max_sig + 1;
+            if position > *decimal.absolute.magnitude_range().start() {
+                decimal.round_with_mode(position, HALF_EXPAND);
+            }
         }
         let start = if decimal.absolute.is_zero() {
             0
@@ -209,13 +263,15 @@ fn format_number(value: f64, locale: &str, options: &Options) -> String {
         decimal.pad_end(-min_frac_resolved);
     }
     decimal.pad_start(integer_option(options, "minimumIntegerDigits").unwrap_or(1));
-    let mut digits = decimal.to_string();
-    if options
-        .get("signDisplay")
-        .is_some_and(|display| display == "never")
-    {
-        digits = digits.trim_start_matches('-').to_string();
-    }
+    let sign_display = match options.get("signDisplay").map(String::as_str) {
+        Some("never") => fixed_decimal::SignDisplay::Never,
+        Some("always") => fixed_decimal::SignDisplay::Always,
+        Some("exceptZero") => fixed_decimal::SignDisplay::ExceptZero,
+        Some("negative") => fixed_decimal::SignDisplay::Negative,
+        _ => fixed_decimal::SignDisplay::Auto,
+    };
+    decimal.apply_sign_display(sign_display);
+    let digits = decimal.to_string();
     let grouping = !matches!(
         options.get("useGrouping").map(String::as_str),
         Some("false")
@@ -226,7 +282,41 @@ fn format_number(value: f64, locale: &str, options: &Options) -> String {
             let display = options
                 .get("currencyDisplay")
                 .map_or("symbol", String::as_str);
-            intl_currency_format(locale, &digits, code, display, grouping)
+            // The currency formatter rounds and pads to the currency's own fraction digits, ignoring the
+            // options. Take its pattern for a stand-in number and put the number formatted under the options
+            // in the digits' place. (`name` display pluralises on the number: the caller keeps it to the
+            // option-free case, where the formatter's own digits are the right ones.)
+            let (sign, unsigned) = match digits.chars().next() {
+                Some(c @ ('-' | '+')) => (c.to_string(), &digits[1..]),
+                _ => (String::new(), digits.as_str()),
+            };
+            if display == "name" {
+                return intl_currency_format(locale, &digits, code, display, grouping);
+            }
+            let template =
+                intl_currency_format(locale, &format!("{sign}2"), code, display, grouping)?;
+            let number = intl_number_format(locale, unsigned, grouping);
+            let start = template.find(|c: char| c.is_numeric())?;
+            let mut end = start
+                + template[start..]
+                    .find(|c: char| !c.is_numeric())
+                    .unwrap_or(template.len() - start);
+            let rest: Vec<char> = template[end..].chars().take(2).collect();
+            if rest.len() == 2
+                && !rest[0].is_whitespace()
+                && !rest[0].is_alphanumeric()
+                && rest[1].is_numeric()
+            {
+                end += rest[0].len_utf8();
+                end += template[end..]
+                    .find(|c: char| !c.is_numeric())
+                    .unwrap_or(template.len() - end);
+            }
+            Some(format!(
+                "{}{number}{}",
+                &template[..start],
+                &template[end..]
+            ))
         }),
         _ => None,
     }
@@ -246,6 +336,107 @@ pub unsafe extern "C" fn thaw_intl_number(
     let locale = resolve_locale(&unsafe { text(locales) });
     let options = parse_options(&unsafe { text(opts) });
     to_native(&format_number(value, &locale, &options))
+}
+
+/// `Intl.NumberFormat.prototype.formatToParts` for the styles `format_number` covers: the formatted text split
+/// into typed parts. The group and decimal symbols are learned from a probe in the same locale and options, so
+/// the split follows the locale's data rather than assuming `,` and `.`.
+fn number_parts(value: f64, locale: &str, options: &Options) -> String {
+    let text = format_number(value, locale, options);
+    let style = options.get("style").map_or("decimal", String::as_str);
+    let mut parts: Vec<(&'static str, String)> = Vec::new();
+    {
+        let mut probe = options.clone();
+        probe.insert("style".into(), "decimal".into());
+        probe.insert("useGrouping".into(), "true".into());
+        probe.insert("minimumFractionDigits".into(), "1".into());
+        probe.insert("maximumFractionDigits".into(), "1".into());
+        probe.remove("minimumSignificantDigits");
+        probe.remove("maximumSignificantDigits");
+        let sample: Vec<char> = format_number(1111111.5, locale, &probe).chars().collect();
+        let decimal = sample.len().checked_sub(2).map(|at| sample[at]);
+        let group = sample.iter().copied().find(|c| !c.is_numeric());
+        let mut seen_decimal = false;
+        let mut pending = String::new();
+        let flush = |pending: &mut String, parts: &mut Vec<(&'static str, String)>| {
+            if pending.is_empty() {
+                return;
+            }
+            let kind = if style == "currency" && !pending.chars().all(char::is_whitespace) {
+                "currency"
+            } else {
+                "literal"
+            };
+            parts.push((kind, std::mem::take(pending)));
+        };
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_numeric() {
+                flush(&mut pending, &mut parts);
+                let mut run = String::new();
+                while i < chars.len() && chars[i].is_numeric() {
+                    run.push(chars[i]);
+                    i += 1;
+                }
+                parts.push((if seen_decimal { "fraction" } else { "integer" }, run));
+                continue;
+            }
+            if chars[i..].starts_with(&['N', 'a', 'N']) {
+                flush(&mut pending, &mut parts);
+                parts.push(("nan", "NaN".to_string()));
+                i += 3;
+                continue;
+            }
+            let between_digits = i > 0
+                && chars[i - 1].is_numeric()
+                && chars.get(i + 1).is_some_and(|next| next.is_numeric());
+            let single = match c {
+                _ if between_digits && Some(c) == decimal && !seen_decimal => {
+                    seen_decimal = true;
+                    Some("decimal")
+                }
+                _ if between_digits && Some(c) == group && !seen_decimal => Some("group"),
+                '-' | '\u{2212}' => Some("minusSign"),
+                '+' => Some("plusSign"),
+                '%' => Some("percentSign"),
+                '\u{221e}' => Some("infinity"),
+                _ if c.is_whitespace() && pending.is_empty() => Some("literal"),
+                _ => None,
+            };
+            match single {
+                Some(kind) => {
+                    flush(&mut pending, &mut parts);
+                    parts.push((kind, c.to_string()));
+                }
+                None => pending.push(c),
+            }
+            i += 1;
+        }
+        flush(&mut pending, &mut parts);
+    }
+    parts
+        .into_iter()
+        .map(|(kind, value)| format!("{kind}\u{1f}{value}"))
+        .collect::<Vec<_>>()
+        .join("\u{1e}")
+}
+
+/// `Intl.NumberFormat(locales, options).formatToParts(value)` as `type US value` records joined by RS (the
+/// generated class splits them; decoding JSON would pull the engine's JSON machinery into the program).
+///
+/// # Safety
+/// `locales` and `opts` must be null or NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_intl_number_parts(
+    value: f64,
+    locales: *const c_char,
+    opts: *const c_char,
+) -> *const c_char {
+    let locale = resolve_locale(&unsafe { text(locales) });
+    let options = parse_options(&unsafe { text(opts) });
+    to_native(&number_parts(value, &locale, &options))
 }
 
 // --------------------------------------------------------------------- date
@@ -598,8 +789,9 @@ pub fn js_native(name: &str, a: &[String]) -> Option<String> {
 
 /// Referenced by embedders that re-export this crate's `thaw_intl_*` C symbols from their own staticlib,
 /// so the linker keeps them.
-pub fn keep_c_exports() -> [usize; 3] {
+pub fn keep_c_exports() -> [usize; 4] {
     [
+        thaw_intl_number_parts as *const () as usize,
         thaw_intl_compare as *const () as usize,
         thaw_intl_number as *const () as usize,
         thaw_intl_date as *const () as usize,

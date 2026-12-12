@@ -1,0 +1,5 @@
+{
+  "name": "native Intl.NumberFormat bound format used as a callback",
+  "expect": "matched",
+  "source": "function main(): void {\n  const f = new Intl.NumberFormat(\"en-US\", { maximumFractionDigits: 0 });\n  console.log([1.5, 2.5, 1234.4].map(f.format).join(\"|\"));\n}\n"
+}

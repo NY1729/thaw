@@ -33,20 +33,157 @@ thread_local! {
     static OBJECT_CLASS_IDENTITIES: RefCell<IdentityTable> = const { RefCell::new(IdentityTable::new()) };
 }
 
+
+/// `address -> class index` for plain class instances: one byte per 8-byte granule in lazily allocated 32 KiB pages,
+/// so recording an identity is a load and a store, a lookup the same, and a reset clears the reclaimed ranges with a
+/// memset instead of visiting entries. Misaligned addresses and class indexes of 255 and above use `wide`.
+struct ShadowMap {
+    pages: PtrMap<Box<[std::cell::Cell<u8>; SHADOW_SLOTS]>>,
+    /// the page last touched: (page key + 1, pointer to its slots); 0 = none. Pages are boxed, so it stays valid
+    /// until a page is dropped, which resets it.
+    last: Cell<(usize, *const std::cell::Cell<u8>)>,
+    wide: PtrMap<u32>,
+}
+
+const SHADOW_PAGE_SHIFT: usize = 15;
+const SHADOW_SLOTS: usize = 1 << (SHADOW_PAGE_SHIFT - 3);
+/// more pages than this are dropped (not just zeroed) by `clear`
+const SHADOW_KEEP_PAGES: usize = 1024;
+
+impl ShadowMap {
+    const fn new() -> Self {
+        Self { pages: ptr_map(), last: Cell::new((0, std::ptr::null())), wide: ptr_map() }
+    }
+
+    fn page(&self, address: usize) -> Option<*const std::cell::Cell<u8>> {
+        let key = address >> SHADOW_PAGE_SHIFT;
+        let (last_key, last) = self.last.get();
+        if last_key == key + 1 {
+            return Some(last);
+        }
+        let page = self.pages.get(&key)?.as_ptr();
+        self.last.set((key + 1, page));
+        Some(page)
+    }
+
+    fn slot(address: usize) -> usize {
+        (address >> 3) & (SHADOW_SLOTS - 1)
+    }
+
+    fn get(&self, address: usize) -> Option<u32> {
+        if address & 7 == 0 {
+            let value = self.page(address).map_or(0, |page| unsafe { (*page.add(Self::slot(address))).get() });
+            if value != 0 && value != u8::MAX {
+                return Some(u32::from(value) - 1);
+            }
+            if value == 0 && self.wide.is_empty() {
+                return None;
+            }
+        }
+        self.wide.get(&address).copied()
+    }
+
+    fn insert(&mut self, address: usize, class: u32) {
+        if address & 7 != 0 || class >= u32::from(u8::MAX) - 1 {
+            self.remove(address);
+            self.wide.insert(address, class);
+            return;
+        }
+        if !self.wide.is_empty() {
+            self.wide.remove(&address);
+        }
+        let key = address >> SHADOW_PAGE_SHIFT;
+        let page = match self.page(address) {
+            Some(page) => page,
+            None => {
+                let page: Box<[std::cell::Cell<u8>; SHADOW_SLOTS]> = Box::new([const { std::cell::Cell::new(0) }; SHADOW_SLOTS]);
+                let pointer = page.as_ptr();
+                self.pages.insert(key, page);
+                self.last.set((key + 1, pointer));
+                pointer
+            }
+        };
+        unsafe { (*page.add(Self::slot(address))).set(class as u8 + 1) };
+    }
+
+    fn remove(&mut self, address: usize) -> Option<u32> {
+        let previous = self.get(address)?;
+        if address & 7 == 0 {
+            if let Some(page) = self.page(address) {
+                let cell = unsafe { &*page.add(Self::slot(address)) };
+                if cell.get() != 0 && cell.get() != u8::MAX {
+                    cell.set(0);
+                    return Some(previous);
+                }
+            }
+        }
+        self.wide.remove(&address);
+        Some(previous)
+    }
+
+    fn clear(&mut self) {
+        self.wide.clear();
+        if self.pages.len() > SHADOW_KEEP_PAGES {
+            self.pages.clear();
+            self.last.set((0, std::ptr::null()));
+        } else {
+            for page in self.pages.values() {
+                page.iter().for_each(|cell| cell.set(0));
+            }
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&usize) -> bool) {
+        self.wide.retain(|pointer, _| keep(pointer));
+        for (key, page) in &self.pages {
+            for (index, cell) in page.iter().enumerate() {
+                if cell.get() != 0 && !keep(&((key << SHADOW_PAGE_SHIFT) | (index << 3))) {
+                    cell.set(0);
+                }
+            }
+        }
+    }
+
+    fn prune_reclaimed(&mut self) {
+        self.wide.retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer));
+        let pages = &self.pages;
+        thaw_arena::for_each_reclaimed(|start, end| {
+            let clear = |key: usize, page: &[std::cell::Cell<u8>; SHADOW_SLOTS]| {
+                let base = key << SHADOW_PAGE_SHIFT;
+                let (lo, hi) = (start.max(base), end.min(base + (1 << SHADOW_PAGE_SHIFT)));
+                if lo < hi {
+                    page[(lo - base) >> 3..(hi - base + 7) >> 3].iter().for_each(|cell| cell.set(0));
+                }
+            };
+            if end <= start {
+                return;
+            }
+            let (first, last) = (start >> SHADOW_PAGE_SHIFT, (end - 1) >> SHADOW_PAGE_SHIFT);
+            if last - first < pages.len() {
+                // few pages in the range: look each up
+                (first..=last).for_each(|key| if let Some(page) = pages.get(&key) { clear(key, page) });
+            } else {
+                // a range wider than the page set (reclaimed ranges can span address gaps): visit the pages
+                pages.iter().filter(|(&key, _)| key >= first && key <= last).for_each(|(&key, page)| clear(key, page));
+            }
+        });
+    }
+}
+
 /// The per-object class metadata. Almost every entry is a plain class instance whose metadata is exactly its
 /// class's (ancestry + the class's one-marker set), so those live in `compact` as a 16-byte `address -> class`
 /// bucket pointing at one shared metadata record per class. An object that needs anything else (a deleted
 /// field, an own-key order, a second marker, a revealed marker) is promoted to `full` on its first mutation.
 struct IdentityTable {
     full: PtrMap<ObjectClassMetadata>,
-    compact: PtrMap<u32>,
+    compact: ShadowMap,
     classes: Vec<ObjectClassMetadata>,
     by_marker: PtrMap<u32>,
 }
 
 impl IdentityTable {
     const fn new() -> Self {
-        Self { full: ptr_map(), compact: ptr_map(), classes: Vec::new(), by_marker: ptr_map() }
+        Self { full: ptr_map(), compact: ShadowMap::new(), classes: Vec::new(), by_marker: ptr_map() }
     }
 
     /// The shared class record of `parts` (registered once per distinct marker, by the caller's cache).
@@ -73,12 +210,12 @@ impl IdentityTable {
                 return Some(metadata);
             }
         }
-        self.compact.get(object).map(|class| &self.classes[*class as usize])
+        self.compact.get(*object).map(|class| &self.classes[class as usize])
     }
 
     #[cfg(test)]
     fn contains_key(&self, object: &usize) -> bool {
-        self.full.contains_key(object) || self.compact.contains_key(object)
+        self.full.contains_key(object) || self.compact.get(*object).is_some()
     }
 
     /// The object's own record when it has one; a compact entry is not promoted (callers that mutate only
@@ -89,7 +226,7 @@ impl IdentityTable {
 
     /// The object's own record, created (or promoted from its compact class entry) when missing.
     fn entry_mut(&mut self, object: usize) -> &mut ObjectClassMetadata {
-        if let Some(class) = self.compact.remove(&object) {
+        if let Some(class) = self.compact.remove(object) {
             let promoted = self.classes[class as usize].clone();
             return self.full.entry(object).or_insert(promoted);
         }
@@ -99,12 +236,12 @@ impl IdentityTable {
     /// `thaw_object_set_class_identity`: the plain case (a fresh object, or the same class again) stays compact.
     fn set_identity(&mut self, object: usize, class: u32, parts: &IdentityParts) {
         if self.full.is_empty() || !self.full.contains_key(&object) {
-            match self.compact.get(&object) {
+            match self.compact.get(object) {
                 None => {
                     self.compact.insert(object, class);
                     return;
                 }
-                Some(&existing) if existing == class => return,
+                Some(existing) if existing == class => return,
                 Some(_) => {}
             }
         }
@@ -118,10 +255,10 @@ impl IdentityTable {
 
     /// `thaw_object_copy_class_identity` of a plain class instance: the target joins the class.
     fn copy_compact(&mut self, source: usize, target: usize) -> bool {
-        if self.full.contains_key(&source) || self.full.contains_key(&target) || self.compact.contains_key(&target) {
+        if self.full.contains_key(&source) || self.full.contains_key(&target) || self.compact.get(target).is_some() {
             return false;
         }
-        let Some(&class) = self.compact.get(&source) else { return false };
+        let Some(class) = self.compact.get(source) else { return false };
         self.compact.insert(target, class);
         true
     }
@@ -133,7 +270,13 @@ impl IdentityTable {
 
     fn retain(&mut self, mut keep: impl FnMut(&usize) -> bool) {
         self.full.retain(|pointer, _| keep(pointer));
-        self.compact.retain(|pointer, _| keep(pointer));
+        self.compact.retain(|pointer| keep(pointer));
+    }
+
+    /// Forgets every entry the last arena reset reclaimed.
+    fn prune_reclaimed(&mut self) {
+        self.full.retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer));
+        self.compact.prune_reclaimed();
     }
 }
 
@@ -1255,7 +1398,7 @@ fn prune_object_states(tracing: bool) {
     OBJECT_PROJECTORS.with(|projectors| projectors.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
     OBJECT_DESCRIBERS.with(|describers| describers.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
     OBJECT_FIELD_OFFSETS.with(|offsets| offsets.borrow_mut().retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer)));
-    OBJECT_CLASS_IDENTITIES.with(|identities| identities.borrow_mut().retain(|pointer| !thaw_arena::was_reclaimed(*pointer)));
+    OBJECT_CLASS_IDENTITIES.with(|identities| identities.borrow_mut().prune_reclaimed());
 }
 
 #[cfg(test)]
@@ -1907,5 +2050,250 @@ mod identity_table_oracle_tests {
                 assert_eq!(table.contains_key(&at), old.0.contains_key(&at));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shadow_map_tests {
+    use super::*;
+    use std::collections::HashMap as Model;
+
+    fn class_marker(name: &str) -> std::ffi::CString {
+        std::ffi::CString::new(format!("__thaw_class_identity_\u{1e}{name}")).unwrap()
+    }
+
+    /// Addresses over three pages and a page boundary, both granule-aligned and not, plus one far away.
+    fn address(next: &mut impl FnMut(u64) -> u64) -> usize {
+        let base = [0x10_0000usize, 0x10_0000 + (1 << SHADOW_PAGE_SHIFT) - 16, 0x18_0000, 0x7fff_ffff_f000][next(4) as usize];
+        base + 8 * next(40) as usize + [0, 0, 0, 0, 1, 3, 4, 7][next(8) as usize]
+    }
+
+    /// The shadow map is the old `address -> class` hash map: same answers for set/get/remove/retain/clear over odd
+    /// addresses and class indexes on both sides of the 253/254 byte boundary.
+    #[test]
+    fn the_shadow_map_matches_a_hash_map_model() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        let classes = [0u32, 1, 2, 100, 252, 253, 254, 255, 256, 70_000];
+        let mut shadow = ShadowMap::new();
+        let mut model: Model<usize, u32> = Model::new();
+        let mut touched: Vec<usize> = Vec::new();
+        for step in 0..60_000 {
+            let at = address(&mut next);
+            touched.push(at);
+            match next(12) {
+                0..=4 => {
+                    let class = classes[next(classes.len() as u64) as usize];
+                    shadow.insert(at, class);
+                    model.insert(at, class);
+                }
+                5..=7 => assert_eq!(shadow.remove(at), model.remove(&at), "remove {at:#x} at step {step}"),
+                8 => {
+                    let modulus = 2 + next(5) as usize;
+                    shadow.retain(|pointer| (*pointer >> 3) % modulus != 0);
+                    model.retain(|pointer, _| (*pointer >> 3) % modulus != 0);
+                }
+                9 if next(40) == 0 => {
+                    shadow.clear();
+                    model.clear();
+                }
+                _ => {}
+            }
+            assert_eq!(shadow.get(at), model.get(&at).copied(), "get {at:#x} at step {step}");
+            if step % 997 == 0 {
+                for &probe in &touched {
+                    assert_eq!(shadow.get(probe), model.get(&probe).copied(), "probe {probe:#x} at step {step}");
+                }
+            }
+        }
+        for &probe in &touched {
+            assert_eq!(shadow.get(probe), model.get(&probe).copied());
+        }
+    }
+
+    /// Entries in the reclaimed ranges of a tracing reset are forgotten, the rest keep their class.
+    #[test]
+    fn a_tracing_reset_forgets_only_reclaimed_identities() {
+        std::thread::spawn(|| {
+            clear_object_states();
+            thaw_arena::thaw_arena_enable_tracing();
+            let marker = class_marker("Leaf");
+            let objects: Vec<*const u8> = (0..300).map(|_| thaw_arena::thaw_arena_alloc(16, 8) as *const u8).collect();
+            for &object in &objects {
+                assert!(unsafe { thaw_object_set_class_identity(object, marker.as_ptr()) });
+            }
+            let roots: Vec<_> = objects.iter().step_by(3).map(|&object| thaw_arena::ArenaRoot::new(object as usize)).collect();
+            thaw_arena::thaw_arena_reset();
+            for (index, &object) in objects.iter().enumerate() {
+                let alive = index % 3 == 0;
+                assert_eq!(!thaw_arena::was_reclaimed(object as usize), alive, "object {index}");
+                assert_eq!(unsafe { thaw_object_has_class_identity(object, c"Leaf".as_ptr()) }, alive, "identity of object {index}");
+            }
+            drop(roots);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// With tracing off (no arena polls in the program) every reset reclaims the whole arena: the identities go with
+    /// it, and an object allocated at a reused address does not inherit the old class.
+    #[test]
+    fn a_non_tracing_reset_forgets_every_identity() {
+        std::thread::spawn(|| {
+            clear_object_states();
+            assert!(!thaw_arena::is_tracing(), "this test needs the non-tracing path");
+            let marker = class_marker("Leaf");
+            let objects: Vec<*const u8> = (0..300).map(|_| thaw_arena::thaw_arena_alloc(16, 8) as *const u8).collect();
+            for &object in &objects {
+                assert!(unsafe { thaw_object_set_class_identity(object, marker.as_ptr()) });
+                assert!(unsafe { thaw_object_has_class_identity(object, c"Leaf".as_ptr()) });
+            }
+            thaw_arena::thaw_arena_reset();
+            for (index, &object) in objects.iter().enumerate() {
+                assert!(!unsafe { thaw_object_has_class_identity(object, c"Leaf".as_ptr()) }, "object {index} kept its class");
+            }
+            let again = thaw_arena::thaw_arena_alloc(16, 8) as *const u8;
+            assert!(!unsafe { thaw_object_has_class_identity(again, c"Leaf".as_ptr()) });
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A long-lived object keeps its class across many resets while the churn around it is reclaimed, on the tracing
+    /// path.
+    #[test]
+    fn a_long_lived_object_keeps_its_class_across_many_resets() {
+        std::thread::spawn(|| {
+            clear_object_states();
+            thaw_arena::thaw_arena_enable_tracing();
+            let marker = class_marker("Leaf");
+            let keeper = thaw_arena::thaw_arena_alloc(16, 8) as *const u8;
+            assert!(unsafe { thaw_object_set_class_identity(keeper, marker.as_ptr()) });
+            let _root = thaw_arena::ArenaRoot::new(keeper as usize);
+            for round in 0..200 {
+                for _ in 0..50 {
+                    let churn = thaw_arena::thaw_arena_alloc(16, 8) as *const u8;
+                    assert!(unsafe { thaw_object_set_class_identity(churn, marker.as_ptr()) });
+                }
+                thaw_arena::thaw_arena_reset();
+                assert!(unsafe { thaw_object_has_class_identity(keeper, c"Leaf".as_ptr()) }, "round {round}");
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Shadow bytes of addresses the arena never handed out (live malloc'd objects, and addresses in and next to the
+    /// gaps between bump chunks) survive a reset that reclaims their arena neighbours: the reclaimed ranges are
+    /// exact, so the memset over them cannot reach these entries.
+    #[test]
+    fn shadow_entries_of_foreign_addresses_survive_a_neighbouring_reclaim() {
+        std::thread::spawn(|| {
+            clear_object_states();
+            thaw_arena::thaw_arena_enable_tracing();
+            let marker = class_marker("Leaf");
+            let boxes: Vec<*const u8> = (0..64).map(|_| Box::leak(Box::new([0u64; 2])).as_ptr() as *const u8).collect();
+            for _ in 0..40_000 {
+                thaw_arena::thaw_arena_alloc(512, 8);
+            }
+            let mut foreign: Vec<usize> = boxes.iter().map(|&pointer| pointer as usize).collect();
+            for gap in thaw_arena::foreign_addresses_between_chunks() {
+                let aligned = gap & !7;
+                foreign.extend([aligned, aligned + 8, aligned.saturating_sub(8)]);
+            }
+            assert!(foreign.len() > boxes.len(), "needs a gap between two chunks");
+            foreign.sort_unstable();
+            foreign.dedup();
+            // arena objects around them, so reclaimed ranges sit next to the foreign addresses
+            let arena_objects: Vec<usize> = (0..2_000).map(|_| thaw_arena::thaw_arena_alloc(16, 8) as usize).collect();
+            for &address in foreign.iter().chain(&arena_objects) {
+                assert!(unsafe { thaw_object_set_class_identity(address as *const u8, marker.as_ptr()) });
+            }
+            thaw_arena::thaw_arena_reset();
+            for &address in &foreign {
+                assert!(
+                    unsafe { thaw_object_has_class_identity(address as *const u8, c"Leaf".as_ptr()) },
+                    "identity of foreign address {address:#x} was wiped"
+                );
+            }
+            for &address in &arena_objects {
+                assert!(thaw_arena::was_reclaimed(address));
+                assert!(!unsafe { thaw_object_has_class_identity(address as *const u8, c"Leaf".as_ptr()) });
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Each thread has its own table: an identity set on a worker is invisible to the spawning thread at the same
+    /// address and survives the worker's own resets.
+    #[test]
+    fn workers_keep_independent_identity_tables() {
+        clear_object_states();
+        let marker = class_marker("Leaf");
+        let local = thaw_arena::thaw_arena_alloc(16, 8) as *const u8;
+        assert!(unsafe { thaw_object_set_class_identity(local, marker.as_ptr()) });
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    thaw_arena::thaw_arena_enable_tracing();
+                    let marker = class_marker("Leaf");
+                    let object = thaw_arena::thaw_arena_alloc(16, 8) as *const u8;
+                    assert!(unsafe { thaw_object_set_class_identity(object, marker.as_ptr()) });
+                    let _root = thaw_arena::ArenaRoot::new(object as usize);
+                    for _ in 0..20 {
+                        thaw_arena::thaw_arena_alloc(16, 8);
+                        thaw_arena::thaw_arena_reset();
+                    }
+                    assert!(unsafe { thaw_object_has_class_identity(object, c"Leaf".as_ptr()) });
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert!(unsafe { thaw_object_has_class_identity(local, c"Leaf".as_ptr()) });
+    }
+}
+
+#[cfg(test)]
+mod foreign_memory_reset_tests {
+    use super::*;
+
+    /// A live object that is not arena memory keeps its class identity and object state across a tracing reset even
+    /// when its address lies between two real bump chunks (the addresses are only table keys here, never read).
+    #[test]
+    fn identity_and_state_of_a_foreign_address_between_chunks_survive_a_reset() {
+        std::thread::spawn(|| {
+            clear_object_states();
+            thaw_arena::thaw_arena_enable_tracing();
+            let marker = std::ffi::CString::new("__thaw_class_identity_\u{1e}Leaf").unwrap();
+            // several chunks (bump chunks grow), so a descending dead run spans chunk boundaries
+            for _ in 0..40_000 {
+                thaw_arena::thaw_arena_alloc(512, 8);
+            }
+            let gaps = thaw_arena::foreign_addresses_between_chunks();
+            assert!(!gaps.is_empty(), "needs a gap between two chunks");
+            for &gap in &gaps {
+                let object = gap as *const u8;
+                assert!(unsafe { thaw_object_set_class_identity(object, marker.as_ptr()) });
+                assert!(thaw_object_set_state(object, 1));
+                assert!(!thaw_object_state(object, 3));
+            }
+            thaw_arena::thaw_arena_reset();
+            for &gap in &gaps {
+                let object = gap as *const u8;
+                assert!(!thaw_arena::was_reclaimed(gap));
+                assert!(unsafe { thaw_object_has_class_identity(object, c"Leaf".as_ptr()) }, "identity of {gap:#x} lost");
+                assert!(!thaw_object_state(object, 3), "state of {gap:#x} lost");
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

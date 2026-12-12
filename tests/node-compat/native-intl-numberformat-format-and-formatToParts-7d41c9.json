@@ -1,0 +1,5 @@
+{
+  "name": "native Intl.NumberFormat format and formatToParts",
+  "expect": "matched",
+  "source": "function main(): void {\n  const usd = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: \"USD\" });\n  console.log(usd.format(1234.5));\n  console.log(usd.format(-0.5));\n  console.log(JSON.stringify(usd.formatToParts(1234.5)));\n  console.log(JSON.stringify(usd.formatToParts(-9876543.219)));\n  const de = new Intl.NumberFormat(\"de-DE\", { style: \"currency\", currency: \"EUR\" });\n  console.log(de.format(1234.5), JSON.stringify(de.formatToParts(1234.5)));\n  const plain = new Intl.NumberFormat(\"en-US\", { maximumFractionDigits: 1 });\n  console.log(plain.format(3.14159), JSON.stringify(plain.formatToParts(1234567.89)));\n  const pct = new Intl.NumberFormat(\"en-US\", { style: \"percent\" });\n  console.log(pct.format(0.256), JSON.stringify(pct.formatToParts(0.256)));\n}\n"
+}
