@@ -4268,7 +4268,7 @@ impl<'a> FnLowerer<'a> {
                         match pre_super_this {
                             Some(receiver) => {
                                 let value = guarded?;
-                                self.guard_pre_super_field_read(receiver, prop.sym.as_ref(), value)
+                                self.guard_pre_super_field_read(receiver, fields, prop.sym.as_ref(), value)
                             }
                             None => guarded,
                         }
@@ -5706,15 +5706,18 @@ impl<'a> FnLowerer<'a> {
     fn guard_pre_super_field_read(
         &mut self,
         receiver: HirExpr,
+        fields: &[(Symbol, HirType)],
         field: &str,
         value: HirExpr,
     ) -> Result<HirExpr, String> {
         let ty = self.infer_expr_type(&value)?;
+        // The layout type may be widened (to `Json`) whatever the source said: ask the declaration.
+        let loose = is_loose_class_field(fields, field);
         let before = match &ty {
-            HirType::Json => HirExpr::Call(
+            HirType::Json if loose => HirExpr::Call(
                 Box::new(HirExpr::Var(crate::compiler_helpers::JSON_UNDEFINED.into())), Vec::new()),
-            HirType::Optional(payload) => HirExpr::OptionalNone(payload.as_ref().clone()),
-            HirType::JsValue => HirExpr::Call(
+            HirType::Optional(payload) if loose => HirExpr::OptionalNone(payload.as_ref().clone()),
+            HirType::JsValue if loose => HirExpr::Call(
                 Box::new(HirExpr::Var("getDynamicValue".into())),
                 vec![HirExpr::Lit(HirLit::Str(crate::compiler_helpers::UNDEFINED.into()))],
             ),
