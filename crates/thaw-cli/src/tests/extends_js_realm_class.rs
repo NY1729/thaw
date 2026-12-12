@@ -264,7 +264,6 @@ Readable.from(['u', 'v']).pipe(d);
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_js_added_property_visible_through_any_alias_like_node() {
     extends_js_realm_check("any_alias", r##"import { Transform } from 'node:stream';
 class T extends Transform {
