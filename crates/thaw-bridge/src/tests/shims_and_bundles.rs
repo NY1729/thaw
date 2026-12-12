@@ -294,6 +294,11 @@ fn large_module_init_preserves_intl_requirements_as_metadata() {
     }
     // A bare `Intl` reference (e.g. console.log(Intl)) and Intl.DisplayNames must also link it.
     assert!(required_runtime_features("console.log(Intl)").contains("intl"));
+    // a locale method called with arguments reaches the engine's Intl-backed versions; a bare call does not
+    assert!(required_runtime_features("v.toLocaleString('de-DE', { style: 'percent' })").contains("intl"));
+    assert!(required_runtime_features("d.toLocaleDateString(undefined)").contains("intl"));
+    assert!(!required_runtime_features("v.toLocaleString()").contains("intl"));
+    assert!(!required_runtime_features("function toLocaleStringList() {}").contains("intl"));
     assert!(required_runtime_features("new Intl.DisplayNames(['en'], { type: 'language' })").contains("intl"));
 }
 
