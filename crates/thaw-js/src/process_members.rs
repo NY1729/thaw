@@ -425,9 +425,32 @@ fn empty_array(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
     Ok(it.array(Vec::new()))
 }
 
+/// Node's argument checks on `process.cpuUsage(prevValue)`: an object whose `user`/`system` are finite, non-negative numbers.
+#[cfg(unix)]
+fn check_cpu_previous(it: &mut Interp, previous: &Value) -> R<()> {
+    match previous {
+        Value::Undefined | Value::Null => return Ok(()),
+        Value::Object(_) => {}
+        _ => return Err(invalid_arg(it, "prevValue", "object", previous)),
+    }
+    for key in ["user", "system"] {
+        let value = it.get(previous, key)?;
+        let Value::Number(n) = value else {
+            let msg = format!("The \"prevValue.{key}\" property must be of type number. Received {}", received(it, &value));
+            return Err(node_error(it, "TypeError", "ERR_INVALID_ARG_TYPE", &msg));
+        };
+        if n < 0.0 || !n.is_finite() {
+            let msg = format!("The property 'prevValue.{key}' is invalid. Received {}", it.to_str(&value));
+            return Err(node_error(it, "RangeError", "ERR_INVALID_ARG_VALUE", &msg));
+        }
+    }
+    Ok(())
+}
+
 /// `{user, system}` in microseconds of `who` (`RUSAGE_SELF` or `RUSAGE_THREAD`), minus `previous` when given.
 #[cfg(unix)]
 fn cpu_usage_of(it: &mut Interp, who: libc::c_int, previous: &Value) -> R<Value> {
+    check_cpu_previous(it, previous)?;
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(who, &mut ru) };
     #[allow(clippy::unnecessary_cast)] // tv_usec is i32 on Apple
@@ -618,8 +641,10 @@ fn initgroups(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
     }
 }
 
-fn set_source_maps_enabled(_: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
-    let on = arg(a, 0).truthy();
+fn set_source_maps_enabled(it: &mut Interp, _: &Value, a: &[Value]) -> R<Value> {
+    let Value::Bool(on) = arg(a, 0) else {
+        return Err(invalid_arg(it, "enabled", "boolean", &arg(a, 0)));
+    };
     SOURCE_MAPS.with(|c| c.set(on));
     Ok(Value::Undefined)
 }
@@ -999,6 +1024,30 @@ mod tests {
         assert_eq!(
             output("const a = process.sourceMapsEnabled; process.setSourceMapsEnabled(true); const b = process.sourceMapsEnabled; process.setSourceMapsEnabled(false); console.log(a, b, process.sourceMapsEnabled);"),
             "false true false"
+        );
+    }
+
+    #[test]
+    fn argument_validation_matches_node() {
+        // Expected text produced by Node 22 running the same script.
+        assert_eq!(
+            output("const show = (f) => { try { f(); return 'ok'; } catch (e) { return e.name + ' ' + e.code + ' ' + e.message; } }; const sym = Symbol('s'); console.log([show(() => process.cpuUsage(1)), show(() => process.cpuUsage({ user: 'a' })), show(() => process.cpuUsage({ user: 1 })), show(() => process.cpuUsage({ user: -1, system: 2 })), show(() => process.cpuUsage({ user: 1, system: Infinity })), show(() => process.cpuUsage(null)), show(() => process.threadCpuUsage({ user: 1, system: 'x' })), show(() => process.setSourceMapsEnabled(1)), show(() => process.setSourceMapsEnabled(true)), show(() => { process.env[sym] = 42; }), show(() => { process.env.foo = sym; }), String(sym in process.env), String(delete process.env[sym]), String(process.env[sym])].join('\\n'));"),
+            concat!(
+                "TypeError ERR_INVALID_ARG_TYPE The \"prevValue\" argument must be of type object. Received type number (1)\n",
+                "TypeError ERR_INVALID_ARG_TYPE The \"prevValue.user\" property must be of type number. Received type string ('a')\n",
+                "TypeError ERR_INVALID_ARG_TYPE The \"prevValue.system\" property must be of type number. Received undefined\n",
+                "RangeError ERR_INVALID_ARG_VALUE The property 'prevValue.user' is invalid. Received -1\n",
+                "RangeError ERR_INVALID_ARG_VALUE The property 'prevValue.system' is invalid. Received Infinity\n",
+                "ok\n",
+                "TypeError ERR_INVALID_ARG_TYPE The \"prevValue.system\" property must be of type number. Received type string ('x')\n",
+                "TypeError ERR_INVALID_ARG_TYPE The \"enabled\" argument must be of type boolean. Received type number (1)\n",
+                "ok\n",
+                "TypeError undefined Cannot convert a Symbol value to a string\n",
+                "TypeError undefined Cannot convert a Symbol value to a string\n",
+                "false\n",
+                "true\n",
+                "undefined"
+            )
         );
     }
 

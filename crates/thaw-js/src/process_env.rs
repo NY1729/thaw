@@ -121,6 +121,10 @@ impl Interp {
             }
         });
         self.set_native(&handler, "set", |it, _, a| {
+            // Node: assigning through a Symbol key, or a Symbol value, cannot convert to a string.
+            if crate::is_symbol_object(&arg(a, 1)) || crate::is_symbol_object(&arg(a, 2)) {
+                return it.throw_error("TypeError", "Cannot convert a Symbol value to a string");
+            }
             if let Some(k) = key_of(it, &arg(a, 1)) {
                 // Node stores every value as its string form: 5 -> '5', undefined -> 'undefined'
                 let text = it.to_str(&arg(a, 2)).to_string();
