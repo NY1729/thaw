@@ -4450,10 +4450,20 @@ impl DestroyNode {
         }
     }
 
+    /// The container children (the only values the graph analysis follows); scalar children are not cloned.
     fn values(&self) -> Vec<Value> {
+        let is_container = |value: &&Value| matches!(value, Value::Array(_) | Value::Object(_));
         match self {
-            Self::Array(items) => shared_array_ref(items).clone(),
-            Self::Object(fields) => shared_object_ref(fields).values().cloned().collect(),
+            Self::Array(items) => shared_array_ref(items)
+                .iter()
+                .filter(is_container)
+                .cloned()
+                .collect(),
+            Self::Object(fields) => shared_object_ref(fields)
+                .values()
+                .filter(is_container)
+                .cloned()
+                .collect(),
         }
     }
 
@@ -4523,11 +4533,11 @@ fn is_unshared_tree(root: &Value) -> bool {
 // outgoing edge from its key's object rather than looking like an outside root.
 /// Whether the edges between `nodes` form a DAG (Kahn's algorithm over the in-degrees in `internal`).
 fn graph_is_acyclic(
-    nodes: &HashMap<usize, DestroyNode>,
-    edges: &HashMap<usize, Vec<usize>>,
-    internal: &HashMap<usize, usize>,
+    nodes: &PtrMap<DestroyNode>,
+    edges: &PtrMap<Vec<usize>>,
+    internal: &PtrMap<usize>,
 ) -> bool {
-    let mut in_degree: HashMap<usize, usize> = nodes
+    let mut in_degree: PtrMap<usize> = nodes
         .keys()
         .map(|identity| {
             (
@@ -4592,10 +4602,30 @@ fn release_isolated_json_cycles(root: &Value) {
     if acyclic_verdict_holds(root) {
         return;
     }
-    let root_identity = object_identity_key(root);
-    let mut nodes = HashMap::<usize, DestroyNode>::new();
-    let mut edges = HashMap::<usize, Vec<usize>>::new();
-    let mut pending = vec![root.clone()];
+    sever_isolated_json_graph(
+        vec![root.clone()],
+        object_identity_key(root),
+        Some(root),
+        Vec::new(),
+        Vec::new(),
+    );
+}
+
+/// The analysis behind `release_isolated_json_cycles`: from `initial` (owned references this destroy consumes), find
+/// every container that no live owner outside the reachable component holds and sever its edges. `root_identity` is
+/// the container whose Box this destroy is also consuming (one more owned reference); `verdict_root` is where an
+/// acyclic proof may be remembered. `extra_hosts` / `extra_leases` were collected by the caller and are released last,
+/// after every graph owner is gone.
+fn sever_isolated_json_graph(
+    initial: Vec<Value>,
+    root_identity: Option<usize>,
+    verdict_root: Option<&Value>,
+    extra_hosts: Vec<Rc<HostLease>>,
+    extra_leases: Vec<Rc<NapiLease>>,
+) {
+    let mut nodes = PtrMap::<DestroyNode>::default();
+    let mut edges = PtrMap::<Vec<usize>>::default();
+    let mut pending = initial;
     while let Some(value) = pending.pop() {
         let Some(identity) = object_identity_key(&value) else {
             continue;
@@ -4621,7 +4651,7 @@ fn release_isolated_json_cycles(root: &Value) {
         pending.extend(children);
     }
 
-    let mut internal = HashMap::<usize, usize>::new();
+    let mut internal = PtrMap::<usize>::default();
     for targets in edges.values() {
         for target in targets {
             if nodes.contains_key(target) {
@@ -4638,10 +4668,12 @@ fn release_isolated_json_cycles(root: &Value) {
         })
         && graph_is_acyclic(&nodes, &edges, &internal)
     {
-        remember_acyclic(root);
+        if let Some(root) = verdict_root {
+            remember_acyclic(root);
+        }
         return;
     }
-    let mut retained = HashSet::new();
+    let mut retained = HashSet::<usize, std::hash::BuildHasherDefault<PtrHasher>>::default();
     let mut pending = nodes
         .iter()
         .filter_map(|(identity, node)| {
@@ -4694,7 +4726,112 @@ fn release_isolated_json_cycles(root: &Value) {
     drop(nodes);
     drop(detached_non_host);
     drop(pending_host_release);
+    drop(extra_hosts);
     drop(pending_napi_release);
+    drop(extra_leases);
+}
+
+/// Frees an owned Json Box whose root container nobody else owns, in one pass over the tree instead of a check walk
+/// followed by a recursive drop. Every container met while it is the only owner of its reference is emptied
+/// (children moved to a work stack) and dropped; a container that has another owner (an alias, or the far side of a
+/// cycle) is only set aside. Host and N-API leases are collected and released after every node of the tree is gone,
+/// as `sever_isolated_json_graph` does. What was set aside is then re-examined: a container whose last other owner
+/// was a node of this tree is now unique and is freed too; whatever still has another owner goes through the same
+/// analysis as before, starting from those containers (their owners inside the freed region no longer exist, so the
+/// component the analysis sees is the old one minus the nodes that were certainly isolated).
+fn free_unique_json_tree(root: Value) {
+    let mut stack = vec![root];
+    let mut hosts: Vec<Rc<HostLease>> = Vec::new();
+    let mut leases: Vec<Rc<NapiLease>> = Vec::new();
+    let mut shared: Vec<Value> = Vec::new();
+    loop {
+        while let Some(node) = stack.pop() {
+            // `node` is the only owner of its container (checked when it was pushed, and the container is not
+            // reachable from anywhere else), so reading and emptying it through the raw cell cannot alias.
+            match &node {
+                Value::Array(items) => {
+                    leases.extend(items.napi_lease.borrow_mut().take());
+                    for child in std::mem::take(unsafe { &mut *items.get() }) {
+                        sort_destroy_child(child, &mut stack, &mut shared, &mut hosts);
+                    }
+                }
+                Value::Object(fields) => {
+                    leases.extend(fields.napi_lease.borrow_mut().take());
+                    for child in std::mem::take(unsafe { &mut *fields.get() }).into_values() {
+                        sort_destroy_child(child, &mut stack, &mut shared, &mut hosts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if shared.is_empty() {
+            break;
+        }
+        // one reference per set-aside container; a container whose other owners were all freed above is unique now
+        let mut seen = HashSet::new();
+        shared.retain(|value| object_identity_key(value).is_some_and(|key| seen.insert(key)));
+        let (unique, still_shared): (Vec<Value>, Vec<Value>) = std::mem::take(&mut shared)
+            .into_iter()
+            .partition(|value| match value {
+                Value::Array(items) => Rc::strong_count(items) == 1,
+                Value::Object(fields) => Rc::strong_count(fields) == 1,
+                _ => false,
+            });
+        shared = still_shared;
+        if unique.is_empty() {
+            break;
+        }
+        stack = unique;
+    }
+    if shared.is_empty() {
+        drop(hosts);
+        drop(leases);
+    } else {
+        sever_isolated_json_graph(shared, None, None, hosts, leases);
+    }
+}
+
+/// One child of an emptied container: a container with a single owner (this reference) joins the work stack, one with
+/// another owner is set aside, a host lease is held for the end, anything else is dropped here.
+fn sort_destroy_child(
+    child: Value,
+    stack: &mut Vec<Value>,
+    shared: &mut Vec<Value>,
+    hosts: &mut Vec<Rc<HostLease>>,
+) {
+    match child {
+        Value::Host(lease) => hosts.push(lease),
+        container @ (Value::Array(_) | Value::Object(_)) => {
+            let unique = match &container {
+                Value::Array(items) => Rc::strong_count(items) == 1,
+                Value::Object(fields) => Rc::strong_count(fields) == 1,
+                _ => false,
+            };
+            if unique {
+                stack.push(container);
+            } else {
+                shared.push(container);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Destroys an owned Json Box.
+fn release_json_box(value: *mut Value) {
+    let unique_root = match unsafe { &*value } {
+        Value::Array(items) => Rc::strong_count(items) == 1,
+        Value::Object(fields) => Rc::strong_count(fields) == 1,
+        _ => false,
+    };
+    // A table of prototype entries owns real Value clones, and a root with another owner may sit on a cycle through
+    // itself: both keep the analysis-then-drop path.
+    if !unique_root || PROTOTYPES.with(|table| !table.borrow().is_empty()) {
+        release_isolated_json_cycles(unsafe { &*value });
+        drop(unsafe { Box::from_raw(value) });
+        return;
+    }
+    free_unique_json_tree(*unsafe { Box::from_raw(value) });
 }
 
 /// # Safety
@@ -4724,7 +4861,6 @@ pub unsafe extern "C" fn thaw_json_destroy(value: *mut Value) {
         let original_host_error = HOST_ERROR.with(|slot| slot.borrow_mut().take());
         untrack_typed_decode_child(value);
         untrack_arena_owned_json_root(value);
-        release_isolated_json_cycles(unsafe { &*value });
         JSON_BOXES_DESTROYED.with(|c| c.set(c.get() + 1));
         if thaw_arena::stats_enabled() {
             if let Some(sites) = JSON_BOX_SITES
@@ -4735,7 +4871,7 @@ pub unsafe extern "C" fn thaw_json_destroy(value: *mut Value) {
                 sites.remove(&(value as usize));
             }
         }
-        drop(unsafe { Box::from_raw(value) });
+        release_json_box(value);
         HOST_ERROR.with(|slot| *slot.borrow_mut() = original_host_error);
     }
 }
@@ -19013,6 +19149,380 @@ mod handle_zero_undefined_tests {
         })
         .join()
         .unwrap();
+    }
+}
+
+/// `thaw_json_destroy` frees a uniquely owned tree in one pass and falls back to the graph analysis for whatever is
+/// still shared. The pre-fusion path (`release_isolated_json_cycles` then a recursive Box drop) is kept here as the
+/// reference the fused path must agree with.
+#[cfg(test)]
+mod fused_destroy_tests {
+    use super::*;
+
+    thread_local! {
+        static HOSTS: Cell<usize> = const { Cell::new(0) };
+        static LEASES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    extern "C" fn count_host(_handle: u64) -> u8 {
+        HOSTS.with(|c| c.set(c.get() + 1));
+        1
+    }
+
+    extern "C" fn count_lease(_reference: u64) -> u8 {
+        LEASES.with(|c| c.set(c.get() + 1));
+        1
+    }
+
+    fn reset_counts() {
+        HOSTS.with(|c| c.set(0));
+        LEASES.with(|c| c.set(0));
+    }
+
+    fn counts() -> (usize, usize) {
+        (HOSTS.with(Cell::get), LEASES.with(Cell::get))
+    }
+
+    fn host(handle: u64) -> Value {
+        Value::Host(Rc::new(HostLease {
+            handle,
+            release: count_host,
+        }))
+    }
+
+    fn lease() -> Rc<NapiLease> {
+        Rc::new(NapiLease {
+            handle: 1,
+            reference: 1,
+            release: count_lease,
+        })
+    }
+
+    fn object() -> Value {
+        Value::shared_object(indexmap::IndexMap::new())
+    }
+
+    fn array() -> Value {
+        Value::shared_array(Vec::new())
+    }
+
+    fn set(parent: &Value, key: &str, child: Value) {
+        match parent {
+            Value::Object(fields) => {
+                shared_object_ref_mut(fields).insert(key.as_bytes().to_vec(), child);
+            }
+            Value::Array(items) => shared_array_ref_mut(items).push(child),
+            _ => unreachable!(),
+        }
+    }
+
+    fn weak_of(value: &Value) -> Box<dyn Fn() -> bool> {
+        match value {
+            Value::Object(fields) => {
+                let weak = Rc::downgrade(fields);
+                Box::new(move || weak.upgrade().is_some())
+            }
+            Value::Array(items) => {
+                let weak = Rc::downgrade(items);
+                Box::new(move || weak.upgrade().is_some())
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn destroy_old(value: *mut Value) {
+        release_isolated_json_cycles(unsafe { &*value });
+        drop(unsafe { Box::from_raw(value) });
+    }
+
+    #[test]
+    fn a_plain_tree_is_freed_without_the_analysis() {
+        reset_counts();
+        let root = object();
+        let list = array();
+        set(&list, "", host(1));
+        set(&list, "", object());
+        set(&root, "list", list);
+        set(&root, "name", Value::String("x".into()));
+        set(&root, "host", host(2));
+        let alive = weak_of(&root);
+        unsafe { thaw_json_destroy(leak(root)) };
+        assert!(!alive());
+        assert_eq!(counts(), (2, 0));
+    }
+
+    #[test]
+    fn a_cycle_created_after_construction_is_severed() {
+        let root = object();
+        let child = object();
+        set(&root, "child", child.clone());
+        let (a, b) = (weak_of(&root), weak_of(&child));
+        set(&child, "back", root.clone());
+        drop(child);
+        unsafe { thaw_json_destroy(leak(root)) };
+        assert!(!a() && !b());
+    }
+
+    #[test]
+    fn a_cycle_below_a_unique_root_is_severed_by_the_fallback() {
+        reset_counts();
+        let root = object();
+        let a = object();
+        let b = array();
+        set(&b, "", host(7));
+        set(&a, "b", b.clone());
+        set(&b, "", a.clone());
+        set(&a, "self", a.clone());
+        set(&root, "a", a.clone());
+        let (wa, wb) = (weak_of(&a), weak_of(&b));
+        drop((a, b));
+        unsafe { thaw_json_destroy(leak(root)) };
+        assert!(!wa() && !wb());
+        assert_eq!(counts(), (1, 0));
+    }
+
+    #[test]
+    fn a_child_shared_with_an_outside_owner_survives_with_its_subtree() {
+        reset_counts();
+        let root = object();
+        let shared = object();
+        let deep = array();
+        set(&deep, "", host(3));
+        set(&shared, "deep", deep.clone());
+        set(&root, "shared", shared.clone());
+        let (r, s, d) = (weak_of(&root), weak_of(&shared), weak_of(&deep));
+        drop(deep);
+        let outside = leak(shared);
+        unsafe { thaw_json_destroy(leak(root)) };
+        assert!(!r() && s() && d());
+        assert_eq!(
+            counts(),
+            (0, 0),
+            "the host stays leased while its owner lives"
+        );
+        unsafe { thaw_json_destroy(outside) };
+        assert!(!s() && !d());
+        assert_eq!(counts(), (1, 0));
+    }
+
+    #[test]
+    fn a_child_shared_by_two_parents_in_one_tree_is_freed_once() {
+        reset_counts();
+        let root = array();
+        let shared = object();
+        set(&shared, "h", host(4));
+        set(&root, "", shared.clone());
+        set(&root, "", shared.clone());
+        let a = weak_of(&shared);
+        drop(shared);
+        unsafe { thaw_json_destroy(leak(root)) };
+        assert!(!a());
+        assert_eq!(counts(), (1, 0));
+    }
+
+    #[test]
+    fn parsed_values_assigned_into_another_tree_follow_their_owners() {
+        let target = parse_for_test(r#"{"keep":{"a":[1,2]}}"#);
+        let source = parse_for_test(r#"{"moved":{"b":[3]}}"#);
+        let moved = thaw_json_get(source, c"moved".as_ptr());
+        let alive_target = weak_of(unsafe { &*target });
+        let alive_moved = weak_of(unsafe { &*moved });
+        thaw_json_object_set_json(target, c"in".as_ptr(), moved);
+        unsafe { thaw_json_destroy(moved) };
+        unsafe { thaw_json_destroy(source) };
+        assert!(alive_moved(), "still owned by the target");
+        unsafe { thaw_json_destroy(target) };
+        assert!(!alive_target() && !alive_moved());
+    }
+
+    fn parse_for_test(text: &str) -> *mut Value {
+        let c = CString::new(text).unwrap();
+        thaw_json_parse(c.as_ptr())
+    }
+
+    #[test]
+    fn napi_leases_are_released_once_after_the_graph_is_gone() {
+        reset_counts();
+        let root = Value::shared_object_with_lease(indexmap::IndexMap::new(), Some(lease()));
+        let child = Value::shared_object_with_lease(indexmap::IndexMap::new(), Some(lease()));
+        set(&child, "up", root.clone());
+        set(&root, "down", child);
+        let alive = weak_of(&root);
+        unsafe { thaw_json_destroy(leak(root)) };
+        assert!(!alive());
+        assert_eq!(counts(), (0, 2));
+    }
+
+    #[test]
+    fn napi_lease_of_a_surviving_shared_node_is_kept() {
+        reset_counts();
+        let root = object();
+        let kept = Value::shared_object_with_lease(indexmap::IndexMap::new(), Some(lease()));
+        set(&root, "kept", kept.clone());
+        let outside = leak(kept);
+        unsafe { thaw_json_destroy(leak(root)) };
+        assert_eq!(counts(), (0, 0));
+        unsafe { thaw_json_destroy(outside) };
+        assert_eq!(counts(), (0, 1));
+    }
+
+    #[test]
+    fn a_non_empty_prototype_table_takes_the_analysis_path() {
+        reset_counts();
+        let parent = object();
+        let child = object();
+        set(&child, "parent", parent.clone());
+        set(&child, "h", host(5));
+        let (p, c) = (weak_of(&parent), weak_of(&child));
+        let parent = leak(parent);
+        let child = leak(child);
+        unsafe { thaw_json_set_prototype(parent, child) };
+        assert_eq!(thaw_json_take_prototype_error(), 0);
+        let plain = object();
+        let plain_alive = weak_of(&plain);
+        unsafe { thaw_json_destroy(leak(plain)) };
+        assert!(!plain_alive());
+        unsafe { thaw_json_destroy(parent) };
+        assert!(p() && c());
+        unsafe { thaw_json_destroy(child) };
+        assert!(!p() && !c());
+        assert_eq!(counts(), (1, 0));
+    }
+
+    #[test]
+    fn structured_clone_and_graph_transport_copies_destroy_independently() {
+        let original = parse_for_test(r#"{"a":[1,{"b":2}],"c":"d"}"#);
+        let alive = weak_of(unsafe { &*original });
+        thaw_json_object_set_json(original, c"self".as_ptr(), original);
+        let clone = unsafe { thaw_json_structured_clone(original) };
+        let clone_alive = weak_of(unsafe { &*clone });
+        let encoded = thaw_json_graph_encode(original);
+        let decoded = thaw_json_graph_decode(encoded);
+        assert_eq!(thaw_json_take_graph_error(), 0);
+        let decoded_alive = weak_of(unsafe { &*decoded });
+        unsafe { thaw_json_destroy(original) };
+        assert!(!alive());
+        assert!(clone_alive() && decoded_alive());
+        unsafe { thaw_json_destroy(clone) };
+        assert!(!clone_alive() && decoded_alive());
+        unsafe { thaw_json_destroy(decoded) };
+        assert!(!decoded_alive());
+    }
+
+    #[test]
+    fn a_very_deep_chain_is_freed_without_overflowing_the_stack() {
+        let root = array();
+        let alive_root = weak_of(&root);
+        let mut tip = root.clone();
+        for _ in 0..300_000 {
+            let next = array();
+            set(&tip, "", next.clone());
+            tip = next;
+        }
+        set(&tip, "", host(6));
+        reset_counts();
+        drop(tip);
+        let boxed = leak(root);
+        unsafe { thaw_json_destroy(boxed) };
+        assert!(!alive_root());
+        assert_eq!(counts(), (1, 0));
+    }
+
+    /// Random graphs (sharing, cycles, hosts, leases, extra external owners) destroyed by the reference and by the
+    /// fused path must free and keep exactly the same nodes and release exactly the same host and lease counts, and
+    /// once every external owner is destroyed nothing may remain.
+    #[test]
+    fn random_graphs_match_the_reference_destroy() {
+        for seed in 1..=1500u64 {
+            let reference = run_random_graph(seed, destroy_old);
+            let fused = run_random_graph(seed, |value| unsafe { thaw_json_destroy(value) });
+            assert_eq!(reference, fused, "seed {seed}");
+        }
+    }
+
+    /// (survivors after the root destroy, host releases then, lease releases then, survivors at the end, host
+    /// releases at the end, lease releases at the end)
+    type Outcome = (Vec<bool>, (usize, usize), Vec<bool>, (usize, usize));
+
+    fn run_random_graph(seed: u64, destroy: impl Fn(*mut Value)) -> Outcome {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        reset_counts();
+        let count = 2 + next(14);
+        let nodes: Vec<Value> = (0..count)
+            .map(|index| match next(5) {
+                0 => array(),
+                1 if index > 0 => {
+                    Value::shared_object_with_lease(indexmap::IndexMap::new(), Some(lease()))
+                }
+                _ => object(),
+            })
+            .collect();
+        let alive: Vec<_> = nodes.iter().map(weak_of).collect();
+        let shape = next(3);
+        let mut children = vec![Vec::new(); count];
+        for (index, parent) in nodes.iter().enumerate() {
+            for edge in 0..next(4) {
+                let target = match shape {
+                    // a tree: children only with larger indices, sometimes shared
+                    0 if index + 1 < count => index + 1 + next(count - index - 1),
+                    0 => continue,
+                    _ => next(count),
+                };
+                set(parent, &format!("k{edge}"), nodes[target].clone());
+                children[index].push(target);
+            }
+            if next(4) == 0 {
+                set(parent, "h", host(index as u64));
+            }
+        }
+        let mut outside = Vec::new();
+        let mut owned = vec![false; count];
+        owned[0] = true;
+        for (index, node) in nodes.iter().enumerate().skip(1) {
+            if next(4) == 0 {
+                outside.push(leak(node.clone()));
+                owned[index] = true;
+            }
+        }
+        // a node nothing reachable owns could only be a leak by construction (a cycle with no Json owner at all)
+        let mut reached = owned.clone();
+        let mut work: Vec<usize> = (0..count).filter(|index| owned[*index]).collect();
+        while let Some(index) = work.pop() {
+            for &child in &children[index] {
+                if !reached[child] {
+                    reached[child] = true;
+                    work.push(child);
+                }
+            }
+        }
+        for (index, node) in nodes.iter().enumerate() {
+            if !reached[index] {
+                outside.push(leak(node.clone()));
+            }
+        }
+        let root = leak(nodes[0].clone());
+        drop(nodes);
+        destroy(root);
+        let after_root = (alive.iter().map(|alive| alive()).collect(), counts());
+        for pointer in outside {
+            destroy(pointer);
+        }
+        let end = (
+            alive.iter().map(|alive| alive()).collect::<Vec<_>>(),
+            counts(),
+        );
+        assert!(
+            end.0.iter().all(|alive| !alive),
+            "seed {seed}: a node leaked: shape {shape} children {children:?} owned {owned:?} alive {:?}",
+            end.0
+        );
+        (after_root.0, after_root.1, end.0, end.1)
     }
 }
 
