@@ -35,6 +35,8 @@ pub const TYPEOF_DYNAMIC_VALUE: &str = "__thaw_typeof_dynamic_value";
 pub const UPDATE_DYNAMIC_VALUE: &str = "__thaw_update_dynamic_value";
 pub const NATIVE_LOOSE_EQUAL: &str = "__thaw_native_loose_equal";
 pub const UNARY_PLUS: &str = "__thaw_unary_plus";
+pub const UNARY_MINUS: &str = "__thaw_unary_minus";
+pub const UNARY_BITNOT: &str = "__thaw_unary_bitnot";
 pub const HAS_BYTE_LENGTH: &str = "__thaw_has_byte_length";
 pub const RECEIVED_TEXT: &str = "__thaw_received_text";
 pub const ALL_BYTE_VIEWS: &str = "__thaw_all_byte_views";
@@ -82,6 +84,8 @@ pub const COMPILER_EMITTED_JS_HELPERS: &[&str] = &[
     STRICT_EQUAL_DYNAMIC,
     NATIVE_LOOSE_EQUAL,
     UNARY_PLUS,
+    UNARY_MINUS,
+    UNARY_BITNOT,
     HAS_BYTE_LENGTH,
     RECEIVED_TEXT,
     ALL_BYTE_VIEWS,

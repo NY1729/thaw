@@ -4485,6 +4485,17 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// `-x` on an `any`: the exact BigInt negation for a bigint, else the number negation. The result is `any`.
+    /// A unary operator on a live engine value: the engine applies it, so a Number stays a Number and a BigInt a BigInt.
+    pub(super) fn js_unary_operator(&mut self, value: HirExpr, helper: &str) -> Result<HirExpr, String> {
+        let value = self.coerce_to_declared(&HirType::Json, value)?;
+        let arguments = self.coerce_to_declared(&HirType::Json, HirExpr::ArrayLit(vec![value]))?;
+        let helper = HirExpr::Call(
+            Box::new(HirExpr::Var("getDynamicValue".into())),
+            vec![HirExpr::Lit(HirLit::Str(helper.into()))],
+        );
+        Ok(HirExpr::Call(Box::new(HirExpr::Var("callDynamicValueHandle".into())), vec![helper, arguments]))
+    }
+
     pub(super) fn lower_json_negate(&mut self, value: HirExpr) -> Result<HirExpr, String> {
         if !PROGRAM_USES_BIGINT.with(Cell::get) {
             let number = self.coerce_primitive_to_number(value)?;

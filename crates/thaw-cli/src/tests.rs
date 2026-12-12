@@ -136,6 +136,8 @@ include!("tests/thaw_js_worker_threads.rs");
 include!("tests/thaw_js_stream_web.rs");
 include!("tests/native_timers_mixed.rs");
 include!("tests/buffer_offset_fixes.rs");
+include!("tests/js_value_unary_minus.rs");
+
 include!("tests/non_finite_class_call.rs");
 
 include!("tests/ffi_metadata.rs");
