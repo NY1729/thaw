@@ -3189,6 +3189,12 @@ fn native_number_format_lowers_literal_options_and_other_shapes_keep_the_engine_
     .unwrap();
     let program = format!("{:?}", lower_module(&native).unwrap());
     assert!(program.contains("__thaw_intl_number_parts") && program.contains("__ThawNumberFormat_0"), "{program}");
+    let resolved = thaw_parser::parse_typescript(
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { style: \"percent\" }); console.log(JSON.stringify(f.resolvedOptions()), JSON.stringify(Intl.NumberFormat.supportedLocalesOf([\"en-US\"]))); }",
+    )
+    .unwrap();
+    let resolved = format!("{:?}", lower_module(&resolved).unwrap());
+    assert!(resolved.contains("__ThawNumberFormat_0") && resolved.contains("roundingPriority"), "{resolved}");
     // a native formatter beside an engine one (`any` holder) is all or nothing
     let mixed = thaw_parser::parse_typescript(
         "function main(): void { const e: any = new Intl.NumberFormat(\"en-US\"); const n = new Intl.NumberFormat(\"en-US\"); console.log(e.format(1), n.format(1)); }",
@@ -3198,7 +3204,8 @@ fn native_number_format_lowers_literal_options_and_other_shapes_keep_the_engine_
     for source in [
         "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { notation: \"compact\" }); console.log(f.format(1)); }",
         "function main(): void { const c = \"USD\"; const f = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: c }); console.log(f.format(1)); }",
-        "function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(JSON.stringify(f.resolvedOptions())); }",
+        "function main(): void { const f = new Intl.NumberFormat(\"ar-EG\"); console.log(JSON.stringify(f.resolvedOptions())); }",
+        "function main(): void { const f = new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: \"XTS\" }); console.log(JSON.stringify(f.resolvedOptions())); }",
         "function main(): void { const f: any = new Intl.NumberFormat(\"en-US\"); console.log(f.format(1)); }",
         "function show(f: any): string { return f.format(1); } function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(show(f)); }",
         "function main(): void { const f = new Intl.NumberFormat(\"en-US\"); console.log(f instanceof Intl.NumberFormat); }",
