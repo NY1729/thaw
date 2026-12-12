@@ -146,7 +146,10 @@ pub fn note_js_class_value_alias(local: &str, key: &str) {
 /// The `<pkg>::<Class>` key of the JS-realm class whose simple name is `simple`, when exactly one is known.
 pub(crate) fn js_class_value_key(simple: &str) -> Option<String> {
     let aliases = JS_CLASS_VALUE_ALIASES.lock().ok()?;
-    let mut found = aliases.iter().filter(|(_, key)| key.rsplit_once("::").is_some_and(|(_, name)| name == simple));
+    let mut found = aliases.iter().filter(|(_, key)| {
+        key.rsplit_once("::")
+            .is_some_and(|(_, name)| name == simple)
+    });
     let (_, key) = found.next()?;
     found.next().is_none().then(|| key.clone())
 }
@@ -160,7 +163,11 @@ fn imported_class_key(name: &str) -> Option<String> {
         .and_then(|rest| rest.split_once('_'))
         .filter(|(digits, _)| digits.bytes().all(|byte| byte.is_ascii_digit()))
         .map_or(name, |(_, original)| original);
-    if let Some(key) = JS_CLASS_VALUE_ALIASES.lock().ok().and_then(|aliases| aliases.get(bare).cloned()) {
+    if let Some(key) = JS_CLASS_VALUE_ALIASES
+        .lock()
+        .ok()
+        .and_then(|aliases| aliases.get(bare).cloned())
+    {
         return Some(key);
     }
     let name = match name
