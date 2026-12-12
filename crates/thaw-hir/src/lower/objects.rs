@@ -5857,6 +5857,43 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
+        // Plain data fields JS may touch through an `any` alias (`alias.count = 9`): accessor thunks on `C'.prototype`.
+        for (name, field_type) in fields.iter().skip(1) {
+            if name.starts_with("__thaw") || name.starts_with(PRIVATE_SLOT_PREFIX) || is_hidden_accessor_field(name)
+                || !matches!(field_type, HirType::F64 | HirType::Str | HirType::Bool | HirType::Json)
+                || fields.iter().any(|(other, _)| other == &format!("__thaw_getter_{name}") || other == &format!("__thaw_setter_{name}"))
+                || self.class_instance_accessor_owner(instance_type, name).is_some()
+            {
+                continue;
+            }
+            let this = || HirExpr::Var("__thaw_class_owner".into());
+            let owner = HirParam { name: "__thaw_class_owner".into(), ty: instance_type.clone() };
+            let read = HirExpr::PropAccess(Box::new(this()), instance_type.clone(), name.clone());
+            let getter = HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_register_native_method_callback_graph".into())),
+                vec![HirExpr::Lambda(Vec::new(), vec![owner.clone()], field_type.clone(), Box::new(read))],
+            );
+            member(1.0, name, getter);
+            let value = format!("__thaw_aot_field_value_{}", self.next_binding);
+            self.next_binding += 1;
+            self.scope.insert(value.clone(), field_type.clone());
+            let write = HirExpr::Block(vec![
+                HirStmt::Expr(HirExpr::PropAssign(
+                    Box::new(this()), instance_type.clone(), name.clone(), Box::new(HirExpr::Var(value.clone())),
+                )),
+                HirStmt::Return(None),
+            ]);
+            let setter = HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_register_native_method_callback_graph".into())),
+                vec![HirExpr::Lambda(
+                    Vec::new(),
+                    vec![owner, HirParam { name: value, ty: field_type.clone() }],
+                    HirType::Void,
+                    Box::new(write),
+                )],
+            );
+            member(2.0, name, setter);
+        }
         // Own static methods: plain callbacks (no receiver) installed on `C'` itself; statics of AOT ancestors
         // reach JS through `D'.__proto__ = C'`.
         let static_prefix = class_static_method_symbol(class_name, "");

@@ -1012,6 +1012,13 @@ impl<'a> FnLowerer<'a> {
                         if let Some(token) = token {
                             return Ok(HirExpr::Var(token));
                         }
+                        // A class extending a JS-realm class is the JS-visible `C'` (its `__proto__` is the base).
+                        if has_js_base(&result) {
+                            return Ok(HirExpr::Call(
+                                Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CLASS_HANDLE.into())),
+                                vec![HirExpr::Lit(HirLit::Str(name.clone()))],
+                            ));
+                        }
                         return Ok(HirExpr::FunctionRef(
                             constructor,
                             signature.params.clone(),
