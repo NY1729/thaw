@@ -3048,6 +3048,52 @@ fn lays_out_parameter_properties_before_field_initializers() {
 }
 
 #[test]
+fn constructor_property_reads_lower_for_instances_and_builtin_values() {
+    for access in [
+        "new B().constructor === B",
+        "new A().constructor.name",
+        "(new B() as A).constructor === B",
+        "({ a: 1 }).constructor === Object",
+        "(1).constructor === Number",
+        "\"s\".constructor === String",
+        "new Map<string, number>().constructor === Map",
+    ] {
+        let source = format!(
+            "class A {{ x = 1; }} class B extends A {{ y = 2; }} function main(): void {{ console.log({access}); }}"
+        );
+        let module = thaw_parser::parse_typescript(&source).unwrap();
+        lower_module(&module).unwrap_or_else(|error| panic!("{access}: {error}"));
+    }
+    // a per-evaluation lifted local class has no one fixed constructor: still the build error, not a wrong answer
+    let module = thaw_parser::parse_typescript(
+        "function mk(tag: string) { class L { t: string = tag; } return new L(); }
+         function main(): void { const x = mk(\"a\"); console.log(x.constructor === x.constructor); }",
+    )
+    .unwrap();
+    assert!(lower_module(&module).unwrap_err().contains("constructor"));
+}
+
+#[test]
+fn a_local_class_whose_value_escapes_is_lifted_per_evaluation() {
+    // returned as a value: capturing path (one class per evaluation of `mk`)
+    let escaping = lower(
+        "class Animal { name: string = 'a'; }
+         function mk(): any { class L extends Animal { v: number = 1; } return L; }
+         function main(): void { const a = mk(), b = mk(); console.log(a === b); }",
+    );
+    let names: Vec<&str> = escaping.functions.iter().map(|function| function.name.as_str()).collect();
+    assert!(names.iter().any(|name| name.contains("L__thaw_lifted")), "{names:?}");
+    // only constructed, tested and read for statics: unchanged
+    let quiet = lower(
+        "class Animal { name: string = 'a'; }
+         function mk(): number { class L extends Animal { static n: number = 1; v: number = 1; } const l = new L(); return (l instanceof L ? 1 : 0) + L.n; }
+         function main(): void { console.log(mk()); }",
+    );
+    let names: Vec<&str> = quiet.functions.iter().map(|function| function.name.as_str()).collect();
+    assert!(!names.iter().any(|name| name.contains("__thaw_lifted")), "{names:?}");
+}
+
+#[test]
 fn class_mixins_are_specialised_per_call_site() {
     let program = lower(
         "class Base { x = 1; }

@@ -2996,6 +2996,56 @@ impl<'a> FnLowerer<'a> {
         ])
     }
 
+    /// `receiver.constructor` for a native class instance, as an `any` class value; `None` when `receiver` is not
+    /// one (or is an instance of a per-evaluation lifted local class, whose constructor is not one fixed class).
+    /// A primitive, collection or plain object has its builtin constructor (`Number`, `Map`, `Object`, ...).
+    fn lower_instance_constructor_value(&mut self, receiver: &Expr) -> Result<Option<HirExpr>, String> {
+        let lowered = self.lower_expr(receiver)?;
+        let ty = self.infer_expr_type(&lowered)?;
+        let builtin = match &ty {
+            HirType::F64 => Some("Number"),
+            // an Error value is also a `Str` here (its constructor is `error_constructor_value`'s business)
+            HirType::Str | HirType::StrLiteral(_)
+                if matches!(peel_parens(receiver), Expr::Lit(_) | Expr::Tpl(_)) =>
+            {
+                Some("String")
+            }
+            HirType::Bool => Some("Boolean"),
+            HirType::BigInt => Some("BigInt"),
+            HirType::Map(..) => Some("Map"),
+            HirType::Set(_) => Some("Set"),
+            HirType::Dictionary(_) => Some("Object"),
+            HirType::Object(fields)
+                if !fields.iter().any(|(name, _)| name.starts_with("__thaw_class_identity_")) =>
+            {
+                Some("Object")
+            }
+            _ => None,
+        };
+        if let Some(builtin) = builtin {
+            let value = self.lower_expr(&capture_snippet_expr(&format!("{builtin} as any")))?;
+            return Ok(Some(HirExpr::EvalThen(Box::new(lowered), Box::new(value))));
+        }
+        let Some(class) = class_name_from_type(&ty).map(str::to_string) else {
+            return Ok(None);
+        };
+        if class.contains("__thaw_local") || class.contains("__thaw_lifted") {
+            return Ok(None);
+        }
+        let name = format!("__thaw_ctor_receiver_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), ty.clone());
+        // most-derived first, so an instance of a deeper subclass is not taken for its parent
+        let mut subclasses: Vec<String> = self.native_subclasses(&class).into_iter().map(|(sub, _)| sub.to_string()).collect();
+        subclasses.reverse();
+        let mut text = class.clone();
+        for sub in subclasses.iter().rev() {
+            text = format!("{name} instanceof {sub} ? {sub} : {text}");
+        }
+        let value = self.lower_expr(&capture_snippet_expr(&format!("({text}) as any")))?;
+        self.wrap_call_argument_bindings(value, &[(name, ty, lowered)]).map(Some)
+    }
+
     /// `member` is `<expr>.constructor` and `<expr>` is a class instance: the lowered instance.
     fn class_instance_of_constructor(&mut self, member: &MemberExpr) -> Result<Option<HirExpr>, String> {
         if !matches!(&member.prop, MemberProp::Ident(p) if p.sym == *"constructor") {
@@ -3067,6 +3117,18 @@ impl<'a> FnLowerer<'a> {
                         Box::new(HirExpr::Var("__thaw_object_class_name".into())),
                         vec![instance],
                     ));
+                }
+            }
+        }
+        // `instance.constructor` for a native class instance: the most-derived class of the instance as a class
+        // value (`any`), chosen by runtime identity among the class and its subclasses, so `=== K`, `.name`,
+        // statics and `new` on it behave as on the class itself.
+        if let MemberProp::Ident(property) = &member.prop {
+            let is_class_name = matches!(member.obj.as_ref(), Expr::Ident(i)
+                if self.signatures.contains_key(&class_constructor_symbol(i.sym.as_ref())));
+            if property.sym == *"constructor" && !is_class_name {
+                if let Some(read) = self.lower_instance_constructor_value(&member.obj)? {
+                    return Ok(read);
                 }
             }
         }

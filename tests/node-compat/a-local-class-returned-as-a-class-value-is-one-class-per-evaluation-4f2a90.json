@@ -1,0 +1,5 @@
+{
+  "name": "a local class returned as a class value is one class per evaluation and keeps its methods",
+  "expect": "matched",
+  "source": "class Animal { name: string; constructor(name: string) { this.name = name; } speak(): string { return this.name + \"!\"; } }\nfunction mkDerived(): any { class L extends Animal { swim(): string { return this.name + \" swims\"; } } return L; }\nfunction mkPlain(): any { class P { v: number = 1; who(): number { return this.v; } } return P; }\nfunction pair(): any[] { class M extends Animal { swim(): string { return this.name + \" swims\"; } } return [M, new M(\"p\")]; }\nfunction main(): void {\n  const a = mkDerived(), b = mkDerived();\n  console.log(a === b, a === a, new a(\"x\").swim(), new a(\"x\") instanceof Animal);\n  const p = mkPlain(), q = mkPlain();\n  console.log(p === q, new p().who(), new q() instanceof p);\n  const p1: any = pair(), p2: any = pair();\n  console.log(p1[0] === p2[0], p1[1] instanceof Animal, p2[1].swim());\n}\n"
+}

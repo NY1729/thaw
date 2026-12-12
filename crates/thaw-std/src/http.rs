@@ -779,6 +779,8 @@ struct ServerResponse {
     /// `write(chunk, callback)` / `end(chunk, callback)`: the callback runs on a later turn (`end`: with `finish`).
     write_with_callback: *const NativeClosure,
     end_with_callback: *const NativeClosure,
+    /// `response.strictContentLength`: a body that disagrees with the `Content-Length` header throws.
+    strict_content_length: u64,
 }
 
 #[derive(Clone)]
@@ -955,6 +957,8 @@ struct RequestContext {
     res_emitter: [NativeClosure; 8],
     res_informational: [NativeClosure; 3],
     res_callbacks: [NativeClosure; 2],
+    /// Body bytes `write`/`end` accepted so far; `strictContentLength` compares them with `Content-Length`.
+    bytes_written: u64,
     /// Lowercased names whose last `setHeader` value was a number.
     numeric_headers: Vec<String>,
     /// `res.on/once("close" | "finish" | "drain", cb)`, in registration order.
@@ -1042,6 +1046,7 @@ impl RequestContext {
                 write_processing: std::ptr::null(),
                 write_with_callback: std::ptr::null(),
                 end_with_callback: std::ptr::null(),
+                strict_content_length: 0,
             },
             request: IncomingMessage {
                 method: std::ptr::null(),
@@ -1233,6 +1238,7 @@ impl RequestContext {
                     std::ptr::null_mut(),
                 ),
             ],
+            bytes_written: 0,
             numeric_headers: Vec::new(),
             response_listeners: Vec::new(),
             request_close_listeners: Vec::new(),
@@ -1658,8 +1664,11 @@ unsafe extern "C" fn response_write_bytes(environment: *const c_void, chunk: *co
     if context.state.ended || context.abandoned || reject_bodyless_write(context) {
         return false;
     }
-    context.response.headers_sent = 1;
     let bytes = native_bytes_to_vec(chunk);
+    if strict_length_violation(context, bytes.len() as u64, false) {
+        return false;
+    }
+    context.response.headers_sent = 1;
     if stream_should_engage(context) {
         stream_write(context, &bytes);
     } else {
@@ -2810,8 +2819,11 @@ unsafe extern "C" fn response_write(environment: *const c_void, chunk: *const c_
     if context.state.ended || context.abandoned || reject_bodyless_write(context) {
         return false;
     }
-    context.response.headers_sent = 1;
     let bytes = string_from_ptr(chunk).into_bytes();
+    if strict_length_violation(context, bytes.len() as u64, false) {
+        return false;
+    }
+    context.response.headers_sent = 1;
     if stream_should_engage(context) {
         stream_write(context, &bytes);
     } else {
@@ -2930,6 +2942,37 @@ fn reason_of(context: &RequestContext) -> Option<String> {
     )
 }
 
+/// `response.strictContentLength = true`: with a `Content-Length` header set, a `write` that would pass it and an
+/// `end` that does not land exactly on it throw `ERR_HTTP_CONTENT_LENGTH_MISMATCH`, leaving the response untouched.
+/// Otherwise the chunk is counted. Returns whether it raised.
+fn strict_length_violation(context: &mut RequestContext, chunk_len: u64, ending: bool) -> bool {
+    if context.response.strict_content_length == 0 {
+        return false;
+    }
+    let Some(declared) = context
+        .state
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+    else {
+        return false;
+    };
+    let total = context.bytes_written + chunk_len;
+    if (ending && total != declared) || total > declared {
+        crate::coded_error::throw_coded_error(
+            "Error",
+            "ERR_HTTP_CONTENT_LENGTH_MISMATCH",
+            &format!(
+                "Response body's content-length of {total} byte(s) does not match the content-length of {declared} byte(s) set in header"
+            ),
+        );
+        return true;
+    }
+    context.bytes_written = total;
+    false
+}
+
 /// `createServer({ rejectNonStandardBodyWrites: true })`: writing a body to a HEAD/204/304/1xx response throws
 /// `ERR_HTTP_BODY_NOT_ALLOWED` instead of being ignored. Returns whether it raised.
 fn reject_bodyless_write(context: &RequestContext) -> bool {
@@ -3013,7 +3056,7 @@ fn stream_write(context: &mut RequestContext, payload: &[u8]) {
 /// whole body is in hand and goes out buffered with a `Content-Length`
 /// (`finish_response` handles the synchronous vs parked-async split).
 fn stream_or_buffer_end(context: &mut RequestContext, tail: Vec<u8>) {
-    if bail_if_client_gone(context) {
+    if strict_length_violation(context, tail.len() as u64, true) || bail_if_client_gone(context) {
         return;
     }
     mark_response_ended(context);
