@@ -3304,7 +3304,10 @@ impl<'a> FnLowerer<'a> {
                     | "__thaw_intern_native_object" => return Ok(HirType::JsValue),
                     "constructDynamicValue"
                     | crate::compiler_helpers::CONSTRUCT_DERIVED
-                    | crate::compiler_helpers::AOT_CLASS_HANDLE => return Ok(HirType::JsValue),
+                    | crate::compiler_helpers::AOT_CLASS_HANDLE
+                    | crate::compiler_helpers::REGISTER_AOT_CLASS
+                    | crate::compiler_helpers::AOT_BASE_HANDLE => return Ok(HirType::JsValue),
+                    crate::compiler_helpers::AOT_CONSTRUCTED => return Ok(HirType::Bool),
                     "loadNativeAddon" => return Ok(HirType::Bool),
                     "loadNativeAddonEmbedded" => return Ok(HirType::Bool),
                     "embedExecutable" => return Ok(HirType::Str),

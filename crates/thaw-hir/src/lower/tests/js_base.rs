@@ -102,5 +102,26 @@ fn js_base_statics_read_through_the_class_value() {
     ));
     let main = js_base_dump(&program, "main");
     assert!(main.contains("getDynamicProperty") && main.contains("defaultHighWaterMark"), "{main}");
-    assert!(main.contains("__thaw_class_T_"), "{main}");
+    assert!(main.contains("__thaw_aot_class_handle"), "{main}");
+}
+
+#[test]
+fn js_base_this_field_reads_are_guarded_until_super_returns() {
+    let base = js_base_ctor("stream::Transform");
+    let program = lower(&format!(
+        r#"class T extends {base} {{
+            tag: string = 'a';
+            opt: any = 1;
+            get typed(): string {{ return this.tag; }}
+            loose(): any {{ return this.opt; }}
+        }}
+        function main(): void {{ const t = new T(); console.log(t.tag); }}"#
+    ));
+    let typed = js_base_dump(&program, &class_getter_symbol("T", "typed", false));
+    assert!(typed.contains("__thaw_aot_constructed") && typed.contains("ReferenceError"), "{typed}");
+    let loose = js_base_dump(&program, &class_method_symbol("T", "loose"));
+    assert!(loose.contains("__thaw_aot_constructed") && !loose.contains("ReferenceError"), "{loose}");
+    // Reads from outside the class (after construction) stay unguarded.
+    let main = js_base_dump(&program, "main");
+    assert!(!main.contains("__thaw_aot_constructed"), "{main}");
 }

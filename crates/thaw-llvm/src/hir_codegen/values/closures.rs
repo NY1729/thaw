@@ -759,6 +759,36 @@ impl<'ctx> HirCompiler<'ctx> {
         } else {
             fields
         };
+        // An AOT object with a JS base is reached through its base instance: the host knows the pair.
+        if matches!(actual_fields.get(1), Some((name, HirType::JsValue)) if name == "__thaw_base")
+            && matches!(actual_fields.get(2), Some((name, HirType::JsValue)) if name == "__thaw_new_target")
+        {
+            self.js_mark_handles_used();
+            let handle = self.builder
+                .build_call(
+                    self.module.get_function("thaw_json_borrowed_handle_id").unwrap(),
+                    &[json.into()],
+                    "aot_receiver_handle",
+                )
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value().basic().ok_or("native receiver has no handle result")?
+                .into_int_value();
+            let pointer = self.builder
+                .build_call(
+                    self.module.get_function("thaw_tjs_aot_self").unwrap(),
+                    &[handle.into()],
+                    "aot_receiver_pointer",
+                )
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value().basic().ok_or("aot_self returned no value")?
+                .into_int_value();
+            let present = self.builder
+                .build_int_compare(
+                    IntPredicate::NE, pointer, self.context.i64_type().const_zero(), "aot_receiver_present",
+                )
+                .map_err(|error| error.to_string())?;
+            return Ok((pointer, present));
+        }
         let expected = thaw_hir::native_object_layout_token(actual_fields);
         self.query_native_receiver(json, &expected)
     }

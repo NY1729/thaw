@@ -424,6 +424,7 @@ impl<'ctx> HirCompiler<'ctx> {
                         }
                         "__thaw_symbol_to_string" => return Some(HirType::Str),
                         "__thaw_symbol_key" => return Some(HirType::Str),
+                        thaw_hir::compiler_helpers::AOT_CONSTRUCTED => return Some(HirType::Bool),
                         "__thaw_string_length"
                         | "__thaw_string_to_number"
                         | "__thaw_bool_to_number"
@@ -446,6 +447,8 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "constructDynamicValue"
                         | thaw_hir::compiler_helpers::CONSTRUCT_DERIVED
                         | thaw_hir::compiler_helpers::AOT_CLASS_HANDLE
+                        | thaw_hir::compiler_helpers::REGISTER_AOT_CLASS
+                        | thaw_hir::compiler_helpers::AOT_BASE_HANDLE
                         | "callDynamicMethodHandle"
                         | "callDynamicMethodHandleRaw"
                         | thaw_hir::compiler_helpers::CALL_SELECTED_DYNAMIC_METHOD_HANDLE

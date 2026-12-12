@@ -3094,6 +3094,32 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
+        // `T.name` / `T.from` on a class extending a JS-realm class: a read of `C'`.
+        if let MemberProp::Ident(property) = &member.prop {
+            if let Some((receiver, binding)) = self.js_base_class_value_receiver(&member.obj, property.sym.as_ref()) {
+                let mut forwarded = member.clone();
+                *forwarded.obj = receiver;
+                let read = self.lower_member_read(&forwarded)?;
+                return self.wrap_call_argument_bindings(read, &[binding]);
+            }
+        }
+        // `t.x` on a class extending a JS-realm class where the class declares no `x`: read the base instance.
+        if let MemberProp::Ident(property) = &member.prop {
+            if property.sym.as_ref() != NATIVE_BASE_FIELD {
+                if let Some(receiver_type) = self.infer_member_receiver_type(&member.obj) {
+                    let declared = |class: &str| self.signatures.contains_key(&class_method_symbol(class, property.sym.as_ref()));
+                    if has_js_base(&receiver_type)
+                        && !Self::class_receiver_has_own_field(&receiver_type, property.sym.as_ref())
+                        && self.class_instance_accessor_owner(&receiver_type, property.sym.as_ref()).is_none()
+                        && !class_name_from_type(&receiver_type).is_some_and(declared)
+                    {
+                        let mut forwarded = member.clone();
+                        *forwarded.obj = native_base_member((*member.obj).clone());
+                        return self.lower_member_read(&forwarded);
+                    }
+                }
+            }
+        }
         // `stack[i]` on a class extending `Array`: index the wrapped array.
         if matches!(member.prop, MemberProp::Computed(_)) {
             if let Some(receiver_type) = self.infer_member_receiver_type(&member.obj) {
@@ -4220,6 +4246,27 @@ impl<'a> FnLowerer<'a> {
                         ))
                     }
                     HirType::Object(fields) => {
+                        // A property the class (or its AOT ancestors) does not declare lives on the JS base instance.
+                        if has_js_base(&obj_ty)
+                            && prop.sym.as_ref() != NATIVE_BASE_FIELD
+                            && !fields.iter().any(|(name, _)| name == prop.sym.as_ref())
+                            && self.class_instance_accessor_owner(&obj_ty, prop.sym.as_ref()).is_none()
+                            && !fields.iter().any(|(name, _)| name == &format!("__thaw_getter_{}", prop.sym.as_ref()))
+                            && !class_name_from_type(&obj_ty).is_some_and(|class| {
+                                self.signatures.contains_key(&class_method_symbol(class, prop.sym.as_ref()))
+                            })
+                        {
+                            let mut forwarded = member.clone();
+                            *forwarded.obj = native_base_member((*member.obj).clone());
+                            return self.lower_member_read(&forwarded);
+                        }
+                        // `this.field` of a class with a JS base, read while `super()` is still running (the
+                        // base constructor called an override): only `any`/optional fields read `undefined`.
+                        let pre_super_this = (has_js_base(&obj_ty)
+                            && matches!(&obj, HirExpr::Var(name) if *name == self.resolve_binding("this"))
+                            && fields.iter().any(|(name, _)| name == prop.sym.as_ref() && !name.starts_with("__thaw")))
+                            .then(|| obj.clone());
+                        let guarded: Result<HirExpr, String> = 'read: {
                         // An object-literal accessor stores a hidden closure
                         // under `__thaw_getter_<name>`/`__thaw_setter_<name>`;
                         // a read dispatches to the getter (always passing the
@@ -4250,12 +4297,20 @@ impl<'a> FnLowerer<'a> {
                         };
                         if is_dynamic_read(member.span) && !json_payload {
                             // A sink that keeps `undefined`: the field's raw value as `Json`.
-                            return self.optional_read_as_json(read);
+                            break 'read self.optional_read_as_json(read);
                         }
                         if is_observed_member(member.span) && !json_payload {
                             Ok(read)
                         } else {
                             self.lenient_uninit_read(read)
+                        }
+                        };
+                        match pre_super_this {
+                            Some(receiver) => {
+                                let value = guarded?;
+                                self.guard_pre_super_field_read(receiver, fields, prop.sym.as_ref(), value)
+                            }
+                            None => guarded,
                         }
                     }
                     HirType::Union(elements) => {
@@ -5447,6 +5502,10 @@ impl<'a> FnLowerer<'a> {
     /// whose fields cannot all be projected keep the snapshot path.
     pub(super) fn class_instance_supports_live_methods(&self, ty: &HirType) -> bool {
         let HirType::Object(fields) = ty else { return false };
+        // An instance with a JS base crosses as its base instance, whatever its fields are.
+        if has_js_base(ty) {
+            return true;
+        }
         let decorated = fields.first().is_some_and(|(marker, _)| marker_is_decorated(marker));
         let carries_identity = class_name_from_type(ty).is_some() && *ty != date_object_type();
         // A decorated instance's `constructor` must stay the registered class token, which the
@@ -5682,6 +5741,221 @@ impl<'a> FnLowerer<'a> {
         }).collect()
     }
 
+    /// `this.field` while the JS base constructor is still running (`thaw_tjs_aot_constructed` is 0): an
+    /// `any`/optional field reads `undefined`, every other field is a runtime error (never a silent zero).
+    fn guard_pre_super_field_read(
+        &mut self,
+        receiver: HirExpr,
+        fields: &[(Symbol, HirType)],
+        field: &str,
+        value: HirExpr,
+    ) -> Result<HirExpr, String> {
+        let ty = self.infer_expr_type(&value)?;
+        // The layout type may be widened (to `Json`) whatever the source said: ask the declaration.
+        let loose = is_loose_class_field(fields, field);
+        let before = match &ty {
+            HirType::Json if loose => HirExpr::Call(
+                Box::new(HirExpr::Var(crate::compiler_helpers::JSON_UNDEFINED.into())), Vec::new()),
+            HirType::Optional(payload) if loose => HirExpr::OptionalNone(payload.as_ref().clone()),
+            HirType::JsValue if loose => HirExpr::Call(
+                Box::new(HirExpr::Var("getDynamicValue".into())),
+                vec![HirExpr::Lit(HirLit::Str(crate::compiler_helpers::UNDEFINED.into()))],
+            ),
+            _ => HirExpr::ThrowValue(
+                Box::new(HirExpr::Lit(HirLit::Str(format!(
+                    "\u{1}ReferenceError\u{1}Cannot read field `{field}` before super() returned: only `any` or optional fields can be read from an override called by the base constructor"
+                )))),
+                Box::new(HirExpr::TypedClosure(ty.clone(), Box::new(Self::unreachable_value(&ty)?))),
+            ),
+        };
+        Ok(HirExpr::Conditional(
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CONSTRUCTED.into())),
+                vec![receiver],
+            )),
+            Box::new(value),
+            Box::new(before),
+            ty,
+        ))
+    }
+
+    /// `thaw_tjs_register_aot_class` thunk for one instance member of an AOT class with a JS base: a native
+    /// method callback whose first parameter is the receiver (the base instance, recovered to the AOT object
+    /// by the callback adapter through `thaw_tjs_aot_self`).
+    fn aot_member_thunk(
+        &mut self,
+        symbol: &Symbol,
+        instance_type: &HirType,
+    ) -> Result<HirExpr, String> {
+        let signature = self.signatures.get(symbol).cloned()
+            .ok_or_else(|| format!("class member `{symbol}` has no signature"))?;
+        let mut params = vec![HirParam { name: "__thaw_class_owner".into(), ty: instance_type.clone() }];
+        let mut args = vec![HirExpr::Var("__thaw_class_owner".into())];
+        for (index, ty) in signature.params.iter().skip(1).enumerate() {
+            let name = format!("__thaw_aot_thunk_arg_{}_{}", self.next_binding, index);
+            self.scope.insert(name.clone(), ty.clone());
+            args.push(HirExpr::Var(name.clone()));
+            params.push(HirParam { name, ty: ty.clone() });
+        }
+        self.next_binding += 1;
+        let result = if signature.is_async && !matches!(signature.ret, HirType::Promise(_)) {
+            HirType::Promise(Box::new(signature.ret.clone()))
+        } else {
+            signature.ret.clone()
+        };
+        let call = HirExpr::Call(Box::new(HirExpr::Var(symbol.clone())), args);
+        let (body, result) = match &result {
+            HirType::Void | HirType::F64 | HirType::Str | HirType::Bool | HirType::Json
+            | HirType::JsValue | HirType::Promise(_) => (call, result),
+            _ => (self.coerce_to_declared_aliasing(&HirType::Json, call)?, HirType::Json),
+        };
+        Ok(HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_register_native_method_callback_graph".into())),
+            vec![HirExpr::Lambda(Vec::new(), params, result, Box::new(body))],
+        ))
+    }
+
+    /// The function that builds `C'` for an AOT class with a JS base (family 2): methods, getters and setters
+    /// of the class and its AOT ancestors become thunks on `C'.prototype`. Static members are not registered.
+    pub(super) fn lower_aot_class_registration(
+        &mut self,
+        class_name: &str,
+        instance_type: &HirType,
+        symbol: Symbol,
+    ) -> Result<HirFunction, String> {
+        let HirType::Object(fields) = instance_type else {
+            return Err("an AOT class with a JS base has an object layout".into());
+        };
+        let chain = fields.first()
+            .and_then(|(marker, _)| marker.strip_prefix("__thaw_class_identity_\u{1e}"))
+            .ok_or("an AOT class with a JS base has an identity chain")?
+            .to_string();
+        let parent = chain.split('\u{1f}').nth(1).ok_or("class has no parent in its identity chain")?.to_string();
+        let base = if parent.contains("::") {
+            HirExpr::Call(
+                Box::new(HirExpr::Var("getDynamicValue".into())),
+                vec![HirExpr::Lit(HirLit::Str(parent))],
+            )
+        } else {
+            HirExpr::Call(
+                Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CLASS_HANDLE.into())),
+                vec![HirExpr::Lit(HirLit::Str(parent))],
+            )
+        };
+        let mut arguments = vec![
+            base,
+            HirExpr::Lit(HirLit::Str(
+                class_name
+                    .strip_prefix("__thawmod")
+                    .and_then(|rest| rest.split_once('_'))
+                    .filter(|(digits, _)| digits.bytes().all(|byte| byte.is_ascii_digit()))
+                    .map_or(class_name, |(_, original)| original)
+                    .to_string(),
+            )),
+            HirExpr::Lit(HirLit::Str(crate::native_object_layout_token(fields))),
+        ];
+        let mut member = |kind: f64, key: &str, thunk: HirExpr| {
+            arguments.extend([
+                HirExpr::Lit(HirLit::F64(kind)),
+                HirExpr::Lit(HirLit::Str(key.to_string())),
+                thunk,
+            ]);
+        };
+        for (name, method) in self.class_instance_projected_methods(instance_type) {
+            let thunk = self.aot_member_thunk(&method, instance_type)?;
+            member(0.0, &name, thunk);
+        }
+        for (name, getter, setter) in self.class_instance_projected_accessors(instance_type) {
+            for (kind, accessor) in [(1.0, getter), (2.0, setter)] {
+                if let Some(accessor) = accessor {
+                    let thunk = self.aot_member_thunk(&accessor, instance_type)?;
+                    member(kind, &name, thunk);
+                }
+            }
+        }
+        // Plain data fields JS may touch through an `any` alias (`alias.count = 9`): accessor thunks on `C'.prototype`.
+        for (name, field_type) in fields.iter().skip(1) {
+            if name.starts_with("__thaw") || name.starts_with(PRIVATE_SLOT_PREFIX) || is_hidden_accessor_field(name)
+                || !matches!(field_type, HirType::F64 | HirType::Str | HirType::Bool | HirType::Json)
+                || fields.iter().any(|(other, _)| other == &format!("__thaw_getter_{name}") || other == &format!("__thaw_setter_{name}"))
+                || self.class_instance_accessor_owner(instance_type, name).is_some()
+            {
+                continue;
+            }
+            let this = || HirExpr::Var("__thaw_class_owner".into());
+            let owner = HirParam { name: "__thaw_class_owner".into(), ty: instance_type.clone() };
+            let read = HirExpr::PropAccess(Box::new(this()), instance_type.clone(), name.clone());
+            let getter = HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_register_native_method_callback_graph".into())),
+                vec![HirExpr::Lambda(Vec::new(), vec![owner.clone()], field_type.clone(), Box::new(read))],
+            );
+            member(1.0, name, getter);
+            let value = format!("__thaw_aot_field_value_{}", self.next_binding);
+            self.next_binding += 1;
+            self.scope.insert(value.clone(), field_type.clone());
+            let write = HirExpr::Block(vec![
+                HirStmt::Expr(HirExpr::PropAssign(
+                    Box::new(this()), instance_type.clone(), name.clone(), Box::new(HirExpr::Var(value.clone())),
+                )),
+                HirStmt::Return(None),
+            ]);
+            let setter = HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_register_native_method_callback_graph".into())),
+                vec![HirExpr::Lambda(
+                    Vec::new(),
+                    vec![owner, HirParam { name: value, ty: field_type.clone() }],
+                    HirType::Void,
+                    Box::new(write),
+                )],
+            );
+            member(2.0, name, setter);
+        }
+        // Own static methods: plain callbacks (no receiver) installed on `C'` itself; statics of AOT ancestors
+        // reach JS through `D'.__proto__ = C'`.
+        let static_prefix = class_static_method_symbol(class_name, "");
+        let mut statics = self.signatures.keys()
+            .filter_map(|symbol| {
+                let name = symbol.strip_prefix(&static_prefix)?;
+                (!name.is_empty() && !name.contains("__thaw") && !name.contains('\u{1e}'))
+                    .then(|| (name.to_string(), symbol.clone()))
+            })
+            .collect::<Vec<_>>();
+        statics.sort();
+        for (name, method) in statics {
+            let signature = self.signatures[&method].clone();
+            let mut params = Vec::new();
+            let mut args = Vec::new();
+            for (index, ty) in signature.params.iter().enumerate() {
+                let arg = format!("__thaw_aot_static_arg_{}_{}", self.next_binding, index);
+                self.scope.insert(arg.clone(), ty.clone());
+                args.push(HirExpr::Var(arg.clone()));
+                params.push(HirParam { name: arg, ty: ty.clone() });
+            }
+            self.next_binding += 1;
+            let call = HirExpr::Call(Box::new(HirExpr::Var(method)), args);
+            let (body, result) = match &signature.ret {
+                HirType::Void | HirType::F64 | HirType::Str | HirType::Bool | HirType::Json
+                | HirType::JsValue => (call, signature.ret.clone()),
+                _ => (self.coerce_to_declared_aliasing(&HirType::Json, call)?, HirType::Json),
+            };
+            let thunk = HirExpr::Call(
+                Box::new(HirExpr::Var("registerNativeCallbackGraph".into())),
+                vec![HirExpr::Lambda(Vec::new(), params, result, Box::new(body))],
+            );
+            member(3.0, &name, thunk);
+        }
+        Ok(HirFunction {
+            name: symbol,
+            params: Vec::new(),
+            ret: HirType::JsValue,
+            is_async: false,
+            body: vec![HirStmt::Return(Some(HirExpr::Call(
+                Box::new(HirExpr::Var(crate::compiler_helpers::REGISTER_AOT_CLASS.into())),
+                arguments,
+            )))],
+        })
+    }
+
     fn lower_fixed_object_as_dynamic_accessor_object(
         &mut self,
         value: HirExpr,
@@ -5713,6 +5987,14 @@ impl<'a> FnLowerer<'a> {
     ) -> Result<HirExpr, String> {
         let mut source_type = HirType::Object(fields.to_vec());
         crate::fold_unrolled_layouts(&mut source_type);
+        // An AOT object with a JS base crosses into JS as its base instance (a new lease on the one JS
+        // object), never as a native-object wrapper.
+        if has_js_base(&source_type) {
+            return Ok(HirExpr::Call(
+                Box::new(HirExpr::Var(crate::compiler_helpers::AOT_BASE_HANDLE.into())),
+                vec![value],
+            ));
+        }
         // A class receiver is entered through the ordinary callback ABI, so its
         // parameter must not carry the non-arrow `__thaw_this` name.
         let this_name = if class_name_from_type(&source_type).is_some() {
