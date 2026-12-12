@@ -469,8 +469,21 @@ pub fn required_runtime_features(source: &str) -> std::collections::BTreeSet<&'s
         ("sqlite", &["node:sqlite", "__thaw_sqlite_"][..]),
         ("zstd", &["zstd", "Zstd"][..]),
     ].into_iter().filter_map(|(feature, markers)| {
-        markers.iter().any(|marker| source.contains(marker)).then_some(feature)
+        let named = markers.iter().any(|marker| source.contains(marker));
+        // `x.toLocaleString("de-DE")` on a value the compiler cannot type reaches the engine's locale methods, which
+        // without the `intl` build only know en-US: a locale-method call with arguments needs it too
+        (named || (feature == "intl" && locale_method_with_arguments(source))).then_some(feature)
     }).chain(gated_natives(source)).collect()
+}
+
+/// Whether the text calls `toLocaleString`, `toLocaleDateString` or `toLocaleTimeString` with at least one argument.
+fn locale_method_with_arguments(source: &str) -> bool {
+    ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"].iter().any(|method| {
+        source.match_indices(method).any(|(at, _)| {
+            let rest = source[at + method.len()..].trim_start();
+            rest.strip_prefix('(').is_some_and(|inner| !inner.trim_start().starts_with(')'))
+        })
+    })
 }
 
 /// Whether `word` occurs in `source` as a whole identifier-like word (`net` in `require("net")`, not in `magnet`).

@@ -1,0 +1,5 @@
+{
+  "name": "an engine-routed number toLocaleString with a locale uses the Intl-backed engine",
+  "expect": "matched",
+  "source": "function main(): void {\n  console.log([1234.5, 2].map((v: any) => v.toLocaleString(\"de-DE\", { minimumFractionDigits: 1 })).join(\"|\"));\n  console.log([0.5].map((v: any) => v.toLocaleString(\"en-US\", { style: \"percent\" })).join(\"|\"));\n  console.log([1234.5].map((v: any) => v.toLocaleString(\"en-US\", { style: \"currency\", currency: \"USD\" })).join(\"|\"));\n}\n"
+}
