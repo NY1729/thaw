@@ -1012,7 +1012,27 @@ fn global_fetch_resolves_headers_before_delayed_body_chunks() {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n")
             .unwrap();
         stream.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(250));
+        // The body is held until the client sends `/release`, which its script only does once
+        // `fetch()` has resolved: headers resolving before the first body chunk is gated, not timed.
+        // Bounded wait: if headers never resolve, the script reports it and this thread gives up.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut release = loop {
+            match listener.accept() {
+                Ok((release, _)) => break release,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(_) => return,
+            }
+        };
+        listener.set_nonblocking(false).unwrap();
+        release.set_nonblocking(false).unwrap();
+        read_request(&mut release);
+        release
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        drop(release);
         stream.write_all(b"one").unwrap();
         stream.flush().unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -1031,7 +1051,7 @@ fn global_fetch_resolves_headers_before_delayed_body_chunks() {
     let dir = temp_registry("global_fetch_streaming");
     fs::write(
             dir.join("index.js"),
-            "module.exports = async function (port) { var base = 'http://127.0.0.1:' + port, started = Date.now(), response = await fetch(base + '/slow'), headersElapsed = Date.now() - started, reader = response.body.getReader(), first = await reader.read(), firstElapsed = Date.now() - started, second = await reader.read(), done = await reader.read(); var controller = new AbortController(), abortedResponse = await fetch(base + '/abort', { signal: controller.signal }), abortedReader = abortedResponse.body.getReader(), pending = abortedReader.read(), bodyReason; controller.abort('body-stop'); try { await pending; } catch (error) { bodyReason = error; } return [headersElapsed < 200, firstElapsed >= 200, new TextDecoder().decode(first.value), new TextDecoder().decode(second.value), done.done, response.bodyUsed, bodyReason]; };",
+            "module.exports = async function (port) { var base = 'http://127.0.0.1:' + port, timer, limit = new Promise(function (resolve) { timer = setTimeout(resolve, 10000, 'timeout'); }), response = await Promise.race([fetch(base + '/slow'), limit]); if (response === 'timeout') return ['headers-did-not-resolve-before-body']; var released = await Promise.race([fetch(base + '/release'), limit]); clearTimeout(timer); if (released === 'timeout') return ['release-did-not-resolve']; var reader = response.body.getReader(), first = await reader.read(), second = await reader.read(), done = await reader.read(); var controller = new AbortController(), abortedResponse = await fetch(base + '/abort', { signal: controller.signal }), abortedReader = abortedResponse.body.getReader(), pending = abortedReader.read(), bodyReason; controller.abort('body-stop'); try { await pending; } catch (error) { bodyReason = error; } return [response.status === 200, released.status === 200, new TextDecoder().decode(first.value), new TextDecoder().decode(second.value), done.done, response.bodyUsed, bodyReason]; };",
         )
         .unwrap();
     let empty_node_modules = temp_registry("global_fetch_streaming_node_modules");
