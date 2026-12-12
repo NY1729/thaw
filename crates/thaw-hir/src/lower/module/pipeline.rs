@@ -382,6 +382,7 @@ fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
     let merged = enum_keys_as_literals(&merged);
     let merged = promote_prototype_mutated_functions(&merged);
     let normalized = normalize_top_level_destructuring(&merged)?;
+    let normalized = force_capture_of_escaping_local_classes(&normalized);
     let normalized = specialize_class_mixins(&normalized)?;
     let normalized = lift_local_classes(&normalized);
     let normalized = lift_capturing_classes(&normalized);
