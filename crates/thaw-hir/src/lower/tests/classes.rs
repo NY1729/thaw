@@ -3048,6 +3048,22 @@ fn lays_out_parameter_properties_before_field_initializers() {
 }
 
 #[test]
+fn instanceof_accepts_a_class_value_held_in_a_loop_or_destructured_binding() {
+    for (label, body) in [
+        ("loop", "for (const c of arr) { console.log(b instanceof c); }"),
+        ("destructured", "const [k0, k1] = arr; console.log(b instanceof k0, a instanceof k1);"),
+        ("indexed", "const k = arr[1]; console.log(b instanceof k);"),
+    ] {
+        let source = format!(
+            "class A {{ x = 1; }} class B extends A {{ y = 2; }}
+             function main(): void {{ const arr: any[] = [A, B]; const a = new A(), b = new B(); {body} }}"
+        );
+        let module = thaw_parser::parse_typescript(&source).unwrap();
+        lower_module(&module).unwrap_or_else(|error| panic!("{label}: {error}"));
+    }
+}
+
+#[test]
 fn constructor_property_reads_lower_for_instances_and_builtin_values() {
     for access in [
         "new B().constructor === B",
