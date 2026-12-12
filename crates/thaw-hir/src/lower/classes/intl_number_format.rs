@@ -304,18 +304,17 @@ fn resolved_options_source(locale: &str, pairs: &[(String, OptionValue)]) -> Opt
         "percent" => (0, 0),
         _ => (0, 3),
     };
-    let rounding_priority;
-    if significant {
+    let rounding_priority = if significant {
         let min = min_significant.unwrap_or(1);
         let max = max_significant.unwrap_or(21);
         if min > max {
             return None;
         }
         out += &format!(", \"minimumSignificantDigits\": {min}, \"maximumSignificantDigits\": {max}");
-        rounding_priority = "auto";
+        "auto"
     } else if notation == "compact" {
         out += ", \"minimumFractionDigits\": 0, \"maximumFractionDigits\": 0, \"minimumSignificantDigits\": 1, \"maximumSignificantDigits\": 2";
-        rounding_priority = "morePrecision";
+        "morePrecision"
     } else {
         let (min, max) = match (min_fraction, max_fraction) {
             (None, None) => (default_min, default_max),
@@ -325,8 +324,8 @@ fn resolved_options_source(locale: &str, pairs: &[(String, OptionValue)]) -> Opt
             _ => return None,
         };
         out += &format!(", \"minimumFractionDigits\": {min}, \"maximumFractionDigits\": {max}");
-        rounding_priority = "auto";
-    }
+        "auto"
+    };
     let grouping = match pairs.iter().rev().find(|(key, _)| key == "useGrouping").map(|(_, value)| value) {
         None => if notation == "compact" { "\"min2\"" } else { "\"auto\"" }.to_string(),
         Some(OptionValue::Flag(false)) => "false".to_string(),
