@@ -1,0 +1,5 @@
+{
+  "name": "instanceof with a class value held in a variable, array, loop or destructured binding",
+  "expect": "matched",
+  "source": "class A { x = 1; }\nclass B extends A { y = 2; }\nfunction main(): void {\n  const arr: any[] = [A, B];\n  const a = new A(), b = new B();\n  const k = arr[1];\n  console.log(b instanceof k, a instanceof k, b instanceof arr[0]);\n  const [k0, k1] = arr;\n  console.log(b instanceof k0, a instanceof k1);\n  for (const c of arr) console.log(b instanceof c, a instanceof c);\n  const pick: any = Math.random() > 5 ? A : B;\n  console.log(a instanceof pick, b instanceof pick);\n}\n"
+}
