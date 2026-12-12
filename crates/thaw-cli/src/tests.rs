@@ -2433,6 +2433,7 @@ include!("tests/net_argument_validation.rs");
 include!("tests/native_closure_json_arguments.rs");
 include!("tests/http_strict_content_length.rs");
 include!("tests/http_any_response_fields.rs");
+include!("tests/extends_js_realm_class.rs");
 include!("tests/http_server_response_errors.rs");
 include!("tests/stream_argument_validation.rs");
 include!("tests/shim_pruning.rs");

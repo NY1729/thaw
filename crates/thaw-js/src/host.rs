@@ -14,6 +14,8 @@ use std::rc::{Rc, Weak};
 use crate::scan::{parse_bundle, BundleParts};
 use crate::{array_index, Ctl, Interp, Kind, Obj, Slot, Value, R};
 
+pub(crate) mod aot_derived;
+
 /// Plain data crossing the compiled-code / thaw-js boundary.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Native {
@@ -3272,7 +3274,7 @@ pub(crate) fn slot(id: u64) -> Option<(usize, Value)> {
     }
     let low = ((id & 0xffff_ffff) as usize).wrapping_sub(1);
     let stale = handle_index(id as i64) == usize::MAX;
-    HANDLES.with(|h| {
+    let found = HANDLES.with(|h| {
         h.borrow()
             .get(low)
             .filter(|e| e.0 != UNLOADED_OWNER)
@@ -3284,7 +3286,11 @@ pub(crate) fn slot(id: u64) -> Option<(usize, Value)> {
                     e.clone()
                 }
             })
-    })
+    });
+    if let Some((_, Value::Object(o))) = &found {
+        aot_derived::touch(o);
+    }
+    found
 }
 
 /// Owner of the handles of an unloaded package: no package has this index, so `slot` names none of them.
@@ -5000,6 +5006,7 @@ fn extras_reset_hook(tracing: bool) {
 /// reclaimed (their address may be reused by a new object, and an unpinned entry, see `extras_unpin`, would hand out
 /// the old wrapper for it).
 fn drain_dropped_extras() {
+    aot_derived::drain_releases();
     let dropped = EXTRAS_DROPPED.with(|q| std::mem::take(&mut *q.borrow_mut()));
     drop(dropped);
     let gone = EXTRAS_RECLAIMED.with(|q| std::mem::take(&mut *q.borrow_mut()));
@@ -5038,6 +5045,7 @@ fn drain_dropped_extras() {
 /// back at the instance's alias) would keep itself alive for good. Addresses only: no `Rc` clone is made.
 pub(crate) fn extras_ephemerons() -> Vec<(usize, Vec<usize>, usize)> {
     let mut out = Vec::new();
+    aot_derived::pair_ephemerons(&mut out);
     let _ = NATIVE_EXTRAS.try_with(|extras| {
         let Ok(extras) = extras.try_borrow() else {
             return;
@@ -5162,7 +5170,7 @@ fn install_extras_pin(it: &mut Interp) {
             return Ok(Value::Undefined);
         };
         let owner = owner_of(pointer);
-        if let Some(owner) = owner {
+        if let Some(owner) = owner.filter(|_| !aot_derived::is_pair(pointer)) {
             thaw_arena::register_metadata_reset_hook(extras_reset_hook);
             drain_dropped_extras();
             NATIVE_EXTRAS.with(|e| e.borrow_mut().insert(pointer, (owner, record)));
@@ -5369,6 +5377,10 @@ pub extern "C" fn thaw_tjs_intern_native_object(
 /// Moves the extras recorded for the native object at `pointer` onto its new canonical wrapper `candidate`.
 fn adopt_native_extras(pointer: usize, candidate: &Value) {
     drain_dropped_extras();
+    // an AOT object with a JS base keeps its extras on the base instance
+    if aot_derived::is_pair(pointer) {
+        return;
+    }
     let existing = NATIVE_EXTRAS.with(|e| e.borrow().get(&pointer).cloned());
     if existing.is_none() && !EVAL_LINK.with(|f| f.get()) {
         return;
@@ -8890,6 +8902,7 @@ struct HostTls {
     native_objects: HashMap<(usize, String), NativeWrapper>,
     native_owners: HashMap<usize, Vec<(usize, String)>>,
     native_extras: HashMap<usize, (usize, Value)>,
+    aot_pairs: aot_derived::Parked,
     last_frame: Option<(String, String)>,
     watches: Vec<Watch>,
     heap: crate::heap_limit::State,
@@ -8933,6 +8946,7 @@ pub(crate) fn park_host_tls(key: usize) {
         native_objects: NATIVE_OBJECTS.with(|c| std::mem::take(&mut *c.borrow_mut())),
         native_owners: NATIVE_OWNERS.with(|c| std::mem::take(&mut *c.borrow_mut())),
         native_extras: NATIVE_EXTRAS.with(|c| std::mem::take(&mut *c.borrow_mut())),
+        aot_pairs: aot_derived::take(),
         last_frame: LAST_FRAME.with(|c| std::mem::take(&mut *c.borrow_mut())),
         watches: WATCHES.with(|c| std::mem::take(&mut *c.borrow_mut())),
         heap: crate::heap_limit::take(),
@@ -8979,6 +8993,7 @@ pub(crate) fn adopt_host_tls(key: usize) {
         native_objects,
         native_owners,
         native_extras,
+        aot_pairs,
         last_frame,
         watches,
         heap,
@@ -9016,6 +9031,7 @@ pub(crate) fn adopt_host_tls(key: usize) {
     drop(NATIVE_OBJECTS.with(|c| c.replace(native_objects)));
     drop(NATIVE_OWNERS.with(|c| c.replace(native_owners)));
     drop(NATIVE_EXTRAS.with(|c| c.replace(native_extras)));
+    aot_derived::restore(aot_pairs);
     drop(LAST_FRAME.with(|c| c.replace(last_frame)));
     drop(WATCHES.with(|c| c.replace(watches)));
 }

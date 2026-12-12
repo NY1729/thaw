@@ -10062,6 +10062,8 @@ fn declare_hoisted(names: &[Rc<str>], scope: &Rc<Scope>) {
 }
 
 #[cfg(test)]
+mod aot_derived_tests;
+#[cfg(test)]
 mod arguments_mapped_tests;
 #[cfg(test)]
 mod array_exotic_tests;
