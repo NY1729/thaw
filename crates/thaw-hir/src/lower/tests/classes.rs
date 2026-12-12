@@ -3228,3 +3228,13 @@ fn exported_class_mixins_with_extra_parameters_specialise_where_they_are_called(
         assert!(names.iter().any(|name| name.contains(local) && name.contains("__thaw_lifted")), "{local} in {names:?}");
     }
 }
+
+#[test]
+fn a_number_to_locale_string_on_an_any_receiver_formats_natively() {
+    let module = thaw_parser::parse_typescript(
+        "function main(): void { const g: any = 1234.5; console.log(g.toLocaleString(\"de-DE\", { style: \"percent\" })); }",
+    )
+    .unwrap();
+    let program = format!("{:?}", lower_module(&module).unwrap());
+    assert!(program.contains("__thaw_intl_number"), "{program}");
+}

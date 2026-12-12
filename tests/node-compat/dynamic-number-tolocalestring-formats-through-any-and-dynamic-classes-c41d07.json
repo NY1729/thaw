@@ -1,0 +1,5 @@
+{
+  "name": "a number's toLocaleString through an any receiver or a dynamic class formats like Node",
+  "expect": "matched",
+  "source": "class K {\n  r(): any { return { a: 1 }; }\n  f(x: number): string { return x.toLocaleString(\"en-US\", { style: \"percent\" }); }\n  g(x: number): string { return x.toLocaleString(\"de-DE\", { style: \"currency\", currency: \"EUR\" }); }\n}\nfunction main(): void {\n  const g: any = 1234.5;\n  console.log(g.toLocaleString(\"de-DE\"), g.toLocaleString(\"en-US\", { style: \"percent\" }), g.toLocaleString(\"de-DE\", { style: \"currency\", currency: \"EUR\" }));\n  console.log(g.toLocaleString(\"en-US\", { maximumFractionDigits: 0 }));\n  const s: any = \"text\"; const n: any = null;\n  console.log(s.toLocaleString(\"de-DE\"), \"x\");\n  const k = new K();\n  console.log(k.f(0.5), k.g(1234.5), k.r().a);\n  const mixed: any[] = [1234.567, \"x\", 0.25];\n  console.log(mixed.map((v) => v.toLocaleString(\"fr-FR\")).join(\" | \"));\n}\n"
+}

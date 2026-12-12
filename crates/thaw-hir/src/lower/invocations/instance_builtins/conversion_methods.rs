@@ -453,6 +453,40 @@ impl<'a> FnLowerer<'a> {
                             );
                         }
                     }
+                    // A dynamic (`any`/Json) receiver: a number formats through the same native path as a
+                    // statically typed one, anything else keeps its plain string form.
+                    if receiver_type == HirType::Json && property.sym == *"toLocaleString" {
+                        use swc_common::DUMMY_SP;
+                        use swc_ecma_ast::*;
+                        let name = format!("__thaw_locale_dynamic_{}", self.next_binding);
+                        self.next_binding += 1;
+                        self.scope.insert(name.clone(), receiver_type.clone());
+                        let is_number = self.lower_expr(&Expr::Bin(BinExpr {
+                            span: DUMMY_SP,
+                            op: BinaryOp::EqEqEq,
+                            left: Box::new(Expr::Unary(UnaryExpr {
+                                span: DUMMY_SP,
+                                op: UnaryOp::TypeOf,
+                                arg: Box::new(Expr::Ident(Ident::new_no_ctxt(name.clone().into(), DUMMY_SP))),
+                            })),
+                            right: Box::new(Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: "number".into(), raw: None }))),
+                        }))?;
+                        let number = self.coerce_primitive_to_number(HirExpr::Var(name.clone()))?;
+                        // options the number formatter does not take (a Date's component options, say) keep
+                        // the plain string form this receiver always had
+                        if let Ok((locales, options)) =
+                            self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, ".toLocaleString()")
+                        {
+                            let formatted = HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_intl_number".to_string())),
+                                vec![number, locales, options],
+                            );
+                            let plain = self.coerce_primitive_to_string(HirExpr::Var(name.clone()))?;
+                            let conditional =
+                                HirExpr::Conditional(Box::new(is_number), Box::new(formatted), Box::new(plain), HirType::Str);
+                            return self.wrap_call_argument_bindings(conditional, &[(name, receiver_type.clone(), receiver)]);
+                        }
+                    }
                     // String/Number/Boolean/Array: approximate locale
                     // formatting with the locale-independent string form (no
                     // thousands separators or locale digits).
