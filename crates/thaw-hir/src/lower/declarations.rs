@@ -581,7 +581,14 @@ fn lower_class_constructor(
         is_async: false,
         body: initializer_body,
     };
-    let functions = vec![constructor, initializer];
+    let mut functions = vec![constructor, initializer];
+    if has_js_base(&instance_type) {
+        functions.push(lowerer.lower_aot_class_registration(
+            &class_name,
+            &instance_type,
+            crate::compiler_helpers::aot_class_registration_symbol(&class_name),
+        )?);
+    }
     Ok(functions)
 }
 

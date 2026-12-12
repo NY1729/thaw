@@ -231,12 +231,11 @@ impl<'ctx> HirCompiler<'ctx> {
             }
             "constructDynamicValue" => self.compile_construct_dynamic_value(args),
             // Family 2 (AOT class extending a JS-realm class): IR shape in thaw-hir `module/js_base.rs`.
-            thaw_hir::compiler_helpers::CONSTRUCT_DERIVED => Err(
-                "internal error: `__thaw_construct_derived` (AOT class extending a JavaScript class) is not implemented yet (W4)".into(),
-            ),
-            thaw_hir::compiler_helpers::AOT_CLASS_HANDLE => Err(
-                "internal error: `__thaw_aot_class_handle` (AOT class thunk registration) is not implemented yet (W4)".into(),
-            ),
+            thaw_hir::compiler_helpers::CONSTRUCT_DERIVED => self.compile_construct_derived(args),
+            thaw_hir::compiler_helpers::AOT_CLASS_HANDLE => self.compile_aot_class_handle(args),
+            thaw_hir::compiler_helpers::REGISTER_AOT_CLASS => self.compile_register_aot_class(args),
+            thaw_hir::compiler_helpers::AOT_BASE_HANDLE => self.compile_aot_base_handle(args),
+            thaw_hir::compiler_helpers::AOT_CONSTRUCTED => self.compile_aot_constructed(args),
             "loadNativeAddon" => self.compile_load_native_addon(args),
             "loadNativeAddonEmbedded" => self.compile_load_embedded_native_addon(args),
             "embedExecutable" => self.compile_embed_executable(args),

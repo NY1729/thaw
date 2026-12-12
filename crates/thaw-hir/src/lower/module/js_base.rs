@@ -43,7 +43,7 @@
 // constructor handle (`getDynamicValue("P")` property read).
 //
 // New intrinsics (thaw-llvm, `invocations/dynamic_calls.rs`, currently "not implemented yet (W4)"):
-//     __thaw_construct_derived(JsValue, Json, JsValue) -> JsValue
+//     __thaw_construct_derived(JsValue, Json, JsValue, this) -> JsValue
 //     __thaw_aot_class_handle(Str) -> JsValue
 
 /// Hidden field holding `new.target` (the most derived AOT class's JS-visible function).
@@ -108,7 +108,7 @@ impl FnLowerer<'_> {
         );
         let value = HirExpr::Call(
             Box::new(HirExpr::Var(crate::compiler_helpers::CONSTRUCT_DERIVED.into())),
-            vec![base_constructor, json_args, new_target],
+            vec![base_constructor, json_args, new_target, HirExpr::Var(this_name.clone())],
         );
         Ok(HirExpr::PropAssign(
             Box::new(HirExpr::Var(this_name)),
@@ -126,5 +126,54 @@ impl FnLowerer<'_> {
     ) -> Result<HirExpr, String> {
         let json_args = self.dynamic_construct_json_args(args)?;
         self.js_base_construct_statement(key, json_args)
+    }
+
+    /// `super.m(a)` where `m` is a member of the JS-realm base: `P.prototype.m.call(this.__thaw_base, a)`,
+    /// so an override on `C'.prototype` is skipped. `None` when the receiver has no JS base.
+    fn lower_js_base_super_method_call(
+        &mut self,
+        member: &swc_ecma_ast::SuperPropExpr,
+        method: &str,
+        call: &swc_ecma_ast::CallExpr,
+    ) -> Result<Option<HirExpr>, String> {
+        let this_name = self.resolve_binding("this");
+        let Some(key) = self.scope.get(&this_name).and_then(js_base_key) else { return Ok(None) };
+        let span = member.span;
+        let proto = format!("__thaw_super_base_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(proto.clone(), HirType::JsValue);
+        self.bindings.entry(proto.clone()).or_default().push(proto.clone());
+        let property = |object: Expr, name: &str| {
+            Expr::Member(MemberExpr {
+                span,
+                obj: Box::new(object),
+                prop: MemberProp::Ident(swc_ecma_ast::IdentName::new(name.into(), span)),
+            })
+        };
+        let method_function = property(
+            property(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(proto.as_str().into(), span)), "prototype"),
+            method,
+        );
+        let mut arguments = vec![swc_ecma_ast::ExprOrSpread {
+            spread: None,
+            expr: Box::new(native_base_member(Expr::This(swc_ecma_ast::ThisExpr { span }))),
+        }];
+        arguments.extend(call.args.iter().cloned());
+        let forwarded = Expr::Call(swc_ecma_ast::CallExpr {
+            span: call.span,
+            ctxt: call.ctxt,
+            callee: swc_ecma_ast::Callee::Expr(Box::new(property(method_function, "call"))),
+            args: arguments,
+            type_args: None,
+        });
+        let result = self.lower_expr(&forwarded)?;
+        let base_constructor = HirExpr::Call(
+            Box::new(HirExpr::Var("getDynamicValue".into())),
+            vec![HirExpr::Lit(HirLit::Str(key))],
+        );
+        Ok(Some(self.wrap_call_argument_bindings(
+            result,
+            &[(proto, HirType::JsValue, base_constructor)],
+        )?))
     }
 }

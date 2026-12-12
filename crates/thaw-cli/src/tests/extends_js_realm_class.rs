@@ -289,3 +289,23 @@ alias.mine = 9;
 console.log(t.mine);
 "##, "1 1 true true\nwhy 5 true\n9\n");
 }
+
+// Decided divergence (KNOWN_NODE_DIVERGENCES.md): Node reads `undefined` for every field in an override
+// called by the base constructor; a typed AOT field is a clear runtime error instead.
+#[test]
+fn extends_transform_typed_field_read_before_super_is_an_error() {
+    extends_js_realm_check("typed_pre_super", r##"import { Transform } from 'node:stream';
+class Mine extends Transform {
+  tag: string = 'tag-set';
+  get _construct(): any {
+    return this.tag === 'x' ? undefined : undefined;
+  }
+}
+try {
+  new Mine();
+  console.log('no error');
+} catch (e: any) {
+  console.log(e.name, e.message);
+}
+"##, "ReferenceError Cannot read field `tag` before super() returned: only `any` or optional fields can be read from an override called by the base constructor\n");
+}

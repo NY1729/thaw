@@ -2501,6 +2501,11 @@ impl<'a> FnLowerer<'a> {
                         return self.lower_native_base_forward(&forwarded, &method_name, &this);
                     }
                 }
+                if !self.class_static_context && !self.signatures.contains_key(&symbol) {
+                    if let Some(forwarded) = self.lower_js_base_super_method_call(member, &method_name, call)? {
+                        return Ok(forwarded);
+                    }
+                }
                 let signature = self.signatures.get(&symbol).cloned().ok_or_else(|| {
                     format!("base class `{base_name}` has no method `{method_name}`")
                 })?;

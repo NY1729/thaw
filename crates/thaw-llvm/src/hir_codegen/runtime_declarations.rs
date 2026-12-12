@@ -3673,6 +3673,44 @@ impl<'ctx> HirCompiler<'ctx> {
             // wrappers and so no extras to ask for.
             Some(Linkage::ExternalWeak),
         );
+        // Family 2 (AOT class extending a JS-realm class); called only from programs that use the feature.
+        {
+            let i64_type = self.context.i64_type();
+            self.module.add_function(
+                "thaw_tjs_register_aot_class",
+                handle_result_type.fn_type(
+                    &[
+                        i64_type.into(), i8_ptr.into(), i8_ptr.into(), i64_type.into(),
+                        i8_ptr.into(), i8_ptr.into(), i8_ptr.into(),
+                    ],
+                    false,
+                ),
+                Some(Linkage::External),
+            );
+            self.module.add_function(
+                "thaw_tjs_construct_derived",
+                handle_result_type.fn_type(
+                    &[i64_type.into(), i8_ptr.into(), i64_type.into(), i8_ptr.into()],
+                    false,
+                ),
+                Some(Linkage::External),
+            );
+            self.module.add_function(
+                "thaw_tjs_aot_constructed",
+                self.context.i8_type().fn_type(&[i8_ptr.into()], false),
+                Some(Linkage::External),
+            );
+            self.module.add_function(
+                "thaw_tjs_aot_base_handle",
+                i64_type.fn_type(&[i8_ptr.into()], false),
+                Some(Linkage::External),
+            );
+            self.module.add_function(
+                "thaw_tjs_aot_self",
+                i64_type.fn_type(&[i64_type.into()], false),
+                Some(Linkage::External),
+            );
+        }
         self.module.add_function(
             "thaw_tjs_native_object_pointer",
             handle_result_type.fn_type(&[self.context.i64_type().into(), i8_ptr.into()], false),
