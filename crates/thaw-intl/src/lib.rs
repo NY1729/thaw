@@ -157,6 +157,11 @@ fn integer_option(options: &Options, key: &str) -> Option<i16> {
 }
 
 fn format_number(value: f64, locale: &str, options: &Options) -> String {
+    format_number_in(value, None, locale, options)
+}
+
+/// `format_number`, with the decimal digits given exactly (a BigInt) instead of read from the f64.
+fn format_number_in(value: f64, exact: Option<&str>, locale: &str, options: &Options) -> String {
     if !value.is_finite() {
         // The symbol takes the place of the digits of a formatted stand-in, so the style, the currency, the
         // sign display and the locale's patterns apply to it as they do in ECMA-402. NaN carries no sign
@@ -219,7 +224,10 @@ fn format_number(value: f64, locale: &str, options: &Options) -> String {
     if options.get("notation").map(String::as_str) == Some("compact") {
         // Decimal style only (the caller keeps other styles and digit options on the engine): the compact
         // pattern chooses the mantissa's precision, so the value goes in unrounded.
-        let mut decimal: fixed_decimal::Decimal = format!("{value}").parse().unwrap_or_default();
+        let mut decimal: fixed_decimal::Decimal = exact
+            .map_or_else(|| format!("{value}"), str::to_string)
+            .parse()
+            .unwrap_or_default();
         decimal.apply_sign_display(match options.get("signDisplay").map(String::as_str) {
             Some("never") => fixed_decimal::SignDisplay::Never,
             Some("always") => fixed_decimal::SignDisplay::Always,
@@ -234,7 +242,10 @@ fn format_number(value: f64, locale: &str, options: &Options) -> String {
     let currency = options
         .get("currency")
         .map(|code| code.to_ascii_uppercase());
-    let mut decimal: fixed_decimal::Decimal = format!("{value}").parse().unwrap_or_default();
+    let mut decimal: fixed_decimal::Decimal = exact
+        .map_or_else(|| format!("{value}"), str::to_string)
+        .parse()
+        .unwrap_or_default();
     if style == "percent" {
         decimal.multiply_pow10(2);
     }
@@ -350,6 +361,26 @@ pub unsafe extern "C" fn thaw_intl_number(
     let locale = resolve_locale(&unsafe { text(locales) });
     let options = parse_options(&unsafe { text(opts) });
     to_native(&format_number(value, &locale, &options))
+}
+
+/// `bigint.toLocaleString(locales, options)`: the BigInt's decimal digits formatted exactly.
+///
+/// # Safety
+/// `digits`, `locales` and `opts` must be null or NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_intl_number_text(
+    digits: *const c_char,
+    locales: *const c_char,
+    opts: *const c_char,
+) -> *const c_char {
+    let locale = resolve_locale(&unsafe { text(locales) });
+    let options = parse_options(&unsafe { text(opts) });
+    to_native(&format_number_in(
+        0.0,
+        Some(&unsafe { text(digits) }),
+        &locale,
+        &options,
+    ))
 }
 
 /// `Intl.NumberFormat.prototype.formatToParts` for the styles `format_number` covers: the formatted text split
@@ -807,8 +838,9 @@ pub fn js_native(name: &str, a: &[String]) -> Option<String> {
 
 /// Referenced by embedders that re-export this crate's `thaw_intl_*` C symbols from their own staticlib,
 /// so the linker keeps them.
-pub fn keep_c_exports() -> [usize; 4] {
+pub fn keep_c_exports() -> [usize; 5] {
     [
+        thaw_intl_number_text as *const () as usize,
         thaw_intl_number_parts as *const () as usize,
         thaw_intl_compare as *const () as usize,
         thaw_intl_number as *const () as usize,
