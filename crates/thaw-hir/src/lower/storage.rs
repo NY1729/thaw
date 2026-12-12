@@ -2530,18 +2530,8 @@ fn storage_return_type(span: Span, source: HirType) -> HirType {
 impl FnLowerer<'_> {
     fn lower_dynamic_storage_constructor(&mut self, new: &swc_ecma_ast::NewExpr) -> Result<HirExpr, String> {
         let Expr::Ident(name) = new.callee.as_ref() else { unreachable!() };
-        let mut arguments = Vec::new();
-        for argument in new.args.iter().flatten() {
-            let value = self.lower_expr(&argument.expr)?;
-            if argument.spread.is_some() {
-                let value = self.coerce_to_declared_aliasing(&HirType::Json, value)?;
-                arguments.push(HirExpr::JsonAsNative(Box::new(value), HirType::Array(Box::new(HirType::Json))));
-            } else {
-                let value = self.coerce_to_declared_aliasing(&HirType::Json, value)?;
-                arguments.push(HirExpr::TypedClosure(HirType::Array(Box::new(HirType::Json)), Box::new(HirExpr::ArrayLit(vec![value]))));
-            }
-        }
-        let arguments = self.wrap_native_value_as_json(HirExpr::ArrayConcat(arguments, HirType::Json), HirType::Array(Box::new(HirType::Json)))?;
+        let source_args: Vec<_> = new.args.iter().flatten().cloned().collect();
+        let arguments = self.dynamic_construct_json_args(&source_args)?;
         let value = HirExpr::Call(Box::new(HirExpr::Var("constructDynamicValue".into())), vec![
             HirExpr::Call(Box::new(HirExpr::Var("getDynamicValue".into())), vec![HirExpr::Lit(HirLit::Str(name.sym.to_string()))]), arguments,
         ]);

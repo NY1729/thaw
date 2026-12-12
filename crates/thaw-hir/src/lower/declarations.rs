@@ -473,6 +473,16 @@ fn lower_class_constructor(
                     }
                 }
                 initializer_body.append(&mut own_initializers);
+            } else if imported_class_key(&base_name).is_some() && !signatures.contains_key(&base_initializer) {
+                // `class T extends Transform {}`: forward the rest arguments to the JS base.
+                let key = imported_class_key(&base_name).expect("checked above");
+                let rest = params.first().ok_or("implicit JS-base constructor is missing its rest parameter")?;
+                let json = lowerer.wrap_native_value_as_json(
+                    HirExpr::Var(rest.name.clone()),
+                    HirType::Array(Box::new(HirType::Json)),
+                )?;
+                initializer_body.push(HirStmt::Expr(lowerer.js_base_construct_statement(&key, json)?));
+                initializer_body.append(&mut own_initializers);
             } else if is_error_family_name(&base_name) {
                 let message = params
                     .first()
@@ -536,22 +546,33 @@ fn lower_class_constructor(
     let class_site = constructor.map_or(declaration.class.span, |constructor| constructor.span);
     record_fn_loc(&constructor_symbol, class_site);
     record_fn_loc(&initializer_symbol, class_site);
+    let mut constructor_body = vec![HirStmt::Let(
+        this_name.clone(),
+        instance_type.clone(),
+        HirExpr::ClassAlloc(instance_type.clone()),
+    )];
+    if has_js_base(&instance_type) {
+        // `new.target` of the whole chain is this (most derived) class; see `module/js_base.rs`.
+        constructor_body.push(HirStmt::Expr(HirExpr::PropAssign(
+            Box::new(HirExpr::Var(this_name.clone())),
+            instance_type.clone(),
+            NEW_TARGET_FIELD.to_string(),
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CLASS_HANDLE.into())),
+                vec![HirExpr::Lit(HirLit::Str(class_name.clone()))],
+            )),
+        )));
+    }
+    constructor_body.push(HirStmt::Return(Some(HirExpr::Call(
+        Box::new(HirExpr::Var(initializer_symbol.clone())),
+        initialize_args,
+    ))));
     let constructor = HirFunction {
         name: constructor_symbol.clone(),
         params: abi_params.clone(),
         ret: instance_type.clone(),
         is_async: false,
-        body: vec![
-            HirStmt::Let(
-                this_name.clone(),
-                instance_type.clone(),
-                HirExpr::ClassAlloc(instance_type.clone()),
-            ),
-            HirStmt::Return(Some(HirExpr::Call(
-                Box::new(HirExpr::Var(initializer_symbol.clone())),
-                initialize_args,
-            ))),
-        ],
+        body: constructor_body,
     };
     let initializer = HirFunction {
         name: initializer_symbol.clone(),

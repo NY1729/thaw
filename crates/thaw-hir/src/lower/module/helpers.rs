@@ -127,7 +127,8 @@ fn ecmascript_field_order<T>(fields: &[(Symbol, T)]) -> Vec<usize> {
         .filter_map(|(index, (name, _))| {
             (!is_hidden_accessor_field(name)
                 && !name.starts_with(PRIVATE_SLOT_PREFIX)
-                && name != NATIVE_BASE_FIELD)
+                && name != NATIVE_BASE_FIELD
+                && name != NEW_TARGET_FIELD)
                 .then_some((index, array_index_key(name)))
         })
         .collect::<Vec<_>>();

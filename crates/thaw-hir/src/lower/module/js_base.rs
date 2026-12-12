@@ -1,0 +1,130 @@
+// Family 2: AOT `class C extends <JS-realm class>` (hidden JS base instance, option A).
+// `include!`d into `lower.rs` like the rest of `module/`.
+//
+// IR shape (what thaw-llvm, W4, has to implement)
+// ------------------------------------------------
+// `P` is `imported_class_key` of the base identifier, e.g. `stream::Transform`.
+//
+// Layout of C: `[__thaw_class_identity_\x1eC\x1fP, __thaw_base: JsValue, __thaw_new_target: JsValue,
+//   <C's own fields>]`. AOT subclasses D of C inherit both hidden slots at the same offsets
+// (identity chain `D, C, P`). Both slots are zero (null JsValue) after `ClassAlloc`. Neither is
+// printed, enumerated or ordered like a user field (`ecmascript_field_order`, W4: encoding.rs).
+//
+// Constructor ABI is UNCHANGED (deviation from the contract memo, which asked for a hidden
+// parameter): `new.target` travels in the hidden field `__thaw_new_target` instead, so no `new C(..)`
+// call site, signature or initializer call changes. The constructor function of every class with a JS
+// base (`C$new`, the one that does `ClassAlloc`) starts with
+//     this.__thaw_new_target = __thaw_aot_class_handle("C")        // JsValue = C' of the MOST DERIVED class
+// and the `C$init` chain (D$init -> C$init -> ...) reads it from the instance, so `super()` threading
+// is implicit and D's value reaches C's `super()`.
+//
+// `super(a, b)` in C's constructor (and the implicit `constructor(...args)`, whose single parameter is
+// `args: Json[]` as a native rest) lowers to ONE statement, then the field initialisers and parameter
+// properties run, as for any derived class:
+//     this.__thaw_base = __thaw_construct_derived(
+//         getDynamicValue("P"),                // base constructor handle
+//         <Json array of the wire args>,       // same marshalling as `constructDynamicValue`
+//         this.__thaw_new_target)              // JsValue
+// `__thaw_construct_derived` returns a fresh JsValue lease (`jsvalue_expr_is_fresh`). Semantics: the
+// host calls `construct_with(ctor, args, new_target)`; the base constructor may call back into AOT
+// overrides before it returns (W1/W4 pending-bind protocol).
+//
+// "Base bound" flag: `this.__thaw_base` itself (null until `super()` has stored it). The runtime check
+// "AOT field read before super() finished: only `any`/optional fields read `undefined`, others a clear
+// error" is NOT emitted yet; its emitter is the instance field read in `lower_member_read`
+// (objects.rs) for receivers where `has_js_base(&receiver_type)` holds: guard with
+// `this.__thaw_base == null` (and the same for field writes in `lower_member_assign`).
+//
+// Inherited members: a property/method not declared by C (or its AOT ancestors) forwards to
+// `this.__thaw_base` exactly like the Map/Set/Date subclasses (`native_base_member`); the receiver is
+// then a `JsValue`, so the existing dynamic JsValue get/set/call paths apply and every inherited member
+// is typed `JsValue` (the registry class declaration is not consulted yet). `super.m(a)` becomes a
+// dynamic call of `m` on `this.__thaw_base`. Statics fall through on the class value to the base
+// constructor handle (`getDynamicValue("P")` property read).
+//
+// New intrinsics (thaw-llvm, `invocations/dynamic_calls.rs`, currently "not implemented yet (W4)"):
+//     __thaw_construct_derived(JsValue, Json, JsValue) -> JsValue
+//     __thaw_aot_class_handle(Str) -> JsValue
+
+/// Hidden field holding `new.target` (the most derived AOT class's JS-visible function).
+const NEW_TARGET_FIELD: &str = "__thaw_new_target";
+
+/// The `<pkg>::<Class>` key of the JS-realm class at the root of `ty`'s chain, when it has one.
+fn js_base_key(ty: &HirType) -> Option<String> {
+    let HirType::Object(fields) = ty else { return None };
+    if !matches!(fields.get(1), Some((name, HirType::JsValue)) if name == NATIVE_BASE_FIELD)
+        || !matches!(fields.get(2), Some((name, HirType::JsValue)) if name == NEW_TARGET_FIELD)
+    {
+        return None;
+    }
+    let (marker, _) = fields.first()?;
+    let chain = marker.strip_prefix("__thaw_class_identity_\u{1e}")?;
+    chain.rsplit('\u{1f}').next().filter(|key| key.contains("::")).map(str::to_owned)
+}
+
+/// Whether instances of `ty` carry a hidden JS base instance.
+fn has_js_base(ty: &HirType) -> bool {
+    js_base_key(ty).is_some()
+}
+
+impl FnLowerer<'_> {
+    /// The wire arguments of a dynamic construction as one `Json` array (spread arguments splice).
+    fn dynamic_construct_json_args(
+        &mut self,
+        args: &[swc_ecma_ast::ExprOrSpread],
+    ) -> Result<HirExpr, String> {
+        let mut arguments = Vec::new();
+        for argument in args {
+            let value = self.lower_expr(&argument.expr)?;
+            let value = self.coerce_to_declared_aliasing(&HirType::Json, value)?;
+            if argument.spread.is_some() {
+                arguments.push(HirExpr::JsonAsNative(Box::new(value), HirType::Array(Box::new(HirType::Json))));
+            } else {
+                arguments.push(HirExpr::TypedClosure(
+                    HirType::Array(Box::new(HirType::Json)),
+                    Box::new(HirExpr::ArrayLit(vec![value])),
+                ));
+            }
+        }
+        self.wrap_native_value_as_json(HirExpr::ArrayConcat(arguments, HirType::Json), HirType::Array(Box::new(HirType::Json)))
+    }
+
+    /// `this.__thaw_base = __thaw_construct_derived(getDynamicValue(key), json_args, this.__thaw_new_target)`.
+    fn js_base_construct_statement(&mut self, key: &str, json_args: HirExpr) -> Result<HirExpr, String> {
+        let this_name = self.resolve_binding("this");
+        let this_type = self
+            .scope
+            .get(&this_name)
+            .cloned()
+            .ok_or("`super(...)` used outside a constructor")?;
+        let new_target = HirExpr::PropAccess(
+            Box::new(HirExpr::Var(this_name.clone())),
+            this_type.clone(),
+            NEW_TARGET_FIELD.to_string(),
+        );
+        let base_constructor = HirExpr::Call(
+            Box::new(HirExpr::Var("getDynamicValue".into())),
+            vec![HirExpr::Lit(HirLit::Str(key.to_string()))],
+        );
+        let value = HirExpr::Call(
+            Box::new(HirExpr::Var(crate::compiler_helpers::CONSTRUCT_DERIVED.into())),
+            vec![base_constructor, json_args, new_target],
+        );
+        Ok(HirExpr::PropAssign(
+            Box::new(HirExpr::Var(this_name)),
+            this_type,
+            NATIVE_BASE_FIELD.to_string(),
+            Box::new(value),
+        ))
+    }
+
+    /// `super(args)` of a class directly extending a JS-realm class.
+    fn lower_external_js_super(
+        &mut self,
+        key: &str,
+        args: &[swc_ecma_ast::ExprOrSpread],
+    ) -> Result<HirExpr, String> {
+        let json_args = self.dynamic_construct_json_args(args)?;
+        self.js_base_construct_statement(key, json_args)
+    }
+}

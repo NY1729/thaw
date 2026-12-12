@@ -23,6 +23,12 @@ pub const INSTANCEOF_DYNAMIC_VALUE_BY_NAME: &str = "__thaw_instanceof_dynamic_va
 pub const IS_TRUTHY_DYNAMIC_VALUE: &str = "__thaw_is_truthy_dynamic_value";
 pub const ITERATOR_FROM: &str = "__thaw_iterator_from";
 pub const JSON_HOST_FROM_DYNAMIC: &str = "__thaw_json_host_from_dynamic";
+/// `(baseCtor: JsValue, args: Json, newTarget: JsValue) -> JsValue`: constructs the JS-realm base of an
+/// AOT `class C extends <JS class>` with `new.target` = the most derived AOT class (family 2, W4).
+pub const CONSTRUCT_DERIVED: &str = "__thaw_construct_derived";
+/// `(className: Str) -> JsValue`: the per-evaluation JS-visible class function (`C'`) of an AOT class
+/// with a JS-realm base; registers it (thunk table) on first use (family 2, W4).
+pub const AOT_CLASS_HANDLE: &str = "__thaw_aot_class_handle";
 pub const JSON_HOST_INSTANCEOF: &str = "__thaw_json_host_instanceof";
 pub const JSON_STRINGIFY_DIRECT: &str = "__thaw_json_stringify_direct";
 pub const JSON_UNDEFINED: &str = "__thaw_json_undefined";
@@ -110,6 +116,15 @@ pub const HOST_PROVIDED_HELPERS: &[(&str, &str)] = &[
     // thaw-llvm intrinsic (Var call), compiled to a host JSON copy
     (
         JSON_HOST_FROM_DYNAMIC,
+        "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
+    ),
+    // thaw-llvm intrinsics (Var calls) of AOT classes extending a JS-realm class
+    (
+        CONSTRUCT_DERIVED,
+        "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
+    ),
+    (
+        AOT_CLASS_HANDLE,
         "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
     ),
     // thaw-llvm intrinsic (Var call) producing the Json undefined

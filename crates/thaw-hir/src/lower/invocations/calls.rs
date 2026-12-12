@@ -2348,6 +2348,11 @@ impl<'a> FnLowerer<'a> {
             if matches!(base_name.as_str(), "Map" | "Set" | "Array" | "Date" | "RegExp") && !self.signatures.contains_key(&symbol) {
                 return self.lower_native_collection_super(&base_name, &call.args);
             }
+            if !self.signatures.contains_key(&symbol) {
+                if let Some(key) = imported_class_key(&base_name) {
+                    return self.lower_external_js_super(&key, &call.args);
+                }
+            }
             if matches!(
                 base_name.as_str(),
                 "Error"
