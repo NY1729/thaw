@@ -294,7 +294,7 @@ fn generate_class_constructor_dispatcher(
         .collect::<String>();
     let name = format!("__thaw_class_ctor_{encoded}");
     shim.push_str(&format!(
-        "function {name}(...args: Json[]): JsValue {{\n    return constructDynamicValue(getDynamicValue(\"{class}\"), JSON.parse(JSON.stringify(args)));\n}}\n"
+        "function {name}(...args: Json[]): JsValue {{\n    return constructDynamicValue(getDynamicValue(\"{class}\"), JSON.parse(JSON.stringify(args, (_key: string, value: any) => (typeof value === \"number\" && !Number.isFinite(value) ? {{ \"$__thaw_non_finite$\": String(value) }} : value))));\n}}\n"
     ));
     Some(name)
 }

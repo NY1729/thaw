@@ -453,6 +453,40 @@ impl<'a> FnLowerer<'a> {
                             );
                         }
                     }
+                    // A dynamic (`any`/Json) receiver: a number formats through the same native path as a
+                    // statically typed one, anything else keeps its plain string form.
+                    if receiver_type == HirType::Json && property.sym == *"toLocaleString" {
+                        use swc_common::DUMMY_SP;
+                        use swc_ecma_ast::*;
+                        let name = format!("__thaw_locale_dynamic_{}", self.next_binding);
+                        self.next_binding += 1;
+                        self.scope.insert(name.clone(), receiver_type.clone());
+                        let is_number = self.lower_expr(&Expr::Bin(BinExpr {
+                            span: DUMMY_SP,
+                            op: BinaryOp::EqEqEq,
+                            left: Box::new(Expr::Unary(UnaryExpr {
+                                span: DUMMY_SP,
+                                op: UnaryOp::TypeOf,
+                                arg: Box::new(Expr::Ident(Ident::new_no_ctxt(name.clone().into(), DUMMY_SP))),
+                            })),
+                            right: Box::new(Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: "number".into(), raw: None }))),
+                        }))?;
+                        let number = self.coerce_primitive_to_number(HirExpr::Var(name.clone()))?;
+                        // options the number formatter does not take (a Date's component options, say) keep
+                        // the plain string form this receiver always had
+                        if let Ok((locales, options)) =
+                            self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, ".toLocaleString()")
+                        {
+                            let formatted = HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_intl_number".to_string())),
+                                vec![number, locales, options],
+                            );
+                            let plain = self.coerce_primitive_to_string(HirExpr::Var(name.clone()))?;
+                            let conditional =
+                                HirExpr::Conditional(Box::new(is_number), Box::new(formatted), Box::new(plain), HirType::Str);
+                            return self.wrap_call_argument_bindings(conditional, &[(name, receiver_type.clone(), receiver)]);
+                        }
+                    }
                     // String/Number/Boolean/Array: approximate locale
                     // formatting with the locale-independent string form (no
                     // thousands separators or locale digits).
@@ -471,8 +505,21 @@ impl<'a> FnLowerer<'a> {
                             let (arguments, mut bindings) =
                                 self.lower_native_spread_values(&call.args, "Buffer.toString")?;
                             let receiver = self.bind_native_bytes_receiver(receiver, &mut bindings);
-                            let start = self.coerce_primitive_to_number(arguments[1].clone())?;
-                            let end = self.number_format_end_or_infinity(arguments.get(2))?;
+                            // A negative offset clamps to 0 (it does not count from the end like `subarray`).
+                            let clamp = |value: HirExpr| {
+                                HirExpr::Conditional(
+                                    Box::new(HirExpr::BinOp(
+                                        BinOp::Lt,
+                                        Box::new(value.clone()),
+                                        Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+                                    )),
+                                    Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+                                    Box::new(value),
+                                    HirType::F64,
+                                )
+                            };
+                            let start = clamp(self.coerce_primitive_to_number(arguments[1].clone())?);
+                            let end = clamp(self.number_format_end_or_infinity(arguments.get(2))?);
                             let range = HirExpr::Call(
                                 Box::new(HirExpr::Var("__thaw_bytes_subarray".to_string())),
                                 vec![receiver, start, end],

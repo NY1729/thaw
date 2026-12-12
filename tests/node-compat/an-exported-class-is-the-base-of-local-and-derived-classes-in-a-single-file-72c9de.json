@@ -1,0 +1,5 @@
+{
+  "name": "an exported class is the base of local and derived classes in a single file",
+  "expect": "matched",
+  "source": "export class Base { x = 1; hi(): string { return \"base\" + this.x; } }\nexport abstract class Shape { abstract area(): number; describe(): string { return \"area \" + this.area(); } }\nexport function main(): void {\n  class L extends Base { z = 3; }\n  class Sq extends Shape { s: number; constructor(s: number) { super(); this.s = s; } area(): number { return this.s * this.s; } }\n  const sq = new Sq(3);\n  console.log(new L().hi(), sq.describe());\n  const make = (n: number) => { class P extends Base { n: number = n; } return new P(); };\n  console.log(make(4).n, make(5).hi());\n}\n"
+}

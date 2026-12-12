@@ -216,6 +216,20 @@ fn format_number(value: f64, locale: &str, options: &Options) -> String {
         }
         return format!("{before}{symbol}{after}");
     }
+    if options.get("notation").map(String::as_str) == Some("compact") {
+        // Decimal style only (the caller keeps other styles and digit options on the engine): the compact
+        // pattern chooses the mantissa's precision, so the value goes in unrounded.
+        let mut decimal: fixed_decimal::Decimal = format!("{value}").parse().unwrap_or_default();
+        decimal.apply_sign_display(match options.get("signDisplay").map(String::as_str) {
+            Some("never") => fixed_decimal::SignDisplay::Never,
+            Some("always") => fixed_decimal::SignDisplay::Always,
+            Some("exceptZero") => fixed_decimal::SignDisplay::ExceptZero,
+            Some("negative") => fixed_decimal::SignDisplay::Negative,
+            _ => fixed_decimal::SignDisplay::Auto,
+        });
+        let long = options.get("compactDisplay").map(String::as_str) == Some("long");
+        return intl_compact_number(locale, &decimal.to_string(), long);
+    }
     let style = options.get("style").map_or("decimal", String::as_str);
     let currency = options
         .get("currency")
@@ -345,9 +359,11 @@ fn number_parts(value: f64, locale: &str, options: &Options) -> String {
     let text = format_number(value, locale, options);
     let style = options.get("style").map_or("decimal", String::as_str);
     let mut parts: Vec<(&'static str, String)> = Vec::new();
+    let compact = options.get("notation").map(String::as_str) == Some("compact");
     {
         let mut probe = options.clone();
         probe.insert("style".into(), "decimal".into());
+        probe.insert("notation".into(), "standard".into());
         probe.insert("useGrouping".into(), "true".into());
         probe.insert("minimumFractionDigits".into(), "1".into());
         probe.insert("maximumFractionDigits".into(), "1".into());
@@ -364,6 +380,8 @@ fn number_parts(value: f64, locale: &str, options: &Options) -> String {
             }
             let kind = if style == "currency" && !pending.chars().all(char::is_whitespace) {
                 "currency"
+            } else if compact && !pending.chars().all(char::is_whitespace) {
+                "compact"
             } else {
                 "literal"
             };
