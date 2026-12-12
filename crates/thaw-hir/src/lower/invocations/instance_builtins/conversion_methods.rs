@@ -469,8 +469,21 @@ impl<'a> FnLowerer<'a> {
                             let (arguments, mut bindings) =
                                 self.lower_native_spread_values(&call.args, "Buffer.toString")?;
                             let receiver = self.bind_native_bytes_receiver(receiver, &mut bindings);
-                            let start = self.coerce_primitive_to_number(arguments[1].clone())?;
-                            let end = self.number_format_end_or_infinity(arguments.get(2))?;
+                            // A negative offset clamps to 0 (it does not count from the end like `subarray`).
+                            let clamp = |value: HirExpr| {
+                                HirExpr::Conditional(
+                                    Box::new(HirExpr::BinOp(
+                                        BinOp::Lt,
+                                        Box::new(value.clone()),
+                                        Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+                                    )),
+                                    Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+                                    Box::new(value),
+                                    HirType::F64,
+                                )
+                            };
+                            let start = clamp(self.coerce_primitive_to_number(arguments[1].clone())?);
+                            let end = clamp(self.number_format_end_or_infinity(arguments.get(2))?);
                             let range = HirExpr::Call(
                                 Box::new(HirExpr::Var("__thaw_bytes_subarray".to_string())),
                                 vec![receiver, start, end],
