@@ -5054,10 +5054,7 @@ fn write_graph_token(
         out.extend_from_slice(b"{\"nf\":\"-0\"}");
     } else if is_branded_wrapper(value) && is_napi_undefined(value) {
         out.extend_from_slice(b"{\"u\":1}");
-    } else if let Some(number) = is_branded_wrapper(value)
-        .then(|| non_finite_number(value))
-        .flatten()
-    {
+    } else if let Some(number) = non_finite_number(value) {
         out.extend_from_slice(b"{\"nf\":");
         write_json_string(non_finite_display(number).as_bytes(), out);
         out.push(b'}');
