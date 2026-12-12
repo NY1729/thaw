@@ -2549,11 +2549,16 @@ impl FnLowerer<'_> {
     }
 }
 
-/// A native record the registry declares as writable through an `any` handle (`strictContentLength` is
-/// its marker): when it crosses into a dynamic callback it is a live accessor projection, not a snapshot.
+/// A native-backed registry interface (methods plus scalar data members, no class identity): when it
+/// crosses into a dynamic callback it is a live accessor projection, not a snapshot, so a write through
+/// the handle reaches the native member and a read sees native changes. Plain data records (no methods)
+/// stay snapshots.
 fn registry_live_callback_object(ty: &HirType) -> bool {
-    matches!(ty.expand(), HirType::Object(fields)
-        if fields.iter().any(|(name, _)| name == "strictContentLength"))
+    let HirType::Object(fields) = ty.expand() else { return false };
+    let visible = || fields.iter().filter(|(name, _)| !is_hidden_accessor_field(name));
+    !fields.iter().any(|(name, _)| name.starts_with("__thaw_class_identity_\u{1e}"))
+        && visible().any(|(_, ty)| matches!(ty, HirType::Function(..)))
+        && visible().any(|(_, ty)| matches!(ty, HirType::Bool | HirType::F64 | HirType::Str))
 }
 
 impl FnLowerer<'_> {
