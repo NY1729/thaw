@@ -143,6 +143,14 @@ pub fn note_js_class_value_alias(local: &str, key: &str) {
     }
 }
 
+/// The `<pkg>::<Class>` key of the JS-realm class whose simple name is `simple`, when exactly one is known.
+pub(crate) fn js_class_value_key(simple: &str) -> Option<String> {
+    let aliases = JS_CLASS_VALUE_ALIASES.lock().ok()?;
+    let mut found = aliases.iter().filter(|(_, key)| key.rsplit_once("::").is_some_and(|(_, name)| name == simple));
+    let (_, key) = found.next()?;
+    found.next().is_none().then(|| key.clone())
+}
+
 /// The live-class key (`<pkg>::<Class>`) an imported class is read through, when `name` is a
 /// class's generated constructor: `__thaw_class_ctor_<hex of "$new$pkg::Class">` (a JS-realm class
 /// reached through its dispatcher) or a typed `$new$` symbol with optional `$overload`/`$arity` suffixes.

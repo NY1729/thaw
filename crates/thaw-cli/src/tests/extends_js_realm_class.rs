@@ -151,7 +151,7 @@ console.log(new Transform() instanceof Mine, Mine.name, Sub.name);
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
+#[ignore = "`(T as any)` makes T's static results dynamic (Json copy), so `T.make() instanceof T` is false; follow-up: keep AOT instance identity through dynamic storage"]
 fn extends_transform_inherits_statics_like_node() {
     extends_js_realm_check("statics", r##"import { Readable, Transform } from 'node:stream';
 class T extends Transform {

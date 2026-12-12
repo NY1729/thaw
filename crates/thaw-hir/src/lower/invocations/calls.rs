@@ -2840,15 +2840,17 @@ impl<'a> FnLowerer<'a> {
                 }
                 // `T.from(..)` where `T extends <JS-realm class>` declares no such static: the call goes to the
                 // JS-visible class `T'`, which inherits the base's statics.
-                if let Expr::Ident(class) = member.obj.as_ref() {
-                    let class_name = class.sym.as_ref();
-                    if self.is_unshadowed_class_identifier(class_name)
-                        && !self.signatures.contains_key(&class_static_method_symbol(class_name, &property))
-                        && self.signatures.get(&class_constructor_symbol(class_name))
-                            .is_some_and(|constructor| has_js_base(&constructor.ret))
-                    {
-                        return self.lower_dynamic_value_method_call(&member.obj, &property, &call.args, Some(&HirType::JsValue));
+                if let Some((receiver, binding)) = self.js_base_class_value_receiver(&member.obj, &property) {
+                    let mut rewritten = call.clone();
+                    if let Callee::Expr(callee) = &mut rewritten.callee {
+                        if let Expr::Member(rewritten_member) = callee.as_mut() {
+                            *rewritten_member.obj = receiver;
+                        }
                     }
+                    // Keep the live handle (`r instanceof Readable`) unless an annotation asked for more.
+                    self.expected_return_hint = expected_return_hint.clone().or(Some(HirType::JsValue));
+                    let result = self.lower_call(&rewritten)?;
+                    return self.wrap_call_argument_bindings(result, &[binding]);
                 }
                 // `(x as K).m()` on an `any` value: a dynamic call on the bound value, not a native-class call.
                 if let Some((ident, binding)) = self.rebind_any_class_cast_receiver(&member.obj)? {

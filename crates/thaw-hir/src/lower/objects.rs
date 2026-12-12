@@ -3094,6 +3094,15 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
+        // `T.name` / `T.from` on a class extending a JS-realm class: a read of `C'`.
+        if let MemberProp::Ident(property) = &member.prop {
+            if let Some((receiver, binding)) = self.js_base_class_value_receiver(&member.obj, property.sym.as_ref()) {
+                let mut forwarded = member.clone();
+                *forwarded.obj = receiver;
+                let read = self.lower_member_read(&forwarded)?;
+                return self.wrap_call_argument_bindings(read, &[binding]);
+            }
+        }
         // `t.x` on a class extending a JS-realm class where the class declares no `x`: read the base instance.
         if let MemberProp::Ident(property) = &member.prop {
             if property.sym.as_ref() != NATIVE_BASE_FIELD {
@@ -5835,7 +5844,14 @@ impl<'a> FnLowerer<'a> {
         };
         let mut arguments = vec![
             base,
-            HirExpr::Lit(HirLit::Str(class_name.to_string())),
+            HirExpr::Lit(HirLit::Str(
+                class_name
+                    .strip_prefix("__thawmod")
+                    .and_then(|rest| rest.split_once('_'))
+                    .filter(|(digits, _)| digits.bytes().all(|byte| byte.is_ascii_digit()))
+                    .map_or(class_name, |(_, original)| original)
+                    .to_string(),
+            )),
             HirExpr::Lit(HirLit::Str(crate::native_object_layout_token(fields))),
         ];
         let mut member = |kind: f64, key: &str, thunk: HirExpr| {

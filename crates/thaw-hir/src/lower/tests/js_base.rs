@@ -102,7 +102,7 @@ fn js_base_statics_read_through_the_class_value() {
     ));
     let main = js_base_dump(&program, "main");
     assert!(main.contains("getDynamicProperty") && main.contains("defaultHighWaterMark"), "{main}");
-    assert!(main.contains("__thaw_class_T_"), "{main}");
+    assert!(main.contains("__thaw_aot_class_handle"), "{main}");
 }
 
 #[test]

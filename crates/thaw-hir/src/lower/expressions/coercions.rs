@@ -5871,6 +5871,15 @@ impl<'a> FnLowerer<'a> {
                 );
                 self.dynamic_value_instanceof(HirExpr::Var(name.clone()), target)?
             }
+            // An imported JS-realm class used as a value (`Readable`): compare against the live class value.
+            None if crate::lower::js_class_value_key(class).is_some() => {
+                let key = crate::lower::js_class_value_key(class).unwrap_or_default();
+                let target = HirExpr::Call(
+                    Box::new(HirExpr::Var("getDynamicValue".into())),
+                    vec![HirExpr::Lit(HirLit::Str(key))],
+                );
+                self.dynamic_value_instanceof(HirExpr::Var(name.clone()), target)?
+            }
             None => self.dynamic_value_check_by_name(class, HirExpr::Var(name.clone()))?,
         };
         // A thaw-js handle never aliases a native owner (no interned native views), so the realm

@@ -128,6 +128,37 @@ impl FnLowerer<'_> {
         self.js_base_construct_statement(key, json_args)
     }
 
+    /// `C.prop` / `C.m(..)` where `C` extends a JS-realm class and declares no static `prop`: the receiver is
+    /// the JS-visible `C'` (statics of the base are inherited through its `__proto__`). Returns the local that
+    /// holds `C'` (an identifier expression to use as the receiver) and its binding.
+    fn js_base_class_value_receiver(
+        &mut self,
+        object: &Expr,
+        property: &str,
+    ) -> Option<(Expr, (Symbol, HirType, HirExpr))> {
+        let Expr::Ident(class) = object else { return None };
+        let class_name = class.sym.as_ref();
+        if !self.is_unshadowed_class_identifier(class_name)
+            || !self.signatures.get(&class_constructor_symbol(class_name)).is_some_and(|c| has_js_base(&c.ret))
+            || self.scope.contains_key(&class_static_field_symbol(class_name, property))
+            || self.signatures.contains_key(&class_static_method_symbol(class_name, property))
+            || self.signatures.contains_key(&class_getter_symbol(class_name, property, true))
+            || self.signatures.contains_key(&class_setter_symbol(class_name, property, true))
+        {
+            return None;
+        }
+        let var = format!("__thaw_class_value_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(var.clone(), HirType::JsValue);
+        self.bindings.entry(var.clone()).or_default().push(var.clone());
+        let init = HirExpr::Call(
+            Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CLASS_HANDLE.into())),
+            vec![HirExpr::Lit(HirLit::Str(class_name.to_string()))],
+        );
+        let ident = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(var.as_str().into(), class.span));
+        Some((ident, (var, HirType::JsValue, init)))
+    }
+
     /// `super.m(a)` where `m` is a member of the JS-realm base: `P.prototype.m.call(this.__thaw_base, a)`,
     /// so an override on `C'.prototype` is skipped. `None` when the receiver has no JS base.
     fn lower_js_base_super_method_call(
