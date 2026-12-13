@@ -838,9 +838,24 @@ impl<'a> FnLowerer<'a> {
         let (arguments, mut bindings) = self.lower_native_spread_values(&call.args, "Buffer.fill")?;
         let receiver = self.bind_native_bytes_receiver(receiver, &mut bindings);
         let value = arguments.first().cloned().ok_or("`Buffer.prototype.fill` expects a value")?;
+        // an argument that is `undefined` at run time (a dynamic value) counts as absent, like Node
         let number = |lowerer: &mut Self, index: usize, default: f64| -> Result<HirExpr, String> {
             match arguments.get(index) {
-                Some(value) => lowerer.coerce_primitive_to_number(value.clone()),
+                Some(value) => {
+                    let ty = lowerer.infer_expr_type(value)?;
+                    let undefined = lowerer.number_format_is_undefined(value.clone(), &ty);
+                    let converted = lowerer.coerce_primitive_to_number(value.clone())?;
+                    Ok(if matches!(undefined, HirExpr::Lit(HirLit::Bool(false))) {
+                        converted
+                    } else {
+                        HirExpr::Conditional(
+                            Box::new(undefined),
+                            Box::new(HirExpr::Lit(HirLit::F64(default))),
+                            Box::new(converted),
+                            HirType::F64,
+                        )
+                    })
+                }
                 None => Ok(HirExpr::Lit(HirLit::F64(default))),
             }
         };
@@ -848,7 +863,44 @@ impl<'a> FnLowerer<'a> {
         let (start, end, encoding) = if encoding_second {
             (HirExpr::Lit(HirLit::F64(0.0)), HirExpr::Lit(HirLit::F64(f64::INFINITY)), arguments.get(1).cloned())
         } else {
-            (number(self, 1, 0.0)?, number(self, 2, f64::INFINITY)?, arguments.get(3).cloned())
+            // Node: an `undefined` offset fills the whole buffer whatever `end` says
+            let start_undefined = match arguments.get(1) {
+                Some(value) => {
+                    let ty = self.infer_expr_type(value)?;
+                    Some(self.number_format_is_undefined(value.clone(), &ty))
+                        .filter(|flag| !matches!(flag, HirExpr::Lit(HirLit::Bool(false))))
+                }
+                None => None,
+            };
+            let end = number(self, 2, f64::INFINITY)?;
+            let end = match start_undefined {
+                Some(flag) => HirExpr::Conditional(
+                    Box::new(flag),
+                    Box::new(HirExpr::Lit(HirLit::F64(f64::INFINITY))),
+                    Box::new(end),
+                    HirType::F64,
+                ),
+                None => end,
+            };
+            (number(self, 1, 0.0)?, end, arguments.get(3).cloned())
+        };
+        let encoding = match encoding {
+            Some(encoding) => {
+                let ty = self.infer_expr_type(&encoding)?;
+                let undefined = self.number_format_is_undefined(encoding.clone(), &ty);
+                if matches!(undefined, HirExpr::Lit(HirLit::Bool(false))) {
+                    Some(encoding)
+                } else {
+                    let checked = self.checked_buffer_encoding_argument(encoding, false)?;
+                    Some(HirExpr::Conditional(
+                        Box::new(undefined),
+                        Box::new(HirExpr::Lit(HirLit::Str("utf8".into()))),
+                        Box::new(checked),
+                        HirType::Str,
+                    ))
+                }
+            }
+            None => None,
         };
         let pattern = match self.infer_expr_type(&value)? {
             HirType::Str => HirExpr::Call(
@@ -872,6 +924,21 @@ impl<'a> FnLowerer<'a> {
             HirStmt::Return(Some(receiver)),
         ]);
         self.wrap_call_argument_bindings(result, &bindings)
+    }
+
+    /// Binds `expr` once as a local of type `ty`, after the bindings already made (it may read them).
+    fn bind_bytes_number_like(
+        &mut self,
+        prefix: &str,
+        ty: HirType,
+        expr: HirExpr,
+        bindings: &mut Vec<LoweredBinding>,
+    ) -> HirExpr {
+        let name = format!("{prefix}_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), ty.clone());
+        bindings.push((name.clone(), ty, expr));
+        HirExpr::Var(name)
     }
 
     /// Binds `expr` once as an `f64` local so range checks and the access share it.
@@ -1877,24 +1944,96 @@ impl<'a> FnLowerer<'a> {
         } else {
             (arguments.get(1), arguments.get(2), arguments.get(3))
         };
-        let number = |lowerer: &mut Self, value: Option<&HirExpr>, default: f64| match value {
-            Some(value) => lowerer.coerce_primitive_to_number(value.clone()),
-            None => Ok(HirExpr::Lit(HirLit::F64(default))),
+        // An argument that is present but `undefined` at run time (a dynamic value) counts as absent, like Node.
+        let undefined_flag = |lowerer: &mut Self, value: Option<&HirExpr>| -> Result<Option<HirExpr>, String> {
+            match value {
+                Some(value) => {
+                    let ty = lowerer.infer_expr_type(value)?;
+                    let flag = lowerer.number_format_is_undefined(value.clone(), &ty);
+                    Ok((!matches!(flag, HirExpr::Lit(HirLit::Bool(false)))).then_some(flag))
+                }
+                None => Ok(None),
+            }
+        };
+        let (offset_undefined, length_undefined, encoding_undefined) = (
+            undefined_flag(self, offset)?,
+            undefined_flag(self, length)?,
+            undefined_flag(self, encoding)?,
+        );
+        let number = |lowerer: &mut Self, value: Option<&HirExpr>, undefined: &Option<HirExpr>, default: f64| match value {
+            Some(value) => {
+                let converted = lowerer.coerce_primitive_to_number(value.clone())?;
+                Ok(match undefined {
+                    Some(undefined) => HirExpr::Conditional(
+                        Box::new(undefined.clone()),
+                        Box::new(HirExpr::Lit(HirLit::F64(default))),
+                        Box::new(converted),
+                        HirType::F64,
+                    ),
+                    None => converted,
+                })
+            }
+            None => Ok::<_, String>(HirExpr::Lit(HirLit::F64(default))),
+        };
+        // Node: an `undefined` offset writes at 0 with the whole buffer as length and utf8, ignoring both other arguments
+        let either_undefined = match (&offset_undefined, &length_undefined) {
+            (Some(offset_flag), Some(length_flag)) => Some(HirExpr::Conditional(
+                Box::new(offset_flag.clone()),
+                Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                Box::new(length_flag.clone()),
+                HirType::Bool,
+            )),
+            (Some(flag), None) | (None, Some(flag)) => Some(flag.clone()),
+            (None, None) => None,
+        };
+        let length_undefined = either_undefined;
+        let encoding_undefined = match (&offset_undefined, encoding_undefined) {
+            (Some(offset_flag), Some(encoding_flag)) => Some(HirExpr::Conditional(
+                Box::new(offset_flag.clone()),
+                Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                Box::new(encoding_flag),
+                HirType::Bool,
+            )),
+            (Some(flag), None) => Some(flag.clone()),
+            (None, flag) => flag,
         };
         let (has_offset, has_length) = (offset.is_some(), length.is_some());
-        let offset = number(self, offset, 0.0)?;
-        let length = number(self, length, -1.0)?;
+        let offset = number(self, offset, &offset_undefined, 0.0)?;
+        let length = number(self, length, &length_undefined, -1.0)?;
         let offset = self.bind_bytes_number("__thaw_bytes_write_offset", offset, &mut bindings);
         let length = self.bind_bytes_number("__thaw_bytes_write_length", length, &mut bindings);
         let size = HirExpr::ArrayLen(Box::new(receiver.clone()));
         let mut checks = Vec::new();
-        for (present, name, value) in [(has_offset, "offset", &offset), (has_length, "length", &length)] {
+        for (present, name, value, undefined) in [
+            (has_offset, "offset", &offset, &offset_undefined),
+            (has_length, "length", &length, &length_undefined),
+        ] {
             if present {
-                checks.push(Self::bytes_integer_range_check(name, value, &size));
+                let check = Self::bytes_integer_range_check(name, value, &size);
+                checks.push(match undefined {
+                    Some(undefined) => HirExpr::Conditional(
+                        Box::new(undefined.clone()),
+                        Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+                        Box::new(check),
+                        HirType::F64,
+                    ),
+                    None => check,
+                });
             }
         }
         let encoding = match encoding {
-            Some(encoding) => self.checked_buffer_encoding_argument(encoding.clone(), false)?,
+            Some(encoding) => {
+                let checked = self.checked_buffer_encoding_argument(encoding.clone(), false)?;
+                match encoding_undefined {
+                    Some(undefined) => HirExpr::Conditional(
+                        Box::new(undefined),
+                        Box::new(HirExpr::Lit(HirLit::Str("utf8".into()))),
+                        Box::new(checked),
+                        HirType::Str,
+                    ),
+                    None => checked,
+                }
+            }
             None => HirExpr::Lit(HirLit::Str("utf8".into())),
         };
         let source = HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_from_string".into())), vec![text, encoding]);
@@ -2071,9 +2210,17 @@ impl<'a> FnLowerer<'a> {
             return self.wrap_call_argument_bindings(thrown, &bindings);
         }
         let target = self.as_bytes_value(target)?;
+        // bound once: an offset that is `undefined` at run time defaults to the whole of its buffer
+        let target = self.bind_bytes_number_like("__thaw_compare_target", HirType::Bytes, target, &mut bindings);
+        let receiver = self.bind_native_bytes_receiver(receiver, &mut bindings);
         let mut offsets = Vec::new();
         for (index, value) in arguments[1..].iter().enumerate() {
             let name = ["targetStart", "targetEnd", "sourceStart", "sourceEnd"][index];
+            let default = match index {
+                1 => HirExpr::ArrayLen(Box::new(target.clone())),
+                3 => HirExpr::ArrayLen(Box::new(receiver.clone())),
+                _ => HirExpr::Lit(HirLit::F64(0.0)),
+            };
             match self.infer_expr_type(value)? {
                 HirType::Undefined => offsets.push(None),
                 HirType::F64 => offsets.push(Some(self.coerce_primitive_to_number(value.clone())?)),
@@ -2093,10 +2240,16 @@ impl<'a> FnLowerer<'a> {
                         "ERR_INVALID_ARG_TYPE",
                     );
                     let numeric = self.coerce_primitive_to_number(var)?;
-                    offsets.push(Some(HirExpr::Conditional(
-                        Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(kind), Box::new(text("number")))),
+                    let checked = HirExpr::Conditional(
+                        Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(kind.clone()), Box::new(text("number")))),
                         Box::new(numeric),
                         Box::new(thrown),
+                        HirType::F64,
+                    );
+                    offsets.push(Some(HirExpr::Conditional(
+                        Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(kind), Box::new(text("undefined")))),
+                        Box::new(default),
+                        Box::new(checked),
                         HirType::F64,
                     )));
                 }
@@ -2106,7 +2259,6 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
-        let receiver = self.bind_native_bytes_receiver(receiver, &mut bindings);
         let result = self.bytes_compare_values(receiver, target, offsets, &mut bindings)?;
         self.wrap_call_argument_bindings(result, &bindings)
     }
@@ -2359,10 +2511,25 @@ impl<'a> FnLowerer<'a> {
         let receiver = self.bind_native_bytes_receiver(receiver, &mut spread_bindings);
         let needle = arguments[0].clone();
         let needle_type = self.infer_expr_type(&needle)?;
+        // The optional `encoding` (third argument) of a string needle; `undefined` means utf8.
+        let encoding = match arguments.get(2) {
+            Some(value) => {
+                let ty = self.infer_expr_type(value)?;
+                let undefined = self.number_format_is_undefined(value.clone(), &ty);
+                let checked = self.checked_buffer_encoding_argument(value.clone(), false)?;
+                HirExpr::Conditional(
+                    Box::new(undefined),
+                    Box::new(HirExpr::Lit(HirLit::Str("utf8".to_string()))),
+                    Box::new(checked),
+                    HirType::Str,
+                )
+            }
+            None => HirExpr::Lit(HirLit::Str("utf8".to_string())),
+        };
         let needle_bytes = match &needle_type {
             HirType::Str => HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_bytes_from_string".to_string())),
-                vec![needle, HirExpr::Lit(HirLit::Str("utf8".to_string()))],
+                vec![needle, encoding],
             ),
             HirType::F64 => HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_bytes_from_array".into())),
@@ -2376,10 +2543,19 @@ impl<'a> FnLowerer<'a> {
             }
         };
         let last = method == "lastIndexOf";
+        let default_from = HirExpr::Lit(HirLit::F64(if last { f64::INFINITY } else { 0.0 }));
         let from = match arguments.get(1) {
-            Some(value) => self.coerce_primitive_to_number(value.clone())?,
-            None if last => HirExpr::Lit(HirLit::F64(f64::INFINITY)),
-            None => HirExpr::Lit(HirLit::F64(0.0)),
+            Some(value) => {
+                let ty = self.infer_expr_type(value)?;
+                let undefined = self.number_format_is_undefined(value.clone(), &ty);
+                let converted = self.coerce_primitive_to_number(value.clone())?;
+                if matches!(undefined, HirExpr::Lit(HirLit::Bool(false))) {
+                    converted
+                } else {
+                    HirExpr::Conditional(Box::new(undefined), Box::new(default_from), Box::new(converted), HirType::F64)
+                }
+            }
+            None => default_from,
         };
         let index = HirExpr::Call(
             Box::new(HirExpr::Var("__thaw_bytes_index_of".to_string())),
