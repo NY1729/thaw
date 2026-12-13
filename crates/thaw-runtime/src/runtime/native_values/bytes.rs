@@ -1502,15 +1502,17 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
     };
     let view = block.cast::<ByteView>();
     let store = unsafe { block.add(std::mem::size_of::<ByteView>()) }.cast::<ByteStore>();
-    let tracked = kind == 1;
+    // Every view of an engine-owned store is on the store's list from the start (not only once an `ArrayBuffer`
+    // is exposed), so a subarray/slice/DataView made before an engine-side detach observes it too.
+    let is_array_buffer = kind == 1;
     unsafe {
         store.write(ByteStore {
             data: store_data,
             len: store_len,
             js,
-            flags: if tracked { STORE_TRACKED } else { 0 },
-            ab_view: if tracked { view } else { std::ptr::null_mut() },
-            views: if tracked { view } else { std::ptr::null_mut() },
+            flags: STORE_TRACKED,
+            ab_view: if is_array_buffer { view } else { std::ptr::null_mut() },
+            views: view,
             max: 0,
         });
         view.write(ByteView {
@@ -2434,6 +2436,17 @@ mod view_tests {
             assert_eq!((*buffer.cast::<ByteView>()).len as f64, 16.0);
             thaw_arena::store_detached(424242);
             assert_eq!((*buffer.cast::<ByteView>()).len as f64, 0.0);
+            // a view derived from it before the detach observes the detach too (length 0)
+            let attached = thaw_bytes_from_external(backing.as_mut_ptr(), 32, 0, 32, 0, 424244);
+            let derived = thaw_bytes_subarray(attached, 4.0, 12.0);
+            let sliced = thaw_bytes_slice(attached, 2.0, 6.0);
+            let nested = thaw_bytes_subarray(derived, 1.0, 3.0);
+            assert_eq!((*derived.cast::<ByteView>()).len as f64, 8.0);
+            thaw_arena::store_detached(424244);
+            assert_eq!((*derived.cast::<ByteView>()).len as f64, 0.0);
+            assert_eq!((*sliced.cast::<ByteView>()).len as f64, 0.0);
+            assert_eq!((*nested.cast::<ByteView>()).len as f64, 0.0);
+            assert_eq!((*attached.cast::<ByteView>()).len as f64, 0.0);
             // a detach of another pin leaves a fresh view alone
             let other = thaw_bytes_from_external(backing.as_mut_ptr(), 32, 0, 32, 0, 424243);
             thaw_arena::store_detached(424242);
