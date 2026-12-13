@@ -9425,7 +9425,14 @@ pub extern "C" fn thaw_json_error_to_string(value: *mut Value) -> *const c_char 
             if name.is_none() && message.is_none() {
                 "[object Object]".to_string()
             } else {
-                let name = name.unwrap_or_else(|| "Error".to_string());
+                let mut name = name.unwrap_or_else(|| "Error".to_string());
+                // Node's internal errors (`ERR_*` codes) print as `Name [CODE]: message`.
+                // ponytail: any caught error carrying an `ERR_` code gets it, not only Node-internal ones.
+                if let Some(code) =
+                    caught_json_text(value, "code").filter(|code| code.starts_with("ERR_"))
+                {
+                    name = format!("{name} [{code}]");
+                }
                 let message = message.unwrap_or_default();
                 if message.is_empty() {
                     name

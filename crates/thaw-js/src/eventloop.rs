@@ -1357,6 +1357,14 @@ impl Interp {
 
     // ----- timers / event loop -----
 
+    /// Ref'd timeouts/intervals and ref'd immediates of this realm (what `process.getActiveResourcesInfo` lists).
+    pub(crate) fn active_timer_counts(&self) -> (usize, usize) {
+        (
+            self.rt.timers.iter().filter(|t| t.refd).count(),
+            self.rt.immediates.iter().filter(|i| i.refd).count(),
+        )
+    }
+
     /// Run `f` from the next timer round (keeps the loop alive until it has run).
     pub(crate) fn defer_tick(&mut self, f: Value) -> R<()> {
         self.add_timer(&[f, Value::Number(0.0)], false).map(|_| ())

@@ -620,7 +620,12 @@ pub unsafe extern "C" fn thaw_error_to_string(message: *const c_char) -> *const 
         return message;
     }
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
-    let (name, body) = effective_name_message(message, &text);
+    let (mut name, body) = effective_name_message(message, &text);
+    // Node's internal errors print as `Name [CODE]: message`.
+    // ponytail: any error with an `ERR_` code gets it, not only Node-internal ones.
+    if let Some(code) = error_property(&text, "code").filter(|code| code.starts_with("ERR_")) {
+        name = format!("{name} [{code}]");
+    }
     let rendered = error_header(&name, &body);
     arena_c_string(&rendered).map_or(std::ptr::null(), |value| value.cast())
 }
