@@ -1,0 +1,2 @@
+# Raw `.code = 'ERR_...'` assignments left in thaw-js sources after `route_error_codes` (see error_code_guard_tests.rs).
+# Format: path|count|reason. Convert a site to `__thaw_node_code(error, 'ERR_X')` and delete its line.

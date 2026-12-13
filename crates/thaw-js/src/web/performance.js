@@ -7,7 +7,7 @@ const kInspect = Symbol.for('nodejs.util.inspect.custom');
 const kSupported = Object.freeze(['dns', 'function', 'gc', 'http', 'http2', 'mark', 'measure', 'net', 'resource']);
 function nodeError(Ctor, code, message) {
   const e = new Ctor(message);
-  e.code = code;
+  __thaw_node_code(e, code);
   return e;
 }
 function illegal() { return nodeError(TypeError, 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor'); }

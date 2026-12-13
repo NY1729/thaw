@@ -14,6 +14,33 @@ fn closure_def(v: &Value) -> Option<Rc<FuncDef>> {
     }
 }
 
+/// The builtin JS helper that flags a runtime-created Node error: `error.code = 'ERR_X'` in builtin JS is routed
+/// through it by `route_error_codes` (the one shared rewrite for every builtin run). A native, see
+/// `install_call_frames`.
+pub(crate) const NODE_CODE_HELPER: &str = "__thaw_node_code";
+
+/// `src` with its simple `X.code = 'ERR_Y'` sites routed through the helper, computed once per `'static` text (the
+/// shared-prelude cache is keyed on the text's address, so the routed text must be stable).
+pub(crate) fn routed_builtin_source(src: &'static str) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static ROUTED: OnceLock<Mutex<HashMap<usize, &'static str>>> = OnceLock::new();
+    let mut routed = ROUTED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = src.as_ptr() as usize;
+    if let Some(text) = routed.get(&key) {
+        return text;
+    }
+    let text: &'static str = match thaw_node_builtins::route_error_codes(src, NODE_CODE_HELPER) {
+        Some(text) => Box::leak(text.into_boxed_str()),
+        None => src,
+    };
+    routed.insert(key, text);
+    text
+}
+
 impl Interp {
     /// A mark for `frame_truncate`: the depth of the running coroutine's segment. Relative to
     /// `frame_base`, so it stays valid when the coroutine is resumed at another depth of the shared stack.
@@ -66,5 +93,16 @@ impl Interp {
             Ok(it.array(items))
         });
         g.declare("__thaw_call_frames", f, true);
+        // `__thaw_node_code(error, code)`: sets `error.code` and the hidden flag that makes `String(error)` print
+        // `Name [CODE]: message`; the target of `route_error_codes` for every builtin run.
+        let g = self.global.clone();
+        let f = self.native(|_, _, a| {
+            if let Value::Object(o) = &arg(a, 0) {
+                put(o, "code", arg(a, 1));
+                put_hidden(o, "\0node", Value::str("1"));
+            }
+            Ok(arg(a, 1))
+        });
+        g.declare("__thaw_node_code", f, true);
     }
 }

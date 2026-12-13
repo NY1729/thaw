@@ -23,7 +23,7 @@ let nextId = 1;
 
 function nodeError(Ctor, code, message) {
   const error = new Ctor(message);
-  error.code = code;
+  __thaw_node_code(error, code);
   return error;
 }
 function received(value) {

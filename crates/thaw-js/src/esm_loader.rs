@@ -446,7 +446,7 @@ impl Interp {
             let loader = match it.lookup(&global, "__thaw_esm_loader") {
                 Some(f) if f.is_callable() => f,
                 _ => {
-                    let f = it.run_sloppy(LOADER_JS)?;
+                    let f = it.run_sloppy(crate::call_frames::routed_builtin_source(LOADER_JS))?;
                     it.global.declare("__thaw_esm_loader", f.clone(), true);
                     f
                 }

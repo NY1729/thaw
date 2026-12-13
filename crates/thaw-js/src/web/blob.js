@@ -24,7 +24,7 @@ const blobs = new WeakMap(), files = new WeakMap();
 const VIEWS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
   'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array'];
 
-function nodeError(Ctor, code, message) { const e = new Ctor(message); e.code = code; return e; }
+function nodeError(Ctor, code, message) { const e = new Ctor(message); __thaw_node_code(e, code); return e; }
 function received(value) {
   if (value === undefined || value === null) return 'Received ' + value;
   if (typeof value === 'function') return 'Received function ' + value.name;

@@ -15,6 +15,8 @@ pub fn source(name: &str) -> Option<&'static str> {
 
 mod events;
 mod paths;
+mod routing;
+pub use routing::route_error_codes;
 mod url;
 mod util;
 
