@@ -1,4 +1,56 @@
 impl<'a> FnLowerer<'a> {
+    /// `Buffer(x)` with `x` of type `any`: `typeof x === "number" ? Buffer.alloc(x) : Buffer.from(x)`.
+    fn lower_dynamic_legacy_buffer_call(&mut self, argument: &Expr) -> Result<HirExpr, String> {
+        use swc_ecma_ast::{BinaryOp, CondExpr, Ident, IdentName, MemberExpr, MemberProp, UnaryExpr, UnaryOp};
+        let sp = swc_common::DUMMY_SP;
+        let value = self.lower_expr(argument)?;
+        let ty = self.infer_expr_type(&value)?;
+        let name = format!("__thaw_buffer_arg_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), ty.clone());
+        let ident = || Expr::Ident(Ident::new_no_ctxt(name.clone().into(), sp));
+        let call = |property: &str, arg: Expr| {
+            Expr::Call(swc_ecma_ast::CallExpr {
+                span: sp,
+                ctxt: swc_common::SyntaxContext::empty(),
+                callee: swc_ecma_ast::Callee::Expr(Box::new(Expr::Member(MemberExpr {
+                    span: sp,
+                    obj: Box::new(Expr::Ident(Ident::new_no_ctxt("Buffer".into(), sp))),
+                    prop: MemberProp::Ident(IdentName::new(property.into(), sp)),
+                }))),
+                args: vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(arg) }],
+                type_args: None,
+            })
+        };
+        let number = Expr::TsAs(swc_ecma_ast::TsAsExpr {
+            span: sp,
+            expr: Box::new(ident()),
+            type_ann: Box::new(swc_ecma_ast::TsType::TsKeywordType(swc_ecma_ast::TsKeywordType {
+                span: sp,
+                kind: swc_ecma_ast::TsKeywordTypeKind::TsNumberKeyword,
+            })),
+        });
+        let test = Expr::Bin(swc_ecma_ast::BinExpr {
+            span: sp,
+            op: BinaryOp::EqEqEq,
+            left: Box::new(Expr::Unary(UnaryExpr { span: sp, op: UnaryOp::TypeOf, arg: Box::new(ident()) })),
+            right: Box::new(Expr::Lit(Lit::Str(swc_ecma_ast::Str { span: sp, value: "number".into(), raw: None }))),
+        });
+        let conditional = Expr::Cond(CondExpr {
+            span: sp,
+            test: Box::new(test),
+            cons: Box::new(call("alloc", number)),
+            alt: Box::new(call("from", ident())),
+        });
+        let warn = self.lower_expr(&legacy_buffer_warning_expr())?;
+        let warn_type = self.infer_expr_type(&warn)?;
+        let warn_name = format!("__thaw_dep0005_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(warn_name.clone(), warn_type.clone());
+        let lowered = self.lower_expr(&conditional)?;
+        self.wrap_call_argument_bindings(lowered, &[(warn_name, warn_type, warn), (name, ty, value)])
+    }
+
     /// Legacy `Buffer(x)` / `new Buffer(x)` (Node DEP0005, still callable): a number argument is
     /// `Buffer.alloc(n)` (zero-filled), any other is `Buffer.from(...)`, the same split as Node's
     /// `Buffer()` body. The call is rewritten to the static `Buffer.alloc` / `Buffer.from` form.
@@ -22,6 +74,10 @@ impl<'a> FnLowerer<'a> {
                 lowered
             }
         };
+        // A dynamic first argument: `typeof` decides at run time, as Node's `Buffer()` body does.
+        if args.len() == 1 && matches!(first_type, Some(HirType::Json | HirType::JsValue)) {
+            return self.lower_dynamic_legacy_buffer_call(&first.expr);
+        }
         let property = match first_type {
             Some(HirType::F64) if args.len() == 1 => "alloc",
             // `new Buffer(42, 'utf8')`: Node reads the first argument as the string to encode and rejects the number.
@@ -3383,7 +3439,20 @@ impl<'a> FnLowerer<'a> {
                 // path at all (`lower_dynamic_value_method_call` also
                 // requires `HirType::JsValue`, further down), regressing
                 // a working error into "call to undeclared function".
-                let receiver_type = self.peek_type_without_lowering(&member.obj);
+                let mut receiver_type = self.peek_type_without_lowering(&member.obj);
+                // `(call() as any).get()`: peek reports the assertion (`any`, or nothing), but the
+                // wrapped value may still be a live `JsValue`; ask the pure lowering of the receiver
+                // (discarded, the ordinary path re-lowers it).
+                if matches!(receiver_type, None | Some(HirType::Json))
+                    && !std::ptr::eq(peel_type_wrappers(&member.obj), member.obj.as_ref())
+                    && self
+                        .lower_expr(&member.obj)
+                        .ok()
+                        .and_then(|value| self.infer_expr_type(&value).ok())
+                        == Some(HirType::JsValue)
+                {
+                    receiver_type = Some(HirType::JsValue);
+                }
                 let private_primitive_receiver = matches!(
                     receiver_type.as_ref(),
                     Some(HirType::NonArrowReceiver(inner))
@@ -3472,7 +3541,7 @@ impl<'a> FnLowerer<'a> {
                         | "getOrInsert"
                         | "getOrInsertComputed"
                 ) && (self.receiver_is_map_or_set(&member.obj)
-                    || self.peek_type_without_lowering(&member.obj) == Some(HirType::Json)
+                    || (self.peek_type_without_lowering(&member.obj) == Some(HirType::Json) && !receiver_is_dynamic)
                     || (property.sym == *"set" && self.receiver_is_bytes(&member.obj)))
                 {
                     return self.lower_native_instance_builtin(member, property, call);

@@ -1,0 +1,5 @@
+{
+  "name": "a BigInt toLocaleString formats exact digits with grouping like Node",
+  "expect": "matched",
+  "source": "function main(): void {\n  const big = 12345678901234567890n;\n  console.log(big.toLocaleString(\"en-US\"), (1234567n).toLocaleString(\"de-DE\"), (-9007199254740993n).toLocaleString(\"en-US\"), (0n).toLocaleString(\"en-US\"));\n  console.log(big.toLocaleString(\"en-US\", { style: \"currency\", currency: \"USD\" }), big.toLocaleString(\"de-DE\", { useGrouping: false }));\n}\n"
+}
