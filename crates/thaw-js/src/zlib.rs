@@ -248,6 +248,13 @@ pub(crate) fn install(it: &mut Interp) {
         ))
     });
     g.declare("__thaw_zlib_stream_drop", f, true);
+    let f = it.native(|it, _, a| {
+        let h = it.num(&arg(a, 0)) as u32;
+        Ok(Value::Bool(
+            STREAMS.with(|m| m.borrow().get(&h).is_some_and(|s| s.pending())),
+        ))
+    });
+    g.declare("__thaw_zlib_stream_pending", f, true);
     #[cfg(feature = "zstd")]
     {
         let f = it.native(|it, _, a| {
@@ -481,6 +488,66 @@ fn inflate_with_dictionary(
     }
 }
 
+/// Input queue the Brotli decoder pulls from: `WouldBlock` when drained (more may be written), EOF once `eof` is set.
+#[derive(Default)]
+struct BrotliQueue {
+    bytes: std::collections::VecDeque<u8>,
+    eof: bool,
+}
+
+impl Read for BrotliQueue {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.bytes.is_empty() {
+            return if self.eof {
+                Ok(0)
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            };
+        }
+        let n = buf.len().min(self.bytes.len());
+        for (slot, byte) in buf.iter_mut().zip(self.bytes.drain(..n)) {
+            *slot = byte;
+        }
+        Ok(n)
+    }
+}
+
+/// Maximum decoded bytes one stream call returns; the JS side keeps calling (backpressure-aware) while `pending`.
+const BROTLI_CHUNK: usize = 16 * 1024;
+
+/// Pull-style Brotli decoder so a decompression bomb is produced one bounded chunk at a time instead of all at once.
+struct BrotliPull {
+    reader: brotli::Decompressor<BrotliQueue>,
+    pending: bool,
+}
+
+impl BrotliPull {
+    fn new() -> Self {
+        Self {
+            reader: brotli::Decompressor::new(BrotliQueue::default(), 4096),
+            pending: false,
+        }
+    }
+
+    /// Decode up to `limit` bytes (`usize::MAX` for all); `pending` records whether the limit was hit.
+    fn pull(&mut self, limit: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        self.pending = false;
+        while out.len() < limit {
+            let want = buf.len().min(limit - out.len());
+            match self.reader.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        self.pending = out.len() >= limit;
+        Ok(out)
+    }
+}
+
 enum WebZlibWriter {
     GzipEncoder(flate2::write::GzEncoder<Vec<u8>>),
     ZlibEncoder(flate2::write::ZlibEncoder<Vec<u8>>),
@@ -489,7 +556,7 @@ enum WebZlibWriter {
     ZlibDecoder(Inflate),
     DeflateDecoder(Inflate),
     BrotliEncoder(Box<brotli::CompressorWriter<Vec<u8>>>),
-    BrotliDecoder(Box<brotli::DecompressorWriter<Vec<u8>>>),
+    BrotliDecoder(Box<BrotliPull>),
     #[cfg(feature = "zstd")]
     ZstdEncoder(zstd::Compressor),
     #[cfg(feature = "zstd")]
@@ -639,6 +706,11 @@ struct WebZlibStream {
 }
 
 impl WebZlibStream {
+    /// Whether the last write stopped at the per-call output cap with more decoded bytes waiting.
+    fn pending(&self) -> bool {
+        matches!(&self.writer, WebZlibWriter::BrotliDecoder(d) if d.pending)
+    }
+
     fn new(operation: &str, format: &str, options: &ZlibOptions) -> io::Result<Self> {
         let compression = options.compression();
         let encoder_state = |zlib_header: bool| -> io::Result<flate2::Compress> {
@@ -674,9 +746,7 @@ impl WebZlibStream {
             ("compress", "brotli") => WebZlibWriter::BrotliEncoder(Box::new(
                 brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22),
             )),
-            ("decompress", "brotli") => WebZlibWriter::BrotliDecoder(Box::new(
-                brotli::DecompressorWriter::new(Vec::new(), 4096),
-            )),
+            ("decompress", "brotli") => WebZlibWriter::BrotliDecoder(Box::new(BrotliPull::new())),
             #[cfg(feature = "zstd")]
             ("compress", "zstd") => WebZlibWriter::ZstdEncoder(zstd::Compressor::new(options)?),
             #[cfg(feature = "zstd")]
@@ -707,7 +777,10 @@ impl WebZlibStream {
             WebZlibWriter::ZlibDecoder(writer) => write!(writer),
             WebZlibWriter::DeflateDecoder(writer) => write!(writer),
             WebZlibWriter::BrotliEncoder(writer) => write!(writer),
-            WebZlibWriter::BrotliDecoder(writer) => write!(writer),
+            WebZlibWriter::BrotliDecoder(decoder) => {
+                decoder.reader.get_mut().bytes.extend(input);
+                decoder.pull(BROTLI_CHUNK)?
+            }
             #[cfg(feature = "zstd")]
             WebZlibWriter::ZstdEncoder(writer) => writer.write(
                 input,
@@ -752,10 +825,11 @@ impl WebZlibStream {
                 writer.flush()?;
                 (*writer).into_inner()
             }
-            WebZlibWriter::BrotliDecoder(mut writer) => {
-                writer.write_all(input)?;
-                writer.flush()?;
-                (*writer).into_inner().map_err(|_| {
+            WebZlibWriter::BrotliDecoder(mut decoder) => {
+                let queue = decoder.reader.get_mut();
+                queue.bytes.extend(input);
+                queue.eof = true;
+                decoder.pull(usize::MAX).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid Brotli stream")
                 })?
             }
