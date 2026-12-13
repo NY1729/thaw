@@ -231,13 +231,11 @@ impl<'ctx> HirCompiler<'ctx> {
             }
             "constructDynamicValue" => self.compile_construct_dynamic_value(args),
             // Family 2 (AOT class extending a JS-realm class): IR shape in thaw-hir `module/js_base.rs`.
-            // Intrinsics (not realm globals): `__thaw_construct_derived`, `__thaw_aot_class_handle`,
-            // `__thaw_register_aot_class`, `__thaw_aot_base_handle`, `__thaw_aot_constructed`.
-            thaw_hir::compiler_helpers::CONSTRUCT_DERIVED => self.compile_construct_derived(args),
-            thaw_hir::compiler_helpers::AOT_CLASS_HANDLE => self.compile_aot_class_handle(args),
-            thaw_hir::compiler_helpers::REGISTER_AOT_CLASS => self.compile_register_aot_class(args),
-            thaw_hir::compiler_helpers::AOT_BASE_HANDLE => self.compile_aot_base_handle(args),
-            thaw_hir::compiler_helpers::AOT_CONSTRUCTED => self.compile_aot_constructed(args),
+            "__thaw_construct_derived" => self.compile_construct_derived(args),
+            "__thaw_aot_class_handle" => self.compile_aot_class_handle(args),
+            "__thaw_register_aot_class" => self.compile_register_aot_class(args),
+            "__thaw_aot_base_handle" => self.compile_aot_base_handle(args),
+            "__thaw_aot_constructed" => self.compile_aot_constructed(args),
             "loadNativeAddon" => self.compile_load_native_addon(args),
             "loadNativeAddonEmbedded" => self.compile_load_embedded_native_addon(args),
             "embedExecutable" => self.compile_embed_executable(args),
