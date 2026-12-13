@@ -1712,15 +1712,221 @@ impl<'ctx> HirCompiler<'ctx> {
             constructor,
             "construct_dynamic_callee_cleanup",
             |this, constructor| {
-                this.compile_construct_dynamic_value_body(constructor, json_args)
+                this.compile_construct_dynamic_value_body(constructor, json_args, None)
             },
         )
+    }
+
+    /// `__thaw_construct_derived(base, json_args, new_target, this)`: `super(...)` of an AOT class with a JS
+    /// base (`thaw_tjs_construct_derived`). The result is the pair's own lease on the base instance.
+    pub(super) fn compile_construct_derived(
+        &mut self,
+        args: &[HirExpr],
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let [constructor, json_args, new_target, aot] = args else {
+            return Err("__thaw_construct_derived expects base, arguments, new.target and the object".into());
+        };
+        self.compile_with_owned_inline_dynamic_callee(
+            constructor,
+            "construct_derived_callee_cleanup",
+            |this, constructor| {
+                let new_target = this.compile_expr(new_target)?;
+                let aot = this.compile_expr(aot)?;
+                this.compile_construct_dynamic_value_body(
+                    constructor, json_args, Some((new_target, aot)),
+                )
+            },
+        )
+    }
+
+    /// `__thaw_register_aot_class(base, name, layout, (kind, key, thunk)...)`: builds `C'`
+    /// (`thaw_tjs_register_aot_class`) and releases the thunk handles it was given.
+    pub(super) fn compile_register_aot_class(
+        &mut self,
+        args: &[HirExpr],
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let [base, name, layout, members @ ..] = args else {
+            return Err("__thaw_register_aot_class expects base, name and layout".into());
+        };
+        if members.len() % 3 != 0 {
+            return Err("__thaw_register_aot_class members come in (kind, key, thunk) triples".into());
+        }
+        let literal = |expr: &HirExpr| match expr {
+            HirExpr::Lit(HirLit::Str(text)) => Ok(text.clone()),
+            _ => Err("__thaw_register_aot_class expects literal names".to_string()),
+        };
+        self.js_mark_handles_used();
+        let name = literal(name)?;
+        let layout = literal(layout)?;
+        self.compile_with_owned_inline_dynamic_callee(
+            base,
+            "register_aot_class_base_cleanup",
+            |this, base| {
+                let i64_type = this.context.i64_type();
+                let i8_type = this.context.i8_type();
+                let ptr_type = this.context.ptr_type(AddressSpace::default());
+                let count = members.len() / 3;
+                let slots = count.max(1) as u32;
+                let names = this.builder.build_alloca(ptr_type.array_type(slots), "aot_member_names")
+                    .map_err(|error| error.to_string())?;
+                let kinds = this.builder.build_alloca(i8_type.array_type(slots), "aot_member_kinds")
+                    .map_err(|error| error.to_string())?;
+                let fns = this.builder.build_alloca(i64_type.array_type(slots), "aot_member_fns")
+                    .map_err(|error| error.to_string())?;
+                let mut handles = Vec::new();
+                for (index, member) in members.chunks(3).enumerate() {
+                    let HirExpr::Lit(HirLit::F64(kind)) = &member[0] else {
+                        return Err("__thaw_register_aot_class member kind must be a literal".into());
+                    };
+                    let key = this.intern_string(&literal(&member[1])?, "aot_member_name")
+                        .map_err(|error| error.to_string())?;
+                    let thunk = this.compile_expr(&member[2])?.into_int_value();
+                    handles.push(thunk);
+                    let at = |this: &mut Self, array, element, label: &str| unsafe {
+                        this.builder.build_in_bounds_gep(
+                            element, array,
+                            &[i64_type.const_zero(), i64_type.const_int(index as u64, false)],
+                            label,
+                        )
+                    }.map_err(|error| error.to_string());
+                    let slot = at(this, names, ptr_type.array_type(slots), "aot_member_name_slot")?;
+                    this.builder.build_store(slot, key.as_pointer_value()).map_err(|error| error.to_string())?;
+                    let slot = at(this, kinds, i8_type.array_type(slots), "aot_member_kind_slot")?;
+                    this.builder.build_store(slot, i8_type.const_int(*kind as u64, false))
+                        .map_err(|error| error.to_string())?;
+                    let slot = at(this, fns, i64_type.array_type(slots), "aot_member_fn_slot")?;
+                    this.builder.build_store(slot, thunk).map_err(|error| error.to_string())?;
+                }
+                let name = this.intern_string(&name, "aot_class_name").map_err(|error| error.to_string())?;
+                let layout = this.intern_string(&layout, "aot_class_layout").map_err(|error| error.to_string())?;
+                let result = this.builder.build_call(
+                    this.module.get_function("thaw_tjs_register_aot_class").unwrap(),
+                    &[
+                        base.into(), name.as_pointer_value().into(), layout.as_pointer_value().into(),
+                        i64_type.const_int(count as u64, false).into(),
+                        names.into(), kinds.into(), fns.into(),
+                    ],
+                    "register_aot_class_result",
+                ).map_err(|error| error.to_string())?
+                    .try_as_basic_value().basic().unwrap().into_struct_value();
+                for handle in handles {
+                    this.builder.build_call(
+                        this.module.get_function("thaw_tjs_release_handle").unwrap(),
+                        &[handle.into()],
+                        "release_aot_member_thunk",
+                    ).map_err(|error| error.to_string())?;
+                }
+                this.finish_handle_result(result, "register_aot_class")
+            },
+        )
+    }
+
+    /// `__thaw_aot_class_handle("C")`: the handle of `C'`, built once by the class's registration function.
+    pub(super) fn compile_aot_class_handle(
+        &mut self,
+        args: &[HirExpr],
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let [HirExpr::Lit(HirLit::Str(class))] = args else {
+            return Err("__thaw_aot_class_handle expects a class name literal".into());
+        };
+        self.js_mark_handles_used();
+        let i64_type = self.context.i64_type();
+        let global_name = format!("__thaw_aot_class_handle_{class}");
+        let cache = match self.module.get_global(&global_name) {
+            Some(global) => global,
+            None => {
+                let global = self.module.add_global(i64_type, None, &global_name);
+                global.set_initializer(&i64_type.const_zero());
+                global.set_linkage(Linkage::Internal);
+                global
+            }
+        };
+        let cached = self.builder.build_load(i64_type, cache.as_pointer_value(), "aot_class_cached")
+            .map_err(|error| error.to_string())?.into_int_value();
+        let missing = self.builder.build_int_compare(
+            IntPredicate::EQ, cached, i64_type.const_zero(), "aot_class_missing",
+        ).map_err(|error| error.to_string())?;
+        let function = self.current_function();
+        let build = self.context.append_basic_block(function, "aot_class_register");
+        let done = self.context.append_basic_block(function, "aot_class_ready");
+        let from = self.builder.get_insert_block().unwrap();
+        self.builder.build_conditional_branch(missing, build, done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(build);
+        let registration = HirExpr::Call(
+            Box::new(HirExpr::Var(thaw_hir::compiler_helpers::aot_class_registration_symbol(class))),
+            Vec::new(),
+        );
+        let built = self.compile_expr(&registration)?.into_int_value();
+        self.builder.build_store(cache.as_pointer_value(), built).map_err(|error| error.to_string())?;
+        let built_end = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(i64_type, "aot_class_handle").map_err(|error| error.to_string())?;
+        phi.add_incoming(&[(&cached, from), (&built, built_end)]);
+        Ok(phi.as_basic_value())
+    }
+
+    /// `__thaw_aot_base_handle(object)`: a new lease on the base instance of an AOT object.
+    pub(super) fn compile_aot_base_handle(
+        &mut self,
+        args: &[HirExpr],
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let [object] = args else {
+            return Err("__thaw_aot_base_handle expects the object".into());
+        };
+        self.js_mark_handles_used();
+        let object = self.compile_expr(object)?;
+        Ok(self.builder.build_call(
+            self.module.get_function("thaw_tjs_aot_base_handle").unwrap(),
+            &[object.into()],
+            "aot_base_handle",
+        ).map_err(|error| error.to_string())?.try_as_basic_value().basic().unwrap())
+    }
+
+    /// `__thaw_aot_constructed(object)`: whether `super()` has returned.
+    pub(super) fn compile_aot_constructed(
+        &mut self,
+        args: &[HirExpr],
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let [object] = args else {
+            return Err("__thaw_aot_constructed expects the object".into());
+        };
+        self.js_mark_handles_used();
+        let object = self.compile_expr(object)?;
+        let flag = self.builder.build_call(
+            self.module.get_function("thaw_tjs_aot_constructed").unwrap(),
+            &[object.into()],
+            "aot_constructed",
+        ).map_err(|error| error.to_string())?.try_as_basic_value().basic().unwrap().into_int_value();
+        self.builder.build_int_compare(
+            IntPredicate::NE, flag, self.context.i8_type().const_zero(), "aot_constructed_bool",
+        ).map(Into::into).map_err(|error| error.to_string())
+    }
+
+    /// Unpacks a `{handle, error}` host result: stores the error as the pending exception and branches to the
+    /// handler when set; returns the handle.
+    fn finish_handle_result(
+        &mut self,
+        result: StructValue<'ctx>,
+        label: &str,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let value = self.builder.build_extract_value(result, 0, &format!("{label}_handle"))
+            .map_err(|error| error.to_string())?;
+        let error = self.builder.build_extract_value(result, 1, &format!("{label}_error"))
+            .map_err(|error| error.to_string())?;
+        self.builder.build_store(self.pending_exception().as_pointer_value(), error)
+            .map_err(|error| error.to_string())?;
+        self.clear_pending_native_text()?;
+        self.mark_pending_native_text(error)?;
+        self.branch_on_pending_exception()?;
+        Ok(value)
     }
 
     fn compile_construct_dynamic_value_body(
         &mut self,
         constructor: BasicValueEnum<'ctx>,
         json_args: &HirExpr,
+        derived: Option<(BasicValueEnum<'ctx>, BasicValueEnum<'ctx>)>,
     ) -> Result<BasicValueEnum<'ctx>, String> {
         self.js_mark_handles_used();
         // Arguments may carry live handles; encoding/decoding them needs the host operations.
@@ -1746,9 +1952,18 @@ impl<'ctx> HirCompiler<'ctx> {
             .builder
             .build_call(
                 self.module
-                    .get_function("thaw_tjs_construct_handle_graph_args_result")
+                    .get_function(if derived.is_some() {
+                        "thaw_tjs_construct_derived"
+                    } else {
+                        "thaw_tjs_construct_handle_graph_args_result"
+                    })
                     .unwrap(),
-                &[constructor.into(), text.into()],
+                &match derived {
+                    Some((new_target, aot)) => {
+                        vec![constructor.into(), text.into(), new_target.into(), aot.into()]
+                    }
+                    None => vec![constructor.into(), text.into()],
+                },
                 "construct_dynamic_result",
             )
             .map_err(|error| error.to_string())?
