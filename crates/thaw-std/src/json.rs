@@ -10973,9 +10973,12 @@ pub unsafe extern "C" fn thaw_json_is_host_arraybuffer(value: *const Value) -> u
     let Some(Value::Host(lease)) = (unsafe { value.as_ref() }) else {
         return 0;
     };
-    if host_query(lease, 4).as_deref() == Some("1") || host_query(lease, 11).as_deref() == Some("1")
-    {
+    if host_query(lease, 4).as_deref() == Some("1") {
         return 0;
+    }
+    // A Buffer/Uint8Array reads its bytes in one query (op 36) rather than one property read per element
+    if host_query(lease, 11).as_deref() == Some("1") {
+        return 1;
     }
     u8::from(host_query(lease, 31).is_some_and(|bytes| bytes != "null"))
 }
@@ -13072,6 +13075,37 @@ fn json_array_or_buffer_data(value: &Value) -> Option<std::borrow::Cow<'_, [Valu
 #[no_mangle]
 pub extern "C" fn thaw_json_to_number_array(value: *mut Value) -> *mut u8 {
     if let Some(Value::Host(lease)) = unsafe { value.as_ref() } {
+        if engine_is_thaw_js()
+            && host_query(lease, 4).as_deref() != Some("1")
+            && host_query(lease, 11).as_deref() == Some("1")
+        {
+            if HOST_ERROR.with(|error| error.borrow().is_some()) {
+                return std::ptr::null_mut();
+            }
+            if let Some(hex) = host_query(lease, 36) {
+                let digits = hex.as_bytes();
+                let output = thaw_arena::thaw_arena_alloc(8 + digits.len() / 2 * 8, 8);
+                if output.is_null() {
+                    return output;
+                }
+                let nibble = |byte: u8| {
+                    f64::from(if byte > b'9' {
+                        byte - b'a' + 10
+                    } else {
+                        byte - b'0'
+                    })
+                };
+                unsafe { (output as *mut i64).write((digits.len() / 2) as i64) };
+                for (index, pair) in digits.chunks_exact(2).enumerate() {
+                    let value = nibble(pair[0]) * 16.0 + nibble(pair[1]);
+                    unsafe { (output.add(8 + index * 8) as *mut f64).write(value) };
+                }
+                return output;
+            }
+            if HOST_ERROR.with(|error| error.borrow().is_some()) {
+                return std::ptr::null_mut();
+            }
+        }
         // thaw-js: an ArrayBuffer lease (a digest result) converts to its bytes where a number[] is requested
         if engine_is_thaw_js()
             && host_query(lease, 4).as_deref() != Some("1")
