@@ -10845,10 +10845,7 @@ fn write_plain(value: &Value, out: &mut Vec<u8>) {
                 return;
             }
             out.push(b'{');
-            for (index, (key, item)) in ordered_object_fields(fields)
-                .into_iter()
-                .enumerate()
-            {
+            for (index, (key, item)) in ordered_object_fields(fields).into_iter().enumerate() {
                 if index > 0 {
                     out.push(b',');
                 }
