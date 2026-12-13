@@ -374,6 +374,13 @@ fn http_date_at(secs: i64) -> String {
 thread_local! {
     /// `Keep-Alive: timeout=N` seconds of the server whose response is being rendered (`floor(keepAliveTimeout / 1000)`).
     static KEEP_ALIVE_SECONDS: Cell<u64> = const { Cell::new(5) };
+    /// Whether the response being rendered sends a `Date` header (`response.sendDate`).
+    static SEND_DATE: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Records `response.sendDate` for the `render_head` call that follows.
+fn note_send_date(context: &RequestContext) {
+    SEND_DATE.with(|cell| cell.set(context.response.send_date != 0));
 }
 
 /// Records the server's `keepAliveTimeout` for the `render_head` call that follows.
@@ -415,9 +422,11 @@ fn render_head(
         head.push_str(&value.replace(['\r', '\n'], ""));
         head.push_str("\r\n");
     }
-    if !headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("Date"))
+    // ponytail: read once per head; a `sendDate = false` noted for a response that never renders leaks to the next head.
+    if SEND_DATE.with(|cell| cell.replace(true))
+        && !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("Date"))
     {
         head.push_str(&format!("Date: {}\r\n", http_date()));
     }
@@ -781,6 +790,10 @@ struct ServerResponse {
     end_with_callback: *const NativeClosure,
     /// `response.strictContentLength`: a body that disagrees with the `Content-Length` header throws.
     strict_content_length: u64,
+    /// `response.sendDate`: `false` omits the `Date` header.
+    send_date: u64,
+    /// `response.shouldKeepAlive` (readable; the connection's own keep-alive decision still governs the wire).
+    should_keep_alive: u64,
 }
 
 #[derive(Clone)]
@@ -1047,6 +1060,8 @@ impl RequestContext {
                 write_with_callback: std::ptr::null(),
                 end_with_callback: std::ptr::null(),
                 strict_content_length: 0,
+                send_date: 1,
+                should_keep_alive: 1,
             },
             request: IncomingMessage {
                 method: std::ptr::null(),
@@ -3020,6 +3035,7 @@ fn stream_head_and_chunk(context: &mut RequestContext, payload: &[u8]) -> Vec<u8
         }
         let keep_alive = unsafe { (*context.connection).keep_alive };
         note_keep_alive_seconds(unsafe { &*context.connection });
+        note_send_date(context);
         outbound.extend(render_streaming_head(
             normalize_status(context.response.status_code),
             reason_of(context).as_deref(),
@@ -3109,6 +3125,7 @@ fn park_pending_context(
         http10_keep_alive(connection, &context.state.headers);
     }
     note_keep_alive_seconds(connection);
+    note_send_date(context);
     let mut head = render_streaming_head(
         normalize_status(context.response.status_code),
         reason_of(context).as_deref(),
@@ -3170,6 +3187,7 @@ fn finish_response(context: &mut RequestContext) {
     };
     http10_keep_alive(connection, &spec.headers);
     note_keep_alive_seconds(connection);
+    note_send_date(context);
     connection.response = render_response_for(spec, connection.keep_alive, connection.http10);
     // Deliberately does not write here: this runs inside the async
     // handler's resume, and any handler code after `response.end(...)`
@@ -3409,6 +3427,7 @@ fn run_server_callback(
             chunk_ends: std::mem::take(&mut context.state.chunk_ends),
             reason: reason_of(&context),
         };
+        note_send_date(&context);
         retire_finished_context(context);
         CallbackOutcome::Ready(spec)
     } else {
