@@ -561,12 +561,14 @@ impl<'ctx> HirCompiler<'ctx> {
                     Some(HirType::Tuple(elements)) => tuple_element_storage_bytes(&elements)?,
                     _ => ARRAY_ELEM_BYTES,
                 };
-                let elem_ptr = self.builder.build_call(
-                    self.module.get_function("thaw_array_ensure_index").unwrap(),
-                    &[handle.into(), self.context.i64_type().const_int(width, false).into(), index.into()],
-                    "array_write_slot",
-                ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
-                    .ok_or("array index storage returned no slot")?.into_pointer_value();
+                let elem_ptr = self.compile_inline_array_slot(InlineArraySource::Handle(handle), index, width, |this| {
+                    Ok(this.builder.build_call(
+                        this.module.get_function("thaw_array_ensure_index").unwrap(),
+                        &[handle.into(), this.context.i64_type().const_int(width, false).into(), index.into()],
+                        "array_write_slot",
+                    ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
+                        .ok_or("array index storage returned no slot")?.into_pointer_value())
+                })?;
                 let write = self.context.append_basic_block(self.current_function(), "array_write_valid");
                 let done = self.context.append_basic_block(self.current_function(), "array_write_done");
                 let valid = self.builder.build_is_not_null(elem_ptr, "array_write_in_range")
@@ -580,6 +582,11 @@ impl<'ctx> HirCompiler<'ctx> {
                 let index = self.builder.build_float_to_unsigned_int(index, self.context.i64_type(), "array_write_index")
                     .map_err(|error| error.to_string())?;
                 let presence = self.compile_array_presence(handle)?;
+                let mark_bb = self.context.append_basic_block(self.current_function(), "array_mark_present");
+                let marked_bb = self.context.append_basic_block(self.current_function(), "array_marked");
+                let has_mask = self.builder.build_is_not_null(presence, "array_has_mask").map_err(|e| e.to_string())?;
+                self.builder.build_conditional_branch(has_mask, mark_bb, marked_bb).map_err(|e| e.to_string())?;
+                self.builder.position_at_end(mark_bb);
                 self.builder
                     .build_call(
                         self.module
@@ -589,6 +596,8 @@ impl<'ctx> HirCompiler<'ctx> {
                         "array_presence_mark",
                     )
                     .map_err(|e| e.to_string())?;
+                self.builder.build_unconditional_branch(marked_bb).map_err(|e| e.to_string())?;
+                self.builder.position_at_end(marked_bb);
                 self.revoke_fresh_owned_json_result(val)?;
                 self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
                 self.builder.position_at_end(done);
