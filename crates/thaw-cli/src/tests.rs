@@ -2444,6 +2444,7 @@ include!("tests/native_request_pause.rs");
 include!("tests/http_pipelined_garbage.rs");
 
 include!("tests/array_callable_expression.rs");
+include!("tests/intl_unit_matrix.rs");
 
 include!("tests/native_http_arena.rs");
 
