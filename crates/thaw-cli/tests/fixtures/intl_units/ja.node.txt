@@ -1,0 +1,171 @@
+acre short: 0 ac | 1 ac | 1.5 ac | 2 ac | -3 ac | 1,234,567.891 ac | NaN ac | -∞ ac | -0 ac
+acre narrow: 0ac | 1ac | 1.5ac | 2ac | -3ac | 1,234,567.891ac | NaNac | -∞ac | -0ac
+acre long: 0 エーカー | 1 エーカー | 1.5 エーカー | 2 エーカー | -3 エーカー | 1,234,567.891 エーカー | NaN エーカー | -∞ エーカー | -0 エーカー
+bit short: 0 bit | 1 bit | 1.5 bit | 2 bit | -3 bit | 1,234,567.891 bit | NaN bit | -∞ bit | -0 bit
+bit narrow: 0b | 1b | 1.5b | 2b | -3b | 1,234,567.891b | NaNb | -∞b | -0b
+bit long: 0 ビット | 1 ビット | 1.5 ビット | 2 ビット | -3 ビット | 1,234,567.891 ビット | NaN ビット | -∞ ビット | -0 ビット
+byte short: 0 byte | 1 byte | 1.5 byte | 2 byte | -3 byte | 1,234,567.891 byte | NaN byte | -∞ byte | -0 byte
+byte narrow: 0B | 1B | 1.5B | 2B | -3B | 1,234,567.891B | NaNB | -∞B | -0B
+byte long: 0 バイト | 1 バイト | 1.5 バイト | 2 バイト | -3 バイト | 1,234,567.891 バイト | NaN バイト | -∞ バイト | -0 バイト
+celsius short: 0°C | 1°C | 1.5°C | 2°C | -3°C | 1,234,567.891°C | NaN°C | -∞°C | -0°C
+celsius narrow: 0°C | 1°C | 1.5°C | 2°C | -3°C | 1,234,567.891°C | NaN°C | -∞°C | -0°C
+celsius long: 摂氏 0 度 | 摂氏 1 度 | 摂氏 1.5 度 | 摂氏 2 度 | 摂氏 -3 度 | 摂氏 1,234,567.891 度 | 摂氏 NaN 度 | 摂氏 -∞ 度 | 摂氏 -0 度
+centimeter short: 0 cm | 1 cm | 1.5 cm | 2 cm | -3 cm | 1,234,567.891 cm | NaN cm | -∞ cm | -0 cm
+centimeter narrow: 0cm | 1cm | 1.5cm | 2cm | -3cm | 1,234,567.891cm | NaNcm | -∞cm | -0cm
+centimeter long: 0 センチメートル | 1 センチメートル | 1.5 センチメートル | 2 センチメートル | -3 センチメートル | 1,234,567.891 センチメートル | NaN センチメートル | -∞ センチメートル | -0 センチメートル
+day short: 0 日 | 1 日 | 1.5 日 | 2 日 | -3 日 | 1,234,567.891 日 | NaN 日 | -∞ 日 | -0 日
+day narrow: 0d | 1d | 1.5d | 2d | -3d | 1,234,567.891d | NaNd | -∞d | -0d
+day long: 0 日 | 1 日 | 1.5 日 | 2 日 | -3 日 | 1,234,567.891 日 | NaN 日 | -∞ 日 | -0 日
+degree short: 0 度 | 1 度 | 1.5 度 | 2 度 | -3 度 | 1,234,567.891 度 | NaN 度 | -∞ 度 | -0 度
+degree narrow: 0° | 1° | 1.5° | 2° | -3° | 1,234,567.891° | NaN° | -∞° | -0°
+degree long: 0 度 | 1 度 | 1.5 度 | 2 度 | -3 度 | 1,234,567.891 度 | NaN 度 | -∞ 度 | -0 度
+fahrenheit short: 0°F | 1°F | 1.5°F | 2°F | -3°F | 1,234,567.891°F | NaN°F | -∞°F | -0°F
+fahrenheit narrow: 0°F | 1°F | 1.5°F | 2°F | -3°F | 1,234,567.891°F | NaN°F | -∞°F | -0°F
+fahrenheit long: 華氏 0 度 | 華氏 1 度 | 華氏 1.5 度 | 華氏 2 度 | 華氏 -3 度 | 華氏 1,234,567.891 度 | 華氏 NaN 度 | 華氏 -∞ 度 | 華氏 -0 度
+fluid-ounce short: 0 fl oz | 1 fl oz | 1.5 fl oz | 2 fl oz | -3 fl oz | 1,234,567.891 fl oz | NaN fl oz | -∞ fl oz | -0 fl oz
+fluid-ounce narrow: 0fl oz | 1fl oz | 1.5fl oz | 2fl oz | -3fl oz | 1,234,567.891fl oz | NaNfl oz | -∞fl oz | -0fl oz
+fluid-ounce long: 0 液量オンス | 1 液量オンス | 1.5 液量オンス | 2 液量オンス | -3 液量オンス | 1,234,567.891 液量オンス | NaN 液量オンス | -∞ 液量オンス | -0 液量オンス
+foot short: 0 ft | 1 ft | 1.5 ft | 2 ft | -3 ft | 1,234,567.891 ft | NaN ft | -∞ ft | -0 ft
+foot narrow: 0′ | 1′ | 1.5′ | 2′ | -3′ | 1,234,567.891′ | NaN′ | -∞′ | -0′
+foot long: 0 フィート | 1 フィート | 1.5 フィート | 2 フィート | -3 フィート | 1,234,567.891 フィート | NaN フィート | -∞ フィート | -0 フィート
+gallon short: 0 gal | 1 gal | 1.5 gal | 2 gal | -3 gal | 1,234,567.891 gal | NaN gal | -∞ gal | -0 gal
+gallon narrow: 0gal | 1gal | 1.5gal | 2gal | -3gal | 1,234,567.891gal | NaNgal | -∞gal | -0gal
+gallon long: 0 ガロン | 1 ガロン | 1.5 ガロン | 2 ガロン | -3 ガロン | 1,234,567.891 ガロン | NaN ガロン | -∞ ガロン | -0 ガロン
+gigabit short: 0 Gb | 1 Gb | 1.5 Gb | 2 Gb | -3 Gb | 1,234,567.891 Gb | NaN Gb | -∞ Gb | -0 Gb
+gigabit narrow: 0Gb | 1Gb | 1.5Gb | 2Gb | -3Gb | 1,234,567.891Gb | NaNGb | -∞Gb | -0Gb
+gigabit long: 0 ギガビット | 1 ギガビット | 1.5 ギガビット | 2 ギガビット | -3 ギガビット | 1,234,567.891 ギガビット | NaN ギガビット | -∞ ギガビット | -0 ギガビット
+gigabyte short: 0 GB | 1 GB | 1.5 GB | 2 GB | -3 GB | 1,234,567.891 GB | NaN GB | -∞ GB | -0 GB
+gigabyte narrow: 0GB | 1GB | 1.5GB | 2GB | -3GB | 1,234,567.891GB | NaNGB | -∞GB | -0GB
+gigabyte long: 0 ギガバイト | 1 ギガバイト | 1.5 ギガバイト | 2 ギガバイト | -3 ギガバイト | 1,234,567.891 ギガバイト | NaN ギガバイト | -∞ ギガバイト | -0 ギガバイト
+gram short: 0 g | 1 g | 1.5 g | 2 g | -3 g | 1,234,567.891 g | NaN g | -∞ g | -0 g
+gram narrow: 0g | 1g | 1.5g | 2g | -3g | 1,234,567.891g | NaNg | -∞g | -0g
+gram long: 0 グラム | 1 グラム | 1.5 グラム | 2 グラム | -3 グラム | 1,234,567.891 グラム | NaN グラム | -∞ グラム | -0 グラム
+hectare short: 0 ha | 1 ha | 1.5 ha | 2 ha | -3 ha | 1,234,567.891 ha | NaN ha | -∞ ha | -0 ha
+hectare narrow: 0ha | 1ha | 1.5ha | 2ha | -3ha | 1,234,567.891ha | NaNha | -∞ha | -0ha
+hectare long: 0 ヘクタール | 1 ヘクタール | 1.5 ヘクタール | 2 ヘクタール | -3 ヘクタール | 1,234,567.891 ヘクタール | NaN ヘクタール | -∞ ヘクタール | -0 ヘクタール
+hour short: 0 時間 | 1 時間 | 1.5 時間 | 2 時間 | -3 時間 | 1,234,567.891 時間 | NaN 時間 | -∞ 時間 | -0 時間
+hour narrow: 0h | 1h | 1.5h | 2h | -3h | 1,234,567.891h | NaNh | -∞h | -0h
+hour long: 0 時間 | 1 時間 | 1.5 時間 | 2 時間 | -3 時間 | 1,234,567.891 時間 | NaN 時間 | -∞ 時間 | -0 時間
+inch short: 0 in | 1 in | 1.5 in | 2 in | -3 in | 1,234,567.891 in | NaN in | -∞ in | -0 in
+inch narrow: 0″ | 1″ | 1.5″ | 2″ | -3″ | 1,234,567.891″ | NaN″ | -∞″ | -0″
+inch long: 0 インチ | 1 インチ | 1.5 インチ | 2 インチ | -3 インチ | 1,234,567.891 インチ | NaN インチ | -∞ インチ | -0 インチ
+kilobit short: 0 kb | 1 kb | 1.5 kb | 2 kb | -3 kb | 1,234,567.891 kb | NaN kb | -∞ kb | -0 kb
+kilobit narrow: 0kb | 1kb | 1.5kb | 2kb | -3kb | 1,234,567.891kb | NaNkb | -∞kb | -0kb
+kilobit long: 0 キロビット | 1 キロビット | 1.5 キロビット | 2 キロビット | -3 キロビット | 1,234,567.891 キロビット | NaN キロビット | -∞ キロビット | -0 キロビット
+kilobyte short: 0 KB | 1 KB | 1.5 KB | 2 KB | -3 KB | 1,234,567.891 KB | NaN KB | -∞ KB | -0 KB
+kilobyte narrow: 0KB | 1KB | 1.5KB | 2KB | -3KB | 1,234,567.891KB | NaNKB | -∞KB | -0KB
+kilobyte long: 0 キロバイト | 1 キロバイト | 1.5 キロバイト | 2 キロバイト | -3 キロバイト | 1,234,567.891 キロバイト | NaN キロバイト | -∞ キロバイト | -0 キロバイト
+kilogram short: 0 kg | 1 kg | 1.5 kg | 2 kg | -3 kg | 1,234,567.891 kg | NaN kg | -∞ kg | -0 kg
+kilogram narrow: 0kg | 1kg | 1.5kg | 2kg | -3kg | 1,234,567.891kg | NaNkg | -∞kg | -0kg
+kilogram long: 0 キログラム | 1 キログラム | 1.5 キログラム | 2 キログラム | -3 キログラム | 1,234,567.891 キログラム | NaN キログラム | -∞ キログラム | -0 キログラム
+kilometer short: 0 km | 1 km | 1.5 km | 2 km | -3 km | 1,234,567.891 km | NaN km | -∞ km | -0 km
+kilometer narrow: 0km | 1km | 1.5km | 2km | -3km | 1,234,567.891km | NaNkm | -∞km | -0km
+kilometer long: 0 キロメートル | 1 キロメートル | 1.5 キロメートル | 2 キロメートル | -3 キロメートル | 1,234,567.891 キロメートル | NaN キロメートル | -∞ キロメートル | -0 キロメートル
+liter short: 0 L | 1 L | 1.5 L | 2 L | -3 L | 1,234,567.891 L | NaN L | -∞ L | -0 L
+liter narrow: 0L | 1L | 1.5L | 2L | -3L | 1,234,567.891L | NaNL | -∞L | -0L
+liter long: 0 リットル | 1 リットル | 1.5 リットル | 2 リットル | -3 リットル | 1,234,567.891 リットル | NaN リットル | -∞ リットル | -0 リットル
+megabit short: 0 Mb | 1 Mb | 1.5 Mb | 2 Mb | -3 Mb | 1,234,567.891 Mb | NaN Mb | -∞ Mb | -0 Mb
+megabit narrow: 0Mb | 1Mb | 1.5Mb | 2Mb | -3Mb | 1,234,567.891Mb | NaNMb | -∞Mb | -0Mb
+megabit long: 0 メガビット | 1 メガビット | 1.5 メガビット | 2 メガビット | -3 メガビット | 1,234,567.891 メガビット | NaN メガビット | -∞ メガビット | -0 メガビット
+megabyte short: 0 MB | 1 MB | 1.5 MB | 2 MB | -3 MB | 1,234,567.891 MB | NaN MB | -∞ MB | -0 MB
+megabyte narrow: 0MB | 1MB | 1.5MB | 2MB | -3MB | 1,234,567.891MB | NaNMB | -∞MB | -0MB
+megabyte long: 0 メガバイト | 1 メガバイト | 1.5 メガバイト | 2 メガバイト | -3 メガバイト | 1,234,567.891 メガバイト | NaN メガバイト | -∞ メガバイト | -0 メガバイト
+meter short: 0 m | 1 m | 1.5 m | 2 m | -3 m | 1,234,567.891 m | NaN m | -∞ m | -0 m
+meter narrow: 0m | 1m | 1.5m | 2m | -3m | 1,234,567.891m | NaNm | -∞m | -0m
+meter long: 0 メートル | 1 メートル | 1.5 メートル | 2 メートル | -3 メートル | 1,234,567.891 メートル | NaN メートル | -∞ メートル | -0 メートル
+microsecond short: 0 μs | 1 μs | 1.5 μs | 2 μs | -3 μs | 1,234,567.891 μs | NaN μs | -∞ μs | -0 μs
+microsecond narrow: 0μs | 1μs | 1.5μs | 2μs | -3μs | 1,234,567.891μs | NaNμs | -∞μs | -0μs
+microsecond long: 0 マイクロ秒 | 1 マイクロ秒 | 1.5 マイクロ秒 | 2 マイクロ秒 | -3 マイクロ秒 | 1,234,567.891 マイクロ秒 | NaN マイクロ秒 | -∞ マイクロ秒 | -0 マイクロ秒
+mile short: 0 mi | 1 mi | 1.5 mi | 2 mi | -3 mi | 1,234,567.891 mi | NaN mi | -∞ mi | -0 mi
+mile narrow: 0mi | 1mi | 1.5mi | 2mi | -3mi | 1,234,567.891mi | NaNmi | -∞mi | -0mi
+mile long: 0 マイル | 1 マイル | 1.5 マイル | 2 マイル | -3 マイル | 1,234,567.891 マイル | NaN マイル | -∞ マイル | -0 マイル
+mile-scandinavian short: 0 smi | 1 smi | 1.5 smi | 2 smi | -3 smi | 1,234,567.891 smi | NaN smi | -∞ smi | -0 smi
+mile-scandinavian narrow: 0smi | 1smi | 1.5smi | 2smi | -3smi | 1,234,567.891smi | NaNsmi | -∞smi | -0smi
+mile-scandinavian long: 0 スカンジナビアマイル | 1 スカンジナビアマイル | 1.5 スカンジナビアマイル | 2 スカンジナビアマイル | -3 スカンジナビアマイル | 1,234,567.891 スカンジナビアマイル | NaN スカンジナビアマイル | -∞ スカンジナビアマイル | -0 スカンジナビアマイル
+milliliter short: 0 ml | 1 ml | 1.5 ml | 2 ml | -3 ml | 1,234,567.891 ml | NaN ml | -∞ ml | -0 ml
+milliliter narrow: 0ml | 1ml | 1.5ml | 2ml | -3ml | 1,234,567.891ml | NaNml | -∞ml | -0ml
+milliliter long: 0 ミリリットル | 1 ミリリットル | 1.5 ミリリットル | 2 ミリリットル | -3 ミリリットル | 1,234,567.891 ミリリットル | NaN ミリリットル | -∞ ミリリットル | -0 ミリリットル
+millimeter short: 0 mm | 1 mm | 1.5 mm | 2 mm | -3 mm | 1,234,567.891 mm | NaN mm | -∞ mm | -0 mm
+millimeter narrow: 0mm | 1mm | 1.5mm | 2mm | -3mm | 1,234,567.891mm | NaNmm | -∞mm | -0mm
+millimeter long: 0 ミリメートル | 1 ミリメートル | 1.5 ミリメートル | 2 ミリメートル | -3 ミリメートル | 1,234,567.891 ミリメートル | NaN ミリメートル | -∞ ミリメートル | -0 ミリメートル
+millisecond short: 0 ms | 1 ms | 1.5 ms | 2 ms | -3 ms | 1,234,567.891 ms | NaN ms | -∞ ms | -0 ms
+millisecond narrow: 0ms | 1ms | 1.5ms | 2ms | -3ms | 1,234,567.891ms | NaNms | -∞ms | -0ms
+millisecond long: 0 ミリ秒 | 1 ミリ秒 | 1.5 ミリ秒 | 2 ミリ秒 | -3 ミリ秒 | 1,234,567.891 ミリ秒 | NaN ミリ秒 | -∞ ミリ秒 | -0 ミリ秒
+minute short: 0 分 | 1 分 | 1.5 分 | 2 分 | -3 分 | 1,234,567.891 分 | NaN 分 | -∞ 分 | -0 分
+minute narrow: 0m | 1m | 1.5m | 2m | -3m | 1,234,567.891m | NaNm | -∞m | -0m
+minute long: 0 分 | 1 分 | 1.5 分 | 2 分 | -3 分 | 1,234,567.891 分 | NaN 分 | -∞ 分 | -0 分
+month short: 0 か月 | 1 か月 | 1.5 か月 | 2 か月 | -3 か月 | 1,234,567.891 か月 | NaN か月 | -∞ か月 | -0 か月
+month narrow: 0m | 1m | 1.5m | 2m | -3m | 1,234,567.891m | NaNm | -∞m | -0m
+month long: 0 か月 | 1 か月 | 1.5 か月 | 2 か月 | -3 か月 | 1,234,567.891 か月 | NaN か月 | -∞ か月 | -0 か月
+nanosecond short: 0 ns | 1 ns | 1.5 ns | 2 ns | -3 ns | 1,234,567.891 ns | NaN ns | -∞ ns | -0 ns
+nanosecond narrow: 0ns | 1ns | 1.5ns | 2ns | -3ns | 1,234,567.891ns | NaNns | -∞ns | -0ns
+nanosecond long: 0 ナノ秒 | 1 ナノ秒 | 1.5 ナノ秒 | 2 ナノ秒 | -3 ナノ秒 | 1,234,567.891 ナノ秒 | NaN ナノ秒 | -∞ ナノ秒 | -0 ナノ秒
+ounce short: 0 oz | 1 oz | 1.5 oz | 2 oz | -3 oz | 1,234,567.891 oz | NaN oz | -∞ oz | -0 oz
+ounce narrow: 0oz | 1oz | 1.5oz | 2oz | -3oz | 1,234,567.891oz | NaNoz | -∞oz | -0oz
+ounce long: 0 オンス | 1 オンス | 1.5 オンス | 2 オンス | -3 オンス | 1,234,567.891 オンス | NaN オンス | -∞ オンス | -0 オンス
+percent short: 0% | 1% | 1.5% | 2% | -3% | 1,234,567.891% | NaN% | -∞% | -0%
+percent narrow: 0% | 1% | 1.5% | 2% | -3% | 1,234,567.891% | NaN% | -∞% | -0%
+percent long: 0 パーセント | 1 パーセント | 1.5 パーセント | 2 パーセント | -3 パーセント | 1,234,567.891 パーセント | NaN パーセント | -∞ パーセント | -0 パーセント
+petabyte short: 0 PB | 1 PB | 1.5 PB | 2 PB | -3 PB | 1,234,567.891 PB | NaN PB | -∞ PB | -0 PB
+petabyte narrow: 0PB | 1PB | 1.5PB | 2PB | -3PB | 1,234,567.891PB | NaNPB | -∞PB | -0PB
+petabyte long: 0 ペタバイト | 1 ペタバイト | 1.5 ペタバイト | 2 ペタバイト | -3 ペタバイト | 1,234,567.891 ペタバイト | NaN ペタバイト | -∞ ペタバイト | -0 ペタバイト
+pound short: 0 lb | 1 lb | 1.5 lb | 2 lb | -3 lb | 1,234,567.891 lb | NaN lb | -∞ lb | -0 lb
+pound narrow: 0lb | 1lb | 1.5lb | 2lb | -3lb | 1,234,567.891lb | NaNlb | -∞lb | -0lb
+pound long: 0 ポンド | 1 ポンド | 1.5 ポンド | 2 ポンド | -3 ポンド | 1,234,567.891 ポンド | NaN ポンド | -∞ ポンド | -0 ポンド
+second short: 0 秒 | 1 秒 | 1.5 秒 | 2 秒 | -3 秒 | 1,234,567.891 秒 | NaN 秒 | -∞ 秒 | -0 秒
+second narrow: 0s | 1s | 1.5s | 2s | -3s | 1,234,567.891s | NaNs | -∞s | -0s
+second long: 0 秒 | 1 秒 | 1.5 秒 | 2 秒 | -3 秒 | 1,234,567.891 秒 | NaN 秒 | -∞ 秒 | -0 秒
+stone short: 0 st | 1 st | 1.5 st | 2 st | -3 st | 1,234,567.891 st | NaN st | -∞ st | -0 st
+stone narrow: 0st | 1st | 1.5st | 2st | -3st | 1,234,567.891st | NaNst | -∞st | -0st
+stone long: 0 ストーン | 1 ストーン | 1.5 ストーン | 2 ストーン | -3 ストーン | 1,234,567.891 ストーン | NaN ストーン | -∞ ストーン | -0 ストーン
+terabit short: 0 Tb | 1 Tb | 1.5 Tb | 2 Tb | -3 Tb | 1,234,567.891 Tb | NaN Tb | -∞ Tb | -0 Tb
+terabit narrow: 0Tb | 1Tb | 1.5Tb | 2Tb | -3Tb | 1,234,567.891Tb | NaNTb | -∞Tb | -0Tb
+terabit long: 0 テラビット | 1 テラビット | 1.5 テラビット | 2 テラビット | -3 テラビット | 1,234,567.891 テラビット | NaN テラビット | -∞ テラビット | -0 テラビット
+terabyte short: 0 TB | 1 TB | 1.5 TB | 2 TB | -3 TB | 1,234,567.891 TB | NaN TB | -∞ TB | -0 TB
+terabyte narrow: 0TB | 1TB | 1.5TB | 2TB | -3TB | 1,234,567.891TB | NaNTB | -∞TB | -0TB
+terabyte long: 0 テラバイト | 1 テラバイト | 1.5 テラバイト | 2 テラバイト | -3 テラバイト | 1,234,567.891 テラバイト | NaN テラバイト | -∞ テラバイト | -0 テラバイト
+week short: 0 週間 | 1 週間 | 1.5 週間 | 2 週間 | -3 週間 | 1,234,567.891 週間 | NaN 週間 | -∞ 週間 | -0 週間
+week narrow: 0w | 1w | 1.5w | 2w | -3w | 1,234,567.891w | NaNw | -∞w | -0w
+week long: 0 週間 | 1 週間 | 1.5 週間 | 2 週間 | -3 週間 | 1,234,567.891 週間 | NaN 週間 | -∞ 週間 | -0 週間
+yard short: 0 yd | 1 yd | 1.5 yd | 2 yd | -3 yd | 1,234,567.891 yd | NaN yd | -∞ yd | -0 yd
+yard narrow: 0yd | 1yd | 1.5yd | 2yd | -3yd | 1,234,567.891yd | NaNyd | -∞yd | -0yd
+yard long: 0 ヤード | 1 ヤード | 1.5 ヤード | 2 ヤード | -3 ヤード | 1,234,567.891 ヤード | NaN ヤード | -∞ ヤード | -0 ヤード
+year short: 0 年 | 1 年 | 1.5 年 | 2 年 | -3 年 | 1,234,567.891 年 | NaN 年 | -∞ 年 | -0 年
+year narrow: 0y | 1y | 1.5y | 2y | -3y | 1,234,567.891y | NaNy | -∞y | -0y
+year long: 0 年 | 1 年 | 1.5 年 | 2 年 | -3 年 | 1,234,567.891 年 | NaN 年 | -∞ 年 | -0 年
+kilometer-per-hour short: 0 km/h | 1 km/h | 1.5 km/h | 2 km/h | -3 km/h | 1,234,567.891 km/h | NaN km/h | -∞ km/h | -0 km/h
+kilometer-per-hour narrow: 0km/h | 1km/h | 1.5km/h | 2km/h | -3km/h | 1,234,567.891km/h | NaNkm/h | -∞km/h | -0km/h
+kilometer-per-hour long: 時速 0 キロメートル | 時速 1 キロメートル | 時速 1.5 キロメートル | 時速 2 キロメートル | 時速 -3 キロメートル | 時速 1,234,567.891 キロメートル | 時速 NaN キロメートル | 時速 -∞ キロメートル | 時速 -0 キロメートル
+meter-per-second short: 0 m/s | 1 m/s | 1.5 m/s | 2 m/s | -3 m/s | 1,234,567.891 m/s | NaN m/s | -∞ m/s | -0 m/s
+meter-per-second narrow: 0m/s | 1m/s | 1.5m/s | 2m/s | -3m/s | 1,234,567.891m/s | NaNm/s | -∞m/s | -0m/s
+meter-per-second long: 秒速 0 メートル | 秒速 1 メートル | 秒速 1.5 メートル | 秒速 2 メートル | 秒速 -3 メートル | 秒速 1,234,567.891 メートル | 秒速 NaN メートル | 秒速 -∞ メートル | 秒速 -0 メートル
+mile-per-hour short: 0 mph | 1 mph | 1.5 mph | 2 mph | -3 mph | 1,234,567.891 mph | NaN mph | -∞ mph | -0 mph
+mile-per-hour narrow: 0mi/h | 1mi/h | 1.5mi/h | 2mi/h | -3mi/h | 1,234,567.891mi/h | NaNmi/h | -∞mi/h | -0mi/h
+mile-per-hour long: 時速 0 マイル | 時速 1 マイル | 時速 1.5 マイル | 時速 2 マイル | 時速 -3 マイル | 時速 1,234,567.891 マイル | 時速 NaN マイル | 時速 -∞ マイル | 時速 -0 マイル
+mile-per-gallon short: 0 mpg | 1 mpg | 1.5 mpg | 2 mpg | -3 mpg | 1,234,567.891 mpg | NaN mpg | -∞ mpg | -0 mpg
+mile-per-gallon narrow: 0mpg | 1mpg | 1.5mpg | 2mpg | -3mpg | 1,234,567.891mpg | NaNmpg | -∞mpg | -0mpg
+mile-per-gallon long: 0 マイル毎ガロン | 1 マイル毎ガロン | 1.5 マイル毎ガロン | 2 マイル毎ガロン | -3 マイル毎ガロン | 1,234,567.891 マイル毎ガロン | NaN マイル毎ガロン | -∞ マイル毎ガロン | -0 マイル毎ガロン
+liter-per-kilometer short: 0 L/km | 1 L/km | 1.5 L/km | 2 L/km | -3 L/km | 1,234,567.891 L/km | NaN L/km | -∞ L/km | -0 L/km
+liter-per-kilometer narrow: 0L/km | 1L/km | 1.5L/km | 2L/km | -3L/km | 1,234,567.891L/km | NaNL/km | -∞L/km | -0L/km
+liter-per-kilometer long: 0 リットル毎キロメートル | 1 リットル毎キロメートル | 1.5 リットル毎キロメートル | 2 リットル毎キロメートル | -3 リットル毎キロメートル | 1,234,567.891 リットル毎キロメートル | NaN リットル毎キロメートル | -∞ リットル毎キロメートル | -0 リットル毎キロメートル
+byte-per-second short: 0 byte/秒 | 1 byte/秒 | 1.5 byte/秒 | 2 byte/秒 | -3 byte/秒 | 1,234,567.891 byte/秒 | NaN byte/秒 | -∞ byte/秒 | -0 byte/秒
+byte-per-second narrow: 0B/秒 | 1B/秒 | 1.5B/秒 | 2B/秒 | -3B/秒 | 1,234,567.891B/秒 | NaNB/秒 | -∞B/秒 | -0B/秒
+byte-per-second long: 0 バイト/秒 | 1 バイト/秒 | 1.5 バイト/秒 | 2 バイト/秒 | -3 バイト/秒 | 1,234,567.891 バイト/秒 | NaN バイト/秒 | -∞ バイト/秒 | -0 バイト/秒
+megabyte-per-second short: 0 MB/秒 | 1 MB/秒 | 1.5 MB/秒 | 2 MB/秒 | -3 MB/秒 | 1,234,567.891 MB/秒 | NaN MB/秒 | -∞ MB/秒 | -0 MB/秒
+megabyte-per-second narrow: 0MB/秒 | 1MB/秒 | 1.5MB/秒 | 2MB/秒 | -3MB/秒 | 1,234,567.891MB/秒 | NaNMB/秒 | -∞MB/秒 | -0MB/秒
+megabyte-per-second long: 0 メガバイト/秒 | 1 メガバイト/秒 | 1.5 メガバイト/秒 | 2 メガバイト/秒 | -3 メガバイト/秒 | 1,234,567.891 メガバイト/秒 | NaN メガバイト/秒 | -∞ メガバイト/秒 | -0 メガバイト/秒
+gigabit-per-second short: 0 Gb/秒 | 1 Gb/秒 | 1.5 Gb/秒 | 2 Gb/秒 | -3 Gb/秒 | 1,234,567.891 Gb/秒 | NaN Gb/秒 | -∞ Gb/秒 | -0 Gb/秒
+gigabit-per-second narrow: 0Gb/秒 | 1Gb/秒 | 1.5Gb/秒 | 2Gb/秒 | -3Gb/秒 | 1,234,567.891Gb/秒 | NaNGb/秒 | -∞Gb/秒 | -0Gb/秒
+gigabit-per-second long: 0 ギガビット/秒 | 1 ギガビット/秒 | 1.5 ギガビット/秒 | 2 ギガビット/秒 | -3 ギガビット/秒 | 1,234,567.891 ギガビット/秒 | NaN ギガビット/秒 | -∞ ギガビット/秒 | -0 ギガビット/秒
+kilogram-per-liter short: 0 kg/L | 1 kg/L | 1.5 kg/L | 2 kg/L | -3 kg/L | 1,234,567.891 kg/L | NaN kg/L | -∞ kg/L | -0 kg/L
+kilogram-per-liter narrow: 0kg/L | 1kg/L | 1.5kg/L | 2kg/L | -3kg/L | 1,234,567.891kg/L | NaNkg/L | -∞kg/L | -0kg/L
+kilogram-per-liter long: 0 キログラム/リットル | 1 キログラム/リットル | 1.5 キログラム/リットル | 2 キログラム/リットル | -3 キログラム/リットル | 1,234,567.891 キログラム/リットル | NaN キログラム/リットル | -∞ キログラム/リットル | -0 キログラム/リットル
+celsius-per-second short: 0°C/秒 | 1°C/秒 | 1.5°C/秒 | 2°C/秒 | -3°C/秒 | 1,234,567.891°C/秒 | NaN°C/秒 | -∞°C/秒 | -0°C/秒
+celsius-per-second narrow: 0°C/秒 | 1°C/秒 | 1.5°C/秒 | 2°C/秒 | -3°C/秒 | 1,234,567.891°C/秒 | NaN°C/秒 | -∞°C/秒 | -0°C/秒
+celsius-per-second long: 摂氏 0 度/秒 | 摂氏 1 度/秒 | 摂氏 1.5 度/秒 | 摂氏 2 度/秒 | 摂氏 -3 度/秒 | 摂氏 1,234,567.891 度/秒 | 摂氏 NaN 度/秒 | 摂氏 -∞ 度/秒 | 摂氏 -0 度/秒
+gram-per-milliliter short: 0 g/ml | 1 g/ml | 1.5 g/ml | 2 g/ml | -3 g/ml | 1,234,567.891 g/ml | NaN g/ml | -∞ g/ml | -0 g/ml
+gram-per-milliliter narrow: 0g/ml | 1g/ml | 1.5g/ml | 2g/ml | -3g/ml | 1,234,567.891g/ml | NaNg/ml | -∞g/ml | -0g/ml
+gram-per-milliliter long: 0 グラム毎ミリリットル | 1 グラム毎ミリリットル | 1.5 グラム毎ミリリットル | 2 グラム毎ミリリットル | -3 グラム毎ミリリットル | 1,234,567.891 グラム毎ミリリットル | NaN グラム毎ミリリットル | -∞ グラム毎ミリリットル | -0 グラム毎ミリリットル
+foot-per-second short: 0 ft/秒 | 1 ft/秒 | 1.5 ft/秒 | 2 ft/秒 | -3 ft/秒 | 1,234,567.891 ft/秒 | NaN ft/秒 | -∞ ft/秒 | -0 ft/秒
+foot-per-second narrow: 0′/秒 | 1′/秒 | 1.5′/秒 | 2′/秒 | -3′/秒 | 1,234,567.891′/秒 | NaN′/秒 | -∞′/秒 | -0′/秒
+foot-per-second long: 0 フィート/秒 | 1 フィート/秒 | 1.5 フィート/秒 | 2 フィート/秒 | -3 フィート/秒 | 1,234,567.891 フィート/秒 | NaN フィート/秒 | -∞ フィート/秒 | -0 フィート/秒
