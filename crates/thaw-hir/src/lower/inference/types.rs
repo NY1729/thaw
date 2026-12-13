@@ -2337,7 +2337,10 @@ impl<'a> FnLowerer<'a> {
                             return Err(format!("{name} expects two operands"));
                         };
                         self.infer_expr_type(map)?;
-                        self.expect_type(&HirType::Str, key, "map/set string key")?;
+                        // A Symbol key is its wire text, hashed like a string.
+                        if self.infer_expr_type(key)? != HirType::Symbol {
+                            self.expect_type(&HirType::Str, key, "map/set string key")?;
+                        }
                         return Ok(HirType::Bool);
                     }
                     "__thaw_map_ref_has" | "__thaw_map_ref_delete" | "__thaw_map_any_has"
