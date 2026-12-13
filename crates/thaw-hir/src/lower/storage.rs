@@ -10,6 +10,9 @@ struct StoragePlan {
     /// `(class, field)` pairs widened to `Optional` because the constructor
     /// may leave them unset (see `maybe_uninit_fields`).
     uninit_fields: HashSet<(String, String)>,
+    /// `(class, field)` pairs declared `any` or optional in the source (they read `undefined` before `super()`
+    /// of a class with a JS base returned; the layout type can be widened for any field).
+    loose_fields: HashSet<(String, String)>,
     /// Spans of member reads in `undefined`-observing positions (see
     /// `ObservedMembers`); they keep the raw `Optional` of an uninit field.
     observed_members: HashSet<(u32, u32)>,
@@ -162,6 +165,7 @@ impl StoragePlan {
             source_conflicts: HashSet::new(),
             class_fields: HashMap::new(),
             uninit_fields: HashSet::new(),
+            loose_fields: HashSet::new(),
             observed_members: observed.members,
             holey_arrays: observed.holey_arrays,
             observed_names: observed.names,
@@ -2187,6 +2191,20 @@ fn is_holey_array(name: &str) -> bool {
 }
 fn is_observed_member(span: Span) -> bool {
     ACTIVE_STORAGE_PLAN.with(|active| active.borrow().observed_members.contains(&storage_key(span)))
+}
+fn remember_loose_class_field(class: &str, field: &str) {
+    ACTIVE_STORAGE_PLAN.with(|active| {
+        active.borrow_mut().loose_fields.insert((class.to_owned(), field.to_owned()));
+    });
+}
+/// Whether `field` of a class layout was declared `any` or optional in some class of its chain.
+fn is_loose_class_field(layout: &[(Symbol, HirType)], field: &str) -> bool {
+    let Some((marker, _)) = layout.first() else { return false };
+    let Some(chain) = marker.strip_prefix("__thaw_class_identity_\u{1e}") else { return false };
+    ACTIVE_STORAGE_PLAN.with(|active| {
+        let active = active.borrow();
+        chain.split('\u{1f}').any(|class| active.loose_fields.contains(&(class.to_owned(), field.to_owned())))
+    })
 }
 fn remember_uninit_class_field(class: &str, field: &str) {
     ACTIVE_STORAGE_PLAN.with(|active| {

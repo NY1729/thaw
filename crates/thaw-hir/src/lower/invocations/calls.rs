@@ -704,6 +704,70 @@ impl<'a> FnLowerer<'a> {
         Some(Expr::Seq(swc_ecma_ast::SeqExpr { span: call.span, exprs }))
     }
 
+    /// The native byte buffers a transfer list (`[ab]`, or `{ transfer: [ab] }`) names by identifier.
+    fn transferred_native_buffers(&mut self, list: &Expr) -> Vec<HirExpr> {
+        let mut list = list;
+        if let Expr::Object(object) = list {
+            let found = object.props.iter().find_map(|prop| match prop {
+                swc_ecma_ast::PropOrSpread::Prop(prop) => match prop.as_ref() {
+                    swc_ecma_ast::Prop::KeyValue(pair)
+                        if matches!(&pair.key, swc_ecma_ast::PropName::Ident(key) if key.sym == *"transfer") =>
+                    {
+                        Some(pair.value.as_ref())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            match found {
+                Some(found) => list = found,
+                None => return Vec::new(),
+            }
+        }
+        let Expr::Array(array) = list else { return Vec::new() };
+        let mut buffers = Vec::new();
+        for element in array.elems.iter().flatten() {
+            if element.spread.is_some() || !matches!(element.expr.as_ref(), Expr::Ident(_)) {
+                continue;
+            }
+            if let Ok(value) = self.lower_expr(&element.expr) {
+                if self.infer_expr_type_inner(&value).is_ok_and(|ty| ty == HirType::Bytes) {
+                    buffers.push(value);
+                }
+            }
+        }
+        buffers
+    }
+
+    /// Evaluates `result`, then detaches every native buffer in `buffers` (a transfer), keeping `result`'s value.
+    fn detach_transferred(&mut self, result: HirExpr, buffers: Vec<HirExpr>) -> Result<HirExpr, String> {
+        if buffers.is_empty() {
+            return Ok(result);
+        }
+        let detach = |buffer: HirExpr| {
+            HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_arraybuffer_transfer".into())),
+                vec![buffer, HirExpr::Lit(HirLit::F64(f64::NAN))],
+            )
+        };
+        let ty = self.infer_expr_type(&result)?;
+        if matches!(ty, HirType::Void | HirType::Undefined) {
+            let mut tail = HirExpr::Lit(HirLit::Undefined);
+            for buffer in buffers.into_iter().rev() {
+                tail = HirExpr::EvalThen(Box::new(detach(buffer)), Box::new(tail));
+            }
+            return Ok(HirExpr::EvalThen(Box::new(result), Box::new(tail)));
+        }
+        let name = format!("__thaw_transfer_result_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), ty.clone());
+        let mut tail = HirExpr::Var(name.clone());
+        for buffer in buffers.into_iter().rev() {
+            tail = HirExpr::EvalThen(Box::new(detach(buffer)), Box::new(tail));
+        }
+        self.wrap_call_argument_bindings(tail, &[(name, ty, result)])
+    }
+
     fn lower_call(&mut self, call: &CallExpr) -> Result<HirExpr, String> {
         // `__thaw_worker_encode(any): string` / `__thaw_worker_decode(string): any`: the message codec of native workers
         // (declared in their prelude so inference knows the signature, lowered here instead of as an FFI call).
@@ -758,6 +822,17 @@ impl<'a> FnLowerer<'a> {
         self.symbol_event_names = outer_symbol_event_names;
         self.keep_async_callbacks = outer_keep_async_callbacks;
         let lowered = lowered?;
+        // `port.postMessage(value, [ab])`: the transferred native buffers are detached once the message is sent.
+        if call.args.len() == 2 {
+            if let Callee::Expr(callee) = &call.callee {
+                if matches!(callee.as_ref(), Expr::Member(member)
+                    if matches!(&member.prop, MemberProp::Ident(name) if name.sym == *"postMessage"))
+                {
+                    let transferred = self.transferred_native_buffers(&call.args[1].expr);
+                    return self.detach_transferred(lowered, transferred);
+                }
+            }
+        }
         // `readDynamicValue` reads a `JsValue` handle into data; an operand that is already
         // `Json` (a thaw-js typed result) is that data, so reading it is the identity.
         if let HirExpr::Call(callee, arguments) = &lowered {
@@ -1295,6 +1370,30 @@ impl<'a> FnLowerer<'a> {
                                     }))),
                                 });
                                 Some(routed)
+                            }
+                            // `res.write(x)` with an `any` chunk: Node rejects anything but a string or a byte view.
+                            ("write", 1, Some(HirType::Json | HirType::JsValue))
+                                if !first_is_bytes
+                                    && !matches!(call.args[0].expr.as_ref(), Expr::Call(inner)
+                                        if matches!(&inner.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Paren(_)))) =>
+                            {
+                                let snippet = "const __thaw_chunk_check = (c: any): any => { if (c === null) { const e: any = new TypeError('May not write null values to stream'); e.code = 'ERR_STREAM_NULL_VALUES'; throw e; } if (typeof c !== 'string' && (typeof c !== 'object' || typeof c.byteLength !== 'number')) { const r: any = c === undefined ? 'undefined' : typeof c === 'object' ? 'an instance of ' + (c.constructor ? c.constructor.name : 'Object') : typeof c === 'function' ? 'function ' + c.name : 'type ' + typeof c + ' (' + String(c) + ')'; const e: any = new TypeError('The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ' + r); e.code = 'ERR_INVALID_ARG_TYPE'; throw e; } return c; };";
+                                let check = thaw_parser::parse_typescript(snippet).ok().and_then(|module| match module.body.first() {
+                                    Some(ModuleItem::Stmt(Stmt::Decl(Decl::Var(declaration)))) => declaration.decls.first().and_then(|d| d.init.clone()),
+                                    _ => None,
+                                });
+                                check.map(|check| {
+                                    let mut routed = call.clone();
+                                    let argument = routed.args[0].expr.clone();
+                                    *routed.args[0].expr = Expr::Call(CallExpr {
+                                        span: swc_common::DUMMY_SP,
+                                        ctxt: swc_common::SyntaxContext::empty(),
+                                        callee: Callee::Expr(Box::new(Expr::Paren(swc_ecma_ast::ParenExpr { span: swc_common::DUMMY_SP, expr: check }))),
+                                        args: vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: argument }],
+                                        type_args: None,
+                                    });
+                                    routed
+                                })
                             }
                             ("end", 1, _) if first_is_bytes => Some(rename("__thaw_endBytes")),
                             ("write", 1, _) if first_is_bytes => Some(rename("__thaw_writeBytes")),
@@ -2557,6 +2656,11 @@ impl<'a> FnLowerer<'a> {
                         return self.lower_native_base_forward(&forwarded, &method_name, &this);
                     }
                 }
+                if !self.class_static_context && !self.signatures.contains_key(&symbol) {
+                    if let Some(forwarded) = self.lower_js_base_super_method_call(member, &method_name, call)? {
+                        return Ok(forwarded);
+                    }
+                }
                 let signature = self.signatures.get(&symbol).cloned().ok_or_else(|| {
                     format!("base class `{base_name}` has no method `{method_name}`")
                 })?;
@@ -2888,6 +2992,20 @@ impl<'a> FnLowerer<'a> {
                             type_args: None,
                         });
                     }
+                }
+                // `T.from(..)` where `T extends <JS-realm class>` declares no such static: the call goes to the
+                // JS-visible class `T'`, which inherits the base's statics.
+                if let Some((receiver, binding)) = self.js_base_class_value_receiver(&member.obj, &property) {
+                    let mut rewritten = call.clone();
+                    if let Callee::Expr(callee) = &mut rewritten.callee {
+                        if let Expr::Member(rewritten_member) = callee.as_mut() {
+                            *rewritten_member.obj = receiver;
+                        }
+                    }
+                    // Keep the live handle (`r instanceof Readable`) unless an annotation asked for more.
+                    self.expected_return_hint = expected_return_hint.clone().or(Some(HirType::JsValue));
+                    let result = self.lower_call(&rewritten)?;
+                    return self.wrap_call_argument_bindings(result, &[binding]);
                 }
                 // `(x as K).m()` on an `any` value: a dynamic call on the bound value, not a native-class call.
                 if let Some((ident, binding)) = self.rebind_any_class_cast_receiver(&member.obj)? {
@@ -4369,13 +4487,31 @@ impl<'a> FnLowerer<'a> {
             }
             let (arguments, bindings) =
                 self.lower_native_spread_values(&call.args, "structuredClone")?;
-            // ponytail: the `{ transfer }` options argument is accepted and ignored (nothing is detached).
+            // ponytail: only identifiers in a literal `{ transfer: [..] }` are detached.
             let ([value] | [value, _]) = arguments.as_slice() else {
                 return Err("`structuredClone` expects a value and optional options".into());
             };
             let value = value.clone();
             let value_type = self.infer_expr_type(&value)?;
-            let result = self.structured_clone_expr(value, value_type)?;
+            let mut transferred = match call.args.get(1) {
+                Some(options) => self.transferred_native_buffers(&options.expr),
+                None => Vec::new(),
+            };
+            // `structuredClone(ab, { transfer: [ab] })`: the clone is the transferred buffer itself.
+            let source = match call.args.first() {
+                Some(first) if matches!(first.expr.as_ref(), Expr::Ident(_)) => self.lower_expr(&first.expr).ok(),
+                _ => None,
+            };
+            let result = if let Some(position) = source.as_ref().and_then(|source| transferred.iter().position(|buffer| buffer == source)) {
+                transferred.remove(position);
+                HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_arraybuffer_transfer".into())),
+                    vec![value, HirExpr::Lit(HirLit::F64(f64::NAN))],
+                )
+            } else {
+                self.structured_clone_expr(value, value_type)?
+            };
+            let result = self.detach_transferred(result, transferred)?;
             return self.wrap_call_argument_bindings(result, &bindings);
         }
 

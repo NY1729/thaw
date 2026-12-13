@@ -1,3 +1,12 @@
+/// Where `compile_inline_array_slot` gets the array buffer from.
+#[derive(Clone, Copy)]
+pub(crate) enum InlineArraySource<'ctx> {
+    /// A read: the buffer pointer, already loaded.
+    Data(PointerValue<'ctx>),
+    /// A write: the array handle.
+    Handle(PointerValue<'ctx>),
+}
+
 impl<'ctx> HirCompiler<'ctx> {
     /// An `HirType::Array`/`Tuple` value is a pointer to a one-word "handle"
     /// cell holding the *current* raw `[length][elem...]` buffer pointer,
@@ -757,6 +766,83 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(())
     }
 
+    /// Inline in-bounds fast path for an element slot. `source` is either the already loaded buffer pointer (a
+    /// read) or the array handle (a write: it is null-checked first, then the buffer and the presence mask are
+    /// loaded, and the mask must be null: a dense array has nothing to mark). When the buffer is non-null and
+    /// `index` is an integer in `[0, 2^32 - 1)` below the length, the slot address is computed inline; every other
+    /// case (null, negative, fractional, NaN, out of range, masked array) takes `slow`, which emits the existing
+    /// runtime call. Both arms meet in a phi of the slot pointer.
+    pub(crate) fn compile_inline_array_slot(
+        &mut self,
+        source: InlineArraySource<'ctx>,
+        index: inkwell::values::FloatValue<'ctx>,
+        width: u64,
+        slow: impl FnOnce(&mut Self) -> Result<PointerValue<'ctx>, String>,
+    ) -> Result<PointerValue<'ctx>, String> {
+        // `THAW_NO_INLINE_ARRAY=1` (compile time) keeps only the runtime call: the reference build for differential tests.
+        if std::env::var_os("THAW_NO_INLINE_ARRAY").is_some_and(|value| value != "0") {
+            return slow(self);
+        }
+        let i64_type = self.context.i64_type();
+        let f64_type = self.context.f64_type();
+        let ptr_type = self.context.ptr_type(AddressSpace::default());
+        let function = self.current_function();
+        let range_bb = self.context.append_basic_block(function, "array_inline_range");
+        let fast_bb = self.context.append_basic_block(function, "array_inline_fast");
+        let slow_bb = self.context.append_basic_block(function, "array_inline_slow");
+        let merge_bb = self.context.append_basic_block(function, "array_inline_done");
+        let e = |x: inkwell::builder::BuilderError| x.to_string();
+        let mut dense = None;
+        let data = match source {
+            InlineArraySource::Data(data) => data,
+            InlineArraySource::Handle(handle) => {
+                let load_bb = self.context.append_basic_block(function, "array_inline_load");
+                let present = self.builder.build_is_not_null(handle, "inl_handle").map_err(e)?;
+                self.builder.build_conditional_branch(present, load_bb, slow_bb).map_err(e)?;
+                self.builder.position_at_end(load_bb);
+                let data = self.builder.build_load(ptr_type, handle, "inl_buffer").map_err(e)?.into_pointer_value();
+                let mask_cell = unsafe {
+                    self.builder.build_in_bounds_gep(self.context.i8_type(), handle, &[i64_type.const_int(8, false)], "inl_mask_cell")
+                }.map_err(e)?;
+                let mask = self.builder.build_load(ptr_type, mask_cell, "inl_mask").map_err(e)?.into_pointer_value();
+                dense = Some(self.builder.build_is_null(mask, "inl_dense").map_err(e)?);
+                data
+            }
+        };
+        let b = &self.builder;
+        let non_null = b.build_is_not_null(data, "inl_data").map_err(e)?;
+        let ge = b.build_float_compare(FloatPredicate::OGE, index, f64_type.const_zero(), "inl_ge").map_err(e)?;
+        let lt = b.build_float_compare(FloatPredicate::OLT, index, f64_type.const_float(4294967295.0), "inl_lt").map_err(e)?;
+        let mut ok = b.build_and(non_null, ge, "inl_a").map_err(e)?;
+        ok = b.build_and(ok, lt, "inl_b").map_err(e)?;
+        if let Some(dense) = dense {
+            ok = b.build_and(ok, dense, "inl_c").map_err(e)?;
+        }
+        b.build_conditional_branch(ok, range_bb, slow_bb).map_err(e)?;
+        b.position_at_end(range_bb);
+        let idx = b.build_float_to_unsigned_int(index, i64_type, "inl_idx").map_err(e)?;
+        let back = b.build_unsigned_int_to_float(idx, f64_type, "inl_back").map_err(e)?;
+        let integral = b.build_float_compare(FloatPredicate::OEQ, back, index, "inl_int").map_err(e)?;
+        let length = b.build_load(i64_type, data, "inl_len").map_err(e)?.into_int_value();
+        let below = b.build_int_compare(IntPredicate::ULT, idx, length, "inl_below").map_err(e)?;
+        let ok2 = b.build_and(integral, below, "inl_d").map_err(e)?;
+        b.build_conditional_branch(ok2, fast_bb, slow_bb).map_err(e)?;
+        b.position_at_end(fast_bb);
+        let offset = b.build_int_add(
+            b.build_int_mul(idx, i64_type.const_int(width, false), "inl_off").map_err(e)?,
+            i64_type.const_int(8, false), "inl_off8").map_err(e)?;
+        let fast_slot = unsafe { b.build_in_bounds_gep(self.context.i8_type(), data, &[offset], "inl_slot") }.map_err(e)?;
+        b.build_unconditional_branch(merge_bb).map_err(e)?;
+        self.builder.position_at_end(slow_bb);
+        let slow_slot = slow(self)?;
+        let slow_end = self.builder.get_insert_block().ok_or("inline array slot lost its block")?;
+        self.builder.build_unconditional_branch(merge_bb).map_err(|x| x.to_string())?;
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.build_phi(ptr_type, "inl_phi").map_err(|x| x.to_string())?;
+        phi.add_incoming(&[(&fast_slot, fast_bb), (&slow_slot, slow_end)]);
+        Ok(phi.as_basic_value().into_pointer_value())
+    }
+
     /// Computes the address of `array[index]` (past the length header).
     fn compile_element_ptr(
         &mut self,
@@ -796,22 +882,24 @@ impl<'ctx> HirCompiler<'ctx> {
         } else {
             "thaw_array_read_ptr"
         };
-        let element = self
-            .builder
-            .build_call(
-                self.module.get_function(read_fn).unwrap(),
-                &[
-                    arr_ptr.into(),
-                    i64_type.const_int(element_bytes, false).into(),
-                    idx_val.into(),
-                ],
-                "elem_ptr",
-            )
-            .map_err(|e| e.to_string())?
-            .try_as_basic_value()
-            .basic()
-            .ok_or("thaw_array_read_ptr did not return a pointer")?
-            .into_pointer_value();
+        let element = self.compile_inline_array_slot(InlineArraySource::Data(arr_ptr), idx_val, element_bytes, |this| {
+            Ok(this
+                .builder
+                .build_call(
+                    this.module.get_function(read_fn).unwrap(),
+                    &[
+                        arr_ptr.into(),
+                        i64_type.const_int(element_bytes, false).into(),
+                        idx_val.into(),
+                    ],
+                    "elem_ptr",
+                )
+                .map_err(|e| e.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("thaw_array_read_ptr did not return a pointer")?
+                .into_pointer_value())
+        })?;
         Ok((element, handle, idx_int))
     }
 
