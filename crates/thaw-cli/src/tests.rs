@@ -2457,6 +2457,8 @@ include!("tests/routed_error_codes.rs");
 
 include!("tests/brotli_bounded_output.rs");
 
+include!("tests/zlib_decoder_bombs.rs");
+
 include!("tests/zlib_stream_lifecycle.rs");
 
 include!("tests/process_active_resources.rs");

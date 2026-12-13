@@ -10,7 +10,7 @@ d.end(bomb);
 setTimeout(() => {
   console.log(d._readableState.buffer.length, d.readableLength, d.readableLength <= d.readableHighWaterMark + 16384);
   let total = 0;
-  d.on('data', (c: Buffer) => { total += c.length; });
+  d.on('data', (c: any) => { total += c.length; });
   d.on('end', () => console.log('total', total));
 }, 500);
 "#;

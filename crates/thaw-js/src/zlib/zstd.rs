@@ -230,6 +230,9 @@ pub(super) fn decompress(input: &[u8], options: &ZlibOptions) -> io::Result<Vec<
 pub(super) struct Decompressor {
     dctx: DCtx<'static>,
     scratch: Vec<u8>,
+    input: Vec<u8>,
+    position: usize,
+    pending: bool,
 }
 
 impl Decompressor {
@@ -250,23 +253,48 @@ impl Decompressor {
         Ok(Self {
             dctx,
             scratch: vec![0u8; DECODE_CHUNK],
+            input: Vec::new(),
+            position: 0,
+            pending: false,
         })
     }
+}
 
-    pub(super) fn write(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {
+impl super::Decoder for Decompressor {
+    fn feed(&mut self, input: &[u8]) {
+        self.input.drain(..self.position);
+        self.position = 0;
+        self.input.extend_from_slice(input);
+    }
+
+    fn pull(&mut self, limit: usize) -> io::Result<Vec<u8>> {
         let mut output = Vec::new();
-        let mut source = InBuffer::around(input);
-        loop {
+        self.pending = false;
+        while output.len() < limit {
+            let want = self.scratch.len().min(limit - output.len());
+            let mut source = InBuffer::around(&self.input[..]);
+            source.set_pos(self.position);
             let (result, produced) = {
-                let mut sink = OutBuffer::around(&mut self.scratch[..]);
+                let mut sink = OutBuffer::around(&mut self.scratch[..want]);
                 let result = self.dctx.decompress_stream(&mut sink, &mut source);
                 (result, sink.pos())
             };
             result.map_err(libzstd_error)?;
+            self.position = source.pos();
             output.extend_from_slice(&self.scratch[..produced]);
-            if source.pos() == input.len() && produced < self.scratch.len() {
+            if self.position == self.input.len() && produced < want {
                 return Ok(output);
             }
         }
+        self.pending = true;
+        Ok(output)
+    }
+
+    fn pending(&self) -> bool {
+        self.pending
+    }
+
+    fn end(&mut self) -> io::Result<Vec<u8>> {
+        self.pull(usize::MAX)
     }
 }
