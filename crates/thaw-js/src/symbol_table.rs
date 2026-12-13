@@ -10,7 +10,7 @@
 //! when this record growth matters.
 
 use crate::*;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// The well-known symbol names, in the order `Symbol` exposes them.
