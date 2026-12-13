@@ -36,7 +36,9 @@ fn date_object_type() -> HirType {
 fn map_key_intrinsic_suffix(key_type: &HirType) -> Result<&'static str, String> {
     match key_type {
         HirType::F64 => Ok("num"),
-        HirType::Str => Ok("str"),
+        // A Symbol is its tagged wire text (same ABI as `Str`), so it hashes/compares by that text: one symbol
+        // per `Symbol.for` key, a distinct id per `Symbol()`.
+        HirType::Str | HirType::Symbol => Ok("str"),
         // Arbitrary-precision `bigint` keys hash/compare by value (`BigKey`), never by handle bits.
         HirType::BigInt => Ok("big"),
         // `Map<any, V>`/`Set<any>` -- a `Json` key can be a real
