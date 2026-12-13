@@ -135,11 +135,13 @@ include!("tests/thaw_js_union_object_param.rs");
 include!("tests/thaw_js_worker_threads.rs");
 include!("tests/thaw_js_stream_web.rs");
 include!("tests/native_timers_mixed.rs");
+include!("tests/xrealm_batch2.rs");
 include!("tests/stream_read_size.rs");
 include!("tests/buffer_offset_fixes.rs");
 include!("tests/js_value_unary_minus.rs");
 
 include!("tests/non_finite_class_call.rs");
+include!("tests/inline_array_slot.rs");
 include!("tests/legacy_buffer_dynamic_call.rs");
 
 include!("tests/ffi_metadata.rs");
@@ -2444,6 +2446,7 @@ include!("tests/native_request_pause.rs");
 include!("tests/http_pipelined_garbage.rs");
 
 include!("tests/array_callable_expression.rs");
+include!("tests/intl_unit_matrix.rs");
 
 include!("tests/native_http_arena.rs");
 
@@ -2462,6 +2465,8 @@ include!("tests/zlib_decoder_bombs.rs");
 include!("tests/zlib_stream_lifecycle.rs");
 
 include!("tests/process_active_resources.rs");
+
+include!("tests/dynamic_overload_dispatch.rs");
 
 #[test]
 fn embedded_compat_and_package_bundle_names_are_logical_sources() {
