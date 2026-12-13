@@ -68,6 +68,10 @@ fn builtin_module_source(name: &str) -> Option<&'static str> {
                 ";(function(d){{var e=module.exports;function m(t,s){{for(var k in s){{var v=s[k];if(v&&typeof v==='object'&&!Array.isArray(v)){{if(!t[k]||typeof t[k]!=='object')t[k]={{}};m(t[k],v)}}else t[k]=v}}}}m(e,d)}})({data});\n"
             ));
         }
+        // Node's `zlib.constants` entries and its `constants`/`codes` properties are read-only (set after the data merge).
+        if name == "zlib" {
+            text.push_str(";(function(e){var c=e.constants;Object.keys(c).forEach(function(k){Object.defineProperty(c,k,{value:c[k],writable:false,enumerable:true,configurable:false})});['constants','codes'].forEach(function(k){Object.defineProperty(e,k,{value:e[k],writable:false,enumerable:true,configurable:false})})})(module.exports);\n");
+        }
         // Node's builtin namespaces list no `__esModule`; keep it readable but not enumerable.
         if base.contains("__esModule") {
             text.push_str(";(function(e){if(e&&(typeof e==='object'||typeof e==='function')&&Object.prototype.propertyIsEnumerable.call(e,'__esModule'))Object.defineProperty(e,'__esModule',{value:true,writable:true,configurable:true,enumerable:false});})(module.exports);\n");
