@@ -4159,6 +4159,18 @@ impl<'a> JsonParser<'a> {
     fn parse_string(&mut self) -> Option<Value> {
         // Current byte is the opening quote.
         self.position += 1;
+        // Fast path: no escape and no control byte before the closing quote, and valid UTF-8, is the string as is.
+        // Anything else (an escape, an invalid byte that decodes to U+FFFD, a malformed string) takes the unit loop.
+        let start = self.position;
+        let run = self.bytes[start..]
+            .iter()
+            .position(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20);
+        if let Some(run) = run.filter(|&run| self.bytes[start + run] == b'"') {
+            if let Ok(text) = std::str::from_utf8(&self.bytes[start..start + run]) {
+                self.position = start + run + 1;
+                return Some(Value::String(text.to_owned()));
+            }
+        }
         let mut units: Vec<u16> = Vec::new();
         loop {
             match self.peek()? {
@@ -4310,7 +4322,8 @@ impl<'a> JsonParser<'a> {
                 return None;
             }
             let key = match self.parse_string()? {
-                Value::String(text) => canonical_key(text.as_bytes()),
+                // valid UTF-8 is already its own canonical (WTF-8) form
+                Value::String(text) => text.into_bytes(),
                 Value::Wtf8(bytes) => canonical_key(&bytes),
                 _ => return None,
             };

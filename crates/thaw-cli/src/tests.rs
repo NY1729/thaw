@@ -2457,6 +2457,7 @@ include!("tests/stream_destroy_util.rs");
 include!("tests/zlib_option_validation.rs");
 
 include!("tests/dynamic_overload_dispatch.rs");
+include!("tests/json_parse_fast.rs");
 
 #[test]
 fn embedded_compat_and_package_bundle_names_are_logical_sources() {
