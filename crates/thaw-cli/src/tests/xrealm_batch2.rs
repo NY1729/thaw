@@ -60,6 +60,26 @@ srv.listen(0, () => {
 }
 
 #[test]
+fn http_plain_socket_encrypted_and_early_hints_match_node() {
+    let source = r#"import * as http from 'node:http';
+const srv = http.createServer((req: any, res: any) => {
+  let early = '';
+  try { res.writeEarlyHints({ link: 5 }); early = 'ok'; } catch (e: any) { early = e.name + ' ' + e.code; }
+  res.end('enc=' + req.socket.encrypted + '|' + typeof req.socket.encrypted + '|res=' + typeof res.socket.encrypted + '|' + early);
+});
+srv.listen(0, () => {
+  const port = (srv.address() as any).port;
+  http.get({ port }, (r: any) => { let b = ''; r.on('data', (c: any) => b += c); r.on('end', () => { console.log(b); srv.close(); }); });
+});
+"#;
+    // Expected output produced by Node 22 running the same program.
+    assert_eq!(
+        xrealm_batch2_run("socket_encrypted", source),
+        "enc=undefined|undefined|res=undefined|TypeError ERR_INVALID_ARG_VALUE\n"
+    );
+}
+
+#[test]
 fn transferred_array_buffers_are_detached_like_node() {
     let clone = r#"const ab = new ArrayBuffer(8);
 const u = new Uint8Array(ab);

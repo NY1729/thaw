@@ -3771,7 +3771,8 @@ struct NativeSocket {
     remote_address: *const c_char,
     remote_family: *const c_char,
     remote_port: f64,
-    encrypted: u64,
+    /// A Json pointer, always `undefined`: Node leaves `socket.encrypted` unset on a plain TCP socket.
+    encrypted: *const c_void,
 }
 
 struct SocketObject {
@@ -3854,7 +3855,9 @@ impl SocketObject {
                 remote_address: std::ptr::null(),
                 remote_family: std::ptr::null(),
                 remote_port: peer.map_or(0.0, |p| f64::from(p.port())),
-                encrypted: 0,
+                encrypted: crate::http_glue::shared_undefined_json()
+                    .cast_const()
+                    .cast(),
             },
             set_timeout: NativeClosure::new(
                 socket_set_timeout as *const c_void,
