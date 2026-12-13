@@ -2345,7 +2345,10 @@ impl<'a> FnLowerer<'a> {
                             return Err(format!("{name} expects two operands"));
                         };
                         self.infer_expr_type(map)?;
-                        self.expect_type(&HirType::Str, key, "map/set string key")?;
+                        // A Symbol key is its wire text, hashed like a string.
+                        if self.infer_expr_type(key)? != HirType::Symbol {
+                            self.expect_type(&HirType::Str, key, "map/set string key")?;
+                        }
                         return Ok(HirType::Bool);
                     }
                     "__thaw_map_ref_has" | "__thaw_map_ref_delete" | "__thaw_map_any_has"
@@ -3313,7 +3316,10 @@ impl<'a> FnLowerer<'a> {
                     | "__thaw_intern_native_object" => return Ok(HirType::JsValue),
                     "constructDynamicValue"
                     | crate::compiler_helpers::CONSTRUCT_DERIVED
-                    | crate::compiler_helpers::AOT_CLASS_HANDLE => return Ok(HirType::JsValue),
+                    | crate::compiler_helpers::AOT_CLASS_HANDLE
+                    | crate::compiler_helpers::REGISTER_AOT_CLASS
+                    | crate::compiler_helpers::AOT_BASE_HANDLE => return Ok(HirType::JsValue),
+                    crate::compiler_helpers::AOT_CONSTRUCTED => return Ok(HirType::Bool),
                     "loadNativeAddon" => return Ok(HirType::Bool),
                     "loadNativeAddonEmbedded" => return Ok(HirType::Bool),
                     "embedExecutable" => return Ok(HirType::Str),

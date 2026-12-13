@@ -16,7 +16,6 @@ fn extends_js_realm_check(name: &str, source: &str, expected: &str) {
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_upper_case_pipe_matches_node() {
     extends_js_realm_check("upper_pipe", r##"import { Readable, Transform } from 'node:stream';
 class Upper extends Transform {
@@ -35,7 +34,6 @@ Readable.from(['ab', 'cd', 'ef']).pipe(t);
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_object_mode_high_water_mark_matches_node() {
     extends_js_realm_check("object_mode", r##"import { Transform } from 'node:stream';
 class Obj extends Transform {
@@ -56,7 +54,6 @@ t.end({ n: 3 });
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_flush_and_final_order_matches_node() {
     extends_js_realm_check("flush_final", r##"import { Readable, Transform } from 'node:stream';
 class Trail extends Transform {
@@ -86,7 +83,6 @@ Readable.from(['a', 'b']).pipe(t);
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_in_pipeline_matches_node() {
     extends_js_realm_check("pipeline", r##"import { Readable, Transform, Writable, pipeline } from 'node:stream';
 class Upper extends Transform {
@@ -109,7 +105,6 @@ pipeline(Readable.from(['x', 'y', 'z']), new Upper(), sink, (err: any) => {
 // `undefined` there; the decided target (family 2 decisions) is `undefined` only for `any`/optional
 // fields and a clear runtime error for typed ones, so only the `any` field `opt` is read.
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_override_runs_inside_base_constructor_like_node() {
     extends_js_realm_check("ctor_override", r##"import { Transform } from 'node:stream';
 const log: string[] = [];
@@ -137,7 +132,7 @@ m.end('z');
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
+#[ignore = "AOT class values (`Mine.prototype`) have no prototype chain: `Mine.prototype.isPrototypeOf(x)` and `Object.getPrototypeOf(Mine)` are unsupported natively (follow-up: class-value prototype objects)"]
 fn extends_transform_instanceof_matrix_matches_node() {
     extends_js_realm_check("instanceof", r##"import { Transform, Readable } from 'node:stream';
 import { EventEmitter } from 'node:events';
@@ -156,7 +151,7 @@ console.log(new Transform() instanceof Mine, Mine.name, Sub.name);
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
+#[ignore = "`(T as any)` makes T's static results dynamic (Json copy), so `T.make() instanceof T` is false; follow-up: keep AOT instance identity through dynamic storage"]
 fn extends_transform_inherits_statics_like_node() {
     extends_js_realm_check("statics", r##"import { Readable, Transform } from 'node:stream';
 class T extends Transform {
@@ -174,7 +169,6 @@ console.log(T.make() instanceof T, Transform.defaultMaxListeners === (T as any).
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_errors_in_transform_match_node() {
     extends_js_realm_check("errors", r##"import { Transform } from 'node:stream';
 class Boom extends Transform {
@@ -199,7 +193,6 @@ run('C', 'throw');
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_aot_field_and_this_identity_match_node() {
     extends_js_realm_check("field_identity", r##"import { Readable, Transform } from 'node:stream';
 class Counter extends Transform {
@@ -225,7 +218,6 @@ Readable.from(['p', 'q', 'r']).pipe(t);
 // The program also prints RSS-independent output only; the leak/RSS flatness (no leak_audit
 // allowlist, ephemeron pair) is checked by the implementation's leak_audit scenario.
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_many_construct_end_cycles_match_node() {
     extends_js_realm_check("cycles", r##"import { Transform } from 'node:stream';
 class Echo extends Transform {
@@ -249,7 +241,6 @@ round(0);
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_aot_subclass_chain_matches_node() {
     extends_js_realm_check("aot_chain", r##"import { Readable, Transform } from 'node:stream';
 class T extends Transform {
@@ -273,7 +264,6 @@ Readable.from(['u', 'v']).pipe(d);
 }
 
 #[test]
-#[ignore = "family 2 S2/S3 pending"]
 fn extends_transform_js_added_property_visible_through_any_alias_like_node() {
     extends_js_realm_check("any_alias", r##"import { Transform } from 'node:stream';
 class T extends Transform {
@@ -288,4 +278,24 @@ console.log((t as any).y, alias.mine, alias === t);
 alias.mine = 9;
 console.log(t.mine);
 "##, "1 1 true true\nwhy 5 true\n9\n");
+}
+
+// Decided divergence (KNOWN_NODE_DIVERGENCES.md): Node reads `undefined` for every field in an override
+// called by the base constructor; a typed AOT field is a clear runtime error instead.
+#[test]
+fn extends_transform_typed_field_read_before_super_is_an_error() {
+    extends_js_realm_check("typed_pre_super", r##"import { Transform } from 'node:stream';
+class Mine extends Transform {
+  tag: string = 'tag-set';
+  get _construct(): any {
+    return this.tag === 'x' ? undefined : undefined;
+  }
+}
+try {
+  new Mine();
+  console.log('no error');
+} catch (e: any) {
+  console.log(e.name, e.message);
+}
+"##, "ReferenceError Cannot read field `tag` before super() returned: only `any` or optional fields can be read from an override called by the base constructor\n");
 }
