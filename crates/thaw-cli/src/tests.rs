@@ -2585,3 +2585,5 @@ function main(): void {
     );
     let _ = std::fs::remove_dir_all(directory);
 }
+
+include!("tests/buffer_write_dynamic_encoding.rs");
