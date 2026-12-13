@@ -1636,6 +1636,12 @@ fn rewrite_external_class_methods_with_static_qualified_named(
         }
     }
 
+    /// Score of an argument whose type is unknown (dynamic): an overload that takes it as `any`/`JsValue`
+    /// beats one that would coerce it into a scalar parameter (`undefined` -> 'undefined').
+    fn unknown_argument_score(declared: &thaw_hir::HirType) -> u16 {
+        u16::from(matches!(declared, thaw_hir::HirType::Json | thaw_hir::HirType::JsValue))
+    }
+
     fn overload_type_score(declared: &thaw_hir::HirType, actual: &thaw_hir::HirType) -> Option<u8> {
         match (declared, actual) {
             (thaw_hir::HirType::Json, _) => Some(0),
@@ -2137,6 +2143,8 @@ fn rewrite_external_class_methods_with_static_qualified_named(
                                 self.named_types,
                             ) {
                                 score += u16::from(overload_type_score(declared, &actual)?);
+                            } else {
+                                score += unknown_argument_score(declared);
                             }
                         }
                         Some((score, candidate))
@@ -2516,10 +2524,8 @@ fn rewrite_external_class_methods_with_static_qualified_named(
                                     for (argument, declared) in call.args.iter().zip(candidate.4.iter()) {
                                         if let Some(actual) = source_expr_type(argument.expr.as_ref(), &self.value_types, self.function_types, self.named_types) {
                                             score += u16::from(overload_type_score(declared, &actual)?);
-                                        } else if matches!(declared, thaw_hir::HirType::Json | thaw_hir::HirType::JsValue) {
-                                            // An argument of unknown (dynamic) type: an overload that takes it dynamically wins
-                                            // over one that would coerce it into a scalar (`undefined` -> 'undefined').
-                                            score += 1;
+                                        } else {
+                                            score += unknown_argument_score(declared);
                                         }
                                     }
                                     Some((score, candidate))
@@ -2567,6 +2573,8 @@ fn rewrite_external_class_methods_with_static_qualified_named(
                                         self.named_types,
                                     ) {
                                         score += u16::from(overload_type_score(declared, &actual)?);
+                                    } else {
+                                        score += unknown_argument_score(declared);
                                     }
                                 }
                                 Some((score, candidate))
@@ -2644,6 +2652,8 @@ fn rewrite_external_class_methods_with_static_qualified_named(
                                         ) {
                                             score +=
                                                 u16::from(overload_type_score(declared, &actual)?);
+                                        } else {
+                                            score += unknown_argument_score(declared);
                                         }
                                     }
                                     Some((score, candidate))
