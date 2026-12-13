@@ -1488,6 +1488,11 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
     if block.is_null() {
         return block;
     }
+    if js != 0 {
+        thaw_arena::register_metadata_reset_hook(reset_external_pins);
+        thaw_arena::set_store_detach_hook(external_store_detached);
+        EXTERNAL_PINS.with(|pins| pins.borrow_mut().push((js, block as usize)));
+    }
     let (flags, view_len, view_offset) = match kind {
         0 => (BYTE_VIEW_BUFFER, len, offset),
         1 => (BYTE_VIEW_ARRAY_BUFFER, store_len, 0),
@@ -1518,6 +1523,52 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
         });
     }
     block
+}
+
+thread_local! {
+    /// `(pin id, record address)` of every view over an engine-owned store (`thaw_bytes_from_external`), so a
+    /// detach on the engine side can zero the views. Entries die with their record (`reset_external_pins`).
+    static EXTERNAL_PINS: std::cell::RefCell<Vec<(u64, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn reset_external_pins(tracing: bool) {
+    EXTERNAL_PINS.with(|pins| {
+        let mut pins = pins.borrow_mut();
+        if tracing {
+            pins.retain(|(_, record)| !thaw_arena::was_reclaimed(*record));
+        } else {
+            pins.clear();
+        }
+    });
+}
+
+/// The engine detached the store pinned as `pin` (a transfer): every live view of it reads length 0, as in Node.
+/// The memory itself is never freed under a view (the engine leaks a pinned store on detach), so a view that is
+/// not reachable through the record list still reads valid, stale bytes.
+fn external_store_detached(pin: u64) {
+    let records: Vec<usize> = EXTERNAL_PINS.with(|pins| {
+        pins.borrow().iter().filter(|(id, _)| *id == pin).map(|(_, record)| *record).collect()
+    });
+    for record in records {
+        if thaw_arena::was_reclaimed(record) {
+            continue;
+        }
+        let view = record as *mut ByteView;
+        unsafe {
+            let store = &mut *(*view).store;
+            store.flags |= STORE_DETACHED;
+            store.len = 0;
+            (*view).len = 0;
+            (*view).fixed_len = 0;
+            (*view).tag |= BYTE_VIEW_DETACHED;
+            let mut other = store.views;
+            while !other.is_null() {
+                (*other).len = 0;
+                (*other).tag |= BYTE_VIEW_DETACHED;
+                other = (*other).next;
+            }
+        }
+    }
 }
 
 /// Element width in bytes of a native typed array kind (`TypedKind` codes in thaw-hir).
@@ -2374,6 +2425,21 @@ mod external_store_tests {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[test]
+    fn an_engine_detach_zeroes_the_views_over_an_external_store() {
+        let mut backing = vec![9u8; 32];
+        unsafe {
+            let buffer = thaw_bytes_from_external(backing.as_mut_ptr(), 32, 8, 16, 0, 424242);
+            assert_eq!((*buffer.cast::<ByteView>()).len as f64, 16.0);
+            thaw_arena::store_detached(424242);
+            assert_eq!((*buffer.cast::<ByteView>()).len as f64, 0.0);
+            // a detach of another pin leaves a fresh view alone
+            let other = thaw_bytes_from_external(backing.as_mut_ptr(), 32, 0, 32, 0, 424243);
+            thaw_arena::store_detached(424242);
+            assert_eq!((*other.cast::<ByteView>()).len as f64, 32.0);
+        }
+    }
 
     #[test]
     fn half_precision_conversion_rounds_like_ieee() {

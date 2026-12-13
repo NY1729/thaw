@@ -814,9 +814,9 @@ mod thaw_remaining_traversals_bytes_controls {
             program.globals[0].ty,
             HirType::FunctionWithThis(
                 Box::new(bytes_array()),
-                // A callable's own result keeps `Bytes` (see `erase_callable_ret`).
+                // A callable's own result and its `Bytes` parameters keep `Bytes` (see `erase_callable_ret`).
                 Box::new(HirType::Function(
-                    vec![bytes_array()],
+                    vec![HirType::Bytes],
                     Box::new(HirType::Bytes),
                 )),
             )

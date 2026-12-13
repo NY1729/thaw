@@ -924,6 +924,22 @@ pub fn object_epoch() -> u64 {
     OBJECT_EPOCH.get()
 }
 
+thread_local! {
+    static STORE_DETACH_HOOK: Cell<Option<fn(u64)>> = const { Cell::new(None) };
+}
+
+/// The compiled runtime's reaction to "the engine detached the store pinned as `pin`" (its views then read length 0).
+pub fn set_store_detach_hook(hook: fn(u64)) {
+    STORE_DETACH_HOOK.set(Some(hook));
+}
+
+/// The engine detached the store pinned as `pin`: tell the compiled views of it, if the runtime registered a hook.
+pub fn store_detached(pin: u64) {
+    if let Some(hook) = STORE_DETACH_HOOK.get() {
+        hook(pin);
+    }
+}
+
 /// Registers cleanup of Rust-only side-table metadata before release callbacks.
 /// Hooks must not call Host/user code, allocate arena payloads, or reset recursively.
 pub fn register_metadata_reset_hook(hook: fn(bool)) {

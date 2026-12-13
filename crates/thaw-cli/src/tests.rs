@@ -2457,6 +2457,7 @@ include!("tests/stream_destroy_util.rs");
 include!("tests/zlib_option_validation.rs");
 include!("tests/buffer_callback_param.rs");
 include!("tests/buffer_callback_bulk.rs");
+include!("tests/buffer_callback_alias.rs");
 
 #[test]
 fn embedded_compat_and_package_bundle_names_are_logical_sources() {

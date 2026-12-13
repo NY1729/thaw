@@ -2133,6 +2133,17 @@ pub(crate) fn store_is_pinned(store: &crate::typed::Bytes) -> bool {
     })
 }
 
+/// The pin ids under which the compiled program views `store`.
+pub(crate) fn pin_ids_of(store: &crate::typed::Bytes) -> Vec<u64> {
+    STORE_PINS.with(|pins| {
+        pins.borrow()
+            .iter()
+            .filter(|(_, pinned)| Rc::ptr_eq(pinned, store))
+            .map(|(id, _)| *id)
+            .collect()
+    })
+}
+
 /// The compiled program no longer views the store pinned as `id` (its record was reclaimed).
 #[no_mangle]
 pub extern "C" fn thaw_tjs_release_store(id: u64) {
@@ -7443,7 +7454,8 @@ fn external_bytes_of(v: &Value) -> Option<((crate::typed::Bytes, usize, usize), 
     external.or_else(|| match v {
         Value::Object(o) => match &*o.kind.borrow() {
             Kind::ArrayBuffer(data)
-                if crate::typed::bytes_is_plain_owned(data) || crate::typed::bytes_is_fixed_shared(data) =>
+                if crate::typed::bytes_is_plain_owned(data)
+                    || crate::typed::bytes_is_fixed_shared(data) =>
             {
                 let len = crate::typed::bytes_raw(data).1;
                 (len > 0).then(|| ((data.clone(), 0, len), 1))
@@ -7514,7 +7526,14 @@ fn call_compiled_graph(
         let error = param.is_some_and(|p| (errors >> p) & 1 == 1);
         // A position with both bits set is a `Bytes` parameter (no other type sets both).
         let bytes = jsvalue && error;
-        match callback_arg_token(it, &mut out, item, jsvalue && !bytes, error && !bytes, bytes) {
+        match callback_arg_token(
+            it,
+            &mut out,
+            item,
+            jsvalue && !bytes,
+            error && !bytes,
+            bytes,
+        ) {
             Ok(part) => parts.push(part),
             Err(e) => {
                 for id in &out.leases {
