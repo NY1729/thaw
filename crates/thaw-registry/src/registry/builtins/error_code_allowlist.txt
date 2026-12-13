@@ -1,0 +1,9 @@
+# Raw `.code = 'ERR_…'` assignments left in an assembled builtin module (after `route_error_codes`).
+# Format: module|count|reason. A new site must use `__thawCode(error, 'ERR_X')` (simple `x.code = 'ERR_X'` text is
+# routed automatically); list a site here only with a reason, and delete the line when the site is converted.
+assert|2|thaw_node_builtins verbatim Node source (bundle text is hash-pinned in tests.rs)
+assert/strict|2|same source as assert
+events|4|thaw_node_builtins verbatim Node source (hash-pinned)
+path|1|thaw_node_builtins verbatim Node source (hash-pinned)
+url|2|thaw_node_builtins verbatim Node source (hash-pinned)
+util|8|thaw_node_builtins verbatim Node source (hash-pinned)

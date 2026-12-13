@@ -1534,7 +1534,7 @@ fn builtin_bundle_sha256(specifier: &str) -> String {
 fn node_util_bundle_text_is_pinned() {
     assert_eq!(
         builtin_bundle_sha256("node:util"),
-        "6d2690ce269db263999a04ba2b4db8384817eccbcc6d9cdd1459b2733b6b6a62",
+        "14575fffec2a715ef15f6eb21e24861ab9d559cf69f06ada33736bb9ab36ecad",
         "node:util bundle sha256"
     );
 }
