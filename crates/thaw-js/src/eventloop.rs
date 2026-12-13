@@ -362,6 +362,8 @@ pub(crate) fn node_error(it: &mut Interp, kind: &str, code: &str, msg: &str) -> 
         Ok(e) => {
             if let Value::Object(o) = &e {
                 put(o, "code", Value::str(code));
+                // runtime-created Node error: `String(error)` prints `Name [CODE]: message`
+                put_hidden(o, "\0node", Value::str("1"));
             }
             Ctl::Throw(e)
         }

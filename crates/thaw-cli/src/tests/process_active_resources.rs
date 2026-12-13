@@ -17,6 +17,7 @@ clearTimeout(t);
 clearInterval(i);
 console.log(info());
 try { process.setSourceMapsEnabled(1 as any); } catch (e: any) { console.log(String(e)); }
+try { throw Object.assign(new Error('x'), { code: 'ERR_FOO' }); } catch (e: any) { console.log(String(e)); }
 "#;
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
@@ -26,7 +27,7 @@ try { process.setSourceMapsEnabled(1 as any); } catch (e: any) { console.log(Str
     // Expected output produced by Node 22 running the same program.
     assert_eq!(
         String::from_utf8_lossy(&result.stdout),
-        "[]\n[Timeout,Timeout]\n[Timeout,Timeout,Immediate]\n[]\nTypeError [ERR_INVALID_ARG_TYPE]: The \"enabled\" argument must be of type boolean. Received type number (1)\n"
+        "[]\n[Timeout,Timeout]\n[Timeout,Timeout,Immediate]\n[]\nTypeError [ERR_INVALID_ARG_TYPE]: The \"enabled\" argument must be of type boolean. Received type number (1)\nError: x\n"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
