@@ -416,7 +416,7 @@ impl<'ctx> HirCompiler<'ctx> {
                         "__thaw_any_array_flat" => {
                             return Some(HirType::Array(Box::new(HirType::Json)))
                         }
-                        "__thaw_symbol_new" | "__thaw_symbol_for" => {
+                        "__thaw_symbol_new" | "__thaw_symbol_for" | "__thaw_symbol_from_text" => {
                             return Some(HirType::Symbol)
                         }
                         "__thaw_symbol_key_for" | "__thaw_symbol_description" => {

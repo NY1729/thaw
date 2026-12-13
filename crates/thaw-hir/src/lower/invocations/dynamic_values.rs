@@ -1066,10 +1066,20 @@ impl<'a> FnLowerer<'a> {
             }
             Ok(match callee_name {
                 "Number" => HirExpr::JsonAsNumber(Box::new(value)),
+                // A Symbol held by an `any` (its wire text) renders as `Symbol(description)`.
                 // A framed Error held by an `any` renders as `Name: message`; any other string is unchanged.
-                "String" => HirExpr::Call(
-                    Box::new(HirExpr::Var("__thaw_error_to_string".to_string())),
-                    vec![HirExpr::JsonAsString(Box::new(value))],
+                "String" => return self.json_symbol_branch(
+                    value,
+                    HirType::Str,
+                    |_, symbol| {
+                        Ok(HirExpr::Call(Box::new(HirExpr::Var("__thaw_symbol_to_string".into())), vec![symbol]))
+                    },
+                    |_, bound| {
+                        Ok(HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_error_to_string".to_string())),
+                            vec![HirExpr::JsonAsString(Box::new(bound))],
+                        ))
+                    },
                 ),
                 _ => HirExpr::JsonAsBool(Box::new(value)),
             })

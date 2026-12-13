@@ -8730,6 +8730,14 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
     if let Value::Host(lease) = value {
         return track_typed_decode_child(leak(host_get_property(lease, &key)));
     }
+    // `symbol.description` of a Symbol held in `any` (its wire text).
+    if let Value::String(text) = value {
+        if key.as_slice() == b"description" && is_symbol_key_wire(text.as_bytes()) {
+            let description =
+                symbol_description(text.as_bytes()).map_or_else(napi_undefined_value, utf8_or_wtf8);
+            return track_typed_decode_child(leak(description));
+        }
+    }
     if let Value::Bytes(bytes) = value {
         match key.as_slice() {
             b"byteLength" => {
@@ -11166,6 +11174,16 @@ fn is_symbol_key_wire(key: &[u8]) -> bool {
     let rest = rest.strip_prefix(b"R").unwrap_or(rest);
     let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
     digits > 0 && matches!(rest.get(digits), None | Some(b':'))
+}
+
+/// `Symbol.prototype.description` of a Symbol's wire text: `Symbol.<name>` for a well-known one, the text after the
+/// first `:` otherwise, `None` for a symbol made without a description.
+fn symbol_description(key: &[u8]) -> Option<Vec<u8>> {
+    if let Some(name) = key.strip_prefix(b"\x1f@@") {
+        return Some([b"Symbol.".as_slice(), name].concat());
+    }
+    let colon = key.iter().position(|&byte| byte == b':')?;
+    Some(key[colon + 1..].to_vec())
 }
 
 fn utf16_unit_value(unit: u16) -> Value {
