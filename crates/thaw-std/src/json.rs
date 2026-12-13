@@ -13096,7 +13096,7 @@ pub extern "C" fn thaw_json_to_number_array(value: *mut Value) -> *mut u8 {
                     })
                 };
                 unsafe { (output as *mut i64).write((digits.len() / 2) as i64) };
-                for (index, pair) in digits.chunks_exact(2).enumerate() {
+                for (index, pair) in digits.as_chunks::<2>().0.iter().enumerate() {
                     let value = nibble(pair[0]) * 16.0 + nibble(pair[1]);
                     unsafe { (output.add(8 + index * 8) as *mut f64).write(value) };
                 }
