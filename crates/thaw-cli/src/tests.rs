@@ -135,7 +135,9 @@ include!("tests/thaw_js_union_object_param.rs");
 include!("tests/thaw_js_worker_threads.rs");
 include!("tests/thaw_js_stream_web.rs");
 include!("tests/native_timers_mixed.rs");
+include!("tests/xrealm_batch2.rs");
 include!("tests/stream_read_size.rs");
+include!("tests/symbol_map_keys.rs");
 include!("tests/buffer_offset_fixes.rs");
 include!("tests/js_value_unary_minus.rs");
 
@@ -2455,6 +2457,8 @@ include!("tests/async_callback_nested_drain.rs");
 include!("tests/stream_destroy_util.rs");
 
 include!("tests/zlib_option_validation.rs");
+
+include!("tests/dynamic_overload_dispatch.rs");
 
 #[test]
 fn embedded_compat_and_package_bundle_names_are_logical_sources() {
