@@ -228,6 +228,58 @@ impl<'a> FnLowerer<'a> {
 }
 
 impl<'a> FnLowerer<'a> {
+    /// A native number or string as a live `JsValue` handle (a `Json` value only converts to the placeholder
+    /// handle of an existing host value, so a fresh primitive goes through `retainDynamicJson`).
+    pub(in crate::lower) fn retain_native_as_js_value(&mut self, value: HirExpr) -> Result<HirExpr, String> {
+        let json = self.coerce_to_declared_aliasing(&HirType::Json, value)?;
+        Ok(HirExpr::Call(
+            Box::new(HirExpr::Var("retainDynamicJson".to_string())),
+            vec![json],
+        ))
+    }
+
+    /// `++`/`--` on a variable of type `JsValue`: `old = ToNumber(q); q = old ± 1` with the result of the
+    /// expression as a native number.
+    fn lower_js_value_var_update(
+        &mut self,
+        update: &swc_ecma_ast::UpdateExpr,
+        target: Target,
+    ) -> Result<HirExpr, String> {
+        if let Target::Var(name) = &target {
+            self.record_binding_write(name);
+        }
+        let op = match update.op {
+            UpdateOp::PlusPlus => BinOp::Add,
+            UpdateOp::MinusMinus => BinOp::Sub,
+        };
+        let current = self.lower_assignment_target_read(&target)?;
+        let old_name = format!("__thaw_js_update_old_{}", self.next_binding);
+        let new_name = format!("__thaw_js_update_new_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(old_name.clone(), HirType::F64);
+        self.scope.insert(new_name.clone(), HirType::F64);
+        let old = self.coerce_primitive_to_number(current)?;
+        let updated = HirExpr::BinOp(
+            op,
+            Box::new(HirExpr::Var(old_name.clone())),
+            Box::new(HirExpr::Lit(HirLit::F64(1.0))),
+        );
+        let stored = self.retain_native_as_js_value(HirExpr::Var(new_name.clone()))?;
+        let write = self.lower_assignment_target_write(target, stored)?;
+        let result = HirExpr::Block(vec![
+            HirStmt::Expr(write),
+            HirStmt::Return(Some(HirExpr::Var(if update.prefix {
+                new_name.clone()
+            } else {
+                old_name.clone()
+            }))),
+        ]);
+        self.wrap_call_argument_bindings(
+            result,
+            &[(old_name, HirType::F64, old), (new_name, HirType::F64, updated)],
+        )
+    }
+
     fn lower_update(&mut self, update: &swc_ecma_ast::UpdateExpr) -> Result<HirExpr, String> {
         if self.unbound_this_context {
             if let Expr::Member(member) = update.arg.as_ref() {
@@ -749,6 +801,15 @@ impl<'a> FnLowerer<'a> {
             ),
             _ => false,
         };
+        // A variable holding a live host value (`let q = zlib.constants.X; q++`): the host round trip of the Json
+        // update hands back a borrowed element whose handle is released before the variable is read again.
+        // Compute the number natively and store it as a Json number instead.
+        // ponytail: ToNumber semantics; a BigInt or object `valueOf` held in the variable is not preserved.
+        if let Target::Var(name) = &target {
+            if self.scope.get(name) == Some(&HirType::JsValue) {
+                return self.lower_js_value_var_update(update, target.clone());
+            }
+        }
         if has_json_update_target {
             return self.lower_json_member_update(update, target);
         }

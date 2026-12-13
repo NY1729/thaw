@@ -1927,6 +1927,17 @@ impl<'a> FnLowerer<'a> {
             ));
         };
 
+        // A compound assignment to a live host value (`let q = zlib.constants.X; q += 1`) computes a native number
+        // or string; it is stored back as a Json value, which converts to the variable's `JsValue`.
+        let value = if assign.op != AssignOp::Assign
+            && matches!(&target, Target::Var(name) if self.scope.get(name) == Some(&HirType::JsValue))
+            && self.infer_expr_type(&value)? != HirType::JsValue
+        {
+            self.retain_native_as_js_value(value)?
+        } else {
+            value
+        };
+
         if assign.op == AssignOp::Assign {
             if let Target::Index(array, index) = &target {
                 self.expect_type(&HirType::F64, index, "array index")?;
