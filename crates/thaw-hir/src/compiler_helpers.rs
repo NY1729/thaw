@@ -29,6 +29,18 @@ pub const CONSTRUCT_DERIVED: &str = "__thaw_construct_derived";
 /// `(className: Str) -> JsValue`: the per-evaluation JS-visible class function (`C'`) of an AOT class
 /// with a JS-realm base; registers it (thunk table) on first use (family 2, W4).
 pub const AOT_CLASS_HANDLE: &str = "__thaw_aot_class_handle";
+/// `(base: JsValue, name: Str, layout: Str, (kind: F64, key: Str, thunk: JsValue)...) -> JsValue`: builds `C'`
+/// (`thaw_tjs_register_aot_class`); the thunk handles are released after the call.
+pub const REGISTER_AOT_CLASS: &str = "__thaw_register_aot_class";
+/// The function that builds the JS-visible class `C'` of an AOT class with a JS base (called, cached, by the
+/// `__thaw_aot_class_handle` intrinsic).
+pub fn aot_class_registration_symbol(class: &str) -> String {
+    format!("__thaw_class_{class}_aot_register")
+}
+/// `(aot: Object) -> JsValue`: a fresh lease on the hidden base instance of an AOT object with a JS base.
+pub const AOT_BASE_HANDLE: &str = "__thaw_aot_base_handle";
+/// `(aot: Object) -> Bool`: whether `super()` of an AOT object with a JS base has returned.
+pub const AOT_CONSTRUCTED: &str = "__thaw_aot_constructed";
 pub const JSON_HOST_INSTANCEOF: &str = "__thaw_json_host_instanceof";
 pub const JSON_STRINGIFY_DIRECT: &str = "__thaw_json_stringify_direct";
 pub const JSON_UNDEFINED: &str = "__thaw_json_undefined";
@@ -125,6 +137,18 @@ pub const HOST_PROVIDED_HELPERS: &[(&str, &str)] = &[
     ),
     (
         AOT_CLASS_HANDLE,
+        "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
+    ),
+    (
+        REGISTER_AOT_CLASS,
+        "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
+    ),
+    (
+        AOT_BASE_HANDLE,
+        "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
+    ),
+    (
+        AOT_CONSTRUCTED,
         "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
     ),
     // thaw-llvm intrinsic (Var call) producing the Json undefined

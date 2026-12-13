@@ -1012,6 +1012,13 @@ impl<'a> FnLowerer<'a> {
                         if let Some(token) = token {
                             return Ok(HirExpr::Var(token));
                         }
+                        // A class extending a JS-realm class is the JS-visible `C'` (its `__proto__` is the base).
+                        if has_js_base(&result) {
+                            return Ok(HirExpr::Call(
+                                Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CLASS_HANDLE.into())),
+                                vec![HirExpr::Lit(HirLit::Str(name.clone()))],
+                            ));
+                        }
                         return Ok(HirExpr::FunctionRef(
                             constructor,
                             signature.params.clone(),
@@ -2848,6 +2855,25 @@ impl<'a> FnLowerer<'a> {
                             Box::new(HirExpr::Var("__thaw_date_has_native_identity".into())),
                             vec![value],
                         ));
+                    }
+                    // An AOT instance with a JS-realm base: the identity chain ends in `<pkg>::<Class>`.
+                    if has_js_base(&value_type) && !class_names.iter().any(|name| {
+                        self.signatures.contains_key(&class_constructor_symbol(name))
+                    }) {
+                        if let HirType::Object(fields) = &value_type {
+                            let answer = fields.first()
+                                .and_then(|(marker, _)| marker.strip_prefix("__thaw_class_identity_\u{1e}"))
+                                .is_some_and(|chain| chain.split('\u{1f}').any(|entry| {
+                                    entry.rsplit_once("::").is_some_and(|(_, simple)| simple == class.sym.as_ref())
+                                }));
+                            let name = format!("__thaw_instanceof_object_{}", self.next_binding);
+                            self.next_binding += 1;
+                            self.scope.insert(name.clone(), value_type.clone());
+                            return self.wrap_call_argument_bindings(
+                                HirExpr::Lit(HirLit::Bool(answer)),
+                                &[(name, value_type, value)],
+                            );
+                        }
                     }
                     let native_builtin_match =
                         native_builtin_instanceof_static_match(class.sym.as_ref(), &value_type);
