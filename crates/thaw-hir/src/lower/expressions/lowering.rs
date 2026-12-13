@@ -4193,6 +4193,12 @@ impl<'a> FnLowerer<'a> {
                                 Box::new(HirExpr::Lit(HirLit::BigInt("-1".into()))),
                             ));
                         }
+                        // ponytail: an `any` BigInt operand is read as a number; add a runtime bigint split if needed.
+                        let value = if self.infer_expr_type(&value)? == HirType::Json {
+                            self.coerce_primitive_to_number(value)?
+                        } else {
+                            value
+                        };
                         self.expect_type(&HirType::F64, &value, "bitwise not")?;
                         HirExpr::BinOp(
                             BinOp::BitXor,
