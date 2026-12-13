@@ -2301,7 +2301,7 @@ impl<'a> FnLowerer<'a> {
                 continue;
             };
             let value = self.bind_bytes_number("__thaw_compare_offset", given.clone(), bindings);
-            let max_text = maximum.as_ref().map_or_else(|| text("9007199254740991"), &to_text);
+            let max_text = maximum.as_ref().map_or_else(|| text("9007199254740991"), to_text);
             let head = format!("The value of \"{}\" is out of range. It must be ", names[index]);
             let not_integer = Self::bytes_range_throw(vec![text(&format!("{head}an integer. Received ")), to_text(&value)], "ERR_OUT_OF_RANGE");
             let out_of_range = Self::bytes_range_throw(
