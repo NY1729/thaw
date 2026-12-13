@@ -4210,7 +4210,7 @@ fn array_buffer_bytes_json(v: &Value) -> String {
 /// 8 Json copy, 9 is object, 10 number text, 11 is Buffer, 12-13 Date check/time, 14 callable, 15 UTF-16 units,
 /// 16 number coercion, 17-20 and 22-24 engine-prelude queries, 21 native owner pointer, 25-26 origin/prototype,
 /// 27 typed-array text, 28 Error properties, 29 must stay live, 30 call-argument identity, 31 ArrayBuffer bytes,
-/// 32 Object.prototype.toString tag, 33 array hole indices.
+/// 32 Object.prototype.toString tag, 33 array hole indices, 36 Uint8Array/Buffer bytes as hex.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> ThawResult {
     if trace_wire() {
@@ -4336,6 +4336,21 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
             // 31: the bytes of an ArrayBuffer (a resizable or SharedArrayBuffer answers its current bytes) as a
             // JSON number array, so a Json number[] request can read a digest result; `null` for any other value
             31 => array_buffer_bytes_json(&v),
+            // 36: the window bytes of a Uint8Array/Buffer as lowercase hex, so a `Buffer` request decodes in one
+            // pass instead of one property read per element; empty for any other value
+            36 => match Interp::view_bytes(&v) {
+                Some(bytes) if matches!(&v, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8))) =>
+                {
+                    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+                    let mut text = String::with_capacity(bytes.len() * 2);
+                    for byte in bytes {
+                        text.push(DIGITS[usize::from(byte >> 4)] as char);
+                        text.push(DIGITS[usize::from(byte & 15)] as char);
+                    }
+                    text
+                }
+                _ => String::new(),
+            },
             // 33: the hole indices of an array as a JSON number array (`[]` for anything else): the native
             // array a `number[]` decode builds keeps them absent
             33 => match &v {
@@ -11050,6 +11065,15 @@ mod host_query_live_tests {
         ] {
             assert_eq!(query(construct(global, args), 29), "1", "{global}");
         }
+    }
+
+    #[test]
+    fn host_query_bytes_hex_reads_the_window_of_a_u8_view() {
+        // Uint8Array(4) of [0, 1, 255, 16] -> "0001ff10"; an empty or non-U8 value answers ""
+        let buffer = construct("Uint8Array", "[{\"v\":4}]");
+        assert_eq!(query(buffer, 36), "00000000");
+        assert_eq!(query(construct("Float64Array", "[{\"v\":2}]"), 36), "");
+        assert_eq!(query(construct("Uint8Array", "[{\"v\":0}]"), 36), "");
     }
 
     #[test]
