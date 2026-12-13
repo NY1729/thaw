@@ -534,7 +534,7 @@ impl<'ctx> HirCompiler<'ctx> {
     fn visible_object_field_order(&self, fields: &[(String, HirType)]) -> Vec<usize> {
         let mut order = ecmascript_object_field_order(fields);
         // The native collection behind a `Map`/`Set` subclass is not an own property.
-        order.retain(|&index| fields[index].0 != "__thaw_base");
+        order.retain(|&index| fields[index].0 != "__thaw_base" && fields[index].0 != "__thaw_new_target");
         // An Error subclass assigns `name` in its constructor, after the declared fields.
         if self.encoding_stringify_errors
             && fields.first().is_some_and(|(marker, _)| {
@@ -910,7 +910,9 @@ impl<'ctx> HirCompiler<'ctx> {
         }
         // console.log of a `Map`/`Set` subclass instance: the collection wrapper
         // the inspector knows, named after the most-derived class.
-        if self.console_omit_absent_fields && fields.get(1).is_some_and(|(name, _)| name == "__thaw_base") {
+        if self.console_omit_absent_fields
+            && fields.get(1).is_some_and(|(name, ty)| name == "__thaw_base" && *ty != HirType::JsValue)
+        {
             let base = self.compile_accessor_aware_field_read(object, ty, fields, 1)?;
             let wrapper = self.compile_native_collection_to_json(
                 base.into_pointer_value(), &fields[1].1, preserve_undefined,
