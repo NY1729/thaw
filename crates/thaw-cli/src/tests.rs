@@ -2456,6 +2456,8 @@ include!("tests/stream_destroy_util.rs");
 
 include!("tests/zlib_option_validation.rs");
 
+include!("tests/dynamic_overload_dispatch.rs");
+
 #[test]
 fn embedded_compat_and_package_bundle_names_are_logical_sources() {
     use thaw_parser::common::{FileName, Spanned};
