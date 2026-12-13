@@ -617,12 +617,29 @@ pub unsafe extern "C" fn thaw_error_to_string(message: *const c_char) -> *const 
     }
     // Hot path (`+`/template operands): untagged strings return after one byte check.
     if unsafe { *message } != ERROR_TAG_MARKER as c_char {
+        // A Symbol held as its wire text (`String(anySymbol)`) renders as `Symbol(description)`.
+        if matches!(unsafe { *message } as u8, 3 | 0x1f) && is_symbol_wire(unsafe { CStr::from_ptr(message) }.to_bytes()) {
+            return unsafe { thaw_symbol_to_string(message) };
+        }
         return message;
     }
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let (name, body) = effective_name_message(message, &text);
     let rendered = error_header(&name, &body);
     arena_c_string(&rendered).map_or(std::ptr::null(), |value| value.cast())
+}
+
+/// Whether `text` is a Symbol's wire text: `\x1f@@name`, `\x03<id>[:description]` or `\x03R<id>:key`.
+fn is_symbol_wire(text: &[u8]) -> bool {
+    if text.starts_with(b"\x1f@@") {
+        return true;
+    }
+    let Some(rest) = text.strip_prefix(b"\x03") else {
+        return false;
+    };
+    let rest = rest.strip_prefix(b"R").unwrap_or(rest);
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    digits > 0 && matches!(rest.get(digits), None | Some(b':'))
 }
 
 /// # Safety
