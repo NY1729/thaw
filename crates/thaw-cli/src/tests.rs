@@ -141,6 +141,7 @@ include!("tests/js_value_unary_minus.rs");
 
 include!("tests/non_finite_class_call.rs");
 include!("tests/regex_lone_surrogate.rs");
+include!("tests/inline_array_slot.rs");
 include!("tests/legacy_buffer_dynamic_call.rs");
 
 include!("tests/ffi_metadata.rs");
@@ -2445,6 +2446,7 @@ include!("tests/native_request_pause.rs");
 include!("tests/http_pipelined_garbage.rs");
 
 include!("tests/array_callable_expression.rs");
+include!("tests/intl_unit_matrix.rs");
 
 include!("tests/native_http_arena.rs");
 
