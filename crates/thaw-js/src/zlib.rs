@@ -536,6 +536,9 @@ struct ReadDecoder {
     reader: Box<dyn Read + Send>,
     pending: bool,
     end_error: Option<&'static str>,
+    /// The stream's magic bytes, checked as they arrive (a reader waits for a whole header before it can complain, but
+    /// zlib rejects a wrong first byte at once): `(magic, bytes matched so far, error text once one mismatched)`.
+    magic: (&'static [u8], usize, Option<&'static str>),
 }
 
 impl ReadDecoder {
@@ -549,12 +552,29 @@ impl ReadDecoder {
             queue,
             pending: false,
             end_error,
+            magic: (&[], 0, None),
         }
+    }
+
+    fn with_magic(mut self, magic: &'static [u8]) -> Self {
+        self.magic.0 = magic;
+        self
     }
 }
 
 impl Decoder for ReadDecoder {
     fn feed(&mut self, input: &[u8]) {
+        let (magic, seen, invalid) = &mut self.magic;
+        for &byte in input.iter().take(magic.len() - *seen) {
+            if invalid.is_some() {
+                break;
+            }
+            if byte == magic[*seen] {
+                *seen += 1;
+            } else {
+                *invalid = Some("invalid gzip header");
+            }
+        }
         self.queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -563,6 +583,9 @@ impl Decoder for ReadDecoder {
     }
 
     fn pull(&mut self, limit: usize) -> io::Result<Vec<u8>> {
+        if let Some(message) = self.magic.2 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        }
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         self.pending = false;
@@ -785,10 +808,9 @@ impl WebZlibStream {
             ("compress", "deflate") => WebZlibWriter::ZlibEncoder(
                 flate2::write::ZlibEncoder::new_with_compress(Vec::new(), encoder_state(true)?),
             ),
-            ("decompress", "gzip") => WebZlibWriter::Decoder(Box::new(ReadDecoder::new(
-                flate2::read::GzDecoder::new,
-                None,
-            ))),
+            ("decompress", "gzip") => WebZlibWriter::Decoder(Box::new(
+                ReadDecoder::new(flate2::read::GzDecoder::new, None).with_magic(&[0x1f, 0x8b]),
+            )),
             ("decompress", "deflateRaw") => {
                 WebZlibWriter::Decoder(Box::new(Inflate::new(false, options.dictionary.clone())?))
             }
