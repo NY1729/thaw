@@ -2516,6 +2516,10 @@ fn rewrite_external_class_methods_with_static_qualified_named(
                                     for (argument, declared) in call.args.iter().zip(candidate.4.iter()) {
                                         if let Some(actual) = source_expr_type(argument.expr.as_ref(), &self.value_types, self.function_types, self.named_types) {
                                             score += u16::from(overload_type_score(declared, &actual)?);
+                                        } else if matches!(declared, thaw_hir::HirType::Json | thaw_hir::HirType::JsValue) {
+                                            // An argument of unknown (dynamic) type: an overload that takes it dynamically wins
+                                            // over one that would coerce it into a scalar (`undefined` -> 'undefined').
+                                            score += 1;
                                         }
                                     }
                                     Some((score, candidate))
