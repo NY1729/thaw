@@ -4321,6 +4321,26 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
                     other => it.to_str(&other).to_string(),
                 },
             },
+            // A Symbol the native side can name: `W<name>` for a well-known one, `R<key>` for a `Symbol.for` one,
+            // empty for a unique symbol (it has no native text) or a non-symbol.
+            61 => match &v {
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::Symbol { desc, .. } if crate::symbol_table::is_well_known(o) => desc
+                        .as_deref()
+                        .and_then(|text| text.strip_prefix("Symbol."))
+                        .map_or_else(String::new, |name| format!("W{name}")),
+                    Kind::Symbol { .. } => {
+                        let registry = it
+                            .symbol_registry
+                            .clone()
+                            .unwrap_or_else(crate::symbol_table::registry);
+                        crate::symbol_table::key_in_registry(&registry, o)
+                            .map_or_else(String::new, |key| format!("R{key}"))
+                    }
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            },
             9 => flag(is_object),
             // a BigInt answers its exact decimal digits, never a rounded number
             10 => match &v {

@@ -623,7 +623,13 @@ const DYNAMIC_HELPERS: &str = r#"
   put('__thaw_is_array_dynamic_value', function (v) { return Array.isArray(v); });
   put('__thaw_is_view_dynamic_value', function (v) { return ArrayBuffer.isView(v) || (typeof DataView === 'function' && v instanceof DataView); });
   put('__thaw_is_buffer_dynamic_value', function (v) { return typeof Buffer === 'function' && Buffer.isBuffer(v); });
-  put('__thaw_strict_equal_dynamic', function (l, r) { return l === r; });
+  // A native Symbol reaches this realm as its wire text: compare it with a live Symbol through the property-key decode.
+  put('__thaw_strict_equal_dynamic', function (l, r) {
+    if (l === r) return true;
+    if (typeof l === 'string' && typeof r === 'symbol') return globalThis.__thaw_property_key(l) === r;
+    if (typeof r === 'string' && typeof l === 'symbol') return globalThis.__thaw_property_key(r) === l;
+    return false;
+  });
   put('__thaw_strict_equal_null_dynamic', function (v) { return v === null; });
   put('__thaw_strict_equal_undefined_dynamic', function (v) { return v === undefined; });
   put('__thaw_strict_equal_number_dynamic', function (text, v) { return typeof v === 'number' && v === Number(text); });
