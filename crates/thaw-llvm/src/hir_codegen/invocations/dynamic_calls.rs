@@ -231,6 +231,8 @@ impl<'ctx> HirCompiler<'ctx> {
             }
             "constructDynamicValue" => self.compile_construct_dynamic_value(args),
             // Family 2 (AOT class extending a JS-realm class): IR shape in thaw-hir `module/js_base.rs`.
+            // Intrinsics (not realm globals): `__thaw_construct_derived`, `__thaw_aot_class_handle`,
+            // `__thaw_register_aot_class`, `__thaw_aot_base_handle`, `__thaw_aot_constructed`.
             thaw_hir::compiler_helpers::CONSTRUCT_DERIVED => self.compile_construct_derived(args),
             thaw_hir::compiler_helpers::AOT_CLASS_HANDLE => self.compile_aot_class_handle(args),
             thaw_hir::compiler_helpers::REGISTER_AOT_CLASS => self.compile_register_aot_class(args),

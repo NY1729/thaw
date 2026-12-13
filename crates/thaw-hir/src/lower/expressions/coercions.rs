@@ -5878,7 +5878,15 @@ impl<'a> FnLowerer<'a> {
                     Box::new(HirExpr::Var("getDynamicValue".into())),
                     vec![HirExpr::Lit(HirLit::Str(key))],
                 );
-                self.dynamic_value_instanceof(HirExpr::Var(name.clone()), target)?
+                // A global of that name (`Buffer`) answers first; the module's class value covers the rest.
+                let by_name = self.dynamic_value_check_by_name(class, HirExpr::Var(name.clone()))?;
+                let by_value = self.dynamic_value_instanceof(HirExpr::Var(name.clone()), target)?;
+                HirExpr::Conditional(
+                    Box::new(by_name),
+                    Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                    Box::new(by_value),
+                    HirType::Bool,
+                )
             }
             None => self.dynamic_value_check_by_name(class, HirExpr::Var(name.clone()))?,
         };
