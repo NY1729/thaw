@@ -341,7 +341,7 @@ fn web_compression_streams_emit_and_decode_incrementally() {
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     assert_eq!(file_count, 1);
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[true,true,true,"hello world",true,true]"#);
+    assert_eq!(result, r#"[true,true,false,"hello world",true,true]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }

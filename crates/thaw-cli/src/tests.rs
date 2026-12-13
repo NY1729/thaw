@@ -2593,3 +2593,7 @@ function main(): void {
     );
     let _ = std::fs::remove_dir_all(directory);
 }
+
+include!("tests/gunzip_members.rs");
+
+include!("tests/deflate_params.rs");
