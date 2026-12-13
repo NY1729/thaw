@@ -1457,7 +1457,12 @@ fn pin_bytes(bytes: &Rc<BytesRef>) -> u64 {
 #[no_mangle]
 pub extern "C" fn thaw_bytes_unpin(id: u64) {
     // Dropped after the borrow ends: releasing the arena root may re-enter this module.
-    let released = BYTES_PINS.with(|pins| pins.borrow_mut().remove(&id));
+    // At thread exit the pin table may already be destroyed (a JS realm dropped by another TLS destructor still
+    // unpins here): nothing is left to release then, and panicking in an `extern "C"` fn would abort.
+    let released = BYTES_PINS
+        .try_with(|pins| pins.borrow_mut().remove(&id))
+        .ok()
+        .flatten();
     drop(released);
 }
 
