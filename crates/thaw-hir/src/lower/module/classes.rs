@@ -286,6 +286,9 @@ fn collect_native_classes<'a>(
                         format!("class `{name}` field `{field_name}` needs a type annotation")
                     })?,
             };
+            if property.is_optional || matches!(field_type, HirType::Json | HirType::JsValue | HirType::Optional(_)) {
+                remember_loose_class_field(name, &field_name);
+            }
             field_type = storage_type(property.span, field_type);
             if property.is_optional {
                 field_type = optional_parameter_type(field_type);
