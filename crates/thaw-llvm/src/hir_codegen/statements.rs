@@ -1643,7 +1643,8 @@ fn jsvalue_expr_is_fresh(expr: &HirExpr) -> bool {
         HirExpr::Call(callee, _) => matches!(callee.as_ref(), HirExpr::Var(n)
             if n.starts_with("callDynamic") || n.starts_with("__thaw_call_selected_dynamic")
                 || n == "getDynamicValue" || n == "constructDynamicValue" || n == "resolveDynamicValue"
-                || n == thaw_hir::compiler_helpers::CONSTRUCT_DERIVED),
+                || n == thaw_hir::compiler_helpers::CONSTRUCT_DERIVED
+                || n == thaw_hir::compiler_helpers::AOT_BASE_HANDLE),
         _ => false,
     }
 }
