@@ -5768,11 +5768,21 @@ impl<'a> FnLowerer<'a> {
                 Box::new(HirExpr::TypedClosure(ty.clone(), Box::new(Self::unreachable_value(&ty)?))),
             ),
         };
-        Ok(HirExpr::Conditional(
+        // a field an override wrote before `super()` returned reads back what was written (Node)
+        let readable = HirExpr::Conditional(
             Box::new(HirExpr::Call(
                 Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CONSTRUCTED.into())),
-                vec![receiver],
+                vec![receiver.clone()],
             )),
+            Box::new(HirExpr::Lit(HirLit::Bool(true))),
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var(crate::compiler_helpers::AOT_IS_WRITTEN.into())),
+                vec![receiver, HirExpr::Lit(HirLit::F64(crate::compiler_helpers::pre_super_field_key(field)))],
+            )),
+            HirType::Bool,
+        );
+        Ok(HirExpr::Conditional(
+            Box::new(readable),
             Box::new(value),
             Box::new(before),
             ty,
