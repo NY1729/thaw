@@ -10,7 +10,7 @@
 //! when this record growth matters.
 
 use crate::*;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// The well-known symbol names, in the order `Symbol` exposes them.
@@ -32,8 +32,12 @@ pub(crate) const WELL_KNOWN_NAMES: [&str; 15] = [
     "asyncDispose",
 ];
 
+/// The last symbol id handed out. One counter for the process: the id table moves between OS threads at a coroutine
+/// hand-off (`take_tables`), so a per-thread counter would give a symbol made on the other thread an id the table
+/// already holds, and its `@@sym:<id>` key would alias that symbol's properties. Ids are never reused.
+static LAST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 thread_local! {
-    static LAST_ID: Cell<u64> = const { Cell::new(0) };
     /// Every symbol by id, so an id from any Interp of this thread resolves to its symbol.
     static BY_ID: RefCell<HashMap<u64, Obj>> = RefCell::new(HashMap::new());
     /// The well-known symbols, made once per thread on first use.
@@ -41,16 +45,12 @@ thread_local! {
     /// Prototype the well-known symbols were made with (the first realm's `Symbol.prototype`).
     static WELL_KNOWN_PROTO: RefCell<Option<Obj>> = const { RefCell::new(None) };
     /// The `Symbol.for` registry of the host realms on this thread.
-    static REGISTRY: Obj = new_obj(None, Kind::Plain);
+    static REGISTRY: RefCell<Option<Obj>> = const { RefCell::new(None) };
 }
 
 /// A new symbol with `desc`, under a fresh id of this thread: `(id, symbol)`.
 pub(crate) fn new_symbol(proto: Obj, desc: Option<Rc<str>>) -> (u64, Obj) {
-    let id = LAST_ID.with(|last| {
-        let id = last.get() + 1;
-        last.set(id);
-        id
-    });
+    let id = LAST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let o = new_obj(
         Some(proto),
         Kind::Symbol {
@@ -76,15 +76,31 @@ pub(crate) fn by_id(id: u64) -> Option<Obj> {
         .flatten()
 }
 
-/// This thread's id table, moved out at a coroutine hand-off (`host::park_host_tls`) so the thread taking control resolves
-/// a symbol key (`@@sym:<id>`) to its symbol, as the giving thread did.
-pub(crate) fn take_by_id() -> HashMap<u64, Obj> {
-    BY_ID.with(|m| std::mem::take(&mut *m.borrow_mut()))
+/// This thread's symbol tables, moved out at a coroutine hand-off (`host::park_host_tls`) so the thread taking control
+/// resolves a symbol key (`@@sym:<id>`) to its symbol, finds the same well-known symbols and shares one `Symbol.for`
+/// registry, as the giving thread did.
+pub(crate) struct Tables {
+    by_id: HashMap<u64, Obj>,
+    well_known: Vec<Obj>,
+    proto: Option<Obj>,
+    registry: Option<Obj>,
 }
 
-/// Puts back a table from `take_by_id`; the table it replaces is empty.
-pub(crate) fn restore_by_id(table: HashMap<u64, Obj>) {
-    drop(BY_ID.with(|m| m.replace(table)));
+pub(crate) fn take_tables() -> Tables {
+    Tables {
+        by_id: BY_ID.with(|m| std::mem::take(&mut *m.borrow_mut())),
+        well_known: WELL_KNOWN.with(|w| std::mem::take(&mut *w.borrow_mut())),
+        proto: WELL_KNOWN_PROTO.with(|p| p.borrow_mut().take()),
+        registry: REGISTRY.with(|r| r.borrow_mut().take()),
+    }
+}
+
+/// Puts back tables from `take_tables`; the ones they replace are empty (the other thread parked them).
+pub(crate) fn restore_tables(tables: Tables) {
+    drop(BY_ID.with(|m| m.replace(tables.by_id)));
+    drop(WELL_KNOWN.with(|w| w.replace(tables.well_known)));
+    drop(WELL_KNOWN_PROTO.with(|p| p.replace(tables.proto)));
+    drop(REGISTRY.with(|r| r.replace(tables.registry)));
 }
 
 /// The well-known symbols in `WELL_KNOWN_NAMES` order, made on first call with `proto` as their prototype.
@@ -118,7 +134,11 @@ pub(crate) fn shared_proto() -> Option<Obj> {
 
 /// The `Symbol.for` registry of this thread's host realms.
 pub(crate) fn registry() -> Obj {
-    REGISTRY.with(|r| r.clone())
+    REGISTRY.with(|r| {
+        r.borrow_mut()
+            .get_or_insert_with(|| new_obj(None, Kind::Plain))
+            .clone()
+    })
 }
 
 /// The key `sym` is registered under in `registry`, if any.
