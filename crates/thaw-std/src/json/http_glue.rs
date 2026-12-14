@@ -36,9 +36,14 @@ pub(crate) fn header_values_json(values: &[String], numeric: bool) -> *mut Value
     })
 }
 
-#[cfg(test)]
 pub(crate) fn undefined_json() -> *mut Value {
     leak(napi_undefined_value())
+}
+
+/// One shared `undefined` per thread, for record fields that are always `undefined` (`socket.encrypted`).
+pub(crate) fn shared_undefined_json() -> *mut Value {
+    thread_local!(static UNDEFINED: *mut Value = undefined_json());
+    UNDEFINED.with(|pointer| *pointer)
 }
 
 pub(crate) fn string_array_json(items: &[String]) -> *mut Value {

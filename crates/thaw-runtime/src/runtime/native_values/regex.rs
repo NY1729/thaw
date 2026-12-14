@@ -274,7 +274,7 @@ fn with_compiled_regex<T>(
             let mut options = regress::Flags::from(flags);
             // ECMAScript `v` implies Unicode code-point input as well as sets.
             if options.unicode_sets { options.unicode = true; }
-            let compiled = regress::Regex::from_unicode(
+            let compiled = regress::Regex::from_unicode_wide(
                 pattern_codepoints(source, flags).into_iter(), options,
             ).ok()?;
             cache.insert(source, flags, compiled)

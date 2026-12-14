@@ -2181,6 +2181,13 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map_err(|error| error.to_string())?.try_as_basic_value().basic()
                     .ok_or("symbol creation returned no value".into());
             }
+            // A Symbol is its wire text: the same pointer, retyped.
+            "__thaw_symbol_from_text" => {
+                let [value] = args else {
+                    return Err(format!("{name} expects one operand"));
+                };
+                return self.compile_expr(value);
+            }
             "__thaw_symbol_to_string"
             | "__thaw_symbol_key"
             | "__thaw_symbol_for"

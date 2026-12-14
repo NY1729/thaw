@@ -129,6 +129,28 @@ pub extern "C" fn thaw_timer_refresh(id: u64) {
     });
 }
 
+/// Counts of ref'd timeouts/intervals and ref'd immediates (`process.getActiveResourcesInfo`).
+///
+/// # Safety
+/// `timeouts` and `immediates` must be valid for writing a `u32`.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_timer_active_resources(timeouts: *mut u32, immediates: *mut u32) {
+    let (mut t, mut i) = (0u32, 0u32);
+    NATIVE_TIMERS.with(|timers| {
+        for timer in timers.borrow().iter().filter(|timer| timer.refed) {
+            if timer.kind == TIMER_IMMEDIATE {
+                i += 1;
+            } else {
+                t += 1;
+            }
+        }
+    });
+    unsafe {
+        *timeouts = t;
+        *immediates = i;
+    }
+}
+
 /// A ref'd timer or immediate keeps the process alive.
 fn native_timers_keep_alive() -> bool {
     NATIVE_TIMERS.with(|timers| timers.borrow().iter().any(|timer| timer.refed))

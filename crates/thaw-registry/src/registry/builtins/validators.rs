@@ -24,15 +24,21 @@ macro_rules! validators_js {
   if (text.length > 28) text = text.slice(0, 25) + '...';
   return 'type ' + typeof value + ' (' + text + ')';
 }
+// A runtime-created Node error: its `code`, plus a hidden flag so `String(error)` prints `Name [CODE]: message`
+// (a user error that merely carries an `ERR_` code does not).
+function __thawCode(error, code) {
+  error.code = code;
+  Object.defineProperty(error, '\u0000node', { value: '1' });
+}
 function __thawArgType(name, expected, value) {
   var error = new TypeError('The "' + name + '" ' + (name.indexOf('.') < 0 ? 'argument' : 'property') + ' must be ' + expected + '. Received ' + __thawReceived(value));
-  error.code = 'ERR_INVALID_ARG_TYPE';
+  __thawCode(error, 'ERR_INVALID_ARG_TYPE');
   return error;
 }
 function __thawArgValue(name, value, reason) {
   var shown = typeof value === 'string' ? "'" + value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, function(c) { return '\\x' + ('0' + c.charCodeAt(0).toString(16)).slice(-2).toUpperCase(); }) + "'" : typeof value === 'symbol' ? String(value) : typeof value === 'object' && value !== null ? '[object]' : String(value);
   var error = new TypeError("The " + (name.indexOf('.') < 0 ? "argument '" : "property '") + name + "' " + (reason || 'is invalid') + '. Received ' + shown);
-  error.code = 'ERR_INVALID_ARG_VALUE';
+  __thawCode(error, 'ERR_INVALID_ARG_VALUE');
   return error;
 }
 function __thawOutOfRange(name, range, value) {
@@ -40,7 +46,7 @@ function __thawOutOfRange(name, range, value) {
   if (Number.isInteger(value) && Math.abs(value) > 4294967296) received = String(value).replace(/\B(?=(\d{3})+(?!\d))/g, '_');
   else received = typeof value === 'bigint' ? String(value) + 'n' : typeof value === 'string' ? "'" + value + "'" : String(value);
   var error = new RangeError('The value of "' + name + '" is out of range. It must be ' + range + '. Received ' + received);
-  error.code = 'ERR_OUT_OF_RANGE';
+  __thawCode(error, 'ERR_OUT_OF_RANGE');
   return error;
 }
 function __thawValidateNumber(value, name, min, max) {
@@ -95,7 +101,7 @@ function __thawValidatePort(port, name, allowZero) {
   if (name === undefined) name = 'Port';
   if ((typeof port !== 'number' && typeof port !== 'string') || (typeof port === 'string' && port.trim().length === 0) || +port !== (+port >>> 0) || port > 65535 || (port === 0 && allowZero === false)) {
     var error = new RangeError(name + ' should be >= ' + (allowZero === false ? 1 : 0) + ' and < 65536. Received ' + __thawReceived(port) + '.');
-    error.code = 'ERR_SOCKET_BAD_PORT';
+    __thawCode(error, 'ERR_SOCKET_BAD_PORT');
     throw error;
   }
   return port | 0;
@@ -104,7 +110,7 @@ function __thawValidatePort(port, name, allowZero) {
 function __thawValidateChunk(chunk) {
   if (chunk === null) {
     var nullError = new TypeError('May not write null values to stream');
-    nullError.code = 'ERR_STREAM_NULL_VALUES';
+    __thawCode(nullError, 'ERR_STREAM_NULL_VALUES');
     throw nullError;
   }
   if (typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) throw __thawArgType('chunk', 'of type string or an instance of Buffer, TypedArray, or DataView', chunk);
@@ -121,12 +127,12 @@ function __thawTimerDuration(value, name) {
 }
 function __thawMissingArgs(expected) {
   var error = new TypeError('The ' + expected + ' must be specified');
-  error.code = 'ERR_MISSING_ARGS';
+  __thawCode(error, 'ERR_MISSING_ARGS');
   return error;
 }
 function __thawInvalidIp(value) {
   var error = new TypeError('Invalid IP address: ' + value);
-  error.code = 'ERR_INVALID_IP_ADDRESS';
+  __thawCode(error, 'ERR_INVALID_IP_ADDRESS');
   return error;
 }
 // A file mode: a uint32 or an octal string (Node's `parseFileMode`).
