@@ -4312,6 +4312,25 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
                 let root = root?;
                 out.finish(root)
             }
+            // 37: a Buffer/typed array/ArrayBuffer by reference: its `{"xj":..}` node (the store pinned until the
+            // program's view is reclaimed), else "null"
+            37 => {
+                let mut out = WireOut {
+                    owner: 0,
+                    plain: true,
+                    live_functions: false,
+                    copy_root: false,
+                    receiver: None,
+                    nodes: Vec::new(),
+                    seen: Vec::new(),
+                    leases: Vec::new(),
+                };
+                out.token(it, &v)?;
+                match out.nodes.as_slice() {
+                    [node] if node.starts_with("{\"xj\"") => node.clone(),
+                    _ => "null".to_string(),
+                }
+            }
             // 35: the `message` read when this thrown Error was reported (once), else a live read
             35 => match MESSAGE_SNAPSHOTS.with(|m| m.borrow_mut().remove(&handle)) {
                 Some(Ok(message)) => message,
@@ -10215,6 +10234,11 @@ pub extern "C" fn thaw_tjs_call_typed_result(
             Some(rest) => (true, rest),
             None => (false, symbol),
         };
+        // `\u{6}`: a `Buffer` result, kept live so the program can view its bytes in place (host query 37)
+        let (want_bytes, symbol) = match symbol.strip_prefix('\u{6}') {
+            Some(rest) => (true, rest),
+            None => (false, symbol),
+        };
         if trace_wire() {
             eprintln!("thaw-js call: {symbol} {args}");
         }
@@ -10257,6 +10281,9 @@ pub extern "C" fn thaw_tjs_call_typed_result(
                     thaw_tjs_retain_handle(id as i64);
                     return Ok(handle_marker_json(id as i64));
                 }
+            }
+            if want_bytes && is_typed_u8(&r) {
+                return Ok(handle_marker_json(store_handle(handle, r)));
             }
             from_result_value(&mut p.interp, &r).map(|n| n.to_result_json())
         })
@@ -12935,4 +12962,9 @@ var __thaw_bundle_entry_key = "p/index.js";
             "{error}"
         );
     }
+}
+
+/// A `Uint8Array`/`Buffer` value.
+fn is_typed_u8(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8)))
 }

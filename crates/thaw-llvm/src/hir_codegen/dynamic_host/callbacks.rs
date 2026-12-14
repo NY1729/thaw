@@ -3699,11 +3699,11 @@ impl<'ctx> HirCompiler<'ctx> {
 
                 self.builder.position_at_end(buffer_block);
                 let buffer_result = self.builder.build_call(
-                    self.module.get_function("thaw_json_to_number_array").unwrap(),
+                    self.module.get_function("thaw_json_to_bytes_or_array").unwrap(),
                     &[json.into()],
                     "dynamic_bytes_buffer_result",
                 ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
-                    .ok_or("thaw_json_to_number_array returned no value")?.into_pointer_value();
+                    .ok_or("thaw_json_to_bytes_or_array returned no value")?.into_pointer_value();
                 self.compile_check_json_host_error(buffer_result.into(), None)?;
                 let buffer_end = self.builder.get_insert_block().unwrap();
                 self.builder.build_unconditional_branch(done_block).map_err(|error| error.to_string())?;
