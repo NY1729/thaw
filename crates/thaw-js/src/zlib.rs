@@ -255,6 +255,17 @@ pub(crate) fn install(it: &mut Interp) {
         ))
     });
     g.declare("__thaw_zlib_stream_pending", f, true);
+    let f = it.native(|it, _, a| {
+        let h = it.num(&arg(a, 0)) as u32;
+        let level = it.num(&arg(a, 1)) as i32;
+        let r = STREAMS.with(|m| m.borrow_mut().get_mut(&h).map(|s| s.set_level(level)));
+        match r {
+            None => it.throw_error("Error", "unknown stream handle"),
+            Some(Ok(applied)) => Ok(Value::Bool(applied)),
+            Some(Err(e)) => it.throw_error("Error", &e.to_string()),
+        }
+    });
+    g.declare("__thaw_zlib_stream_params", f, true);
     #[cfg(feature = "zstd")]
     {
         let f = it.native(|it, _, a| {
@@ -388,7 +399,7 @@ fn too_large(limit: usize) -> io::Error {
 }
 
 fn decompress_bytes_with(format: &str, value: &[u8], options: &ZlibOptions) -> io::Result<Vec<u8>> {
-    use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
+    use flate2::read::{DeflateDecoder, ZlibDecoder};
     let mut output = Vec::new();
     // Read one byte past the limit so an exact fit succeeds and an overrun is detected.
     let limit = options
@@ -406,7 +417,11 @@ fn decompress_bytes_with(format: &str, value: &[u8], options: &ZlibOptions) -> i
                 .read_to_end(&mut output)?;
         }
         "gzip" => {
-            MultiGzDecoder::new(value)
+            let queue = std::sync::Arc::new(Mutex::new(PullQueue {
+                bytes: value.iter().copied().collect(),
+                eof: true,
+            }));
+            GzipMembers::new(queue)
                 .take(limit)
                 .read_to_end(&mut output)?;
         }
@@ -536,9 +551,6 @@ struct ReadDecoder {
     reader: Box<dyn Read + Send>,
     pending: bool,
     end_error: Option<&'static str>,
-    /// The stream's magic bytes, checked as they arrive (a reader waits for a whole header before it can complain, but
-    /// zlib rejects a wrong first byte at once): `(magic, bytes matched so far, error text once one mismatched)`.
-    magic: (&'static [u8], usize, Option<&'static str>),
 }
 
 impl ReadDecoder {
@@ -552,29 +564,23 @@ impl ReadDecoder {
             queue,
             pending: false,
             end_error,
-            magic: (&[], 0, None),
         }
     }
 
-    fn with_magic(mut self, magic: &'static [u8]) -> Self {
-        self.magic.0 = magic;
-        self
+    /// gunzip over every member of the stream (see `GzipMembers`).
+    fn gzip() -> Self {
+        let queue = std::sync::Arc::new(Mutex::new(PullQueue::default()));
+        Self {
+            reader: Box::new(GzipMembers::new(queue.clone())),
+            queue,
+            pending: false,
+            end_error: None,
+        }
     }
 }
 
 impl Decoder for ReadDecoder {
     fn feed(&mut self, input: &[u8]) {
-        let (magic, seen, invalid) = &mut self.magic;
-        for &byte in input.iter().take(magic.len() - *seen) {
-            if invalid.is_some() {
-                break;
-            }
-            if byte == magic[*seen] {
-                *seen += 1;
-            } else {
-                *invalid = Some("invalid gzip header");
-            }
-        }
         self.queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -583,9 +589,6 @@ impl Decoder for ReadDecoder {
     }
 
     fn pull(&mut self, limit: usize) -> io::Result<Vec<u8>> {
-        if let Some(message) = self.magic.2 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
-        }
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         self.pending = false;
@@ -615,9 +618,152 @@ impl Decoder for ReadDecoder {
     }
 }
 
+/// The input of a gzip decoder: a buffered view of a `PullQueue` that checks the first four header bytes of every member
+/// as they arrive (zlib's messages, and a wrong first byte is rejected at once) and reports `WouldBlock` when drained.
+struct MemberInput {
+    queue: std::sync::Arc<Mutex<PullQueue>>,
+    buf: Vec<u8>,
+    pos: usize,
+    /// Bytes of the current member consumed so far, and how many of its header bytes were validated.
+    offset: usize,
+    validated: usize,
+}
+
+impl MemberInput {
+    fn start_member(&mut self) {
+        self.offset = 0;
+        self.validated = 0;
+    }
+
+    fn check_header(&mut self) -> io::Result<()> {
+        let mut index = 0;
+        while self.validated < 4
+            && self.pos + index < self.buf.len()
+            && self.offset + index == self.validated
+        {
+            let byte = self.buf[self.pos + index];
+            let failure = match self.validated {
+                0 if byte != 0x1f => Some("incorrect header check"),
+                1 if byte != 0x8b => Some("incorrect header check"),
+                2 if byte != 8 => Some("unknown compression method"),
+                3 if byte & 0xe0 != 0 => Some("unknown header flags set"),
+                _ => None,
+            };
+            if let Some(message) = failure {
+                return Err(zlib_error("Z_DATA_ERROR", message));
+            }
+            self.validated += 1;
+            index += 1;
+        }
+        Ok(())
+    }
+}
+
+impl Read for MemberInput {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let available = io::BufRead::fill_buf(self)?;
+        let n = available.len().min(out.len());
+        out[..n].copy_from_slice(&available[..n]);
+        io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl io::BufRead for MemberInput {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.bytes.is_empty() {
+                if !queue.eof {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+            } else {
+                let n = queue.bytes.len().min(4096);
+                self.buf.extend(queue.bytes.drain(..n));
+            }
+        }
+        self.check_header()?;
+        Ok(&self.buf[self.pos..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.pos += amount;
+        self.offset += amount;
+    }
+}
+
+enum Members {
+    Member(Box<flate2::bufread::GzDecoder<MemberInput>>),
+    /// Between members: the next input byte decides (nothing: done; zero: trailing padding; anything else: a member).
+    Between(MemberInput),
+    Done,
+}
+
+/// gunzip as zlib's Node wrapper does it: members follow one another; after one ends a non-zero byte starts the next
+/// (so garbage that is not a gzip header is an error) while a zero byte means padding and ends the stream.
+struct GzipMembers {
+    state: Option<Members>,
+}
+
+impl GzipMembers {
+    fn new(queue: std::sync::Arc<Mutex<PullQueue>>) -> Self {
+        let input = MemberInput {
+            queue,
+            buf: Vec::new(),
+            pos: 0,
+            offset: 0,
+            validated: 0,
+        };
+        Self {
+            state: Some(Members::Member(Box::new(flate2::bufread::GzDecoder::new(
+                input,
+            )))),
+        }
+    }
+}
+
+impl Read for GzipMembers {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.state.take().unwrap_or(Members::Done) {
+                Members::Member(mut decoder) => match decoder.read(out) {
+                    Ok(0) => self.state = Some(Members::Between((*decoder).into_inner())),
+                    Ok(n) => {
+                        self.state = Some(Members::Member(decoder));
+                        return Ok(n);
+                    }
+                    Err(error) => {
+                        self.state = Some(Members::Member(decoder));
+                        return Err(error);
+                    }
+                },
+                Members::Between(mut input) => match io::BufRead::fill_buf(&mut input) {
+                    Err(error) => {
+                        self.state = Some(Members::Between(input));
+                        return Err(error);
+                    }
+                    Ok(next) if next.is_empty() || next[0] == 0 => self.state = Some(Members::Done),
+                    Ok(_) => {
+                        input.start_member();
+                        self.state = Some(Members::Member(Box::new(
+                            flate2::bufread::GzDecoder::new(input),
+                        )));
+                    }
+                },
+                Members::Done => {
+                    self.state = Some(Members::Done);
+                    return Ok(0);
+                }
+            }
+        }
+    }
+}
+
 enum WebZlibWriter {
     GzipEncoder(flate2::write::GzEncoder<Vec<u8>>),
-    ZlibEncoder(flate2::write::ZlibEncoder<Vec<u8>>),
+    /// Raw deflate and zlib-wrapped deflate (both on `flate2::Compress`, so `params` can change the level).
     DeflateEncoder(Deflate),
     BrotliEncoder(Box<brotli::CompressorWriter<Vec<u8>>>),
     #[cfg(feature = "zstd")]
@@ -631,14 +777,26 @@ enum WebZlibWriter {
 struct Deflate {
     compress: flate2::Compress,
     sink: Vec<u8>,
+    /// Running adler-32 of the input for a zlib-wrapped stream whose compressor was replaced by `set_level`.
+    adler: Option<(u32, u32)>,
+    replaced: bool,
 }
 
 impl Deflate {
-    fn new(compress: flate2::Compress) -> Self {
+    fn new(compress: flate2::Compress, zlib_header: bool) -> Self {
         Self {
             compress,
             sink: Vec::new(),
+            adler: zlib_header.then_some((1, 0)),
+            replaced: false,
         }
+    }
+
+    /// `deflateParams` after a flush: the stream is byte aligned, so the rest continues with a fresh raw compressor at
+    /// the new level (flate2 cannot switch the level of a running one). The new blocks cannot reference the old window.
+    fn set_level(&mut self, level: flate2::Compression) {
+        self.compress = flate2::Compress::new(level, false);
+        self.replaced = true;
     }
 
     fn get_mut(&mut self) -> &mut Vec<u8> {
@@ -665,6 +823,16 @@ impl Deflate {
     }
 
     fn write_all(&mut self, input: &[u8]) -> io::Result<()> {
+        if let Some((a, b)) = &mut self.adler {
+            for chunk in input.chunks(5552) {
+                for &byte in chunk {
+                    *a += u32::from(byte);
+                    *b += *a;
+                }
+                *a %= 65521;
+                *b %= 65521;
+            }
+        }
         self.run(input, flate2::FlushCompress::None)
     }
 
@@ -674,6 +842,9 @@ impl Deflate {
 
     fn finish(mut self) -> io::Result<Vec<u8>> {
         self.run(&[], flate2::FlushCompress::Finish)?;
+        if let (true, Some((a, b))) = (self.replaced, self.adler) {
+            self.sink.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        }
         Ok(self.sink)
     }
 }
@@ -780,6 +951,25 @@ struct WebZlibStream {
 }
 
 impl WebZlibStream {
+    /// `zlib.params`: switches a deflate stream to another compression level (the caller flushed first).
+    /// Only the level is applied: `flate2` has no strategy setter. `false` for encoders that cannot change it.
+    fn set_level(&mut self, level: i32) -> io::Result<bool> {
+        match &mut self.writer {
+            WebZlibWriter::DeflateEncoder(deflate) => {
+                let level = if level < 0 {
+                    flate2::Compression::default()
+                } else {
+                    flate2::Compression::new(level as u32)
+                };
+                // zlib's deflateParams ends the current block first: sync-flush so the new compressor starts byte aligned
+                deflate.flush()?;
+                deflate.set_level(level);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Whether the last write stopped at the per-call output cap with more decoded bytes waiting.
     fn pending(&self) -> bool {
         matches!(&self.writer, WebZlibWriter::Decoder(d) if d.pending())
@@ -803,14 +993,12 @@ impl WebZlibStream {
                     .write(Vec::new(), compression),
             ),
             ("compress", "deflateRaw") => {
-                WebZlibWriter::DeflateEncoder(Deflate::new(encoder_state(false)?))
+                WebZlibWriter::DeflateEncoder(Deflate::new(encoder_state(false)?, false))
             }
-            ("compress", "deflate") => WebZlibWriter::ZlibEncoder(
-                flate2::write::ZlibEncoder::new_with_compress(Vec::new(), encoder_state(true)?),
-            ),
-            ("decompress", "gzip") => WebZlibWriter::Decoder(Box::new(
-                ReadDecoder::new(flate2::read::GzDecoder::new, None).with_magic(&[0x1f, 0x8b]),
-            )),
+            ("compress", "deflate") => {
+                WebZlibWriter::DeflateEncoder(Deflate::new(encoder_state(true)?, true))
+            }
+            ("decompress", "gzip") => WebZlibWriter::Decoder(Box::new(ReadDecoder::gzip())),
             ("decompress", "deflateRaw") => {
                 WebZlibWriter::Decoder(Box::new(Inflate::new(false, options.dictionary.clone())?))
             }
@@ -844,13 +1032,15 @@ impl WebZlibStream {
         macro_rules! write {
             ($writer:expr) => {{
                 $writer.write_all(input)?;
-                $writer.flush()?;
+                // Node writes with Z_NO_FLUSH: only an explicit `flush()` (an empty write) syncs the stream.
+                if input.is_empty() {
+                    $writer.flush()?;
+                }
                 std::mem::take($writer.get_mut())
             }};
         }
         Ok(match &mut self.writer {
             WebZlibWriter::GzipEncoder(writer) => write!(writer),
-            WebZlibWriter::ZlibEncoder(writer) => write!(writer),
             WebZlibWriter::DeflateEncoder(writer) => write!(writer),
             WebZlibWriter::BrotliEncoder(writer) => write!(writer),
             #[cfg(feature = "zstd")]
@@ -896,7 +1086,6 @@ impl WebZlibStream {
         }
         let output = match self.writer {
             WebZlibWriter::GzipEncoder(writer) => finish!(writer),
-            WebZlibWriter::ZlibEncoder(writer) => finish!(writer),
             WebZlibWriter::DeflateEncoder(writer) => finish!(writer),
             WebZlibWriter::BrotliEncoder(mut writer) => {
                 writer.write_all(input)?;
@@ -924,5 +1113,22 @@ mod tests {
             super::compress_bytes_with("gzip", b"abc", &super::ZlibOptions::default()).unwrap();
         assert_eq!(&bytes[..3], &[0x1f, 0x8b, 8]);
         assert_eq!(bytes[9], 3, "gzip header OS byte (Node writes 3)");
+    }
+
+    #[test]
+    fn deflate_level_can_change_between_flushed_writes() {
+        use std::io::Read;
+        let mut stream =
+            super::WebZlibStream::new("compress", "deflate", &super::ZlibOptions::default())
+                .unwrap();
+        let mut compressed = stream.write_and_flush(b"hello hello hello hello").unwrap();
+        assert!(stream.set_level(0).unwrap());
+        compressed.extend(stream.write_and_flush(b"world world").unwrap());
+        compressed.extend(stream.finish(b"!").unwrap());
+        let mut plain = String::new();
+        flate2::read::ZlibDecoder::new(&compressed[..])
+            .read_to_string(&mut plain)
+            .unwrap();
+        assert_eq!(plain, "hello hello hello helloworld world!");
     }
 }
