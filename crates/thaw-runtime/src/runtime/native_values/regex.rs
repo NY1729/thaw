@@ -4,6 +4,10 @@ struct RegexCache {
     last: usize,
     entries: Vec<(Vec<u16>, String, regress::Regex)>,
     buckets: std::collections::HashMap<u64, Vec<usize>, std::hash::BuildHasherDefault<PtrHasher>>,
+    /// The WTF-8 text each entry's source was decoded from (`raw[i]` belongs to `entries[i]`; empty when the entry
+    /// was never reached through a C string). Keyed by CONTENT, never by address, so a recycled address cannot hit.
+    raw: Vec<Vec<u8>>,
+    raw_buckets: std::collections::HashMap<u64, Vec<usize>, std::hash::BuildHasherDefault<PtrHasher>>,
 }
 
 impl RegexCache {
@@ -27,6 +31,37 @@ impl RegexCache {
         index
     }
 
+    /// Looks an entry up by the raw WTF-8 source text and flags, without decoding the source.
+    fn find_raw(&mut self, raw: &[u8], flags: &str) -> Option<usize> {
+        let hit = |this: &Self, i: usize| this.raw.get(i).is_some_and(|r| r == raw) && this.entries[i].1 == flags;
+        if hit(self, self.last) {
+            return Some(self.last);
+        }
+        let found = self.raw_buckets.get(&Self::raw_hash(raw, flags))?.iter().copied().find(|&i| hit(self, i))?;
+        self.last = found;
+        Some(found)
+    }
+
+    /// Remembers that `entries[index]` is what the WTF-8 text `raw` decodes to.
+    fn note_raw(&mut self, index: usize, raw: &[u8]) {
+        if self.raw.len() <= index {
+            self.raw.resize(index + 1, Vec::new());
+        }
+        if self.raw[index].is_empty() && !raw.is_empty() {
+            self.raw[index] = raw.to_vec();
+            let hash = Self::raw_hash(raw, &self.entries[index].1);
+            self.raw_buckets.entry(hash).or_default().push(index);
+        }
+    }
+
+    fn raw_hash(raw: &[u8], flags: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in raw.iter().chain(flags.as_bytes()) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    }
+
     fn hash(source: &[u16], flags: &str) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for &u in source {
@@ -45,6 +80,8 @@ thread_local! {
             last: 0,
             entries: Vec::new(),
             buckets: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            raw: Vec::new(),
+            raw_buckets: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
         })
     };
     /// Match metadata (named groups, UTF-16 match index, and input string)
@@ -246,6 +283,47 @@ fn with_compiled_regex<T>(
     })
 }
 
+/// As `with_compiled_regex` for a native source string: the cache is probed by the string's bytes first, so a
+/// repeated pattern is neither decoded to UTF-16 nor copied.
+///
+/// # Safety
+/// `source` must be a live NUL-terminated string.
+unsafe fn with_compiled_cstr<T>(source: *const c_char, flags: &str, f: impl FnOnce(&regress::Regex) -> T) -> Option<T> {
+    let raw = unsafe { CStr::from_ptr(source) }.to_bytes();
+    let hit = REGEX_CACHE.with(|cache| cache.borrow_mut().find_raw(raw, flags));
+    if let Some(index) = hit {
+        return REGEX_CACHE.with(|cache| Some(f(&cache.borrow().entries[index].2)));
+    }
+    let units = wtf8_decode_utf16(raw);
+    // compile (or find the decoded twin) and remember the raw text for next time
+    with_compiled_regex(&units, flags, |_| ())?;
+    REGEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let index = cache.find(&units, flags)?;
+        cache.note_raw(index, raw);
+        Some(f(&cache.entries[index].2))
+    })
+}
+
+thread_local! {
+    /// Reused buffers for the subject's UTF-16 units and for encoding one capture (no allocation per `exec`).
+    static UNITS_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    static BYTES_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The subject's UTF-16 units in a reused buffer; give it back with `UNITS_SCRATCH.set` when done.
+unsafe fn take_units(value: *const c_char) -> Vec<u16> {
+    let bytes = unsafe { CStr::from_ptr(value) }.to_bytes();
+    let mut units = UNITS_SCRATCH.with(|scratch| scratch.take());
+    if bytes.is_ascii() {
+        units.clear();
+        units.extend(bytes.iter().map(|&b| u16::from(b)));
+        units
+    } else {
+        wtf8_decode_utf16(bytes)
+    }
+}
+
 /// Wraps a freshly built native `[length][elem...]` array/tuple `buffer` in
 /// a two-word handle cell, matching thaw-llvm's `compile_array_wrap` --
 /// every `Array`/`Tuple` value is a handle now, including one built
@@ -268,7 +346,7 @@ fn wrap_array_handle(buffer: *mut u8) -> *mut u8 {
     handle
 }
 
-fn arena_optional_string_array(parts: Vec<Option<Vec<u16>>>) -> *mut u8 {
+fn arena_optional_string_array<P: AsRef<[u16]>>(parts: Vec<Option<P>>) -> *mut u8 {
     let output = thaw_arena::thaw_arena_alloc(8 + parts.len() * 16, 8);
     if output.is_null() {
         return std::ptr::null_mut();
@@ -279,7 +357,17 @@ fn arena_optional_string_array(parts: Vec<Option<Vec<u16>>>) -> *mut u8 {
     }
     for (index, part) in parts.into_iter().enumerate() {
         let Some(part) = part else { continue };
-        let pointer = thaw_arena::arena_string(&wtf8_encode_utf16(&part));
+        let part = part.as_ref();
+        let pointer = if part.iter().all(|&unit| unit < 0x80) {
+            BYTES_SCRATCH.with(|scratch| {
+                let mut bytes = scratch.borrow_mut();
+                bytes.clear();
+                bytes.extend(part.iter().map(|&unit| unit as u8));
+                thaw_arena::arena_string(&bytes)
+            })
+        } else {
+            thaw_arena::arena_string(&wtf8_encode_utf16(part))
+        };
         if pointer.is_null() {
             return std::ptr::null_mut();
         }
@@ -297,10 +385,9 @@ fn arena_optional_string_array(parts: Vec<Option<Vec<u16>>>) -> *mut u8 {
 /// Arguments must be live native strings or NUL-terminated C strings.
 pub unsafe extern "C" fn thaw_regex_test(source: *const c_char, flags: *const c_char, value: *const c_char) -> u8 {
     if source.is_null() || flags.is_null() || value.is_null() { return 0; }
-    let source = unsafe { regex_units(source) };
     let text = unsafe { regex_units(value) };
     let flags = unsafe { CStr::from_ptr(flags) }.to_string_lossy();
-    u8::from(with_compiled_regex(&source, &flags, |regex| compiled_match(regex, &text, &flags, 0).is_some()).unwrap_or(false))
+    u8::from(unsafe { with_compiled_cstr(source, &flags, |regex| compiled_match(regex, &text, &flags, 0).is_some()) }.unwrap_or(false))
 }
 
 #[no_mangle]
@@ -309,14 +396,15 @@ pub unsafe extern "C" fn thaw_regex_test(source: *const c_char, flags: *const c_
 /// Arguments must be live native strings or NUL-terminated C strings.
 pub unsafe extern "C" fn thaw_regex_search(value: *const c_char, source: *const c_char, flags: *const c_char) -> f64 {
     if source.is_null() || flags.is_null() || value.is_null() { return -1.0; }
-    let source = unsafe { regex_units(source) };
     let text = unsafe { regex_units(value) };
     let flags = unsafe { CStr::from_ptr(flags) }.to_string_lossy();
-    with_compiled_regex(&source, &flags, |regex| {
-        compiled_match(regex, &text, &flags, 0)
-            .filter(|matched| !flags.contains('y') || matched.start == 0)
-            .map_or(-1.0, |matched| matched.start as f64)
-    }).unwrap_or(-1.0)
+    unsafe {
+        with_compiled_cstr(source, &flags, |regex| {
+            compiled_match(regex, &text, &flags, 0)
+                .filter(|matched| !flags.contains('y') || matched.start == 0)
+                .map_or(-1.0, |matched| matched.start as f64)
+        })
+    }.unwrap_or(-1.0)
 }
 
 fn expand_regex_replacement(
@@ -495,21 +583,37 @@ fn last_index_to_length(last_index: f64) -> usize {
 /// Arguments must be live native strings or NUL-terminated C strings.
 pub unsafe extern "C" fn thaw_regex_exec(source: *const c_char, flags: *const c_char, value: *const c_char, last_index: f64) -> *mut u8 {
     if source.is_null() || flags.is_null() || value.is_null() { return std::ptr::null_mut(); }
-    let source = unsafe { regex_units(source) };
-    let text = unsafe { regex_units(value) };
+    let text = unsafe { take_units(value) };
     let flags = unsafe { CStr::from_ptr(flags) }.to_string_lossy();
     let start = last_index_to_length(last_index);
-    let Some(mut matched) = with_compiled_regex(&source, &flags, |regex| {
-        compiled_match(regex, &text, &flags, start)
-            .filter(|matched| !flags.contains('y') || matched.start == start)
-    }).flatten() else { return std::ptr::null_mut(); };
-    let index = matched.start as f64;
-    let names = std::mem::take(&mut matched.names);
-    let result = wrap_array_handle(arena_optional_string_array(matched.into_positional()));
-    if !result.is_null() {
-        store_regex_meta(result, RegexMatchMeta::new(names, index, unsafe { subject_input(value, &text) }));
-    }
-    result
+    let found = unsafe {
+        with_compiled_cstr(source, &flags, |regex| {
+            if start > text.len() { return None; }
+            let matched = if flags.contains('u') || flags.contains('v') {
+                regex.find_from_utf16(&text, start).next()
+            } else {
+                regex.find_from_ucs2(&text, start).next()
+            }?;
+            if flags.contains('y') && matched.start() != start { return None; }
+            // captures stay borrowed ranges of `text`; only the named ones (rare) are copied
+            let groups: Vec<Option<&[u16]>> = (0..=matched.captures.len())
+                .map(|index| matched.group(index).map(|range| &text[range]))
+                .collect();
+            let names: Vec<(String, Option<Vec<u16>>)> = matched.named_groups()
+                .map(|(name, range)| (name.to_string(), range.map(|range| text[range].to_vec())))
+                .collect();
+            Some((matched.start(), names, arena_optional_string_array(groups)))
+        })
+    }.flatten();
+    let result = found.map(|(index, names, array)| {
+        let result = wrap_array_handle(array);
+        if !result.is_null() {
+            store_regex_meta(result, RegexMatchMeta::new(names, index as f64, unsafe { subject_input(value, &text) }));
+        }
+        result
+    });
+    UNITS_SCRATCH.with(|scratch| scratch.replace(text));
+    result.unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
