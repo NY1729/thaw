@@ -2457,6 +2457,10 @@ include!("tests/stream_destroy_util.rs");
 
 include!("tests/zlib_option_validation.rs");
 
+include!("tests/zlib_stream_lifecycle.rs");
+
+include!("tests/process_active_resources.rs");
+
 include!("tests/dynamic_overload_dispatch.rs");
 
 #[test]

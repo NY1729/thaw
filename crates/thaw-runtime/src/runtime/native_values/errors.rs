@@ -620,7 +620,15 @@ pub unsafe extern "C" fn thaw_error_to_string(message: *const c_char) -> *const 
         return message;
     }
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
-    let (name, body) = effective_name_message(message, &text);
+    let (mut name, body) = effective_name_message(message, &text);
+    // Node's internal errors print as `Name [CODE]: message`.
+    // Only runtime-created errors carry the hidden `\0node` flag; a user error with an `ERR_` code does not.
+    if error_property(&text, "\0node").is_some() {
+        let code = error_property(&text, "code").filter(|code| code.starts_with("ERR_"));
+        if let Some(code) = code {
+            name = format!("{name} [{code}]");
+        }
+    }
     let rendered = error_header(&name, &body);
     arena_c_string(&rendered).map_or(std::ptr::null(), |value| value.cast())
 }

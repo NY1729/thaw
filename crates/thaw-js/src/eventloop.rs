@@ -362,6 +362,8 @@ pub(crate) fn node_error(it: &mut Interp, kind: &str, code: &str, msg: &str) -> 
         Ok(e) => {
             if let Value::Object(o) = &e {
                 put(o, "code", Value::str(code));
+                // runtime-created Node error: `String(error)` prints `Name [CODE]: message`
+                put_hidden(o, "\0node", Value::str("1"));
             }
             Ctl::Throw(e)
         }
@@ -1356,6 +1358,14 @@ impl Interp {
     }
 
     // ----- timers / event loop -----
+
+    /// Ref'd timeouts/intervals and ref'd immediates of this realm (what `process.getActiveResourcesInfo` lists).
+    pub(crate) fn active_timer_counts(&self) -> (usize, usize) {
+        (
+            self.rt.timers.iter().filter(|t| t.refd).count(),
+            self.rt.immediates.iter().filter(|i| i.refd).count(),
+        )
+    }
 
     /// Run `f` from the next timer round (keeps the loop alive until it has run).
     pub(crate) fn defer_tick(&mut self, f: Value) -> R<()> {
