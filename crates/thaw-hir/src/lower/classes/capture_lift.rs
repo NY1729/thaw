@@ -521,6 +521,29 @@ struct CaptureLifter {
     identity: bool,
     /// Class name -> the constant holding its evaluation's constructor value (hidden-argument uses of the name).
     value_names: HashMap<String, String>,
+    /// The first unsupported use found (reported as the build error).
+    error: Option<String>,
+}
+
+/// Mentions of a class name other than as the target of `new`; type positions are not value uses.
+struct NonNewUses<'a> {
+    name: &'a str,
+    found: bool,
+}
+
+impl Visit for NonNewUses<'_> {
+    fn visit_new_expr(&mut self, expression: &swc_ecma_ast::NewExpr) {
+        match expression.callee.as_ref() {
+            Expr::Ident(callee) if callee.sym == *self.name => expression.args.visit_with(self),
+            _ => expression.visit_children_with(self),
+        }
+    }
+    fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+        if ident.sym == *self.name {
+            self.found = true;
+        }
+    }
+    fn visit_ts_type(&mut self, _: &swc_ecma_ast::TsType) {}
 }
 
 /// Whether the module reads a constructor or a prototype of some value (`x.constructor`, `C.prototype`, `getPrototypeOf`).
@@ -1000,6 +1023,10 @@ impl VisitMut for CaptureLifter {
             declare: false,
             class: class_expr.class.clone(),
         };
+        // a class expression is its own class value: a local JS-base class needs a per-evaluation JS class for that
+        if matches!(declaration.class.super_class.as_deref(), Some(Expr::Ident(base)) if js_base_ctor_params(base.sym.as_ref()).is_some()) {
+            return;
+        }
         let Some((lifted, _token_statement, lifted_name, info)) = self.lift(&declaration) else { return };
         // the constructor function takes the class's own constructor parameters
         let mut parameter_names = Vec::new();
@@ -1056,6 +1083,21 @@ impl VisitMut for CaptureLifter {
                 continue;
             };
             let original = declaration.ident.sym.to_string();
+            // every evaluation of a local JS-base class needs its own JS class, which the shared lifted class cannot
+            // give: its class value may only be the target of `new`
+            if matches!(declaration.class.super_class.as_deref(), Some(Expr::Ident(base)) if js_base_ctor_params(base.sym.as_ref()).is_some()) {
+                let mut uses = NonNewUses { name: &original, found: false };
+                for (position, statement) in statements.iter().enumerate() {
+                    if position != index {
+                        statement.visit_with(&mut uses);
+                    }
+                }
+                if uses.found {
+                    self.error.get_or_insert(format!(
+                        "class `{original}` extends a JavaScript-realm class and captures locals of an enclosing function: its class value (instanceof, .constructor, passing, storing or extending it) is not supported yet, because every evaluation needs its own JS class; use it only as `new {original}(...)`"
+                    ));
+                }
+            }
             statements[index] = token_statement;
             // the per-evaluation constructor value (needs plain parameters and no statics to forward)
             let constructor_value = format!("{lifted_name}__ctor");
@@ -1347,7 +1389,7 @@ fn static_statements(value: &str, statics: &[ClassMember]) -> Vec<Stmt> {
     result
 }
 
-fn lift_capturing_classes(module: &Module) -> Module {
+fn lift_capturing_classes(module: &Module) -> Result<Module, String> {
     let mut class_ctor_params: HashMap<String, Vec<ParamOrTsParamProp>> = HashMap::new();
     for item in &module.body {
         if let ModuleItem::Stmt(Stmt::Decl(Decl::Class(declaration))) = item {
@@ -1373,11 +1415,15 @@ fn lift_capturing_classes(module: &Module) -> Module {
         cell_types: BTreeSet::new(),
         identity: module_reads_class_identity(module),
         value_names: HashMap::new(),
+        error: None,
     };
     let mut result = module.clone();
     result.visit_mut_with(&mut lifter);
+    if let Some(error) = lifter.error {
+        return Err(error);
+    }
     if lifter.lifted.is_empty() && lifter.cell_types.is_empty() {
-        return result;
+        return Ok(result);
     }
     let mut body = vec![ModuleItem::Stmt(capture_snippet_stmt(
         "class __ThawClassTokens { static n: number = 0; static next(): number { __ThawClassTokens.n = __ThawClassTokens.n + 1; return __ThawClassTokens.n; } }",
@@ -1391,5 +1437,5 @@ fn lift_capturing_classes(module: &Module) -> Module {
     body.append(&mut lifter.lifted);
     body.append(&mut result.body);
     result.body = body;
-    result
+    Ok(result)
 }

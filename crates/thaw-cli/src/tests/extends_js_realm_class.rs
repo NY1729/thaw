@@ -350,6 +350,28 @@ console.log(a.constructor === A, b.constructor === B, a instanceof A, b instance
 "##, "true true true true true Local false false\n");
 }
 
+// Until PR B, the class value of a capturing local JS-base class is a build error, never a silent wrong answer.
+#[test]
+fn extends_transform_local_class_value_use_is_a_clear_build_error() {
+    for (name, tail) in [
+        ("instanceof", "const t: any = new Local0();\n  console.log(t instanceof Local0);"),
+        ("constructor", "const t: any = new Local0();\n  console.log(t.constructor === Local0);"),
+        ("returned", "return Local0;"),
+    ] {
+        let dir = std::env::temp_dir().join(format!("thaw-cli-local_value_error_{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("main.ts");
+        let source = format!(
+            "import {{ Transform }} from 'node:stream';\nfunction make(suffix: string): any {{\n  class Local0 extends Transform {{\n    _transform(chunk: any, enc: any, cb: any) {{ this.push(String(chunk) + suffix); cb(); }}\n  }}\n  {tail}\n}}\nmake('-a');\n"
+        );
+        std::fs::write(&entry, source).unwrap();
+        let error = build(&entry, &dir.join("app"), &[], &[], &[], &dir.join("registry"), &[]).err().map(|error| error.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = error.unwrap_or_else(|| panic!("{name}: expected a build error"));
+        assert!(error.contains("its class value") && error.contains("every evaluation needs its own JS class"), "{name}: {error}");
+    }
+}
+
 #[test]
 fn extends_transform_local_class_in_a_loop_with_constructor_matches_node() {
     extends_js_realm_check("local_loop", r##"import { Transform } from 'node:stream';

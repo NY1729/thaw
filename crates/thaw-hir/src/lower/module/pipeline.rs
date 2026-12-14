@@ -430,7 +430,7 @@ fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
     let normalized = force_capture_of_escaping_local_classes(&normalized);
     let normalized = specialize_class_mixins(&normalized)?;
     let normalized = lift_local_classes(&normalized);
-    let normalized = lift_capturing_classes(&normalized);
+    let normalized = lift_capturing_classes(&normalized)?;
     let normalized = lift_local_type_declarations(&normalized);
     let normalized = normalize_top_level_class_expressions(&normalized)?;
     let normalized = rename_named_function_expression_self_references(&normalized);
