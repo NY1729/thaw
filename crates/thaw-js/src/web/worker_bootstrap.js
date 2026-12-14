@@ -41,7 +41,7 @@
   let nextAck = 1;
   function threadError(code, message, cause, type = Error) {
     const error = new type(message);
-    error.code = code;
+    __thaw_node_code(error, code);
     if (cause !== undefined) error.cause = cause;
     return error;
   }

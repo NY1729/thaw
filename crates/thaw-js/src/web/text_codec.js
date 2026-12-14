@@ -21,7 +21,7 @@
   const __thawTextArrayBufferLength = __thawTextGetter(ArrayBuffer.prototype, 'byteLength');
   const __thawTextSharedBufferLength = __thawTextSharedArrayBuffer
     ? __thawTextGetter(__thawTextSharedArrayBuffer.prototype, 'byteLength') : undefined;
-  const __thawTextErr = (Ctor, code, message) => { const e = new Ctor(message); e.code = code; return e; };
+  const __thawTextErr = (Ctor, code, message) => { const e = new Ctor(message); __thaw_node_code(e, code); return e; };
   const __thawTextCp = code => String.fromCodePoint(code);
   const __thawTextNativeTypeError = (error) => error instanceof __thawTextTypeError;
   const __thawTextIsArrayBuffer = value => {

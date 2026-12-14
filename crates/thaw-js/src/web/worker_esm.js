@@ -14,7 +14,7 @@
   const hrefOf = path => new URL(path, 'file:///').href;
   const failure = (Ctor, code, message) => {
     const error = new Ctor(message);
-    error.code = code;
+    __thaw_node_code(error, code);
     return error;
   };
   // the factory of a converted module: async only when it awaits at its top level (`tla`), so a module without

@@ -233,7 +233,7 @@ function hkdf(digest, ikm, salt, info, keylen, callback) {
 }
 Object.assign(cryptoModule, { pbkdf2Sync: pbkdf2Sync, pbkdf2: pbkdf2, scryptSync: scryptSync, scrypt: scrypt, hkdfSync: hkdfSync, hkdf: hkdf });
 // Ciphers (AES cbc/ecb/ctr/gcm; natives in node_crypto/cipher.rs). Lifted from buffer_crypto.js. Stream (Transform) API is a known gap.
-function cryptoError(Type, code, message) { var e = new Type(message); e.code = code; return e; }
+function cryptoError(Type, code, message) { var e = new Type(message); __thaw_node_code(e, code); return e; }
 // Natives return hex, or `!reason` on failure; map the reasons to the OpenSSL-style errors Node throws.
 function cipherChecked(result) {
   if (typeof result !== 'string') return Buffer.from(result);

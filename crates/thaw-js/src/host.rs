@@ -1090,6 +1090,9 @@ fn install_module_loader(it: &mut Interp, loader: &Rc<Loader>, bundle_js: &str) 
           }};
         }}"#
     );
+    let prelude =
+        thaw_node_builtins::route_error_codes(&prelude, crate::call_frames::NODE_CODE_HELPER)
+            .unwrap_or(prelude);
     let install = it.eval_function(&prelude)?;
     let cache = loader.cache_obj.clone();
     it.call(

@@ -24,7 +24,7 @@ Object.defineProperty(globalThis, '__thaw_run_main_file', {
     };
     const codedError = (code, message) => {
       const error = new Error(message);
-      error.code = code;
+      __thaw_node_code(error, code);
       return error;
     };
     const notFound = request => codedError('MODULE_NOT_FOUND', "Cannot find module '" + request + "'");

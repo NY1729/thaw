@@ -57,57 +57,7 @@ const ERROR_CODE_HELPER: &str = "\nfunction __thawCode(error, code) { error.code
 /// (`a.b.code = ...`, `a[0].code = ...`) and a non-literal code are left alone: they are the hand-converted sites
 /// listed in `error_code_allowlist.txt`. `None` when nothing matched.
 fn route_error_codes(source: &str) -> Option<String> {
-    let bytes = source.as_bytes();
-    let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
-    let mut out = String::new();
-    let (mut last, mut from) = (0, 0);
-    while let Some(found) = source[from..].find(".code") {
-        let dot = from + found;
-        from = dot + ".code".len();
-        let mut start = dot;
-        while start > 0 && is_ident(bytes[start - 1]) {
-            start -= 1;
-        }
-        if start == dot || bytes[start].is_ascii_digit() || (start > 0 && bytes[start - 1] == b'.') {
-            continue;
-        }
-        let mut cursor = from;
-        let skip_blanks = |mut at: usize| {
-            while at < bytes.len() && (bytes[at] == b' ' || bytes[at] == b'\t') {
-                at += 1;
-            }
-            at
-        };
-        cursor = skip_blanks(cursor);
-        if bytes.get(cursor) != Some(&b'=') || bytes.get(cursor + 1) == Some(&b'=') {
-            continue;
-        }
-        cursor = skip_blanks(cursor + 1);
-        let Some(&quote) = bytes.get(cursor).filter(|quote| matches!(**quote, b'\'' | b'"')) else {
-            continue;
-        };
-        let literal_start = cursor;
-        cursor += 1;
-        if !source[cursor..].starts_with("ERR_") {
-            continue;
-        }
-        while cursor < bytes.len() && (bytes[cursor].is_ascii_uppercase() || bytes[cursor].is_ascii_digit() || bytes[cursor] == b'_') {
-            cursor += 1;
-        }
-        if bytes.get(cursor) != Some(&quote) {
-            continue;
-        }
-        cursor += 1;
-        out.push_str(&source[last..start]);
-        out.push_str(&format!("__thawCode({}, {})", &source[start..dot], &source[literal_start..cursor]));
-        last = cursor;
-        from = cursor;
-    }
-    if last == 0 {
-        return None;
-    }
-    out.push_str(&source[last..]);
-    Some(out)
+    thaw_node_builtins::route_error_codes(source, "__thawCode")
 }
 
 fn builtin_module_source(name: &str) -> Option<&'static str> {

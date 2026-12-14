@@ -6151,6 +6151,8 @@ impl Interp {
     /// `run` for builtin JS (a prelude, or a native's JS helper): the run id is recorded in `builtin_runs`, so
     /// its code never throws on a refused write (`strict.rs`). Every builtin run goes through here.
     pub(crate) fn run_builtin(&mut self, source: &str) -> R<Value> {
+        let routed = thaw_node_builtins::route_error_codes(source, call_frames::NODE_CODE_HELPER);
+        let source = routed.as_deref().unwrap_or(source);
         self.builtin_pending = true;
         let floor = next_run_id();
         let r = self.run(source);
@@ -6178,6 +6180,7 @@ impl Interp {
     /// A `'static` prelude: `run`, except that a vm realm reuses the parse and annotation of the same
     /// text (`run_shared`). Builtin, as `run_builtin`.
     pub(crate) fn run_prelude(&mut self, src: &'static str) -> R<Value> {
+        let src = call_frames::routed_builtin_source(src);
         self.builtin_pending = true;
         let floor = next_run_id();
         let r = if self.share_preludes {
