@@ -484,16 +484,26 @@ fn set_priority(_: i32, _: i32) -> std::io::Result<i32> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) || !s.is_ascii() {
-        return None;
+thread_local! {
+    /// Set while `host_fs` serves a read the caller asked to receive as bytes (`recursive` is unused by reads).
+    static BINARY_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The bytes of the last binary read, taken once by `__thaw_fs_take`.
+    static PENDING_BYTES: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The `"data":...` field of a read result: hex text, or (for a binary read) an empty marker with the bytes parked
+/// for `__thaw_fs_take`, which skips the hex encode, the JSON string and the hex decode.
+fn read_data(bytes: Vec<u8>) -> String {
+    if BINARY_READ.with(std::cell::Cell::get) {
+        PENDING_BYTES.with(|slot| *slot.borrow_mut() = Some(bytes));
+        "\"data\":\"\",\"bin\":true".to_string()
+    } else {
+        format!("\"data\":\"{}\"", hex(&bytes))
     }
-    s.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
-        .collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    crate::hexcodec::hex_decode_strict(s)
 }
 
 /// The v8 `heap_size_limit` when no resourceLimits cap is set: 4 GiB, the registry's own fallback figure.
@@ -846,7 +856,7 @@ impl Interp {
 // ponytail: add the rest when a package needs them.
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    crate::hexcodec::hex_encode(b)
 }
 
 /// Whether `fd` is a terminal.
@@ -1424,7 +1434,7 @@ fn fd_op(op: &str, p: &std::path::Path, path: &str, value: &str) -> std::io::Res
         "fd_read_all" => {
             let mut b = Vec::new();
             file.read_to_end(&mut b)?;
-            Ok(format!("{{\"ok\":true,\"data\":\"{}\"}}", hex(&b)))
+            Ok(format!("{{\"ok\":true,{}}}", read_data(b)))
         }
         "fd_write_all" => {
             file.write_all(&unhex(value).ok_or_else(|| bad("invalid hex"))?)?;
@@ -1451,10 +1461,7 @@ fn fd_op(op: &str, p: &std::path::Path, path: &str, value: &str) -> std::io::Res
                 r?
             };
             b.truncate(n);
-            Ok(format!(
-                "{{\"ok\":true,\"data\":\"{}\",\"length\":{n}}}",
-                hex(&b)
-            ))
+            Ok(format!("{{\"ok\":true,{},\"length\":{n}}}", read_data(b)))
         }
         "fd_write" => {
             let (pos, data) = value
@@ -1973,6 +1980,8 @@ pub(crate) fn host_fs(op: &str, path: &str, value: &str, recursive: bool) -> Str
     }
     let v = to_path(value, raw_value).unwrap_or_default();
     let ok = |r: std::io::Result<()>| r.map(|()| "{\"ok\":true}".to_string());
+    BINARY_READ
+        .with(|flag| flag.set(recursive && matches!(op, "read" | "fd_read" | "fd_read_all")));
     let result: std::io::Result<String> = match op {
         _ if op.starts_with("fd_") => fd_op(op, &p, path, value),
         "exists" => Ok(format!("{{\"ok\":true,\"exists\":{}}}", p.exists())),
@@ -1985,7 +1994,7 @@ pub(crate) fn host_fs(op: &str, path: &str, value: &str, recursive: bool) -> Str
                 Err(std::io::Error::last_os_error())
             }
         }
-        "read" => std::fs::read(&p).map(|b| format!("{{\"ok\":true,\"data\":\"{}\"}}", hex(&b))),
+        "read" => std::fs::read(&p).map(|b| format!("{{\"ok\":true,{}}}", read_data(b))),
         "write" => ok(std::fs::write(&p, unhex(value).unwrap_or_default())),
         "append" => ok(std::fs::OpenOptions::new()
             .create(true)
@@ -2081,5 +2090,14 @@ impl Interp {
             Ok(Value::str(&host_fs(&op, &path, &value, arg(a, 3).truthy())))
         });
         self.global.declare("__thaw_fs", f, true);
+        // `__thaw_fs_take()`: the bytes parked by the last binary read (`recursive` set on a read) as a fresh
+        // ArrayBuffer, in place of the hex text of `data`.
+        let take = self.native(|it, _, _| {
+            let bytes = PENDING_BYTES
+                .with(|slot| slot.borrow_mut().take())
+                .unwrap_or_default();
+            Ok(it.array_buffer_from_vec(bytes))
+        });
+        self.global.declare("__thaw_fs_take", take, true);
     }
 }

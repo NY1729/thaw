@@ -1051,14 +1051,8 @@ impl<'a> FnLowerer<'a> {
                         .map(|value| self.coerce_primitive_to_number(value))
                         .transpose()?
                         .unwrap_or(HirExpr::Lit(HirLit::F64(0.0)));
-                    let end = if is_subarray {
-                        arguments.get(1).cloned()
-                            .map(|value| self.coerce_primitive_to_number(value))
-                            .transpose()?
-                            .unwrap_or(HirExpr::Lit(HirLit::F64(f64::INFINITY)))
-                    } else {
-                        self.number_format_end_or_infinity(arguments.get(1))?
-                    };
+                    // `subarray(start, undefined)` runs to the end, like `slice`
+                    let end = self.number_format_end_or_infinity(arguments.get(1))?;
                     let indices = vec![start, end];
                     if let HirType::Union(members) = &receiver_type {
                         if !members.iter().all(|member| matches!(member, HirType::Array(_))) {
@@ -1769,7 +1763,8 @@ impl<'a> FnLowerer<'a> {
                     let label = format!("native .{}", property.sym);
                     let (arguments, spread_bindings) =
                         self.lower_native_spread_values(&call.args, &label)?;
-                    if !(1..=2).contains(&arguments.len()) {
+                    // a Buffer search takes a third `encoding` argument, checked below once the receiver is known
+                    if !(1..=3).contains(&arguments.len()) {
                         return Err(format!(
                             "native `.{}` expects one or two arguments",
                             property.sym
@@ -1790,6 +1785,12 @@ impl<'a> FnLowerer<'a> {
                             arguments,
                             spread_bindings,
                         );
+                    }
+                    if arguments.len() > 2 {
+                        return Err(format!(
+                            "native `.{}` expects one or two arguments",
+                            property.sym
+                        ));
                     }
                     let mut receiver_type = self.infer_expr_type(&receiver)?;
                     if matches!(property.sym.as_ref(), "startsWith" | "endsWith")
