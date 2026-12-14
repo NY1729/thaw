@@ -488,49 +488,104 @@ fn inflate_with_dictionary(
     }
 }
 
-/// Input queue the Brotli decoder pulls from: `WouldBlock` when drained (more may be written), EOF once `eof` is set.
+/// Maximum decoded bytes one stream call returns; the JS side keeps calling (backpressure-aware) while `pending`.
+const DECODE_STEP: usize = 16 * 1024;
+
+/// The one mechanism every streaming decoder shares: input is queued by `feed`, decoded output is pulled in bounded
+/// pieces, so a decompression bomb is produced one chunk at a time instead of all at once.
+trait Decoder {
+    fn feed(&mut self, input: &[u8]);
+    /// Decodes up to `limit` bytes (`usize::MAX` for all the queued input).
+    fn pull(&mut self, limit: usize) -> io::Result<Vec<u8>>;
+    /// Whether the last `pull` stopped at its limit with decoded bytes possibly still waiting.
+    fn pending(&self) -> bool;
+    /// No more input: decode the rest and reject a truncated stream.
+    fn end(&mut self) -> io::Result<Vec<u8>>;
+}
+
+/// Input queue a reader-style decoder pulls from: `WouldBlock` when drained (more may be fed), EOF once `eof` is set.
 #[derive(Default)]
-struct BrotliQueue {
+struct PullQueue {
     bytes: std::collections::VecDeque<u8>,
     eof: bool,
 }
 
-impl Read for BrotliQueue {
+struct QueueReader(std::sync::Arc<Mutex<PullQueue>>);
+
+impl Read for QueueReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.bytes.is_empty() {
-            return if self.eof {
+        let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.bytes.is_empty() {
+            return if queue.eof {
                 Ok(0)
             } else {
                 Err(io::ErrorKind::WouldBlock.into())
             };
         }
-        let n = buf.len().min(self.bytes.len());
-        for (slot, byte) in buf.iter_mut().zip(self.bytes.drain(..n)) {
+        let n = buf.len().min(queue.bytes.len());
+        for (slot, byte) in buf.iter_mut().zip(queue.bytes.drain(..n)) {
             *slot = byte;
         }
         Ok(n)
     }
 }
 
-/// Maximum decoded bytes one stream call returns; the JS side keeps calling (backpressure-aware) while `pending`.
-const BROTLI_CHUNK: usize = 16 * 1024;
-
-/// Pull-style Brotli decoder so a decompression bomb is produced one bounded chunk at a time instead of all at once.
-struct BrotliPull {
-    reader: brotli::Decompressor<BrotliQueue>,
+/// A `Read`-style decoder (Brotli, gzip) over a `PullQueue`.
+struct ReadDecoder {
+    queue: std::sync::Arc<Mutex<PullQueue>>,
+    reader: Box<dyn Read + Send>,
     pending: bool,
+    end_error: Option<&'static str>,
+    /// The stream's magic bytes, checked as they arrive (a reader waits for a whole header before it can complain, but
+    /// zlib rejects a wrong first byte at once): `(magic, bytes matched so far, error text once one mismatched)`.
+    magic: (&'static [u8], usize, Option<&'static str>),
 }
 
-impl BrotliPull {
-    fn new() -> Self {
+impl ReadDecoder {
+    fn new<R: Read + Send + 'static>(
+        make: impl FnOnce(QueueReader) -> R,
+        end_error: Option<&'static str>,
+    ) -> Self {
+        let queue = std::sync::Arc::new(Mutex::new(PullQueue::default()));
         Self {
-            reader: brotli::Decompressor::new(BrotliQueue::default(), 4096),
+            reader: Box::new(make(QueueReader(queue.clone()))),
+            queue,
             pending: false,
+            end_error,
+            magic: (&[], 0, None),
         }
     }
 
-    /// Decode up to `limit` bytes (`usize::MAX` for all); `pending` records whether the limit was hit.
+    fn with_magic(mut self, magic: &'static [u8]) -> Self {
+        self.magic.0 = magic;
+        self
+    }
+}
+
+impl Decoder for ReadDecoder {
+    fn feed(&mut self, input: &[u8]) {
+        let (magic, seen, invalid) = &mut self.magic;
+        for &byte in input.iter().take(magic.len() - *seen) {
+            if invalid.is_some() {
+                break;
+            }
+            if byte == magic[*seen] {
+                *seen += 1;
+            } else {
+                *invalid = Some("invalid gzip header");
+            }
+        }
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes
+            .extend(input);
+    }
+
     fn pull(&mut self, limit: usize) -> io::Result<Vec<u8>> {
+        if let Some(message) = self.magic.2 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        }
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         self.pending = false;
@@ -546,21 +601,29 @@ impl BrotliPull {
         self.pending = out.len() >= limit;
         Ok(out)
     }
+
+    fn pending(&self) -> bool {
+        self.pending
+    }
+
+    fn end(&mut self) -> io::Result<Vec<u8>> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).eof = true;
+        self.pull(usize::MAX).map_err(|error| match self.end_error {
+            Some(message) => io::Error::new(io::ErrorKind::InvalidData, message),
+            None => error,
+        })
+    }
 }
 
 enum WebZlibWriter {
     GzipEncoder(flate2::write::GzEncoder<Vec<u8>>),
     ZlibEncoder(flate2::write::ZlibEncoder<Vec<u8>>),
     DeflateEncoder(Deflate),
-    GzipDecoder(flate2::write::GzDecoder<Vec<u8>>),
-    ZlibDecoder(Inflate),
-    DeflateDecoder(Inflate),
     BrotliEncoder(Box<brotli::CompressorWriter<Vec<u8>>>),
-    BrotliDecoder(Box<BrotliPull>),
     #[cfg(feature = "zstd")]
     ZstdEncoder(zstd::Compressor),
-    #[cfg(feature = "zstd")]
-    ZstdDecoder(zstd::Decompressor),
+    /// Every decompressor (gzip, deflate, deflateRaw, Brotli, zstd) is a bounded pull-style `Decoder`.
+    Decoder(Box<dyn Decoder + Send>),
 }
 
 /// Raw-deflate streaming encoder on top of `flate2::Compress` (flate2's write-side `DeflateEncoder` cannot take a
@@ -620,8 +683,10 @@ impl Deflate {
 /// a truncated input, which a decompressor must reject.
 struct Inflate {
     decompress: flate2::Decompress,
-    sink: Vec<u8>,
+    input: Vec<u8>,
+    position: usize,
     ended: bool,
+    pending: bool,
     dictionary: Vec<u8>,
     dictionary_supplied: bool,
 }
@@ -636,68 +701,77 @@ impl Inflate {
         }
         Ok(Self {
             decompress,
-            sink: Vec::new(),
+            input: Vec::new(),
+            position: 0,
             ended: false,
+            pending: false,
             dictionary,
             dictionary_supplied: false,
         })
     }
+}
 
-    fn get_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.sink
+impl Decoder for Inflate {
+    fn feed(&mut self, input: &[u8]) {
+        self.input.drain(..self.position);
+        self.position = 0;
+        self.input.extend_from_slice(input);
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn write_all(&mut self, mut input: &[u8]) -> io::Result<()> {
+    fn pull(&mut self, limit: usize) -> io::Result<Vec<u8>> {
         use flate2::{FlushDecompress, Status};
-        while !self.ended {
-            if self.sink.capacity() - self.sink.len() < 4096 {
-                self.sink.reserve(32 * 1024);
-            }
-            let before = self.decompress.total_in();
-            let status =
-                match self
-                    .decompress
-                    .decompress_vec(input, &mut self.sink, FlushDecompress::None)
-                {
-                    Ok(status) => status,
-                    Err(error) if error.needs_dictionary().is_some() => {
-                        if self.dictionary.is_empty() {
-                            return Err(zlib_error("Z_NEED_DICT", "Missing dictionary"));
-                        }
-                        if self.dictionary_supplied {
-                            return Err(zlib_error("Z_NEED_DICT", "Bad dictionary"));
-                        }
-                        self.dictionary_supplied = true;
-                        self.decompress
-                            .set_dictionary(&self.dictionary)
-                            .map_err(|_| zlib_error("Z_NEED_DICT", "Bad dictionary"))?;
-                        input = &input[(self.decompress.total_in() - before) as usize..];
-                        continue;
+        let mut out = Vec::new();
+        let mut scratch = [0u8; 32 * 1024];
+        while !self.ended && out.len() < limit {
+            let want = scratch.len().min(limit - out.len());
+            let (before_in, before_out) = (self.decompress.total_in(), self.decompress.total_out());
+            let result = self.decompress.decompress(
+                &self.input[self.position..],
+                &mut scratch[..want],
+                FlushDecompress::None,
+            );
+            self.position += (self.decompress.total_in() - before_in) as usize;
+            let produced = (self.decompress.total_out() - before_out) as usize;
+            out.extend_from_slice(&scratch[..produced]);
+            match result {
+                Ok(Status::StreamEnd) => self.ended = true,
+                Ok(_) => {
+                    if produced == 0 && self.decompress.total_in() == before_in {
+                        break;
                     }
-                    Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
-                };
-            input = &input[(self.decompress.total_in() - before) as usize..];
-            if status == Status::StreamEnd {
-                self.ended = true;
-            } else if input.is_empty() && self.sink.len() < self.sink.capacity() {
-                break;
+                }
+                Err(error) if error.needs_dictionary().is_some() => {
+                    if self.dictionary.is_empty() {
+                        return Err(zlib_error("Z_NEED_DICT", "Missing dictionary"));
+                    }
+                    if self.dictionary_supplied {
+                        return Err(zlib_error("Z_NEED_DICT", "Bad dictionary"));
+                    }
+                    self.dictionary_supplied = true;
+                    self.decompress
+                        .set_dictionary(&self.dictionary)
+                        .map_err(|_| zlib_error("Z_NEED_DICT", "Bad dictionary"))?;
+                }
+                Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
             }
         }
-        Ok(())
+        self.pending = !self.ended && out.len() >= limit;
+        Ok(out)
     }
 
-    fn finish(self) -> io::Result<Vec<u8>> {
+    fn pending(&self) -> bool {
+        self.pending
+    }
+
+    fn end(&mut self) -> io::Result<Vec<u8>> {
+        let out = self.pull(usize::MAX)?;
         if !self.ended {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "unexpected end of file",
             ));
         }
-        Ok(self.sink)
+        Ok(out)
     }
 }
 
@@ -708,7 +782,7 @@ struct WebZlibStream {
 impl WebZlibStream {
     /// Whether the last write stopped at the per-call output cap with more decoded bytes waiting.
     fn pending(&self) -> bool {
-        matches!(&self.writer, WebZlibWriter::BrotliDecoder(d) if d.pending)
+        matches!(&self.writer, WebZlibWriter::Decoder(d) if d.pending())
     }
 
     fn new(operation: &str, format: &str, options: &ZlibOptions) -> io::Result<Self> {
@@ -734,23 +808,28 @@ impl WebZlibStream {
             ("compress", "deflate") => WebZlibWriter::ZlibEncoder(
                 flate2::write::ZlibEncoder::new_with_compress(Vec::new(), encoder_state(true)?),
             ),
-            ("decompress", "gzip") => {
-                WebZlibWriter::GzipDecoder(flate2::write::GzDecoder::new(Vec::new()))
-            }
+            ("decompress", "gzip") => WebZlibWriter::Decoder(Box::new(
+                ReadDecoder::new(flate2::read::GzDecoder::new, None).with_magic(&[0x1f, 0x8b]),
+            )),
             ("decompress", "deflateRaw") => {
-                WebZlibWriter::DeflateDecoder(Inflate::new(false, options.dictionary.clone())?)
+                WebZlibWriter::Decoder(Box::new(Inflate::new(false, options.dictionary.clone())?))
             }
             ("decompress", "deflate") => {
-                WebZlibWriter::ZlibDecoder(Inflate::new(true, options.dictionary.clone())?)
+                WebZlibWriter::Decoder(Box::new(Inflate::new(true, options.dictionary.clone())?))
             }
             ("compress", "brotli") => WebZlibWriter::BrotliEncoder(Box::new(
                 brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22),
             )),
-            ("decompress", "brotli") => WebZlibWriter::BrotliDecoder(Box::new(BrotliPull::new())),
+            ("decompress", "brotli") => WebZlibWriter::Decoder(Box::new(ReadDecoder::new(
+                |queue| brotli::Decompressor::new(queue, 4096),
+                Some("invalid Brotli stream"),
+            ))),
             #[cfg(feature = "zstd")]
             ("compress", "zstd") => WebZlibWriter::ZstdEncoder(zstd::Compressor::new(options)?),
             #[cfg(feature = "zstd")]
-            ("decompress", "zstd") => WebZlibWriter::ZstdDecoder(zstd::Decompressor::new(options)?),
+            ("decompress", "zstd") => {
+                WebZlibWriter::Decoder(Box::new(zstd::Decompressor::new(options)?))
+            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -773,31 +852,33 @@ impl WebZlibStream {
             WebZlibWriter::GzipEncoder(writer) => write!(writer),
             WebZlibWriter::ZlibEncoder(writer) => write!(writer),
             WebZlibWriter::DeflateEncoder(writer) => write!(writer),
-            WebZlibWriter::GzipDecoder(writer) => write!(writer),
-            WebZlibWriter::ZlibDecoder(writer) => write!(writer),
-            WebZlibWriter::DeflateDecoder(writer) => write!(writer),
             WebZlibWriter::BrotliEncoder(writer) => write!(writer),
-            WebZlibWriter::BrotliDecoder(decoder) => {
-                decoder.reader.get_mut().bytes.extend(input);
-                decoder.pull(BROTLI_CHUNK)?
-            }
             #[cfg(feature = "zstd")]
             WebZlibWriter::ZstdEncoder(writer) => writer.write(
                 input,
                 zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_continue,
             )?,
-            #[cfg(feature = "zstd")]
-            WebZlibWriter::ZstdDecoder(writer) => writer.write(input)?,
+            WebZlibWriter::Decoder(decoder) => {
+                decoder.feed(input);
+                decoder.pull(DECODE_STEP)?
+            }
         })
     }
 
     /// One zstd write with an explicit directive (0 continue, 1 flush, 2 end); 2 also retires the stream.
     #[cfg(feature = "zstd")]
-    fn zstd_write(&mut self, input: &[u8], directive: u32) -> io::Result<Vec<u8>> {
-        let directive = zstd::directive(directive)?;
+    fn zstd_write(&mut self, input: &[u8], directive_code: u32) -> io::Result<Vec<u8>> {
+        let directive = zstd::directive(directive_code)?;
         match &mut self.writer {
             WebZlibWriter::ZstdEncoder(writer) => writer.write(input, directive),
-            WebZlibWriter::ZstdDecoder(writer) => writer.write(input),
+            WebZlibWriter::Decoder(decoder) => {
+                decoder.feed(input);
+                decoder.pull(if directive_code == 2 {
+                    usize::MAX
+                } else {
+                    DECODE_STEP
+                })
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a zstd stream",
@@ -817,28 +898,19 @@ impl WebZlibStream {
             WebZlibWriter::GzipEncoder(writer) => finish!(writer),
             WebZlibWriter::ZlibEncoder(writer) => finish!(writer),
             WebZlibWriter::DeflateEncoder(writer) => finish!(writer),
-            WebZlibWriter::GzipDecoder(writer) => finish!(writer),
-            WebZlibWriter::ZlibDecoder(writer) => finish!(writer),
-            WebZlibWriter::DeflateDecoder(writer) => finish!(writer),
             WebZlibWriter::BrotliEncoder(mut writer) => {
                 writer.write_all(input)?;
                 writer.flush()?;
                 (*writer).into_inner()
             }
-            WebZlibWriter::BrotliDecoder(mut decoder) => {
-                let queue = decoder.reader.get_mut();
-                queue.bytes.extend(input);
-                queue.eof = true;
-                decoder.pull(usize::MAX).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid Brotli stream")
-                })?
-            }
             #[cfg(feature = "zstd")]
             WebZlibWriter::ZstdEncoder(mut writer) => {
                 writer.write(input, zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_end)?
             }
-            #[cfg(feature = "zstd")]
-            WebZlibWriter::ZstdDecoder(mut writer) => writer.write(input)?,
+            WebZlibWriter::Decoder(mut decoder) => {
+                decoder.feed(input);
+                decoder.end()?
+            }
         };
         Ok(output)
     }
