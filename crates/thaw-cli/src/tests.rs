@@ -2461,6 +2461,8 @@ include!("tests/stream_destroy_util.rs");
 include!("tests/zlib_option_validation.rs");
 include!("tests/buffer_callback_bulk.rs");
 
+include!("tests/exit_handler_throw_with_bytes.rs");
+
 include!("tests/zlib_stream_lifecycle.rs");
 
 include!("tests/process_active_resources.rs");
