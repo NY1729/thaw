@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::process::{ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,11 @@ use crate::builtins::json_quote;
 use crate::host::Native;
 use crate::json::parse_native;
 use crate::*;
+
+/// Chunks a reader may queue ahead of the event loop; past this the reader blocks and the child's pipe applies backpressure.
+const OUT_QUEUE: usize = 64;
+/// Output bytes handed to the loop per poll, so one poll never builds an arbitrarily large event batch.
+const POLL_BYTES: usize = 1 << 20;
 
 enum Ev {
     Out(Vec<u8>),
@@ -26,6 +31,8 @@ struct Kid {
     child: std::process::Child,
     rx: Receiver<Ev>,
     stdin: Option<Sender<Vec<u8>>>,
+    /// Bytes handed to the stdin writer thread and not yet written (lets the JS stream apply backpressure).
+    queued: Arc<AtomicUsize>,
     refd: bool,
     open_pipes: u8,
     exited: bool,
@@ -40,6 +47,8 @@ struct Table {
     next: u32,
     kids: BTreeMap<u32, Kid>,
     failed: BTreeMap<u32, Vec<String>>,
+    /// Output chunks of the last typed poll, fetched by index (`__thaw_child_process_chunk`).
+    chunks: Vec<Vec<u8>>,
 }
 
 thread_local! {
@@ -184,7 +193,7 @@ struct Pipe {
 
 /// Starts the reader for a child's stdout/stderr and returns how many pipes must each send one `Eof`.
 #[cfg(unix)]
-fn pump(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>, tx: Sender<Ev>) -> u8 {
+fn pump(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>, tx: SyncSender<Ev>) -> u8 {
     use std::os::unix::io::AsRawFd;
     let mut pipes = vec![];
     if let Some(p) = stdout {
@@ -209,8 +218,8 @@ fn pump(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>, tx: Sender<Ev>
 /// One thread polls every pipe. When several are readable, stdout is read first (as libuv does), so
 /// cross-pipe order no longer depends on which reader thread the OS schedules first.
 #[cfg(unix)]
-fn read_pipes(mut pipes: Vec<Pipe>, tx: &Sender<Ev>) {
-    let mut buf = [0u8; 8192];
+fn read_pipes(mut pipes: Vec<Pipe>, tx: &SyncSender<Ev>) {
+    let mut buf = [0u8; 65536];
     while !pipes.is_empty() {
         let mut fds: Vec<libc::pollfd> = pipes
             .iter()
@@ -257,7 +266,7 @@ fn read_pipes(mut pipes: Vec<Pipe>, tx: &Sender<Ev>) {
 
 /// Non-unix fallback: one blocking reader thread per pipe.
 #[cfg(not(unix))]
-fn pump(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>, tx: Sender<Ev>) -> u8 {
+fn pump(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>, tx: SyncSender<Ev>) -> u8 {
     let mut n = 0;
     if let Some(p) = stdout {
         pump_thread(p, tx.clone(), false);
@@ -271,7 +280,7 @@ fn pump(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>, tx: Sender<Ev>
 }
 
 #[cfg(not(unix))]
-fn pump_thread(mut pipe: impl Read + Send + 'static, tx: Sender<Ev>, stderr: bool) {
+fn pump_thread(mut pipe: impl Read + Send + 'static, tx: SyncSender<Ev>, stderr: bool) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
@@ -367,14 +376,19 @@ pub(crate) fn spawn(cmd: &str, args: &str, options: &str) -> Result<u32, std::io
                 .insert(handle, error_events(handle, &e.to_string(), error_code(&e)));
         }),
         Ok(mut child) => {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(OUT_QUEUE);
             let open_pipes = pump(child.stdout.take(), child.stderr.take(), tx);
             // Writes go through their own thread: a child that stops reading must not block the loop.
+            let queued = Arc::new(AtomicUsize::new(0));
+            let q2 = queued.clone();
             let stdin = child.stdin.take().map(|mut pipe| {
                 let (s, r) = mpsc::channel::<Vec<u8>>();
                 std::thread::spawn(move || {
                     while let Ok(chunk) = r.recv() {
-                        if pipe.write_all(&chunk).and_then(|()| pipe.flush()).is_err() {
+                        let failed = pipe.write_all(&chunk).and_then(|()| pipe.flush()).is_err();
+                        q2.fetch_sub(chunk.len(), Ordering::SeqCst);
+                        if failed {
+                            q2.store(0, Ordering::SeqCst);
                             break;
                         }
                     }
@@ -389,6 +403,7 @@ pub(crate) fn spawn(cmd: &str, args: &str, options: &str) -> Result<u32, std::io
                         child,
                         rx,
                         stdin,
+                        queued,
                         refd: true,
                         open_pipes,
                         exited: false,
@@ -417,9 +432,18 @@ fn num(v: Option<i32>) -> String {
 }
 
 /// Drain every child's queued output and lifecycle changes as a JSON array of events.
+#[cfg(test)]
 pub(crate) fn poll() -> String {
+    poll_mode(false)
+}
+
+/// `typed`: output events carry a `chunk` index (bytes via `take_chunk`) instead of hex `value` text.
+fn poll_mode(typed: bool) -> String {
     TABLE.with(|t| {
         let mut t = t.borrow_mut();
+        let t = &mut *t;
+        t.chunks.clear();
+        let mut budget = POLL_BYTES;
         let mut out: Vec<String> = std::mem::take(&mut t.failed)
             .into_values()
             .flatten()
@@ -427,18 +451,29 @@ pub(crate) fn poll() -> String {
         let mut done = vec![];
         for (&h, k) in t.kids.iter_mut() {
             out.append(&mut k.pending);
-            while let Ok(ev) = k.rx.try_recv() {
-                match ev {
-                    Ev::Out(v) => out.push(format!(
-                        "{{\"handle\":{h},\"type\":\"stdout\",\"value\":\"{}\"}}",
+            while budget > 0 {
+                let Ok(ev) = k.rx.try_recv() else { break };
+                let (name, v) = match ev {
+                    Ev::Out(v) => ("stdout", v),
+                    Ev::Err(v) => ("stderr", v),
+                    Ev::Eof => {
+                        k.open_pipes -= 1;
+                        continue;
+                    }
+                };
+                budget = budget.saturating_sub(v.len());
+                out.push(if typed {
+                    t.chunks.push(v);
+                    format!(
+                        "{{\"handle\":{h},\"type\":\"{name}\",\"chunk\":{}}}",
+                        t.chunks.len() - 1
+                    )
+                } else {
+                    format!(
+                        "{{\"handle\":{h},\"type\":\"{name}\",\"value\":\"{}\"}}",
                         hex(&v)
-                    )),
-                    Ev::Err(v) => out.push(format!(
-                        "{{\"handle\":{h},\"type\":\"stderr\",\"value\":\"{}\"}}",
-                        hex(&v)
-                    )),
-                    Ev::Eof => k.open_pipes -= 1,
-                }
+                    )
+                });
             }
             if !k.exited {
                 if let Ok(Some(st)) = k.child.try_wait() {
@@ -481,12 +516,20 @@ pub(crate) fn active() -> bool {
 
 /// Queues `data` (hex) for the child's stdin, or closes it (`end`); the writer thread keeps the loop unblocked.
 pub(crate) fn send_stdin(handle: u32, data: &str, end: bool) {
+    send_stdin_bytes(handle, unhex(data), end);
+}
+
+pub(crate) fn send_stdin_bytes(handle: u32, data: Vec<u8>, end: bool) {
     TABLE.with(|t| {
         if let Some(k) = t.borrow_mut().kids.get_mut(&handle) {
             if end {
                 k.stdin = None;
             } else if let Some(tx) = &k.stdin {
-                let _ = tx.send(unhex(data));
+                let n = data.len();
+                k.queued.fetch_add(n, Ordering::SeqCst);
+                if tx.send(data).is_err() {
+                    k.queued.fetch_sub(n, Ordering::SeqCst);
+                }
             }
         }
     });
@@ -695,13 +738,34 @@ impl Interp {
         });
         g.declare("__thaw_child_process_ref", f, true);
         let f = self.native(move |it, _, a| {
-            let (h, data, end) = (it.num(&arg(a, 0)) as u32, s(a, 1, it), arg(a, 2).truthy());
-            send_stdin(h, &data, end);
+            let (h, end) = (it.num(&arg(a, 0)) as u32, arg(a, 2).truthy());
+            // a typed array crosses as bytes; the legacy hex string still works
+            match Interp::typed_of(&arg(a, 1)) {
+                Some(buf) => send_stdin_bytes(h, buf.window(), end),
+                None => send_stdin(h, &s(a, 1, it), end),
+            }
             Ok(Value::Bool(true))
         });
         g.declare("__thaw_child_process_stdin", f, true);
-        let f = self.native(|_, _, _| Ok(Value::str(&poll())));
+        let f = self.native(|_, _, a| Ok(Value::str(&poll_mode(arg(a, 0).truthy()))));
         g.declare("__thaw_child_process_poll", f, true);
+        let f = self.native(|it, _, a| {
+            let i = it.num(&arg(a, 0)) as usize;
+            let bytes = TABLE.with(|t| t.borrow_mut().chunks.get_mut(i).map(std::mem::take));
+            Ok(it.array_buffer_from_vec(bytes.unwrap_or_default()))
+        });
+        g.declare("__thaw_child_process_chunk", f, true);
+        let f = self.native(|it, _, a| {
+            let h = it.num(&arg(a, 0)) as u32;
+            let n = TABLE.with(|t| {
+                t.borrow()
+                    .kids
+                    .get(&h)
+                    .map_or(0, |k| k.queued.load(Ordering::SeqCst))
+            });
+            Ok(Value::Number(n as f64))
+        });
+        g.declare("__thaw_child_process_stdin_queued", f, true);
     }
 }
 
@@ -769,7 +833,7 @@ mod tests {
                 stderr: true,
             },
         ];
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         read_pipes(pipes, &tx);
         let got: Vec<String> = rx
             .try_iter()
