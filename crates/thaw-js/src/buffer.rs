@@ -511,7 +511,14 @@ pub(crate) const BUFFER_PRELUDE: &str = r#"
     start = start === undefined ? 0 : start; end = end === undefined ? this.length : end;
     var pat = typeof v === 'string' ? fromString(v, enc) : (typeof v === 'number' ? [v & 255] : v);
     if (pat.length === 0) pat = [0];
-    for (var i = start, j = 0; i < end; i++, j++) this[i] = pat[j % pat.length];
+    // seed one period, then double it with native copies (a per-byte loop costs ~250 ns/byte here)
+    var total = end - start, filled = Math.min(pat.length, total > 0 ? total : 0);
+    for (var i = 0; i < filled; i++) this[start + i] = pat[i];
+    while (filled < total) {
+      var c = Math.min(filled, total - filled);
+      this.set(this.subarray(start, start + c), start + filled);
+      filled += c;
+    }
     return this;
   });
   def(P, 'copy', function (target, ts, ss, se) {
