@@ -323,7 +323,9 @@ fn erase_ty(ty: &mut HirType) {
         }
         HirType::Function(params, ret) => {
             for param in params {
-                if !fold_to_back_edge(param) {
+                // A callable's `Bytes` parameter keeps its marker (like its result): the thaw-js callback
+                // adapter needs it to alias the host buffer instead of decoding an f64 slot array.
+                if !fold_to_back_edge(param) && !matches!(param, HirType::Bytes) {
                     erase_ty(param);
                 }
             }
@@ -812,9 +814,9 @@ mod thaw_remaining_traversals_bytes_controls {
             program.globals[0].ty,
             HirType::FunctionWithThis(
                 Box::new(bytes_array()),
-                // A callable's own result keeps `Bytes` (see `erase_callable_ret`).
+                // A callable's own result and its `Bytes` parameters keep `Bytes` (see `erase_callable_ret`).
                 Box::new(HirType::Function(
-                    vec![bytes_array()],
+                    vec![HirType::Bytes],
                     Box::new(HirType::Bytes),
                 )),
             )
