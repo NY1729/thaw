@@ -1457,7 +1457,12 @@ fn pin_bytes(bytes: &Rc<BytesRef>) -> u64 {
 #[no_mangle]
 pub extern "C" fn thaw_bytes_unpin(id: u64) {
     // Dropped after the borrow ends: releasing the arena root may re-enter this module.
-    let released = BYTES_PINS.with(|pins| pins.borrow_mut().remove(&id));
+    // At thread exit the pin table may already be destroyed (a JS realm dropped by another TLS destructor still
+    // unpins here): nothing is left to release then, and panicking in an `extern "C"` fn would abort.
+    let released = BYTES_PINS
+        .try_with(|pins| pins.borrow_mut().remove(&id))
+        .ok()
+        .flatten();
     drop(released);
 }
 
@@ -9334,6 +9339,8 @@ unsafe extern "C" {
     /// (thaw-std has no direct crate dependency on thaw-runtime; both
     /// land in the same final linked binary).
     fn thaw_date_to_iso_string(timestamp: f64) -> *const c_char;
+    /// Defined in thaw-runtime's `native_values/strings.rs`: the `Symbol.for` registry (same link-time resolution).
+    fn thaw_symbol_for(description: *const c_char) -> *const c_char;
     /// Defined in thaw-runtime's `native_values/errors.rs` (same link-time resolution).
     fn thaw_error_name(message: *const c_char) -> *const c_char;
     fn thaw_error_message(message: *const c_char) -> *const c_char;
@@ -9671,6 +9678,10 @@ pub extern "C" fn thaw_json_as_string(value: *mut Value) -> *const c_char {
             None => "[object Object]".to_string(),
         },
         Value::Host(lease) => {
+            // A registered/well-known thaw-js Symbol is its native wire text (what `any` holds for a Symbol).
+            if let Some(wire) = host_symbol_wire(lease) {
+                return thaw_arena::owned_string(&wire);
+            }
             let encoded = host_query(lease, 3).unwrap_or_else(|| "\"\"".into());
             match JsonParser::new(encoded.as_bytes()).parse() {
                 Some(Value::String(text)) if text.starts_with('\u{1}') => {
@@ -11234,6 +11245,34 @@ fn is_symbol_key_wire(key: &[u8]) -> bool {
     digits > 0 && matches!(rest.get(digits), None | Some(b':'))
 }
 
+/// The native wire text of a live thaw-js Symbol that has one: `\x1f@@name` for a well-known symbol, the AOT
+/// registry's `\x03R<id>:key` for a `Symbol.for` one (so it equals what native code holds for the same key).
+/// A unique symbol has no native text.
+fn host_symbol_wire(lease: &HostLease) -> Option<Vec<u8>> {
+    if host_query(lease, 0)?.as_str() != "symbol" {
+        return None;
+    }
+    let kind = host_query(lease, 61)?;
+    if let Some(name) = kind.strip_prefix('W') {
+        return Some(format!("\u{1f}@@{name}").into_bytes());
+    }
+    let key = std::ffi::CString::new(kind.strip_prefix('R')?).ok()?;
+    let text = unsafe { thaw_symbol_for(key.as_ptr()) };
+    (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_bytes().to_vec())
+}
+
+/// A Symbol's native wire text from a Json value: the text itself, or the text of a live thaw-js Symbol.
+fn json_symbol_wire(value: &Value) -> Option<Vec<u8>> {
+    match value {
+        Value::String(text) if is_symbol_key_wire(text.as_bytes()) => {
+            Some(text.as_bytes().to_vec())
+        }
+        Value::Wtf8(bytes) if is_symbol_key_wire(bytes) => Some(bytes.clone()),
+        Value::Host(lease) => host_symbol_wire(lease),
+        _ => None,
+    }
+}
+
 /// `Symbol.prototype.description` of a Symbol's wire text: `Symbol.<name>` for a well-known one, the text after the
 /// first `:` otherwise, `None` for a symbol made without a description.
 fn symbol_description(key: &[u8]) -> Option<Vec<u8>> {
@@ -11898,7 +11937,18 @@ pub unsafe extern "C" fn thaw_json_strict_equal(a: *const Value, b: *const Value
         | (Value::Wtf8(_), Value::String(_)) => same_string(a_val, b_val).unwrap_or(false),
         (Value::Array(x), Value::Array(y)) => Rc::ptr_eq(x, y),
         (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
-        (Value::Host(x), Value::Host(y)) => x.handle == y.handle,
+        (Value::Host(x), Value::Host(y)) => {
+            x.handle == y.handle
+                || {
+                    // Two handles of one registered/well-known Symbol are one symbol.
+                    matches!((host_symbol_wire(x), host_symbol_wire(y)), (Some(left), Some(right)) if left == right)
+                }
+        }
+        // A live thaw-js Symbol equals the native wire text of the same registered/well-known symbol.
+        (Value::Host(_), Value::String(_) | Value::Wtf8(_))
+        | (Value::String(_) | Value::Wtf8(_), Value::Host(_)) => {
+            matches!((json_symbol_wire(a_val), json_symbol_wire(b_val)), (Some(left), Some(right)) if left == right)
+        }
         (Value::Bytes(x), Value::Bytes(y)) => x.record == y.record,
         _ => false,
     })
