@@ -9435,6 +9435,7 @@ pub extern "C" fn thaw_json_error_to_string(value: *mut Value) -> *const c_char 
             if name.is_none() && message.is_none() {
                 "[object Object]".to_string()
             } else {
+                // ponytail: a live-Json error never gets Node's `[CODE]` (the hidden runtime-error flag is not readable here)
                 let name = name.unwrap_or_else(|| "Error".to_string());
                 let message = message.unwrap_or_default();
                 if message.is_empty() {
