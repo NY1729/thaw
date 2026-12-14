@@ -4303,6 +4303,26 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
                     other => it.to_str(&other).to_string(),
                 },
             },
+            // A Symbol the native side can name: `W<name>` for a well-known one, `R<key>` for a `Symbol.for` one,
+            // empty for a unique symbol (it has no native text) or a non-symbol.
+            61 => match &v {
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::Symbol { desc, .. } if crate::symbol_table::is_well_known(o) => desc
+                        .as_deref()
+                        .and_then(|text| text.strip_prefix("Symbol."))
+                        .map_or_else(String::new, |name| format!("W{name}")),
+                    Kind::Symbol { .. } => {
+                        let registry = it
+                            .symbol_registry
+                            .clone()
+                            .unwrap_or_else(crate::symbol_table::registry);
+                        crate::symbol_table::key_in_registry(&registry, o)
+                            .map_or_else(String::new, |key| format!("R{key}"))
+                    }
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            },
             9 => flag(is_object),
             // a BigInt answers its exact decimal digits, never a rounded number
             10 => match &v {
@@ -8962,7 +8982,7 @@ struct HostTls {
     heap: crate::heap_limit::State,
     contexts: std::mem::ManuallyDrop<HashMap<u32, crate::vm::VmSlot>>,
     sandboxes: std::mem::ManuallyDrop<HashMap<usize, crate::Obj>>,
-    symbols: HashMap<u64, crate::Obj>,
+    symbols: crate::symbol_table::Tables,
     /// The cycle collector's node registry and the WeakRef keep list (the realm's JS spans threads, so must they)
     registry: crate::gc_registry::Parked,
     kept: Vec<crate::Obj>,
@@ -9006,7 +9026,7 @@ pub(crate) fn park_host_tls(key: usize) {
         heap: crate::heap_limit::take(),
         contexts: crate::vm::take_contexts(),
         sandboxes: crate::vm::take_sandboxes(),
-        symbols: crate::symbol_table::take_by_id(),
+        symbols: crate::symbol_table::take_tables(),
         registry: crate::gc_registry::take(),
         kept: crate::weak::take_kept(),
         tallies: crate::mem_trace::take_tallies(),
@@ -9061,7 +9081,7 @@ pub(crate) fn adopt_host_tls(key: usize) {
     crate::mem_trace::add_tallies(tallies);
     crate::gc_registry::restore(registry);
     crate::weak::restore_kept(kept);
-    crate::symbol_table::restore_by_id(symbols);
+    crate::symbol_table::restore_tables(symbols);
     crate::heap_limit::restore(heap);
     // the table it replaces is empty (the other thread parked it), so discarding it runs no code
     crate::vm::restore_contexts(contexts);

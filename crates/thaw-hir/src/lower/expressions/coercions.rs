@@ -1230,6 +1230,22 @@ impl<'a> FnLowerer<'a> {
                 )),
             ));
         }
+        if self.infer_expr_type(&value)? == HirType::Json {
+            // An `any` holding a Symbol (its wire text) throws too, instead of printing the raw text.
+            return self.json_symbol_branch(
+                value,
+                HirType::Str,
+                |_, _| {
+                    Ok(HirExpr::ThrowValue(
+                        Box::new(HirExpr::Lit(HirLit::Str(
+                            "\u{1}TypeError\u{1}Cannot convert a Symbol value to a string".into(),
+                        ))),
+                        Box::new(HirExpr::Lit(HirLit::Str(String::new()))),
+                    ))
+                },
+                |this, bound| this.coerce_concat_operand_to_string(bound),
+            );
+        }
         self.coerce_concat_operand_to_string(value)
     }
 
@@ -3371,6 +3387,12 @@ impl<'a> FnLowerer<'a> {
         if lhs_type == rhs_type {
             return Ok(HirExpr::BinOp(BinOp::EqEqEq, Box::new(lhs), Box::new(rhs)));
         }
+        // A Symbol is only loosely equal to itself: compare it with an `any` by identity (an `any` holds its wire text).
+        if matches!((&lhs_type, &rhs_type), (HirType::Json, HirType::Symbol) | (HirType::Symbol, HirType::Json)) {
+            let lhs = self.coerce_to_declared(&HirType::Json, lhs)?;
+            let rhs = self.coerce_to_declared(&HirType::Json, rhs)?;
+            return Ok(HirExpr::BinOp(BinOp::EqEqEq, Box::new(lhs), Box::new(rhs)));
+        }
         // A raw-null Function is JavaScript `undefined`, so it loosely
         // equals both `undefined` and `null`. Bind both operands first to
         // preserve their effects and order, even when one is statically nullish.
@@ -4547,6 +4569,30 @@ impl<'a> FnLowerer<'a> {
             HirType::Union(members) => members.iter().any(Self::add_operand_may_be_bigint),
             _ => false,
         }
+    }
+
+    /// An `any` value that is a Symbol (its wire text, `typeof` "symbol") takes `on_symbol`, which gets the text as
+    /// a native `Symbol`; anything else takes `otherwise`. `value` is evaluated once.
+    pub(in crate::lower) fn json_symbol_branch(
+        &mut self,
+        value: HirExpr,
+        result_type: HirType,
+        on_symbol: impl FnOnce(&mut Self, HirExpr) -> Result<HirExpr, String>,
+        otherwise: impl FnOnce(&mut Self, HirExpr) -> Result<HirExpr, String>,
+    ) -> Result<HirExpr, String> {
+        let name = format!("__thaw_json_symbol_value_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), HirType::Json);
+        let bound = HirExpr::Var(name.clone());
+        let is_symbol = self.add_operand_has_primitive_type(bound.clone(), &HirType::Json, "symbol");
+        let symbol = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_symbol_from_text".into())),
+            vec![HirExpr::JsonAsString(Box::new(bound.clone()))],
+        );
+        let yes = on_symbol(self, symbol)?;
+        let no = otherwise(self, bound)?;
+        let branch = HirExpr::Conditional(Box::new(is_symbol), Box::new(yes), Box::new(no), result_type);
+        self.wrap_call_argument_bindings(branch, &[(name, HirType::Json, value)])
     }
 
     // The native `+` decision is made after both operand values have been

@@ -148,6 +148,10 @@ thread_local! {
     /// A worker's `resourceLimits`: bytes handed out since the last reset after which the hook runs (once).
     static MEMORY_LIMIT: Cell<Option<(usize, extern "C" fn())>> = const { Cell::new(None) };
     static NEXT_AUTO_RESET: Cell<usize> = const { Cell::new(AUTO_RESET_FLOOR) };
+    /// Extra bytes each traced allocation adds to `BYTES_SINCE_RESET`: its tracing record, resident until a reset sorts
+    /// it. Zero while the survivors are small (see `record_extra_for`), so the trigger and the poll fast path are
+    /// the same single comparison as before.
+    static RECORD_EXTRA: Cell<usize> = const { Cell::new(0) };
     /// Extra mark roots for one reset: the words of the stack scanned by `thaw_arena_poll`.
     static STACK_ROOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     /// Highest address of this thread's stack once `thaw_arena_enable_safepoints` ran; 0 = off.
@@ -226,6 +230,20 @@ pub fn alloc_with_capacity(size: usize, align: usize) -> *mut u8 {
 /// the whole live native graph, so the threshold also doubles with the
 /// surviving bytes (see `reset_if_grown`) to keep the amortized cost linear.
 const AUTO_RESET_FLOOR: usize = 1 << 20;
+
+/// Resident size of one tracing record (`PendingAllocation`, and about the same once settled into `ALLOCATIONS`).
+const RECORD_BYTES: usize = std::mem::size_of::<PendingAllocation>();
+
+/// What a traced allocation adds to the reset trigger for the given threshold: nothing while the threshold is
+/// small (little live data: resets are cheap and the records few); once the survivors are large the records of the
+/// garbage are a big share of what stays resident (24 B per ~36 B allocation), so they count toward it too.
+fn record_extra_for(next: usize) -> usize {
+    if next > AUTO_RESET_FLOOR * 4 && MEMORY_LIMIT.with(|limit| limit.get().is_none()) {
+        RECORD_BYTES
+    } else {
+        0
+    }
+}
 
 struct ResetGuard;
 
@@ -992,7 +1010,12 @@ pub extern "C" fn thaw_arena_alloc(size: usize, align: usize) -> *mut u8 {
         return std::ptr::null_mut();
     };
     let since = BYTES_SINCE_RESET.with(|bytes| {
-        bytes.set(bytes.get().saturating_add(size));
+        bytes.set(
+            bytes
+                .get()
+                .saturating_add(size)
+                .saturating_add(RECORD_EXTRA.with(Cell::get)),
+        );
         bytes.get()
     });
     MEMORY_LIMIT.with(|limit| {
@@ -1106,7 +1129,12 @@ fn thaw_arena_reset_if_grown_forced() {
             .map(|record| record.size)
             .sum()
     });
-    NEXT_AUTO_RESET.with(|next| next.set(AUTO_RESET_FLOOR.max(surviving.saturating_mul(2))));
+    // A reset costs time proportional to what survives, and at least twice that much must be allocated before the
+    // next one, so the amortised cost per allocated byte does not grow with the live graph (no thrashing on a large
+    // live Map): the record extra only changes how fast small allocations (36 B + 24 B record) reach the threshold.
+    let next = AUTO_RESET_FLOOR.max(surviving.saturating_mul(2));
+    NEXT_AUTO_RESET.with(|cell| cell.set(next));
+    RECORD_EXTRA.with(|extra| extra.set(record_extra_for(next)));
 }
 
 /// Called once by the generated entry point (on the thread that runs the program) when the
@@ -2230,6 +2258,30 @@ mod tests {
     #[test]
     fn rejects_non_power_of_two_alignment() {
         assert!(thaw_arena_alloc(8, 3).is_null());
+    }
+
+    #[test]
+    fn records_count_toward_the_reset_trigger_only_once_survivors_are_large() {
+        std::thread::spawn(|| {
+            thaw_arena_enable_tracing();
+            // small survivors: the trigger is unchanged (payload only)
+            thaw_arena_alloc(64, 8);
+            thaw_arena_reset_if_grown_forced();
+            assert_eq!(RECORD_EXTRA.with(Cell::get), 0);
+            // survivors above four floors: each traced allocation also counts its record
+            let kept = ArenaRoot::new(thaw_arena_alloc(3 * AUTO_RESET_FLOOR, 8) as usize);
+            thaw_arena_reset_if_grown_forced();
+            assert_eq!(RECORD_EXTRA.with(Cell::get), RECORD_BYTES);
+            let before = bytes_since_reset();
+            thaw_arena_alloc(16, 8);
+            assert_eq!(bytes_since_reset() - before, 16 + RECORD_BYTES);
+            // and the survivors going away restores the plain trigger
+            drop(kept);
+            thaw_arena_reset_if_grown_forced();
+            assert_eq!(RECORD_EXTRA.with(Cell::get), 0);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
