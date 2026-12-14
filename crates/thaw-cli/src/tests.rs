@@ -5,6 +5,10 @@ use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+// Every `src/tests/*.rs` file is included into this module by the list build.rs generates (sorted, one
+// `include!` per file). Adding a test file means only adding the file: do not list it here.
+include!(concat!(env!("OUT_DIR"), "/test_includes.rs"));
+
 #[test]
 fn compatibility_manifest_detects_expectation_changes() {
     let dir = std::env::temp_dir().join(format!("thaw-compat-{}", std::process::id()));
@@ -108,50 +112,6 @@ fn completeness_report_matches_the_typescript_manifest() {
     assert_eq!(percentage(1, 4), 25.0);
     assert!(report["indexPercent"].as_f64().unwrap() > 0.0, "{report}");
 }
-
-include!("tests/static_build.rs");
-
-include!("tests/acceptance.rs");
-
-include!("tests/module_graph.rs");
-
-include!("tests/registry_jit_aggregates.rs");
-include!("tests/registry_jit_primitives.rs");
-include!("tests/registry_runtime.rs");
-include!("tests/shadow_fixes.rs");
-include!("tests/audit2_async_streams.rs");
-include!("tests/string_repeat_fixes.rs");
-include!("tests/http_response_bytes.rs");
-include!("tests/buffer_holes5_tests.rs");
-include!("tests/failure_conformance_builds.rs");
-include!("tests/bytes_identity_tests.rs");
-include!("tests/bytes_fs_crypto_process.rs");
-include!("tests/registry_fallback.rs");
-include!("tests/thaw_js_routing.rs");
-include!("tests/thaw_js_free_fn_return.rs");
-include!("tests/thaw_js_union_promise_return.rs");
-include!("tests/thaw_js_routing_callbacks.rs");
-include!("tests/thaw_js_union_object_param.rs");
-include!("tests/thaw_js_worker_threads.rs");
-include!("tests/thaw_js_stream_web.rs");
-include!("tests/native_timers_mixed.rs");
-include!("tests/xrealm_batch2.rs");
-include!("tests/stream_read_size.rs");
-include!("tests/symbol_in_any.rs");
-include!("tests/symbol_map_keys.rs");
-include!("tests/buffer_offset_fixes.rs");
-include!("tests/js_value_unary_minus.rs");
-
-include!("tests/non_finite_class_call.rs");
-include!("tests/regex_lone_surrogate.rs");
-include!("tests/inline_array_slot.rs");
-include!("tests/legacy_buffer_dynamic_call.rs");
-
-include!("tests/ffi_metadata.rs");
-
-include!("tests/native_addons.rs");
-
-include!("tests/shared_libs.rs");
 
 #[test]
 fn prepared_runtime_variants_have_stable_names() {
@@ -2419,54 +2379,6 @@ fn node_compat_manifest_covers_each_public_builtin_family() {
     }
 }
 
-include!("tests/jit_exports.rs");
-include!("tests/jit_analysis.rs");
-include!("tests/external_classes.rs");
-include!("tests/builtin_function_aliases.rs");
-include!("tests/callback_object_with_live_field.rs");
-include!("tests/dirent_handles.rs");
-include!("tests/thaw_js_rejected_promise.rs");
-include!("tests/push_bytes_into_any_array.rs");
-include!("tests/dynamic_value_lowering.rs");
-include!("tests/top_level_fetch_response.rs");
-include!("tests/app_corpus_family_fixes.rs");
-include!("tests/overload_inference.rs");
-include!("tests/http_server_options_dynamic.rs");
-include!("tests/http_connection_event.rs");
-include!("tests/self_reference_forward_bindings.rs");
-include!("tests/node_builtin_argument_validation.rs");
-include!("tests/fs_argument_validation.rs");
-include!("tests/net_argument_validation.rs");
-include!("tests/native_closure_json_arguments.rs");
-include!("tests/http_strict_content_length.rs");
-include!("tests/http_any_response_fields.rs");
-include!("tests/extends_js_realm_class.rs");
-include!("tests/http_server_response_errors.rs");
-include!("tests/stream_argument_validation.rs");
-include!("tests/shim_pruning.rs");
-include!("tests/x.rs");
-include!("tests/native_request_pause.rs");
-include!("tests/http_pipelined_garbage.rs");
-
-include!("tests/array_callable_expression.rs");
-include!("tests/intl_unit_matrix.rs");
-
-include!("tests/native_http_arena.rs");
-
-include!("tests/async_callback_nested_drain.rs");
-
-include!("tests/stream_destroy_util.rs");
-
-include!("tests/zlib_option_validation.rs");
-
-include!("tests/buffer_undefined_arguments.rs");
-
-include!("tests/zlib_stream_lifecycle.rs");
-
-include!("tests/process_active_resources.rs");
-
-include!("tests/dynamic_overload_dispatch.rs");
-
 #[test]
 fn embedded_compat_and_package_bundle_names_are_logical_sources() {
     use thaw_parser::common::{FileName, Spanned};
@@ -2592,5 +2504,3 @@ function main(): void {
     );
     let _ = std::fs::remove_dir_all(directory);
 }
-
-include!("tests/buffer_write_dynamic_encoding.rs");
