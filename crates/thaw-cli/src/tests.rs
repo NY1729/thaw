@@ -2458,6 +2458,7 @@ include!("tests/async_callback_nested_drain.rs");
 include!("tests/stream_destroy_util.rs");
 
 include!("tests/zlib_option_validation.rs");
+include!("tests/buffer_callback_bulk.rs");
 
 include!("tests/zlib_stream_lifecycle.rs");
 
