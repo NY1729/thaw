@@ -650,15 +650,11 @@ const DYNAMIC_HELPERS: &str = r#"
   put('__thaw_instanceof_dynamic_value_by_name', function (name, v) {
     var c = globalThis[name];
     if (typeof c === 'function' && v instanceof c) return true;
-    // an imported class is no (or another) global: match by the constructor name along the prototype chain    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return false;
+    // an imported class is no (or another) global: match by the constructor name along the prototype chain
+    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return false;
     for (var p = Object.getPrototypeOf(v); p; p = Object.getPrototypeOf(p)) {
       var k = Object.getOwnPropertyDescriptor(p, 'constructor');
-      if (k && typeof k.value === 'function') {
-        if (k.value.name === name) return true;
-        // ponytail: the stdlib `Stream` is not yet chained to EventEmitter.prototype (linking it makes every
-        // bundle pull in node:events); a Stream is an EventEmitter in Node.
-        if (name === 'EventEmitter' && k.value.name === 'Stream') return true;
-      }
+      if (k && typeof k.value === 'function' && k.value.name === name) return true;
     }
     return false;
   });
