@@ -464,6 +464,7 @@ thaw_json_take_host_error
 thaw_json_take_parse_error
 thaw_json_take_prototype_error
 thaw_json_take_stringify_error
+thaw_json_to_bytes_or_array
 thaw_json_to_number_array
 thaw_json_track_arena_owned_root
 thaw_json_typed_decode_scope_begin

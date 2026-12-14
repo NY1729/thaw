@@ -13195,6 +13195,31 @@ fn json_array_or_buffer_data(value: &Value) -> Option<std::borrow::Cow<'_, [Valu
         .map(|array| Cow::Borrowed(array.as_slice()))
 }
 
+/// A `Bytes` result as a byte view record: a thaw-js `Uint8Array`/`Buffer` lease is viewed in place (the store
+/// pinned until the record is reclaimed), anything else is decoded as `thaw_json_to_number_array` does (the caller
+/// narrows an `f64`-slot array with `thaw_bytes_from_array`, which passes a view through).
+#[no_mangle]
+pub extern "C" fn thaw_json_to_bytes_or_array(value: *mut Value) -> *mut u8 {
+    if engine_is_thaw_js() {
+        if let Some(Value::Host(lease)) = unsafe { value.as_ref() } {
+            let view = host_query(lease, 37)
+                .filter(|text| text != "null")
+                .and_then(|text| JsonParser::new(text.as_bytes()).parse())
+                .and_then(|parsed| {
+                    let node = parsed.as_object()?.get(b"xj".as_slice())?.as_object()?;
+                    match external_bytes_value(node)? {
+                        Value::Bytes(bytes) => Some(bytes.record as *mut u8),
+                        _ => None,
+                    }
+                });
+            if let Some(view) = view {
+                return view;
+            }
+        }
+    }
+    thaw_json_to_number_array(value)
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_to_number_array(value: *mut Value) -> *mut u8 {
     if let Some(Value::Host(lease)) = unsafe { value.as_ref() } {
