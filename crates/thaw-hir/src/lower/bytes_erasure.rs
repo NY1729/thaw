@@ -162,11 +162,27 @@ fn erase_global(global: &mut crate::HirGlobal) {
 }
 
 fn erase_function(function: &mut HirFunction) {
+    let narrowed = bytes_param_narrowing(&function.params);
     for param in &mut function.params {
         erase_param(param);
     }
     erase_ty(&mut function.ret);
     erase_stmts(&mut function.body);
+    for name in narrowed.into_iter().rev() {
+        function.body.insert(0, HirStmt::Expr(bytes_param_narrow(name)));
+    }
+}
+
+/// A `Bytes` parameter's declared names. A caller outside this compilation (a thaw-js callback adapter)
+/// may hand it a plain `f64`-slot array, which the byte-indexing fixups would misread as a byte view.
+fn bytes_param_narrowing(params: &[HirParam]) -> Vec<Symbol> {
+    params.iter().filter(|param| param.ty.is_bytes()).map(|param| param.name.clone()).collect()
+}
+
+/// `name = __thaw_bytes_from_array(name)`: a no-op for a value that already is a byte view.
+fn bytes_param_narrow(name: Symbol) -> HirExpr {
+    let call = HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_from_array".into())), vec![HirExpr::Var(name.clone())]);
+    HirExpr::Assign(name, Box::new(call))
 }
 
 fn erase_param(param: &mut HirParam) {
@@ -307,7 +323,9 @@ fn erase_ty(ty: &mut HirType) {
         }
         HirType::Function(params, ret) => {
             for param in params {
-                if !fold_to_back_edge(param) {
+                // A callable's `Bytes` parameter keeps its marker (like its result): the thaw-js callback
+                // adapter needs it to alias the host buffer instead of decoding an f64 slot array.
+                if !fold_to_back_edge(param) && !matches!(param, HirType::Bytes) {
                     erase_ty(param);
                 }
             }
@@ -645,11 +663,23 @@ fn erase_expr(expr: &mut HirExpr) {
         HirExpr::Await(value) | HirExpr::ArrayLen(value) => erase_expr(value),
 
         HirExpr::Lambda(captures, params, ret, body) => {
+            let narrowed = bytes_param_narrowing(params);
             for param in captures.iter_mut().chain(params.iter_mut()) {
                 erase_param(param);
             }
             erase_ty(ret);
             erase_expr(body);
+            if !narrowed.is_empty() {
+                let inner = std::mem::replace(&mut **body, HirExpr::Lit(HirLit::Undefined));
+                let mut stmts = match inner {
+                    HirExpr::Block(stmts) => stmts,
+                    value => vec![HirStmt::Return(Some(value))],
+                };
+                for name in narrowed.into_iter().rev() {
+                    stmts.insert(0, HirStmt::Expr(bytes_param_narrow(name)));
+                }
+                **body = HirExpr::Block(stmts);
+            }
         }
         HirExpr::RecursiveClosure(_, ty, closure) | HirExpr::TypedClosure(ty, closure) => {
             erase_ty(ty);
@@ -784,9 +814,9 @@ mod thaw_remaining_traversals_bytes_controls {
             program.globals[0].ty,
             HirType::FunctionWithThis(
                 Box::new(bytes_array()),
-                // A callable's own result keeps `Bytes` (see `erase_callable_ret`).
+                // A callable's own result and its `Bytes` parameters keep `Bytes` (see `erase_callable_ret`).
                 Box::new(HirType::Function(
-                    vec![bytes_array()],
+                    vec![HirType::Bytes],
                     Box::new(HirType::Bytes),
                 )),
             )
