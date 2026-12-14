@@ -672,7 +672,8 @@ impl CaptureLifter {
                 _ => None,
             })
             .unwrap_or_else(|| match class.super_class.as_deref() {
-                Some(Expr::Ident(base_ident)) => self.class_ctor_params.get(base_ident.sym.as_ref()).cloned().unwrap_or_default(),
+                Some(Expr::Ident(base_ident)) => self.class_ctor_params.get(base_ident.sym.as_ref()).cloned()
+                    .or_else(|| js_base_ctor_params(base_ident.sym.as_ref())).unwrap_or_default(),
                 _ => Vec::new(),
             });
         let mut lifted = class.as_ref().clone();
@@ -819,7 +820,8 @@ impl CaptureLifter {
                 }
                 // the implicit constructor of a derived class forwards the base constructor's own parameters
                 let inherited = match class.super_class.as_deref() {
-                    Some(Expr::Ident(base_ident)) => self.class_ctor_params.get(base_ident.sym.as_ref())?.clone(),
+                    Some(Expr::Ident(base_ident)) => self.class_ctor_params.get(base_ident.sym.as_ref()).cloned()
+                        .or_else(|| js_base_ctor_params(base_ident.sym.as_ref()))?,
                     Some(_) => return None,
                     None => Vec::new(),
                 };
@@ -828,6 +830,10 @@ impl CaptureLifter {
                     match parameter {
                         ParamOrTsParamProp::Param(param) => match &param.pat {
                             Pat::Ident(binding) => inherited_names.push(binding.id.sym.to_string()),
+                            Pat::Rest(rest) => match rest.arg.as_ref() {
+                                Pat::Ident(binding) => inherited_names.push(format!("...{}", binding.id.sym)),
+                                _ => return None,
+                            },
                             _ => return None,
                         },
                         ParamOrTsParamProp::TsParamProp(_) => return None,
@@ -887,6 +893,31 @@ impl CaptureLifter {
             LiftedCaptureClass { original_params, arguments, token, token_method, statics },
         ))
     }
+}
+
+/// How a constructor parameter is forwarded to the lifted constructor: its name, `...name` for a rest parameter.
+fn forwarded_param_name(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(binding) => Some(binding.id.sym.to_string()),
+        Pat::Rest(rest) => match rest.arg.as_ref() {
+            Pat::Ident(binding) => Some(format!("...{}", binding.id.sym)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The constructor parameters of a JS-realm base class (`extends Transform`): its real signature is unknown here,
+/// so a derived class forwards `...__thaw_base_args: any[]` to `super`.
+fn js_base_ctor_params(base: &str) -> Option<Vec<ParamOrTsParamProp>> {
+    crate::lower::imported_class_key(base)?;
+    let Stmt::Decl(Decl::Class(mut snippet)) =
+        capture_snippet_stmt("class __ThawSnippet { constructor(...__thaw_base_args: any[]) {} }")
+    else {
+        unreachable!()
+    };
+    let ClassMember::Constructor(constructor) = snippet.class.body.remove(0) else { unreachable!() };
+    Some(constructor.params)
 }
 
 fn capture_snippet_param_type(keyword: &str) -> Option<Box<swc_ecma_ast::TsTypeAnn>> {
@@ -974,9 +1005,9 @@ impl VisitMut for CaptureLifter {
         let mut parameter_names = Vec::new();
         for parameter in &info.original_params {
             match parameter {
-                ParamOrTsParamProp::Param(param) => match &param.pat {
-                    Pat::Ident(binding) => parameter_names.push(binding.id.sym.to_string()),
-                    _ => return,
+                ParamOrTsParamProp::Param(param) => match forwarded_param_name(&param.pat) {
+                    Some(name) => parameter_names.push(name),
+                    None => return,
                 },
                 ParamOrTsParamProp::TsParamProp(_) => return,
             }
@@ -1045,7 +1076,7 @@ impl VisitMut for CaptureLifter {
                     ClassMember::ClassProp(property) if property.is_static)
                     || matches!(member, ClassMember::Method(method) if method.is_static)
                     || matches!(member, ClassMember::StaticBlock(_))) && info.statics.is_empty())
-                && info.original_params.iter().all(|parameter| matches!(parameter, ParamOrTsParamProp::Param(param) if matches!(param.pat, Pat::Ident(_))))
+                && info.original_params.iter().all(|parameter| matches!(parameter, ParamOrTsParamProp::Param(param) if forwarded_param_name(&param.pat).is_some()))
             {
                 Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info, &self.value_names, base_value.as_deref()))
             } else {
@@ -1102,8 +1133,8 @@ fn eval_constructor_statement(
         .collect();
     for parameter in &info.original_params {
         if let ParamOrTsParamProp::Param(param) = parameter {
-            if let Pat::Ident(binding) = &param.pat {
-                forwarded.push(binding.id.sym.to_string());
+            if let Some(name) = forwarded_param_name(&param.pat) {
+                forwarded.push(name);
             }
         }
     }

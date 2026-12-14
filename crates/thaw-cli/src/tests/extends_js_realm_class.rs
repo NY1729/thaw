@@ -312,3 +312,61 @@ a.n = 9;
 console.log(a.n, T.n);
 "##, "5\n9 9\n");
 }
+
+// A class declared inside a function that captures a local and extends a JS-realm class (Node-recorded output).
+#[test]
+fn extends_transform_local_class_capturing_locals_matches_node() {
+    extends_js_realm_check("local_capture", r##"import { Readable, Transform } from 'node:stream';
+function make(suffix: string, times: number) {
+  class Local extends Transform {
+    _transform(chunk: any, enc: any, cb: any) { this.push(String(chunk).repeat(times) + suffix); cb(); }
+  }
+  return new Local();
+}
+const a = make('-a', 1), b = make('-b', 2);
+a.on('data', (d: any) => console.log('a', String(d)));
+b.on('data', (d: any) => console.log('b', String(d)));
+console.log(a instanceof Transform, b instanceof Transform, a.constructor.name);
+Readable.from(['x']).pipe(a);
+Readable.from(['y']).pipe(b);
+"##, "true true Local\na x-a\nb yy-b\n");
+}
+
+// PR B: every evaluation owns its JS class, so the class value of a local JS-base class is `A`, `a.constructor === A`,
+// `a instanceof A` and `a instanceof B` is false. The shared lifted class cannot tell evaluations apart yet.
+#[test]
+#[ignore = "per-evaluation JS class identity of a local JS-base class (PR B)"]
+fn extends_transform_local_class_value_identity_matches_node() {
+    extends_js_realm_check("local_identity", r##"import { Transform } from 'node:stream';
+function make(suffix: string) {
+  class Local extends Transform {
+    _transform(chunk: any, enc: any, cb: any) { this.push(String(chunk) + suffix); cb(); }
+  }
+  return Local;
+}
+const A = make('-a'), B = make('-b');
+const a = new A(), b = new B();
+console.log(a.constructor === A, b.constructor === B, a instanceof A, b instanceof B, a instanceof Transform, A.name, a.constructor === b.constructor, a instanceof B);
+"##, "true true true true true Local false false\n");
+}
+
+#[test]
+fn extends_transform_local_class_in_a_loop_with_constructor_matches_node() {
+    extends_js_realm_check("local_loop", r##"import { Transform } from 'node:stream';
+const out: string[] = [];
+function run(values: string[]) {
+  for (const s of values) {
+    class L extends Transform {
+      tag: string;
+      constructor(tag: string) { super(); this.tag = tag; }
+      _transform(chunk: any, enc: any, cb: any) { this.push(String(chunk) + s + this.tag); cb(); }
+    }
+    const t = new L('!');
+    t.on('data', (d: any) => out.push(String(d)));
+    t.on('end', () => console.log(out.join(',')));
+    t.end('c');
+  }
+}
+run(['p', 'q']);
+"##, "cp!,cq!\ncp!,cq!\n");
+}
