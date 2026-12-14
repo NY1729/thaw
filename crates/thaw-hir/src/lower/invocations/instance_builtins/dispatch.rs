@@ -1174,6 +1174,14 @@ impl<'a> FnLowerer<'a> {
                 if call.args.len() != 1 {
                     return Err("native `.isPrototypeOf()` expects exactly one argument".into());
                 }
+                // `C.prototype.isPrototypeOf(x)` / a live value: ask the realm.
+                let live_prototype = matches!(member.obj.as_ref(), Expr::Member(inner)
+                    if matches!(&inner.prop, MemberProp::Ident(prop) if prop.sym == *"prototype"));
+                if live_prototype
+                    || matches!(self.peek_type_without_lowering(&member.obj), Some(HirType::Json | HirType::JsValue))
+                {
+                    return self.lower_dynamic_value_method_call(&member.obj, "isPrototypeOf", &call.args, None);
+                }
                 Err("native `.isPrototypeOf()` is unavailable without a prototype chain".into())
             }
             "deref" => self.lower_native_weakref_deref(member, call),

@@ -1729,9 +1729,16 @@ impl<'a> FnLowerer<'a> {
                     {
                         let (arguments, bindings) =
                             self.lower_native_spread_values(&call.args, "Object.getPrototypeOf")?;
+                        let mut arguments = arguments;
                         let [_value] = arguments.as_slice() else {
                 return Err("`Object.getPrototypeOf` expects exactly one argument".into());
                         };
+                        // An AOT instance with a hidden JS base crosses as that base instance: its prototype is
+                        // the JS-visible `C'.prototype` chain.
+                        if has_js_base(&self.infer_expr_type(&arguments[0])?) {
+                            let value = self.coerce_to_declared(&HirType::JsValue, arguments[0].clone())?;
+                            arguments[0] = value;
+                        }
                         if self.infer_expr_type(&arguments[0])? == HirType::JsValue {
                             let json_arguments = self.coerce_to_declared(
                                 &HirType::Json,

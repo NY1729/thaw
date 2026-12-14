@@ -125,3 +125,15 @@ fn js_base_this_field_reads_are_guarded_until_super_returns() {
     let main = js_base_dump(&program, "main");
     assert!(!main.contains("__thaw_aot_constructed"), "{main}");
 }
+
+#[test]
+fn js_base_instanceof_an_imported_ancestor_asks_the_realm() {
+    let base = js_base_ctor("stream::Transform");
+    // an imported class keeps its ambient name on the right of `instanceof`
+    let program = lower(&format!(
+        r#"class T extends {base} {{}}
+        function main(): void {{ const t = new T(); console.log(t instanceof Readable, t instanceof Transform); }}"#
+    ));
+    let main = js_base_dump(&program, "main");
+    assert!(main.contains("__thaw_instanceof_dynamic_value_by_name") && main.contains("Readable"), "{main}");
+}
