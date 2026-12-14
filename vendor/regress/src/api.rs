@@ -433,6 +433,21 @@ impl Regex {
         Ok(Regex { cr, wide: None })
     }
 
+    /// thaw: like `from_unicode`, but for matching UTF-16 text (`find_from_utf16` / `find_from_ucs2`): a lone-surrogate
+    /// escape (`\uD800`) names the real unit, which is what such text holds, instead of the stored char U+10F800 + offset.
+    pub fn from_unicode_wide<I, F>(pattern: I, flags: F) -> Result<Regex, Error>
+    where
+        I: Iterator<Item = u32> + Clone,
+        F: Into<Flags>,
+    {
+        let flags = flags.into();
+        let mut ire = parse::try_parse_raw(pattern, flags)?;
+        if !flags.no_opt {
+            optimizer::optimize(&mut ire);
+        }
+        Ok(Regex { cr: emit::emit(&ire), wide: None })
+    }
+
     /// thaw: like `with_flags`, but for matching UTF-16 text (`find_from_utf16`): a lone surrogate unit is its own
     /// code point (U+D800..U+DFFF) instead of the stored char U+10F800 + offset, so property escapes see it.
     pub fn with_flags_wide<F: Into<Flags>>(pattern: &str, flags: F) -> Result<Regex, Error> {

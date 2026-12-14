@@ -213,6 +213,8 @@ impl<'a> FnLowerer<'a> {
         match key_type {
             HirType::F64 => self.coerce_primitive_to_number(key),
             HirType::Str => self.coerce_primitive_to_string(key),
+            // `Symbol.iterator` &c. lower to their `\u{1f}@@name` sentinel string literal, which is the symbol.
+            HirType::Symbol if matches!(&key, HirExpr::Lit(HirLit::Str(text)) if text.starts_with('\u{1f}')) => Ok(key),
             // `Map<any, V>`/`Set<any>` -- a literal argument
             // (`s.add(1)`) needs the same declared-type coercion an
             // ordinary call argument gets, same as the `F64`/`Str`
