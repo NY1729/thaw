@@ -601,6 +601,7 @@ const DYNAMIC_HELPERS: &str = r#"
       var value = error[key], type = typeof value;
       if (type === 'string' || type === 'number' || type === 'boolean' || value === null || type === 'object') out[key] = value;
     }
+    if (error['\u0000node']) out['\u0000node'] = '1';
     // cycle- and depth-safe: a nested response/request graph (axios) is copied as far as it is a tree
     var stack = [];
     return JSON.stringify(out, function (k, v) {

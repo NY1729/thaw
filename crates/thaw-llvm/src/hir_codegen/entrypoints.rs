@@ -1724,6 +1724,7 @@ const HOST_SYMBOLS: &[&str] = &[
     "thaw_runtime_run_until_idle",
     "thaw_runtime_set_js_job_hooks",
     "thaw_runtime_set_js_turn_hook",
+    "thaw_timer_active_resources",
 ];
 
 impl<'ctx> HirCompiler<'ctx> {
