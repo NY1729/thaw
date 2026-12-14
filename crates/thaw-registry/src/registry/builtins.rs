@@ -118,7 +118,8 @@ fn builtin_module_source(name: &str) -> Option<&'static str> {
         let base = builtin_module_source_base(name)?;
         // Simple `X.code = 'ERR_Y'` sites of the registry's own sources go through `__thawCode`. Node's verbatim
         // sources (`thaw_node_builtins`, hash-pinned in tests) are left alone: they build their own NodeErrors.
-        let verbatim = thaw_node_builtins::source(name).is_some();
+        // `util` is thaw's own implementation (not Node's source), so its errors are routed too.
+        let verbatim = name != "util" && thaw_node_builtins::source(name).is_some();
         let mut routed_any = false;
         let mut route = |text: &'static str, keep: bool| -> std::borrow::Cow<'static, str> {
             match route_error_codes(text).filter(|_| !keep) {

@@ -6,4 +6,3 @@ assert/strict|2|same source as assert
 events|4|thaw_node_builtins verbatim Node source (hash-pinned)
 path|1|thaw_node_builtins verbatim Node source (hash-pinned)
 url|2|thaw_node_builtins verbatim Node source (hash-pinned)
-util|8|thaw_node_builtins verbatim Node source (hash-pinned)
