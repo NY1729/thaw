@@ -137,12 +137,14 @@ include!("tests/thaw_js_stream_web.rs");
 include!("tests/native_timers_mixed.rs");
 include!("tests/xrealm_batch2.rs");
 include!("tests/stream_read_size.rs");
+include!("tests/symbol_in_any.rs");
 include!("tests/symbol_map_keys.rs");
 include!("tests/buffer_offset_fixes.rs");
 include!("tests/js_value_unary_minus.rs");
 
 include!("tests/non_finite_class_call.rs");
 include!("tests/json_stringify_fast.rs");
+include!("tests/regex_lone_surrogate.rs");
 include!("tests/inline_array_slot.rs");
 include!("tests/legacy_buffer_dynamic_call.rs");
 
@@ -2457,6 +2459,10 @@ include!("tests/async_callback_nested_drain.rs");
 include!("tests/stream_destroy_util.rs");
 
 include!("tests/zlib_option_validation.rs");
+
+include!("tests/zlib_stream_lifecycle.rs");
+
+include!("tests/process_active_resources.rs");
 
 include!("tests/dynamic_overload_dispatch.rs");
 

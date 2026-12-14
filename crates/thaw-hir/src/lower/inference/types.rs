@@ -1682,6 +1682,14 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::Symbol, symbol, "computed symbol key")?;
                         return Ok(HirType::Str);
                     }
+                    // The wire text a `Json` (`any`) holds for a Symbol, as the native Symbol (same ABI as `Str`).
+                    "__thaw_symbol_from_text" => {
+                        let [text] = args.as_slice() else {
+                            return Err("symbol text conversion expects one operand".into());
+                        };
+                        self.expect_type(&HirType::Str, text, "symbol text")?;
+                        return Ok(HirType::Symbol);
+                    }
                     "__thaw_symbol_for" => {
                         let [description] = args.as_slice() else {
                             return Err("Symbol.for expects one description operand".into());

@@ -45,3 +45,37 @@ fn cycles_made_inside_coroutine_bodies_are_collected() {
     );
     crate::gc_registry::check_invariants().unwrap();
 }
+
+/// Symbol ids come from one process-wide counter: a symbol made on a coroutine thread must not take the id of one the
+/// realm already has (its `@@sym:<id>` key would then alias that symbol's property), and `Symbol.for` is one registry.
+#[test]
+fn symbols_made_on_coroutine_threads_get_distinct_ids() {
+    crate::gc::no_auto();
+    let mut it = Interp::new();
+    run(
+        &mut it,
+        "globalThis.result = [];
+         const outer = Symbol('outer');
+         const reg = Symbol.for('shared');
+         globalThis.mk = async function () {
+           await null;
+           const inner = Symbol('inner');
+           const o = { [Symbol.iterator]: 'it', [outer]: 'out' };
+           o[inner] = 'in';
+           result.push(o[Symbol.iterator], o[outer], o[inner], Reflect.ownKeys(o).length);
+           result.push(Symbol.for('shared') === reg, Symbol.for('fresh') === Symbol.for('fresh'));
+           globalThis.freshOnThread = Symbol.for('fresh');
+         };",
+    );
+    run(&mut it, "mk();");
+    assert!(it.run_event_loop().is_ok());
+    run(
+        &mut it,
+        "result.push(Symbol.for('fresh') === freshOnThread); globalThis.out = JSON.stringify(result);",
+    );
+    let out = it.run("out").unwrap();
+    assert_eq!(
+        it.to_str(&out).to_string(),
+        r#"["it","out","in",3,true,true,true]"#
+    );
+}
