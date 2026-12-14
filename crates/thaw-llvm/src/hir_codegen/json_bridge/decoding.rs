@@ -879,6 +879,22 @@ impl<'ctx> HirCompiler<'ctx> {
             HirType::Str => self.compile_json_as_value(json, "thaw_json_as_string_value"),
             HirType::Bool => self.compile_json_as_bool_value(json),
             HirType::Json | HirType::Dictionary(_) => Ok(json),
+            // A `Bytes` callback parameter: the host buffer's store is aliased when the wire carried it as a
+            // byte view (`xj` node); otherwise the elements are decoded and narrowed to a byte view.
+            HirType::Bytes => {
+                self.json_array_as_bytes = true;
+                let array = self.compile_json_to_native_array(json, &HirType::F64)?.into_pointer_value();
+                let data = self.compile_array_data(array)?;
+                let narrowed = self
+                    .builder
+                    .build_call(self.module.get_function("thaw_bytes_from_array").unwrap(), &[data.into()], "callback_bytes_narrow")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_bytes_from_array returned no value")?
+                    .into_pointer_value();
+                Ok(self.compile_array_wrap(narrowed)?.into())
+            }
             HirType::Null => Ok(self.context.bool_type().const_int(1, false).into()),
             HirType::Undefined => Ok(self.context.bool_type().const_zero().into()),
             HirType::Optional(payload) => {

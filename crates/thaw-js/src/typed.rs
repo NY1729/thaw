@@ -552,8 +552,12 @@ pub(crate) fn detach_bytes(b: &Bytes) {
         return;
     }
     if crate::host::store_is_pinned(b) {
-        // The compiled program views these bytes: keep the memory (leak it) instead of freeing it under the view.
+        // The compiled program views these bytes: keep the memory (leak it) instead of freeing it under the view,
+        // and tell its views the buffer is detached (they read length 0).
         std::mem::forget(std::mem::take(&mut *b.cell.borrow_mut()));
+        for pin in crate::host::pin_ids_of(b) {
+            thaw_arena::store_detached(pin);
+        }
     } else if let Some(release) = b.external.borrow_mut().take() {
         // the Vec aliases the owner's memory: forget it, then let the owner unpin
         std::mem::forget(std::mem::take(&mut *b.cell.borrow_mut()));
