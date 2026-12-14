@@ -3617,6 +3617,10 @@ fn napi_non_finite_value(value: f64) -> Value {
 }
 
 fn array_index_key(key: &[u8]) -> Option<u32> {
+    // an index key starts with a digit: most keys are rejected without a UTF-8 check or a parse
+    if !key.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
     let text = std::str::from_utf8(key).ok()?;
     let index = text.parse::<u32>().ok()?;
     (index != u32::MAX && index.to_string() == text).then_some(index)
@@ -4159,6 +4163,18 @@ impl<'a> JsonParser<'a> {
     fn parse_string(&mut self) -> Option<Value> {
         // Current byte is the opening quote.
         self.position += 1;
+        // Fast path: no escape and no control byte before the closing quote, and valid UTF-8, is the string as is.
+        // Anything else (an escape, an invalid byte that decodes to U+FFFD, a malformed string) takes the unit loop.
+        let start = self.position;
+        let run = self.bytes[start..]
+            .iter()
+            .position(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20);
+        if let Some(run) = run.filter(|&run| self.bytes[start + run] == b'"') {
+            if let Ok(text) = std::str::from_utf8(&self.bytes[start..start + run]) {
+                self.position = start + run + 1;
+                return Some(Value::String(text.to_owned()));
+            }
+        }
         let mut units: Vec<u16> = Vec::new();
         loop {
             match self.peek()? {
@@ -4310,7 +4326,8 @@ impl<'a> JsonParser<'a> {
                 return None;
             }
             let key = match self.parse_string()? {
-                Value::String(text) => canonical_key(text.as_bytes()),
+                // valid UTF-8 is already its own canonical (WTF-8) form
+                Value::String(text) => text.into_bytes(),
                 Value::Wtf8(bytes) => canonical_key(&bytes),
                 _ => return None,
             };
@@ -8399,6 +8416,31 @@ fn wtf8_decode_utf16(bytes: &[u8]) -> Vec<u16> {
 /// handles valid UTF-8.
 fn write_json_string(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
+    // Valid UTF-8 has no lone surrogate and its astral characters are already their own bytes, so only ", \\ and
+    // control characters change: copy the runs between them as they are.
+    if std::str::from_utf8(bytes).is_ok() {
+        let mut start = 0;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+                continue;
+            }
+            out.extend_from_slice(&bytes[start..index]);
+            start = index + 1;
+            match byte {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x0C => out.extend_from_slice(b"\\f"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                _ => out.extend_from_slice(format!("\\u{byte:04x}").as_bytes()),
+            }
+        }
+        out.extend_from_slice(&bytes[start..]);
+        out.push(b'"');
+        return;
+    }
     let units = wtf8_decode_utf16(bytes);
     let mut index = 0;
     while index < units.len() {
@@ -10809,11 +10851,23 @@ fn write_plain(value: &Value, out: &mut Vec<u8>) {
             out.push(b']');
         }
         Value::Object(fields) => {
+            let fields = shared_object_ref(fields);
+            // no array-index key: insertion order is the output order, so no ordered copy is built
+            if !fields.keys().any(|key| array_index_key(key).is_some()) {
+                out.push(b'{');
+                for (index, (key, item)) in fields.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    write_json_string(key, out);
+                    out.push(b':');
+                    write_plain(item, out);
+                }
+                out.push(b'}');
+                return;
+            }
             out.push(b'{');
-            for (index, (key, item)) in ordered_object_fields(shared_object_ref(fields))
-                .into_iter()
-                .enumerate()
-            {
+            for (index, (key, item)) in ordered_object_fields(fields).into_iter().enumerate() {
                 if index > 0 {
                     out.push(b',');
                 }
