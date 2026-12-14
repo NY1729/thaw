@@ -1345,6 +1345,16 @@ impl Interp {
             }
             return Ok(self.new_typed(ty, o.clone(), data, off, len, track));
         }
+        // a typed array of the same element type copies as bytes (no `Value` per element)
+        if let Some(t) = Self::typed_of(&a0) {
+            if !t.gone() && t.ty == ty {
+                let out = self.typed_with_len(ty, t.cur_len());
+                let dst = Self::typed_of(&out).unwrap();
+                let bytes = t.window();
+                dst.data.borrow_mut()[dst.off..dst.off + bytes.len()].copy_from_slice(&bytes);
+                return Ok(out);
+            }
+        }
         let items: Vec<Value> = if let Some(t) = Self::typed_of(&a0) {
             if t.gone() {
                 return self.throw_error(
