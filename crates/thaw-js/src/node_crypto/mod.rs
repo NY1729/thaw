@@ -44,18 +44,27 @@ fn salt_arg(a: &[Value], i: usize) -> Option<i32> {
 }
 
 /// Cipher errors cross as a `!reason` string, which the JS side turns into OpenSSL-style errors.
-fn cipher_result(result: Result<Vec<u8>, String>) -> Value {
-    Value::str(&match result {
-        Ok(bytes) => hex_encode(&bytes),
-        Err(reason) => format!("!{reason}"),
-    })
+fn cipher_result(it: &Interp, result: Result<Vec<u8>, String>) -> Value {
+    match result {
+        // the bytes cross as an ArrayBuffer (no hex text on a bulk path)
+        Ok(bytes) => it.array_buffer_from_vec(bytes),
+        Err(reason) => Value::str(&format!("!{reason}")),
+    }
+}
+
+/// A bytes argument: a typed array's window as it is, else the legacy hex text.
+fn bytes_in(it: &mut Interp, a: &[Value], i: usize) -> Vec<u8> {
+    match Interp::typed_of(&arg(a, i)) {
+        Some(buf) => buf.window(),
+        None => hex_decode(&s(it, a, i)),
+    }
 }
 
 pub(crate) fn install(interp: &mut Interp) {
     // `__thaw_crypto_hash_hex(alg, hex)`: digest of hex bytes as hex (also used by net_tests).
     let hash = interp.native(|it, _, a| {
         let alg = canonical(&s(it, a, 0));
-        match digest_bytes(&alg, &hex_decode(&s(it, a, 1))) {
+        match digest_bytes(&alg, &bytes_in(it, a, 1)) {
             Some(sum) => Ok(Value::str(&hex_encode(&sum))),
             None => it.throw_error("Error", &format!("Digest method not supported: {alg}")),
         }
@@ -63,7 +72,7 @@ pub(crate) fn install(interp: &mut Interp) {
     // `__thaw_crypto_hmac_hex(alg, keyhex, datahex)`
     let hmac = interp.native(|it, _, a| {
         let alg = canonical(&s(it, a, 0));
-        let (key, data) = (hex_decode(&s(it, a, 1)), hex_decode(&s(it, a, 2)));
+        let (key, data) = (bytes_in(it, a, 1), bytes_in(it, a, 2));
         match hmac_bytes(&alg, &key, &data) {
             Some(mac) => Ok(Value::str(&hex_encode(&mac))),
             None => it.throw_error("Error", &format!("Digest method not supported: {alg}")),
@@ -73,12 +82,12 @@ pub(crate) fn install(interp: &mut Interp) {
     let random = interp.native(|it, _, a| {
         let mut bytes = vec![0u8; n(it, a, 0) as usize];
         crate::web_crypto::fill_os_random(&mut bytes);
-        Ok(Value::str(&hex_encode(&bytes)))
+        Ok(it.array_buffer_from_vec(bytes))
     });
     // `__thaw_crypto_pbkdf2_hex(alg, passwordhex, salthex, iterations, keylen)`; JS checks the numbers.
     let pbkdf2 = interp.native(|it, _, a| {
         let alg = canonical(&s(it, a, 0));
-        let (password, salt) = (hex_decode(&s(it, a, 1)), hex_decode(&s(it, a, 2)));
+        let (password, salt) = (bytes_in(it, a, 1), bytes_in(it, a, 2));
         match pbkdf2_bytes(&alg, &password, &salt, n(it, a, 3), n(it, a, 4) as usize) {
             Some(key) => Ok(Value::str(&hex_encode(&key))),
             None => it.throw_error("Error", &format!("Digest method not supported: {alg}")),
@@ -86,7 +95,7 @@ pub(crate) fn install(interp: &mut Interp) {
     });
     // `__thaw_crypto_scrypt_hex(passwordhex, salthex, keylen, N, r, p)`; errors are TypeErrors.
     let scrypt_hex = interp.native(|it, _, a| {
-        let (password, salt) = (hex_decode(&s(it, a, 0)), hex_decode(&s(it, a, 1)));
+        let (password, salt) = (bytes_in(it, a, 0), bytes_in(it, a, 1));
         let (length, cost, block_size, parallelization) =
             (n(it, a, 2), n(it, a, 3), n(it, a, 4), n(it, a, 5));
         match scrypt_bytes(&password, &salt, length, cost, block_size, parallelization) {
@@ -99,39 +108,35 @@ pub(crate) fn install(interp: &mut Interp) {
         let algorithm = s(it, a, 0).to_ascii_lowercase();
         let result = sym_block_cipher(
             algorithm.ends_with("-ecb"),
-            &hex_decode(&s(it, a, 1)),
-            &hex_decode(&s(it, a, 2)),
-            &hex_decode(&s(it, a, 3)),
+            &bytes_in(it, a, 1),
+            &bytes_in(it, a, 2),
+            &bytes_in(it, a, 3),
             flag(a, 4),
             flag(a, 5),
             flag(a, 6),
         );
-        Ok(cipher_result(result))
+        Ok(cipher_result(it, result))
     });
     // `__thaw_crypto_ctr_hex(gcm, keyhex, ivhex, offset, datahex)`: CTR, or the GCM payload when `gcm`.
     let ctr_hex = interp.native(|it, _, a| {
-        let (key, iv, value) = (
-            hex_decode(&s(it, a, 1)),
-            hex_decode(&s(it, a, 2)),
-            hex_decode(&s(it, a, 4)),
-        );
+        let (key, iv, value) = (bytes_in(it, a, 1), bytes_in(it, a, 2), bytes_in(it, a, 4));
         let offset = it.num(&arg(a, 3)) as usize;
         let result = if flag(a, 0) {
             sym_gcm_xor(&key, &iv, offset, &value)
         } else {
             sym_ctr_xor(&key, &iv, offset, &value, true)
         };
-        Ok(cipher_result(result))
+        Ok(cipher_result(it, result))
     });
     // `__thaw_crypto_gcm_tag_hex(keyhex, ivhex, aadhex, ciphertexthex)`: the full 16-byte tag.
     let gcm_tag_hex = interp.native(|it, _, a| {
         let result = sym_gcm_tag(
-            &hex_decode(&s(it, a, 0)),
-            &hex_decode(&s(it, a, 1)),
-            &hex_decode(&s(it, a, 2)),
-            &hex_decode(&s(it, a, 3)),
+            &bytes_in(it, a, 0),
+            &bytes_in(it, a, 1),
+            &bytes_in(it, a, 2),
+            &bytes_in(it, a, 3),
         );
-        Ok(cipher_result(result))
+        Ok(cipher_result(it, result))
     });
     // `__thaw_crypto_import_key_json(keyhex, isDer, passphrase)`: normalized PEM plus key info as JSON.
     let import_key = interp.native(|it, _, a| {
@@ -140,8 +145,7 @@ pub(crate) fn install(interp: &mut Interp) {
     });
     // `__thaw_crypto_asymmetric_sign_hex(alg, pem, datahex)` / `_sign_pss_hex`: signature as hex.
     let sign = interp.native(|it, _, a| {
-        let result =
-            crypto_asymmetric_sign_hex(&s(it, a, 0), &s(it, a, 1), &hex_decode(&s(it, a, 2)));
+        let result = crypto_asymmetric_sign_hex(&s(it, a, 0), &s(it, a, 1), &bytes_in(it, a, 2));
         match result {
             Ok(signature) => Ok(Value::str(&hex_encode(&signature))),
             Err(message) => it.throw_error("Error", &message),
@@ -151,7 +155,7 @@ pub(crate) fn install(interp: &mut Interp) {
         let result = crypto_asymmetric_sign_pss_hex(
             &s(it, a, 0),
             &s(it, a, 1),
-            &hex_decode(&s(it, a, 2)),
+            &bytes_in(it, a, 2),
             salt_arg(a, 3),
         );
         match result {
@@ -164,8 +168,8 @@ pub(crate) fn install(interp: &mut Interp) {
         let result = crypto_asymmetric_verify(
             &s(it, a, 0),
             &s(it, a, 1),
-            &hex_decode(&s(it, a, 2)),
-            &hex_decode(&s(it, a, 3)),
+            &bytes_in(it, a, 2),
+            &bytes_in(it, a, 3),
         );
         match result {
             Ok(valid) => Ok(Value::Bool(valid)),
@@ -176,8 +180,8 @@ pub(crate) fn install(interp: &mut Interp) {
         let result = crypto_asymmetric_verify_pss(
             &s(it, a, 0),
             &s(it, a, 1),
-            &hex_decode(&s(it, a, 2)),
-            &hex_decode(&s(it, a, 3)),
+            &bytes_in(it, a, 2),
+            &bytes_in(it, a, 3),
             salt_arg(a, 4),
         );
         match result {
@@ -188,26 +192,26 @@ pub(crate) fn install(interp: &mut Interp) {
     // `__thaw_crypto_asymmetric_encrypt_hex(pem, oaepDigest, datahex)` / `_decrypt_hex`: RSA;
     // an empty digest means PKCS1v15, otherwise OAEP with that hash.
     let encrypt = interp.native(|it, _, a| {
-        match crypto_asymmetric_encrypt_hex(&s(it, a, 0), &s(it, a, 1), &hex_decode(&s(it, a, 2))) {
+        match crypto_asymmetric_encrypt_hex(&s(it, a, 0), &s(it, a, 1), &bytes_in(it, a, 2)) {
             Ok(value) => Ok(Value::str(&hex_encode(&value))),
             Err(message) => it.throw_error("Error", &message),
         }
     });
     let decrypt = interp.native(|it, _, a| {
-        match crypto_asymmetric_decrypt_hex(&s(it, a, 0), &s(it, a, 1), &hex_decode(&s(it, a, 2))) {
+        match crypto_asymmetric_decrypt_hex(&s(it, a, 0), &s(it, a, 1), &bytes_in(it, a, 2)) {
             Ok(value) => Ok(Value::str(&hex_encode(&value))),
             Err(message) => it.throw_error("Error", &message),
         }
     });
     // `__thaw_crypto_asymmetric_private_encrypt_hex(pem, datahex)` / `_public_decrypt_hex`.
     let private_encrypt = interp.native(|it, _, a| {
-        match crypto_asymmetric_private_encrypt_hex(&s(it, a, 0), &hex_decode(&s(it, a, 1))) {
+        match crypto_asymmetric_private_encrypt_hex(&s(it, a, 0), &bytes_in(it, a, 1)) {
             Ok(value) => Ok(Value::str(&hex_encode(&value))),
             Err(message) => it.throw_error("Error", &message),
         }
     });
     let public_decrypt = interp.native(|it, _, a| {
-        match crypto_asymmetric_public_decrypt_hex(&s(it, a, 0), &hex_decode(&s(it, a, 1))) {
+        match crypto_asymmetric_public_decrypt_hex(&s(it, a, 0), &bytes_in(it, a, 1)) {
             Ok(value) => Ok(Value::str(&hex_encode(&value))),
             Err(message) => it.throw_error("Error", &message),
         }
