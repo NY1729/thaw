@@ -4296,6 +4296,7 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
             }
             // 37: a Buffer/typed array/ArrayBuffer by reference: its `{"xj":..}` node (the store pinned until the
             // program's view is reclaimed), else "null"
+            37 if !is_typed_u8(&v) => "null".to_string(),
             37 => {
                 let mut out = WireOut {
                     owner: 0,

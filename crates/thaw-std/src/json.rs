@@ -1738,7 +1738,23 @@ pub extern "C" fn thaw_json_as_typed(value: *const Value, kind: f64) -> *const u
 pub extern "C" fn thaw_json_bytes_record(value: *const Value) -> *const u8 {
     match unsafe { value.as_ref() } {
         Some(Value::Bytes(bytes)) => bytes.record,
+        // a thaw-js Buffer/Uint8Array (a live-handle method result) is viewed in place, not read per element
+        Some(Value::Host(lease)) if engine_is_thaw_js() => {
+            host_buffer_view(lease).unwrap_or(std::ptr::null())
+        }
         _ => std::ptr::null(),
+    }
+}
+
+/// The native view record over a thaw-js `Uint8Array`/`Buffer` lease (host query 37: the store pinned until the
+/// record is reclaimed), None for any other host value.
+fn host_buffer_view(lease: &HostLease) -> Option<*const u8> {
+    let text = host_query(lease, 37).filter(|text| text != "null")?;
+    let parsed = JsonParser::new(text.as_bytes()).parse()?;
+    let node = parsed.as_object()?.get(b"xj".as_slice())?.as_object()?;
+    match external_bytes_value(node)? {
+        Value::Bytes(bytes) => Some(bytes.record),
+        _ => None,
     }
 }
 
@@ -13202,18 +13218,8 @@ fn json_array_or_buffer_data(value: &Value) -> Option<std::borrow::Cow<'_, [Valu
 pub extern "C" fn thaw_json_to_bytes_or_array(value: *mut Value) -> *mut u8 {
     if engine_is_thaw_js() {
         if let Some(Value::Host(lease)) = unsafe { value.as_ref() } {
-            let view = host_query(lease, 37)
-                .filter(|text| text != "null")
-                .and_then(|text| JsonParser::new(text.as_bytes()).parse())
-                .and_then(|parsed| {
-                    let node = parsed.as_object()?.get(b"xj".as_slice())?.as_object()?;
-                    match external_bytes_value(node)? {
-                        Value::Bytes(bytes) => Some(bytes.record as *mut u8),
-                        _ => None,
-                    }
-                });
-            if let Some(view) = view {
-                return view;
+            if let Some(view) = host_buffer_view(lease) {
+                return view as *mut u8;
             }
         }
     }
