@@ -1400,6 +1400,29 @@ impl<'a> FnLowerer<'a> {
                             );
                             return self.wrap_call_argument_bindings(result, &bindings);
                         }
+                        // An index-signature instance applies the state to its store too (store writes honour it).
+                        if self.index_store_dictionary(value.clone(), &value_type).is_some() {
+                            let name = format!("__thaw_integrity_object_{}", self.next_binding);
+                            self.next_binding += 1;
+                            self.scope.insert(name.clone(), value_type.clone());
+                            let (store, _) = self
+                                .index_store_dictionary(HirExpr::Var(name.clone()), &value_type)
+                                .expect("store of an index-signature instance");
+                            let stored = HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_object_set_state_and_return".to_string())),
+                                vec![store, HirExpr::Lit(HirLit::F64(operation))],
+                            );
+                            let result = HirExpr::EvalThen(
+                                Box::new(stored),
+                                Box::new(HirExpr::Call(
+                                    Box::new(HirExpr::Var("__thaw_object_set_state_and_return".to_string())),
+                                    vec![HirExpr::Var(name.clone()), HirExpr::Lit(HirLit::F64(operation))],
+                                )),
+                            );
+                            let mut bindings = bindings;
+                            bindings.push((name, value_type, value));
+                            return self.wrap_call_argument_bindings(result, &bindings);
+                        }
                         let result = HirExpr::Call(
                             Box::new(HirExpr::Var(
                                 "__thaw_object_set_state_and_return".to_string(),
@@ -1530,6 +1553,8 @@ impl<'a> FnLowerer<'a> {
                     "`Object.getOwnPropertyDescriptor` expects exactly two arguments".into(),
                             );
                         };
+                        let target = self.index_store_json_view(target.clone())?;
+                        let target = &target;
                         // A `Json`/`any` receiver may hold a live native-owner wrapper;
                         // route it through the same dynamic call so the wrapper's own
                         // descriptor traps (owner attribute side tables) answer.
@@ -5208,7 +5233,7 @@ impl<'a> FnLowerer<'a> {
                         let [value] = arguments.as_slice() else {
                             return Err(format!("`{label}` expects exactly one argument"));
                         };
-                        let mut value = value.clone();
+                        let mut value = self.index_store_json_view(value.clone())?;
                         let mut ty = self.infer_expr_type(&value)?;
                         if Self::array_subclass_own_fields(&ty).is_some() {
                             let name = format!("__thaw_subclass_object_{}", self.next_binding);
@@ -5465,7 +5490,7 @@ impl<'a> FnLowerer<'a> {
                         let [value] = arguments.as_slice() else {
                             return Err("`Object.values` expects exactly one argument".into());
                         };
-                        let mut value = value.clone();
+                        let mut value = self.index_store_json_view(value.clone())?;
                         let mut ty = self.infer_expr_type(&value)?;
                         if let HirType::Union(members) = &ty {
                 if members
@@ -5591,7 +5616,7 @@ impl<'a> FnLowerer<'a> {
                         let [value] = arguments.as_slice() else {
                             return Err("`Object.entries` expects exactly one argument".into());
                         };
-                        let mut value = value.clone();
+                        let mut value = self.index_store_json_view(value.clone())?;
                         let mut ty = self.infer_expr_type(&value)?;
                         if let HirType::Union(members) = &ty {
                 if members
@@ -5933,8 +5958,44 @@ impl<'a> FnLowerer<'a> {
                         return self.wrap_call_argument_bindings(result, &bindings);
                     }
                     if object.sym == *"Object" && property.sym == *"assign" {
-                        let (mut arguments, bindings) =
+                        let (mut arguments, mut bindings) =
                             self.lower_native_spread_values(&call.args, "Object.assign")?;
+                        // Sources of keys the class does not declare merge into an index-signature target's store.
+                        if let Some(first) = arguments.first().cloned() {
+                            let target_type = self.infer_expr_type(&first)?;
+                            if let HirType::Object(target_fields) = &target_type {
+                                let mut every_source_fits = has_index_store(&target_type);
+                                for source in arguments.iter().skip(1) {
+                                    every_source_fits &= match self.infer_expr_type(source)? {
+                                        HirType::Object(fields) => enumerable_field_order(&fields)
+                                            .into_iter()
+                                            .all(|index| !target_fields.iter().any(|(name, _)| name == &fields[index].0)),
+                                        HirType::Json | HirType::Dictionary(_) => true,
+                                        _ => false,
+                                    };
+                                }
+                                if every_source_fits {
+                                    let name = format!("__thaw_assign_target_{}", self.next_binding);
+                                    self.next_binding += 1;
+                                    self.scope.insert(name.clone(), target_type.clone());
+                                    let (store, _) = self
+                                        .index_store_dictionary(HirExpr::Var(name.clone()), &target_type)
+                                        .expect("store of an index-signature instance");
+                                    let mut steps = Vec::new();
+                                    for source in arguments.iter().skip(1).cloned() {
+                                        let source = self.index_store_json_view(source)?;
+                                        let source = self.coerce_to_declared(&HirType::Json, source)?;
+                                        steps.push(HirStmt::Expr(HirExpr::Call(
+                                            Box::new(HirExpr::Var("__thaw_json_object_assign".into())),
+                                            vec![store.clone(), source],
+                                        )));
+                                    }
+                                    steps.push(HirStmt::Return(Some(HirExpr::Var(name.clone()))));
+                                    bindings.push((name, target_type, first));
+                                    return self.wrap_call_argument_bindings(HirExpr::Block(steps), &bindings);
+                                }
+                            }
+                        }
                         // A class instance cannot grow new fields in its fixed layout: when a source carries a
                         // key the class does not declare, the instance is assigned through its live dynamic
                         // projection (same object identity, methods and `instanceof`), exactly like an `any`.
@@ -5962,6 +6023,9 @@ impl<'a> FnLowerer<'a> {
                                     }
                                 }
                             }
+                        }
+                        for source in arguments.iter_mut().skip(1) {
+                            *source = self.index_store_json_view(source.clone())?;
                         }
                         let Some((target, sources)) = arguments.split_first() else {
                             return Err("`Object.assign` expects at least one argument".into());
@@ -6249,7 +6313,7 @@ impl<'a> FnLowerer<'a> {
                         let [object_value, key_value] = arguments.as_slice() else {
                             return Err("`Object.hasOwn` expects exactly two arguments".into());
                         };
-                        let object_value = object_value.clone();
+                        let object_value = self.index_store_json_view(object_value.clone())?;
                         let object_type = self.infer_expr_type(&object_value)?;
                         if object_type == HirType::JsValue {
                             let key_value = if self.infer_expr_type(key_value)? == HirType::JsValue {

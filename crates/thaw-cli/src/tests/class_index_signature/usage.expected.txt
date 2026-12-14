@@ -1,0 +1,7 @@
+1 undefined true false [ 'a', 'b' ] 2
+{"count":2,"a":1,"b":2} Registry { count: 2, a: 1, b: 2 }
+{"label":"mid","extra":"leaf","x":"X","y":"Y","z":"zed"} [ 'label', 'extra', 'x', 'y', 'z' ] mid leaf X Leaf { label: 'mid', extra: 'leaf', x: 'X', y: 'Y', z: 'zed' }
+{"origin":{"v":3},"other":{"v":9}} 3 9 [ 'origin', 'other' ]
+6 [ [ 'a', 1 ], [ 'b', 2 ], [ 'c', 3 ] ]
+[ Strings { a: 'first' }, Strings { b: 'second' } ] [{"a":"first"},{"b":"second"}] { nested: Strings { a: 'first' } }
+{ a: 'first', extra: 1 } [ [ 'b', 'second' ] ]

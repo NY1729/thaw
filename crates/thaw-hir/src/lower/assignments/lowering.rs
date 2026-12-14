@@ -759,6 +759,33 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_assign(&mut self, assign: &swc_ecma_ast::AssignExpr) -> Result<HirExpr, String> {
+        if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {
+            if let Some(declared) = self.index_store_dynamic_member(member) {
+                // The value is evaluated once into a temporary; only declared fields it fits take part.
+                let mut assign = assign.clone();
+                let mut extra = Vec::new();
+                let mut names: Vec<String> = declared.iter().map(|(name, _)| name.clone()).collect();
+                if assign.op == AssignOp::Assign {
+                    let value = self.lower_expr(&assign.right)?;
+                    let value_type = self.infer_expr_type(&value)?;
+                    let temp = format!("__thaw_idx_val_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(temp.clone(), value_type.clone());
+                    names = declared
+                        .iter()
+                        .filter(|(_, ty)| *ty == value_type || matches!(ty, HirType::Json))
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    *assign.right = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(temp.clone().into(), member.span));
+                    extra.push((temp, value_type, value));
+                }
+                return self.index_store_dispatch(member, &names, extra, &|rebuilt| {
+                    let mut assign = assign.clone();
+                    assign.left = AssignTarget::Simple(SimpleAssignTarget::Member(rebuilt));
+                    Expr::Assign(assign)
+                });
+            }
+        }
         // `(x as K).accessor = v` on an `any` value: a dynamic write on the bound value.
         if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {
             if let Some((ident, binding)) = self.rebind_any_class_cast_receiver(&member.obj)? {

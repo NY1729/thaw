@@ -1013,7 +1013,7 @@ impl<'a> FnLowerer<'a> {
         key_value: HirExpr,
     ) -> Result<HirExpr, String> {
         let key_value = self.coerce_primitive_to_string(key_value)?;
-        let mut receiver = receiver;
+        let mut receiver = self.index_store_json_view(receiver)?;
         let mut receiver_type = self.infer_expr_type(&receiver)?;
         if let HirType::Union(members) = &receiver_type {
             if members.iter().all(|member| matches!(member, HirType::Array(_))) {

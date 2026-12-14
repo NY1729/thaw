@@ -13770,6 +13770,51 @@ pub unsafe extern "C" fn thaw_json_object_assign(
     target
 }
 
+/// Merges the entries of a class instance's index-signature store into its declared-field record `target`.
+/// `anchors` maps a declared field name to how many store entries had been inserted when that field was
+/// initialized (a derived class's fields are defined after its base constructor's store writes), so the
+/// store entries below that count come before the field, as in the engine. A null/empty `anchors` appends
+/// the whole store after the declared fields.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thaw_json_object_merge_store(
+    target: *mut Value,
+    store: *const Value,
+    anchors: *const Value,
+) {
+    let (Some(target), Some(store)) = (unsafe { target.as_ref() }, unsafe { store.as_ref() })
+    else {
+        return;
+    };
+    let entries = enumerable_entries(store);
+    if entries.is_empty() {
+        return;
+    }
+    let counts: std::collections::HashMap<Vec<u8>, usize> = match unsafe { anchors.as_ref() } {
+        Some(anchors) => enumerable_entries(anchors)
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value.as_f64()? as usize)))
+            .collect(),
+        None => std::collections::HashMap::new(),
+    };
+    let Some(mut fields) = target.as_object_mut() else {
+        return;
+    };
+    let declared: Vec<(Vec<u8>, Value)> = fields.drain(..).collect();
+    let mut taken = 0;
+    for (key, value) in declared {
+        if let Some(&count) = counts.get(&key) {
+            while taken < count.min(entries.len()) {
+                fields.insert(entries[taken].0.clone(), entries[taken].1.clone());
+                taken += 1;
+            }
+        }
+        fields.insert(key, value);
+    }
+    for (key, value) in &entries[taken..] {
+        fields.insert(key.clone(), value.clone());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

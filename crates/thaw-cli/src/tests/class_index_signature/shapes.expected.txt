@@ -1,0 +1,14 @@
+{"a":1,"x":2,"b":3,"c":4} [ 'a', 'x', 'b', 'c' ] Derived { a: 1, x: 2, b: 3, c: 4 }
+{"tag":"t","n":1,"s":"two"} 1 two t [ [ 'tag', 't' ], [ 'n', 1 ], [ 's', 'two' ] ]
+[ '1', 'b' ] [ 1, 2 ] Nums { '1': 1, b: 2 }
+{"items":[{"k":[1,2]}],"dyn":{"k":[1,2]}} [ Bag { k: [ 1, 2 ] } ] { wrapped: Bag { k: [ 1, 2 ] } }
+true [ 'x', 'y' ] [ 'y', 'x' ]
+false
+[ 'constructor', 'toString', 'hasOwnProperty' ] {"constructor":1,"toString":"ts","hasOwnProperty":3} 1 ts
+frozen write TypeError
+frozen add TypeError
+true 1 [ 'f' ]
+sealed add TypeError
+5 [ 's' ]
+{ value: 1, writable: true, enumerable: true, configurable: true }
+{"v":1} [ 'v' ] Plain { v: 1 }

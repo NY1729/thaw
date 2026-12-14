@@ -437,6 +437,7 @@ fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
     let normalized = hoist_class_expressions(&normalized);
     let normalized = normalize_static_computed_class_members(&normalized);
     let normalized = normalize_private_class_members(&normalized);
+    let normalized = declare_index_signature_stores(&normalized);
     let normalized = if crate::lower::implicit_any() {
         declare_assigned_class_fields(&normalized)
     } else {
