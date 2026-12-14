@@ -1,27 +1,8 @@
 use super::*;
 
-include!("tests/run_js.rs");
-
-include!("tests/resolution.rs");
-
-include!("tests/bundling.rs");
-
-include!("tests/node_core.rs");
-
-include!("tests/stream_web.rs");
-include!("tests/stream_lifecycle.rs");
-include!("tests/stream_pipeline.rs");
-include!("tests/stream_integrations.rs");
-
-include!("tests/platform.rs");
-
-include!("tests/filesystem.rs");
-
-include!("tests/network.rs");
-
-include!("tests/web_platform.rs");
-
-include!("tests/scan_build.rs");
+// Every `src/tests/*.rs` file is included into this module by the list build.rs generates (sorted, one
+// `include!` per file). Adding a test file means only adding the file: do not list it here.
+include!(concat!(env!("OUT_DIR"), "/test_includes.rs"));
 
 #[test]
 fn os_builtin_reports_real_host_shapes() {
@@ -1447,15 +1428,6 @@ fn resolved_declaration_origin_distinguishes_installed_file_and_builtin_text() {
     let _ = fs::remove_dir_all(registry);
 }
 
-include!("tests/network_contracts.rs");
-include!("tests/d_contracts.rs");
-include!("tests/k_contracts.rs");
-include!("tests/j_contracts.rs");
-include!("tests/l_contracts.rs");
-include!("tests/w2_contracts.rs");
-include!("tests/h2_contracts.rs");
-include!("tests/http_keepalive_http10.rs");
-
 #[test]
 fn bare_node_builtin_specifiers_gain_the_node_prefix() {
     for name in [
@@ -1487,8 +1459,6 @@ fn bare_node_builtin_specifiers_gain_the_node_prefix() {
         assert_eq!(bare_node_builtin_specifier(name), None, "{name}");
     }
 }
-
-include!("tests/audit2_node_api.rs");
 
 #[test]
 fn builtin_sources_parse_for_the_defined_method_names() {
@@ -1534,7 +1504,7 @@ fn builtin_bundle_sha256(specifier: &str) -> String {
 fn node_util_bundle_text_is_pinned() {
     assert_eq!(
         builtin_bundle_sha256("node:util"),
-        "14575fffec2a715ef15f6eb21e24861ab9d559cf69f06ada33736bb9ab36ecad",
+        "701f20ce2ad2bc16376720e78d7bbd4b36a890fa0471849e78a9b98b513b5b80",
         "node:util bundle sha256"
     );
 }

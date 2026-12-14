@@ -330,6 +330,11 @@ export class Worker {
     const data = options === undefined || options.workerData === undefined ? "" : __thawEncode(options.workerData, options.transferList);
     this.handle = thaw_worker_spawn_entry(entry, data);
     const worker: Worker = this;
+    if (this.handle === 0) {
+      // The OS refused the thread: like Node, report ERR_WORKER_INIT_FAILED on 'error' and then exit with code 1.
+      Promise.resolve().then((): void => worker.failInit());
+      return;
+    }
     thaw_worker_watch(this.handle, (): void => worker.pump(), 1);
   }
   ref(): void {
@@ -359,6 +364,16 @@ export class Worker {
       if (this.finished) finish();
       else this.terminators.push(finish);
     });
+  }
+  private failInit(): void {
+    const failure = new Error("Worker initialization failure: failed to start the worker thread");
+    (failure as any).code = "ERR_WORKER_INIT_FAILED";
+    if (this.errorListeners.length === 0) throw failure;
+    for (const listener of this.errorListeners) listener(failure);
+    this.finished = true;
+    this.exitCode = 1;
+    for (const listener of this.exitListeners) listener(1);
+    for (const done of this.terminators) done();
   }
   private pump(): void {
     let kind = thaw_worker_poll(this.handle);
