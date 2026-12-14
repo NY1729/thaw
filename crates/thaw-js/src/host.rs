@@ -2136,6 +2136,17 @@ pub(crate) fn store_is_pinned(store: &crate::typed::Bytes) -> bool {
     })
 }
 
+/// The pin ids under which the compiled program views `store`.
+pub(crate) fn pin_ids_of(store: &crate::typed::Bytes) -> Vec<u64> {
+    STORE_PINS.with(|pins| {
+        pins.borrow()
+            .iter()
+            .filter(|(_, pinned)| Rc::ptr_eq(pinned, store))
+            .map(|(id, _)| *id)
+            .collect()
+    })
+}
+
 /// The compiled program no longer views the store pinned as `id` (its record was reclaimed).
 #[no_mangle]
 pub extern "C" fn thaw_tjs_release_store(id: u64) {
@@ -3782,36 +3793,7 @@ impl WireOut {
                 },
                 _ => None,
             };
-            // A fixed plain store crosses by reference (`xj`): the program views the engine's bytes; the
-            // store stays pinned until the program's view record is reclaimed.
-            let external = match &v {
-                Value::Object(o) => match &*o.kind.borrow() {
-                    // A fixed typed array crosses back by reference with its element kind (`k` 16 + code, `l` in
-                    // elements); a `Uint8Array` keeps kind 0.
-                    Kind::Typed(t) if !t.track && !t.rz => {
-                        let len = t.view_len().unwrap_or(0);
-                        (len > 0 && crate::typed::bytes_is_plain_owned(&t.data))
-                            .then(|| ((t.data.clone(), t.off, len), t.ty.wire_kind().unwrap_or(0)))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            // An `ArrayBuffer` result is the whole store (`k` 1); a growable, shared, aliased or detached one stays a lease.
-            let external = external.or_else(|| match &v {
-                Value::Object(o) => match &*o.kind.borrow() {
-                    // (a fixed-length SharedArrayBuffer crosses too: its block never moves, the pin keeps it alive)
-                    Kind::ArrayBuffer(data)
-                        if crate::typed::bytes_is_plain_owned(data)
-                            || crate::typed::bytes_is_fixed_shared(data) =>
-                    {
-                        let len = crate::typed::bytes_raw(data).1;
-                        (len > 0).then(|| ((data.clone(), 0, len), 1))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            });
+            let external = external_bytes_of(&v);
             if let Some(((store, off, len), kind)) = external {
                 let (ptr, store_len) = crate::typed::bytes_raw(&store);
                 let pin = pin_store(&store);
@@ -7440,8 +7422,9 @@ fn callback_arg_token(
     item: &Value,
     jsvalue: bool,
     error: bool,
+    bytes: bool,
 ) -> Result<String, HostError> {
-    if error {
+    if error && !bytes {
         if let Value::Object(o) = item {
             if crate::builtins::is_error_instance(o) {
                 if let Some((_, framed, _)) = frame_error(it, item).map_err(|c| classify(it, c))? {
@@ -7452,11 +7435,58 @@ fn callback_arg_token(
             }
         }
     }
+    if bytes {
+        // A `Bytes` parameter: a fixed plain store crosses by reference (the callback aliases the emitter's
+        // memory, as in Node); anything else (resizable, shared, detached, not a byte view) falls through to
+        // the ordinary token, which the compiled side decodes as a copy.
+        if let Some(((store, off, len), kind)) = external_bytes_of(item) {
+            let (ptr, store_len) = crate::typed::bytes_raw(&store);
+            let pin = pin_store(&store);
+            out.nodes.push(format!(
+                "{{\"xj\":{{\"p\":{},\"sl\":{store_len},\"o\":{off},\"l\":{len},\"k\":{kind},\"pin\":{pin},\"u\":{}}}}}",
+                ptr as usize,
+                thaw_tjs_release_store as extern "C" fn(u64) as usize
+            ));
+            return Ok(format!("{{\"r\":{}}}", out.nodes.len() - 1));
+        }
+        return out.token(it, item);
+    }
     if jsvalue {
         let id = store_handle(out.owner, item.clone()) as u64;
         return Ok(out.lease(id));
     }
     out.token(it, item)
+}
+
+/// A byte store that can cross by reference (`xj`): `((store, byte offset, length), kind)`. A fixed plain typed
+/// array (kind `16 + code`, `l` in elements; a `Uint8Array` keeps 0) or an `ArrayBuffer`/fixed SharedArrayBuffer
+/// (kind 1, the whole store). Growable, shared, aliased, length-tracking or detached stores answer None: the
+/// compiled side cannot follow a resize, so they cross as a copy or a live lease.
+fn external_bytes_of(v: &Value) -> Option<((crate::typed::Bytes, usize, usize), u8)> {
+    let external = match v {
+        Value::Object(o) => match &*o.kind.borrow() {
+            Kind::Typed(t) if !t.track && !t.rz => {
+                let len = t.view_len().unwrap_or(0);
+                (len > 0 && crate::typed::bytes_is_plain_owned(&t.data))
+                    .then(|| ((t.data.clone(), t.off, len), t.ty.wire_kind().unwrap_or(0)))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    external.or_else(|| match v {
+        Value::Object(o) => match &*o.kind.borrow() {
+            Kind::ArrayBuffer(data)
+                if crate::typed::bytes_is_plain_owned(data)
+                    || crate::typed::bytes_is_fixed_shared(data) =>
+            {
+                let len = crate::typed::bytes_raw(data).1;
+                (len > 0).then(|| ((data.clone(), 0, len), 1))
+            }
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// A graph callback: `[this, ...args]` goes over as a graph wire (objects stay live behind handle
@@ -7517,7 +7547,16 @@ fn call_compiled_graph(
         let param = if method { Some(j) } else { j.checked_sub(1) }.filter(|p| *p < 32);
         let jsvalue = param.is_some_and(|p| (low >> p) & 1 == 1);
         let error = param.is_some_and(|p| (errors >> p) & 1 == 1);
-        match callback_arg_token(it, &mut out, item, jsvalue, error) {
+        // A position with both bits set is a `Bytes` parameter (no other type sets both).
+        let bytes = jsvalue && error;
+        match callback_arg_token(
+            it,
+            &mut out,
+            item,
+            jsvalue && !bytes,
+            error && !bytes,
+            bytes,
+        ) {
             Ok(part) => parts.push(part),
             Err(e) => {
                 for id in &out.leases {
