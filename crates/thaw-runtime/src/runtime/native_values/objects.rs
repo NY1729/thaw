@@ -106,6 +106,34 @@ impl ShadowMap {
         unsafe { (*page.add(Self::slot(address))).set(class as u8 + 1) };
     }
 
+    /// `insert` for an object that has no class yet, in one page lookup: `Some(true)` when the slot was free or already
+    /// holds `class`, `Some(false)` when it holds another class, `None` when this address or class needs the general
+    /// path (misaligned, a wide class, or a non-empty wide map that might hold the address).
+    fn set_if_free(&mut self, address: usize, class: u32) -> Option<bool> {
+        if address & 7 != 0 || class >= u32::from(u8::MAX) - 1 || !self.wide.is_empty() {
+            return None;
+        }
+        let page = match self.page(address) {
+            Some(page) => page,
+            None => {
+                let key = address >> SHADOW_PAGE_SHIFT;
+                let page: Box<[std::cell::Cell<u8>; SHADOW_SLOTS]> = Box::new([const { std::cell::Cell::new(0) }; SHADOW_SLOTS]);
+                let pointer = page.as_ptr();
+                self.pages.insert(key, page);
+                self.last.set((key + 1, pointer));
+                pointer
+            }
+        };
+        let cell = unsafe { &*page.add(Self::slot(address)) };
+        match cell.get() {
+            0 => {
+                cell.set(class as u8 + 1);
+                Some(true)
+            }
+            held => Some(u32::from(held) == class + 1),
+        }
+    }
+
     fn remove(&mut self, address: usize) -> Option<u32> {
         let previous = self.get(address)?;
         if address & 7 == 0 {
@@ -178,12 +206,15 @@ struct IdentityTable {
     full: PtrMap<ObjectClassMetadata>,
     compact: ShadowMap,
     classes: Vec<ObjectClassMetadata>,
+    /// Per class: answers of `has_identity` for the names asked so far (a class's ancestry never changes, and `classes`
+    /// only grows, so an answer cannot go stale). Keyed by the name's bytes, never its address.
+    memos: Vec<std::cell::RefCell<NameMemo>>,
     by_marker: PtrMap<u32>,
 }
 
 impl IdentityTable {
     const fn new() -> Self {
-        Self { full: ptr_map(), compact: ShadowMap::new(), classes: Vec::new(), by_marker: ptr_map() }
+        Self { full: ptr_map(), compact: ShadowMap::new(), classes: Vec::new(), memos: Vec::new(), by_marker: ptr_map() }
     }
 
     /// The shared class record of `parts` (registered once per distinct marker, by the caller's cache).
@@ -194,6 +225,7 @@ impl IdentityTable {
             return known;
         }
         let index = self.classes.len() as u32;
+        self.memos.push(std::cell::RefCell::new(NameMemo::default()));
         self.by_marker.insert(key, index);
         self.classes.push(ObjectClassMetadata {
             ancestry: Some(parts.ancestry.clone()),
@@ -201,6 +233,24 @@ impl IdentityTable {
             ..ObjectClassMetadata::default()
         });
         index
+    }
+
+    /// Whether `object`'s ancestry names `expected` (`thaw_object_has_class_identity`). A plain class instance answers
+    /// from its class's name memo; an object with its own record scans that record's ancestry.
+    fn has_identity(&self, object: usize, expected: &[u8]) -> bool {
+        if !self.full.is_empty() {
+            if let Some(metadata) = self.full.get(&object) {
+                return ancestry_names(metadata, expected);
+            }
+        }
+        let Some(class) = self.compact.get(object) else { return false };
+        let mut memo = self.memos[class as usize].borrow_mut();
+        if let Some(answer) = memo.get(expected) {
+            return answer;
+        }
+        let answer = ancestry_names(&self.classes[class as usize], expected);
+        memo.put(expected, answer);
+        answer
     }
 
     /// The metadata of `object`: its own record, or the shared record of its class. Read-only.
@@ -236,13 +286,18 @@ impl IdentityTable {
     /// `thaw_object_set_class_identity`: the plain case (a fresh object, or the same class again) stays compact.
     fn set_identity(&mut self, object: usize, class: u32, parts: &IdentityParts) {
         if self.full.is_empty() || !self.full.contains_key(&object) {
-            match self.compact.get(object) {
-                None => {
-                    self.compact.insert(object, class);
-                    return;
-                }
-                Some(existing) if existing == class => return,
-                Some(_) => {}
+            match self.compact.set_if_free(object, class) {
+                Some(true) => return,
+                // another class holds it: promoted below
+                Some(false) => {}
+                None => match self.compact.get(object) {
+                    None => {
+                        self.compact.insert(object, class);
+                        return;
+                    }
+                    Some(existing) if existing == class => return,
+                    Some(_) => {}
+                },
             }
         }
         let metadata = self.entry_mut(object);
@@ -277,6 +332,38 @@ impl IdentityTable {
     fn prune_reclaimed(&mut self) {
         self.full.retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer));
         self.compact.prune_reclaimed();
+    }
+}
+
+fn ancestry_names(metadata: &ObjectClassMetadata, expected: &[u8]) -> bool {
+    metadata
+        .ancestry
+        .as_deref()
+        .is_some_and(|identities| identities.as_bytes().split(|byte| *byte == 0x1f).any(|name| name == expected))
+}
+
+/// A handful of (name, answer) pairs, replaced round-robin.
+#[derive(Default)]
+struct NameMemo {
+    entries: Vec<(Box<[u8]>, bool)>,
+    next: usize,
+}
+
+const NAME_MEMO_MAX: usize = 8;
+
+impl NameMemo {
+    fn get(&self, name: &[u8]) -> Option<bool> {
+        self.entries.iter().find(|(known, _)| **known == *name).map(|(_, answer)| *answer)
+    }
+
+    fn put(&mut self, name: &[u8], answer: bool) {
+        let entry = (name.to_vec().into_boxed_slice(), answer);
+        if self.entries.len() < NAME_MEMO_MAX {
+            self.entries.push(entry);
+        } else {
+            self.entries[self.next] = entry;
+            self.next = (self.next + 1) % NAME_MEMO_MAX;
+        }
     }
 }
 
@@ -663,7 +750,18 @@ pub unsafe extern "C" fn thaw_object_set_class_identity(
 
 thread_local! {
     /// Direct-mapped by marker address: the parts and class of a class constructor's constant marker.
+    /// Whether `prune_object_states` is already in this thread's metadata reset hooks (the arena never removes one).
+    static PRUNE_HOOK_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static STATIC_MARKERS: RefCell<[Option<(usize, IdentityParts, u32)>; 32]> = const { RefCell::new([const { None }; 32]) };
+}
+
+/// Registers the identity table's reset hook once per thread (a plain flag load afterwards).
+#[inline]
+fn register_prune_hook() {
+    if !PRUNE_HOOK_REGISTERED.with(Cell::get) {
+        thaw_arena::register_metadata_reset_hook(prune_object_states);
+        PRUNE_HOOK_REGISTERED.with(|registered| registered.set(true));
+    }
 }
 
 #[no_mangle]
@@ -685,7 +783,7 @@ pub unsafe extern "C" fn thaw_object_set_class_identity_static(object: *const u8
             return false;
         };
         let _ = known;
-        thaw_arena::register_metadata_reset_hook(prune_object_states);
+        register_prune_hook();
         OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow_mut().set_identity(object as usize, *class, parts));
         true
     });
@@ -788,13 +886,7 @@ pub unsafe extern "C" fn thaw_object_has_class_identity(
     // Compared as bytes: a class name that is not UTF-8 cannot equal any (UTF-8) ancestry entry, and this runs on
     // every method call of a class instance, so skip the UTF-8 validation and the char-wise split.
     let expected = CStr::from_ptr(expected).to_bytes();
-    OBJECT_CLASS_IDENTITIES.with(|stored| {
-        stored
-            .borrow()
-            .get(&(object as usize))
-            .and_then(|metadata| metadata.ancestry.as_deref())
-            .is_some_and(|identities| identities.as_bytes().split(|byte| *byte == 0x1f).any(|name| name == expected))
-    })
+    OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow().has_identity(object as usize, expected))
 }
 
 /// `object.constructor.name` for a class instance: its most-derived class, without the
@@ -2124,6 +2216,11 @@ mod identity_table_oracle_tests {
                 let at = 0x1000 + 16 * probe;
                 same(table.get(&at), old.0.get(&at), &format!("object {probe} after step {step}"));
                 assert_eq!(table.contains_key(&at), old.0.contains_key(&at));
+                // `has_identity` (the class-name memo on the compact path) against the old string scan of the model
+                for name in [&b"A"[..], b"B", b"C", b"", b"AB", b"B\x1fA", b"Z", b"A", b"B", b"C"] {
+                    let expected = old.0.get(&at).is_some_and(|m| ancestry_names(m, name));
+                    assert_eq!(table.has_identity(at, name), expected, "has_identity({name:?}) of object {probe} after step {step}");
+                }
             }
         }
     }
@@ -2238,6 +2335,42 @@ mod shadow_map_tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// The static-marker path across resets with address reuse, on several threads: the once-per-thread hook flag still
+    /// leaves the identity table pruned by every reset, a reused address starts with no class, and a thread that
+    /// registered nothing earlier gets its own hook (flags and tables are per thread).
+    #[test]
+    fn static_class_identity_survives_resets_and_address_reuse_per_thread() {
+        static FIRST: &std::ffi::CStr = c"__thaw_class_identity_\u{1e}First";
+        static SECOND: &std::ffi::CStr = c"__thaw_class_identity_\u{1e}Second";
+        let threads: Vec<_> = (0..3)
+            .map(|thread| {
+                std::thread::spawn(move || {
+                    clear_object_states();
+                    for round in 0..6 {
+                        let (marker, name, other) =
+                            if (round + thread) % 2 == 0 { (FIRST, c"First", c"Second") } else { (SECOND, c"Second", c"First") };
+                        let objects: Vec<*const u8> = (0..40).map(|_| thaw_arena::thaw_arena_alloc(16, 8) as *const u8).collect();
+                        for &object in &objects {
+                            assert!(unsafe { thaw_object_set_class_identity_static(object, marker.as_ptr()) });
+                            assert!(unsafe { thaw_object_has_class_identity(object, name.as_ptr()) });
+                            assert!(!unsafe { thaw_object_has_class_identity(object, other.as_ptr()) });
+                        }
+                        thaw_arena::thaw_arena_reset();
+                        for &object in &objects {
+                            assert!(!unsafe { thaw_object_has_class_identity(object, name.as_ptr()) }, "thread {thread} round {round}");
+                        }
+                        // the address, handed out again, carries no class until one is set
+                        let again = thaw_arena::thaw_arena_alloc(16, 8) as *const u8;
+                        assert!(!unsafe { thaw_object_has_class_identity(again, name.as_ptr()) });
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
     }
 
     /// A long-lived object keeps its class across many resets while the churn around it is reclaimed, on the tracing
