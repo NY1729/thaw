@@ -3781,15 +3781,6 @@ impl WireOut {
         // A Buffer/Uint8Array result crosses as the branded `{"b":[bytes]}` node, which thaw-std rebuilds
         // as a Buffer-shaped wrapper (json.rs:4378). An ArrayBuffer stays a live lease (byteLength, Buffer.from).
         if self.plain {
-            let bytes = match &v {
-                Value::Object(o) => match &*o.kind.borrow() {
-                    Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8) => {
-                        Some(t.window().iter().map(u8::to_string).collect::<Vec<_>>())
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
             let external = external_bytes_of(&v);
             if let Some(((store, off, len), kind)) = external {
                 let (ptr, store_len) = crate::typed::bytes_raw(&store);
@@ -3801,6 +3792,16 @@ impl WireOut {
                 ));
                 return Ok(format!("{{\"r\":{}}}", self.nodes.len() - 1));
             }
+            // (built only here: an eligible store crossed by reference above, so a 16 MiB result never pays for it)
+            let bytes = match &v {
+                Value::Object(o) => match &*o.kind.borrow() {
+                    Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8) => {
+                        Some(t.window().iter().map(u8::to_string).collect::<Vec<_>>())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
             if let Some(items) = bytes {
                 self.nodes.push(format!("{{\"b\":[{}]}}", items.join(",")));
                 return Ok(format!("{{\"r\":{}}}", self.nodes.len() - 1));
