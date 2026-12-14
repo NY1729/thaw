@@ -46,6 +46,14 @@ fn jsvalue_param_mask(params: &[HirType]) -> u64 {
             .filter(|(index, param)| *index < 32 && **param == HirType::Str)
             .map(|(index, _)| 1u64 << (32 + index))
             .sum::<u64>()
+        // A `Bytes` position sets both its low and its high bit (no other type can: a position is never both a
+        // handle and a `Str`): the thaw-js wire then aliases the host buffer's store instead of leasing it.
+        | params
+            .iter()
+            .enumerate()
+            .filter(|(index, param)| *index < 32 && **param == HirType::Bytes)
+            .map(|(index, _)| (1u64 << index) | (1u64 << (32 + index)))
+            .sum::<u64>()
 }
 
 fn json_callback_result_wants_graph(result: &HirType) -> bool {
