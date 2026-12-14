@@ -33,7 +33,7 @@ const FUNCTIONS: &[(&str, f64, MemberFn)] = &[
     ("_linkedBinding", 1.0, linked_binding),
     ("_getActiveHandles", 0.0, empty_array),
     ("_getActiveRequests", 0.0, empty_array),
-    ("getActiveResourcesInfo", 0.0, empty_array),
+    ("getActiveResourcesInfo", 0.0, active_resources_info),
     ("cpuUsage", 1.0, cpu_usage),
     ("threadCpuUsage", 1.0, thread_cpu_usage),
     ("resourceUsage", 0.0, resource_usage),
@@ -419,6 +419,30 @@ fn noop(_: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
 fn tick_callback(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
     it.run_jobs()?;
     Ok(Value::Undefined)
+}
+
+/// `process.getActiveResourcesInfo()`: one `Timeout` per ref'd timer and one `Immediate` per ref'd immediate, in
+/// this realm and in the compiled runtime's native timer queue (`thaw_timer_active_resources`, when linked).
+/// ponytail: handles (sockets, servers) and requests are not listed; Node puts them before the timers.
+fn active_resources_info(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
+    let (mut timeouts, mut immediates) = it.active_timer_counts();
+    #[cfg(unix)]
+    {
+        let symbol = crate::host_symbol(c"thaw_timer_active_resources");
+        if !symbol.is_null() {
+            let (mut native_timeouts, mut native_immediates) = (0u32, 0u32);
+            // SAFETY: the symbol is the compiled runtime's `extern "C" fn(*mut u32, *mut u32)`.
+            unsafe {
+                let count: extern "C" fn(*mut u32, *mut u32) = std::mem::transmute(symbol);
+                count(&mut native_timeouts, &mut native_immediates);
+            }
+            timeouts += native_timeouts as usize;
+            immediates += native_immediates as usize;
+        }
+    }
+    let mut names = vec![Value::str("Timeout"); timeouts];
+    names.extend(vec![Value::str("Immediate"); immediates]);
+    Ok(it.array(names))
 }
 
 fn empty_array(it: &mut Interp, _: &Value, _: &[Value]) -> R<Value> {
