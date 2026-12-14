@@ -3617,6 +3617,10 @@ fn napi_non_finite_value(value: f64) -> Value {
 }
 
 fn array_index_key(key: &[u8]) -> Option<u32> {
+    // an index key starts with a digit: most keys are rejected without a UTF-8 check or a parse
+    if !key.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
     let text = std::str::from_utf8(key).ok()?;
     let index = text.parse::<u32>().ok()?;
     (index != u32::MAX && index.to_string() == text).then_some(index)
@@ -8412,6 +8416,31 @@ fn wtf8_decode_utf16(bytes: &[u8]) -> Vec<u16> {
 /// handles valid UTF-8.
 fn write_json_string(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
+    // Valid UTF-8 has no lone surrogate and its astral characters are already their own bytes, so only ", \\ and
+    // control characters change: copy the runs between them as they are.
+    if std::str::from_utf8(bytes).is_ok() {
+        let mut start = 0;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+                continue;
+            }
+            out.extend_from_slice(&bytes[start..index]);
+            start = index + 1;
+            match byte {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x0C => out.extend_from_slice(b"\\f"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                _ => out.extend_from_slice(format!("\\u{byte:04x}").as_bytes()),
+            }
+        }
+        out.extend_from_slice(&bytes[start..]);
+        out.push(b'"');
+        return;
+    }
     let units = wtf8_decode_utf16(bytes);
     let mut index = 0;
     while index < units.len() {
@@ -10822,11 +10851,23 @@ fn write_plain(value: &Value, out: &mut Vec<u8>) {
             out.push(b']');
         }
         Value::Object(fields) => {
+            let fields = shared_object_ref(fields);
+            // no array-index key: insertion order is the output order, so no ordered copy is built
+            if !fields.keys().any(|key| array_index_key(key).is_some()) {
+                out.push(b'{');
+                for (index, (key, item)) in fields.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    write_json_string(key, out);
+                    out.push(b':');
+                    write_plain(item, out);
+                }
+                out.push(b'}');
+                return;
+            }
             out.push(b'{');
-            for (index, (key, item)) in ordered_object_fields(shared_object_ref(fields))
-                .into_iter()
-                .enumerate()
-            {
+            for (index, (key, item)) in ordered_object_fields(fields).into_iter().enumerate() {
                 if index > 0 {
                     out.push(b',');
                 }
