@@ -1492,6 +1492,8 @@ pub unsafe extern "C" fn thaw_bytes_from_external(
         thaw_arena::register_metadata_reset_hook(reset_external_pins);
         thaw_arena::set_store_detach_hook(external_store_detached);
         EXTERNAL_PINS.with(|pins| pins.borrow_mut().push((js, block as usize)));
+        // the aliased engine store stays alive until this view is reclaimed: its bytes count toward the next arena reset
+        thaw_arena::note_external_bytes(store_len);
     }
     let (flags, view_len, view_offset) = match kind {
         0 => (BYTE_VIEW_BUFFER, len, offset),
