@@ -30,7 +30,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(
@@ -91,7 +91,7 @@ fs.readFile(new URL('sync/b', out), 'utf8', (err, data) => {
 "#).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).current_dir(&dir).output().unwrap();
+    let result = run_app(Command::new(&output).current_dir(&dir));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(
@@ -114,7 +114,7 @@ fn node_invalid_argument_types_throw_like_node() {
     std::fs::write(&entry, include_str!("input_validation/main.ts")).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).current_dir(&dir).output().unwrap();
+    let result = run_app(Command::new(&output).current_dir(&dir));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(String::from_utf8_lossy(&result.stdout), include_str!("input_validation/expected.txt"));
     let _ = std::fs::remove_dir_all(dir);
@@ -132,7 +132,7 @@ fn node_module_argument_types_throw_like_node() {
     std::fs::write(&entry, include_str!("input_validation_modules/main.ts")).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).current_dir(&dir).output().unwrap();
+    let result = run_app(Command::new(&output).current_dir(&dir));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(String::from_utf8_lossy(&result.stdout), include_str!("input_validation_modules/expected.txt"));
     let _ = std::fs::remove_dir_all(dir);
@@ -149,7 +149,7 @@ fn fsp_filehandle_async_arrows_match_node() {
     std::fs::write(&entry, include_str!("fsp_filehandle_async/main.ts")).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).current_dir(&dir).output().unwrap();
+    let result = run_app(Command::new(&output).current_dir(&dir));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(String::from_utf8_lossy(&result.stdout), include_str!("fsp_filehandle_async/expected.txt"));
     let _ = std::fs::remove_dir_all(dir);
@@ -170,7 +170,7 @@ fn unsettled_top_level_await_exits_13_like_node() {
     .unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert_eq!(result.status.code(), Some(13));
     assert_eq!(String::from_utf8_lossy(&result.stdout), "before\n");
     assert!(String::from_utf8_lossy(&result.stderr).contains("Detected unsettled top-level await"));
@@ -198,7 +198,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(
@@ -223,7 +223,7 @@ fn text_decoder_decodes_utf16le_and_latin1() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(
@@ -251,7 +251,7 @@ fn process_hrtime_bigint_ids_release_and_self_kill_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(
@@ -295,7 +295,7 @@ async function main(): Promise<void> {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(
         String::from_utf8_lossy(&result.stdout),
@@ -331,7 +331,7 @@ console.log(code(() => Buffer.from("ab").toString(dyn)));
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(
         String::from_utf8_lossy(&result.stdout),
@@ -378,7 +378,7 @@ console.log(code(() => fs.writeFileSync(dir + "/f.txt", "y", "bogus" as any)));
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(
         String::from_utf8_lossy(&result.stdout),
@@ -425,7 +425,7 @@ console.log("end");
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{:?} out={} err={}", result.status, String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
     assert_eq!(
         String::from_utf8_lossy(&result.stdout),
@@ -499,7 +499,7 @@ fn native_integer_typed_arrays_convert_and_bound_check_like_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "-2147483648 -1 1 0 undefined undefined 4\n4294967295 5 1661992960 3\n-56 127 127\n255 0 2 2 0\n-25536 25536 4464 65535\n278729287936\n0 undefined\n");
@@ -529,7 +529,7 @@ fn native_typed_array_views_share_an_array_buffer_like_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "4 16 0 4 8 4 8 8 8\n22136 4660 1000 0 undefined\n305402224 232 3\ntrue 16\n7 65535 4464\n");
@@ -580,7 +580,7 @@ fn native_typed_array_methods_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "-3 -3 6\n-3 7 7 -3\n3 100 100 2 6\n3 5 -3\n1 2 4464\n-3 100 1 0\n1 3 9 20 100\n100 1\n5 200 2\n100-20-9-3-1 1\n133 133\nRangeError offset is out of bounds\nRangeError start offset of Int32Array should be a multiple of 4\nRangeError Invalid typed array length: 3\nRangeError byte length of Int32Array should be a multiple of 4\nRangeError Start offset 12 is outside the bounds of the buffer\n");
@@ -608,7 +608,7 @@ fn native_typed_array_iteration_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "134464\n-56\n5\n-7\n10\n-14\n");
@@ -633,7 +633,7 @@ fn native_typed_array_from_and_of_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "4 1 -2 3 1\n4 255 0 2 4\n3 1,-2,3,1\n");
@@ -676,7 +676,7 @@ fn native_float_typed_arrays_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1.100000023841858 -Infinity 16777216 NaN undefined 4 16\n3.141592653589793 Infinity -2.5e-300 24\n-1,0,0,0.5,3,NaN -1 -Infinity\n1.5,2.25,Infinity 3,4.5,Infinity\n0 1072693248 2\n3 -0 8\nNaN\n0.10000000149011612 0.10000000149011612 1\n");
@@ -712,7 +712,7 @@ fn native_typed_array_views_track_a_resizable_buffer_like_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "2 1 3 8\n4 1 7 16 77\n1 0 1 4 0\n5 1 10 0\n6 5 11\n1\n");
@@ -746,7 +746,7 @@ fn native_bigint_typed_arrays_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "5n -9223372036854775808n -9223372036854775808n undefined 3 24\n18446744073709551615n 18446744073709551615n 16\n3n\n16n 30n\n1 1 2\n");
@@ -772,7 +772,7 @@ fn native_float16_typed_arrays_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 with --js-float16array running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1.5 65504 65504 Infinity 0 5.960464477539063e-8 0.0999755859375 -Infinity 8 16\n2048,2052,0.300048828125,NaN,-Infinity,0.00006103515625,0.00006097555160522461\n2 2 3.140625\n");
@@ -805,7 +805,7 @@ fn native_shared_array_buffer_and_atomics_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "16 4 4\n0 5 12\n12 10 2 11 8\n0 -4 100 100\n3 4294967297 3 1\n3 -123 -123\n1000\nRangeError Invalid atomic access index\nRangeError Invalid atomic access index\n0 4464\n");
@@ -843,7 +843,7 @@ fn native_shared_array_buffer_grow_slice_and_inspect_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "SharedArrayBuffer {\n  [Uint8Contents]: <05 00 00 00 00 00 00 00>,\n  [byteLength]: 8\n} Int32Array(2) [ 5, 0 ]\ntrue false\nfalse true ArrayBuffer { [Uint8Contents]: <00 00 00 00>, [byteLength]: 4 }\ntrue 8 2\n6\nRangeError\nRangeError\nfalse 4\nTypeError\n6\n8\n");
@@ -885,7 +885,7 @@ fn native_bigint_typed_array_methods_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "4 5,-3,9223372036854775807,0 1,2,3\n-3,0,5,9223372036854775807\n9223372036854775807n -3n\n12n\n3,6,9 3\n9223372036854775807,7,7,-3\n7,7 42,-3 42n\n1,10,20 31n\n0,18446744073709551615\n");
@@ -912,7 +912,7 @@ fn native_bigint_atomics_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "0n 5n 12n\n12n 10n 2n 11n 8n\n0n -4n 100n 100n\n9223372036854775807n 9223372036854775807n 9223372036854775807n -9223372036854775808n\n18446744073709551615n 18446744073709551615n 1n\nRangeError Invalid atomic access index\n");
@@ -950,7 +950,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "10 15 75 6\n164\n2.5 4.5\n5n\n");
@@ -976,7 +976,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "2499997500075 7 9\n");
@@ -1019,7 +1019,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "5999995 5999995\n1.5 1.5\n6n 3n\n9 9\n");
@@ -1052,7 +1052,7 @@ fn native_typed_arrays_print_and_spread_like_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected stdout produced by Node 22 running the same program (the console.error line goes to stderr).
     assert_eq!(String::from_utf8_lossy(&result.stdout), "Int32Array(5) [ -3, -2, 1, 6, 13 ]\ntyped Int32Array(5) [ -3, -2, 1, 6, 13 ] 5\nFloat32Array(3) [ 1.5, 0, -2 ] [ 1.5, 0, -2, 9 ]\nBigInt64Array(2) [ 0n, -7n ]\n[ -3, -2, 1, 6, 13 ] 13\n");
@@ -1078,7 +1078,7 @@ fn native_typed_arrays_stringify_like_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "{\"0\":5,\"1\":0,\"2\":-7}\n{\"0\":1.5,\"1\":null,\"2\":1e+21}\n{} 20\n");
@@ -1106,7 +1106,7 @@ fn thawjs_typed_arrays_keep_kind_across_the_boundary() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(String::from_utf8_lossy(&result.stdout), "3 1.5 0 -4 24\nFloat64Array(3) [ 1.5, 7, -4 ]\n4464 -1 2 4\n");
     let _ = std::fs::remove_dir_all(dir);
@@ -1142,7 +1142,7 @@ fn native_typed_array_statics_search_and_instanceof_like_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1 3 true false\n[ [ 0, 3 ], [ 1, 1 ], [ 2, 2 ], [ 3, 1 ] ] [ 0, 1, 2, 3 ] [ 3, 1, 2, 1 ]\n3,1,2,1 3,1,2,1 3-1-2-1\n[ 3, 1, 2, 1 ] [ 6, 2, 4, 2 ]\n[ '0', '1', '2', '3' ] [ [ '0', 3 ], [ '1', 1 ], [ '2', 2 ], [ '3', 1 ] ]\nInt32Array(3) [ 0, 1, 2 ]\nInt32Array(3) [ 1, 2, 3 ]\nFloat64Array(3) [ 2, 3, 4 ] Int32Array(3) [ 4, 5, 6 ]\nInt32Array(3) [ 0, 1, 4 ]\ntrue false 3 6\nInt16Array(3) [ 2, 4, 6 ] true\n");
@@ -1171,7 +1171,7 @@ fn structured_clone_copies_thawjs_typed_arrays_and_from_takes_iterables() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "3 99 3 true Float64Array(3) [ 99, 1, 2 ]\nBigInt64Array(2) [ 0n, -5n ] -5n\nFloat64Array(3) [ 1, 2, 3 ] Int8Array(3) [ 1, 2, 3 ]\nUint16Array(2) [ 8, 10 ]\n");
@@ -1210,7 +1210,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "false function\n1 number\n0\n");
@@ -1241,7 +1241,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "client response\nserver aborted\n");
@@ -1278,7 +1278,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "write cb\nwrite(enc) cb\nend cb\nclient 1\nend(cb) cb\n");
@@ -1306,7 +1306,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "server: aborted\nserver: error ECONNRESET aborted\n");
@@ -1337,7 +1337,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "4\n3\n2\nNaN -Infinity Infinity 1.5 NaN\n44 255 7 3 255 0\nNaN 3\n");
@@ -1371,7 +1371,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "8\n4\n8 112 23 4 9 true false 8\n7\n");
@@ -1399,7 +1399,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Same program under Node 22 prints the same line.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "ok\n");
@@ -1429,7 +1429,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "-1 1 0 -1 0\n0 -1 1 -1 -1\n-1 1 -1 0\nERR_OUT_OF_RANGE The value of \"targetStart\" is out of range. It must be >= 0 && <= 9007199254740991. Received -1\nERR_OUT_OF_RANGE The value of \"targetEnd\" is out of range. It must be >= 0 && <= 3. Received 4\nERR_OUT_OF_RANGE The value of \"sourceEnd\" is out of range. It must be >= 0 && <= 4. Received 9\nERR_OUT_OF_RANGE The value of \"targetStart\" is out of range. It must be an integer. Received 1.5\n");
@@ -1451,7 +1451,7 @@ fn legacy_buffer_number_and_static_compare_errors_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program (its DEP0005 warning goes to stderr).
     assert_eq!(String::from_utf8_lossy(&result.stdout), "ERR_INVALID_ARG_TYPE TypeError The \"string\" argument must be of type string. Received type number (42)\nERR_INVALID_ARG_TYPE The \"buf2\" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')\nERR_INVALID_ARG_TYPE The \"buf1\" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')\n-1 -1\n");
@@ -1493,7 +1493,7 @@ if (isMainThread) {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "port is null true\nmain got 106 from worker\nworker exit 0\n");
@@ -1538,7 +1538,7 @@ if (isMainThread) {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "name,age false d\ntrue false\nthrew\ntrue d\nthrew\n3\nworker exit 0\n");
@@ -1569,7 +1569,7 @@ if (isMainThread) {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "error event worker failed\nexit event 1\n");
@@ -1603,7 +1603,7 @@ if (isMainThread) {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "worker says ready\nexit event 1\nterminated 1\n");
@@ -1646,7 +1646,7 @@ if (isMainThread) {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "true 86400000 true one true 3\n1234567890123n bigint 2 ab+ gi\ntrue true true\n");
@@ -1684,7 +1684,7 @@ if (isMainThread) {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "true 4 3 4\nsender unchanged 42 99\n");
@@ -1712,7 +1712,7 @@ if (isMainThread) {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "worker says before exit\nexit event 3\n");
@@ -1739,7 +1739,7 @@ if (isMainThread) {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "main done\n");
@@ -1770,11 +1770,65 @@ if (isMainThread) {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "error event ERR_WORKER_OUT_OF_MEMORY Worker terminated due to reaching memory limit: JS heap out of memory\nexit event 1\n");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Runs a compiled test app to completion like `Command::output`, but a hang fails the test with evidence instead of
+/// stalling the job: after `APP_TIMEOUT` it prints the wchan/kernel stack of every thread (and gdb backtraces when gdb
+/// exists), kills only that child by pid, and panics with that text plus whatever the app had printed.
+fn run_app(command: &mut Command) -> std::process::Output {
+    run_app_within(command, std::time::Duration::from_secs(300))
+}
+
+fn run_app_within(command: &mut Command, timeout: std::time::Duration) -> std::process::Output {
+    use std::io::Read;
+    let mut child = command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    }
+    let out = drain(child.stdout.take().unwrap());
+    let err = drain(child.stderr.take().unwrap());
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let pid = child.id();
+            let mut report = format!("compiled app (pid {pid}) still running after {timeout:?}\n");
+            if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+                for task in tasks.flatten() {
+                    let path = task.path();
+                    let read = |name: &str| std::fs::read_to_string(path.join(name)).map(|text| text.trim_end().to_string()).unwrap_or_else(|error| format!("<{error}>"));
+                    report += &format!("task {} comm={} wchan={}\nstack:\n{}\n", task.file_name().to_string_lossy(), read("comm"), read("wchan"), read("stack"));
+                }
+            }
+            if let Ok(gdb) = Command::new("gdb").args(["-p", &pid.to_string(), "-batch", "-ex", "thread apply all bt"]).stdin(std::process::Stdio::null()).output() {
+                report += &format!("gdb:\n{}{}\n", String::from_utf8_lossy(&gdb.stdout), String::from_utf8_lossy(&gdb.stderr));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let stdout = out.join().unwrap_or_default();
+            let stderr = err.join().unwrap_or_default();
+            panic!("{report}stdout so far:\n{}\nstderr so far:\n{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() }
+}
+
+#[test]
+#[should_panic(expected = "still running after")]
+fn a_hung_test_app_fails_with_its_thread_diagnostics() {
+    run_app_within(Command::new("sleep").arg("30"), std::time::Duration::from_millis(300));
 }
 
 /// Builds the `files` of a program (the first is the entry) and returns what the compiled binary prints; the expected
@@ -1787,7 +1841,7 @@ fn native_worker_program_output(name: &str, files: &[(&str, &str)]) -> String {
     }
     let output = dir.join("app");
     build(&dir.join(files[0].0), &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).current_dir(&dir).output().unwrap();
+    let result = run_app(Command::new(&output).current_dir(&dir));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let _ = std::fs::remove_dir_all(dir);
     String::from_utf8_lossy(&result.stdout).into_owned()
@@ -2065,7 +2119,7 @@ fn buffer_default_offsets_and_computed_method_on_a_call_receiver_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "-92 253 1 23\nreadDoubleBE ERR_BUFFER_OUT_OF_BOUNDS RangeError Attempt to access memory outside buffer bounds\nreadUInt16LE ERR_BUFFER_OUT_OF_BOUNDS RangeError Attempt to access memory outside buffer bounds\n");
@@ -2095,7 +2149,7 @@ console.log(arr.join(","), sum, k, b, key);
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1,2,3,4,5,x,y 6 3 5 y\n");
@@ -2126,7 +2180,7 @@ t("fill", () => { fb.fill(0); });
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "true true true\nfrom TypeError\nwrite TypeError\ntoString TypeError\ncompare TypeError\nplus TypeError\nequals TypeError\nreadFloatLE TypeError\nfill TypeError\n");
@@ -2160,7 +2214,7 @@ fn set_prototype_of_inside_a_function_and_buffer_concat_of_fakes_match_node() {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "ERR_INVALID_ARG_TYPE TypeError The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of AB\nconcat TypeError\ncompare ERR_INVALID_ARG_TYPE The \"target\" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')\ntrue true\n");
@@ -2178,7 +2232,7 @@ console.log(buffer.constants.MAX_LENGTH === buffer.kMaxLength, buffer.kStringMax
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "true true 536870888\n");
@@ -2206,7 +2260,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "server error ECONNRESET aborted\n");
@@ -2244,7 +2298,7 @@ function main(): void {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new(&output).output().unwrap();
+    let result = run_app(&mut Command::new(&output));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(String::from_utf8_lossy(&result.stdout), "true\n200\n");
