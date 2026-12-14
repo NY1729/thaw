@@ -2590,3 +2590,5 @@ function main(): void {
     );
     let _ = std::fs::remove_dir_all(directory);
 }
+
+include!("tests/util_error_codes.rs");
