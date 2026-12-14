@@ -5944,6 +5944,40 @@ impl<'a> FnLowerer<'a> {
             );
             member(3.0, &name, thunk);
         }
+        // Own static accessors: kinds 4 (getter) / 5 (setter), plain callbacks installed on `C'` itself.
+        for (kind, prefix) in [(4.0, class_getter_symbol(class_name, "", true)), (5.0, class_setter_symbol(class_name, "", true))] {
+            let mut accessors = self.signatures.keys()
+                .filter_map(|symbol| {
+                    let name = symbol.strip_prefix(&prefix)?;
+                    (!name.is_empty() && !name.contains("__thaw") && !name.contains('\u{1e}'))
+                        .then(|| (name.to_string(), symbol.clone()))
+                })
+                .collect::<Vec<_>>();
+            accessors.sort();
+            for (name, accessor) in accessors {
+                let signature = self.signatures[&accessor].clone();
+                let mut params = Vec::new();
+                let mut args = Vec::new();
+                for (index, ty) in signature.params.iter().enumerate() {
+                    let arg = format!("__thaw_aot_static_arg_{}_{}", self.next_binding, index);
+                    self.scope.insert(arg.clone(), ty.clone());
+                    args.push(HirExpr::Var(arg.clone()));
+                    params.push(HirParam { name: arg, ty: ty.clone() });
+                }
+                self.next_binding += 1;
+                let call = HirExpr::Call(Box::new(HirExpr::Var(accessor)), args);
+                let (body, result) = match &signature.ret {
+                    HirType::Void | HirType::F64 | HirType::Str | HirType::Bool | HirType::Json
+                    | HirType::JsValue => (call, signature.ret.clone()),
+                    _ => (self.coerce_to_declared_aliasing(&HirType::Json, call)?, HirType::Json),
+                };
+                let thunk = HirExpr::Call(
+                    Box::new(HirExpr::Var("registerNativeCallbackGraph".into())),
+                    vec![HirExpr::Lambda(Vec::new(), params, result, Box::new(body))],
+                );
+                member(kind, &name, thunk);
+            }
+        }
         Ok(HirFunction {
             name: symbol,
             params: Vec::new(),

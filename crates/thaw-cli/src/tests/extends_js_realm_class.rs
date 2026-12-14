@@ -132,7 +132,6 @@ m.end('z');
 }
 
 #[test]
-#[ignore = "AOT class values (`Mine.prototype`) have no prototype chain: `Mine.prototype.isPrototypeOf(x)` and `Object.getPrototypeOf(Mine)` are unsupported natively (follow-up: class-value prototype objects)"]
 fn extends_transform_instanceof_matrix_matches_node() {
     extends_js_realm_check("instanceof", r##"import { Transform, Readable } from 'node:stream';
 import { EventEmitter } from 'node:events';
@@ -151,7 +150,6 @@ console.log(new Transform() instanceof Mine, Mine.name, Sub.name);
 }
 
 #[test]
-#[ignore = "`(T as any)` makes T's static results dynamic (Json copy), so `T.make() instanceof T` is false; follow-up: keep AOT instance identity through dynamic storage"]
 fn extends_transform_inherits_statics_like_node() {
     extends_js_realm_check("statics", r##"import { Readable, Transform } from 'node:stream';
 class T extends Transform {
@@ -298,4 +296,19 @@ try {
   console.log(e.name, e.message);
 }
 "##, "ReferenceError Cannot read field `tag` before super() returned: only `any` or optional fields can be read from an override called by the base constructor\n");
+}
+
+#[test]
+fn extends_transform_static_accessors_reach_js_like_node() {
+    extends_js_realm_check("static_accessors", r##"import { Transform } from 'node:stream';
+class T extends Transform {
+  static _n: number = 5;
+  static get n(): number { return T._n; }
+  static set n(v: number) { T._n = v; }
+}
+const a: any = T;
+console.log(a.n);
+a.n = 9;
+console.log(a.n, T.n);
+"##, "5\n9 9\n");
 }

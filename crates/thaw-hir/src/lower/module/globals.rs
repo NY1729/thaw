@@ -277,7 +277,14 @@ fn lower_top_level_initializers(
                     // invalid `JsValue` handle) the moment anything reads
                     // it.
                     let ctor_bridge = class_constructor_bridgeable(&mut lowerer, declaration, value_referenced_classes, &static_field_classes);
-                    let token_value = match class_value_js_script(declaration, value_referenced_classes, ctor_bridge) {
+                    // A class with a JS-realm base is its registered `C'` (no generated JS twin class).
+                    let js_base_class = interfaces.get(class_name).is_some_and(has_js_base);
+                    let script = if js_base_class {
+                        None
+                    } else {
+                        class_value_js_script(declaration, value_referenced_classes, ctor_bridge)
+                    };
+                    let token_value = match script {
                         Some((global, script)) => {
                             // `new k()` through the class value builds a
                             // real native instance via this bridge.
@@ -325,6 +332,10 @@ fn lower_top_level_initializers(
                                 vec![HirExpr::Lit(HirLit::Str(global))],
                             )
                         }
+                        None if js_base_class => HirExpr::Call(
+                            Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CLASS_HANDLE.into())),
+                            vec![HirExpr::Lit(HirLit::Str(class_name.to_string()))],
+                        ),
                         None => class_decorator_token_init(&mut lowerer)?,
                     };
                     steps.push(HirInitStep::StoreGlobal(token_symbol.clone(), token_value));

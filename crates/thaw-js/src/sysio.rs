@@ -647,7 +647,21 @@ const DYNAMIC_HELPERS: &str = r#"
   put('__thaw_strict_equal_bigint_dynamic', function (digits, v) { return typeof v === 'bigint' && v === BigInt(digits); });
   put('__thaw_native_loose_equal', function (l, r, lk, rk) { return (lk === 1 ? BigInt(l) : l) == (rk === 1 ? BigInt(r) : r); });
   put('__thaw_instanceof_dynamic_value', function (v, target) { return typeof target === 'function' ? v instanceof target : false; });
-  put('__thaw_instanceof_dynamic_value_by_name', function (name, v) { var c = globalThis[name]; return typeof c === 'function' && v instanceof c; });
+  put('__thaw_instanceof_dynamic_value_by_name', function (name, v) {
+    var c = globalThis[name];
+    if (typeof c === 'function' && v instanceof c) return true;
+    // an imported class is no (or another) global: match by the constructor name along the prototype chain    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return false;
+    for (var p = Object.getPrototypeOf(v); p; p = Object.getPrototypeOf(p)) {
+      var k = Object.getOwnPropertyDescriptor(p, 'constructor');
+      if (k && typeof k.value === 'function') {
+        if (k.value.name === name) return true;
+        // ponytail: the stdlib `Stream` is not yet chained to EventEmitter.prototype (linking it makes every
+        // bundle pull in node:events); a Stream is an EventEmitter in Node.
+        if (name === 'EventEmitter' && k.value.name === 'Stream') return true;
+      }
+    }
+    return false;
+  });
 })();
 "#;
 

@@ -860,6 +860,16 @@ impl<'a> FnLowerer<'a> {
                     return self.coerce_to_declared(&declared_ty, json);
                 }
                 if !self.scope.contains_key(&name) {
+                    // An imported JS-realm class used as a value is the live class (`=== Transform`,
+                    // `Object.getPrototypeOf(C) === Transform`, `Transform.prototype`), not a callback wrapper.
+                    if self.signatures.contains_key(&name) {
+                        if let Some(key) = imported_class_key(&name) {
+                            return Ok(HirExpr::Call(
+                                Box::new(HirExpr::Var("getDynamicValue".into())),
+                                vec![HirExpr::Lit(HirLit::Str(key))],
+                            ));
+                        }
+                    }
                     if let Some(signature) = self.signatures.get(&name) {
                         if !signature.generic_type_params.is_empty() {
                             return Err(format!(
@@ -1009,7 +1019,8 @@ impl<'a> FnLowerer<'a> {
                             }),
                             _ => None,
                         };
-                        if let Some(token) = token {
+                        // (a class with a JS base is `C'` even when it has a token: see just below)
+                        if let Some(token) = token.filter(|_| !has_js_base(&result)) {
                             return Ok(HirExpr::Var(token));
                         }
                         // A class extending a JS-realm class is the JS-visible `C'` (its `__proto__` is the base).
@@ -2858,7 +2869,7 @@ impl<'a> FnLowerer<'a> {
                     }
                     // An AOT instance with a JS-realm base: the identity chain ends in `<pkg>::<Class>`.
                     if has_js_base(&value_type) && !class_names.iter().any(|name| {
-                        self.signatures.contains_key(&class_constructor_symbol(name))
+                        self.signatures.get(&class_constructor_symbol(name)).is_some_and(|signature| !signature.is_extern)
                     }) {
                         if let HirType::Object(fields) = &value_type {
                             let answer = fields.first()
@@ -2866,6 +2877,11 @@ impl<'a> FnLowerer<'a> {
                                 .is_some_and(|chain| chain.split('\u{1f}').any(|entry| {
                                     entry.rsplit_once("::").is_some_and(|(_, simple)| simple == class.sym.as_ref())
                                 }));
+                            if !answer {
+                                // an ancestor of the base (`Readable` for a `Transform` subclass): the realm knows the chain
+                                let value = self.coerce_to_declared(&HirType::JsValue, value)?;
+                                return self.dynamic_value_check_by_name(class.sym.as_ref(), value);
+                            }
                             let name = format!("__thaw_instanceof_object_{}", self.next_binding);
                             self.next_binding += 1;
                             self.scope.insert(name.clone(), value_type.clone());
