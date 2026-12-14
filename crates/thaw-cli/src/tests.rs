@@ -137,6 +137,7 @@ include!("tests/thaw_js_stream_web.rs");
 include!("tests/native_timers_mixed.rs");
 include!("tests/xrealm_batch2.rs");
 include!("tests/stream_read_size.rs");
+include!("tests/symbol_in_any.rs");
 include!("tests/symbol_map_keys.rs");
 include!("tests/buffer_offset_fixes.rs");
 include!("tests/js_value_unary_minus.rs");

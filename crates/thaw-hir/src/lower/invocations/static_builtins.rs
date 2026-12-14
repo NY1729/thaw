@@ -1255,6 +1255,36 @@ impl<'a> FnLowerer<'a> {
                         } else {
                             value.clone()
                         };
+                        // `Symbol.keyFor(anyValue)`: the wire text an `any` holds for a Symbol, or a TypeError.
+                        let mut bindings = bindings;
+                        let value = if property.sym == *"keyFor" && self.infer_expr_type(&value)? == HirType::Json {
+                            let name = format!("__thaw_key_for_symbol_{}", self.next_binding);
+                            self.next_binding += 1;
+                            self.scope.insert(name.clone(), HirType::Symbol);
+                            let symbol = self.json_symbol_branch(
+                                value,
+                                HirType::Symbol,
+                                |_, symbol| Ok(symbol),
+                                |_, bound| {
+                                    Ok(HirExpr::EvalThen(
+                                        Box::new(bound),
+                                        Box::new(HirExpr::ThrowValue(
+                                            Box::new(HirExpr::Lit(HirLit::Str(
+                                                "\u{1}TypeError\u{1}value is not a symbol".into(),
+                                            ))),
+                                            Box::new(HirExpr::Call(
+                                                Box::new(HirExpr::Var("__thaw_symbol_from_text".into())),
+                                                vec![HirExpr::Lit(HirLit::Str(String::new()))],
+                                            )),
+                                        )),
+                                    ))
+                                },
+                            )?;
+                            bindings.push((name.clone(), HirType::Symbol, symbol));
+                            HirExpr::Var(name)
+                        } else {
+                            value
+                        };
                         let intrinsic = if property.sym == *"for" {
                             "__thaw_symbol_for"
                         } else {
