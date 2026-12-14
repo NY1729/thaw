@@ -278,6 +278,55 @@ console.log(t.mine);
 "##, "1 1 true true\nwhy 5 true\n9\n");
 }
 
+// Node (recorded): a field written by an override that the base constructor calls is overwritten by the field
+// initializers once `super()` returned (and a field without an initializer is defined as `undefined`), so the
+// written values never survive the construction, for typed, `any` and optional fields alike.
+#[test]
+fn extends_transform_field_written_before_super_is_redefined_like_node() {
+    extends_js_realm_check("pre_super_write", r##"import { Transform } from 'node:stream';
+class Mine extends Transform {
+  tag: string = 'init';
+  loose: any = 'init';
+  plain: string;
+  num: number = 1;
+  opt?: string = 'init';
+  get _construct(): any {
+    this.tag = 'written-in-base';
+    this.loose = 'written-in-base';
+    this.plain = 'written-in-base';
+    this.num = 7;
+    this.opt = 'written-in-base';
+    return undefined;
+  }
+}
+const m = new Mine();
+console.log(m.tag, m.loose, m.plain, m.num, m.opt);
+"##, "init init undefined 1 init\n");
+}
+
+// Known gap: Node reads back what the override just wrote (`["w","w2"]`); an `any` field reads `undefined`
+// for the whole pre-`super()` window (the read guard), so the written value is invisible to the override itself.
+#[test]
+#[ignore = "gap: a pre-super write to an `any` field is not readable back inside the same override"]
+fn extends_transform_any_field_written_before_super_reads_back_like_node() {
+    extends_js_realm_check("pre_super_write_read", r##"import { Transform } from 'node:stream';
+const seen: any[] = [];
+class Mine extends Transform {
+  loose: any;
+  num: number = 1;
+  get _construct(): any {
+    this.loose = 'w';
+    seen.push(this.loose);
+    this.loose = this.loose + '2';
+    seen.push(this.loose);
+    return undefined;
+  }
+}
+const m = new Mine();
+console.log(JSON.stringify(seen), m.loose, m.num);
+"##, "[\"w\",\"w2\"] undefined 1\n");
+}
+
 // Decided divergence (KNOWN_NODE_DIVERGENCES.md): Node reads `undefined` for every field in an override
 // called by the base constructor; a typed AOT field is a clear runtime error instead.
 #[test]
