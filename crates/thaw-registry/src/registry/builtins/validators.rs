@@ -29,6 +29,7 @@ macro_rules! validators_js {
 function __thawCode(error, code) {
   error.code = code;
   Object.defineProperty(error, '\u0000node', { value: '1' });
+  return code;
 }
 function __thawArgType(name, expected, value) {
   var error = new TypeError('The "' + name + '" ' + (name.indexOf('.') < 0 ? 'argument' : 'property') + ' must be ' + expected + '. Received ' + __thawReceived(value));
