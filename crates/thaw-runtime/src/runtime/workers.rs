@@ -79,6 +79,17 @@ impl Mailbox {
         unsafe { libc::write(self.wake_write, one.as_ptr().cast(), 8) };
     }
 
+    /// The oldest queued event. The wake fd is cleared only when this took the last one (under the queue lock), so
+    /// events left behind keep the fd readable and the owner's loop wakes again.
+    fn take_one(&self) -> Option<WorkerEvent> {
+        let mut queue = self.queue.lock().expect("mailbox lock");
+        let event = queue.pop_front();
+        if queue.is_empty() {
+            clear_wake(self.wake);
+        }
+        event
+    }
+
     /// Every queued event, after clearing the wake fd.
     fn drain(&self) -> Vec<WorkerEvent> {
         clear_wake(self.wake);
@@ -757,24 +768,12 @@ pub extern "C" fn thaw_worker_poll(handle: f64) -> f64 {
         return f64::from(kind);
     }
     let event = if handle == 0 {
-        WORKER_SELF.with(|state| {
-            let mut state = state.borrow_mut();
-            let worker = state.as_mut()?;
-            let mut events = worker.inbox.drain().into_iter();
-            let first = events.next();
-            // Keep the rest queued for the next poll (a worker inbox has no pending list of its own).
-            for rest in events {
-                worker.inbox.queue.lock().expect("mailbox lock").push_back(rest);
-            }
-            first
-        })
+        WORKER_SELF.with(|state| state.borrow().as_ref()?.inbox.take_one())
     } else {
         WORKER_HANDLES.with(|handles| {
             let mut handles = handles.borrow_mut();
             let worker = handles.get_mut(&handle)?;
-            let drained = worker.inbox.drain();
-            worker.pending.extend(drained);
-            worker.pending.pop_front()
+            worker.pending.pop_front().or_else(|| worker.inbox.take_one())
         })
     };
     let Some(event) = event else {
@@ -817,3 +816,59 @@ pub extern "C" fn thaw_worker_event_code() -> f64 {
 /// Marker the shim declares when the program interrupts worker code (compiled code polls the stop byte); never called.
 #[no_mangle]
 pub extern "C" fn thaw_worker_stop_polls() {}
+
+#[cfg(test)]
+mod mailbox_tests {
+    use super::*;
+
+    fn readable(fd: libc::c_int) -> bool {
+        let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: polls one valid fd without blocking.
+        unsafe { libc::poll(&mut poll, 1, 0) > 0 }
+    }
+
+    fn message(text: &str) -> WorkerEvent {
+        WorkerEvent::Message(text.to_string())
+    }
+
+    fn text(event: Option<WorkerEvent>) -> Option<String> {
+        match event {
+            Some(WorkerEvent::Message(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn take_one_keeps_the_wake_fd_readable_until_the_queue_is_empty() {
+        let mailbox = Mailbox::new().expect("mailbox");
+        assert!(!readable(mailbox.wake));
+        for name in ["a", "b", "c"] {
+            mailbox.push(message(name));
+        }
+        assert!(readable(mailbox.wake));
+        assert_eq!(text(mailbox.take_one()).as_deref(), Some("a"));
+        assert!(readable(mailbox.wake), "events remain, so the owner must be woken again");
+        assert_eq!(text(mailbox.take_one()).as_deref(), Some("b"));
+        // A push between polls queues behind the leftover (order is preserved) and keeps the fd readable.
+        mailbox.push(message("d"));
+        assert_eq!(text(mailbox.take_one()).as_deref(), Some("c"));
+        assert!(readable(mailbox.wake));
+        assert_eq!(text(mailbox.take_one()).as_deref(), Some("d"));
+        assert!(!readable(mailbox.wake), "the last event clears the fd");
+        assert!(mailbox.take_one().is_none());
+        assert!(!readable(mailbox.wake));
+        mailbox.push(message("e"));
+        assert!(readable(mailbox.wake));
+        assert_eq!(text(mailbox.take_one()).as_deref(), Some("e"));
+    }
+
+    #[test]
+    fn drain_takes_everything_in_order_and_clears_the_fd() {
+        let mailbox = Mailbox::new().expect("mailbox");
+        mailbox.push(message("x"));
+        mailbox.push(message("y"));
+        let drained: Vec<_> = mailbox.drain().into_iter().map(|event| text(Some(event))).collect();
+        assert_eq!(drained, vec![Some("x".to_string()), Some("y".to_string())]);
+        assert!(!readable(mailbox.wake));
+    }
+}
