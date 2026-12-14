@@ -45,14 +45,14 @@ function main(): void {
   const frozen = new Bag();
   frozen["f"] = 1;
   Object.freeze(frozen);
-  try { frozen["f"] = 2; } catch (e) { console.log("frozen write", (e as Error).name); }
-  try { frozen["g"] = 2; } catch (e) { console.log("frozen add", (e as Error).name); }
+  try { frozen["f"] = 2; } catch (e) { console.log("frozen write", (e as Error).name, (e as Error).message); }
+  try { frozen["g"] = 2; } catch (e) { console.log("frozen add", (e as Error).name, (e as Error).message); }
   console.log(Object.isFrozen(frozen), frozen["f"], Object.keys(frozen));
   const sealed = new Bag();
   sealed["s"] = 1;
   Object.seal(sealed);
   sealed["s"] = 5;
-  try { sealed["t"] = 2; } catch (e) { console.log("sealed add", (e as Error).name); }
+  try { sealed["t"] = 2; } catch (e) { console.log("sealed add", (e as Error).name, (e as Error).message); }
   console.log(sealed["s"], Object.keys(sealed));
 
   const desc = Object.getOwnPropertyDescriptor(a, "x");

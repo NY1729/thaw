@@ -13770,6 +13770,31 @@ pub unsafe extern "C" fn thaw_json_object_assign(
     target
 }
 
+/// The TypeError text of a blocked write to a frozen/sealed/non-extensible class instance's store: kind 0 is an
+/// assignment to an existing key of a frozen object, kind 1 is the addition of a new key. The text is leaked (an
+/// error path, once per throw).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thaw_json_write_blocked_message(
+    kind: u8,
+    owner: *const c_char,
+    key: *const c_char,
+) -> *const c_char {
+    let text = |pointer: *const c_char| {
+        if pointer.is_null() {
+            String::new()
+        } else {
+            String::from_utf8_lossy(unsafe { CStr::from_ptr(pointer) }.to_bytes()).into_owned()
+        }
+    };
+    let (owner, key) = (text(owner), text(key));
+    let message = if kind == 0 {
+        format!("Cannot assign to read only property '{key}' of object '#<{owner}>'")
+    } else {
+        format!("Cannot add property {key}, object is not extensible")
+    };
+    CString::new(message.replace('\0', "")).map_or(std::ptr::null(), |text| text.into_raw())
+}
+
 /// Merges the entries of a class instance's index-signature store into its declared-field record `target`.
 /// `anchors` maps a declared field name to how many store entries had been inserted when that field was
 /// initialized (a derived class's fields are defined after its base constructor's store writes), so the
