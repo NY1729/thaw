@@ -2112,6 +2112,9 @@ impl<'ctx> HirCompiler<'ctx> {
         } else if *awaited == HirType::Json {
             // an `any` result keeps a Buffer live, so its methods (`toString('hex')`) run on the real object
             format!("\u{5}{}", signature.symbol)
+        } else if *awaited == HirType::Bytes {
+            // a Buffer result stays live so the program views its bytes in place (host query 37)
+            format!("\u{6}{}", signature.symbol)
         } else {
             signature.symbol.clone()
         };

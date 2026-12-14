@@ -589,6 +589,9 @@ impl Decoder for ReadDecoder {
     }
 
     fn pull(&mut self, limit: usize) -> io::Result<Vec<u8>> {
+        if let Some(message) = self.magic.2 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        }
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         self.pending = false;

@@ -1921,8 +1921,37 @@ impl<'a> FnLowerer<'a> {
         if !self.infer_expr_type_inner(&receiver)?.is_bytes() {
             return Err("`.write()` is only supported on a Buffer / Uint8Array".into());
         }
-        let (arguments, mut bindings) = self.lower_native_spread_values(&call.args, "Buffer.write")?;
+        let (mut arguments, mut bindings) = self.lower_native_spread_values(&call.args, "Buffer.write")?;
         let receiver = self.bind_native_bytes_receiver(receiver, &mut bindings);
+        // A dynamic second argument may be the encoding (`write(text, encoding)`): bind it once and test its type at run time.
+        let mut dynamic_encoding = None;
+        if let Some(second) = arguments.get(1).cloned() {
+            if matches!(self.infer_expr_type(&second)?, HirType::Json | HirType::JsValue) {
+                let name = format!("__thaw_write_second_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(name.clone(), HirType::Json);
+                let json = self.coerce_to_declared(&HirType::Json, second)?;
+                bindings.push((name.clone(), HirType::Json, json));
+                let is_string = HirExpr::BinOp(
+                    BinOp::EqEqEq,
+                    Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_typeof".into())), vec![HirExpr::Var(name.clone())])),
+                    Box::new(HirExpr::Lit(HirLit::Str("string".into()))),
+                );
+                arguments[1] = HirExpr::Var(name.clone());
+                // Node reads the second argument as the encoding only when no length follows it
+                let no_length = match arguments.get(2).cloned() {
+                    None => Some(HirExpr::Lit(HirLit::Bool(true))),
+                    Some(third) => {
+                        let ty = self.infer_expr_type(&third)?;
+                        Some(self.number_format_is_undefined(third, &ty)).filter(|flag| !matches!(flag, HirExpr::Lit(HirLit::Bool(false))))
+                    }
+                };
+                if let Some(no_length) = no_length {
+                    let is_string = HirExpr::Conditional(Box::new(is_string), Box::new(no_length), Box::new(HirExpr::Lit(HirLit::Bool(false))), HirType::Bool);
+                    dynamic_encoding = Some((is_string, HirExpr::Var(name)));
+                }
+            }
+        }
         let text = arguments.first().cloned().ok_or("`Buffer.prototype.write` expects a string")?;
         if arguments.len() > 4 {
             return Err("`Buffer.prototype.write` expects a string, offset, length and encoding".into());
@@ -1955,8 +1984,20 @@ impl<'a> FnLowerer<'a> {
                 None => Ok(None),
             }
         };
+        let offset_undefined = undefined_flag(self, offset)?;
+        // a string in the offset slot is the encoding: offset 0, no length
+        let offset_undefined = match (&dynamic_encoding, offset_undefined) {
+            (Some((is_string, _)), Some(flag)) => Some(HirExpr::Conditional(
+                Box::new(is_string.clone()),
+                Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                Box::new(flag),
+                HirType::Bool,
+            )),
+            (Some((is_string, _)), None) => Some(is_string.clone()),
+            (None, flag) => flag,
+        };
         let (offset_undefined, length_undefined, encoding_undefined) = (
-            undefined_flag(self, offset)?,
+            offset_undefined,
             undefined_flag(self, length)?,
             undefined_flag(self, encoding)?,
         );
@@ -2035,6 +2076,14 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             None => HirExpr::Lit(HirLit::Str("utf8".into())),
+        };
+        let encoding = match dynamic_encoding {
+            Some((is_string, var)) => {
+                let named = self.coerce_primitive_to_string(var)?;
+                let checked = self.checked_buffer_encoding_argument(named, false)?;
+                HirExpr::Conditional(Box::new(is_string), Box::new(checked), Box::new(encoding), HirType::Str)
+            }
+            None => encoding,
         };
         let source = HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_from_string".into())), vec![text, encoding]);
         let mut result = HirExpr::Call(
