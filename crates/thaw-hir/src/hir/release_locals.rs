@@ -138,6 +138,8 @@ fn fresh_init(expr: &HirExpr) -> bool {
     match expr {
         HirExpr::AwaitPromise(inner, HirType::JsValue) => matches!(inner.as_ref(),
             HirExpr::Call(callee, _) if matches!(callee.as_ref(), HirExpr::Var(n) if n == "__thaw_js_await_handle")),
+        // a typed dynamic call (`new X()` of an imported JS class, a method) returns a fresh +1 handle
+        HirExpr::DynamicCall(signature, _) => signature.ret == HirType::JsValue,
         // `new X(..)` of a dynamic class is as fresh (+1) as a call result
         HirExpr::Call(callee, _) => matches!(callee.as_ref(), HirExpr::Var(n)
             if n.starts_with("callDynamic")
@@ -334,7 +336,15 @@ fn visit_expr(expr: &mut HirExpr, cx: &Cx) {
                 visit_expr(arg, cx);
             }
         }
-        HirExpr::DynamicCall(_, args) => {
+        HirExpr::DynamicCall(signature, args) => {
+            // the receiver of a typed method call is borrowed, as for the `callDynamicMethod` helpers
+            if let (Some(HirExpr::Var(receiver)), Some(HirType::JsValue)) =
+                (args.first(), signature.params.first())
+            {
+                if signature.symbol.starts_with("$method$") {
+                    cx.allow(receiver);
+                }
+            }
             for arg in args {
                 visit_expr(arg, cx);
             }
@@ -511,6 +521,36 @@ mod tests {
         release_jsvalue_locals(&mut p);
         assert_eq!(p.functions[0].body.len(), 3);
         assert_eq!(p.functions[0].body[2], release_stmt("r"));
+    }
+
+    fn typed(symbol: &str, args: Vec<HirExpr>) -> HirExpr {
+        let params = vec![HirType::JsValue; args.len()];
+        HirExpr::DynamicCall(
+            DynamicSignature {
+                backend: DynamicBackend::ThawJs,
+                symbol: symbol.into(),
+                params,
+                ret: HirType::JsValue,
+            },
+            args,
+        )
+    }
+
+    #[test]
+    fn typed_new_local_used_as_a_method_receiver_is_released() {
+        let new = HirStmt::Let(
+            "t".into(),
+            HirType::JsValue,
+            typed("$new$node:events::EventEmitter$arity0", vec![]),
+        );
+        let on = HirStmt::Expr(typed(
+            "$method$node:events::EventEmitter$on$overload0$arity1",
+            vec![HirExpr::Var("t".into())],
+        ));
+        let mut p = program(vec![new, on]);
+        release_jsvalue_locals(&mut p);
+        assert_eq!(p.functions[0].body.len(), 3);
+        assert_eq!(p.functions[0].body[2], release_stmt("t"));
     }
 
     #[test]

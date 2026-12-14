@@ -1869,6 +1869,22 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map_err(|error| error.to_string())?;
             }
         }
+        // A private `JsValue` receiver (`this` of an object-literal method callback) holds its own lease too
+        // (decoded by `thaw_json_handle_id`, recorded in its handle slot); the failure path releases it.
+        if let (Some(HirType::NonArrowReceiver(inner)), Some(Some(slot))) = (params.first(), handle_slots.first()) {
+            // (graph wire only: the text lane's marker is a borrowed handle)
+            if **inner == HirType::JsValue && graph_wire {
+                let receiver = self.builder.build_load(self.context.i64_type(), *slot, "callback_receiver_handle")
+                    .map_err(|error| error.to_string())?;
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_tjs_release_handle").unwrap(),
+                        &[receiver.into()],
+                        "release_native_callback_receiver",
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+        }
         // A `JsValue` result is an owned handle (returns retain borrowed reads); only the graph encoder takes its own
         // lease (the text lane's marker carries the reference itself).
         if *ret == HirType::JsValue {
@@ -2681,11 +2697,16 @@ impl<'ctx> HirCompiler<'ctx> {
             let result = self.builder.build_phi(value.get_type(), "optional_native_callback_handle")
                 .map_err(|error| error.to_string())?;
             result.add_incoming(&[(&value, registered_end), (&undefined, absent_end)]);
+            // The registration lease is the caller's +1: an enclosing typed call releases it once the call ran
+            // (the JS function lives on while JS keeps it; its slot is freed when the function is collected).
+            self.track_fresh_event_key_handle(result.as_basic_value().into_int_value())?;
             Ok(result.as_basic_value())
         } else {
-            self.compile_register_native_callback_from_closure_with_rest(
+            let handle = self.compile_register_native_callback_from_closure_with_rest(
                 closure.into_pointer_value(), &params, &ret, has_rest, graph_mode,
-            )
+            )?;
+            self.track_fresh_event_key_handle(handle.into_int_value())?;
+            Ok(handle)
         }
     }
 
