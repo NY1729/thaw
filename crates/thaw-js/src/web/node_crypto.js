@@ -55,7 +55,7 @@ class Hash {
   digest(encoding) {
     if (this._digested) throw hashFinalized();
     this._digested = true;
-    var value = Buffer.from(__thaw_crypto_hash_hex(this.algorithm, Buffer.concat(this._chunks).toString('hex')), 'hex');
+    var value = Buffer.from(__thaw_crypto_hash_hex(this.algorithm, Buffer.concat(this._chunks)), 'hex');
     return encoding === undefined || encoding === 'buffer' ? value : value.toString(encoding);
   }
   copy() {
@@ -75,7 +75,7 @@ class Hmac extends Hash {
   digest(encoding) {
     if (this._digested) throw hashFinalized();
     this._digested = true;
-    var value = Buffer.from(__thaw_crypto_hmac_hex(this.algorithm, this._key.toString('hex'), Buffer.concat(this._chunks).toString('hex')), 'hex');
+    var value = Buffer.from(__thaw_crypto_hmac_hex(this.algorithm, this._key, Buffer.concat(this._chunks)), 'hex');
     return encoding === undefined || encoding === 'buffer' ? value : value.toString(encoding);
   }
   copy() {
@@ -94,7 +94,7 @@ function randomBytesSync(size) {
   requireArg(typeof size === 'number', 'size', 'of type number', size);
   if (!(size >= 0 && size <= 0x7fffffff)) throw outOfRange('size', size);
   size = Math.trunc(size);
-  return Buffer.from(__thaw_crypto_random_hex(size), 'hex');
+  return Buffer.from(__thaw_crypto_random_hex(size));
 }
 function randomFillSync(buffer, offset, size) {
   if (!ArrayBuffer.isView(buffer)) throw new TypeError('buffer must be an ArrayBuffer view');
@@ -236,6 +236,7 @@ Object.assign(cryptoModule, { pbkdf2Sync: pbkdf2Sync, pbkdf2: pbkdf2, scryptSync
 function cryptoError(Type, code, message) { var e = new Type(message); e.code = code; return e; }
 // Natives return hex, or `!reason` on failure; map the reasons to the OpenSSL-style errors Node throws.
 function cipherChecked(result) {
+  if (typeof result !== 'string') return Buffer.from(result);
   if (result.charCodeAt(0) === 33) {
     var reason = result.slice(1);
     if (reason === 'bad decrypt') throw Object.assign(new Error('error:1C800064:Provider routines::bad decrypt'), { library: 'Provider routines', reason: 'bad decrypt', code: 'ERR_OSSL_BAD_DECRYPT' });
@@ -290,7 +291,7 @@ class Cipheriv {
     if (this.finished) throw cryptoError(Error, 'ERR_CRYPTO_INVALID_STATE', 'Invalid state for operation update');
     var input = Buffer.from(value, inputEncoding);
     if (this.mode === 'ctr' || this.mode === 'gcm') {
-      var output = cipherChecked(__thaw_crypto_ctr_hex(this.mode === 'gcm', this.key.toString('hex'), this.iv.toString('hex'), this.processed, input.toString('hex')));
+      var output = cipherChecked(__thaw_crypto_ctr_hex(this.mode === 'gcm', this.key, this.iv, this.processed, input));
       this.processed += input.length;
       if (this.mode === 'gcm') this.ciphertext.push(this.decrypt ? input : output);
       return this._out(output, outputEncoding);
@@ -301,7 +302,7 @@ class Cipheriv {
     if (!length) return this._out(Buffer.alloc(0), outputEncoding);
     var chunk = this.pending.subarray(0, length);
     this.pending = Buffer.from(this.pending.subarray(length));
-    var blockOutput = cipherChecked(__thaw_crypto_cipher_hex(this.algorithm, this.key.toString('hex'), this.iv.toString('hex'), chunk.toString('hex'), this.decrypt, false, false));
+    var blockOutput = cipherChecked(__thaw_crypto_cipher_hex(this.algorithm, this.key, this.iv, chunk, this.decrypt, false, false));
     this.iv = Buffer.from((this.decrypt ? chunk : blockOutput).subarray(length - 16, length));
     return this._out(blockOutput, outputEncoding);
   }
@@ -310,13 +311,13 @@ class Cipheriv {
     this.finished = true;
     if (this.mode === 'ctr') return this._out(Buffer.alloc(0), outputEncoding);
     if (this.mode === 'gcm') {
-      var computed = cipherChecked(__thaw_crypto_gcm_tag_hex(this.key.toString('hex'), this.iv.toString('hex'), this.aad.toString('hex'), Buffer.concat(this.ciphertext).toString('hex')));
+      var computed = cipherChecked(__thaw_crypto_gcm_tag_hex(this.key, this.iv, this.aad, Buffer.concat(this.ciphertext)));
       if (this.decrypt) {
         if (this.tag === null || this.tag.length === 0 || !computed.subarray(0, this.tag.length).equals(this.tag)) throw new Error('Unsupported state or unable to authenticate data');
       } else this.tag = computed.subarray(0, this.tagLength);
       return this._out(Buffer.alloc(0), outputEncoding);
     }
-    var value = cipherChecked(__thaw_crypto_cipher_hex(this.algorithm, this.key.toString('hex'), this.iv.toString('hex'), this.pending.toString('hex'), this.decrypt, true, this.autoPadding));
+    var value = cipherChecked(__thaw_crypto_cipher_hex(this.algorithm, this.key, this.iv, this.pending, this.decrypt, true, this.autoPadding));
     return this._out(value, outputEncoding);
   }
 }
