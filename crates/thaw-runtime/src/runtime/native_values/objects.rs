@@ -661,6 +661,43 @@ pub unsafe extern "C" fn thaw_object_set_class_identity(
     registered.is_some()
 }
 
+thread_local! {
+    /// Direct-mapped by marker address: the parts and class of a class constructor's constant marker.
+    static STATIC_MARKERS: RefCell<[Option<(usize, IdentityParts, u32)>; 32]> = const { RefCell::new([const { None }; 32]) };
+}
+
+#[no_mangle]
+/// `thaw_object_set_class_identity` for a marker that is a constant of the generated program (a class constructor's
+/// `ClassAlloc`): its address is stable and always names the same bytes, so the registration is found by address with
+/// no `strlen` and no byte comparison. (Markers built at run time keep using `thaw_object_set_class_identity`.)
+///
+/// # Safety
+/// `marker` must be a NUL-terminated class identity marker that lives, unchanged, as long as the program.
+pub unsafe extern "C" fn thaw_object_set_class_identity_static(object: *const u8, marker: *const c_char) -> bool {
+    if object.is_null() || marker.is_null() {
+        return false;
+    }
+    let address = marker as usize;
+    let slot = (address >> 3 ^ address >> 9) & 31;
+    let hit = STATIC_MARKERS.with(|slots| {
+        let slots = slots.borrow();
+        let Some((known, parts, class)) = slots[slot].as_ref().filter(|(known, ..)| *known == address) else {
+            return false;
+        };
+        let _ = known;
+        thaw_arena::register_metadata_reset_hook(prune_object_states);
+        OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow_mut().set_identity(object as usize, *class, parts));
+        true
+    });
+    if hit {
+        return true;
+    }
+    let remembered = with_identity(marker, |parts, class| (parts.clone(), class));
+    let Some((parts, class)) = remembered else { return false };
+    STATIC_MARKERS.with(|slots| slots.borrow_mut()[slot] = Some((address, parts, class)));
+    unsafe { thaw_object_set_class_identity(object, marker) }
+}
+
 /// What a class identity marker string yields: its interned ancestry text, the interned marker and the shared
 /// one-marker set.
 #[derive(Clone)]
@@ -1636,6 +1673,45 @@ mod object_state_tests {
         assert!(!unsafe { thaw_object_has_class_identity(identity, other.as_ptr()) });
         clear_object_states();
         assert!(!unsafe { thaw_object_has_class_identity(identity, leaf.as_ptr()) });
+    }
+
+    #[test]
+    fn static_class_identity_matches_the_string_path_for_every_marker_and_slot_collision() {
+        clear_object_states();
+        // many constant markers (more than the 32 direct-mapped slots, so slots collide and refill)
+        let markers: Vec<std::ffi::CString> = (0..80)
+            .map(|n| std::ffi::CString::new(format!("__thaw_class_identity_\u{1e}Cls{n}\u{1f}Base{}", n % 5)).unwrap())
+            .collect();
+        let objects = vec![0_u8; 400];
+        for round in 0..3 {
+            for (index, object) in objects.iter().enumerate() {
+                let marker = &markers[(index * 7 + round) % markers.len()];
+                let identity = object as *const u8;
+                clear_object_states_for_test(identity);
+                assert!(unsafe { thaw_object_set_class_identity_static(identity, marker.as_ptr()) });
+                let class = format!("Cls{}", (index * 7 + round) % markers.len());
+                let base = format!("Base{}", ((index * 7 + round) % markers.len()) % 5);
+                let class = std::ffi::CString::new(class).unwrap();
+                let base = std::ffi::CString::new(base).unwrap();
+                assert!(unsafe { thaw_object_has_class_identity(identity, class.as_ptr()) });
+                assert!(unsafe { thaw_object_has_class_identity(identity, base.as_ptr()) });
+                let wrong = std::ffi::CString::new(format!("Cls{}", (index * 7 + round + 1) % markers.len())).unwrap();
+                assert!(!unsafe { thaw_object_has_class_identity(identity, wrong.as_ptr()) });
+            }
+        }
+        assert!(!unsafe { thaw_object_set_class_identity_static(std::ptr::null(), markers[0].as_ptr()) });
+        assert!(!unsafe { thaw_object_set_class_identity_static(&0_u8, std::ptr::null()) });
+        let plain = std::ffi::CString::new("NotAMarker").unwrap();
+        assert!(!unsafe { thaw_object_set_class_identity_static(&0_u8, plain.as_ptr()) });
+        clear_object_states();
+    }
+
+    fn clear_object_states_for_test(object: *const u8) {
+        OBJECT_CLASS_IDENTITIES.with(|stored| {
+            let mut stored = stored.borrow_mut();
+            stored.full.remove(&(object as usize));
+            stored.compact.remove(object as usize);
+        });
     }
 
     #[test]

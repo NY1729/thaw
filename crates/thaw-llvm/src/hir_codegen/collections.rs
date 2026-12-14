@@ -1090,7 +1090,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.builder
                     .build_call(
                         self.module
-                            .get_function("thaw_object_set_class_identity")
+                            .get_function("thaw_object_set_class_identity_static")
                             .unwrap(),
                         &[allocation.into(), marker.as_pointer_value().into()],
                         "register_class_identity",
