@@ -142,6 +142,7 @@ include!("tests/buffer_offset_fixes.rs");
 include!("tests/js_value_unary_minus.rs");
 
 include!("tests/non_finite_class_call.rs");
+include!("tests/regex_lone_surrogate.rs");
 include!("tests/inline_array_slot.rs");
 include!("tests/legacy_buffer_dynamic_call.rs");
 
