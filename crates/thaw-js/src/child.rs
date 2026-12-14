@@ -53,20 +53,11 @@ fn q(s: &str) -> String {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+    crate::hexcodec::hex_encode(bytes)
 }
 
 fn unhex(s: &str) -> Vec<u8> {
-    s.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .filter_map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
-        .collect()
+    crate::hexcodec::hex_decode(s)
 }
 
 fn opt<'a>(o: &'a Native, key: &str) -> Option<&'a Native> {
