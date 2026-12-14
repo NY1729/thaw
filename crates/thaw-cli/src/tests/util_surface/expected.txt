@@ -1,0 +1,58 @@
+deprecate1 TypeError: Object prototype may only be an Object or null: 1 undefined
+deprecate-code TypeError [ERR_INVALID_ARG_TYPE]: The "code" argument must be of type string. Received type number (5) ERR_INVALID_ARG_TYPE
+deprecate-code-null TypeError [ERR_INVALID_ARG_TYPE]: The "code" argument must be of type string. Received null ERR_INVALID_ARG_TYPE
+deprecate-str TypeError: Object prototype may only be an Object or null: s undefined
+deprecate-fn ok deprecated 2 3
+toUSV-num ok 12
+toUSV-lone ok a�b
+toUSV-obj ok x�
+aborted-type ok function
+tac ok [object AbortController]
+tas-ok ok true
+tas-bad TypeError [ERR_INVALID_ARG_TYPE]: The "signal" argument must be an instance of AbortSignal. Received type number (1) ERR_INVALID_ARG_TYPE
+cs-0 RangeError [ERR_OUT_OF_RANGE]: The value of "frameCount" is out of range. It must be >= 1 && <= 200. Received 0 ERR_OUT_OF_RANGE
+cs-201 RangeError [ERR_OUT_OF_RANGE]: The value of "frameCount" is out of range. It must be >= 1 && <= 200. Received 201 ERR_OUT_OF_RANGE
+cs-str TypeError [ERR_INVALID_ARG_TYPE]: The "frameCount" argument must be of type number. Received type string ('a') ERR_INVALID_ARG_TYPE
+cs-opt TypeError [ERR_INVALID_ARG_TYPE]: The "options.sourceMap" property must be of type boolean. Received type number (1) ERR_INVALID_ARG_TYPE
+cs-opt2 TypeError [ERR_INVALID_ARG_TYPE]: The "options.sourceMap" property must be of type boolean. Received type number (1) ERR_INVALID_ARG_TYPE
+cs-type ok true
+styleText-bad TypeError [ERR_INVALID_ARG_VALUE]: The argument 'format' must be one of: 'reset', 'bold', 'dim', 'italic', 'underline', 'blink', 'inverse', 'hidden', 'strikethrough', 'doubleunderline', 'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white', 'bgBlack', 'bgRed', 'bgGreen', 'bgYellow', 'bgBlue', 'bgMagenta', 'bgCyan', 'bgWhite', 'framed', 'overlined', 'gray', 'redBright', 'greenBright', 'yellowBright', 'blueBright', 'magentaBright', 'cyanBright', 'whiteBright', 'bgGray', 'bgRedBright', 'bgGreenBright', 'bgYellowBright', 'bgBlueBright', 'bgMagentaBright', 'bgCyanBright', 'bgWhiteBright'. Received 'nope' ERR_INVALID_ARG_VALUE
+styleText-bad-arr TypeError [ERR_INVALID_ARG_VALUE]: The argument 'format' must be one of: 'reset', 'bold', 'dim', 'italic', 'underline', 'blink', 'inverse', 'hidden', 'strikethrough', 'doubleunderline', 'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white', 'bgBlack', 'bgRed', 'bgGreen', 'bgYellow', 'bgBlue', 'bgMagenta', 'bgCyan', 'bgWhite', 'framed', 'overlined', 'gray', 'redBright', 'greenBright', 'yellowBright', 'blueBright', 'magentaBright', 'cyanBright', 'whiteBright', 'bgGray', 'bgRedBright', 'bgGreenBright', 'bgYellowBright', 'bgBlueBright', 'bgMagentaBright', 'bgCyanBright', 'bgWhiteBright'. Received 'nope2' ERR_INVALID_ARG_VALUE
+styleText-num TypeError [ERR_INVALID_ARG_TYPE]: The "text" argument must be of type string. Received type number (5) ERR_INVALID_ARG_TYPE
+styleText-ok ok ["\u001b[31mx\u001b[39m"]
+styleText-arr ok ["\u001b[31m\u001b[1mx\u001b[22m\u001b[39m"]
+styleText-framed ok ["\u001b[51mx\u001b[54m"]
+styleText-grey ok ["\u001b[90mx\u001b[39m"]
+parseArgs-unk-long TypeError [ERR_PARSE_ARGS_UNKNOWN_OPTION]: Unknown option '--x' ERR_PARSE_ARGS_UNKNOWN_OPTION
+parseArgs-unk-long-pos TypeError [ERR_PARSE_ARGS_UNKNOWN_OPTION]: Unknown option '--x'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- "--x" ERR_PARSE_ARGS_UNKNOWN_OPTION
+parseArgs-unk-short TypeError [ERR_PARSE_ARGS_UNKNOWN_OPTION]: Unknown option '-z' ERR_PARSE_ARGS_UNKNOWN_OPTION
+parseArgs-pos TypeError [ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL]: Unexpected argument 'a'. This command does not take positional arguments ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL
+parseArgs-missing-long TypeError [ERR_PARSE_ARGS_INVALID_OPTION_VALUE]: Option '--n <value>' argument missing ERR_PARSE_ARGS_INVALID_OPTION_VALUE
+parseArgs-missing-short TypeError [ERR_PARSE_ARGS_INVALID_OPTION_VALUE]: Option '-s, --s <value>' argument missing ERR_PARSE_ARGS_INVALID_OPTION_VALUE
+parseArgs-ambiguous TypeError [ERR_PARSE_ARGS_INVALID_OPTION_VALUE]: Option '--n' argument is ambiguous.
+Did you forget to specify the option argument for '--n'?
+To specify an option argument starting with a dash use '--n=-XYZ'. ERR_PARSE_ARGS_INVALID_OPTION_VALUE
+parseArgs-ambiguous-short TypeError [ERR_PARSE_ARGS_INVALID_OPTION_VALUE]: Option '-s' argument is ambiguous.
+Did you forget to specify the option argument for '-s'?
+To specify an option argument starting with a dash use '--s=-XYZ' or '-s-XYZ'. ERR_PARSE_ARGS_INVALID_OPTION_VALUE
+parseArgs-bool-inline TypeError [ERR_PARSE_ARGS_INVALID_OPTION_VALUE]: Option '-b, --b' does not take an argument ERR_PARSE_ARGS_INVALID_OPTION_VALUE
+parseArgs-short-inline TypeError [ERR_PARSE_ARGS_UNKNOWN_OPTION]: Unknown option '-=' ERR_PARSE_ARGS_UNKNOWN_OPTION
+parseArgs-group ok {"values":{"b":true,"s":"v"},"positionals":[]}
+parseArgs-group-val ok {"values":{"s":"v"},"positionals":[]}
+parseArgs-nonstrict ok {"values":{"x":"1","q":true},"positionals":[]}
+parseArgs-terminator ok {"values":{},"positionals":["--x"]}
+parseArgs-multiple ok {"values":{"n":["a","b"]},"positionals":[]}
+parseArgs-default ok {"values":{"n":"d"},"positionals":[]}
+parseArgs-tokens ok {"values":{"n":"a","b":true},"positionals":["p"],"tokens":[{"kind":"option","name":"n","rawName":"--n","index":0,"value":"a","inlineValue":false},{"kind":"positional","index":2,"value":"p"},{"kind":"option","name":"b","rawName":"-b","index":3}]}
+parseArgs-bad-type TypeError [ERR_INVALID_ARG_TYPE]: The "options.n.type" property must be ('string|boolean'). Received type string ('x') ERR_INVALID_ARG_TYPE
+parseArgs-bad-short TypeError [ERR_INVALID_ARG_VALUE]: The property 'options.n.short' must be a single character. Received 'ab' ERR_INVALID_ARG_VALUE
+parseArgs-bad-args TypeError [ERR_INVALID_ARG_TYPE]: The "args" argument must be an instance of Array. Received type number (5) ERR_INVALID_ARG_TYPE
+parseArgs-bad-default TypeError [ERR_INVALID_ARG_TYPE]: The "options.m.default" property must be of type string. Received type number (5) ERR_INVALID_ARG_TYPE
+parseArgs-neg ok {"values":{"foo":false},"positionals":[],"tokens":[{"kind":"option","name":"foo","rawName":"--no-foo","index":0}]}
+parseArgs-neg-inline TypeError [ERR_PARSE_ARGS_INVALID_OPTION_VALUE]: Option '--foo' does not take an argument ERR_PARSE_ARGS_INVALID_OPTION_VALUE
+parseArgs-neg-str TypeError [ERR_PARSE_ARGS_UNKNOWN_OPTION]: Unknown option '--no-s' ERR_PARSE_ARGS_UNKNOWN_OPTION
+parseArgs-neg-off TypeError [ERR_PARSE_ARGS_UNKNOWN_OPTION]: Unknown option '--no-foo' ERR_PARSE_ARGS_UNKNOWN_OPTION
+parseArgs-neg-nonstrict ok {"values":{"no-foo":"v","foo":false},"positionals":[],"tokens":[{"kind":"option","name":"no-foo","rawName":"--no-foo","index":0,"value":"v","inlineValue":true},{"kind":"option","name":"foo","rawName":"--no-foo","index":1}]}
+promisify TypeError [ERR_INVALID_ARG_TYPE]: The "original" argument must be of type function. Received type number (1) ERR_INVALID_ARG_TYPE
+stripVT TypeError [ERR_INVALID_ARG_TYPE]: The "str" argument must be of type string. Received type number (5) ERR_INVALID_ARG_TYPE
+MIME TypeError [ERR_INVALID_MIME_SYNTAX]: The MIME syntax for a type in "bad" is invalid ERR_INVALID_MIME_SYNTAX

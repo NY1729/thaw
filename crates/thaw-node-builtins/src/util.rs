@@ -4,7 +4,9 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
             "var ObjectKeys = Object.keys, ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols, ObjectGetOwnPropertyNames = Object.getOwnPropertyNames, ObjectGetPrototypeOf = Object.getPrototypeOf, ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor; // ponytail: captured like Node's primordials so a user's Object.keys = ... cannot break util.inspect\n\
              var inspectCustom = Symbol.for('nodejs.util.inspect.custom');\n\
              function received(value) { if (value === null || value === undefined) return String(value); if (typeof value === 'function') return 'function ' + value.name; if (typeof value === 'object') return value.constructor && value.constructor.name ? 'an instance of ' + value.constructor.name : '[Object: null prototype] {}'; var text = typeof value === 'string' ? \"'\" + value + \"'\" : typeof value === 'bigint' ? String(value) + 'n' : Object.is(value, -0) ? '-0' : String(value); if (text.length > 28) text = text.slice(0, 25) + '...'; return 'type ' + typeof value + ' (' + text + ')'; }\n\
-             function argTypeError(name, type, value) { var error = new TypeError('The \"' + name + '\" argument must be ' + type + '. Received ' + received(value)); error.code = 'ERR_INVALID_ARG_TYPE'; return error; }\n\
+             function argTypeError(name, type, value) { var error = new TypeError('The \"' + name + '\" ' + (name.indexOf('.') >= 0 ? 'property' : 'argument') + ' must be ' + type + '. Received ' + received(value)); error.code = 'ERR_INVALID_ARG_TYPE'; return error; }\n\
+             function argValueError(name, value, reason) { var error = new TypeError('The ' + (name.indexOf('.') >= 0 ? 'property' : 'argument') + ' \\'' + name + '\\' ' + reason + '. Received ' + inspect(value)); error.code = 'ERR_INVALID_ARG_VALUE'; return error; }\n\
+             function outOfRangeError(name, range, value) { var error = new RangeError('The value of \"' + name + '\" is out of range. It must be ' + range + '. Received ' + value); error.code = 'ERR_OUT_OF_RANGE'; return error; }\n\
              function inspect(value, options) {\n\
              \x20\x20if (typeof options === 'boolean') options = { showHidden: options, depth: arguments[2], colors: arguments[3] };\n\
              \x20\x20var merged = {}, defaults = inspect.defaultOptions, given = options || {};\n\
@@ -242,53 +244,148 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20if (typeof original !== 'function') throw new TypeError('original must be a function');\n\
              \x20\x20return function() { var self = this, args = Array.prototype.slice.call(arguments), callback = args.pop(); if (typeof callback !== 'function') throw new TypeError('callback must be a function'); Promise.resolve(original.apply(self, args)).then(function(value) { queueMicrotask(function() { callback.call(self, null, value); }); }, function(error) { queueMicrotask(function() { callback.call(self, callbackifyReason(error)); }); }); };\n\
              }\n\
-             function deprecate(fn) { return function() { return fn.apply(this, arguments); }; }\n\
+             function deprecate(fn, msg, code) {\n\
+             if (process.noDeprecation === true) return fn;\n\
+             if (code !== undefined && typeof code !== 'string') throw argTypeError('code', 'of type string', code);\n\
+             function deprecated() { if (new.target) return Reflect.construct(fn, arguments, new.target); return Reflect.apply(fn, this, arguments); }\n\
+             Object.setPrototypeOf(deprecated, fn);\n\
+             if (fn.prototype) deprecated.prototype = fn.prototype;\n\
+             Object.defineProperty(deprecated, 'length', { value: fn.length, configurable: true });\n\
+             return deprecated;\n\
+             }\n\
+             function aborted(signal, resource) {\n\
+             return new Promise(function(resolve, reject) {\n\
+             if (!(signal instanceof AbortSignal)) throw argTypeError('signal', 'an instance of AbortSignal', signal);\n\
+             if (resource === null || (typeof resource !== 'object' && typeof resource !== 'function')) throw argTypeError('resource', 'of type object', resource);\n\
+             if (signal.aborted) return resolve();\n\
+             signal.addEventListener('abort', function() { resolve(); }, { once: true });\n\
+             });\n\
+             }\n\
+             function transferableAbortSignal(signal) { if (!(signal instanceof AbortSignal)) throw argTypeError('signal', 'an instance of AbortSignal', signal); return signal; }\n\
+             function transferableAbortController() { return new AbortController(); }\n\
+             function getCallSites(frameCount, options) {\n\
+             if (frameCount !== null && typeof frameCount === 'object') { options = frameCount; frameCount = 10; }\n\
+             if (frameCount === undefined) frameCount = 10;\n\
+             if (typeof frameCount !== 'number') throw argTypeError('frameCount', 'of type number', frameCount);\n\
+             if (!(frameCount >= 1 && frameCount <= 200)) throw outOfRangeError('frameCount', '>= 1 && <= 200', frameCount);\n\
+             if (options !== undefined) { if (options === null || typeof options !== 'object' || Array.isArray(options)) throw argTypeError('options', 'of type object', options); if (options.sourceMap !== undefined && typeof options.sourceMap !== 'boolean') throw argTypeError('options.sourceMap', 'of type boolean', options.sourceMap); }\n\
+             var lines = String(new Error().stack).split('\\n').slice(1), sites = [];\n\
+             for (var i = 0; i < lines.length && sites.length < frameCount; i++) {\n\
+             var match = /^\\s*at (?:(.*?) \\()?(.*?):(\\d+):(\\d+)\\)?\\s*$/.exec(lines[i]);\n\
+             if (!match) continue;\n\
+             if (sites.length === 0 && (match[1] === 'getCallSites' || match[1] === 'getCallSite')) continue;\n\
+             sites.push({ functionName: match[1] || '', scriptId: '0', scriptName: match[2], lineNumber: Number(match[3]), columnNumber: Number(match[4]), column: Number(match[4]) });\n\
+             }\n\
+             return sites;\n\
+             }\n\
+             function getCallSite(frameCount, options) { return getCallSites(frameCount, options); }\n\
              function debuglog(section) { var enabled = String(process.env.NODE_DEBUG || '').toUpperCase().split(/[ ,]+/).indexOf(String(section).toUpperCase()) >= 0; var logger = enabled ? function() { console.error(String(section).toUpperCase() + ' ' + format.apply(null, arguments)); } : function() {}; logger.enabled = enabled; return logger; }\n\
              function stripVTControlCharacters(value) { if (typeof value !== 'string') throw argTypeError('str', 'of type string', value); return value.replace(/[\\u001B\\u009B][[\\]()#;?]*(?:(?:[a-zA-Z\\d]*(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]+)*)?\\u0007|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-nq-uy=><~]))/g, ''); }\n\
-             function toUSVString(value) { var s = String(value), out = [], i = 0; while (i < s.length) { var c = s.charCodeAt(i), d = i + 1 < s.length ? s.charCodeAt(i + 1) : 0; if (c >= 0xd800 && c <= 0xdbff && d >= 0xdc00 && d <= 0xdfff) { out.push(s.charAt(i) + s.charAt(i + 1)); i += 2; } else { out.push(c >= 0xd800 && c <= 0xdfff ? String.fromCharCode(0xfffd) : s.charAt(i)); i++; } } return out.join(''); }\n\
+             function toUSVString(value) { var s = `${value}`, out = [], i = 0; while (i < s.length) { var c = s.charCodeAt(i), d = i + 1 < s.length ? s.charCodeAt(i + 1) : 0; if (c >= 0xd800 && c <= 0xdbff && d >= 0xdc00 && d <= 0xdfff) { out.push(s.charAt(i) + s.charAt(i + 1)); i += 2; } else { out.push(c >= 0xd800 && c <= 0xdfff ? String.fromCharCode(0xfffd) : s.charAt(i)); i++; } } return out.join(''); }\n\
+             function parseArgsOwn(object, key) { return object !== null && object !== undefined && Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined; }\n\
+             function parseArgsError(message) { var error = new TypeError(message); error.code = 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE'; return error; }\n\
+             function parseArgsLongForShort(shortOption, options) { var names = ObjectKeys(options); for (var i = 0; i < names.length; i++) { if (parseArgsOwn(options[names[i]], 'short') === shortOption) return names[i]; } return shortOption; }\n\
+             function parseArgsTokens(args, options, negatable, negatedTokens) {\n\
+             var tokens = [], index = -1, groupCount = 0, remaining = args.slice();\n\
+             var typeOf = function(name) { return Object.prototype.hasOwnProperty.call(options, name) ? parseArgsOwn(options[name], 'type') : undefined; };\n\
+             while (remaining.length > 0) {\n\
+             var arg = remaining.shift(), next = remaining[0];\n\
+             if (groupCount > 0) groupCount--; else index++;\n\
+             if (arg === '--') { tokens.push({ kind: 'option-terminator', index: index }); remaining.forEach(function(rest) { tokens.push({ kind: 'positional', index: ++index, value: rest }); }); break; }\n\
+             if (arg.length === 2 && arg[0] === '-' && arg[1] !== '-') {\n\
+             var longName = parseArgsLongForShort(arg[1], options), value = undefined, inlineValue = undefined;\n\
+             if (typeOf(longName) === 'string' && next !== undefined && next !== null) { value = remaining.shift(); inlineValue = false; }\n\
+             tokens.push({ kind: 'option', name: longName, rawName: arg, index: index, value: value, inlineValue: inlineValue });\n\
+             if (value !== undefined && value !== null) ++index;\n\
+             continue;\n\
+             }\n\
+             if (arg.length > 2 && arg[0] === '-' && arg[1] !== '-' && typeOf(parseArgsLongForShort(arg[1], options)) !== 'string') {\n\
+             var expanded = [];\n\
+             for (var at = 1; at < arg.length; at++) {\n\
+             var shortChar = arg.charAt(at), shortLong = parseArgsLongForShort(shortChar, options);\n\
+             if (typeOf(shortLong) !== 'string' || at === arg.length - 1) expanded.push('-' + shortChar); else { expanded.push('-' + arg.slice(at)); break; }\n\
+             }\n\
+             remaining.unshift.apply(remaining, expanded);\n\
+             groupCount = expanded.length;\n\
+             continue;\n\
+             }\n\
+             if (arg.length > 2 && arg[0] === '-' && arg[1] !== '-' && typeOf(parseArgsLongForShort(arg[1], options)) === 'string') {\n\
+             tokens.push({ kind: 'option', name: parseArgsLongForShort(arg[1], options), rawName: '-' + arg[1], index: index, value: arg.slice(2), inlineValue: true });\n\
+             continue;\n\
+             }\n\
+             if (arg.length > 2 && arg.slice(0, 2) === '--' && arg.indexOf('=', 3) < 0) {\n\
+             var longOption = arg.slice(2), longValue = undefined, longInline = undefined;\n\
+             if (typeOf(longOption) === 'string' && next !== undefined && next !== null) { longValue = remaining.shift(); longInline = false; }\n\
+             var lone = { kind: 'option', name: longOption, rawName: arg, index: index, value: longValue, inlineValue: longInline };\n\
+             if (negatable(longOption)) { lone.name = longOption.slice(3); negatedTokens.push(lone); }\n\
+             tokens.push(lone);\n\
+             if (longValue !== undefined && longValue !== null) ++index;\n\
+             continue;\n\
+             }\n\
+             if (arg.length > 2 && arg.slice(0, 2) === '--' && arg.indexOf('=', 3) >= 0) {\n\
+             var equal = arg.indexOf('='), equalName = arg.slice(2, equal);\n\
+             tokens.push({ kind: 'option', name: equalName, rawName: '--' + equalName, index: index, value: arg.slice(equal + 1), inlineValue: true });\n\
+             continue;\n\
+             }\n\
+             tokens.push({ kind: 'positional', index: index, value: arg });\n\
+             }\n\
+             return tokens;\n\
+             }\n\
              function parseArgs(config) {\n\
-             \x20\x20config = config || {};\n\
-             \x20\x20var args = Array.from(config.args === undefined ? (process.argv || []).slice(2) : config.args, String), definitions = config.options || {}, values = Object.create(null), positionals = [], tokens = [], short = Object.create(null), allowPositionals = config.allowPositionals === undefined ? config.strict === false : config.allowPositionals;\n\
-             \x20\x20ObjectKeys(definitions).forEach(function(name) { var definition = definitions[name] || {}; if (definition.short) short[String(definition.short)] = name; });\n\
-             \x20\x20function assign(name, value, optionIndex, rawName, inlineValue) {\n\
-             \x20\x20\x20\x20var definition = definitions[name];\n\
-             \x20\x20\x20\x20if (!definition) { if (config.strict !== false) { var error = new TypeError('Unknown option --' + name); error.code = 'ERR_PARSE_ARGS_UNKNOWN_OPTION'; throw error; } definition = { type: 'boolean' }; }\n\
-             \x20\x20\x20\x20var strict = config.strict !== false, supplied = typeof value === 'string';\n\
-             \x20\x20\x20\x20if (strict && definition.type === 'boolean' && supplied) { var error = new TypeError('Option --' + name + ' does not take an argument'); error.code = 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE'; throw error; }\n\
-             \x20\x20\x20\x20if (strict && definition.type === 'string' && (value === undefined || (!inlineValue && supplied && value.length > 1 && value.charAt(0) === '-'))) { var error = new TypeError(value === undefined ? 'Option --' + name + ' argument is missing' : 'Option --' + name + ' argument is ambiguous'); error.code = 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE'; throw error; }\n\
-             \x20\x20\x20\x20if (definition.type === 'string' && value !== undefined) value = String(value);\n\
-             \x20\x20\x20\x20else if (value === undefined) value = true;\n\
-             \x20\x20\x20\x20else if (strict || !supplied) value = Boolean(value);\n\
-             \x20\x20\x20\x20if (definition.multiple) (values[name] || (values[name] = [])).push(value); else values[name] = value;\n\
-             \x20\x20\x20\x20tokens.push({ kind: 'option', index: optionIndex, name: name, rawName: rawName, value: definition.type === 'string' || (!strict && supplied) ? (supplied ? value : undefined) : undefined, inlineValue: inlineValue });\n\
-             \x20\x20}\n\
-             \x20\x20function addPositional(value, index) { if (!allowPositionals) { var error = new TypeError('Unexpected argument ' + value); error.code = 'ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL'; throw error; } positionals.push(value); tokens.push({ kind: 'positional', index: index, value: value }); }\n\
-             \x20\x20for (var index = 0; index < args.length; index++) {\n\
-             \x20\x20\x20\x20var argument = args[index];\n\
-             \x20\x20\x20\x20if (argument === '--') { tokens.push({ kind: 'option-terminator', index: index }); for (index++; index < args.length; index++) addPositional(args[index], index); break; }\n\
-             \x20\x20\x20\x20if (argument.slice(0, 2) === '--') {\n\
-             \x20\x20\x20\x20\x20\x20var optionIndex = index, equal = argument.indexOf('='), name = argument.slice(2, equal < 0 ? undefined : equal), value = equal < 0 ? undefined : argument.slice(equal + 1), rawName = '--' + name, definition = definitions[name];\n\
-             \x20\x20\x20\x20\x20\x20if (name.slice(0, 3) === 'no-' && config.allowNegative && definitions[name.slice(3)] && definitions[name.slice(3)].type === 'boolean') {\n\
-             \x20\x20\x20\x20\x20\x20\x20\x20if (equal < 0) { assign(name.slice(3), false, optionIndex, argument, undefined); continue; }\n\
-             \x20\x20\x20\x20\x20\x20\x20\x20if (config.strict !== false) { assign(name.slice(3), value, optionIndex, rawName, true); continue; }\n\
-             \x20\x20\x20\x20\x20\x20}\n\
-             \x20\x20\x20\x20\x20\x20if (equal < 0 && definition && definition.type === 'string' && index + 1 < args.length) value = args[++index];\n\
-             \x20\x20\x20\x20\x20\x20assign(name, value, optionIndex, rawName, equal < 0 ? (value === undefined ? undefined : false) : true);\n\
-             \x20\x20\x20\x20} else if (argument[0] === '-' && argument.length > 1) {\n\
-             \x20\x20\x20\x20\x20\x20var letters = argument.slice(1);\n\
-             \x20\x20\x20\x20\x20\x20for (var letterIndex = 0; letterIndex < letters.length; letterIndex++) {\n\
-             \x20\x20\x20\x20\x20\x20\x20\x20var optionIndex = index, character = letters.charAt(letterIndex), name = short[character] || character, definition = definitions[name], value, inlineValue = undefined;\n\
-             \x20\x20\x20\x20\x20\x20\x20\x20if (definition && definition.type === 'string') {\n\
-             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20value = letters.slice(letterIndex + 1);\n\
-             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20if (value !== '') inlineValue = true; else { value = args[index + 1]; if (value !== undefined) { index++; inlineValue = false; } }\n\
-             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20assign(name, value, optionIndex, '-' + character, inlineValue); break;\n\
-             \x20\x20\x20\x20\x20\x20\x20\x20}\n\
-             \x20\x20\x20\x20\x20\x20\x20\x20assign(name, undefined, optionIndex, '-' + character, undefined);\n\
-             \x20\x20\x20\x20\x20\x20}\n\
-             \x20\x20\x20\x20} else addPositional(argument, index);\n\
-             \x20\x20}\n\
-             \x20\x20ObjectKeys(definitions).forEach(function(name) { if (!Object.prototype.hasOwnProperty.call(values, name)) { var definition = definitions[name] || {}, defaultValue = definition.default; if (defaultValue !== undefined) values[name] = definition.multiple ? Array.from(defaultValue) : defaultValue; } });\n\
-             \x20\x20var result = { values: values, positionals: positionals }; if (config.tokens) result.tokens = tokens; return result;\n\
+             if (config === undefined) config = {};\n\
+             var args = parseArgsOwn(config, 'args'); if (args === undefined) args = (process.argv || []).slice(2);\n\
+             var strict = parseArgsOwn(config, 'strict'); if (strict === undefined) strict = true;\n\
+             var allowPositionals = parseArgsOwn(config, 'allowPositionals'); if (allowPositionals === undefined) allowPositionals = !strict;\n\
+             var returnTokens = parseArgsOwn(config, 'tokens'); if (returnTokens === undefined) returnTokens = false;\n\
+             var allowNegative = parseArgsOwn(config, 'allowNegative'); if (allowNegative === undefined) allowNegative = false;\n\
+             var options = parseArgsOwn(config, 'options'); if (options === undefined) options = Object.create(null);\n\
+             if (!Array.isArray(args)) throw argTypeError('args', 'an instance of Array', args);\n\
+             [['strict', strict], ['allowPositionals', allowPositionals], ['tokens', returnTokens], ['allowNegative', allowNegative]].forEach(function(entry) { if (typeof entry[1] !== 'boolean') throw argTypeError(entry[0], 'of type boolean', entry[1]); });\n\
+             if (options === null || typeof options !== 'object' || Array.isArray(options)) throw argTypeError('options', 'of type object', options);\n\
+             ObjectKeys(options).forEach(function(name) {\n\
+             var option = options[name], path = 'options.' + name;\n\
+             if (option === null || typeof option !== 'object' || Array.isArray(option)) throw argTypeError(path, 'of type object', option);\n\
+             var type = parseArgsOwn(option, 'type');\n\
+             if (type !== 'string' && type !== 'boolean') throw argTypeError(path + '.type', `('string|boolean')`, type);\n\
+             if (Object.prototype.hasOwnProperty.call(option, 'short')) {\n\
+             if (typeof option.short !== 'string') throw argTypeError(path + '.short', 'of type string', option.short);\n\
+             if (option.short.length !== 1) throw argValueError(path + '.short', option.short, 'must be a single character');\n\
+             }\n\
+             var multiple = parseArgsOwn(option, 'multiple');\n\
+             if (Object.prototype.hasOwnProperty.call(option, 'multiple') && typeof multiple !== 'boolean') throw argTypeError(path + '.multiple', 'of type boolean', multiple);\n\
+             var fallback = parseArgsOwn(option, 'default');\n\
+             if (fallback !== undefined) {\n\
+             if (multiple) { if (!Array.isArray(fallback)) throw argTypeError(path + '.default', 'an instance of Array', fallback); fallback.forEach(function(item, at) { if (typeof item !== type) throw argTypeError(path + '.default[' + at + ']', 'of type ' + type, item); }); }\n\
+             else if (typeof fallback !== type) throw argTypeError(path + '.default', 'of type ' + type, fallback);\n\
+             }\n\
+             });\n\
+             var negatedTokens = [], negatable = function(name) { return allowNegative && name.slice(0, 3) === 'no-' && !Object.prototype.hasOwnProperty.call(options, name) && Object.prototype.hasOwnProperty.call(options, name.slice(3)) && parseArgsOwn(options[name.slice(3)], 'type') === 'boolean'; };\n\
+             var tokens = parseArgsTokens(args, options, negatable, negatedTokens), result = { values: Object.create(null), positionals: [] };\n\
+             if (returnTokens) result.tokens = tokens;\n\
+             tokens.forEach(function(token) {\n\
+             if (token.kind === 'option') {\n\
+             var negated = negatedTokens.indexOf(token) >= 0;\n\
+             if (strict && token.inlineValue === true && negatable(token.name)) { var positive = token.name.slice(3), positiveShort = parseArgsOwn(options[positive], 'short'); throw parseArgsError('Option \\'' + (positiveShort ? '-' + positiveShort + ', ' : '') + '--' + positive + '\\' does not take an argument'); }\n\
+             if (strict) {\n\
+             if (!Object.prototype.hasOwnProperty.call(options, token.name)) throw (function() { var error = new TypeError('Unknown option \\'' + token.rawName + '\\'' + (allowPositionals ? '. To specify a positional argument starting with a \\'-\\', place it at the end of the command after \\'--\\', as in \\'-- ' + JSON.stringify(token.rawName) : '')); error.code = 'ERR_PARSE_ARGS_UNKNOWN_OPTION'; return error; })();\n\
+             var short = parseArgsOwn(options[token.name], 'short'), both = (short ? '-' + short + ', ' : '') + '--' + token.name, kind = parseArgsOwn(options[token.name], 'type');\n\
+             if (kind === 'string' && typeof token.value !== 'string') throw parseArgsError('Option \\'' + both + ' <value>\\' argument missing');\n\
+             if (kind === 'boolean' && token.value !== undefined && token.value !== null) throw parseArgsError('Option \\'' + both + '\\' does not take an argument');\n\
+             if (!token.inlineValue && typeof token.value === 'string' && token.value.length > 1 && token.value.charAt(0) === '-') {\n\
+             var example = token.rawName.slice(0, 2) === '--' ? '\\'' + token.rawName + '=-XYZ\\'' : '\\'--' + token.name + '=-XYZ\\' or \\'' + token.rawName + '-XYZ\\'';\n\
+             throw parseArgsError('Option \\'' + token.rawName + '\\' argument is ambiguous.\\nDid you forget to specify the option argument for \\'' + token.rawName + '\\'?\\nTo specify an option argument starting with a dash use ' + example + '.');\n\
+             }\n\
+             }\n\
+             if (token.name === '__proto__') return;\n\
+             var stored = negated ? false : (token.value === undefined || token.value === null ? true : token.value);\n\
+             if (parseArgsOwn(options[token.name], 'multiple')) { if (result.values[token.name] !== undefined) result.values[token.name].push(stored); else result.values[token.name] = [stored]; } else result.values[token.name] = stored;\n\
+             } else if (token.kind === 'positional') {\n\
+             if (!allowPositionals) throw (function() { var error = new TypeError('Unexpected argument \\'' + token.value + '\\'. This command does not take positional arguments'); error.code = 'ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL'; return error; })();\n\
+             result.positionals.push(token.value);\n\
+             }\n\
+             });\n\
+             ObjectKeys(options).forEach(function(name) { var fallback = parseArgsOwn(options[name], 'default'); if (fallback !== undefined && result.values[name] === undefined) result.values[name] = Array.isArray(fallback) ? fallback.slice() : fallback; });\n\
+             return result;\n\
              }\n\
              function strictDeep(actual, expected, seen) {\n\
              if (Object.is(actual, expected)) return true;\n\
@@ -309,11 +406,12 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              return true;\n\
              }\n\
              function isDeepStrictEqual(left, right) { return strictDeep(left, right); }\n\
-             var styleCodes = { reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29], doubleunderline: [21, 24], black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39], magenta: [35, 39], cyan: [36, 39], white: [37, 39], gray: [90, 39], grey: [90, 39], blackBright: [90, 39], redBright: [91, 39], greenBright: [92, 39], yellowBright: [93, 39], blueBright: [94, 39], magentaBright: [95, 39], cyanBright: [96, 39], whiteBright: [97, 39], bgBlack: [40, 49], bgRed: [41, 49], bgGreen: [42, 49], bgYellow: [43, 49], bgBlue: [44, 49], bgMagenta: [45, 49], bgCyan: [46, 49], bgWhite: [47, 49], bgGray: [100, 49], bgGrey: [100, 49], bgBlackBright: [100, 49], bgRedBright: [101, 49], bgGreenBright: [102, 49], bgYellowBright: [103, 49], bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49] };\n\
+             var styleCodes = { reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29], doubleunderline: [21, 24], black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39], magenta: [35, 39], cyan: [36, 39], white: [37, 39], bgBlack: [40, 49], bgRed: [41, 49], bgGreen: [42, 49], bgYellow: [43, 49], bgBlue: [44, 49], bgMagenta: [45, 49], bgCyan: [46, 49], bgWhite: [47, 49], framed: [51, 54], overlined: [53, 55], gray: [90, 39], redBright: [91, 39], greenBright: [92, 39], yellowBright: [93, 39], blueBright: [94, 39], magentaBright: [95, 39], cyanBright: [96, 39], whiteBright: [97, 39], bgGray: [100, 49], bgRedBright: [101, 49], bgGreenBright: [102, 49], bgYellowBright: [103, 49], bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49] };\n\
+             var styleAliases = { grey: 'gray', blackBright: 'gray', bgGrey: 'bgGray', bgBlackBright: 'bgGray' };\n\
              function styleText(format, text, options) {\n\
              \x20\x20if (typeof text !== 'string') throw argTypeError('text', 'of type string', text);\n\
              \x20\x20var names = Array.isArray(format) ? format : [format], left = '', right = '';\n\
-             \x20\x20names.forEach(function(name) { var code = styleCodes[name]; if (!code) { var formatError = new TypeError('The argument \\'format\\' must be one of: ' + ObjectKeys(styleCodes).map(function(key) { return \"'\" + key + \"'\"; }).join(', ') + '. Received ' + format); formatError.code = 'ERR_INVALID_ARG_VALUE'; throw formatError; } left += '\\u001b[' + code[0] + 'm'; right = '\\u001b[' + code[1] + 'm' + right; });\n\
+             \x20\x20names.forEach(function(name) { var code = styleCodes[Object.prototype.hasOwnProperty.call(styleAliases, name) ? styleAliases[name] : name]; if (!code) throw argValueError('format', name, 'must be one of: ' + ObjectKeys(styleCodes).map(function(key) { return \"'\" + key + \"'\"; }).join(', ')); left += '\\u001b[' + code[0] + 'm'; right = '\\u001b[' + code[1] + 'm' + right; });\n\
              \x20\x20var stream = options && options.stream !== undefined ? options.stream : process.stdout;\n\
              \x20\x20if (!(options && options.validateStream === false) && !(stream && stream.isTTY && (typeof stream.hasColors !== 'function' || stream.hasColors()))) return text;\n\
              \x20\x20return left + text + right;\n\
@@ -321,7 +419,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              var systemErrorNames = {'-1':'EPERM','-2':'ENOENT','-3':'ESRCH','-4':'EINTR','-5':'EIO','-6':'ENXIO','-7':'E2BIG','-8':'ENOEXEC','-9':'EBADF','-10':'ECHILD','-11':'EWOULDBLOCK','-12':'ENOMEM','-13':'EACCES','-14':'EFAULT','-16':'EBUSY','-17':'EEXIST','-18':'EXDEV','-19':'ENODEV','-20':'ENOTDIR','-21':'EISDIR','-22':'EINVAL','-23':'ENFILE','-24':'EMFILE','-25':'ENOTTY','-26':'ETXTBSY','-27':'EFBIG','-28':'ENOSPC','-29':'ESPIPE','-30':'EROFS','-31':'EMLINK','-32':'EPIPE','-33':'EDOM','-34':'ERANGE','-35':'EDEADLK','-36':'ENAMETOOLONG','-37':'ENOLCK','-38':'ENOSYS','-39':'ENOTEMPTY','-40':'ELOOP','-42':'ENOMSG','-43':'EIDRM','-60':'ENOSTR','-61':'ENODATA','-62':'ETIME','-63':'ENOSR','-67':'ENOLINK','-71':'EPROTO','-72':'EMULTIHOP','-74':'EBADMSG','-75':'EOVERFLOW','-84':'EILSEQ','-88':'ENOTSOCK','-89':'EDESTADDRREQ','-90':'EMSGSIZE','-91':'EPROTOTYPE','-92':'ENOPROTOOPT','-93':'EPROTONOSUPPORT','-95':'EOPNOTSUPP','-97':'EAFNOSUPPORT','-98':'EADDRINUSE','-99':'EADDRNOTAVAIL','-100':'ENETDOWN','-101':'ENETUNREACH','-102':'ENETRESET','-103':'ECONNABORTED','-104':'ECONNRESET','-105':'ENOBUFS','-106':'EISCONN','-107':'ENOTCONN','-110':'ETIMEDOUT','-111':'ECONNREFUSED','-113':'EHOSTUNREACH','-114':'EALREADY','-115':'EINPROGRESS','-116':'ESTALE','-122':'EDQUOT','-125':'ECANCELED'}; function getSystemErrorName(code) { return systemErrorNames[code] || 'Unknown system error ' + code; }\n\
              function isArray(value) { return Array.isArray(value); }\n\
              var types = globalThis.__thaw_util_types;\n\
-             module.exports = { inspect: inspect, format: format, formatWithOptions: formatWithOptions, inherits: inherits, promisify: promisify, callbackify: callbackify, deprecate: deprecate, debuglog: debuglog, isDeepStrictEqual: isDeepStrictEqual, styleText: styleText, getSystemErrorName: getSystemErrorName, isArray: isArray, stripVTControlCharacters: stripVTControlCharacters, toUSVString: toUSVString, parseArgs: parseArgs, TextEncoder: globalThis.TextEncoder, TextDecoder: globalThis.TextDecoder, types: types };\n\
+             module.exports = { inspect: inspect, format: format, formatWithOptions: formatWithOptions, inherits: inherits, promisify: promisify, callbackify: callbackify, deprecate: deprecate, aborted: aborted, transferableAbortController: transferableAbortController, transferableAbortSignal: transferableAbortSignal, getCallSites: getCallSites, getCallSite: getCallSite, debuglog: debuglog, isDeepStrictEqual: isDeepStrictEqual, styleText: styleText, getSystemErrorName: getSystemErrorName, isArray: isArray, stripVTControlCharacters: stripVTControlCharacters, toUSVString: toUSVString, parseArgs: parseArgs, TextEncoder: globalThis.TextEncoder, TextDecoder: globalThis.TextDecoder, types: types };\n\
              module.exports.default = module.exports; module.exports.__esModule = true;\n",
         ),
         "util/types" => Some(
