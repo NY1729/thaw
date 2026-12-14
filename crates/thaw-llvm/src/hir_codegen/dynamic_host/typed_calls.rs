@@ -391,7 +391,7 @@ impl<'ctx> HirCompiler<'ctx> {
         });
     }
 
-    fn track_fresh_event_key_handle(&mut self, handle: inkwell::values::IntValue<'ctx>) -> Result<(), String> {
+    pub(super) fn track_fresh_event_key_handle(&mut self, handle: inkwell::values::IntValue<'ctx>) -> Result<(), String> {
         let function_name = self.current_function().get_name().to_string_lossy().into_owned();
         if self.fresh_event_key_argument_scopes.iter().any(|scope| scope.function_name == function_name) {
             let entry = self.current_function().get_first_basic_block().unwrap();
@@ -3024,7 +3024,13 @@ impl<'ctx> HirCompiler<'ctx> {
                     self.compile_register_native_callback(std::slice::from_ref(callback), false)
                 };
                 self.thaw_js_call_arguments = saved;
-                let marker = self.compile_thaw_js_handle_marker(handle?.into_int_value())?;
+                let handle = handle?.into_int_value();
+                // the marker's graph takes its own lease; the registration lease is released with the call
+                // (`compile_register_native_callback` tracks its own result)
+                if receiver_first {
+                    self.track_fresh_event_key_handle(handle)?;
+                }
+                let marker = self.compile_thaw_js_handle_marker(handle)?;
                 self.compile_json_object_set_native(object, key.as_pointer_value(), marker, &HirType::Json)?;
                 self.builder
                     .build_call(
