@@ -119,11 +119,7 @@ pub(crate) fn install(interp: &mut Interp) {
     });
     // `__thaw_crypto_ctr_hex(gcm, keyhex, ivhex, offset, datahex)`: CTR, or the GCM payload when `gcm`.
     let ctr_hex = interp.native(|it, _, a| {
-        let (key, iv, value) = (
-            bytes_in(it, a, 1),
-            bytes_in(it, a, 2),
-            bytes_in(it, a, 4),
-        );
+        let (key, iv, value) = (bytes_in(it, a, 1), bytes_in(it, a, 2), bytes_in(it, a, 4));
         let offset = it.num(&arg(a, 3)) as usize;
         let result = if flag(a, 0) {
             sym_gcm_xor(&key, &iv, offset, &value)
@@ -149,8 +145,7 @@ pub(crate) fn install(interp: &mut Interp) {
     });
     // `__thaw_crypto_asymmetric_sign_hex(alg, pem, datahex)` / `_sign_pss_hex`: signature as hex.
     let sign = interp.native(|it, _, a| {
-        let result =
-            crypto_asymmetric_sign_hex(&s(it, a, 0), &s(it, a, 1), &bytes_in(it, a, 2));
+        let result = crypto_asymmetric_sign_hex(&s(it, a, 0), &s(it, a, 1), &bytes_in(it, a, 2));
         match result {
             Ok(signature) => Ok(Value::str(&hex_encode(&signature))),
             Err(message) => it.throw_error("Error", &message),
