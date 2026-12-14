@@ -86,9 +86,22 @@
   });
   defineUtil('debug', U.debuglog);
   defineUtil('getSystemErrorMap', function getSystemErrorMap() { return new Map(Object.keys(ERR_TABLE).map(function (k) { return [Number(k), ERR_TABLE[k]]; })); });
-  defineUtil('getSystemErrorMessage', function getSystemErrorMessage(err) {
+  function checkErrno(err) {
     if (typeof err !== 'number') throw argTypeError('err', 'of type number', err);
     if (err >= 0 || !Number.isSafeInteger(err)) { var e = new RangeError('The value of "err" is out of range. It must be a negative integer. Received ' + (Number.isInteger(err) ? String(err).replace(/\B(?=(\d{3})+(?!\d))/g, '_') : String(err))); e.code = 'ERR_OUT_OF_RANGE'; throw e; }
+  }
+  var baseCallbackify = U.callbackify, baseInherits = U.inherits;
+  U.callbackify = function callbackify(original) { if (typeof original !== 'function') throw argTypeError('original', 'of type function', original); return baseCallbackify(original); };
+  U.inherits = function inherits(ctor, superCtor) {
+    if (ctor === undefined || ctor === null) throw argTypeError('ctor', 'of type function', ctor);
+    if (superCtor === undefined || superCtor === null) throw argTypeError('superCtor', 'of type function', superCtor);
+    if (superCtor.prototype === undefined) { var e = new TypeError('The "superCtor.prototype" property must be of type object. Received undefined'); e.code = 'ERR_INVALID_ARG_TYPE'; throw e; }
+    return baseInherits(ctor, superCtor);
+  };
+  var baseSystemErrorName = U.getSystemErrorName;
+  U.getSystemErrorName = function getSystemErrorName(err) { checkErrno(err); return baseSystemErrorName(err); };
+  defineUtil('getSystemErrorMessage', function getSystemErrorMessage(err) {
+    checkErrno(err);
     var entry = ERR_TABLE[err]; return entry ? entry[1] : 'Unknown system error ' + Math.max(-2147483648, Math.min(2147483647, err));
   });
   defineUtil('setTraceSigInt', function setTraceSigInt(enable) {
