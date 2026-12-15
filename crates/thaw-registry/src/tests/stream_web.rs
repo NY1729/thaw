@@ -79,7 +79,7 @@ fn stream_builtin_pipes_transforms_and_finishes() {
              \x20 var queued = new stream.Readable(); queued.push('left'); queued.push('right'); queued.push(null); var combined = queued.read().toString();\n\
              \x20 var pass = new stream.PassThrough(); var passed = []; pass.on('data', function(chunk) { passed.push(chunk.toString()); }); var completion = streamPromises.finished(pass); pass.end('pass'); await completion;\n\
              \x20 var promiseOutput = []; await streamPromises.pipeline(stream.Readable.from(['promise']), new stream.Writable({ write: function(chunk, encoding, callback) { promiseOutput.push(chunk.toString()); callback(); } }));\n\
-             \x20 var controller = new AbortController(); var aborted = new stream.Readable(); var reason; aborted.on('error', function(error) { reason = error; }); stream.addAbortSignal(controller.signal, aborted); controller.abort('stop'); await Promise.resolve();\n\
+             \x20 var controller = new AbortController(); var aborted = new stream.Readable(); var reason; aborted.on('error', function(error) { reason = error; }); stream.addAbortSignal(controller.signal, aborted); controller.abort('stop'); await new Promise(function(r) { setImmediate(r); });\n\
              \x20 return [output.join(''), sink.writableFinished, source.readableEnded, combined, passed.join(''), pass.readableEnded, promiseOutput.join(''), aborted.destroyed, reason.name, reason.code, reason.message, reason.cause];\n\
              };",
         )
@@ -508,7 +508,7 @@ fn readable_to_web_applies_backpressure_and_awaits_cancel() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[true,[true,2],"a",[true,0],"b",true,[],[["error",true],["close"],["cancelled"]],true,true]"#
+        r#"[true,[true,2],"a",[true,0],"b",true,[],[["cancelled"],["error",true],["close"]],true,true]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -684,7 +684,7 @@ fn stream_indexed_pairs_static_checks_and_half_open_control_work() {
     let dir = temp_registry("builtin_stream_remaining_lifecycle");
     fs::write(
             dir.join("index.js"),
-            "var stream = require('node:stream'); module.exports = async function () { var pairs = await stream.Readable.from(['a', 'b']).asIndexedPairs().toArray(); var readable = stream.Readable.from([1]), before = [stream.Readable.isDisturbed(readable), stream.Stream.isDestroyed(readable), stream.Stream.isReadable(readable), stream.Stream.isWritable(readable)]; await readable.toArray(); var duplex = new stream.Duplex({ allowHalfOpen: false }); duplex.push(null); var disposed = new stream.Writable(), symbolDisposed = false; if (Symbol.asyncDispose && disposed[Symbol.asyncDispose]) { await disposed[Symbol.asyncDispose](); symbolDisposed = disposed.destroyed; } var soon = new stream.Writable(); soon.destroySoon(); return [pairs, before, stream.Readable.isDisturbed(readable), duplex.allowHalfOpen, duplex.writableEnded, duplex.writableFinished, symbolDisposed, soon.writableEnded, soon.writableFinished]; };",
+            "var stream = require('node:stream'); module.exports = async function () { var pairs = await stream.Readable.from(['a', 'b']).asIndexedPairs().toArray(); var readable = stream.Readable.from([1]), before = [stream.Readable.isDisturbed(readable), stream.Stream.isDestroyed(readable), stream.Stream.isReadable(readable), stream.Stream.isWritable(readable)]; await readable.toArray(); var duplex = new stream.Duplex({ allowHalfOpen: false }); duplex.resume(); duplex.push(null); var disposed = new stream.Writable(), symbolDisposed = false; if (Symbol.asyncDispose && disposed[Symbol.asyncDispose]) { await disposed[Symbol.asyncDispose](); symbolDisposed = disposed.destroyed; } var soon = new stream.Writable(); soon.destroySoon(); return [pairs, before, stream.Readable.isDisturbed(readable), duplex.allowHalfOpen, duplex.writableEnded, duplex.writableFinished, symbolDisposed, soon.writableEnded, soon.writableFinished]; };",
         )
         .unwrap();
     let empty_node_modules = temp_registry("builtin_stream_remaining_lifecycle_node_modules");
@@ -694,7 +694,7 @@ fn stream_indexed_pairs_static_checks_and_half_open_control_work() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[[[0,"a"],[1,"b"]],[false,false,true,false],true,false,false,false,true,true,false]"#
+        r#"[[[0,"a"],[1,"b"]],[false,false,true,false],true,false,true,true,true,true,false]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);

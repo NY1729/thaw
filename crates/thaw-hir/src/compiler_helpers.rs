@@ -44,6 +44,19 @@ pub fn aot_class_registration_symbol(class: &str) -> String {
 pub const AOT_BASE_HANDLE: &str = "__thaw_aot_base_handle";
 /// `(aot: Object) -> Bool`: whether `super()` of an AOT object with a JS base has returned.
 pub const AOT_CONSTRUCTED: &str = "__thaw_aot_constructed";
+/// The key of a field in the host's "written before `super()` returned" set: FNV-1a of the name cut to 52 bits
+/// (exact in an `f64`).
+pub fn pre_super_field_key(field: &str) -> f64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in field.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash & ((1 << 52) - 1)) as f64
+}
+/// `(aot: Object, key: F64) -> Bool`: records that an override wrote the field while `super()` was running.
+pub const AOT_MARK_WRITTEN: &str = "__thaw_aot_mark_written";
+/// `(aot: Object, key: F64) -> Bool`: whether the field was written while `super()` was running.
+pub const AOT_IS_WRITTEN: &str = "__thaw_aot_is_written";
 pub const JSON_HOST_INSTANCEOF: &str = "__thaw_json_host_instanceof";
 pub const JSON_STRINGIFY_DIRECT: &str = "__thaw_json_stringify_direct";
 pub const JSON_UNDEFINED: &str = "__thaw_json_undefined";
@@ -156,6 +169,14 @@ pub const HOST_PROVIDED_HELPERS: &[(&str, &str)] = &[
     ),
     (
         AOT_CONSTRUCTED,
+        "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
+    ),
+    (
+        AOT_MARK_WRITTEN,
+        "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
+    ),
+    (
+        AOT_IS_WRITTEN,
         "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
     ),
     // thaw-llvm intrinsic (Var call) producing the Json undefined

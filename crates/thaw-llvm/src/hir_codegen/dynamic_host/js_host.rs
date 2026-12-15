@@ -1941,6 +1941,29 @@ impl<'ctx> HirCompiler<'ctx> {
         ).map(Into::into).map_err(|error| error.to_string())
     }
 
+    /// `__thaw_aot_mark_written(object, key)` / `__thaw_aot_is_written(object, key)`: the fields an override wrote
+    /// while `super()` was still running (see `thaw_tjs_aot_written`).
+    pub(super) fn compile_aot_written(
+        &mut self,
+        args: &[HirExpr],
+        mark: bool,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let [object, key] = args else {
+            return Err("__thaw_aot_*_written expects the object and the field key".into());
+        };
+        self.js_mark_handles_used();
+        let object = self.compile_expr(object)?;
+        let key = self.compile_expr(key)?;
+        let flag = self.builder.build_call(
+            self.module.get_function("thaw_tjs_aot_written").unwrap(),
+            &[object.into(), key.into(), self.context.i8_type().const_int(u64::from(mark), false).into()],
+            "aot_written",
+        ).map_err(|error| error.to_string())?.try_as_basic_value().basic().unwrap().into_int_value();
+        self.builder.build_int_compare(
+            IntPredicate::NE, flag, self.context.i8_type().const_zero(), "aot_written_bool",
+        ).map(Into::into).map_err(|error| error.to_string())
+    }
+
     /// Unpacks a `{handle, error}` host result: stores the error as the pending exception and branches to the
     /// handler when set; returns the handle.
     fn finish_handle_result(

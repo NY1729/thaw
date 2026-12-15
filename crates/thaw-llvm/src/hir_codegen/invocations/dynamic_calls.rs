@@ -237,6 +237,8 @@ impl<'ctx> HirCompiler<'ctx> {
             "__thaw_register_aot_class" => self.compile_register_aot_class(args),
             "__thaw_aot_base_handle" => self.compile_aot_base_handle(args),
             "__thaw_aot_constructed" => self.compile_aot_constructed(args),
+            "__thaw_aot_mark_written" => self.compile_aot_written(args, true),
+            "__thaw_aot_is_written" => self.compile_aot_written(args, false),
             "loadNativeAddon" => self.compile_load_native_addon(args),
             "loadNativeAddonEmbedded" => self.compile_load_embedded_native_addon(args),
             "embedExecutable" => self.compile_embed_executable(args),

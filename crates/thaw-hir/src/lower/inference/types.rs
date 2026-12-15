@@ -3320,7 +3320,9 @@ impl<'a> FnLowerer<'a> {
                     | crate::compiler_helpers::AOT_EVAL_CLASS_HANDLE
                     | crate::compiler_helpers::REGISTER_AOT_CLASS
                     | crate::compiler_helpers::AOT_BASE_HANDLE => return Ok(HirType::JsValue),
-                    crate::compiler_helpers::AOT_CONSTRUCTED => return Ok(HirType::Bool),
+                    crate::compiler_helpers::AOT_CONSTRUCTED
+                    | crate::compiler_helpers::AOT_MARK_WRITTEN
+                    | crate::compiler_helpers::AOT_IS_WRITTEN => return Ok(HirType::Bool),
                     "loadNativeAddon" => return Ok(HirType::Bool),
                     "loadNativeAddonEmbedded" => return Ok(HirType::Bool),
                     "embedExecutable" => return Ok(HirType::Str),

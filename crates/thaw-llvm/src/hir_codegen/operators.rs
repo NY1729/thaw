@@ -424,7 +424,9 @@ impl<'ctx> HirCompiler<'ctx> {
                         }
                         "__thaw_symbol_to_string" => return Some(HirType::Str),
                         "__thaw_symbol_key" => return Some(HirType::Str),
-                        thaw_hir::compiler_helpers::AOT_CONSTRUCTED => return Some(HirType::Bool),
+                        thaw_hir::compiler_helpers::AOT_CONSTRUCTED
+                        | thaw_hir::compiler_helpers::AOT_MARK_WRITTEN
+                        | thaw_hir::compiler_helpers::AOT_IS_WRITTEN => return Some(HirType::Bool),
                         "__thaw_string_length"
                         | "__thaw_string_to_number"
                         | "__thaw_bool_to_number"
