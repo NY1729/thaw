@@ -22,12 +22,16 @@ looks for the whole class: what a process prints and returns when something goes
 
     THAW=target/release/thaw tools/failure-conformance/run.sh [OUT_DIR] [--only SUBSTR] [--write-baseline]
 
-Environment: `NODE`, `FC_BUILD_BUDGET` (max builds per program spent isolating build failures, 0 = unlimited; a local run behind a contended build lock may cap it, the remaining cases then read `not isolated`), `FC_JOBS` (default 3), `FC_RUN_TIMEOUT` (20 s), `FC_BUILD_TIMEOUT` (900 s), `FC_RLIMIT_AS` (8 GiB, applied
+Environment: `NODE`, `FC_BUILD_BUDGET` (max builds per program spent isolating build failures, 0 = unlimited; a local run behind a contended build lock may cap it, the remaining cases then read `not isolated`), `FC_JOBS` (default 3), `FC_RUN_TIMEOUT` (20 s), `FC_BUILD_TIMEOUT` (900 s; the workflow sets 600 s, the limit of one whole-program build), `FC_PROBE_TIMEOUT` (180 s; the workflow sets 120 s, the limit of each single-case build described below), `FC_RLIMIT_AS` (8 GiB, applied
 to thaw binaries through `prlimit`), `FC_BUILD_WRAP` (command prefix for each `thaw build`, e.g. a `systemd-run` slice).
 Output in OUT_DIR: `summary.md` (counts, failure families, per group), `report.tsv` (one row per case), `results/<id>.json`
 (raw and normalised streams for both sides).
 
-A group build that fails is narrowed (source offsets in the diagnostic, then the cases that contain the quoted construct, then bisection), so only the cases that fail to compile alone are BUILD-FAIL.
+A group build that fails is narrowed (source offsets in the diagnostic, then the cases that contain the quoted construct, then bisection), so only the cases that fail to compile alone are BUILD-FAIL. A build that times out (the compiler stalls on some case) is not bisected: each case of that program is built alone with `FC_PROBE_TIMEOUT`, a case that still times out reads `error: build timed out` (BUILD-FAIL), and the others run from their own binaries. `run.py` prints the duration of every build and of each stage to stderr.
+
+## Schedule
+
+The workflow `.github/workflows/failure-conformance.yml` runs nightly and on demand (`workflow_dispatch`, optional `only` input), not on pull requests: the whole matrix takes about 20 minutes on a CI runner. The job is non-gating; read the step summary, and `fc.log` in the uploaded artifact for the build and stage timings.
 
 ## Classes
 

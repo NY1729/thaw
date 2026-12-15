@@ -30,6 +30,10 @@ import gen  # noqa: E402
 
 RUN_TIMEOUT = int(os.environ.get("FC_RUN_TIMEOUT", "20"))
 BUILD_TIMEOUT = int(os.environ.get("FC_BUILD_TIMEOUT", "900"))
+# A program whose build timed out holds at least one case that makes the compiler stall: its cases are then built one by
+# one, each with this shorter limit, instead of bisecting with a full BUILD_TIMEOUT at every level.
+PROBE_TIMEOUT = int(os.environ.get("FC_PROBE_TIMEOUT", "180"))
+TIMED_OUT = "error: build timed out"
 BUDGET = int(os.environ.get("FC_BUILD_BUDGET", "0"))  # max builds per program before unisolated failures are given up on (0 = no limit)
 AS_LIMIT = int(os.environ.get("FC_RLIMIT_AS", str(8 << 30)))
 CRASH = {signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE}
@@ -175,7 +179,7 @@ def node_ok(node):
 DIAG_RE = re.compile(r"([\w./\-]+\.ts):(\d+):\d+")
 
 
-def build(cfg, name, subset):
+def build(cfg, name, subset, timeout=BUILD_TIMEOUT):
     """Build `subset` cases of a program; returns (ok, binary, src, diag). Cached by content hash of the program
     text (a binary or a `.diag` next to it), so a rerun with the same thaw only builds what changed."""
     wd = os.path.join(cfg.out, "thaw", "work", name)
@@ -189,13 +193,15 @@ def build(cfg, name, subset):
         return False, bin_, src, open(src + ".diag", encoding="utf-8").read()
     with open(src, "w", encoding="utf-8") as fh:
         fh.write(text)
+    started = time.time()
     try:
         p = subprocess.run(cfg.wrap + [cfg.thaw, "build", src, "-o", bin_], cwd=wd, env=case_env(cfg, name),
-                           capture_output=True, text=True, timeout=BUILD_TIMEOUT, stdin=subprocess.DEVNULL)
+                           capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         diag = (p.stdout + p.stderr).strip()
         ok = p.returncode == 0 and os.path.exists(bin_)
     except subprocess.TimeoutExpired:
-        diag, ok = "error: build timed out", False
+        diag, ok = TIMED_OUT, False
+    print(f"build {name} {len(subset)} cases: {'ok' if ok else 'FAIL'} in {time.time() - started:.1f}s", file=sys.stderr, flush=True)
     if not ok:
         with open(src + ".diag", "w", encoding="utf-8") as fh:
             fh.write(diag)
@@ -235,6 +241,13 @@ def build_program(cfg, prog):
     (they become BUILD-FAIL) and rebuilds the rest; with no located case it is bisected."""
     res, nb = {}, [0]
 
+    def probe(subset):
+        # each case alone: a stalling case times out by itself, the others build in seconds and run from their own binary
+        with cf.ThreadPoolExecutor(cfg.jobs) as ex:
+            for c, (ok, bin_, src, diag) in zip(subset, ex.map(lambda c: build(cfg, prog["name"], [c], PROBE_TIMEOUT), subset)):
+                nb[0] += 1
+                res[c["id"]] = (bin_ if ok else None, src, "" if ok else diag)
+
     def go(subset):
         if not subset:
             return
@@ -243,6 +256,9 @@ def build_program(cfg, prog):
         if ok:
             for c in subset:
                 res[c["id"]] = (bin_, src, "")
+            return
+        if diag == TIMED_OUT and len(subset) > 1:
+            probe(subset)
             return
         bad = sites(diag, src, subset)
         if bad == ["*"]:  # located in the shared header (imports, helpers): every case of the program fails the same way
@@ -276,10 +292,13 @@ def build_program(cfg, prog):
 
 def thaw_stage(cfg, progs, cases_by_id):
     built, nbuilds = {}, 0
+    started = time.time()
     with cf.ThreadPoolExecutor(cfg.jobs) as ex:
         for res, n in ex.map(lambda p: build_program(cfg, p), progs):
             built.update(res)
             nbuilds += n
+    print(f"stage builds: {nbuilds} builds in {time.time() - started:.0f}s", file=sys.stderr, flush=True)
+    started = time.time()
     def one(cid):
         bin_, src, diag = built[cid]
         c = cases_by_id[cid]
@@ -289,7 +308,9 @@ def thaw_stage(cfg, progs, cases_by_id):
         r["paths"] = [bin_, src, os.path.dirname(bin_), cfg.work, cfg.out]
         return cid, r
     with cf.ThreadPoolExecutor(cfg.jobs) as ex:
-        return dict(ex.map(one, list(built))), nbuilds
+        ran = dict(ex.map(one, list(built)))
+    print(f"stage runs: {len(ran)} cases in {time.time() - started:.0f}s", file=sys.stderr, flush=True)
+    return ran, nbuilds
 
 
 # ---------------------------------------------------------------- classification
@@ -382,7 +403,9 @@ def main(argv):
     cases = [{"id": c["id"], "mode": c["mode"], "merge": c["merge"], "prog": p["name"]}
              for p in man["programs"] for c in p["cases"]]
     cases_by_id = {c["id"]: c for c in cases}
+    started = time.time()
     node = node_stage(cfg, cases)
+    print(f"stage node: {len(node)} cases in {time.time() - started:.0f}s", file=sys.stderr, flush=True)
     if cfg.node_only:
         bad = [i for i, r in node.items() if r["timeout"]]
         with open(os.path.join(cfg.out, "node-only.tsv"), "w") as fh:
