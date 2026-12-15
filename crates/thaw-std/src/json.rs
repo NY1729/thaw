@@ -905,6 +905,25 @@ pub unsafe extern "C" fn thaw_non_arrow_receiver_new(kind: u8, word: u64) -> *mu
     payload
 }
 
+/// Drops the host lease a kind-8 receiver payload holds (it is otherwise released only at the next arena reset,
+/// which a microtask-only chain never reaches). Only for a callback whose body cannot keep the receiver.
+///
+/// # Safety
+/// `payload` must be null or a payload made by `thaw_non_arrow_receiver_new` that no longer runs.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_non_arrow_receiver_release(payload: *mut u64) {
+    if payload.is_null() || unsafe { payload.read() } != 8 {
+        return;
+    }
+    let owner = unsafe { payload.add(2).read() } as *mut Value;
+    if !owner.is_null() {
+        unsafe {
+            payload.add(2).write(0);
+            thaw_json_destroy(owner);
+        }
+    }
+}
+
 fn host_key_json(key: &[u8]) -> CString {
     // The compiler spells `Symbol.<wellKnown>` as the `\x1f@@name` sentinel string; a live handle needs the Symbol.
     const WELL_KNOWN: [&str; 15] = [

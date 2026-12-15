@@ -120,6 +120,9 @@ struct Cx {
     root: String,
     /// Counting run: tally the allowed uses of each name instead of rewriting.
     counting: bool,
+    /// Counting run over a callback body for its `Json` parameters: also allow the uses that never keep the
+    /// parameter's box (see `allow_json_param_use`).
+    json_mode: bool,
     next: std::cell::Cell<usize>,
     allowed: std::cell::RefCell<std::collections::HashMap<String, usize>>,
 }
@@ -158,6 +161,7 @@ fn only_borrowed(name: &str, rest: &[HirStmt], root: &str) -> bool {
     let cx = Cx {
         root: String::new(),
         counting: true,
+        json_mode: false,
         next: Default::default(),
         allowed: Default::default(),
     };
@@ -263,7 +267,137 @@ fn visit_stmts(stmts: &mut [HirStmt], cx: &Cx) {
     }
 }
 
+/// The uses of a `Json` callback parameter that never keep its box pointer (they read it, or build a fresh
+/// value / handle from it, or copy it into the argument array of a dynamic call that is consumed by the call).
+fn allow_json_param_use(expr: &HirExpr, cx: &Cx) {
+    let allow_var = |expr: &HirExpr| {
+        if let HirExpr::Var(name) = expr {
+            cx.allow(name);
+        }
+    };
+    match expr {
+        HirExpr::JsonAsNative(inner, HirType::JsValue)
+        | HirExpr::JsonAsNumber(inner)
+        | HirExpr::JsonAsBool(inner)
+        | HirExpr::JsonGet(inner, _)
+        | HirExpr::JsonIndex(inner, _) => allow_var(inner),
+        HirExpr::Call(callee, args) => {
+            // the arguments array of a dynamic call is consumed by the call; the `{ value }` wrapper that boxes
+            // it as a `Json` array clones every element (`thaw_json_array_push_json`), it does not keep the box
+            let consumes_array = match callee.as_ref() {
+                HirExpr::Var(f) => {
+                    if matches!(f.as_str(), "__thaw_json_is_nullish" | "__thaw_json_typeof") {
+                        args.iter().for_each(allow_var);
+                    }
+                    f.starts_with("callDynamic") || f.starts_with("__thaw_call_selected_dynamic")
+                }
+                HirExpr::Lambda(_, params, _, _) => {
+                    !params.is_empty()
+                        && params
+                            .iter()
+                            .all(|p| p.name.starts_with("__thaw_json_wrap_value_"))
+                }
+                _ => false,
+            };
+            if consumes_array {
+                for arg in args {
+                    if let HirExpr::ArrayLit(elements) = arg {
+                        elements.iter().for_each(allow_var);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// For each parameter of a registered callback closure (a hidden receiver included, as `false`), whether the
+/// closure body provably never keeps the pointer of that `Json` parameter: every occurrence of its name is a
+/// use `allow_json_param_use` accepts. Anything else (assignment, capture, store, return, a call argument, a
+/// spread, an unknown expression) leaves it `false`, as does a closure whose body is not visible.
+pub fn non_escaping_json_params(closure: &HirExpr) -> Vec<bool> {
+    let mut inner = closure;
+    while let HirExpr::TypedClosure(_, body) | HirExpr::NonArrowFunction(body) = inner {
+        inner = body;
+    }
+    let HirExpr::Lambda(_, params, _, body) = inner else {
+        return Vec::new();
+    };
+    let whole = format!("{closure:?}");
+    params
+        .iter()
+        .map(|param| {
+            // a `JsValue` receiver is only released early when no nested closure can hold its payload
+            if param.ty == HirType::NonArrowReceiver(Box::new(HirType::JsValue)) {
+                return !name_inside_nested_lambda(
+                    &format!("{body:?}"),
+                    &format!("{:?}", param.name),
+                );
+            }
+            if param.ty != HirType::Json {
+                return false;
+            }
+            let cx = Cx {
+                root: String::new(),
+                counting: true,
+                json_mode: true,
+                next: Default::default(),
+                allowed: Default::default(),
+            };
+            let mut copy = body.as_ref().clone();
+            visit_expr(&mut copy, &cx);
+            let allowed = cx.allowed.borrow().get(&param.name).copied().unwrap_or(0);
+            // the parameter declaration accounts for exactly one occurrence
+            whole.matches(&format!("{:?}", param.name)).count() == allowed + 1
+        })
+        .collect()
+}
+
+/// Whether the quoted `name` occurs inside a `...Lambda(...)` of the Debug text `text` (a closure that may outlive
+/// the call and hold what it captured). String literals are skipped so their parentheses do not count.
+fn name_inside_nested_lambda(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut in_string = false;
+    let mut starts = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if in_string => index += 1,
+            b'"' => in_string = !in_string,
+            b'L' if !in_string && text[index..].starts_with("Lambda(") => starts.push(index),
+            _ => {}
+        }
+        index += 1;
+    }
+    starts.into_iter().any(|start| {
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut end = text.len();
+        let mut index = start;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' if in_string => index += 1,
+                b'"' => in_string = !in_string,
+                b'(' if !in_string => depth += 1,
+                b')' if !in_string => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = index;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        text[start..end].contains(name)
+    })
+}
+
 fn visit_expr(expr: &mut HirExpr, cx: &Cx) {
+    if cx.json_mode {
+        allow_json_param_use(expr, cx);
+    }
     match expr {
         HirExpr::NonArrowThis { payload, .. } => visit_expr(payload, cx),
         HirExpr::NonArrowReceiverPack { value, .. } => visit_expr(value, cx),
@@ -460,6 +594,7 @@ pub fn release_jsvalue_locals(program: &mut HirProgram) {
     let cx_for = |root: String| Cx {
         root,
         counting: false,
+        json_mode: false,
         next: Default::default(),
         allowed: Default::default(),
     };
@@ -570,5 +705,158 @@ mod tests {
         let mut p = program(vec![fresh_let(), ret]);
         release_jsvalue_locals(&mut p);
         assert_eq!(p.functions[0].body.len(), 2);
+    }
+
+    fn json_param(name: &str) -> HirParam {
+        HirParam {
+            name: name.into(),
+            ty: HirType::Json,
+        }
+    }
+
+    /// A callback `(chunk: Json) => { <stmts> }` as the native-callback registration sees it.
+    fn callback(stmts: Vec<HirStmt>) -> HirExpr {
+        HirExpr::Lambda(
+            vec![],
+            vec![json_param("chunk")],
+            HirType::Void,
+            Box::new(HirExpr::Block(stmts)),
+        )
+    }
+
+    fn chunk() -> HirExpr {
+        HirExpr::Var("chunk".into())
+    }
+
+    fn non_escaping(stmts: Vec<HirStmt>) -> bool {
+        non_escaping_json_params(&callback(stmts)) == vec![true]
+    }
+
+    #[test]
+    fn json_param_only_read_or_forwarded_is_non_escaping() {
+        assert!(non_escaping(vec![]));
+        // `cb(null, chunk)`
+        assert!(non_escaping(vec![HirStmt::Expr(call(
+            "callDynamicValueHandle",
+            vec![
+                HirExpr::JsonAsNative(Box::new(HirExpr::Var("cb".into())), HirType::JsValue),
+                HirExpr::ArrayLit(vec![HirExpr::Lit(HirLit::Null), chunk()]),
+            ],
+        ))]));
+        // `chunk.length`, `chunk == null`, `chunk as JsValue`
+        assert!(non_escaping(vec![
+            HirStmt::Expr(HirExpr::JsonGet(Box::new(chunk()), "length".into())),
+            HirStmt::Expr(call("__thaw_json_is_nullish", vec![chunk()])),
+            HirStmt::Expr(HirExpr::JsonAsNative(Box::new(chunk()), HirType::JsValue)),
+        ]));
+    }
+
+    #[test]
+    fn json_param_that_may_be_kept_is_escaping() {
+        let global_store = HirStmt::Expr(HirExpr::Assign("g".into(), Box::new(chunk())));
+        let local = HirStmt::Let("copy".into(), HirType::Json, chunk());
+        let field = HirStmt::Expr(HirExpr::JsonSet(
+            Box::new(HirExpr::Var("o".into())),
+            Box::new(HirExpr::Lit(HirLit::Str("k".into()))),
+            Box::new(chunk()),
+            HirType::Json,
+            true,
+        ));
+        let captured = HirStmt::Expr(HirExpr::Lambda(
+            vec![json_param("chunk")],
+            vec![],
+            HirType::Json,
+            Box::new(chunk()),
+        ));
+        let in_array = HirStmt::Let(
+            "a".into(),
+            HirType::Array(Box::new(HirType::Json)),
+            HirExpr::ArrayLit(vec![chunk()]),
+        );
+        let returned = HirStmt::Return(Some(chunk()));
+        let passed = HirStmt::Expr(call("sink", vec![chunk()]));
+        let spread = HirStmt::Expr(HirExpr::ArrayConcat(vec![chunk()], HirType::Json));
+        let awaited = HirStmt::Expr(HirExpr::Await(Box::new(chunk())));
+        // an argument array that is not consumed by a dynamic call keeps the element
+        let array_to_other_call =
+            HirStmt::Expr(call("sink", vec![HirExpr::ArrayLit(vec![chunk()])]));
+        for (name, stmt) in [
+            ("assigned to a global", global_store),
+            ("assigned to a local", local),
+            ("stored into an object", field),
+            ("captured by a closure", captured),
+            ("stored into an array", in_array),
+            ("returned", returned),
+            ("passed to a non-callee call", passed),
+            ("spread", spread),
+            ("awaited", awaited),
+            ("array handed to another call", array_to_other_call),
+        ] {
+            assert!(!non_escaping(vec![stmt]), "{name} must count as escaping");
+        }
+        // one escaping use among allowed ones still escapes
+        assert!(!non_escaping(vec![
+            HirStmt::Expr(HirExpr::JsonGet(Box::new(chunk()), "length".into())),
+            HirStmt::Return(Some(chunk())),
+        ]));
+        // a closure the body is not visible for is escaping
+        assert!(non_escaping_json_params(&HirExpr::Var("f".into())).is_empty());
+    }
+
+    #[test]
+    fn json_param_after_the_hidden_receiver_keeps_its_position() {
+        let lambda = HirExpr::Lambda(
+            vec![],
+            vec![
+                HirParam {
+                    name: "this".into(),
+                    ty: HirType::NonArrowReceiver(Box::new(HirType::JsValue)),
+                },
+                json_param("chunk"),
+            ],
+            HirType::Void,
+            Box::new(HirExpr::Block(vec![])),
+        );
+        assert_eq!(non_escaping_json_params(&lambda), vec![true, true]);
+    }
+
+    #[test]
+    fn receiver_captured_by_a_nested_closure_is_kept() {
+        let receiver = || HirParam {
+            name: "this".into(),
+            ty: HirType::NonArrowReceiver(Box::new(HirType::JsValue)),
+        };
+        let nested = HirExpr::Lambda(
+            vec![],
+            vec![],
+            HirType::Void,
+            Box::new(HirExpr::Block(vec![HirStmt::Expr(HirExpr::Var(
+                "this".into(),
+            ))])),
+        );
+        let lambda = HirExpr::Lambda(
+            vec![],
+            vec![receiver()],
+            HirType::Void,
+            Box::new(HirExpr::Block(vec![HirStmt::Expr(call(
+                "setTimeout",
+                vec![nested],
+            ))])),
+        );
+        assert_eq!(non_escaping_json_params(&lambda), vec![false]);
+        // a use outside any closure, with a string literal holding parentheses, does not count as captured
+        let plain = HirExpr::Lambda(
+            vec![],
+            vec![receiver()],
+            HirType::Void,
+            Box::new(HirExpr::Block(vec![
+                HirStmt::Expr(call(
+                    "f",
+                    vec![HirExpr::Lit(HirLit::Str("Lambda(\"this\")".into()))],
+                )),
+                HirStmt::Expr(HirExpr::Var("this".into())),
+            ])),
+        );
+        assert_eq!(non_escaping_json_params(&plain), vec![true]);
     }
 }

@@ -6,6 +6,18 @@
 // slower than the legacy replacer for a 4 MiB Buffer), so a callback that also
 // takes a byte-buffer parameter keeps the legacy wrapper; speed up the graph
 // encoder's byte path to drop this.
+/// `thaw_hir::non_escaping_json_params` of a callback closure, lined up with the callback's function-type
+/// parameters (the closure may take a hidden receiver the type does not list). Empty (everything escaping) when
+/// the two cannot be lined up.
+fn aligned_non_escaping_json(closure_expr: &HirExpr, param_count: usize) -> Vec<bool> {
+    let mut flags = thaw_hir::non_escaping_json_params(closure_expr);
+    if flags.len() < param_count {
+        return Vec::new();
+    }
+    flags.drain(..flags.len() - param_count);
+    flags
+}
+
 pub(super) fn json_callback_wants_graph(params: &[HirType]) -> bool {
     let takes_byte_buffer = params.iter().any(|param| param.is_bytes()
         || matches!(param, HirType::Array(element) if **element == HirType::F64));
@@ -1086,11 +1098,12 @@ impl<'ctx> HirCompiler<'ctx> {
         String,
     > {
         let key = format!(
-            "{params:?}|{ret:?}|{defer_promise}|{rest_start:?}|{graph_mode}|{graph_wire}|{method_mode}|{:?}|{}",
-            self.optional_native_args, self.compiling_js_dynamic_arguments,
+            "{params:?}|{ret:?}|{defer_promise}|{rest_start:?}|{graph_mode}|{graph_wire}|{method_mode}|{:?}|{}|{:?}",
+            self.optional_native_args, self.compiling_js_dynamic_arguments, self.callback_non_escaping_json,
         );
         if let Some(&(adapter, finish)) = self.value_callback_cache.get(&key) {
             self.optional_native_args.clear();
+            self.callback_non_escaping_json.clear();
             return Ok((adapter, closure, finish));
         }
         let (adapter, closure, finish) = self.compile_value_callback_adapter(
@@ -1120,6 +1133,7 @@ impl<'ctx> HirCompiler<'ctx> {
         String,
     > {
         let optional_args = std::mem::take(&mut self.optional_native_args);
+        let non_escaping_json = std::mem::take(&mut self.callback_non_escaping_json);
         let graph_native_method = graph_mode && !method_mode;
         let callback_name = format!("__thaw_napi_value_callback_{}", self.next_lambda);
         self.next_lambda += 1;
@@ -1587,7 +1601,9 @@ impl<'ctx> HirCompiler<'ctx> {
             self.compile_release_handles_on_settle(promise, &deferred_handles, true)?;
             for (position, value) in argument_json.iter().copied().enumerate() {
                 let param = position.checked_sub(holder_offset).and_then(|index| params.get(index));
-                self.compile_release_callback_json_argument(value, param, "deferred_callback_argument")?;
+                let non_escaping = position.checked_sub(holder_offset)
+                    .is_some_and(|index| non_escaping_json.get(index).copied().unwrap_or(false));
+                self.compile_release_callback_json_argument(value, param, non_escaping, "deferred_callback_argument")?;
             }
             self.builder.build_call(
                 self.module.get_function("thaw_json_destroy").unwrap(),
@@ -1835,7 +1851,9 @@ impl<'ctx> HirCompiler<'ctx> {
         {
             for (position, value) in argument_json.into_iter().enumerate() {
                 let param = position.checked_sub(holder_offset).and_then(|index| params.get(index));
-                self.compile_release_callback_json_argument(value, param, "native_callback_json")?;
+                let non_escaping = position.checked_sub(holder_offset)
+                    .is_some_and(|index| non_escaping_json.get(index).copied().unwrap_or(false));
+                self.compile_release_callback_json_argument(value, param, non_escaping, "native_callback_json")?;
             }
             self.builder
                 .build_call(
@@ -1883,6 +1901,19 @@ impl<'ctx> HirCompiler<'ctx> {
                         "release_native_callback_receiver",
                     )
                     .map_err(|error| error.to_string())?;
+                // the payload's own lease (kept until the next arena reset otherwise) is dropped too when the
+                // body provably holds no closure over the receiver
+                if non_escaping_json.first().copied().unwrap_or(false) {
+                    if let BasicMetadataValueEnum::PointerValue(payload) = callback_args[1] {
+                        self.builder
+                            .build_call(
+                                self.module.get_function("thaw_non_arrow_receiver_release").unwrap(),
+                                &[payload.into()],
+                                "release_native_callback_receiver_payload",
+                            )
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
             }
         }
         // A `JsValue` result is an owned handle (returns retain borrowed reads); only the graph encoder takes its own
@@ -2016,9 +2047,12 @@ impl<'ctx> HirCompiler<'ctx> {
         &mut self,
         value: PointerValue<'ctx>,
         param: Option<&HirType>,
+        non_escaping: bool,
         label: &str,
     ) -> Result<(), String> {
-        let escapes = matches!(param, Some(HirType::Json | HirType::Dictionary(_)));
+        // a `Json` box the closure body may keep (a local, field, global, capture, ...) lives until the arena
+        // resets; one it provably only reads is destroyed here
+        let escapes = !non_escaping && matches!(param, Some(HirType::Json | HirType::Dictionary(_)));
         let function = if escapes { "thaw_json_track_arena_owned_root" } else { "thaw_json_destroy" };
         self.builder
             .build_call(self.module.get_function(function).unwrap(), &[value.into()], label)
@@ -2560,6 +2594,7 @@ impl<'ctx> HirCompiler<'ctx> {
             return Err("native object method callback requires an object receiver".into());
         }
         let closure = self.compile_expr(closure_expr)?.into_pointer_value();
+        self.callback_non_escaping_json = aligned_non_escaping_json(closure_expr, params.len());
         self.compile_register_native_callback_from_closure_with_mode(
             closure, &params, &ret, false, true, true,
         )
@@ -2658,6 +2693,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let graph_mode = graph_mode || callback_has_this
             || (!aliased_adapter && json_callback_wants_graph(&params));
         let closure = self.compile_expr(closure_expr)?;
+        let non_escaping_json = aligned_non_escaping_json(closure_expr, params.len());
         if optional {
             let closure = closure.into_struct_value();
             let present = self.builder
@@ -2675,6 +2711,7 @@ impl<'ctx> HirCompiler<'ctx> {
             self.builder.build_conditional_branch(present, registered, absent)
                 .map_err(|error| error.to_string())?;
             self.builder.position_at_end(registered);
+            self.callback_non_escaping_json = non_escaping_json;
             let value = self.compile_register_native_callback_from_closure_with_rest(
                 payload, &params, &ret, has_rest, graph_mode,
             )?;
@@ -2702,6 +2739,7 @@ impl<'ctx> HirCompiler<'ctx> {
             self.track_fresh_event_key_handle(result.as_basic_value().into_int_value())?;
             Ok(result.as_basic_value())
         } else {
+            self.callback_non_escaping_json = non_escaping_json;
             let handle = self.compile_register_native_callback_from_closure_with_rest(
                 closure.into_pointer_value(), &params, &ret, has_rest, graph_mode,
             )?;
