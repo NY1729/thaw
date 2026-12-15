@@ -11498,10 +11498,14 @@ pub unsafe extern "C" fn thaw_json_own_symbols(value: *const Value) -> *mut u8 {
         return alloc_pointer_array(
             host_enumerate_values(lease, 1)
                 .into_iter()
-                .filter(|key| match key {
-                    Value::String(text) => is_symbol_key_wire(text.as_bytes()),
-                    Value::Wtf8(bytes) => is_symbol_key_wire(bytes),
-                    _ => false,
+                .filter_map(|key| match key {
+                    Value::String(text) => {
+                        is_symbol_key_wire(text.as_bytes()).then_some(Value::String(text))
+                    }
+                    Value::Wtf8(bytes) => is_symbol_key_wire(&bytes).then_some(Value::Wtf8(bytes)),
+                    // a live symbol key (one thaw-js holds) reads as its wire text
+                    Value::Host(lease) => host_symbol_wire(&lease).map(Value::Wtf8),
+                    _ => None,
                 })
                 .map(|key| Box::into_raw(Box::new(key)).cast())
                 .collect(),

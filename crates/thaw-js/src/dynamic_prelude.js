@@ -93,10 +93,17 @@
       const registered = value.charCodeAt(1) === 82; // native `\u0003R{id}:description`
       if (registered && !/^\u0003R[0-9]+:/.test(value)) return value;
       const description = separator < 0 ? undefined : value.slice(separator + 1);
-      thawSymbols.set(value, registered ? nativeSymbolFor(description) : nativeSymbol(description));
+      const made = registered ? nativeSymbolFor(description) : nativeSymbol(description);
+      thawSymbols.set(value, made);
+      if (!registered) thawSymbolTexts.set(made, value);
     }
     return thawSymbols.get(value);
   };
+  // the text a compiled-made unique symbol crossed as, so it reads back to compiled code as the same key
+  const thawSymbolTexts = new WeakMap();
+  thawGraphDefineProperty(globalThis, '__thaw_symbol_native_text', {
+    value: (symbol) => thawSymbolTexts.get(symbol), writable: false, configurable: false, enumerable: false,
+  });
   thawGraphDefineProperty(globalThis, '__thaw_property_key', {
     value: thawPropertyKey, writable: false, configurable: false, enumerable: true,
   });
@@ -989,7 +996,18 @@
       return keys.map((key) => view.get(key));
     }
     switch (operation) {
-      case 0: return Object.entries(value);
+      case 0: {
+        const entries = Object.entries(value);
+        // an enumerable symbol compiled code made is listed under its native text, which native code reads as a symbol key
+        if (value !== null && typeof value === 'object') {
+          for (const key of Reflect.ownKeys(value)) {
+            if (typeof key !== 'symbol') continue;
+            const text = thawSymbolTexts.get(key);
+            if (text !== undefined && Object.prototype.propertyIsEnumerable.call(value, key)) entries.push([text, value[key]]);
+          }
+        }
+        return entries;
+      }
       case 1: return Reflect.ownKeys(value);
       case 2: return Object.keys(value).filter((key) => !symbolKeyWire(key));
       case 3: { const keys = Object.keys(value); return Object.values(value).filter((_, index) => !symbolKeyWire(keys[index])); }
