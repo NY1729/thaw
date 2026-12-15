@@ -1513,7 +1513,7 @@ fn node_util_bundle_text_is_pinned() {
 fn node_events_bundle_text_is_pinned() {
     assert_eq!(
         builtin_bundle_sha256("node:events"),
-        "bc6761f3cbe27cf3b0a2d8b7dc3b937471ce5ef3ae8b29b1a7c62afab264de5c",
+        "b16a44a5b8a39b7498ae629f0c5cc6f7e9fc88efdd831f80a0b169decb728431",
         "node:events bundle sha256"
     );
 }

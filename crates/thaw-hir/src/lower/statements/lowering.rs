@@ -3074,6 +3074,7 @@ impl<'a> FnLowerer<'a> {
                 let saved_scope = self.scope.clone();
                 let lowered = (|| -> Result<Vec<HirStmt>, String> {
                     let object = self.lower_expr(&for_in.right)?;
+                    let object = self.index_store_json_view(object)?;
                     let object_type = self.infer_expr_type(&object)?;
                     let keys = match &object_type {
                         HirType::Object(fields) => enumerable_field_order(fields)

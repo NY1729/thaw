@@ -613,6 +613,7 @@ impl<'a> FnLowerer<'a> {
             .first()
             .is_some_and(|(marker, _)| marker == "__thaw_class_identity_\u{1e}Date");
         if is_date
+            || has_index_store(&actual)
             || object_type_is_error_family(&actual)
             || fields.first().is_some_and(|(marker, _)| {
                 DECORATOR_CLASS_TOKENS.with(|tokens| tokens.borrow().contains_key(marker))
@@ -2265,6 +2266,33 @@ impl<'a> FnLowerer<'a> {
                 // (name/message/own props, ancestry), the same form a throw produces.
                 let tagged = self.coerce_primitive_to_string(value)?;
                 return self.coerce_to_declared(&HirType::Json, tagged);
+            }
+            // An index-signature instance crossing into `any` keeps its live projection (methods, identity); the
+            // shared projection template cannot carry per-instance keys, so the store's keys are copied onto the
+            // wrapper as own properties, where the encoders already look for alias-added keys.
+            if has_index_store(&actual) && !INDEX_STORE_COERCING.with(Cell::get) {
+                INDEX_STORE_COERCING.with(|flag| flag.set(true));
+                let carrier = format!("__thaw_index_carrier_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(carrier.clone(), actual.clone());
+                let inner = self.coerce_to_declared(&HirType::Json, HirExpr::Var(carrier.clone()));
+                INDEX_STORE_COERCING.with(|flag| flag.set(false));
+                let inner = inner?;
+                let (store, _) = self
+                    .index_store_dictionary(HirExpr::Var(carrier.clone()), &actual)
+                    .expect("store of an index-signature instance");
+                let result_name = format!("__thaw_index_wrapper_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(result_name.clone(), HirType::Json);
+                let merged = HirExpr::Block(vec![
+                    HirStmt::Let(result_name.clone(), HirType::Json, inner),
+                    HirStmt::Expr(HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_json_object_assign".into())),
+                        vec![HirExpr::Var(result_name.clone()), store],
+                    )),
+                    HirStmt::Return(Some(HirExpr::Var(result_name))),
+                ]);
+                return self.wrap_call_argument_bindings(merged, &[(carrier, actual.clone(), value)]);
             }
             if let HirType::Object(fields) = &actual {
                 if !object_type_is_error_family(&actual)

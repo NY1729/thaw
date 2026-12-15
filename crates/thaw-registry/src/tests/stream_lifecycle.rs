@@ -1,3 +1,22 @@
+// Node: `new Readable() instanceof EventEmitter`, `Object.getPrototypeOf(Stream.prototype) === EventEmitter.prototype`
+// and `Object.getPrototypeOf(Stream) === EventEmitter`, whichever module is required first.
+#[test]
+fn streams_inherit_event_emitter_whichever_module_loads_first() {
+    for (name, first, second) in [("stream_first", "node:stream", "node:events"), ("events_first", "node:events", "node:stream")] {
+        let dir = temp_registry(&format!("builtin_stream_inherits_ee_{name}"));
+        fs::write(
+            dir.join("index.js"),
+            format!("var a = require('{first}'), b = require('{second}'); var stream = require('node:stream'), EE = require('node:events'); module.exports = function () {{ return [new stream.Readable() instanceof EE, new stream.PassThrough() instanceof stream.Stream, Object.getPrototypeOf(stream.Stream.prototype) === EE.prototype, Object.getPrototypeOf(stream.Stream) === EE, typeof new stream.Readable().listenerCount]; }};"),
+        )
+        .unwrap();
+        let empty_node_modules = temp_registry(&format!("builtin_stream_inherits_ee_{name}_node_modules"));
+        let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+        assert_eq!(run_js(&bundle), r#"[true,true,true,true,"function"]"#, "{name}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty_node_modules);
+    }
+}
+
 #[test]
 fn streams_expose_event_emitter_listener_management() {
     let dir = temp_registry("builtin_stream_event_emitter");

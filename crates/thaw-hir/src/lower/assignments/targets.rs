@@ -8,6 +8,23 @@ impl<'a> FnLowerer<'a> {
         self.lower_expr(expr)
     }
 
+    /// The store (`INDEX_STORE_FIELD`) of a class instance with an index signature, as a dictionary target.
+    fn index_store_target(
+        &mut self,
+        object: HirExpr,
+        object_type: &HirType,
+        key: HirExpr,
+    ) -> Result<Target, String> {
+        let HirType::Object(fields) = object_type else {
+            return Err("index store receiver is not a class instance".into());
+        };
+        let Some((_, HirType::Dictionary(element))) = fields.iter().find(|(name, _)| name == INDEX_STORE_FIELD) else {
+            return Err("class index store is not a dictionary".into());
+        };
+        let store = HirExpr::PropAccess(Box::new(object), object_type.clone(), INDEX_STORE_FIELD.to_string());
+        Ok(Target::Dictionary(store, Box::new(key), element.as_ref().clone()))
+    }
+
     fn lower_computed_target_from_receiver(
         &mut self,
         object: HirExpr,
@@ -30,11 +47,18 @@ impl<'a> FnLowerer<'a> {
             }
             HirType::Object(fields) => {
                 let Expr::Lit(Lit::Str(key)) = computed.expr.as_ref() else {
+                    if has_index_store(&object_type) {
+                        let key = self.lower_expr(&computed.expr)?;
+                        let key = self.coerce_primitive_to_string(key)?;
+                        return self.index_store_target(object, &object_type, key);
+                    }
                     return Err("computed object assignment key must be a string literal".into());
                 };
                 let key = key.value.to_string_lossy().into_owned();
                 if fields.iter().any(|(name, _)| name == &key) {
                     Ok(Target::Prop(object, object_type, key))
+                } else if has_index_store(&object_type) {
+                    self.index_store_target(object, &object_type, HirExpr::Lit(HirLit::Str(key)))
                 } else {
                     Err(format!("object has no field `{key}`"))
                 }
@@ -162,6 +186,12 @@ impl<'a> FnLowerer<'a> {
                 {
                     Ok(Target::Prop(object, object_type.clone(), prop.sym.to_string()))
                 }
+                // `c.extra = v` on a class with an index signature: an undeclared name goes to its store.
+                HirType::Object(_) if has_index_store(&object_type) => self.index_store_target(
+                    object,
+                    &object_type,
+                    HirExpr::Lit(HirLit::Str(prop.sym.to_string())),
+                ),
                 HirType::Dictionary(element)
                     if matches!(element.as_ref(), HirType::F64 | HirType::Str | HirType::Bool | HirType::Json) =>
                 {
