@@ -86,6 +86,9 @@
     if (value.startsWith('__thaw_symbol_')) return Symbol[value.slice(14)] || value;
     if (value.charCodeAt(0) !== 3) return value;
     if (!thawSymbols.has(value)) {
+      // a unique symbol that crossed from this realm to native code and back: its text names the live symbol
+      const crossed = globalThis.__thaw_symbol_by_wire(value);
+      if (crossed !== undefined) return crossed;
       const separator = value.indexOf(':');
       const registered = value.charCodeAt(1) === 82; // native `\u0003R{id}:description`
       if (registered && !/^\u0003R[0-9]+:/.test(value)) return value;

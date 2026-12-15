@@ -67,6 +67,29 @@ pub(crate) fn new_symbol(proto: Obj, desc: Option<Rc<str>>) -> (u64, Obj) {
     (id, o)
 }
 
+/// Ids in a unique symbol's native wire text are `CROSSED_BASE + id` (the native counter counts up from 1 and never
+/// reaches it), so a text made here and a text made by native code never name the same symbol.
+const CROSSED_BASE: u64 = 1 << 62;
+
+/// The native wire text of the unique symbol `id`: `\u{3}<CROSSED_BASE + id>[:description]`. Derived from the id alone,
+/// so a symbol that crosses to native code costs no table entry.
+pub(crate) fn unique_wire(id: u64, desc: Option<&str>) -> String {
+    let mut text = format!("\u{3}{}", CROSSED_BASE + id);
+    if let Some(desc) = desc {
+        text.push(':');
+        text.push_str(desc);
+    }
+    text
+}
+
+/// The symbol a text made by `unique_wire` names (`None` for any other text, including native-made ones).
+pub(crate) fn by_unique_wire(text: &str) -> Option<Obj> {
+    let digits = text.strip_prefix('\u{3}')?;
+    let end = digits.find(':').unwrap_or(digits.len());
+    let n: u64 = digits[..end].parse().ok()?;
+    by_id(n.checked_sub(CROSSED_BASE).filter(|id| *id > 0)?)
+}
+
 /// The symbol an id names, from any Interp of this thread.
 /// `try_with`: teardown may run while the thread's locals are destroyed (see `shared_proto`).
 pub(crate) fn by_id(id: u64) -> Option<Obj> {

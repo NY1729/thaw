@@ -856,6 +856,12 @@ impl Interp {
         });
         define_accessor(&sym_proto, "description", Some(description), None, false);
         g.declare("Symbol", symbol, true);
+        // the prelude's decode of a native-held unique symbol text back to the live symbol (`thawPropertyKey`)
+        let by_wire = self.native(move |it, _, args| {
+            let text = it.tostr(&arg(args, 0))?;
+            Ok(symbol_table::by_unique_wire(&text).map_or(Value::Undefined, Value::Object))
+        });
+        g.declare("__thaw_symbol_by_wire", by_wire, true);
 
         // ----- Map -----
         let mp = self.plain();

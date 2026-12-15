@@ -2670,6 +2670,16 @@ fn decode_external_node(it: &mut Interp, parts: &[(String, Native)]) -> Result<V
     Ok(created)
 }
 
+/// Whether `text` is a native unique or registered Symbol's text: `\u{3}[R]<digits>` then end or `:`.
+fn is_symbol_number_text(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('\u{3}') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('R').unwrap_or(rest);
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && matches!(rest.as_bytes().get(digits), None | Some(b':'))
+}
+
 /// One graph-wire token (`{"v":..}`, `{"r":i}`, `{"nf":..}`, `{"u":1}`) as a value.
 pub(crate) fn graph_token(
     it: &mut Interp,
@@ -2689,7 +2699,8 @@ pub(crate) fn graph_token(
     match (key.as_str(), payload) {
         // A well-known symbol crosses as its private `"\u{1f}@@name"` string: re-key it here so a
         // dynamic `defineProperty`/`fromEntries` key is the real symbol (the retired-engine graph decoder did).
-        ("v", Native::Str(s)) if s.starts_with("\u{1f}@@") => match dynamic_property_key(it, s) {
+        // A unique or registered symbol crosses as its `\u{3}[R]<id>[:description]` text, decoded the same way.
+        ("v", Native::Str(s)) if s.starts_with("\u{1f}@@") || is_symbol_number_text(s) => match dynamic_property_key(it, s) {
             Ok(key) => Ok(it.key_value(&key)),
             Err(_) => Ok(to_value(it, payload)),
         },
@@ -4328,20 +4339,22 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
                 },
             },
             // A Symbol the native side can name: `W<name>` for a well-known one, `R<key>` for a `Symbol.for` one,
-            // empty for a unique symbol (it has no native text) or a non-symbol.
+            // `U<text>` for a unique symbol (the text names it again, see `symbol_table::unique_wire`), empty for a non-symbol.
             61 => match &v {
                 Value::Object(o) => match &*o.kind.borrow() {
                     Kind::Symbol { desc, .. } if crate::symbol_table::is_well_known(o) => desc
                         .as_deref()
                         .and_then(|text| text.strip_prefix("Symbol."))
                         .map_or_else(String::new, |name| format!("W{name}")),
-                    Kind::Symbol { .. } => {
+                    Kind::Symbol { id, desc } => {
                         let registry = it
                             .symbol_registry
                             .clone()
                             .unwrap_or_else(crate::symbol_table::registry);
-                        crate::symbol_table::key_in_registry(&registry, o)
-                            .map_or_else(String::new, |key| format!("R{key}"))
+                        crate::symbol_table::key_in_registry(&registry, o).map_or_else(
+                            || format!("U{}", crate::symbol_table::unique_wire(*id, desc.as_deref())),
+                            |key| format!("R{key}"),
+                        )
                     }
                     _ => String::new(),
                 },

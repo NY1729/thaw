@@ -11289,7 +11289,7 @@ fn is_symbol_key_wire(key: &[u8]) -> bool {
 
 /// The native wire text of a live thaw-js Symbol that has one: `\x1f@@name` for a well-known symbol, the AOT
 /// registry's `\x03R<id>:key` for a `Symbol.for` one (so it equals what native code holds for the same key).
-/// A unique symbol has no native text.
+/// A unique symbol answers its `\u{3}<id>[:description]` text, made from its id by the host.
 fn host_symbol_wire(lease: &HostLease) -> Option<Vec<u8>> {
     if host_query(lease, 0)?.as_str() != "symbol" {
         return None;
@@ -11297,6 +11297,9 @@ fn host_symbol_wire(lease: &HostLease) -> Option<Vec<u8>> {
     let kind = host_query(lease, 61)?;
     if let Some(name) = kind.strip_prefix('W') {
         return Some(format!("\u{1f}@@{name}").into_bytes());
+    }
+    if let Some(text) = kind.strip_prefix('U') {
+        return Some(text.as_bytes().to_vec());
     }
     let key = std::ffi::CString::new(kind.strip_prefix('R')?).ok()?;
     let text = unsafe { thaw_symbol_for(key.as_ptr()) };
