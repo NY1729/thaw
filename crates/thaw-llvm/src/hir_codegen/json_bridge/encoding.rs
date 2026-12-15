@@ -548,6 +548,8 @@ impl<'ctx> HirCompiler<'ctx> {
                 order.push(name);
             }
         }
+        // The index-signature store and its phase counters are merged in as keys, never listed as fields.
+        order.retain(|&index| !fields[index].0.starts_with("__thaw_private_index"));
         if self.console_omit_absent_fields {
             order.retain(|&index| !fields[index].0.starts_with("__thaw_private_"));
         }
@@ -1129,6 +1131,49 @@ impl<'ctx> HirCompiler<'ctx> {
             self.builder.build_unconditional_branch(round_head).map_err(|error| error.to_string())?;
         }
         self.builder.position_at_end(rounds_done);
+        }
+        // Undeclared own keys of a class with an index signature live in its hidden store dictionary.
+        if let Some(store_index) = fields.iter().position(|(name, _)| name == "__thaw_private_index") {
+            let store = self.compile_accessor_aware_field_read(object, ty, fields, store_index)?;
+            // A class extending an index-signature class records, before its own fields, how many store keys
+            // existed; those keys come before that class's first visible field.
+            let visible = self.visible_object_field_order(fields);
+            let mut anchors: Option<BasicValueEnum<'ctx>> = None;
+            for (phase_index, (phase_name, _)) in fields.iter().enumerate() {
+                if !phase_name.starts_with("__thaw_private_index_phase_") {
+                    continue;
+                }
+                let Some(anchor) = (phase_index + 1..fields.len()).find(|index| visible.contains(index)) else { continue };
+                let table = match anchors {
+                    Some(table) => table,
+                    None => {
+                        let table = self.builder.build_call(
+                            self.module.get_function("thaw_json_object_new").unwrap(), &[], "index_store_anchors",
+                        ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
+                            .ok_or("anchor table returned no value")?;
+                        self.builder.build_call(
+                            self.module.get_function("thaw_json_typed_decode_scope_own").unwrap(),
+                            &[table.into()], "track_index_store_anchors",
+                        ).map_err(|error| error.to_string())?;
+                        anchors = Some(table);
+                        table
+                    }
+                };
+                let count = self.compile_accessor_aware_field_read(object, ty, fields, phase_index)?;
+                let key = self.intern_string(&fields[anchor].0, "index_store_anchor_key")
+                    .map_err(|error| error.to_string())?;
+                self.builder.build_call(
+                    self.module.get_function("thaw_json_object_set_number").unwrap(),
+                    &[table.into(), key.as_pointer_value().into(), count.into()],
+                    "set_index_store_anchor",
+                ).map_err(|error| error.to_string())?;
+            }
+            let anchors = anchors.unwrap_or_else(|| self.context.ptr_type(AddressSpace::default()).const_null().into());
+            self.builder.build_call(
+                self.module.get_function("thaw_json_object_merge_store").unwrap(),
+                &[json.into(), store.into(), anchors.into()],
+                "index_store_merge",
+            ).map_err(|error| error.to_string())?;
         }
         // Own keys a class instance gained through an `any` alias (`p.z = 5`) live on that alias's wrapper in the
         // JS engine; ask for them when the engine is part of the program.

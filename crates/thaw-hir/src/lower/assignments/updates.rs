@@ -281,6 +281,20 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_update(&mut self, update: &swc_ecma_ast::UpdateExpr) -> Result<HirExpr, String> {
+        if let Expr::Member(member) = update.arg.as_ref() {
+            if let Some(declared) = self.index_store_dynamic_member(member) {
+                let names: Vec<String> = declared
+                    .into_iter()
+                    .filter(|(_, ty)| matches!(ty, HirType::F64 | HirType::Json))
+                    .map(|(name, _)| name)
+                    .collect();
+                return self.index_store_dispatch(member, &names, Vec::new(), &|rebuilt| {
+                    let mut update = update.clone();
+                    update.arg = Box::new(Expr::Member(rebuilt));
+                    Expr::Update(update)
+                });
+            }
+        }
         if self.unbound_this_context {
             if let Expr::Member(member) = update.arg.as_ref() {
                 if matches!(member.obj.as_ref(), Expr::This(_)) {

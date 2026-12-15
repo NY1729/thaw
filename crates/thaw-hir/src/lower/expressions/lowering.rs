@@ -3115,6 +3115,7 @@ impl<'a> FnLowerer<'a> {
                 };
                 let value = match bin.op {
                     BinaryOp::In => {
+                        rhs = self.index_store_json_view(rhs)?;
                         let mut right_type = self.infer_expr_type(&rhs)?;
                         if let HirType::Union(members) = &right_type {
                             if members
@@ -4079,6 +4080,11 @@ impl<'a> FnLowerer<'a> {
                         );
                         return self.wrap_call_argument_bindings(result, &[(name, HirType::Json, object)]);
                     }
+                    // `delete c[k]` on a class with an index signature removes the key from its store.
+                    let (object, object_type) = match self.index_store_dictionary(object.clone(), &object_type) {
+                        Some(store) => store,
+                        None => (object, object_type),
+                    };
                     if !matches!(object_type, HirType::Json | HirType::Dictionary(_)) {
                         return Err(format!(
                             "native `delete` requires a JSON or dictionary receiver, got {object_type:?}"
