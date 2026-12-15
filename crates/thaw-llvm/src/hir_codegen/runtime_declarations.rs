@@ -315,6 +315,17 @@ impl<'ctx> HirCompiler<'ctx> {
             i8_ptr.fn_type(&[f64_type.into(), i8_ptr.into(), i8_ptr.into()], false),
             Some(Linkage::External),
         );
+        for (name, first) in [
+            ("thaw_intl_number_unit", f64_type.into()),
+            ("thaw_intl_number_text_unit", i8_ptr.into()),
+            ("thaw_intl_number_parts_unit", f64_type.into()),
+        ] {
+            self.module.add_function(
+                name,
+                i8_ptr.fn_type(&[first, i8_ptr.into(), i8_ptr.into()], false),
+                Some(Linkage::External),
+            );
+        }
         self.module.add_function(
             "thaw_intl_date",
             i8_ptr.fn_type(&[f64_type.into(), i8_ptr.into(), i8_ptr.into(), f64_type.into()], false),

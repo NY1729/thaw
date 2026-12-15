@@ -758,7 +758,14 @@ impl<'ctx> HirCompiler<'ctx> {
                 // Implemented by the optional thaw-intl archive (linked only when this
                 // flag is set); the operands are already typed by HIR inference.
                 self.uses_intl = true;
-                let runtime = format!("thaw_{}", name.trim_start_matches("__thaw_"));
+                let mut runtime = format!("thaw_{}", name.trim_start_matches("__thaw_"));
+                // A number call whose options literal has a `unit` key takes the entry point that links the unit
+                // data; every other program keeps that table out of its binary.
+                if matches!(name, "__thaw_intl_number" | "__thaw_intl_number_text" | "__thaw_intl_number_parts")
+                    && args.last().is_some_and(intl_options_name_a_unit)
+                {
+                    runtime.push_str("_unit");
+                }
                 let operands = args
                     .iter()
                     .map(|operand| self.compile_expr(operand).map(Into::into))
@@ -848,5 +855,14 @@ impl<'ctx> HirCompiler<'ctx> {
             _ => {}
         }
         unreachable!("text call name was checked before dispatch")
+    }
+}
+
+/// Whether a native Intl number options string (built by concatenating `key=value` pieces) has a `unit` key.
+fn intl_options_name_a_unit(options: &HirExpr) -> bool {
+    match options {
+        HirExpr::Lit(HirLit::Str(text)) => text.ends_with("unit="),
+        HirExpr::Call(_, operands) => operands.iter().any(intl_options_name_a_unit),
+        _ => false,
     }
 }
