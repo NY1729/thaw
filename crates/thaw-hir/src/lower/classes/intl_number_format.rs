@@ -244,7 +244,7 @@ fn resolved_options_source(locale: &str, pairs: &[(String, OptionValue)]) -> Opt
     const KNOWN: &[&str] = &[
         "style", "currency", "currencyDisplay", "minimumIntegerDigits", "minimumFractionDigits",
         "maximumFractionDigits", "minimumSignificantDigits", "maximumSignificantDigits", "useGrouping",
-        "signDisplay", "notation", "compactDisplay",
+        "signDisplay", "notation", "compactDisplay", "unit", "unitDisplay",
     ];
     if pairs.iter().any(|(key, _)| !KNOWN.contains(&key.as_str())) {
         return None;
@@ -266,7 +266,7 @@ fn resolved_options_source(locale: &str, pairs: &[(String, OptionValue)]) -> Opt
             Some(_) => None,
         }
     };
-    let style = choice("style", &["decimal", "percent", "currency"], "decimal")?;
+    let style = choice("style", &["decimal", "percent", "currency", "unit"], "decimal")?;
     let notation = choice("notation", &["standard", "compact"], "standard")?;
     let sign_display = choice("signDisplay", &["auto", "never", "always", "exceptZero", "negative"], "auto")?;
     let min_integer = digits("minimumIntegerDigits", 1.0, 21.0)?.unwrap_or(1);
@@ -296,6 +296,13 @@ fn resolved_options_source(locale: &str, pairs: &[(String, OptionValue)]) -> Opt
         out += &format!(", \"currency\": \"{code}\", \"currencyDisplay\": \"{display}\", \"currencySign\": \"standard\"");
     } else if text("currency").is_some() {
         // a currency with another style is validated but not resolved; leave the odd combination to the engine
+        return None;
+    }
+    if style == "unit" {
+        let unit = text("unit").filter(|unit| intl_sanctioned_unit(unit))?;
+        let display = choice("unitDisplay", &["short", "narrow", "long"], "short")?;
+        out += &format!(", \"unit\": \"{unit}\", \"unitDisplay\": \"{display}\"");
+    } else if text("unit").is_some() || text("unitDisplay").is_some() {
         return None;
     }
     out += &format!(", \"minimumIntegerDigits\": {min_integer}");

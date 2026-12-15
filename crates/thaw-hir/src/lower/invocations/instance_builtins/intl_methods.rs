@@ -5,7 +5,7 @@ const INTL_COMPARE_OPTIONS: &[&str] = &["sensitivity", "ignorePunctuation", "num
 const INTL_NUMBER_OPTIONS: &[&str] = &[
     "style", "currency", "currencyDisplay", "minimumIntegerDigits", "minimumFractionDigits",
     "maximumFractionDigits", "minimumSignificantDigits", "maximumSignificantDigits",
-    "useGrouping", "signDisplay", "notation", "compactDisplay",
+    "useGrouping", "signDisplay", "notation", "compactDisplay", "unit", "unitDisplay",
 ];
 /// Locales whose compact notation matches Node 22 for the probe values (thousands to quadrillions, negatives,
 /// NaN, Infinity), short and long.
@@ -19,12 +19,27 @@ const INTL_DATE_OPTIONS: &[&str] = &[
     "timeZone", "timeZoneName", "dateStyle", "timeStyle",
 ];
 
+const INTL_SANCTIONED_UNITS: &[&str] = &[
+    "acre", "bit", "byte", "celsius", "centimeter", "day", "degree", "fahrenheit", "fluid-ounce", "foot", "gallon",
+    "gigabit", "gigabyte", "gram", "hectare", "hour", "inch", "kilobit", "kilobyte", "kilogram", "kilometer",
+    "liter", "megabit", "megabyte", "meter", "microsecond", "mile", "mile-scandinavian", "milliliter",
+    "millimeter", "millisecond", "minute", "month", "nanosecond", "ounce", "percent", "petabyte", "pound",
+    "second", "stone", "terabit", "terabyte", "week", "yard", "year",
+];
+
+/// A sanctioned simple unit, or `<simple>-per-<simple>`.
+fn intl_sanctioned_unit(unit: &str) -> bool {
+    INTL_SANCTIONED_UNITS.contains(&unit)
+        || unit.split_once("-per-").is_some_and(|(a, b)| INTL_SANCTIONED_UNITS.contains(&a) && INTL_SANCTIONED_UNITS.contains(&b))
+}
+
 fn intl_literal_values(key: &str) -> Option<&'static [&'static str]> {
     match key {
         "notation" => Some(&["standard", "compact"]),
         "compactDisplay" => Some(&["short", "long"]),
         "signDisplay" => Some(&["auto", "never", "always", "exceptZero", "negative"]),
-        "style" => Some(&["decimal", "percent", "currency"]),
+        "style" => Some(&["decimal", "percent", "currency", "unit"]),
+        "unitDisplay" => Some(&["short", "narrow", "long"]),
         "timeZoneName" => Some(&["short", "long", "shortOffset", "longOffset"]),
         _ => None,
     }
@@ -73,6 +88,7 @@ impl<'a> FnLowerer<'a> {
         let mut has_digits = false;
         let mut name_display = false;
         let mut compact = false;
+        let (mut style_unit, mut has_unit) = (false, false);
         let mut other_style = false;
         let mut int_or_grouping = false;
         for property in &literal.props {
@@ -91,7 +107,9 @@ impl<'a> FnLowerer<'a> {
                     }
                     if name == "style" {
                         other_style |= !literal_is("decimal");
+                        style_unit |= literal_is("unit");
                     }
+                    has_unit |= name == "unit";
                     if name == "currencyDisplay" {
                         name_display |= !matches!(value.as_ref(), Expr::Lit(Lit::Str(text)) if text.value != *"name");
                     }
@@ -103,6 +121,9 @@ impl<'a> FnLowerer<'a> {
         // crore or ru's plural forms, stay on the engine)
         let checked_locale = matches!(arguments.first().map(|argument| argument.expr.as_ref()),
             Some(Expr::Lit(Lit::Str(tag))) if NATIVE_COMPACT_LOCALES.iter().any(|known| tag.value == **known));
+        if style_unit && !has_unit {
+            return Err(format!("native `{label}` needs a `unit` option for style: \"unit\""));
+        }
         if compact && !checked_locale {
             return Err(format!("native `{label}` supports compact notation only for checked locales"));
         }
@@ -129,6 +150,12 @@ impl<'a> FnLowerer<'a> {
             }
             if !allowed.contains(&key.as_str()) {
                 return Err(format!("native `{label}` does not support the `{key}` option"));
+            }
+            if key == "unit" {
+                let sanctioned = matches!(value.as_ref(), Expr::Lit(Lit::Str(unit)) if intl_sanctioned_unit(&unit.value.to_string_lossy()));
+                if !sanctioned {
+                    return Err(format!("native `{label}` supports only literal sanctioned units"));
+                }
             }
             if let (Some(values), Expr::Lit(Lit::Str(literal))) = (intl_literal_values(&key), value.as_ref()) {
                 if !values.iter().any(|accepted| literal.value == *accepted) {
