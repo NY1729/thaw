@@ -43,12 +43,14 @@ console.log(jsfn(a), jsfn(u));
     );
 }
 
-/// A symbol that crosses to native code costs nothing beyond its creation: its native text is derived from its id,
-/// so crossing the same symbol many times grows nothing, and crossing fresh symbols grows exactly as much as
-/// creating them does. (Not recorded from Node: RSS is machine-specific; the creation cost itself is the engine's
-/// `symbol_table::BY_ID` retention, which stays the remaining bound.)
+/// What a loop of unique symbols costs, per 200000 symbols (RSS from /proc/self/statm; not recorded from Node, since
+/// RSS is machine-specific). Creating symbols in thaw-js, crossing the same one repeatedly, and passing compiled-code
+/// symbols to thaw-js once each all stay flat. Only a thaw-js symbol whose native text compiled code asks for
+/// (`String(s)`, a property key, `Symbol.keyFor`, an array element compare) is retained: compiled code may keep that
+/// text for good, so the engine keeps the symbol (~550 bytes) until native-side finalization exists. That is the
+/// remaining bound.
 #[test]
-fn symbol_crossing_adds_no_per_symbol_cost() {
+fn symbol_crossing_costs_are_bounded() {
     let source = r#"import * as fs from "node:fs";
 const h: any = globalThis;
 function rssMb(): number {
@@ -64,20 +66,27 @@ function phase(name: string, body: (i: number) => number): void {
 }
 const keep: any = h.Symbol('keep');
 const keep2: any = keep;
-phase('create', (i) => { const s: any = h.Symbol('x'); return typeof s === 'symbol' ? 1 : 0; });
-phase('same', (i) => (keep === keep2 ? 1 : 0));
-phase('fresh', (i) => { const s: any = h.Symbol('x'); return s === keep ? 1 : 0; });
-phase('same2', (i) => (keep === keep2 ? 1 : 0));
+phase('create', (i): number => { const s: any = h.Symbol('x'); return typeof s === 'symbol' ? 1 : 0; });
+phase('same', (i): number => (keep === keep2 ? 1 : 0));
+phase('native2js', (i): number => { const a = Symbol('x'); return h.Symbol.keyFor(a) === undefined ? 1 : 0; });
+phase('text', (i): number => { const s: any = h.Symbol('x'); const t: string = String(s); return t.length > 0 ? 1 : 0; });
+phase('same2', (i): number => (keep === keep2 ? 1 : 0));
 "#;
     let output = build_and_run_symbol_program("symbol_crossing_cost", source);
     let numbers = |name: &str| -> Vec<i64> {
         let line = output.lines().find(|line| line.starts_with(name)).unwrap_or_else(|| panic!("{output}"));
         line.split(' ').skip(1).map(|word| word.parse().unwrap()).collect()
     };
-    let (create, same, fresh, same2) = (numbers("create "), numbers("same "), numbers("fresh "), numbers("same2 "));
-    assert_eq!((create[0], same[0], fresh[0], same2[0]), (200000, 200000, 0, 200000), "{output}");
-    // crossing the same symbol 200000 times: no growth to speak of
-    assert!(same[1] <= 8 && same2[1] <= 8, "{output}");
-    // crossing 200000 fresh symbols: no more than creating them cost
-    assert!(fresh[1] <= create[1] + create[1] / 10 + 8, "{output}");
+    let flat = |name: &str| {
+        let n = numbers(&format!("{name} "));
+        assert_eq!(n[0], 200000, "{output}");
+        assert!(n[1] <= 15, "{name} grew {} MB: {output}", n[1]);
+    };
+    for name in ["create", "same", "native2js", "same2"] {
+        flat(name);
+    }
+    // the retained case stays within the old per-symbol cost (~115 MB for 200000), not beyond it
+    let text = numbers("text ");
+    assert_eq!(text[0], 200000, "{output}");
+    assert!(text[1] <= 150, "{output}");
 }

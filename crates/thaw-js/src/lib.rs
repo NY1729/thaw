@@ -430,6 +430,9 @@ pub struct ObjData {
     fn_gone: Cell<u8>,
     /// a builtin method / namespace function (the table says it has no `prototype`): no [[Construct]]
     pub(crate) no_ctor: Cell<bool>,
+    /// A unique Symbol whose native text was handed to compiled code (`symbol_table::mark_crossed`): that text may be
+    /// kept forever, so the symbol is never swept from the id table.
+    pub(crate) crossed: Cell<bool>,
 }
 
 impl ObjData {
@@ -1921,6 +1924,7 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         watched: Cell::new(false),
         fn_gone: Cell::new(0),
         no_ctor: Cell::new(false),
+        crossed: Cell::new(false),
     });
     gc_registry::register_obj(&obj);
     account(&obj);
@@ -2192,6 +2196,8 @@ pub struct Interp {
     pub(crate) symbol_registry: Option<Obj>,
     /// Ids of the symbols this realm made: its teardown forgets their native pins (napi_symbols::forget_objects).
     pub(crate) symbols_made: Vec<u64>,
+    /// `symbols_made.len()` at which the list is next compacted.
+    pub(crate) symbols_made_at: usize,
     /// The intrinsic global `eval`: a call through an identifier `eval` that resolves to it is direct.
     pub(crate) intrinsic_eval: Option<Obj>,
     /// Completion value of the direct eval running at the given call depth (see `note_completion`).
@@ -2362,6 +2368,7 @@ impl Interp {
             symbol_ctor: None,
             symbol_registry: None,
             symbols_made: Vec::new(),
+            symbols_made_at: 0,
             intrinsic_eval: None,
             eval_completion: None,
             annexb_ok: HashSet::new(),
@@ -10074,6 +10081,8 @@ include!(concat!(env!("OUT_DIR"), "/test_mods.rs"));
 mod fs_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod leak_audit_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod symbol_sweep_tests;
 #[cfg(all(test, unix))]
 mod node_twin_rest_tests;
 #[cfg(test)]
@@ -10104,7 +10113,7 @@ impl Interp {
         let mut cleared: std::collections::HashSet<usize> = Default::default();
         // the symbols this realm made stay alive (shared), but their native pins are forgotten as before
         for id in &self.symbols_made {
-            if let Some(s) = symbol_table::by_id(*id) {
+            if let Some(s) = symbol_table::peek_id(*id) {
                 cleared.insert(Rc::as_ptr(&s) as usize);
             }
         }
