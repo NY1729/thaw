@@ -1,0 +1,5 @@
+{
+  "name": "an unsanctioned unit throws RangeError on the engine route, a dynamic receiver and a number",
+  "expect": "matched",
+  "source": "function main(): void {\n  const units: string[] = [\"foo\", \"meter-per-foo\", \"meter\"];\n  for (const unit of units) {\n    try {\n      console.log(new Intl.NumberFormat(\"en\", { style: \"unit\", unit: unit }).format(1));\n    } catch (e: any) {\n      console.log(e.name, e.message);\n    }\n  }\n  const dynamic: any = 5;\n  try {\n    console.log(dynamic.toLocaleString(\"en\", { style: \"unit\", unit: \"foo\" }));\n  } catch (e: any) {\n    console.log(e.name, e.message);\n  }\n  const n: number = 7;\n  try {\n    console.log(n.toLocaleString(\"en\", { style: \"unit\", unit: \"foo\" }));\n  } catch (e: any) {\n    console.log(e.name, e.message);\n  }\n  const text: any = \"text\";\n  console.log(text.toLocaleString(\"en\", { style: \"unit\", unit: \"foo\" }));\n}\n"
+}

@@ -171,3 +171,22 @@ impl<'a> FnLowerer<'a> {
         Ok((locales, options))
     }
 }
+
+impl<'a> FnLowerer<'a> {
+    /// The text of a literal `unit` option that is not a sanctioned unit (Node throws a RangeError for it).
+    fn intl_invalid_literal_unit(&self, arguments: &[swc_ecma_ast::ExprOrSpread]) -> Option<String> {
+        let Expr::Object(literal) = arguments.get(1)?.expr.as_ref() else { return None };
+        literal.props.iter().find_map(|property| {
+            let PropOrSpread::Prop(property) = property else { return None };
+            let Prop::KeyValue(KeyValueProp { key, value }) = property.as_ref() else { return None };
+            let named = match key {
+                PropName::Ident(name) => name.sym == *"unit",
+                PropName::Str(name) => name.value == *"unit",
+                _ => false,
+            };
+            let Expr::Lit(Lit::Str(unit)) = value.as_ref() else { return None };
+            let unit = unit.value.to_string_lossy().into_owned();
+            (named && !intl_sanctioned_unit(&unit)).then_some(unit)
+        })
+    }
+}

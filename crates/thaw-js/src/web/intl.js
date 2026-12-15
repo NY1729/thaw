@@ -1545,6 +1545,16 @@
       const input = Number(value);
       const number = this._style === 'percent' ? input * 100 : input;
       const exact = this._exactNotationDigits(value);
+      // NaN and the infinities take the locale's symbols and the style's pattern from the same native formatter
+      // `toLocaleString` uses (the digit-string paths below cannot represent them).
+      if (!Number.isFinite(input) && exact === null && this._notation === 'standard' &&
+          typeof __thaw_intl_number_non_finite === 'function') {
+        const options = [`style=${this._style}`, `signDisplay=${this._signDisplay}`];
+        if (this._style === 'currency') options.push(`currency=${this._currency}`, `currencyDisplay=${this._currencyDisplay}`);
+        if (this._style === 'unit') options.push(`unit=${this._unit}`, `unitDisplay=${this._unitDisplay}`);
+        return String(__thaw_intl_number_non_finite(this.locale,
+          Number.isNaN(input) ? 'NaN' : input < 0 ? '-Infinity' : 'Infinity', options.join('\u001f')));
+      }
       if (this._notation === 'compact' && typeof __thaw_intl_compact_number === 'function') {
         // The compact pattern itself chooses the mantissa's precision, so
         // the raw number is passed through rather than `intl.js`'s own
@@ -1767,7 +1777,8 @@
       for (const character of text) {
         if (
           character === ' ' || character === '\u00a0' || character === '\u202f' ||
-          character === '\u2009' || character === '(' || character === ')'
+          character === '\u2009' || character === '(' || character === ')' ||
+          character === '\u200e' || character === '\u200f' || character === '\u061c'
         ) {
           flush();
           parts.push({ type: 'literal', value: character });
@@ -1872,17 +1883,21 @@
       if (!Number.isFinite(number) && exact === null) {
         const type = Number.isNaN(number) ? 'nan' : 'infinity';
         const sign = this._signFor(number, exact);
-        const marker = type === 'nan' ? 'NaN' : '\u221e';
+        const marker = type === 'nan'
+          ? (typeof __thaw_intl_nan_symbol === 'function' ? String(__thaw_intl_nan_symbol(this.locale)) : 'NaN')
+          : '\u221e';
         const index = full.indexOf(marker);
         if (index < 0) return [{ type, value: full }];
         const prefix = full.slice(0, index);
         const parts = [];
-        const signIndex = sign ? prefix.indexOf(sign) : -1;
+        // the locale's own minus may be U+2212 (fi, fa) rather than the ASCII hyphen `_signFor` returns
+        const signText = sign ? [sign, '\u2212', '-'].find(candidate => prefix.includes(candidate)) : undefined;
+        const signIndex = signText ? prefix.indexOf(signText) : -1;
         if (signIndex < 0) parts.push(...this._affixParts(prefix));
         else {
           parts.push(...this._affixParts(prefix.slice(0, signIndex)));
-          parts.push({ type: sign === '-' ? 'minusSign' : 'plusSign', value: sign });
-          parts.push(...this._affixParts(prefix.slice(signIndex + sign.length)));
+          parts.push({ type: sign === '-' ? 'minusSign' : 'plusSign', value: signText });
+          parts.push(...this._affixParts(prefix.slice(signIndex + signText.length)));
         }
         parts.push({ type, value: marker });
         parts.push(...this._affixParts(full.slice(index + marker.length)));
