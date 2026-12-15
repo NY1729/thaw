@@ -525,6 +525,27 @@ pub extern "C" fn thaw_closure_alias_resolve(closure: *const u8) -> *const u8 {
     })
 }
 
+/// Releases the origin lease of a decoded JS function closure now, instead of at the arena reset that reclaims the
+/// closure. The caller proved nothing keeps the closure past this point. The sidecar entry is cleared exactly once
+/// (before the release callback can re-enter), so a second call, or a call after the arena reset already released it,
+/// is a no-op. Returns 1 when a lease was released.
+#[no_mangle]
+pub extern "C" fn thaw_json_release_callback_origin(closure: *const u8) -> u8 {
+    if closure.is_null() {
+        return 0;
+    }
+    let removed = CALLBACK_ORIGINS.with(|origins| origins.borrow_mut().remove(&(closure as usize)));
+    let Some((handle, _serial)) = removed else {
+        return 0;
+    };
+    let prior = HOST_ERROR.with(|slot| slot.borrow_mut().take());
+    if let Some(ops) = HOST_OPERATIONS.with(|slot| slot.get()) {
+        without_typed_decode_scope(|| (ops.release)(handle));
+    }
+    HOST_ERROR.with(|slot| *slot.borrow_mut() = prior);
+    1
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_callback_origin_handle(closure: *const u8) -> u64 {
     CALLBACK_ORIGINS.with(|origins| {
@@ -18716,6 +18737,46 @@ mod tests {
                 thaw_json_destroy(host)
             };
             HOST_RELEASES.with(|count| assert_eq!(count.get(), 4));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn callback_origin_early_release_is_idempotent_and_clears_the_sidecar_once() {
+        std::thread::spawn(|| {
+            HOST_RELEASES.with(|count| count.set(0));
+            HOST_OPERATIONS.with(|slot| {
+                slot.set(Some(HostOperations {
+                    retain: retain_typed_scope_host,
+                    release: count_host_release,
+                    get: reentrant_typed_scope_get,
+                    query: callback_origin_test_query,
+                    date_set: unused_typed_scope_date,
+                    set: unused_typed_scope_set,
+                    predicate: unused_typed_scope_predicate,
+                    enumerate: unused_typed_scope_text,
+                }))
+            });
+            thaw_arena::thaw_arena_enable_tracing();
+            let host = leak(Value::Host(Rc::new(HostLease {
+                handle: 42,
+                release: count_host_release,
+            })));
+            thaw_json_typed_decode_scope_begin();
+            assert_eq!(unsafe { thaw_json_callback_origin_acquire(host) }, 42);
+            let closure = thaw_arena::thaw_arena_alloc(24, 8);
+            assert_eq!(thaw_json_register_callback_origin(closure, 42), 1);
+            thaw_json_typed_decode_scope_end(0);
+            assert_eq!(thaw_json_release_callback_origin(closure), 1);
+            HOST_RELEASES.with(|count| assert_eq!(count.get(), 1));
+            assert_eq!(thaw_json_callback_origin_handle(closure), 0);
+            // a second release, a null closure and the later arena reset release nothing more
+            assert_eq!(thaw_json_release_callback_origin(closure), 0);
+            assert_eq!(thaw_json_release_callback_origin(std::ptr::null()), 0);
+            thaw_arena::thaw_arena_reset();
+            HOST_RELEASES.with(|count| assert_eq!(count.get(), 1));
+            unsafe { thaw_json_destroy(host) };
         })
         .join()
         .unwrap();

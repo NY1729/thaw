@@ -179,6 +179,16 @@ struct Cx {
     /// Counting run over a callback body for its `Json` parameters: also allow the uses that never keep the
     /// parameter's box (see `allow_json_param_use`).
     json_mode: bool,
+    /// Names of function parameters decoded from JS that the body only calls: passing a `Json` to one hands the
+    /// callee a marshaled copy (a graph or handle), never the box pointer. Only set for the JS-called thunk
+    /// summaries, where those parameters are known to be JS functions.
+    callables: std::collections::HashSet<String>,
+    /// `(outer, inner)`: a counting run saw `outer` passed as an argument to an immediately-invoked lambda whose
+    /// parameter `inner` (often the same name) aliases it. The argument and the parameter declaration stay
+    /// unaccounted until `resolved_allowed` proves the alias itself is only borrowed.
+    aliases: std::cell::RefCell<Vec<(String, String)>>,
+    /// Known `Json` parameter summaries of module functions (see `json_param_summaries`).
+    known: std::collections::HashMap<String, Vec<bool>>,
     next: std::cell::Cell<usize>,
     allowed: std::cell::RefCell<std::collections::HashMap<String, usize>>,
 }
@@ -218,6 +228,9 @@ fn only_borrowed(name: &str, rest: &[HirStmt], root: &str) -> bool {
         root: String::new(),
         counting: true,
         json_mode: false,
+        aliases: Default::default(),
+        callables: Default::default(),
+        known: Default::default(),
         next: Default::default(),
         allowed: Default::default(),
     };
@@ -323,6 +336,40 @@ fn visit_stmts(stmts: &mut [HirStmt], cx: &Cx) {
     }
 }
 
+/// The allowed uses of `name` after a counting run, crediting the arguments handed to immediately-invoked lambdas
+/// whose parameter aliases `name` (the lowering wraps most `Json` expressions in such lambdas, often rebinding the
+/// same name): an alias with another name must itself be only borrowed (its occurrences in `text` are its
+/// declaration plus its allowed uses); a same-named alias merges with `name`, so its uses are already counted.
+fn resolved_allowed(cx: &Cx, text: &str, name: &str) -> usize {
+    let mut allowed = cx.allowed.borrow().clone();
+    let aliases = cx.aliases.borrow();
+    let mut done = vec![false; aliases.len()];
+    loop {
+        let mut progress = false;
+        for (index, (outer, inner)) in aliases.iter().enumerate() {
+            if done[index] {
+                continue;
+            }
+            let credit = if outer == inner {
+                2
+            } else if text.matches(&format!("{inner:?}")).count()
+                == allowed.get(inner).copied().unwrap_or(0) + 1
+            {
+                1
+            } else {
+                continue;
+            };
+            *allowed.entry(outer.clone()).or_default() += credit;
+            done[index] = true;
+            progress = true;
+        }
+        if !progress {
+            break;
+        }
+    }
+    allowed.get(name).copied().unwrap_or(0)
+}
+
 /// The uses of a `Json` callback parameter that never keep its box pointer (they read it, or build a fresh
 /// value / handle from it, or copy it into the argument array of a dynamic call that is consumed by the call).
 fn allow_json_param_use(expr: &HirExpr, cx: &Cx) {
@@ -342,12 +389,39 @@ fn allow_json_param_use(expr: &HirExpr, cx: &Cx) {
             // it as a `Json` array clones every element (`thaw_json_array_push_json`), it does not keep the box
             let consumes_array = match callee.as_ref() {
                 HirExpr::Var(f) => {
-                    if matches!(f.as_str(), "__thaw_json_is_nullish" | "__thaw_json_typeof") {
+                    if matches!(
+                        f.as_str(),
+                        "__thaw_json_is_nullish" | "__thaw_json_is_null" | "__thaw_json_typeof"
+                    ) {
                         args.iter().for_each(allow_var);
+                    }
+                    if cx.callables.contains(f.as_str()) {
+                        for arg in args {
+                            match arg {
+                                HirExpr::OptionalSome(inner, _) => allow_var(inner),
+                                other => allow_var(other),
+                            }
+                        }
+                    }
+                    if let Some(flags) = cx.known.get(f.as_str()) {
+                        for (arg, keeps_none) in args.iter().zip(flags) {
+                            if *keeps_none {
+                                allow_var(arg);
+                            }
+                        }
                     }
                     f.starts_with("callDynamic") || f.starts_with("__thaw_call_selected_dynamic")
                 }
                 HirExpr::Lambda(_, params, _, _) => {
+                    if params.len() == args.len() {
+                        for (param, arg) in params.iter().zip(args) {
+                            if let (HirExpr::Var(outer), HirType::Json) = (arg, &param.ty) {
+                                cx.aliases
+                                    .borrow_mut()
+                                    .push((outer.clone(), param.name.clone()));
+                            }
+                        }
+                    }
                     !params.is_empty()
                         && params
                             .iter()
@@ -372,6 +446,16 @@ fn allow_json_param_use(expr: &HirExpr, cx: &Cx) {
 /// use `allow_json_param_use` accepts. Anything else (assignment, capture, store, return, a call argument, a
 /// spread, an unknown expression) leaves it `false`, as does a closure whose body is not visible.
 pub fn non_escaping_json_params(closure: &HirExpr) -> Vec<bool> {
+    non_escaping_json_params_with(closure, &Default::default())
+}
+
+/// `non_escaping_json_params`, where a parameter passed straight to a module function whose same-position
+/// parameter is non-escaping (`known`, from `json_param_summaries`) is non-escaping too: the generated thunk of an
+/// AOT class method forwards its parameters to the method.
+pub fn non_escaping_json_params_with(
+    closure: &HirExpr,
+    known: &std::collections::HashMap<String, Vec<bool>>,
+) -> Vec<bool> {
     let mut inner = closure;
     while let HirExpr::TypedClosure(_, body) | HirExpr::NonArrowFunction(body) = inner {
         inner = body;
@@ -390,6 +474,18 @@ pub fn non_escaping_json_params(closure: &HirExpr) -> Vec<bool> {
                     &format!("{:?}", param.name),
                 );
             }
+            if matches!(
+                param.ty,
+                HirType::Function(..) | HirType::CallableFunction(..)
+            ) {
+                // the parameter declaration accounts for one occurrence
+                return callable_param_is_only_called(
+                    &whole,
+                    &format!("{body:?}"),
+                    &param.name,
+                    1 + forwarded_uses(body, &param.name, known),
+                );
+            }
             if param.ty != HirType::Json {
                 return false;
             }
@@ -397,16 +493,71 @@ pub fn non_escaping_json_params(closure: &HirExpr) -> Vec<bool> {
                 root: String::new(),
                 counting: true,
                 json_mode: true,
+                aliases: Default::default(),
+                callables: params
+                    .iter()
+                    .filter(|p| {
+                        matches!(p.ty, HirType::Function(..) | HirType::CallableFunction(..))
+                    })
+                    .filter(|p| {
+                        callable_param_is_only_called(&whole, &format!("{body:?}"), &p.name, 1)
+                    })
+                    .map(|p| p.name.clone())
+                    .collect(),
+                known: known.clone(),
                 next: Default::default(),
                 allowed: Default::default(),
             };
             let mut copy = body.as_ref().clone();
             visit_expr(&mut copy, &cx);
-            let allowed = cx.allowed.borrow().get(&param.name).copied().unwrap_or(0);
+            let allowed = resolved_allowed(&cx, &whole, &param.name);
             // the parameter declaration accounts for exactly one occurrence
             whole.matches(&format!("{:?}", param.name)).count() == allowed + 1
         })
         .collect()
+}
+
+/// Whether a JS function parameter `name` of the code whose Debug text is `whole` is only ever called directly, so a
+/// native callee can never hold the decoded closure past its own return: every quoted occurrence of the name is
+/// either `allowed_other` (its declaration, a forward to a function whose own parameter is only called) or the callee
+/// of a call. Any other use (stored, returned, passed to an unknown call, captured by a nested closure, spread,
+/// reassigned) adds an occurrence that is neither, so the parameter stays held.
+fn callable_param_is_only_called(
+    whole: &str,
+    body: &str,
+    name: &str,
+    allowed_other: usize,
+) -> bool {
+    let quoted = format!("{name:?}");
+    // a nested closure may run after the callback returned (a timer, a promise continuation)
+    if name_inside_nested_lambda(body, &quoted) {
+        return false;
+    }
+    let total = whole.matches(&quoted).count();
+    let called = whole.matches(&format!("Call(Var({quoted}), ")).count();
+    total == allowed_other + called
+}
+
+/// Number of arguments of the closure's top-level call (the generated thunk of an AOT class method forwards its
+/// parameters to the method) that pass `name` to a parameter `known` marks non-retaining.
+fn forwarded_uses(
+    body: &HirExpr,
+    name: &str,
+    known: &std::collections::HashMap<String, Vec<bool>>,
+) -> usize {
+    let HirExpr::Call(callee, args) = body else {
+        return 0;
+    };
+    let HirExpr::Var(function) = callee.as_ref() else {
+        return 0;
+    };
+    let Some(flags) = known.get(function.as_str()) else {
+        return 0;
+    };
+    args.iter()
+        .zip(flags)
+        .filter(|(arg, safe)| **safe && matches!(arg, HirExpr::Var(v) if v == name))
+        .count()
 }
 
 /// Whether the quoted `name` occurs inside a `...Lambda(...)` of the Debug text `text` (a closure that may outlive
@@ -652,6 +803,9 @@ pub fn release_jsvalue_locals(program: &mut HirProgram) {
         root,
         counting: false,
         json_mode: false,
+        aliases: Default::default(),
+        callables: Default::default(),
+        known: Default::default(),
         next: Default::default(),
         allowed: Default::default(),
     };
@@ -676,6 +830,63 @@ pub fn release_jsvalue_locals(program: &mut HirProgram) {
         let cx = cx_for(format!("{:?}", global.init));
         visit_expr(&mut global.init, &cx);
     }
+}
+
+/// For each module function with a `Json` parameter, whether its body provably never keeps that parameter's box
+/// (the same uses `non_escaping_json_params` accepts), by position. Only consumed for the generated thunks of AOT
+/// class methods called from JS, so a callable parameter of the function is a JS function there.
+pub fn json_param_summaries(program: &HirProgram) -> std::collections::HashMap<String, Vec<bool>> {
+    let mut out = std::collections::HashMap::new();
+    for function in &program.functions {
+        if !function.params.iter().any(|p| {
+            matches!(
+                p.ty,
+                HirType::Json | HirType::Function(..) | HirType::CallableFunction(..)
+            )
+        }) {
+            continue;
+        }
+        let root = format!("{:?}", function.body);
+        let flags = function
+            .params
+            .iter()
+            .map(|param| {
+                if matches!(
+                    param.ty,
+                    HirType::Function(..) | HirType::CallableFunction(..)
+                ) {
+                    return callable_param_is_only_called(&root, &root, &param.name, 0);
+                }
+                if param.ty != HirType::Json {
+                    return false;
+                }
+                let cx = Cx {
+                    root: String::new(),
+                    counting: true,
+                    json_mode: true,
+                    aliases: Default::default(),
+                    callables: function
+                        .params
+                        .iter()
+                        .filter(|p| {
+                            matches!(p.ty, HirType::Function(..) | HirType::CallableFunction(..))
+                        })
+                        .filter(|p| callable_param_is_only_called(&root, &root, &p.name, 0))
+                        .map(|p| p.name.clone())
+                        .collect(),
+                    known: Default::default(),
+                    next: Default::default(),
+                    allowed: Default::default(),
+                };
+                let mut copy = function.body.clone();
+                visit_stmts(&mut copy, &cx);
+                let allowed = resolved_allowed(&cx, &root, &param.name);
+                root.matches(&format!("{:?}", param.name)).count() == allowed
+            })
+            .collect();
+        out.insert(function.name.clone(), flags);
+    }
+    out
 }
 
 #[cfg(test)]

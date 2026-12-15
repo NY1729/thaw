@@ -223,6 +223,11 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_json_release_callback_origin",
+            i8_type.fn_type(&[i8_ptr.into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_non_arrow_receiver_release",
             self.context.void_type().fn_type(&[i8_ptr.into()], false),
             Some(Linkage::External),
@@ -3752,6 +3757,11 @@ impl<'ctx> HirCompiler<'ctx> {
             self.module.add_function(
                 "thaw_tjs_aot_base_handle",
                 i64_type.fn_type(&[i8_ptr.into()], false),
+                Some(Linkage::External),
+            );
+            self.module.add_function(
+                "thaw_tjs_aot_eval_class",
+                i64_type.fn_type(&[i64_type.into(), self.context.f64_type().into()], false),
                 Some(Linkage::External),
             );
             self.module.add_function(

@@ -61,6 +61,8 @@
   const thawStateEpoch = globalThis.__thaw_state_epoch || (() => NaN);
   const thawWeakRefConstructor = WeakRef;
   const thawWeakRefDeref = WeakRef.prototype.deref;
+  const thawWeakSetHas = WeakSet.prototype.has;
+  const thawWeakSetAdd = WeakSet.prototype.add;
   const thawGraphMapForEach = Map.prototype.forEach;
   const thawGraphMapDelete = Map.prototype.delete;
   // wrapper -> its evaluation linker, run when the wrapper is interned (see `__thaw_adopt_extras`)
@@ -195,8 +197,60 @@
   // instance's extras record holds it, see `linkEval`); dead entries are swept when the table doubles.
   let thawEvalSweepAt = 256;
   const thawEvalPrototypes = new thawGraphMapConstructor();
+  // Token -> WeakRef(the evaluation's JS class) for a class with a JS-realm base; swept when the table doubles.
+  let thawEvalClassSweepAt = 256;
+  const thawEvalClasses = new thawGraphMapConstructor();
+  const thawEvalFilled = new WeakSet();
+  const thawEvalSweepClasses = () => {
+    if (thawEvalClasses.size < thawEvalClassSweepAt) return;
+    const dead = [];
+    thawGraphApply(thawGraphMapForEach, thawEvalClasses, [(ref, key) => {
+      if (thawGraphApply(thawWeakRefDeref, ref, []) === undefined) thawGraphApply(thawGraphArrayPush, dead, [key]);
+    }]);
+    for (let i = 0; i < dead.length; i++) thawGraphApply(thawGraphMapDelete, thawEvalClasses, [dead[i]]);
+    thawEvalClassSweepAt = thawEvalClasses.size * 2 > 256 ? thawEvalClasses.size * 2 : 256;
+  };
+  const thawCopyOwn = (from, to, skip) => {
+    const keys = thawGraphReflectOwnKeys(from);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (skip(key) || thawGraphReflectGetOwnPropertyDescriptor(to, key) !== undefined) continue;
+      thawGraphReflectDefineProperty(to, key, thawGraphReflectGetOwnPropertyDescriptor(from, key));
+    }
+  };
+  // The class `new.target` of one evaluation's `super()`: that evaluation's JS class when its value was registered
+  // (filled once with the members of `C'` and of the local classes it extends), else the shared `C'`.
+  thawGraphDefineProperty(globalThis, '__thaw_eval_class_fill', {
+    value: (shared, token) => {
+      const ref = thawGraphApply(thawGraphMapGet, thawEvalClasses, [token]);
+      const evalClass = ref === undefined ? undefined : thawGraphApply(thawWeakRefDeref, ref, []);
+      if (evalClass === undefined) return shared;
+      if (!thawGraphApply(thawWeakSetHas, thawEvalFilled, [evalClass])) {
+        thawGraphApply(thawWeakSetAdd, thawEvalFilled, [evalClass]);
+        for (let k = shared; typeof k === 'function' && thawGraphReflectGetOwnPropertyDescriptor(k, '@@aot_layout') !== undefined; k = thawGraphGetPrototypeOf(k)) {
+          thawCopyOwn(k.prototype, evalClass.prototype, key => key === 'constructor');
+          thawCopyOwn(k, evalClass, key => key === 'length' || key === 'name' || key === 'prototype' || key === '@@aot_layout');
+        }
+        thawGraphDefineProperty(evalClass, '@@aot_layout', { value: shared['@@aot_layout'], writable: true, configurable: true });
+      }
+      return evalClass;
+    },
+    writable: false, configurable: false,
+  });
   thawGraphDefineProperty(globalThis, '__thaw_register_eval_ctor', {
-    value: (token, name, liftedName, constructor, base) => {
+    value: (token, name, liftedName, constructor, base, jsBase) => {
+      if (typeof jsBase === 'function') {
+        // a class with a JS-realm base: the value is the evaluation's own JS class, extending that base (a local
+        // JS-base class's value for a derived local class), so `getPrototypeOf(A) === base`. The AOT members are
+        // copied onto it when the first instance is built (`__thaw_eval_class_fill`).
+        const evalClass = class extends jsBase {
+          constructor(...args) { return constructor(...args); }
+        };
+        thawGraphDefineProperty(evalClass, 'name', { value: name, configurable: true });
+        thawEvalSweepClasses();
+        thawGraphApply(thawGraphMapSet, thawEvalClasses, [token, new thawWeakRefConstructor(evalClass)]);
+        return evalClass;
+      }
       // linked below to the lifted class's wrapper prototype chain when its first instance is projected
       const proto = thawGraphObjectCreate(Object.prototype);
       thawGraphDefineProperty(proto, 'constructor', { value: constructor, writable: true, configurable: true });

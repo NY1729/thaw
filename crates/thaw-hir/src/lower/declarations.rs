@@ -557,10 +557,31 @@ fn lower_class_constructor(
             Box::new(HirExpr::Var(this_name.clone())),
             instance_type.clone(),
             NEW_TARGET_FIELD.to_string(),
-            Box::new(HirExpr::Call(
-                Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CLASS_HANDLE.into())),
-                vec![HirExpr::Lit(HirLit::Str(class_name.clone()))],
-            )),
+            // a capturing local class: this evaluation's own JS class (its token is the last hidden parameter)
+            match abi_params
+                .iter()
+                .rev()
+                .find(|parameter| {
+                    parameter.name.starts_with("__thaw_tok_")
+                        && matches!(parameter.ty, HirType::F64 | HirType::Json)
+                })
+            {
+                Some(token) => Box::new(HirExpr::Call(
+                    Box::new(HirExpr::Var(crate::compiler_helpers::AOT_EVAL_CLASS_HANDLE.into())),
+                    vec![
+                        HirExpr::Lit(HirLit::Str(class_name.clone())),
+                        if token.ty == HirType::Json {
+                            HirExpr::JsonAsNumber(Box::new(HirExpr::Var(token.name.clone())))
+                        } else {
+                            HirExpr::Var(token.name.clone())
+                        },
+                    ],
+                )),
+                None => Box::new(HirExpr::Call(
+                    Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CLASS_HANDLE.into())),
+                    vec![HirExpr::Lit(HirLit::Str(class_name.clone()))],
+                )),
+            },
         )));
     }
     constructor_body.push(HirStmt::Return(Some(HirExpr::Call(
