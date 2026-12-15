@@ -56,3 +56,50 @@ console.log((p as any).plus(1), (o as any).twice(4), (o as any).k);
         "3 8 3\n",
     );
 }
+
+// `x instanceof ImportedClass` where `x` is `any`, a union or an optional holding a live JS-realm instance.
+// Expected output recorded from Node (the `Writable` row is left out: `PassThrough instanceof Writable` is a
+// stream prototype-link gap tracked separately).
+#[test]
+fn instanceof_an_imported_class_on_any_union_and_optional_operands_matches_node() {
+    any_cast_receiver_check(
+        "instanceof_imported",
+        "import { Transform, Readable, PassThrough } from 'node:stream';
+import { EventEmitter } from 'node:events';
+class Mine extends Transform {}
+class Plain {}
+const out: string[] = [];
+function t(label: string, f: () => any) { try { out.push(label + '=' + String(f())); } catch (e: any) { out.push(label + ':' + e.name); } }
+const a: any = new PassThrough();
+const b: any = {};
+const c: any = new Mine();
+const d: any = new Plain();
+const e: any = 5;
+const f: any = null;
+const g: any = new Readable();
+t('any-pass-T', () => a instanceof Transform);
+t('any-pass-R', () => a instanceof Readable);
+t('any-pass-EE', () => a instanceof EventEmitter);
+t('any-obj-T', () => b instanceof Transform);
+t('any-mine-T', () => c instanceof Transform);
+t('any-mine-Mine', () => c instanceof Mine);
+t('any-plain-T', () => d instanceof Transform);
+t('any-plain-Plain', () => d instanceof Plain);
+t('any-num-T', () => e instanceof Transform);
+t('any-null-T', () => f instanceof Transform);
+t('any-readable-T', () => g instanceof Transform);
+t('any-readable-R', () => g instanceof Readable);
+const u: Transform | string = new PassThrough();
+t('union-T', () => u instanceof Transform);
+const un: Transform | undefined = new PassThrough();
+t('opt-R', () => un instanceof Readable);
+const js: Transform = new PassThrough();
+t('typed-R', () => js instanceof Readable);
+const arr: any[] = [new PassThrough(), 1];
+t('elem-T', () => arr[0] instanceof Transform);
+t('elem1-T', () => arr[1] instanceof Transform);
+console.log(out.join('\\n'));
+",
+        "any-pass-T=true\nany-pass-R=true\nany-pass-EE=true\nany-obj-T=false\nany-mine-T=true\nany-mine-Mine=true\nany-plain-T=false\nany-plain-Plain=true\nany-num-T=false\nany-null-T=false\nany-readable-T=false\nany-readable-R=true\nunion-T=true\nopt-R=true\ntyped-R=true\nelem-T=true\nelem1-T=false\n",
+    );
+}
