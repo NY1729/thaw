@@ -60,6 +60,9 @@ struct Pair {
     handle: i64,
     base: usize,
     constructed: bool,
+    /// Keys (hashes of field names) of the fields an override wrote while `super()` was still running: a field read
+    /// before the field definitions return the written value, as in Node. Dropped when `super()` returns.
+    written: Vec<u64>,
 }
 
 struct Pending {
@@ -225,6 +228,7 @@ fn bind(owner: usize, pointer: usize, layout: &str, b: &Obj) {
                 handle,
                 base,
                 constructed: false,
+                written: Vec::new(),
             },
         )
     });
@@ -472,6 +476,7 @@ pub extern "C" fn thaw_tjs_construct_derived(
                 let mut m = m.borrow_mut();
                 let pair = m.get_mut(&pointer).expect("pair");
                 pair.constructed = true;
+                pair.written = Vec::new();
                 pair.handle
             });
             Ok(handle)
@@ -487,6 +492,26 @@ pub extern "C" fn thaw_tjs_aot_constructed(aot_ptr: *const c_void) -> u8 {
             .get(&(aot_ptr as usize))
             .is_some_and(|x| x.constructed)
     }))
+}
+
+/// `mark != 0`: records that the field `key` was written while `super()` is still running (returns 1; a no-op once
+/// constructed). `mark == 0`: whether it was (1/0). `key` is a 52-bit hash of the field name, exact in an f64.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_aot_written(aot_ptr: *const c_void, key: f64, mark: u8) -> u8 {
+    let key = key as u64;
+    PAIRS.with(|p| {
+        let mut p = p.borrow_mut();
+        let Some(pair) = p.get_mut(&(aot_ptr as usize)) else {
+            return 0;
+        };
+        if mark == 0 {
+            return u8::from(pair.written.contains(&key));
+        }
+        if !pair.constructed && !pair.written.contains(&key) {
+            pair.written.push(key);
+        }
+        1
+    })
 }
 
 /// A new lease on the base instance of `aot_ptr` (0 when it has none), restoring the arena pin.

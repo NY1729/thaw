@@ -259,6 +259,18 @@ impl<'a> FnLowerer<'a> {
             }
             _ => value,
         };
+        // `this.field = v` of a class with a JS base: while `super()` is running (the base constructor called an
+        // override) the host remembers the write, so a read of the field before its definition sees it (Node).
+        let pre_super_write = match &target {
+            Target::Prop(object, object_type @ HirType::Object(fields), field)
+                if has_js_base(object_type)
+                    && matches!(object, HirExpr::Var(name) if *name == self.resolve_binding("this"))
+                    && fields.iter().any(|(name, _)| name == field && !name.starts_with("__thaw")) =>
+            {
+                Some((object.clone(), field.clone()))
+            }
+            _ => None,
+        };
         let result = match target {
             Target::Index(array, index)
                 if self.infer_expr_type_inner(&array)?.is_bytes() =>
@@ -270,6 +282,28 @@ impl<'a> FnLowerer<'a> {
                 self.lower_error_prop_assign(object, *key, value, value_type)?
             }
             target => build_assign(target, value),
+        };
+        let result = match pre_super_write {
+            Some((object, field)) => {
+                let mark = HirStmt::Expr(HirExpr::Call(
+                    Box::new(HirExpr::Var(crate::compiler_helpers::AOT_MARK_WRITTEN.into())),
+                    vec![object, HirExpr::Lit(HirLit::F64(crate::compiler_helpers::pre_super_field_key(&field)))],
+                ));
+                let ty = self.infer_expr_type(&result)?;
+                if ty == HirType::Void {
+                    HirExpr::Block(vec![HirStmt::Expr(result), mark])
+                } else {
+                    let temp = format!("__thaw_pre_super_write_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(temp.clone(), ty.clone());
+                    HirExpr::Block(vec![
+                        HirStmt::Let(temp.clone(), ty, result),
+                        mark,
+                        HirStmt::Return(Some(HirExpr::Var(temp))),
+                    ])
+                }
+            }
+            None => result,
         };
         let Some((object, key)) = private_json_write else {
             return Ok(result);
