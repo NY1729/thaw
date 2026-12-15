@@ -370,7 +370,7 @@ function make(s: string): any {
   class Derived extends Base {
     tag(): string { return 'd' + s; }
   }
-  return { Base: Base, Derived: Derived };
+  return { Base, Derived };
 }
 const m1 = make('-1'), m2 = make('-2');
 const d1 = new m1.Derived(), d2 = new m2.Derived();

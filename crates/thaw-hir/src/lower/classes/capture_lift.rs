@@ -430,6 +430,19 @@ impl VisitMut for CaptureUseRewriter<'_> {
         }
     }
 
+    // `{ Local }` names the class as a value: the property keeps its name and takes the class value
+    fn visit_mut_prop(&mut self, property: &mut Prop) {
+        if let Prop::Shorthand(ident) = property {
+            if ident.sym == *self.old {
+                let key = PropName::Ident(IdentName::new(ident.sym.clone(), ident.span));
+                let value = capture_snippet_expr(self.value_name.unwrap_or(self.new));
+                *property = Prop::KeyValue(KeyValueProp { key, value: Box::new(value) });
+                return;
+            }
+        }
+        property.visit_mut_children_with(self);
+    }
+
     fn visit_mut_ts_type_ref(&mut self, reference: &mut swc_ecma_ast::TsTypeRef) {
         reference.visit_mut_children_with(self);
         if let swc_ecma_ast::TsEntityName::Ident(identifier) = &mut reference.type_name {

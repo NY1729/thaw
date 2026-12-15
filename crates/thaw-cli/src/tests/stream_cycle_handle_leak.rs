@@ -93,3 +93,64 @@ fn local_js_base_class_per_evaluation_does_not_leak() {
         "import { Transform } from 'node:stream';\nfunction make(s: string): any {\n  class L extends Transform {\n    _transform(c: any, e: any, cb: any) { this.push(String(c) + s); cb(); }\n  }\n  return L;\n}",
     );
 }
+
+// ---- evaluation classes of a capturing local JS-base class: what is dropped is collected, what is held stays usable
+const LOCAL_CLASS_HEAD: &str = "import { Transform } from 'node:stream';\nfunction make(s: string): any {\n  class L extends Transform {\n    _transform(c: any, e: any, cb: any) { this.push(String(c) + s); cb(); }\n  }\n  return L;\n}\nfunction makeInstance(s: string): any {\n  class L extends Transform {\n    _transform(c: any, e: any, cb: any) { this.push(String(c) + s); cb(); }\n  }\n  return new L();\n}\nlet bad = 0;\nconst kept: any[] = [];\n";
+
+/// Runs `body` after the head and returns the last memory trace line's (handles, RSS in KB); the program must print
+/// `ok 0 <kept>`.
+fn local_class_run(body: &str, expected_kept: usize) -> (usize, usize) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("thaw-cli-local_class_run-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    std::fs::write(&entry, format!("{LOCAL_CLASS_HEAD}{body}\nsetTimeout(() => console.log('ok', bad, kept.length), 100);\n")).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).env("THAW_JS_MEM_TRACE", "1").output().unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+    assert!(stdout.contains(&format!("ok 0 {expected_kept}")), "stdout {stdout:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    let line = stderr.lines().rev().find(|line| line.contains("mem-trace")).expect("a memory trace line").to_string();
+    let field = |name: &str| -> usize {
+        let start = line.find(name).unwrap() + name.len();
+        line[start..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+    };
+    let _ = std::fs::remove_dir_all(dir);
+    (field("handles="), field("rss_kb="))
+}
+
+const LOCAL_CLASS_DROPPED: &str = "for (let i = 0; i < 2000; i++) { const A = make('x' + i); const t = new A(); if (!(t instanceof A)) bad++; }";
+const LOCAL_CLASS_BASELINE: &str = "for (let i = 0; i < 2000; i++) { const t = makeInstance('x' + i); if (!t) bad++; }";
+
+// 2000 evaluations whose class and instance are dropped end with no live handle and the memory of the shared-class loop.
+#[test]
+fn local_js_base_class_evaluations_dropped_end_with_no_handles() {
+    let (handles, rss) = local_class_run(LOCAL_CLASS_DROPPED, 0);
+    let (_, baseline) = local_class_run(LOCAL_CLASS_BASELINE, 0);
+    assert_eq!(handles, 0, "live handles after 2000 dropped evaluations");
+    assert!(rss <= baseline + 5 * 1024, "RSS {rss} KB against {baseline} KB for the shared-class loop");
+}
+
+// The evaluation class is dropped but its 2000 instances are kept: each instance keeps its own class alive and usable.
+#[test]
+fn local_js_base_class_dropped_with_instances_kept_stays_usable() {
+    let (_, rss) = local_class_run(
+        "for (let i = 0; i < 2000; i++) { const A = make('x' + i); const t = new A(); if (!(t instanceof A)) bad++; kept.push(t); }\nif (!(kept[0].constructor !== kept[1999].constructor) || kept[5].constructor.name !== 'L' || !(kept[7] instanceof kept[7].constructor) || kept[7] instanceof kept[8].constructor) bad++;",
+        2000,
+    );
+    let (_, baseline) = local_class_run("for (let i = 0; i < 2000; i++) { const t = makeInstance('x' + i); if (!t) bad++; kept.push(t); }", 2000);
+    assert!(rss <= baseline + 10 * 1024, "RSS {rss} KB against {baseline} KB for kept shared-class instances");
+}
+
+// The classes are kept but the instances are dropped: every class still builds instances of its own identity.
+#[test]
+fn local_js_base_class_kept_with_instances_dropped_stays_usable() {
+    let (_, rss) = local_class_run(
+        "for (let i = 0; i < 2000; i++) { const A = make('x' + i); kept.push(A); const t = new A(); if (!(t instanceof A)) bad++; }\nconst first = new kept[0](), last = new kept[1999](); if (!(last instanceof kept[1999]) || last instanceof kept[0] || !(first instanceof kept[0])) bad++;",
+        2000,
+    );
+    let (_, baseline) = local_class_run(LOCAL_CLASS_DROPPED, 0);
+    assert!(rss <= baseline + 10 * 1024, "RSS {rss} KB against {baseline} KB for dropped classes");
+}
