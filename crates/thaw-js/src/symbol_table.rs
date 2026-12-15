@@ -204,7 +204,12 @@ pub(crate) fn peek_id(id: u64) -> Option<Obj> {
 /// resolve (the sweep keeps its symbol), so under `THAW_SYMBOL_SWEEP_VERIFY=1` a miss on a swept id aborts.
 pub(crate) fn by_id(id: u64) -> Option<Obj> {
     let found = peek_id(id);
-    if found.is_none() && verify() && LIMBO.try_with(|l| l.borrow().contains_key(&id)).unwrap_or(false) {
+    if found.is_none()
+        && verify()
+        && LIMBO
+            .try_with(|l| l.borrow().contains_key(&id))
+            .unwrap_or(false)
+    {
         eprintln!("thaw-js: THAW_SYMBOL_SWEEP_VERIFY: symbol {id} was swept but is still used");
         std::process::abort();
     }

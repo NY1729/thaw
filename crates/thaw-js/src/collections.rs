@@ -776,7 +776,8 @@ impl Interp {
                 it.symbols_made.push(id);
                 // forget the ids of symbols the table has swept; the next compaction waits for the list to double
                 if it.symbols_made.len() >= it.symbols_made_at.max(4096) {
-                    it.symbols_made.retain(|id| symbol_table::peek_id(*id).is_some());
+                    it.symbols_made
+                        .retain(|id| symbol_table::peek_id(*id).is_some());
                     it.symbols_made_at = 2 * it.symbols_made.len();
                 }
                 Ok(Value::Object(o))

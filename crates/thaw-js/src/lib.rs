@@ -10081,10 +10081,10 @@ include!(concat!(env!("OUT_DIR"), "/test_mods.rs"));
 mod fs_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod leak_audit_tests;
-#[cfg(all(test, target_os = "linux"))]
-mod symbol_sweep_tests;
 #[cfg(all(test, unix))]
 mod node_twin_rest_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod symbol_sweep_tests;
 #[cfg(test)]
 mod tests;
 
