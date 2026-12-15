@@ -107,6 +107,8 @@ const TABLE: &[(&str, Policy)] = &[
     ("thaw_tjs_watch_handle", Policy::Lenient),
     ("thaw_tjs_watch_promise", Policy::Lenient),
     ("thaw_tjs_release_handle", Policy::NoReference),
+    // pushes onto the deferred-release stack, whose drain calls `thaw_tjs_release_handle` (a no-op for 0)
+    ("thaw_tjs_defer_push", Policy::NotValueHandle),
     ("thaw_tjs_release_after_decode", Policy::NoReference),
     ("thaw_tjs_retain_handle", Policy::NoReference),
     ("thaw_tjs_call", Policy::NotValueHandle),

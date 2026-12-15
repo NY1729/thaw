@@ -2205,6 +2205,38 @@ pub(crate) fn handle_is_live(handle: i64) -> bool {
     })
 }
 
+thread_local! {
+    /// Handles whose release an enclosing untyped dynamic method call performs once its arguments are encoded and
+    /// the call ran (`thaw_tjs_defer_push`). A runtime stack, not a compile-time slot list, because the registration
+    /// that pushes may be compiled inside a wrapper lambda after the call that drains it.
+    static DEFERRED_RELEASES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The depth of the deferred-release stack: the caller drains back to it with `thaw_tjs_defer_drain`.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_defer_mark() -> i64 {
+    DEFERRED_RELEASES.with(|d| d.borrow().len() as i64)
+}
+
+/// Defers one reference release of `handle` to the enclosing call's `thaw_tjs_defer_drain`.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_defer_push(handle: i64) {
+    DEFERRED_RELEASES.with(|d| d.borrow_mut().push(handle));
+}
+
+/// Releases every handle deferred since `mark` (newest first) and pops them.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_defer_drain(mark: i64) {
+    let pending = DEFERRED_RELEASES.with(|d| {
+        let mut d = d.borrow_mut();
+        let keep = (mark.max(0) as usize).min(d.len());
+        d.split_off(keep)
+    });
+    for handle in pending.into_iter().rev() {
+        thaw_tjs_release_handle(handle);
+    }
+}
+
 /// Drop a reference on a handle (the value is released with the last one); returns 1 when it was live.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_release_handle(handle: i64) -> u8 {
