@@ -33,6 +33,62 @@ fn defer_object_field_releases(expr: &mut HirExpr) {
     }
 }
 
+/// Name of the intrinsic that defers the release of a native-callback registration lease to the enclosing untyped
+/// dynamic method call (a runtime stack: the registration may sit in a wrapper lambda compiled after that call).
+pub const DEFER_RELEASE_RT: &str = "__thaw_js_defer_release_rt";
+
+/// In the arguments of an untyped dynamic method call (`t.on('data', fn)` on an AOT class extending a JS class), a
+/// callback literal registers a native callback whose +1 registration lease nothing else owns: the call encodes its
+/// arguments into a graph that takes its own lease, so the call releases the registration one afterwards. Walks only
+/// the structure the lowering generates around a callback argument (array literal, wrapper calls and lambdas,
+/// nullish checks); anything else is left alone.
+fn defer_registration_releases(expr: &mut HirExpr) {
+    match expr {
+        HirExpr::Call(callee, args) => {
+            if let HirExpr::Var(name) = callee.as_ref() {
+                if name == DEFER_RELEASE_RT {
+                    return;
+                }
+                if name == "registerNativeCallback" {
+                    let inner = std::mem::replace(expr, HirExpr::Lit(HirLit::Bool(false)));
+                    *expr =
+                        HirExpr::Call(Box::new(HirExpr::Var(DEFER_RELEASE_RT.into())), vec![inner]);
+                    return;
+                }
+            }
+            // only a lambda applied in place runs during the call; a lambda passed as a value may run later
+            if let HirExpr::Lambda(_, _, _, body) = callee.as_mut() {
+                defer_registration_releases(body);
+            }
+            args.iter_mut().for_each(defer_registration_releases);
+        }
+        HirExpr::ArrayLit(values) => values.iter_mut().for_each(defer_registration_releases),
+        HirExpr::Conditional(test, consequent, alternate, _) => {
+            defer_registration_releases(test);
+            defer_registration_releases(consequent);
+            defer_registration_releases(alternate);
+        }
+        HirExpr::JsValueAsJson(inner) | HirExpr::OptionalSome(inner, _) => {
+            defer_registration_releases(inner)
+        }
+        HirExpr::EvalThen(first, second) => {
+            defer_registration_releases(first);
+            defer_registration_releases(second);
+        }
+        HirExpr::Block(stmts) => {
+            for stmt in stmts {
+                match stmt {
+                    HirStmt::Expr(e) | HirStmt::Let(_, _, e) | HirStmt::Return(Some(e)) => {
+                        defer_registration_releases(e)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// `Call(Lambda(params -> body), args)` binding object fields; the next field binds in the body (a nested call).
 fn defer_field_binding(callee: &mut HirExpr, args: &mut Vec<HirExpr>) {
     flatten_field_bindings(callee, args);
@@ -436,6 +492,7 @@ fn visit_expr(expr: &mut HirExpr, cx: &Cx) {
             if let HirExpr::Var(f) = callee.as_ref() {
                 if !cx.counting && args.len() == 3 && DYNAMIC_METHOD_CALLEES.contains(&f.as_str()) {
                     defer_object_field_releases(&mut args[2]);
+                    defer_registration_releases(&mut args[2]);
                 }
             }
             match callee.as_ref() {

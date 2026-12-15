@@ -3580,6 +3580,25 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_tjs_defer_mark",
+            self.context.i64_type().fn_type(&[], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
+            "thaw_tjs_defer_push",
+            self.context
+                .void_type()
+                .fn_type(&[self.context.i64_type().into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
+            "thaw_tjs_defer_drain",
+            self.context
+                .void_type()
+                .fn_type(&[self.context.i64_type().into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_tjs_release_handle",
             self.context
                 .i8_type()
