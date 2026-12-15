@@ -81,6 +81,16 @@ fn aot_subclass_listener_registrations_do_not_leak_handles() {
     );
 }
 
+// A call whose arguments fail to encode (a cyclic chunk) after its callback literal registered must still release
+// the registration lease.
+#[test]
+fn aot_subclass_call_with_unencodable_arguments_does_not_leak_registrations() {
+    assert_cycles_are_flat(
+        "  const t = new Echo();\n  const c: any = {};\n  c.self = c;\n  try { t.write(c, () => {}); } catch (e) {}\n  done++;\n  setImmediate(() => round(i + 1));",
+        "import { Transform } from 'node:stream';\nclass Echo extends Transform {\n  _transform(chunk: any, enc: string, cb: (e?: Error | null, d?: any) => void): void {\n    cb(null, chunk);\n  }\n}",
+    );
+}
+
 // The released registration lease must not take the listener with it: an Echo listener registered through the
 // untyped path still fires, also with the arena poisoned and swept on every reset.
 #[test]

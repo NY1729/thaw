@@ -759,7 +759,7 @@ impl<'ctx> HirCompiler<'ctx> {
     // before propagation to an enclosing catch or async completion.
     fn compile_selected_dynamic_arguments(
         &mut self, expression: &HirExpr, selected: BasicValueEnum<'ctx>,
-        receiver: BasicValueEnum<'ctx>, label: &str,
+        receiver: BasicValueEnum<'ctx>, label: &str, rt_defer: Option<BasicValueEnum<'ctx>>,
     ) -> Result<(BasicValueEnum<'ctx>, BasicValueEnum<'ctx>), String> {
         let cleanup = self.context.append_basic_block(self.current_function(), "selected_method_arg_cleanup");
         self.push_catch_target(cleanup);
@@ -793,6 +793,8 @@ impl<'ctx> HirCompiler<'ctx> {
         self.builder.build_call(self.module.get_function("thaw_tjs_release_handle").unwrap(),
             &[receiver.into()], "release_selected_receiver_on_argument_error")
             .map_err(|error| error.to_string())?;
+        // registrations already made by the arguments evaluated before the failure
+        self.rt_defer_drain(rt_defer)?;
         self.branch_on_pending_exception()?;
         // Entered only with an exception pending, so `call_ok` is never reached;
         // branching it into `success` would add an edge that breaks dominance.
@@ -1086,7 +1088,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let name = self.compile_expr(name)?;
         let selected = self.compile_select_dynamic_method(handle, name)?;
         let (call_args, args_json) =
-            self.compile_selected_dynamic_arguments(call_args, selected, handle, "dynamic_method_args")?;
+            self.compile_selected_dynamic_arguments(call_args, selected, handle, "dynamic_method_args", rt_defer)?;
         let result = self
             .builder
             .build_call(
@@ -1262,7 +1264,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let name = self.compile_expr(name)?;
         let selected = self.compile_select_dynamic_method(handle, name)?;
         let (call_args, args_json) =
-            self.compile_selected_dynamic_arguments(call_args, selected, handle, "dynamic_method_handle_args")?;
+            self.compile_selected_dynamic_arguments(call_args, selected, handle, "dynamic_method_handle_args", rt_defer)?;
         let chain_intermediate_flag = self.context.bool_type()
             .const_int(chain_intermediate as u64, false);
         let result = self
