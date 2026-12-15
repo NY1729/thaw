@@ -49,8 +49,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use thaw_arena::NativeStr as CStr;
 
+mod fields;
 pub(crate) mod http_glue;
 mod native_links;
+use fields::Fields;
 mod structured_clone;
 
 /// A live-shared native array -- `Rc` gives every read of the same
@@ -68,7 +70,7 @@ type SharedArray = Rc<SharedValue<Vec<Value>>>;
 /// See `SharedArray`'s own doc comment -- identical reasoning, for
 /// objects. `IndexMap` preserves insertion order for the consumers of
 /// `ordered_object_fields`; WTF-8 keys retain UTF-16 property identity.
-type SharedObject = Rc<SharedValue<indexmap::IndexMap<Vec<u8>, Value>>>;
+type SharedObject = Rc<SharedValue<Fields>>;
 
 /// A native lease on one JS value. The bridge installs the release
 /// operation before decoding a callback graph; cloning a Json value shares
@@ -169,7 +171,7 @@ thread_local! {
 
 enum GraphOriginRef {
     Array(std::rc::Weak<SharedValue<Vec<Value>>>),
-    Object(std::rc::Weak<SharedValue<indexmap::IndexMap<Vec<u8>, Value>>>),
+    Object(std::rc::Weak<SharedValue<Fields>>),
 }
 
 impl GraphOriginRef {
@@ -1541,9 +1543,9 @@ fn bytes_call_argument(bytes: &Rc<BytesRef>) -> Value {
         .iter()
         .map(|(field, number)| (field.as_bytes().to_vec(), number_value(*number as f64)))
         .collect();
-    Value::shared_object(indexmap::IndexMap::from([(
+    Value::shared_object(Fields::from([(
         b"__thaw_tjs_bytes__".to_vec(),
-        Value::shared_object(indexmap::IndexMap::from([
+        Value::shared_object(Fields::from([
             (b"k".to_vec(), Value::String(name.into())),
             (b"x".to_vec(), Value::shared_object(node)),
         ])),
@@ -1594,7 +1596,7 @@ fn native_bytes_of_kind(bytes: &[u8], kind: Option<&str>) -> Option<Value> {
 }
 
 /// A native view over the thaw-js store described by an `xj` node (no copy), pinned until its record is reclaimed.
-fn external_bytes_value(node: &indexmap::IndexMap<Vec<u8>, Value>) -> Option<Value> {
+fn external_bytes_value(node: &Fields) -> Option<Value> {
     let number = |name: &str| node.get(name.as_bytes()).and_then(Value::as_f64);
     let (ptr, store_len, offset, len, kind, pin, release) = (
         number("p")? as usize,
@@ -1769,12 +1771,10 @@ fn bytes_wrapper(value: &Value) -> Option<Value> {
         .iter()
         .map(|&byte| number_value(f64::from(byte)))
         .collect();
-    Some(brand_internal_value(Value::shared_object(
-        indexmap::IndexMap::from([
-            (b"type".to_vec(), Value::String("Buffer".into())),
-            (b"data".to_vec(), Value::shared_array(data)),
-        ]),
-    )))
+    Some(brand_internal_value(Value::shared_object(Fields::from([
+        (b"type".to_vec(), Value::String("Buffer".into())),
+        (b"data".to_vec(), Value::shared_array(data)),
+    ]))))
 }
 
 /// What `JSON.stringify` sees for a `Bytes` value: an `ArrayBuffer` / `DataView` has no own
@@ -1784,7 +1784,7 @@ fn bytes_stringify_form(value: &Value) -> Option<Value> {
     if !DATE_WIRE.with(Cell::get)
         && matches!(value, Value::Bytes(bytes) if matches!(bytes.kind(), 1 | 2))
     {
-        return Some(Value::shared_object(indexmap::IndexMap::new()));
+        return Some(Value::shared_object(Fields::new()));
     }
     bytes_wrapper(value)
 }
@@ -1867,14 +1867,11 @@ impl Value {
         }))
     }
 
-    fn shared_object(fields: indexmap::IndexMap<Vec<u8>, Value>) -> Value {
+    fn shared_object(fields: Fields) -> Value {
         Self::shared_object_with_lease(fields, None)
     }
 
-    fn shared_object_with_lease(
-        fields: indexmap::IndexMap<Vec<u8>, Value>,
-        lease: Option<Rc<NapiLease>>,
-    ) -> Value {
+    fn shared_object_with_lease(fields: Fields, lease: Option<Rc<NapiLease>>) -> Value {
         Value::Object(Rc::new(SharedValue {
             data: UnsafeCell::new(fields),
             napi_lease: RefCell::new(lease),
@@ -1896,7 +1893,7 @@ impl Value {
         }
     }
 
-    fn as_object(&self) -> Option<&indexmap::IndexMap<Vec<u8>, Value>> {
+    fn as_object(&self) -> Option<&Fields> {
         match self {
             Value::Object(fields) => Some(shared_object_ref(fields)),
             _ => None,
@@ -2348,7 +2345,7 @@ thread_local! {
 
 enum AcyclicRoot {
     Array(std::rc::Weak<SharedValue<Vec<Value>>>),
-    Object(std::rc::Weak<SharedValue<indexmap::IndexMap<Vec<u8>, Value>>>),
+    Object(std::rc::Weak<SharedValue<Fields>>),
 }
 
 fn bump_graph_epoch() {
@@ -2366,7 +2363,7 @@ fn shared_array_ref_mut(items: &SharedArray) -> native_links::ArrayMut<'_> {
     }
 }
 
-fn shared_object_ref(fields: &SharedObject) -> &indexmap::IndexMap<Vec<u8>, Value> {
+fn shared_object_ref(fields: &SharedObject) -> &Fields {
     native_links::pull(Rc::as_ptr(fields) as usize);
     unsafe { &*fields.get() }
 }
@@ -3622,7 +3619,7 @@ fn number_value(value: f64) -> Value {
 }
 
 fn napi_non_finite_value(value: f64) -> Value {
-    let mut fields = indexmap::IndexMap::new();
+    let mut fields = Fields::new();
     let tag = if value.is_nan() {
         "NaN"
     } else if value > 0.0 {
@@ -3647,7 +3644,7 @@ fn array_index_key(key: &[u8]) -> Option<u32> {
     (index != u32::MAX && index.to_string() == text).then_some(index)
 }
 
-fn ordered_object_fields(fields: &indexmap::IndexMap<Vec<u8>, Value>) -> Vec<(&Vec<u8>, &Value)> {
+fn ordered_object_fields(fields: &Fields) -> Vec<(&Vec<u8>, &Value)> {
     let mut indices = Vec::new();
     let mut names = Vec::new();
     for (key, value) in fields {
@@ -3672,10 +3669,7 @@ fn is_private_slot_key(key: &[u8]) -> bool {
     key.starts_with(b"__thaw_private_")
 }
 
-type HiddenKey = (
-    std::rc::Weak<SharedValue<indexmap::IndexMap<Vec<u8>, Value>>>,
-    Vec<u8>,
-);
+type HiddenKey = (std::rc::Weak<SharedValue<Fields>>, Vec<u8>);
 
 thread_local! {
     /// Own properties defined non-enumerable on a Json object (`Error.captureStackTrace`): the
@@ -3769,14 +3763,14 @@ fn ordered_json(value: &Value) -> Value {
     // which JSON numbers cannot carry, so thaw-js revives them.
     if DATE_WIRE.with(Cell::get) {
         if let Some(number) = non_finite_number(value) {
-            return Value::shared_object(indexmap::IndexMap::from([(
+            return Value::shared_object(Fields::from([(
                 b"__thaw_tjs_num__".to_vec(),
                 Value::String(non_finite_display(number).into()),
             )]));
         }
         match value {
             Value::BigInt(decimal) => {
-                return Value::shared_object(indexmap::IndexMap::from([(
+                return Value::shared_object(Fields::from([(
                     b"__thaw_tjs_bigint__".to_vec(),
                     Value::String(decimal.clone()),
                 )]));
@@ -3786,7 +3780,7 @@ fn ordered_json(value: &Value) -> Value {
                     .as_f64()
                     .is_some_and(|x| x == 0.0 && x.is_sign_negative()) =>
             {
-                return Value::shared_object(indexmap::IndexMap::from([(
+                return Value::shared_object(Fields::from([(
                     b"__thaw_tjs_num__".to_vec(),
                     Value::String("-0".into()),
                 )]));
@@ -3799,13 +3793,13 @@ fn ordered_json(value: &Value) -> Value {
     if DATE_WIRE.with(Cell::get) && is_branded_wrapper(value) {
         if let Some(fields) = value.as_object() {
             if let Some(entries) = fields.get(b"__thaw_map_entries__".as_slice()) {
-                return Value::shared_object(indexmap::IndexMap::from([(
+                return Value::shared_object(Fields::from([(
                     b"__thaw_tjs_map__".to_vec(),
                     ordered_json(entries),
                 )]));
             }
             if let Some(values) = fields.get(b"__thaw_set_values__".as_slice()) {
-                return Value::shared_object(indexmap::IndexMap::from([(
+                return Value::shared_object(Fields::from([(
                     b"__thaw_tjs_set__".to_vec(),
                     ordered_json(values),
                 )]));
@@ -3823,9 +3817,9 @@ fn ordered_json(value: &Value) -> Value {
             .as_object()
             .and_then(|fields| fields.get(b"data".as_slice()))
         {
-            return Value::shared_object(indexmap::IndexMap::from([(
+            return Value::shared_object(Fields::from([(
                 b"__thaw_tjs_bytes__".to_vec(),
-                Value::shared_object(indexmap::IndexMap::from([
+                Value::shared_object(Fields::from([
                     (b"k".to_vec(), Value::String("Buffer".into())),
                     (b"data".to_vec(), ordered_json(data)),
                 ])),
@@ -3837,7 +3831,7 @@ fn ordered_json(value: &Value) -> Value {
     if DATE_WIRE.with(Cell::get) {
         if let Value::Host(lease) = value {
             if lease.handle != 0 {
-                return Value::shared_object(indexmap::IndexMap::from([(
+                return Value::shared_object(Fields::from([(
                     b"__thaw_tjs_handle__".to_vec(),
                     number_value(lease.handle as f64),
                 )]));
@@ -3858,7 +3852,7 @@ fn ordered_json(value: &Value) -> Value {
                 .map(|(index, item)| {
                     // a thaw-js argument keeps a sparse array's holes as `{"__thaw_tjs_hole__": 1}`
                     if DATE_WIRE.with(Cell::get) && !array_has_index(items, index) {
-                        return Value::shared_object(indexmap::IndexMap::from([(
+                        return Value::shared_object(Fields::from([(
                             b"__thaw_tjs_hole__".to_vec(),
                             number_value(1.0),
                         )]));
@@ -3903,9 +3897,7 @@ fn ordered_json_omitting_undefined(value: &Value) -> Value {
         return Value::Null;
     };
     match value {
-        Value::Object(_) if is_thaw_internal_wrapper(value) => {
-            Value::shared_object(indexmap::IndexMap::new())
-        }
+        Value::Object(_) if is_thaw_internal_wrapper(value) => Value::shared_object(Fields::new()),
         Value::Object(fields) => Value::shared_object(
             ordered_object_fields_shared(fields)
                 .into_iter()
@@ -3991,7 +3983,7 @@ fn filtered_json_omitting_undefined(value: &Value, keys: &[Vec<u8>]) -> Value {
         // `undefined` `[[Get]]` result being skipped by `JSON.stringify`.
         // A replacer list uses [[Get]], including collection accessors and added properties.
         Value::Host(lease) if host_query(lease, 24).is_some_and(|kind| !kind.is_empty()) => {
-            let mut fields = indexmap::IndexMap::new();
+            let mut fields = Fields::new();
             for key in keys {
                 if HOST_ERROR.with(|error| error.borrow().is_some()) {
                     break;
@@ -4332,7 +4324,7 @@ impl<'a> JsonParser<'a> {
 
     fn parse_object(&mut self) -> Option<Value> {
         self.position += 1; // '{'
-        let mut fields = indexmap::IndexMap::new();
+        let mut fields = Fields::new();
         self.skip_whitespace();
         if self.peek()? == b'}' {
             self.position += 1;
@@ -5080,10 +5072,7 @@ pub extern "C" fn thaw_json_brand_handle_placeholder(value: *mut Value) -> *mut 
     }
 }
 
-type NativeDateTwin = (
-    std::rc::Weak<SharedValue<indexmap::IndexMap<Vec<u8>, Value>>>,
-    thaw_arena::ArenaRoot,
-);
+type NativeDateTwin = (std::rc::Weak<SharedValue<Fields>>, thaw_arena::ArenaRoot);
 
 thread_local! {
     /// Native Date record address -> its live Json twin. The ArenaRoot keeps the
@@ -5821,7 +5810,7 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
         let node = if let Some(items) = fields.get(b"a".as_slice()).and_then(Value::as_array) {
             Value::shared_array(Vec::with_capacity(items.len()))
         } else if let Some(entries) = fields.get(b"o".as_slice()).and_then(Value::as_array) {
-            let plain = Value::shared_object(indexmap::IndexMap::with_capacity(entries.len()));
+            let plain = Value::shared_object(Fields::with_capacity(entries.len()));
             mark_graph_plain_object(&plain);
             plain
         } else if let Some(timestamp) = fields.get(b"d".as_slice()) {
@@ -5833,7 +5822,7 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
             } else {
                 timestamp.clone()
             };
-            brand_internal_value(Value::shared_object(indexmap::IndexMap::from([(
+            brand_internal_value(Value::shared_object(Fields::from([(
                 b"timestamp".to_vec(),
                 timestamp,
             )])))
@@ -5891,7 +5880,7 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                 release: ops.release,
             });
             brand_internal_value(Value::shared_object_with_lease(
-                indexmap::IndexMap::from([(
+                Fields::from([(
                     b"__thaw_napi_handle__".to_vec(),
                     Value::String(handle.to_string()),
                 )]),
@@ -5911,7 +5900,7 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                     fields.contains_key(b"hdo".as_slice()),
                 )?
             } else {
-                let marker = Value::shared_object(indexmap::IndexMap::from([(
+                let marker = Value::shared_object(Fields::from([(
                     b"__thaw_js_handle_id__".to_vec(),
                     Value::Number(serde_json::Number::from_f64(handle)?),
                 )]));
@@ -5926,7 +5915,7 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
             || fields.contains_key(b"s".as_slice())
             || fields.contains_key(b"re".as_slice())
         {
-            Value::shared_object(indexmap::IndexMap::new())
+            Value::shared_object(Fields::new())
         } else {
             return None;
         };
@@ -6012,7 +6001,7 @@ fn decode_graph_value(graph: &Value) -> Option<Value> {
                     },
                     _ => return None,
                 };
-                let mut inner = indexmap::IndexMap::new();
+                let mut inner = Fields::new();
                 inner.insert(b"source".to_vec(), source.clone());
                 inner.insert(b"flags".to_vec(), flags.clone());
                 inner.insert(b"lastIndex".to_vec(), last_index);
@@ -7185,8 +7174,7 @@ fn host_inspect_node(lease: &Rc<HostLease>, stack: &mut Vec<usize>) -> crate::in
             extra: Vec::new(),
         }
     } else {
-        let fields: indexmap::IndexMap<Vec<u8>, Value> =
-            host_enumerable_entries(lease).into_iter().collect();
+        let fields: Fields = host_enumerable_entries(lease).into_iter().collect();
         if let Some(node) = aggregate_error_inspect_node(0, &fields, stack) {
             node
         } else {
@@ -7214,7 +7202,7 @@ fn host_inspect_node(lease: &Rc<HostLease>, stack: &mut Vec<usize>) -> crate::in
 
 fn aggregate_error_inspect_node(
     id: usize,
-    fields: &indexmap::IndexMap<Vec<u8>, Value>,
+    fields: &Fields,
     stack: &mut Vec<usize>,
 ) -> Option<crate::inspect::Node> {
     use crate::inspect::{Ctor, Node};
@@ -7571,7 +7559,7 @@ fn symbol_text(key: &[u8]) -> String {
 
 /// The class name console.log tags a `Map`/`Set` subclass wrapper with
 /// (module-scoped classes are mangled `__thawmod<N>_Name`).
-fn subclass_name(fields: &indexmap::IndexMap<Vec<u8>, Value>) -> Option<String> {
+fn subclass_name(fields: &Fields) -> Option<String> {
     let name = fields.get(b"__thaw_class__".as_slice())?.as_str()?;
     let plain = match name.strip_prefix("__thawmod") {
         Some(rest) => rest.split_once('_').map_or(name, |(_, plain)| plain),
@@ -7583,7 +7571,7 @@ fn subclass_name(fields: &indexmap::IndexMap<Vec<u8>, Value>) -> Option<String> 
 
 /// Own properties of a `Map`/`Set` subclass wrapper (everything not private to the encoding).
 fn subclass_props(
-    fields: &indexmap::IndexMap<Vec<u8>, Value>,
+    fields: &Fields,
     stack: &mut Vec<usize>,
 ) -> Vec<(Vec<u16>, crate::inspect::Node)> {
     ordered_object_fields(fields)
@@ -7655,11 +7643,9 @@ fn tagged_error_node(
 ) -> Option<crate::inspect::Node> {
     use crate::inspect::{Ctor, Node};
     let frame = thaw_arena::error_wire::parse_tagged(bytes)?;
-    let mut fields = indexmap::IndexMap::new();
+    let mut fields = Fields::new();
     add_error_suffix_properties(&mut fields, frame.suffix, false);
-    let text = |fields: &mut indexmap::IndexMap<Vec<u8>, Value>, key: &[u8]| match fields
-        .shift_remove(key)
-    {
+    let text = |fields: &mut Fields, key: &[u8]| match fields.shift_remove(key) {
         Some(Value::String(text)) => Some(text),
         _ => None,
     };
@@ -9201,14 +9187,14 @@ pub unsafe extern "C" fn thaw_json_get_mut(value: *mut Value, key: *const c_char
         return std::ptr::null_mut();
     };
     if !matches!(value, Value::Object(_)) || is_napi_undefined(value) {
-        *value = Value::shared_object(indexmap::IndexMap::new());
+        *value = Value::shared_object(Fields::new());
     }
     let Value::Object(fields) = value else {
         unreachable!()
     };
     shared_object_ref_mut(fields)
         .entry(to_key(key))
-        .or_insert_with(|| Value::shared_object(indexmap::IndexMap::new()))
+        .or_insert_with(|| Value::shared_object(Fields::new()))
 }
 
 /// The array/computed-index counterpart to `thaw_json_get_mut`.
@@ -9811,7 +9797,7 @@ fn branded_collection_tag(value: &Value) -> Option<&'static str> {
         (b"__thaw_regexp__".as_slice(), "RegExp"),
     ]
     .into_iter()
-    .find(|(key, _)| fields.contains_key(*key))
+    .find(|(key, _)| fields.contains_key(key))
     .map(|(_, tag)| tag)
 }
 
@@ -10343,7 +10329,7 @@ thread_local! {
 }
 
 fn napi_undefined_value() -> Value {
-    let mut fields = indexmap::IndexMap::new();
+    let mut fields = Fields::new();
     fields.insert(b"$__thaw_napi_undefined$".to_vec(), Value::Bool(true));
     let value = brand_internal_value(Value::shared_object(fields));
     if let Some(identity) = object_identity_key(&value) {
@@ -10691,7 +10677,7 @@ pub unsafe extern "C" fn thaw_jit_dictionary_query(
             };
             let receiver = shared_object_ref(receiver);
             let other = shared_object_ref(other);
-            let mut fields = indexmap::IndexMap::new();
+            let mut fields = Fields::new();
             match operation {
                 15 => {
                     for (key, value) in receiver {
@@ -10767,7 +10753,7 @@ pub unsafe extern "C" fn thaw_jit_dictionary_query(
             }
             let length = unsafe { buffer.cast::<i64>().read() }.max(0) as usize;
             let slots = unsafe { buffer.add(8) }.cast::<*const std::ffi::c_char>();
-            let mut fields = indexmap::IndexMap::new();
+            let mut fields = Fields::new();
             for index in 0..length {
                 let pointer = unsafe { slots.add(index).read() };
                 let key = if pointer.is_null() {
@@ -11210,7 +11196,7 @@ fn enumerable_entries(value: &Value) -> Vec<(Vec<u8>, Value)> {
             if is_error_frame_text(text.as_bytes())
                 && thaw_arena::error_wire::parse_tagged(text.as_bytes()).is_some() =>
         {
-            let mut fields = indexmap::IndexMap::new();
+            let mut fields = Fields::new();
             if let Some(frame) = thaw_arena::error_wire::parse_tagged(text.as_bytes()) {
                 add_error_suffix_properties(&mut fields, frame.suffix, true);
                 // A constructor `cause` is a hidden own property.
@@ -11684,7 +11670,7 @@ fn object_from_typed_entries(
     read: impl Fn(*const u8) -> Value,
 ) -> *mut Value {
     FROM_ENTRIES_ERROR.with(|error| error.set(false));
-    let mut object = indexmap::IndexMap::new();
+    let mut object = Fields::new();
     if entries.is_null() {
         return leak(Value::shared_object(object));
     }
@@ -12290,7 +12276,7 @@ pub extern "C" fn thaw_json_receiver_string(value: *const c_char) -> *mut Value 
         if engine_is_thaw_js()
             && PLAIN_FRAMED_STRINGS.with(|set| set.borrow().contains(&(value as usize)))
         {
-            let mut fields = indexmap::IndexMap::new();
+            let mut fields = Fields::new();
             fields.insert(b"__thaw_tjs_str__".to_vec(), utf8_or_wtf8(bytes.to_vec()));
             return leak(Value::shared_object(fields));
         }
@@ -12338,7 +12324,7 @@ fn error_value_from_text(value: *const c_char, bytes: &[u8]) -> Option<Value> {
             format!("{n}: {m}")
         }
     };
-    let mut fields = indexmap::IndexMap::new();
+    let mut fields = Fields::new();
     fields.insert(b"name".to_vec(), name);
     fields.insert(b"message".to_vec(), message);
     // The frames recorded at construction ride along, so `any`-typed reads of `stack` keep them.
@@ -12503,11 +12489,7 @@ fn error_host_value_from_text(
 /// `\x05` a JSON object of further properties. Strings inside the JSON bag that
 /// are themselves framed errors (they start with `\x01`) become Error objects, so
 /// `AggregateError.errors` holds real errors.
-fn add_error_suffix_properties(
-    fields: &mut indexmap::IndexMap<Vec<u8>, Value>,
-    suffix: &[u8],
-    revive: bool,
-) {
+fn add_error_suffix_properties(fields: &mut Fields, suffix: &[u8], revive: bool) {
     let mut index = 0;
     // `code` goes in after the props bag so bag keys (errno before code) keep their order.
     let mut code = None;
@@ -12599,7 +12581,7 @@ fn revive_tjs_date_marker(value: &Value) -> Option<Value> {
         Value::String(text) if text == "NaN" => napi_non_finite_value(f64::NAN),
         _ => return None,
     };
-    let date = brand_internal_value(Value::shared_object(indexmap::IndexMap::from([(
+    let date = brand_internal_value(Value::shared_object(Fields::from([(
         b"timestamp".to_vec(),
         timestamp,
     )])));
@@ -13440,7 +13422,7 @@ pub extern "C" fn thaw_json_array_slice(value: *mut Value, start: i64) -> *mut V
 
 #[no_mangle]
 pub extern "C" fn thaw_json_object_new() -> *mut Value {
-    leak(Value::shared_object(indexmap::IndexMap::new()))
+    leak(Value::shared_object(Fields::new()))
 }
 
 /// `(pointer -> (lease handle, lease), lease handle -> pointer)`.
@@ -13695,7 +13677,7 @@ pub extern "C" fn thaw_json_object_delete(object: *mut Value, key: *const c_char
     1
 }
 
-type WeakSharedObject = std::rc::Weak<SharedValue<indexmap::IndexMap<Vec<u8>, Value>>>;
+type WeakSharedObject = std::rc::Weak<SharedValue<Fields>>;
 
 thread_local! {
     /// Json objects whose own `stack` was deleted (`delete e.stack` on a promoted caught Error):
@@ -13774,6 +13756,80 @@ pub unsafe extern "C" fn thaw_json_object_assign(
         }
     }
     target
+}
+
+/// The TypeError text of a blocked write to a frozen/sealed/non-extensible class instance's store: kind 0 is an
+/// assignment to an existing key of a frozen object, kind 1 is the addition of a new key. The text is leaked (an
+/// error path, once per throw).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thaw_json_write_blocked_message(
+    kind: u8,
+    owner: *const c_char,
+    key: *const c_char,
+) -> *const c_char {
+    let text = |pointer: *const c_char| {
+        if pointer.is_null() {
+            String::new()
+        } else {
+            String::from_utf8_lossy(unsafe { CStr::from_ptr(pointer) }.to_bytes()).into_owned()
+        }
+    };
+    let (owner, key) = (text(owner), text(key));
+    let message = if kind == 0 {
+        format!("Cannot assign to read only property '{key}' of object '#<{owner}>'")
+    } else {
+        format!("Cannot add property {key}, object is not extensible")
+    };
+    CString::new(message.replace('\0', "")).map_or(std::ptr::null(), |text| text.into_raw())
+}
+
+/// Merges the entries of a class instance's index-signature store into its declared-field record `target`.
+/// `anchors` maps a declared field name to how many store entries had been inserted when that field was
+/// initialized (a derived class's fields are defined after its base constructor's store writes), so the
+/// store entries below that count come before the field, as in the engine. A null/empty `anchors` appends
+/// the whole store after the declared fields.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thaw_json_object_merge_store(
+    target: *mut Value,
+    store: *const Value,
+    anchors: *const Value,
+) {
+    let (Some(target), Some(store)) = (unsafe { target.as_ref() }, unsafe { store.as_ref() })
+    else {
+        return;
+    };
+    let entries = enumerable_entries(store);
+    if entries.is_empty() {
+        return;
+    }
+    let counts: std::collections::HashMap<Vec<u8>, usize> = match unsafe { anchors.as_ref() } {
+        Some(anchors) => enumerable_entries(anchors)
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value.as_f64()? as usize)))
+            .collect(),
+        None => std::collections::HashMap::new(),
+    };
+    let Some(mut fields) = target.as_object_mut() else {
+        return;
+    };
+    let declared: Vec<(Vec<u8>, Value)> = fields
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    fields.clear();
+    let mut taken = 0;
+    for (key, value) in declared {
+        if let Some(&count) = counts.get(&key) {
+            while taken < count.min(entries.len()) {
+                fields.insert(entries[taken].0.clone(), entries[taken].1.clone());
+                taken += 1;
+            }
+        }
+        fields.insert(key, value);
+    }
+    for (key, value) in &entries[taken..] {
+        fields.insert(key.clone(), value.clone());
+    }
 }
 
 #[cfg(test)]
@@ -14786,7 +14842,7 @@ mod tests {
     fn raw_receiver_payload_owns_a_shared_json_box_after_source_destruction() {
         std::thread::spawn(|| {
             thaw_arena::thaw_arena_enable_tracing();
-            let source = leak(Value::shared_object(indexmap::IndexMap::new()));
+            let source = leak(Value::shared_object(Fields::new()));
             let payload = unsafe { thaw_non_arrow_receiver_new(7, source as u64) };
             assert!(!payload.is_null());
             let owned = unsafe { *payload.add(1) as *mut Value };
@@ -15005,7 +15061,7 @@ mod tests {
     #[test]
     fn revive_framed_errors_reaches_nested_object_values() {
         let framed = Value::String("\u{1}TypeError\u{1}native failure".to_string());
-        let fields = indexmap::IndexMap::from([
+        let fields = Fields::from([
             (b"error".to_vec(), framed),
             (b"status".to_vec(), Value::Null),
         ]);
@@ -15034,13 +15090,9 @@ mod tests {
 
     #[test]
     fn revive_framed_errors_turns_a_tjs_date_marker_into_a_date() {
-        let marker = |ms: Value| {
-            Value::shared_object(indexmap::IndexMap::from([(
-                b"__thaw_tjs_date__".to_vec(),
-                ms,
-            )]))
-        };
-        let root = Value::shared_object(indexmap::IndexMap::from([
+        let marker =
+            |ms: Value| Value::shared_object(Fields::from([(b"__thaw_tjs_date__".to_vec(), ms)]));
+        let root = Value::shared_object(Fields::from([
             (b"d".to_vec(), marker(number_value(86400000.0))),
             (b"n".to_vec(), marker(Value::String("NaN".to_string()))),
             (
@@ -15065,7 +15117,7 @@ mod tests {
 
     #[test]
     fn revive_framed_errors_keeps_an_object_with_extra_keys_next_to_the_tjs_date_key_plain() {
-        let fields = indexmap::IndexMap::from([
+        let fields = Fields::from([
             (b"__thaw_tjs_date__".to_vec(), number_value(1.0)),
             (b"x".to_vec(), number_value(2.0)),
         ]);
@@ -15079,7 +15131,7 @@ mod tests {
     #[test]
     fn revive_framed_errors_shares_one_date_between_markers_with_the_same_id() {
         let marker = |ms: f64, id: f64| {
-            Value::shared_object(indexmap::IndexMap::from([
+            Value::shared_object(Fields::from([
                 (b"__thaw_tjs_date__".to_vec(), number_value(ms)),
                 (b"__thaw_tjs_id__".to_vec(), number_value(id)),
             ]))
@@ -15108,7 +15160,7 @@ mod tests {
     #[test]
     fn revive_framed_errors_keeps_one_key_date_markers_distinct() {
         let marker = || {
-            Value::shared_object(indexmap::IndexMap::from([(
+            Value::shared_object(Fields::from([(
                 b"__thaw_tjs_date__".to_vec(),
                 number_value(1234.0),
             )]))
@@ -15124,7 +15176,7 @@ mod tests {
     #[test]
     fn add_error_suffix_keeps_bag_key_order_before_code() {
         let keys = |suffix: &[u8]| {
-            let mut fields = indexmap::IndexMap::new();
+            let mut fields = Fields::new();
             add_error_suffix_properties(&mut fields, suffix, false);
             fields
                 .keys()
@@ -16293,9 +16345,7 @@ mod tests {
     extern "C" fn release_host_with_nested_reset(_handle: u64) -> u8 {
         HOST_RELEASES.with(|count| count.set(count.get() + 1));
         if NESTED_ARENA_RELEASE_ARMED.with(|armed| armed.replace(false)) {
-            let fresh = thaw_json_track_arena_owned_root(leak(Value::shared_object(
-                indexmap::IndexMap::new(),
-            )));
+            let fresh = thaw_json_track_arena_owned_root(leak(Value::shared_object(Fields::new())));
             let token = arena_owned_json_root_token(fresh).unwrap_or(0);
             let frozen = unsafe { thaw_object_set_state(token as *const u8, 3) };
             let adapter = thaw_arena::thaw_arena_alloc(8, 8);
@@ -17297,7 +17347,7 @@ mod tests {
     fn tjs_stringify_gives_one_identity_to_a_shared_date_and_distinct_ids_to_distinct_dates() {
         let branded = |json: &str| unsafe { (*thaw_json_brand_wrapper(parse(json))).clone() };
         let shared = branded(r#"{"timestamp":1234}"#);
-        let root = Value::shared_object(indexmap::IndexMap::from([
+        let root = Value::shared_object(Fields::from([
             (b"a".to_vec(), shared.clone()),
             (b"b".to_vec(), shared),
         ]));
@@ -17309,7 +17359,7 @@ mod tests {
         // ids are per call: the same tree stringified again starts from 1 again
         assert_eq!(read_c_string(thaw_json_stringify_tjs(leak(root))), text);
         // two distinct Date objects with equal times get two ids
-        let twins = Value::shared_object(indexmap::IndexMap::from([
+        let twins = Value::shared_object(Fields::from([
             (b"a".to_vec(), branded(r#"{"timestamp":1234}"#)),
             (b"b".to_vec(), branded(r#"{"timestamp":1234}"#)),
         ]));
@@ -18206,7 +18256,7 @@ mod tests {
 
     #[test]
     fn destroy_releases_isolated_cycle_but_preserves_external_alias() {
-        let object = Value::shared_object(indexmap::IndexMap::new());
+        let object = Value::shared_object(Fields::new());
         let Value::Object(fields) = &object else {
             unreachable!()
         };
@@ -18228,8 +18278,8 @@ mod tests {
     #[test]
     fn destroy_retains_prototype_child_alias_then_releases_host_once() {
         HOST_RELEASES.with(|count| count.set(0));
-        let parent = Value::shared_object(indexmap::IndexMap::new());
-        let child = Value::shared_object(indexmap::IndexMap::new());
+        let parent = Value::shared_object(Fields::new());
+        let child = Value::shared_object(Fields::new());
         let Value::Object(parent_fields) = &parent else {
             unreachable!()
         };
@@ -18263,8 +18313,8 @@ mod tests {
     #[test]
     fn host_release_reenters_destroy_without_temporary_graph_aliases() {
         HOST_RELEASES.with(|count| count.set(0));
-        let outer = Value::shared_object(indexmap::IndexMap::new());
-        let nested = Value::shared_object(indexmap::IndexMap::new());
+        let outer = Value::shared_object(Fields::new());
+        let nested = Value::shared_object(Fields::new());
         let Value::Object(outer_fields) = &outer else {
             unreachable!()
         };
@@ -18549,7 +18599,7 @@ mod tests {
             HOST_RELEASES.with(|count| assert_eq!(count.get(), 2));
 
             let nested = leak(Value::shared_array(vec![Value::shared_object(
-                indexmap::IndexMap::from([(b"ok".to_vec(), number_value(1.0))]),
+                Fields::from([(b"ok".to_vec(), number_value(1.0))]),
             )]));
             let Value::Array(items) = (unsafe { &*nested }) else {
                 unreachable!()
@@ -19282,10 +19332,10 @@ mod tests {
     fn stringify_cycle_error_names_the_circle_like_v8() {
         fn cyclic(depth: usize) -> Value {
             // root -> a0 -> a1 ... -> root, each hop under a distinct key
-            let root = Value::shared_object(indexmap::IndexMap::new());
+            let root = Value::shared_object(Fields::new());
             let mut tail = root.clone();
             for hop in 0..depth {
-                let next = Value::shared_object(indexmap::IndexMap::new());
+                let next = Value::shared_object(Fields::new());
                 if let Value::Object(fields) = &tail {
                     unsafe { (*fields.get()).insert(format!("k{hop}").into_bytes(), next.clone()) };
                 }
@@ -19352,7 +19402,7 @@ mod handle_zero_undefined_tests {
     fn handle_zero_marker_adopts_to_undefined() {
         std::thread::spawn(|| {
             HOST_OPERATIONS.with(|slot| slot.set(None));
-            let marker = leak(Value::shared_object(indexmap::IndexMap::from([(
+            let marker = leak(Value::shared_object(Fields::from([(
                 b"__thaw_tjs_handle__".to_vec(),
                 number_value(0.0),
             )])));
@@ -19412,7 +19462,7 @@ mod fused_destroy_tests {
     }
 
     fn object() -> Value {
-        Value::shared_object(indexmap::IndexMap::new())
+        Value::shared_object(Fields::new())
     }
 
     fn array() -> Value {
@@ -19556,8 +19606,8 @@ mod fused_destroy_tests {
     #[test]
     fn napi_leases_are_released_once_after_the_graph_is_gone() {
         reset_counts();
-        let root = Value::shared_object_with_lease(indexmap::IndexMap::new(), Some(lease()));
-        let child = Value::shared_object_with_lease(indexmap::IndexMap::new(), Some(lease()));
+        let root = Value::shared_object_with_lease(Fields::new(), Some(lease()));
+        let child = Value::shared_object_with_lease(Fields::new(), Some(lease()));
         set(&child, "up", root.clone());
         set(&root, "down", child);
         let alive = weak_of(&root);
@@ -19570,7 +19620,7 @@ mod fused_destroy_tests {
     fn napi_lease_of_a_surviving_shared_node_is_kept() {
         reset_counts();
         let root = object();
-        let kept = Value::shared_object_with_lease(indexmap::IndexMap::new(), Some(lease()));
+        let kept = Value::shared_object_with_lease(Fields::new(), Some(lease()));
         set(&root, "kept", kept.clone());
         let outside = leak(kept);
         unsafe { thaw_json_destroy(leak(root)) };
@@ -19670,9 +19720,7 @@ mod fused_destroy_tests {
         let nodes: Vec<Value> = (0..count)
             .map(|index| match next(5) {
                 0 => array(),
-                1 if index > 0 => {
-                    Value::shared_object_with_lease(indexmap::IndexMap::new(), Some(lease()))
-                }
+                1 if index > 0 => Value::shared_object_with_lease(Fields::new(), Some(lease())),
                 _ => object(),
             })
             .collect();
@@ -19807,7 +19855,7 @@ mod lazy_walk_tests {
             }
             value
         } else {
-            Value::shared_object_with_lease(indexmap::IndexMap::new(), lease)
+            Value::shared_object_with_lease(Fields::new(), lease)
         }
     }
 

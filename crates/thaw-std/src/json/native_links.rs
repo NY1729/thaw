@@ -45,7 +45,7 @@ enum Target {
 /// The Json container a link mirrors (weak: the link must not keep it alive).
 enum JsonRef {
     Array(std::rc::Weak<SharedValue<Vec<Value>>>),
-    Object(std::rc::Weak<SharedValue<indexmap::IndexMap<Vec<u8>, Value>>>),
+    Object(std::rc::Weak<SharedValue<Fields>>),
 }
 
 impl JsonRef {
@@ -342,9 +342,7 @@ fn default_word(kind: &Kind) -> u64 {
     match kind {
         Kind::Str => thaw_arena::owned_string(b"") as usize as u64,
         Kind::Array(_) => new_native_copy(&Value::shared_array(Vec::new()), kind).unwrap_or(0),
-        Kind::Record(_) => {
-            new_native_copy(&Value::shared_object(indexmap::IndexMap::new()), kind).unwrap_or(0)
-        }
+        Kind::Record(_) => new_native_copy(&Value::shared_object(Fields::new()), kind).unwrap_or(0),
         _ => 0,
     }
 }
@@ -378,8 +376,8 @@ fn vec_at(address: usize) -> *mut Vec<Value> {
     unsafe { (*(address as *const SharedValue<Vec<Value>>)).get() }
 }
 
-fn map_at(address: usize) -> *mut indexmap::IndexMap<Vec<u8>, Value> {
-    unsafe { (*(address as *const SharedValue<indexmap::IndexMap<Vec<u8>, Value>>)).get() }
+fn map_at(address: usize) -> *mut Fields {
+    unsafe { (*(address as *const SharedValue<Fields>)).get() }
 }
 
 /// Before any read or write of a Json container: adopt typed-side changes of a linked native copy.
@@ -774,12 +772,12 @@ impl Drop for ArrayMut<'_> {
 
 /// Guard returned by `shared_object_ref_mut`: mirrors the mutation when it ends.
 pub(super) struct ObjectMut<'a> {
-    pub(super) map: &'a mut indexmap::IndexMap<Vec<u8>, Value>,
+    pub(super) map: &'a mut Fields,
     pub(super) address: usize,
 }
 
 impl std::ops::Deref for ObjectMut<'_> {
-    type Target = indexmap::IndexMap<Vec<u8>, Value>;
+    type Target = Fields;
     fn deref(&self) -> &Self::Target {
         self.map
     }
@@ -892,7 +890,7 @@ mod tests {
             (record as *mut f64).write(2.0);
             (record.add(8) as *mut u64).write(1);
         }
-        let object = Value::shared_object(indexmap::IndexMap::from([
+        let object = Value::shared_object(Fields::from([
             (b"n".to_vec(), number_value(2.0)),
             (b"ok".to_vec(), Value::Bool(true)),
         ]));

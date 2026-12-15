@@ -1,0 +1,21 @@
+{"\ud83d":7} 7
+{"5":"five","k1":7,"lit":8,"dot":9} 7 8 9 five five undefined undefined
+Bag { '5': 'five', k1: 7, lit: 8, dot: 9 }
+{"2":"b","10":"a","z":1,"a":2,"-1":3} 2,10,z,a,-1
+[ [ '2', 'b' ], [ '10', 'a' ], [ 'z', 1 ], [ 'a', 2 ], [ '-1', 3 ] ] [ 'b', 'a', 1, 2, 3 ]
+in 2 b
+in 10 a
+in z 1
+in a 2
+in -1 3
+{"x":3,"y":11,"z":2} 3 undefined [ 'x', 'y', 'z' ]
+{"name":"renamed","tag":"t","extra":1} renamed renamed t 1
+Named { name: 'renamed', tag: 't', extra: 1 }
+[ 'name', 'tag', 'extra' ] [ 'renamed', 't', 1 ]
+{"own":1,"q":3} 1 3 [ 'own', 'q' ]
+Sub { own: 1, q: 3 }
+true true true false true false
+true true [ '2', '10', 'a', '-1' ]
+{ '2': 'b', '10': 'a', a: 2, '-1': 3 } { '2': 'b', '10': 'a', a: 2, '-1': 3 }
+[ 'p', 'q' ] {"p":1,"q":"two"}
+{ '2': 'b', '10': 'a', a: 2, '-1': 3 }

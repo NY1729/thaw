@@ -17,7 +17,7 @@ fn text_value(text: &str) -> Value {
 }
 
 fn object_of(fields: Vec<(String, Value)>) -> Value {
-    let mut map = indexmap::IndexMap::new();
+    let mut map = super::Fields::new();
     for (name, value) in fields {
         map.insert(name.into_bytes(), value);
     }
