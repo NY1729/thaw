@@ -11495,18 +11495,32 @@ pub unsafe extern "C" fn thaw_json_own_keys(value: *const Value) -> *mut u8 {
 pub unsafe extern "C" fn thaw_json_own_symbols(value: *const Value) -> *mut u8 {
     if let Some(Value::Host(lease)) = unsafe { value.as_ref() } {
         // A live object: its own keys (mode 1) list Symbols as their wire text.
+        let mut symbols: Vec<Value> = Vec::new();
+        let mut texts: Vec<Vec<u8>> = Vec::new();
+        for key in host_enumerate_values(lease, 1) {
+            let (text, key) = match key {
+                Value::String(text) if is_symbol_key_wire(text.as_bytes()) => {
+                    (text.clone().into_bytes(), Value::String(text))
+                }
+                Value::Wtf8(bytes) if is_symbol_key_wire(&bytes) => {
+                    (bytes.clone(), Value::Wtf8(bytes))
+                }
+                // a live symbol key (one thaw-js holds) reads as its wire text
+                Value::Host(lease) => match host_symbol_wire(&lease) {
+                    Some(bytes) => (bytes.clone(), Value::Wtf8(bytes)),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            // a string key spelled like the symbol's text is the same listing, not a second symbol
+            if !texts.contains(&text) {
+                texts.push(text);
+                symbols.push(key);
+            }
+        }
         return alloc_pointer_array(
-            host_enumerate_values(lease, 1)
+            symbols
                 .into_iter()
-                .filter_map(|key| match key {
-                    Value::String(text) => {
-                        is_symbol_key_wire(text.as_bytes()).then_some(Value::String(text))
-                    }
-                    Value::Wtf8(bytes) => is_symbol_key_wire(&bytes).then_some(Value::Wtf8(bytes)),
-                    // a live symbol key (one thaw-js holds) reads as its wire text
-                    Value::Host(lease) => host_symbol_wire(&lease).map(Value::Wtf8),
-                    _ => None,
-                })
                 .map(|key| Box::into_raw(Box::new(key)).cast())
                 .collect(),
         );
