@@ -3,7 +3,7 @@ name: failure-conformance
 # Non-gating Node-vs-thaw differential of process-level failure behaviour (tools/failure-conformance): uncaught
 # errors, exit codes, signals, stdio flushing/EPIPE, error formatting and V8 message texts. Node 22 is the oracle.
 # Nothing here fails a build or belongs in a required-checks list: read the step summary. Runs nightly and on
-# demand (about 100 minutes, so not per pull request). The job skeleton follows pkg-size.yml.
+# demand (about 20 minutes, so not per pull request). The job skeleton follows pkg-size.yml.
 
 on:
   schedule:
@@ -26,7 +26,7 @@ jobs:
     name: Failure behaviour, thaw vs Node (non-gating)
     continue-on-error: true
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
@@ -103,6 +103,10 @@ jobs:
           THAW: ${{ github.workspace }}/target/release/thaw
           FC_OUT: ${{ runner.temp }}/failure-conformance-out
           FC_JOBS: "4"
+          # A program whose build stalls the compiler costs one 10-minute timeout, then its cases are built one by one
+          # (2 minutes each at most) instead of bisecting with a full timeout per level.
+          FC_BUILD_TIMEOUT: "600"
+          FC_PROBE_TIMEOUT: "120"
         run: |
           bash tools/failure-conformance/run.sh ${{ inputs.only && format('--only {0}', inputs.only) || '' }} > "$RUNNER_TEMP/fc.log" 2>&1 || true
           tail -n 20 "$RUNNER_TEMP/fc.log"
@@ -120,4 +124,5 @@ jobs:
             ${{ runner.temp }}/failure-conformance-out/summary.md
             ${{ runner.temp }}/failure-conformance-out/report.tsv
             ${{ runner.temp }}/failure-conformance-out/results
+            ${{ runner.temp }}/fc.log
           if-no-files-found: ignore
