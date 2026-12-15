@@ -276,70 +276,40 @@ fn intl_currency_format_impl(
 }
 
 fn intl_unit_format(locale_tag: &str, digits: &str, unit: &str, width: &str, grouping: bool) -> Option<String> {
-    intl_unit_format_impl(locale_tag, digits, unit, width, grouping, None)
+    intl_unit_format_impl(locale_tag, digits, unit, width, grouping, None, false)
+}
+
+/// `intl_unit_format` for NaN and the infinities, whose plural category is always "other" (the caller
+/// formats a stand-in digit string and swaps in the symbol).
+fn intl_unit_format_non_finite(locale_tag: &str, digits: &str, unit: &str, width: &str, grouping: bool) -> Option<String> {
+    intl_unit_format_impl(locale_tag, digits, unit, width, grouping, None, true)
 }
 
 fn intl_unit_format_large(
     locale_tag: &str, representative: &str, core: &str,
     unit: &str, width: &str, grouping: bool,
 ) -> Option<String> {
-    intl_unit_format_impl(locale_tag, representative, unit, width, grouping, Some(core))
+    intl_unit_format_impl(locale_tag, representative, unit, width, grouping, Some(core), false)
 }
 
 fn intl_unit_format_impl(
     locale_tag: &str, digits: &str, unit: &str, width: &str,
-    grouping: bool, exact_core: Option<&str>,
+    grouping: bool, exact_core: Option<&str>, plural_other: bool,
 ) -> Option<String> {
-    use icu_experimental::dimension::provider::units::{
-        categorized_display_names::*, display_names::UnitsDisplayNames,
-    };
-    use icu_provider::{
-        DataIdentifierBorrowed, DataMarker, DataMarkerAttributes, DataProvider, DataRequest,
-        DynamicDataMarker,
-    };
     use std::str::FromStr;
+    use thaw_icu_data::unit_names::unit_pattern;
 
-    fn format<M>(
-        locale: &icu_provider::DataLocale,
-        attributes: &DataMarkerAttributes,
-        decimal: &icu_decimal::input::Decimal,
-        decimal_formatter: &icu_decimal::DecimalFormatter,
-        plurals: &icu_plurals::PluralRules,
-        grouping: bool,
-        exact_core: Option<&str>,
-    ) -> Option<String>
-    where
-        M: DynamicDataMarker<DataStruct = UnitsDisplayNames<'static>> + DataMarker,
-        thaw_icu_data::ThawIcuDataProvider: DataProvider<M>,
-    {
-        let names = DataProvider::<M>::load(
-            &thaw_icu_data::ThawIcuDataProvider,
-            DataRequest {
-                id: DataIdentifierBorrowed::for_marker_attributes_and_locale(
-                    attributes,
-                    locale,
-                ),
-                ..Default::default()
-            },
-        )
-        .ok()?
-        .payload;
-        let pattern = names.get().get(decimal.into(), plurals);
-        if let Some(core) = exact_core {
-            let signed = icu_decimal::AbstractFormatter::format_sign(
-                decimal_formatter, core, decimal.sign,
-            );
-            intl_style_output(&pattern.interpolate((signed,)), grouping)
-        } else {
-            intl_style_output(&pattern.interpolate((decimal_formatter.format(decimal),)), grouping)
-        }
+    // ICU formats the percent unit in the short and narrow widths with the locale's percent number pattern
+    // (de-DE: `1 %` with a no-break space), and with the unit pattern ("1 Prozent") only in the long width.
+    if unit == "percent" && width != "long" {
+        return match exact_core {
+            None => intl_percent_format(locale_tag, digits, grouping),
+            Some(core) => intl_percent_format_large(locale_tag, digits, core, grouping),
+        };
     }
-
     let locale = icu_locale::Locale::from_str(locale_tag).ok()?;
-    let curated: icu_locale::Locale = resolve_curated_locale(&locale.id).parse().ok()?;
-    let data_locale = icu_provider::DataLocale::from(curated.id.clone());
-    let attribute_text = format!("{width}-{unit}");
-    let attributes = DataMarkerAttributes::try_from_str(&attribute_text).ok()?;
+    let curated_tag = resolve_curated_locale(&locale.id);
+    let curated: icu_locale::Locale = curated_tag.parse().ok()?;
     let decimal = icu_decimal::input::Decimal::from_str(digits).ok()?;
     let decimal_formatter = icu_decimal::DecimalFormatter::try_new_unstable(
         &thaw_icu_data::ThawIcuDataProvider,
@@ -352,30 +322,38 @@ fn intl_unit_format_impl(
         icu_plurals::PluralRulesPreferences::from(&curated),
     )
     .ok()?;
-    macro_rules! try_markers {
-        ($($marker:ty),+ $(,)?) => {{
-            let mut output = None;
-            $(if output.is_none() {
-                output = format::<$marker>(&data_locale, attributes, &decimal, &decimal_formatter, &plurals, grouping, exact_core);
-            })+
-            output
-        }};
+    let number = match exact_core {
+        Some(core) => {
+            intl_style_output(&icu_decimal::AbstractFormatter::format_sign(&decimal_formatter, core, decimal.sign), grouping)?
+        }
+        None => intl_style_output(&decimal_formatter.format(&decimal), grouping)?,
+    };
+    let kind = if plural_other { 5 } else { match plurals.category_for(icu_plurals::PluralOperands::from(&decimal)) {
+        icu_plurals::PluralCategory::Zero => 0,
+        icu_plurals::PluralCategory::One => 1,
+        icu_plurals::PluralCategory::Two => 2,
+        icu_plurals::PluralCategory::Few => 3,
+        icu_plurals::PluralCategory::Many => 4,
+        icu_plurals::PluralCategory::Other => 5,
+    } };
+    let simple = |unit: &str, number: &str| -> Option<String> {
+        let pattern = unit_pattern(curated_tag, unit, width, kind).or_else(|| unit_pattern(curated_tag, unit, width, 5))?;
+        Some(pattern.replace("{0}", number))
+    };
+    if let Some(text) = simple(unit, &number) {
+        return Some(text);
     }
-    try_markers!(
-        UnitsNamesAreaCoreV1,
-        UnitsNamesAreaExtendedV1,
-        UnitsNamesAreaOutlierV1,
-        UnitsNamesDurationCoreV1,
-        UnitsNamesDurationExtendedV1,
-        UnitsNamesDurationOutlierV1,
-        UnitsNamesLengthCoreV1,
-        UnitsNamesLengthExtendedV1,
-        UnitsNamesLengthOutlierV1,
-        UnitsNamesMassCoreV1,
-        UnitsNamesMassExtendedV1,
-        UnitsNamesMassOutlierV1,
-        UnitsNamesVolumeCoreV1,
-        UnitsNamesVolumeExtendedV1,
-        UnitsNamesVolumeOutlierV1,
-    )
+    // `<numerator>-per-<denominator>` without a CLDR unit of its own (CLDR/ICU compose it): the denominator's
+    // `{0}/s`-style form wraps the numerator text, otherwise the width's `{0}/{1}` takes the denominator's
+    // singular name with its number slot removed.
+    let (numerator, denominator) = unit.split_once("-per-")?;
+    let numerator = simple(numerator, &number)?;
+    if let Some(per) = unit_pattern(curated_tag, denominator, width, 6) {
+        return Some(per.replace("{0}", &numerator));
+    }
+    let name = unit_pattern(curated_tag, denominator, width, 1)
+        .or_else(|| unit_pattern(curated_tag, denominator, width, 5))?;
+    let name = name.replace("{0}", "");
+    let name = name.trim();
+    Some(unit_pattern(curated_tag, "per", width, 0)?.replace("{0}", &numerator).replace("{1}", name))
 }
