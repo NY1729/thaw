@@ -558,6 +558,13 @@ impl<'a> FnLowerer<'a> {
                 access: crate::NonArrowThisAccess::Value,
             };
         }
+        // A class instance cast to `any` (`(b as any).on(..)`) is held like an `any` variable: the live wrapper
+        // yields the host handle (of the JS base, for a class extending a JS-realm class).
+        if matches!(self.infer_expr_type(&receiver)?, HirType::Object(fields)
+            if fields.first().is_some_and(|(name, _)| name.starts_with("__thaw_class_identity_\u{1e}")))
+        {
+            receiver = self.coerce_to_declared(&HirType::Json, receiver)?;
+        }
         let mut private_receiver_binding = None;
         // A `Json` receiver (a live native-owner wrapper) yields its host handle.
         let receiver = if self.infer_expr_type(&receiver)? == HirType::Json {
