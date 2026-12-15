@@ -583,7 +583,7 @@ fn lower_class_constructor(
     };
     let mut functions = vec![constructor, initializer];
     if has_js_base(&instance_type) {
-        if class_name.contains("__thaw_local") || class_name.contains("__thaw_lifted") {
+        if class_name.contains("__thaw_local") {
             return Err(format!(
                 "class `{class_name}` extends a JavaScript-realm class but is declared inside a function: a per-evaluation JS class is not supported yet; declare it at module level"
             ));
