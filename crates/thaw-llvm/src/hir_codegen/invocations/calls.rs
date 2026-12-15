@@ -104,7 +104,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 let date = self.intern_string("Date", "date_assert_name")
                     .map_err(|error| error.to_string())?;
                 let trusted = self.builder.build_call(
-                    self.module.get_function("thaw_object_has_class_identity").unwrap(),
+                    self.module.get_function("thaw_object_has_class_identity_static").unwrap(),
                     &[value.into(), date.as_pointer_value().into()],
                     "date_assert_identity",
                 ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
@@ -125,7 +125,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 let date = self.intern_string("Date", "date_identity_name")
                     .map_err(|error| error.to_string())?;
                 return self.builder.build_call(
-                    self.module.get_function("thaw_object_has_class_identity").unwrap(),
+                    self.module.get_function("thaw_object_has_class_identity_static").unwrap(),
                     &[value.into(), date.as_pointer_value().into()],
                     "date_has_native_identity",
                 ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
@@ -150,7 +150,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     let expected = self.intern_string(class_name, "class_assert_name")
                         .map_err(|error| error.to_string())?;
                     self.builder.build_call(
-                        self.module.get_function("thaw_object_has_class_identity").unwrap(),
+                        self.module.get_function("thaw_object_has_class_identity_static").unwrap(),
                         &[object.into(), expected.as_pointer_value().into()],
                         "class_assert_identity",
                     ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
@@ -186,7 +186,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 let expected = self.intern_string(class_name, "class_identity_name")
                     .map_err(|error| error.to_string())?;
                 return self.builder.build_call(
-                    self.module.get_function("thaw_object_has_class_identity").unwrap(),
+                    self.module.get_function("thaw_object_has_class_identity_static").unwrap(),
                     &[object.into(), expected.as_pointer_value().into()],
                     "has_class_identity",
                 ).map_err(|error| error.to_string())?.try_as_basic_value().basic()

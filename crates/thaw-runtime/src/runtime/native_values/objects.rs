@@ -889,6 +889,41 @@ pub unsafe extern "C" fn thaw_object_has_class_identity(
     OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow().has_identity(object as usize, expected))
 }
 
+thread_local! {
+    /// Direct-mapped by name address: (address, byte length) of a program-constant class name already measured.
+    static STATIC_NAMES: [Cell<(usize, usize)>; 32] = const { [const { Cell::new((0, 0)) }; 32] };
+}
+
+#[no_mangle]
+/// `thaw_object_has_class_identity` for a name that is a constant of the generated program (an `intern_string`
+/// global): its address always names the same bytes, so the length is measured once per address instead of
+/// resolved through the string registry on every call. Names built at run time keep using
+/// `thaw_object_has_class_identity`.
+///
+/// # Safety
+/// `expected` must be a NUL-terminated class name that lives, unchanged, as long as the program.
+pub unsafe extern "C" fn thaw_object_has_class_identity_static(
+    object: *const u8,
+    expected: *const c_char,
+) -> bool {
+    if object.is_null() || expected.is_null() {
+        return false;
+    }
+    let address = expected as usize;
+    let slot = (address >> 3 ^ address >> 9) & 31;
+    let length = STATIC_NAMES.with(|names| {
+        let (known, length) = names[slot].get();
+        if known == address {
+            return length;
+        }
+        let length = CStr::from_ptr(expected).to_bytes().len();
+        names[slot].set((address, length));
+        length
+    });
+    let expected = std::slice::from_raw_parts(expected.cast::<u8>(), length);
+    OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow().has_identity(object as usize, expected))
+}
+
 /// `object.constructor.name` for a class instance: its most-derived class, without the
 /// module-flattening `__thawmod<N>_` prefix. An object with no class identity is an `Object`.
 #[no_mangle]
@@ -1765,6 +1800,40 @@ mod object_state_tests {
         assert!(!unsafe { thaw_object_has_class_identity(identity, other.as_ptr()) });
         clear_object_states();
         assert!(!unsafe { thaw_object_has_class_identity(identity, leaf.as_ptr()) });
+    }
+
+    #[test]
+    fn static_has_class_identity_agrees_with_the_string_path_for_every_name_and_slot_collision() {
+        clear_object_states();
+        let markers: Vec<std::ffi::CString> = (0..80)
+            .map(|n| std::ffi::CString::new(format!("__thaw_class_identity_\u{1e}Cls{n}\u{1f}Base{}", n % 5)).unwrap())
+            .collect();
+        // names live at distinct addresses (more than the 32 slots, so entries collide and refill), plus a
+        // name that is a prefix of another and the empty name
+        let names: Vec<std::ffi::CString> = (0..80)
+            .map(|n| std::ffi::CString::new(format!("Cls{n}")).unwrap())
+            .chain((0..5).map(|n| std::ffi::CString::new(format!("Base{n}")).unwrap()))
+            .chain([std::ffi::CString::new("Cls").unwrap(), std::ffi::CString::new("").unwrap()])
+            .collect();
+        let objects = [0_u8; 80];
+        for (index, marker) in markers.iter().enumerate() {
+            assert!(unsafe { thaw_object_set_class_identity(&objects[index], marker.as_ptr()) });
+        }
+        for _round in 0..3 {
+            for (index, _) in markers.iter().enumerate() {
+                for name in &names {
+                    let object = &objects[index] as *const u8;
+                    assert_eq!(
+                        unsafe { thaw_object_has_class_identity_static(object, name.as_ptr()) },
+                        unsafe { thaw_object_has_class_identity(object, name.as_ptr()) },
+                        "object {index} name {name:?}"
+                    );
+                }
+            }
+        }
+        assert!(!unsafe { thaw_object_has_class_identity_static(std::ptr::null(), names[0].as_ptr()) });
+        assert!(unsafe { thaw_object_has_class_identity_static(&objects[7], names[7].as_ptr()) });
+        assert!(unsafe { thaw_object_has_class_identity_static(&objects[7], names[80 + 2].as_ptr()) });
     }
 
     #[test]

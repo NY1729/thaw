@@ -743,7 +743,7 @@ impl<'ctx> HirCompiler<'ctx> {
             let expected = self.intern_string(name, "poly_class_name")
                 .map_err(|error| error.to_string())?;
             let matches = self.builder.build_call(
-                self.module.get_function("thaw_object_has_class_identity").unwrap(),
+                self.module.get_function("thaw_object_has_class_identity_static").unwrap(),
                 &[object.into(), expected.as_pointer_value().into()],
                 "poly_has_identity",
             ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
@@ -820,7 +820,7 @@ impl<'ctx> HirCompiler<'ctx> {
             let expected = self.intern_string(name, "view_class_name")
                 .map_err(|error| error.to_string())?;
             let matches = self.builder.build_call(
-                self.module.get_function("thaw_object_has_class_identity").unwrap(),
+                self.module.get_function("thaw_object_has_class_identity_static").unwrap(),
                 &[source.into(), expected.as_pointer_value().into()],
                 "view_has_identity",
             ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
@@ -978,7 +978,7 @@ impl<'ctx> HirCompiler<'ctx> {
             let date_name = self.intern_string("Date", "native_date_identity_name")
                 .map_err(|error| error.to_string())?;
             Some(self.builder.build_call(
-                self.module.get_function("thaw_object_has_class_identity").unwrap(),
+                self.module.get_function("thaw_object_has_class_identity_static").unwrap(),
                 &[object.into(), date_name.as_pointer_value().into()],
                 "has_native_date_identity",
             ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
@@ -1221,7 +1221,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     None
                 } else {
                     let identity = self.builder.build_call(
-                        self.module.get_function("thaw_object_has_class_identity").unwrap(),
+                        self.module.get_function("thaw_object_has_class_identity_static").unwrap(),
                         &[object.into(), name.as_pointer_value().into()],
                         "console_has_class_identity",
                     ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
