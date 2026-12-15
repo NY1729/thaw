@@ -449,6 +449,7 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "constructDynamicValue"
                         | thaw_hir::compiler_helpers::CONSTRUCT_DERIVED
                         | thaw_hir::compiler_helpers::AOT_CLASS_HANDLE
+                        | thaw_hir::compiler_helpers::AOT_EVAL_CLASS_HANDLE
                         | thaw_hir::compiler_helpers::REGISTER_AOT_CLASS
                         | thaw_hir::compiler_helpers::AOT_BASE_HANDLE
                         | "callDynamicMethodHandle"

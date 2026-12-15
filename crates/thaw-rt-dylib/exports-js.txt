@@ -1,6 +1,7 @@
 thaw_tjs_abstract_to_string_units_result
 thaw_tjs_aot_base_handle
 thaw_tjs_aot_constructed
+thaw_tjs_aot_eval_class
 thaw_tjs_aot_self
 thaw_tjs_aot_written
 thaw_tjs_call

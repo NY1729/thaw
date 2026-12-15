@@ -58,6 +58,8 @@ use super::*;
 struct Pair {
     layout: String,
     handle: i64,
+    /// The lease on this evaluation's JS class (`thaw_tjs_aot_eval_class`), released with the pair; 0 for none.
+    eval: i64,
     base: usize,
     constructed: bool,
     /// Keys (hashes of field names) of the fields an override wrote while `super()` was still running: a field read
@@ -79,6 +81,8 @@ thread_local! {
     /// Base instance address -> AOT object address (live while the pair is: the pair's lease keeps `B` alive).
     static BASES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
     static PENDING: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
+    /// Handles `thaw_tjs_aot_eval_class` handed out whose `construct_derived` has not run yet.
+    static EVAL_OWNED: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
     /// Handles of reclaimed pairs, released outside the arena reset.
     static RELEASE: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
     /// Set by the first pair: until then `slot` pays one load.
@@ -165,7 +169,13 @@ fn reset_hook(tracing: bool) {
         for pointer in dead {
             if let Some(pair) = pairs.remove(&pointer) {
                 let _ = BASES.try_with(|b| b.borrow_mut().remove(&pair.base));
-                let _ = RELEASE.try_with(|q| q.borrow_mut().push(pair.handle));
+                let _ = RELEASE.try_with(|q| {
+                    let mut q = q.borrow_mut();
+                    q.push(pair.handle);
+                    if pair.eval != 0 {
+                        q.push(pair.eval);
+                    }
+                });
                 let _ = EXTRAS_RECLAIMED.try_with(|q| q.borrow_mut().push(pointer));
             }
         }
@@ -226,6 +236,7 @@ fn bind(owner: usize, pointer: usize, layout: &str, b: &Obj) {
             Pair {
                 layout: layout.to_string(),
                 handle,
+                eval: 0,
                 base,
                 constructed: false,
                 written: Vec::new(),
@@ -254,6 +265,9 @@ fn teardown(pointer: usize) {
     NATIVE_OWNERS.with(|o| o.borrow_mut().remove(&pair.base));
     drop(removed);
     thaw_tjs_release_handle(pair.handle);
+    if pair.eval != 0 {
+        thaw_tjs_release_handle(pair.eval);
+    }
 }
 
 fn chain_has(o: &Obj, proto: &Obj) -> bool {
@@ -399,7 +413,9 @@ pub extern "C" fn thaw_tjs_construct_derived(
     aot_ptr: *const c_void,
 ) -> HandleResult {
     let (base, new_target) = (base_handle, new_target_handle);
-    handle_result((|| {
+    // a lease `thaw_tjs_aot_eval_class` made for this call: the pair owns it once `super()` succeeded
+    let owned = EVAL_OWNED.with(|s| s.borrow_mut().remove(&new_target));
+    let result: Result<i64, String> = (|| {
         let args_json = cstr(args_json).ok_or("invalid arguments")?;
         let pointer = aot_ptr as usize;
         if pointer == 0 {
@@ -476,12 +492,17 @@ pub extern "C" fn thaw_tjs_construct_derived(
                 let mut m = m.borrow_mut();
                 let pair = m.get_mut(&pointer).expect("pair");
                 pair.constructed = true;
+                pair.eval = if owned { new_target as i64 } else { 0 };
                 pair.written = Vec::new();
                 pair.handle
             });
             Ok(handle)
         })
-    })())
+    })();
+    if owned && result.is_err() {
+        thaw_tjs_release_handle(new_target as i64);
+    }
+    handle_result(result)
 }
 
 /// 1 once `construct_derived` returned for `aot_ptr`, else 0 (`super()` still running, or no JS base).
@@ -523,6 +544,33 @@ pub extern "C" fn thaw_tjs_aot_base_handle(aot_ptr: *const c_void) -> i64 {
     };
     repin(pointer);
     thaw_tjs_retain_handle(handle);
+    handle
+}
+
+/// The class `new.target` of one evaluation of an AOT class with a JS base (family 2, per-evaluation identity): the
+/// evaluation's own JS class when its class value was registered, else `shared` itself. A new lease; 0 on a stale
+/// `shared` handle.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_aot_eval_class(shared: u64, token: f64) -> i64 {
+    let Ok((owner, cprime)) = on_handle(shared, |_, owner, cprime| Ok((owner, cprime))) else {
+        return 0;
+    };
+    let class = with_package(owner, |p| {
+        let it = &mut p.interp;
+        default_realm_prelude_check(it)?;
+        let fill = it
+            .lookup(&it.global.clone(), "__thaw_eval_class_fill")
+            .unwrap_or(Value::Undefined);
+        it.call(
+            &fill,
+            &Value::Undefined,
+            &[cprime.clone(), Value::Number(token)],
+        )
+        .map_err(|c| classify(it, c))
+    })
+    .unwrap_or(cprime);
+    let handle = store_handle(owner, class);
+    EVAL_OWNED.with(|s| s.borrow_mut().insert(handle as u64));
     handle
 }
 

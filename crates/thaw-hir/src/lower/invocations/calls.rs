@@ -2602,6 +2602,35 @@ impl<'a> FnLowerer<'a> {
             }
             let this_name = self.resolve_binding("this");
             let mut args = vec![HirExpr::Var(this_name)];
+            // `super(a, ...rest)` into a base with a native rest parameter: a spread of a dynamic-length array
+            // becomes that rest array as it is (a derived class forwarding `...__thaw_base_args`)
+            if signature.native_rest.is_some()
+                && signature.params.len() >= 2
+                && call.args.len() == signature.params.len() - 1
+                && call.args.last().is_some_and(|argument| argument.spread.is_some())
+            {
+                let last = call.args.len() - 1;
+                let spread_value = self.lower_expr(&call.args[last].expr)?;
+                if matches!(self.infer_expr_type(&spread_value)?, HirType::Array(_)) {
+                    let (prefix, mut bindings) =
+                        self.lower_native_spread_values(&call.args[..last], "base constructor")?;
+                    let rest_slot = signature.params[signature.params.len() - 1].clone();
+                    let packed = self.coerce_to_declared(&rest_slot, spread_value)?;
+                    let name = format!("__thaw_native_spread_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(name.clone(), rest_slot.clone());
+                    bindings.push((name.clone(), rest_slot, packed));
+                    let mut forwarded = Vec::new();
+                    for (index, value) in prefix.into_iter().enumerate() {
+                        let expected = signature.params[1 + index].clone();
+                        forwarded.push(self.coerce_primitive_array_argument(value, &expected)?);
+                    }
+                    forwarded.push(HirExpr::Var(name));
+                    args.extend(forwarded);
+                    let result = HirExpr::Call(Box::new(HirExpr::Var(symbol)), args);
+                    return self.wrap_call_argument_bindings(result, &bindings);
+                }
+            }
             let (arguments, bindings) =
                 self.lower_native_spread_values(&call.args, "base constructor")?;
             let arguments = self.pad_source_mask_arguments(

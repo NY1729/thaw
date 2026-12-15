@@ -233,6 +233,7 @@ impl<'ctx> HirCompiler<'ctx> {
             // Family 2 (AOT class extending a JS-realm class): IR shape in thaw-hir `module/js_base.rs`.
             "__thaw_construct_derived" => self.compile_construct_derived(args),
             "__thaw_aot_class_handle" => self.compile_aot_class_handle(args),
+            "__thaw_aot_eval_class_handle" => self.compile_aot_eval_class_handle(args),
             "__thaw_register_aot_class" => self.compile_register_aot_class(args),
             "__thaw_aot_base_handle" => self.compile_aot_base_handle(args),
             "__thaw_aot_constructed" => self.compile_aot_constructed(args),
