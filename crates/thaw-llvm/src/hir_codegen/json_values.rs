@@ -284,6 +284,7 @@ impl<'ctx> HirCompiler<'ctx> {
         preserve_undefined: bool,
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let owned = matches!(object, HirExpr::Var(name) if name.starts_with("__thaw_json_wrap_obj_"));
+        let object_expr = object;
         let object = self.compile_expr(object)?;
         let key_expr = key;
         let key = self.compile_expr(key)?;
@@ -300,7 +301,22 @@ impl<'ctx> HirCompiler<'ctx> {
                 HirExpr::Lit(HirLit::Str(name)) => Some(name.as_str()),
                 _ => None,
             };
-            self.compile_guard_json_write(object, key.into_pointer_value(), name)?;
+            // A write into an index-signature instance's store names the instance's class in its errors.
+            let owner = match object_expr {
+                HirExpr::PropAccess(_, HirType::Object(fields), field) if field == "__thaw_private_index" => fields
+                    .first()
+                    .and_then(|(marker, _)| marker.strip_prefix("__thaw_class_identity_\u{1e}"))
+                    .and_then(|chain| chain.split('\u{1f}').next())
+                    .map(|class| {
+                        class
+                            .strip_prefix("__thawmod")
+                            .and_then(|rest| rest.split_once('_'))
+                            .map_or(class, |(_, name)| name)
+                            .to_string()
+                    }),
+                _ => None,
+            };
+            self.compile_guard_json_write(object, key.into_pointer_value(), name, owner.as_deref())?;
         }
         self.compile_json_object_set_native_with_undefined(
             object,
@@ -327,6 +343,7 @@ impl<'ctx> HirCompiler<'ctx> {
         object: BasicValueEnum<'ctx>,
         key: PointerValue<'ctx>,
         key_name: Option<&str>,
+        owner: Option<&str>,
     ) -> Result<(), String> {
         if !object.is_pointer_value() {
             return Ok(());
@@ -415,16 +432,75 @@ impl<'ctx> HirCompiler<'ctx> {
             .build_conditional_branch(has_own, allowed, extension_blocked)
             .map_err(|error| error.to_string())?;
 
+        // Node's wording names the class and the property; the text is built at run time from the key.
+        let blocked_message = |this: &mut Self, kind: inkwell::values::IntValue<'ctx>| -> Result<PointerValue<'ctx>, String> {
+            let owner_text = this
+                .intern_string(owner.unwrap_or("Object"), "blocked_write_owner")
+                .map_err(|error| error.to_string())?;
+            Ok(this
+                .builder
+                .build_call(
+                    this.module.get_function("thaw_json_write_blocked_message").unwrap(),
+                    &[
+                        kind.into(),
+                        owner_text.as_pointer_value().into(),
+                        key.into(),
+                    ],
+                    "blocked_write_message",
+                )
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("blocked write message returned no value")?
+                .into_pointer_value())
+        };
         self.builder.position_at_end(frozen_blocked);
+        if owner.is_some() {
+            // A frozen object rejects a new key as an addition and an existing key as a read-only assignment.
+            let present = self
+                .builder
+                .build_call(
+                    self.module.get_function("thaw_json_has_own").unwrap(),
+                    &[object.into(), key.into()],
+                    "blocked_write_has_own",
+                )
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("thaw_json_has_own returned no value")?
+                .into_int_value();
+            let present = self
+                .builder
+                .build_int_compare(IntPredicate::NE, present, self.context.i8_type().const_zero(), "blocked_write_present")
+                .map_err(|error| error.to_string())?;
+            let kind = self
+                .builder
+                .build_select(
+                    present,
+                    self.context.i8_type().const_zero(),
+                    self.context.i8_type().const_int(1, false),
+                    "blocked_write_kind",
+                )
+                .map_err(|error| error.to_string())?
+                .into_int_value();
+            let message = blocked_message(self, kind)?;
+            self.compile_throw_builtin_error_with("TypeError", message)?;
+        } else {
         match key_name {
             Some(name) => self.compile_throw_type_error(&format!(
                 "Cannot assign to read only property '{name}' of object '#<Object>'"
             ))?,
             None => self.compile_throw_type_error("Cannot assign to read only property of object")?,
         }
+        }
 
         self.builder.position_at_end(extension_blocked);
-        self.compile_throw_type_error("Cannot add property, object is not extensible")?;
+        if owner.is_some() {
+            let message = blocked_message(self, self.context.i8_type().const_int(1, false))?;
+            self.compile_throw_builtin_error_with("TypeError", message)?;
+        } else {
+            self.compile_throw_type_error("Cannot add property, object is not extensible")?;
+        }
 
         self.builder.position_at_end(allowed);
         Ok(())
@@ -558,7 +634,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .ok_or("thaw_number_to_string returned no value")?;
         let value = self.compile_expr(value)?;
         self.compile_guard_json_non_nullish(object, "Cannot set properties of null or undefined")?;
-        self.compile_guard_json_write(object, key.into_pointer_value(), None)?;
+        self.compile_guard_json_write(object, key.into_pointer_value(), None, None)?;
         let result = self.builder
             .build_call(
                 self.module.get_function("thaw_json_index_set").unwrap(),
