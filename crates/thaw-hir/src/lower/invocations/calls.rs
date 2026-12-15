@@ -3571,13 +3571,20 @@ impl<'a> FnLowerer<'a> {
                 // `(call() as any).get()`: peek reports the assertion (`any`, or nothing), but the
                 // wrapped value may still be a live `JsValue`; ask the pure lowering of the receiver
                 // (discarded, the ordinary path re-lowers it).
+                // `(instance as any).add(..)`: a user class instance is no Map/Set whatever its method is called.
                 if matches!(receiver_type, None | Some(HirType::Json))
                     && !std::ptr::eq(peel_type_wrappers(&member.obj), member.obj.as_ref())
                     && self
                         .lower_expr(&member.obj)
                         .ok()
                         .and_then(|value| self.infer_expr_type(&value).ok())
-                        == Some(HirType::JsValue)
+                        .is_some_and(|ty| {
+                            ty == HirType::JsValue
+                                || matches!(&ty, HirType::Object(fields) if fields.first().is_some_and(|(name, _)|
+                                    name.strip_prefix("__thaw_class_identity_\u{1e}").is_some_and(|chain| {
+                                        !matches!(chain.split('\u{1f}').next(), Some("Date" | "Error" | "SuppressedError" | "AggregateError"))
+                                    })))
+                        })
                 {
                     receiver_type = Some(HirType::JsValue);
                 }
