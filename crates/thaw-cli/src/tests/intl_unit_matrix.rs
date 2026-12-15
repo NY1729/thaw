@@ -69,6 +69,11 @@ fn intl_unit_matrix_en_us_number_format() {
 }
 
 #[test]
+fn intl_unit_matrix_en_us_engine() {
+    intl_unit_matrix("en-US", ".dyn");
+}
+
+#[test]
 fn intl_unit_matrix_de_de() {
     intl_unit_matrix("de-DE", "");
 }
@@ -76,6 +81,11 @@ fn intl_unit_matrix_de_de() {
 #[test]
 fn intl_unit_matrix_de_de_number_format() {
     intl_unit_matrix("de-DE", ".nf");
+}
+
+#[test]
+fn intl_unit_matrix_de_de_engine() {
+    intl_unit_matrix("de-DE", ".dyn");
 }
 
 #[test]
@@ -89,6 +99,11 @@ fn intl_unit_matrix_ja_number_format() {
 }
 
 #[test]
+fn intl_unit_matrix_ja_engine() {
+    intl_unit_matrix("ja", ".dyn");
+}
+
+#[test]
 fn intl_unit_matrix_ar() {
     intl_unit_matrix("ar", "");
 }
@@ -96,6 +111,11 @@ fn intl_unit_matrix_ar() {
 #[test]
 fn intl_unit_matrix_ar_number_format() {
     intl_unit_matrix("ar", ".nf");
+}
+
+#[test]
+fn intl_unit_matrix_ar_engine() {
+    intl_unit_matrix("ar", ".dyn");
 }
 
 #[test]
@@ -109,6 +129,11 @@ fn intl_unit_matrix_hi_number_format() {
 }
 
 #[test]
+fn intl_unit_matrix_hi_engine() {
+    intl_unit_matrix("hi", ".dyn");
+}
+
+#[test]
 fn intl_unit_matrix_pt_br() {
     intl_unit_matrix("pt-BR", "");
 }
@@ -116,4 +141,9 @@ fn intl_unit_matrix_pt_br() {
 #[test]
 fn intl_unit_matrix_pt_br_number_format() {
     intl_unit_matrix("pt-BR", ".nf");
+}
+
+#[test]
+fn intl_unit_matrix_pt_br_engine() {
+    intl_unit_matrix("pt-BR", ".dyn");
 }

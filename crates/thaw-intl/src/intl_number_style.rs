@@ -131,6 +131,20 @@ fn intl_replace_style_numeric(
     None
 }
 
+/// The percent pattern's `%` becomes the numbering system's own percent sign (CLDR `percentSign`): `٪` for the
+/// extended Arabic-Indic digits (fa), `٪` plus the Arabic letter mark for Arabic-Indic digits (ar-SA); the digits
+/// the formatter chose tell which system it resolved.
+fn intl_percent_sign(text: String) -> String {
+    if text.chars().any(|c| ('\u{6f0}'..='\u{6f9}').contains(&c)) {
+        text.replace('%', "\u{66a}")
+    } else if text.chars().any(|c| ('\u{660}'..='\u{669}').contains(&c)) {
+        // the data may already carry the bare sign: CLDR's Arabic-Indic percent sign is followed by the letter mark
+        text.replace('%', "\u{66a}").replace("\u{66a}\u{61c}", "\u{66a}").replace('\u{66a}', "\u{66a}\u{61c}")
+    } else {
+        text
+    }
+}
+
 fn intl_percent_format(locale_tag: &str, digits: &str, grouping: bool) -> Option<String> {
     intl_percent_format_impl(locale_tag, digits, grouping, None)
 }
@@ -156,11 +170,11 @@ fn intl_percent_format_impl(locale_tag: &str, digits: &str, grouping: bool, exac
     )
     .ok()?;
     let decimal = icu_decimal::input::Decimal::from_str(digits).ok()?;
-    let first = intl_style_output(&formatter.format(&decimal), grouping)?;
+    let first = intl_percent_sign(intl_style_output(&formatter.format(&decimal), grouping)?);
     let Some(core) = exact_core else { return Some(first) };
     let alternate = intl_alternate_representative(digits)?;
     let alternate_decimal = icu_decimal::input::Decimal::from_str(&alternate).ok()?;
-    let second = intl_style_output(&formatter.format(&alternate_decimal), grouping)?;
+    let second = intl_percent_sign(intl_style_output(&formatter.format(&alternate_decimal), grouping)?);
     intl_replace_style_numeric(locale_tag, digits, &alternate, core, first, &second, grouping)
 }
 

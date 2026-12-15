@@ -392,27 +392,36 @@ impl<'a> FnLowerer<'a> {
                             return Err(format!("native `.{}()` is only supported on a Date", property.sym));
                         }
                         if property.sym == *"toLocaleString" {
+                            let is_number = self.lower_expr(&Expr::Bin(BinExpr {
+                                span: DUMMY_SP,
+                                op: BinaryOp::EqEqEq,
+                                left: Box::new(Expr::Unary(UnaryExpr {
+                                    span: DUMMY_SP,
+                                    op: UnaryOp::TypeOf,
+                                    arg: Box::new(Expr::Ident(Ident::new_no_ctxt(name.clone().into(), DUMMY_SP))),
+                                })),
+                                right: Box::new(Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: "number".into(), raw: None }))),
+                            }))?;
                             // options the number formatter does not take keep what the Date branch (or the plain
                             // string form) does
                             if let Ok((locales, options)) =
                                 self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, &label)
                             {
-                                let is_number = self.lower_expr(&Expr::Bin(BinExpr {
-                                    span: DUMMY_SP,
-                                    op: BinaryOp::EqEqEq,
-                                    left: Box::new(Expr::Unary(UnaryExpr {
-                                        span: DUMMY_SP,
-                                        op: UnaryOp::TypeOf,
-                                        arg: Box::new(Expr::Ident(Ident::new_no_ctxt(name.clone().into(), DUMMY_SP))),
-                                    })),
-                                    right: Box::new(Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: "number".into(), raw: None }))),
-                                }))?;
                                 let number = self.coerce_primitive_to_number(HirExpr::Var(name.clone()))?;
                                 let formatted = HirExpr::Call(
                                     Box::new(HirExpr::Var("__thaw_intl_number".to_string())),
                                     vec![number, locales, options],
                                 );
                                 result = HirExpr::Conditional(Box::new(is_number), Box::new(formatted), Box::new(result), HirType::Str);
+                            } else if let Some(unit) = self.intl_invalid_literal_unit(&call.args) {
+                                // a number receiver throws Node's RangeError for a unit that is not sanctioned
+                                let thrown = HirExpr::ThrowValue(
+                                    Box::new(HirExpr::Lit(HirLit::Str(format!(
+                                        "\u{1}RangeError\u{1}Invalid unit argument for Number.prototype.toLocaleString() '{unit}'"
+                                    )))),
+                                    Box::new(HirExpr::Lit(HirLit::Str(String::new()))),
+                                );
+                                result = HirExpr::Conditional(Box::new(is_number), Box::new(thrown), Box::new(result), HirType::Str);
                             }
                         }
                         return self.wrap_call_argument_bindings(result, &[(name, receiver_type.clone(), receiver)]);
@@ -437,6 +446,15 @@ impl<'a> FnLowerer<'a> {
                         return Err("native `.__thawNumberParts()` does not take a BigInt".to_string());
                     }
                     if receiver_type == HirType::F64 {
+                        if let (true, Some(unit)) = (property.sym == *"toLocaleString", self.intl_invalid_literal_unit(&call.args)) {
+                            // Node's RangeError for a unit that is not sanctioned, thrown where the call runs
+                            return Ok(HirExpr::ThrowValue(
+                                Box::new(HirExpr::Lit(HirLit::Str(format!(
+                                    "\u{1}RangeError\u{1}Invalid unit argument for Number.prototype.toLocaleString() '{unit}'"
+                                )))),
+                                Box::new(HirExpr::Lit(HirLit::Str(String::new()))),
+                            ));
+                        }
                         let (locales, options) =
                             self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, ".toLocaleString()")?;
                         // `__thawNumberParts` is the synthetic method behind a native Intl.NumberFormat's formatToParts.

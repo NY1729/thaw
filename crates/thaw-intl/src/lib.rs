@@ -863,6 +863,8 @@ pub const JS_NATIVES: &[&str] = &[
     "currency_format_large",
     "unit_format",
     "unit_format_large",
+    "number_non_finite",
+    "nan_symbol",
     "time_zone_name",
     "relative_time_format",
     "segment",
@@ -898,6 +900,16 @@ pub fn js_native(name: &str, a: &[String]) -> Option<String> {
         "currency_format_large" => {
             intl_currency_format_large(s(0), s(1), s(2), s(3), s(4), b(5)).unwrap_or_default()
         }
+        // NaN / +-Infinity in the locale's own symbols and the style's pattern: the same text `toLocaleString` gives
+        "number_non_finite" => {
+            let value = match s(1) {
+                "NaN" => f64::NAN,
+                "-Infinity" => f64::NEG_INFINITY,
+                _ => f64::INFINITY,
+            };
+            format_number::<true>(value, &resolve_locale(s(0)), &parse_options(s(2)))
+        }
+        "nan_symbol" => nan_symbol(&resolve_locale(s(0))).to_string(),
         "unit_format" => intl_unit_format(s(0), s(1), s(2), s(3), b(4)).unwrap_or_default(),
         "unit_format_large" => {
             intl_unit_format_large(s(0), s(1), s(2), s(3), s(4), b(5)).unwrap_or_default()
