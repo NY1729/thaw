@@ -13812,7 +13812,11 @@ pub unsafe extern "C" fn thaw_json_object_merge_store(
     let Some(mut fields) = target.as_object_mut() else {
         return;
     };
-    let declared: Vec<(Vec<u8>, Value)> = fields.drain(..).collect();
+    let declared: Vec<(Vec<u8>, Value)> = fields
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    fields.clear();
     let mut taken = 0;
     for (key, value) in declared {
         if let Some(&count) = counts.get(&key) {
