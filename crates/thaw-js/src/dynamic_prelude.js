@@ -89,7 +89,10 @@
       // a unique symbol text: this realm's own symbol that crossed to native code and back, or the weakly cached
       // symbol of a native-made one (a registered `\u0003R` text falls through to `Symbol.for` below)
       const unique = globalThis.__thaw_symbol_by_wire(value);
-      if (unique !== undefined) return unique;
+      if (unique !== undefined) {
+        thawSymbolTexts.set(unique, value);
+        return unique;
+      }
       const separator = value.indexOf(':');
       const registered = value.charCodeAt(1) === 82; // native `\u0003R{id}:description`
       if (registered && !/^\u0003R[0-9]+:/.test(value)) return value;
