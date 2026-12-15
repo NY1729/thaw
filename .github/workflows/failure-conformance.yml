@@ -2,12 +2,12 @@ name: failure-conformance
 
 # Non-gating Node-vs-thaw differential of process-level failure behaviour (tools/failure-conformance): uncaught
 # errors, exit codes, signals, stdio flushing/EPIPE, error formatting and V8 message texts. Node 22 is the oracle.
-# Nothing here fails a build or belongs in a required-checks list: read the step summary. Runs on demand, or on a
-# pull request that carries the `thaw-js-measure` label. The job skeleton follows pkg-size.yml.
+# Nothing here fails a build or belongs in a required-checks list: read the step summary. Runs nightly and on
+# demand (about 100 minutes, so not per pull request). The job skeleton follows pkg-size.yml.
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: "23 19 * * *"
   workflow_dispatch:
     inputs:
       only:
@@ -24,7 +24,6 @@ concurrency:
 jobs:
   failure-conformance:
     name: Failure behaviour, thaw vs Node (non-gating)
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'thaw-js-measure')
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 120
