@@ -63,6 +63,13 @@ impl<'a> FnLowerer<'a> {
                     vec![dynamic],
                 ))
             }
+            HirType::Object(_) if has_index_store(&value_type) => {
+                let dynamic = self.index_store_json_view(value)?;
+                Ok(HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_json_clone".to_string())),
+                    vec![dynamic],
+                ))
+            }
             HirType::Object(fields) => {
                 let source_name = format!("__thaw_clone_object_{}", self.next_binding);
                 self.next_binding += 1;

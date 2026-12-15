@@ -49,7 +49,7 @@ enum PendingFill {
     },
     Object {
         target: SharedObject,
-        fields: indexmap::IndexMap<Vec<u8>, Value>,
+        fields: Fields,
     },
 }
 
@@ -102,7 +102,7 @@ impl GraphCloner {
                     target
                 }
                 HostCloneKind::Object => {
-                    let target = Value::shared_object(indexmap::IndexMap::new());
+                    let target = Value::shared_object(Fields::new());
                     let Value::Object(target_rc) = &target else {
                         unreachable!()
                     };
@@ -113,8 +113,7 @@ impl GraphCloner {
                     target
                 }
                 HostCloneKind::Map | HostCloneKind::Set => {
-                    let target =
-                        brand_internal_value(Value::shared_object(indexmap::IndexMap::new()));
+                    let target = brand_internal_value(Value::shared_object(Fields::new()));
                     let Value::Object(target_rc) = &target else {
                         unreachable!()
                     };
@@ -143,7 +142,7 @@ impl GraphCloner {
             }
             Value::Object(source) => {
                 let target = Value::shared_object_with_lease(
-                    indexmap::IndexMap::new(),
+                    Fields::new(),
                     source.napi_lease.borrow().clone(),
                 );
                 let Value::Object(target_rc) = &target else {
@@ -214,7 +213,7 @@ impl GraphCloner {
                 let fields = fields
                     .into_iter()
                     .map(|(key, value)| Ok((key, self.intern(&value)?)))
-                    .collect::<Result<indexmap::IndexMap<_, _>, ()>>()?;
+                    .collect::<Result<Fields, ()>>()?;
                 self.fills.push(PendingFill::Object { target, fields });
             }
             CloneJob::HostArray { source, target } => {
@@ -326,7 +325,7 @@ impl GraphCloner {
                         .collect::<Result<Vec<_>, _>>()?;
                     (b"__thaw_set_values__".as_slice(), items)
                 };
-                let mut fields = indexmap::IndexMap::new();
+                let mut fields = Fields::new();
                 fields.insert(field.to_vec(), Value::shared_array(items));
                 self.fills.push(PendingFill::Object { target, fields });
             }
@@ -338,7 +337,7 @@ impl GraphCloner {
                 let fields = entries
                     .into_iter()
                     .map(|(key, value)| Ok((key, self.intern(&value)?)))
-                    .collect::<Result<indexmap::IndexMap<_, _>, ()>>()?;
+                    .collect::<Result<Fields, ()>>()?;
                 self.fills.push(PendingFill::Object { target, fields });
             }
         }
@@ -946,7 +945,7 @@ mod tests {
             return;
         }
 
-        let source = Value::shared_object(indexmap::IndexMap::new());
+        let source = Value::shared_object(Fields::new());
         let Value::Object(source_fields) = &source else {
             unreachable!()
         };
@@ -963,11 +962,8 @@ mod tests {
 
     #[test]
     fn structured_clone_preserves_shared_children_but_not_source_identity() {
-        let child = Value::shared_object(indexmap::IndexMap::from([(
-            b"x".to_vec(),
-            number_value(1.0),
-        )]));
-        let source = Value::shared_object(indexmap::IndexMap::from([
+        let child = Value::shared_object(Fields::from([(b"x".to_vec(), number_value(1.0))]));
+        let source = Value::shared_object(Fields::from([
             (b"left".to_vec(), child.clone()),
             (b"right".to_vec(), child),
         ]));
@@ -1019,8 +1015,7 @@ mod tests {
             return;
         }
         let list = Value::shared_array(Vec::new());
-        let source =
-            Value::shared_object(indexmap::IndexMap::from([(b"list".to_vec(), list.clone())]));
+        let source = Value::shared_object(Fields::from([(b"list".to_vec(), list.clone())]));
         let Value::Array(items) = &list else {
             unreachable!()
         };
@@ -1048,9 +1043,9 @@ mod tests {
 
     #[test]
     fn structured_clone_handles_a_4096_node_chain_without_recursion() {
-        let mut source = Value::shared_object(indexmap::IndexMap::new());
+        let mut source = Value::shared_object(Fields::new());
         for _ in 0..4095 {
-            source = Value::shared_object(indexmap::IndexMap::from([(b"next".to_vec(), source)]));
+            source = Value::shared_object(Fields::from([(b"next".to_vec(), source)]));
         }
         let cloned = super::clone_value(&source, CloneMode::Structured).unwrap();
         let mut cursor = &cloned;

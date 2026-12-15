@@ -706,6 +706,7 @@ impl<'a> FnLowerer<'a> {
             match property {
                 PropOrSpread::Spread(spread) => {
                     let source = self.lower_expr(&spread.expr)?;
+                    let source = self.index_store_json_view(source)?;
                     let source_type = self.infer_expr_type(&source)?;
                     let source = self.coerce_to_declared(&HirType::Json, source).map_err(
                         |_| format!(
@@ -1637,7 +1638,8 @@ impl<'a> FnLowerer<'a> {
                     let source = self.lower_expr(&spread.expr)?;
                     let source_type = self.infer_expr_type(&source)?;
                     match source_type {
-                        HirType::Object(fields) => {
+                        // An index-signature instance spreads through its dynamic view (declared fields, then store).
+                        HirType::Object(fields) if !fields.iter().any(|(name, _)| name == INDEX_STORE_FIELD) => {
                             marker_spread |= fields.iter().any(|(name, _)|
                                 name.starts_with("__thaw_class_identity_\u{1e}"));
                         }
@@ -3076,6 +3078,10 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_member_read(&mut self, member: &MemberExpr) -> Result<HirExpr, String> {
+        if let Some(declared) = self.index_store_dynamic_member(member) {
+            let names: Vec<String> = declared.into_iter().map(|(name, _)| name).collect();
+            return self.index_store_dispatch(member, &names, Vec::new(), &|rebuilt| Expr::Member(rebuilt));
+        }
         // `counter.size` on a class extending `Map`/`Set`: read the wrapped
         // collection unless the class declares that property itself.
         if let MemberProp::Ident(property) = &member.prop {
@@ -3594,6 +3600,7 @@ impl<'a> FnLowerer<'a> {
                         )
                     }
                     HirType::Object(fields) => {
+                        let obj_ty = HirType::Object(fields.clone());
                         // A constant numeric key (a literal or an enum member) names a property.
                         let constant_number = match computed.expr.as_ref() {
                             Expr::Lit(Lit::Num(number)) => Some(number.value),
@@ -3619,6 +3626,9 @@ impl<'a> FnLowerer<'a> {
                             if fields.iter().any(|(name, _)| name == &key) {
                                 return self.lower_fixed_object_property_read(obj, &fields, &key);
                             }
+                            if has_index_store(&obj_ty) {
+                                return self.lower_index_store_read(member.span, obj, &obj_ty, HirExpr::Lit(HirLit::Str(key)));
+                            }
                             return Err(format!("object has no field `{key}`"));
                         }
                         let key = self.lower_expr(&computed.expr)?;
@@ -3627,7 +3637,14 @@ impl<'a> FnLowerer<'a> {
                                 return self
                                     .lower_fixed_object_property_read(obj, &fields, &key_name);
                             }
+                            if has_index_store(&obj_ty) {
+                                return self.lower_index_store_read(member.span, obj, &obj_ty, HirExpr::Lit(HirLit::Str(key_name)));
+                            }
                             return Err(format!("object has no field `{key_name}`"));
+                        }
+                        if has_index_store(&obj_ty) {
+                            let key = self.coerce_primitive_to_string(key)?;
+                            return self.lower_index_store_read(member.span, obj, &obj_ty, key);
                         }
                         let Some((_, payload)) = fields.first() else {
                             return Err("cannot dynamically index an empty object".into());
@@ -4246,6 +4263,15 @@ impl<'a> FnLowerer<'a> {
                         ))
                     }
                     HirType::Object(fields) => {
+                        // `c.extra` on a class with an index signature: an undeclared name reads its store.
+                        if has_index_store(&obj_ty)
+                            && !fields.iter().any(|(name, _)| name == prop.sym.as_ref() || name == &format!("__thaw_getter_{}", prop.sym.as_ref()))
+                            && self.class_instance_accessor_owner(&obj_ty, prop.sym.as_ref()).is_none()
+                            && !self.index_store_class_has_method(&obj_ty, prop.sym.as_ref())
+                        {
+                            let key = HirExpr::Lit(HirLit::Str(prop.sym.to_string()));
+                            return self.lower_index_store_read(member.span, obj, &obj_ty, key);
+                        }
                         // A property the class (or its AOT ancestors) does not declare lives on the JS base instance.
                         if has_js_base(&obj_ty)
                             && prop.sym.as_ref() != NATIVE_BASE_FIELD

@@ -564,7 +564,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 };
                 let result_type = self.expr_hir_type(expr);
                 self.discard_owned_json_statement_result(expr, value, result_type.clone())?;
-                if matches!(expr, HirExpr::Call(..) | HirExpr::DynamicCall(..))
+                if (matches!(expr, HirExpr::Call(..) | HirExpr::DynamicCall(..)) || discarded_checked_call(expr))
                     && result_type == Some(HirType::JsValue)
                 {
                     // A discarded result that aliases a borrowed JsValue argument (a decorator
@@ -1629,6 +1629,16 @@ impl<'ctx> HirCompiler<'ctx> {
         self.builder.position_at_end(done);
         Ok(())
     }
+}
+
+/// `cond ? throw : <fresh dynamic call>` (the `cb()` of an `any` callback: a nullish check, then the call): the
+/// discarded result is the call's fresh +1 handle, as for the bare call.
+fn discarded_checked_call(expr: &HirExpr) -> bool {
+    let HirExpr::Conditional(_, consequent, alternate, _) = expr else { return false };
+    matches!(consequent.as_ref(), HirExpr::ThrowValue(..))
+        && matches!(alternate.as_ref(), HirExpr::Call(callee, _)
+            if matches!(callee.as_ref(), HirExpr::Var(n)
+                if n.starts_with("callDynamic") || n.starts_with("__thaw_call_selected_dynamic")))
 }
 
 /// Whether a `JsValue`-typed expression yields a fresh (+1) handle nobody else owns.

@@ -793,6 +793,63 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_assign(&mut self, assign: &swc_ecma_ast::AssignExpr) -> Result<HirExpr, String> {
+        if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {
+            if let Some(declared) = self.index_store_dynamic_member(member) {
+                // The value is evaluated once into a temporary; only declared fields it fits take part.
+                let mut assign = assign.clone();
+                let mut extra = Vec::new();
+                let names: Vec<String> = declared.iter().map(|(name, _)| name.clone()).collect();
+                let mut mismatched: Vec<String> = Vec::new();
+                let mut any_right: Option<Expr> = None;
+                if assign.op == AssignOp::Assign {
+                    let value = self.lower_expr(&assign.right)?;
+                    let value_type = self.infer_expr_type(&value)?;
+                    let temp = format!("__thaw_idx_val_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(temp.clone(), value_type.clone());
+                    // A field of another type than the value is written through an `any` view of the receiver,
+                    // which applies the typed slot's own conversion (as `(obj as any).field = value` does).
+                    mismatched = declared
+                        .iter()
+                        .filter(|(_, ty)| *ty != value_type && !matches!(ty, HirType::Json))
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    *assign.right = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(temp.clone().into(), member.span));
+                    extra.push((temp.clone(), value_type, value));
+                    if !mismatched.is_empty() {
+                        let any_temp = format!("__thaw_idx_any_{}", self.next_binding);
+                        self.next_binding += 1;
+                        self.scope.insert(any_temp.clone(), HirType::Json);
+                        let any_value = self.coerce_to_declared(&HirType::Json, HirExpr::Var(temp))?;
+                        any_right = Some(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(any_temp.clone().into(), member.span)));
+                        extra.push((any_temp, HirType::Json, any_value));
+                    }
+                }
+                return self.index_store_dispatch(member, &names, extra, &|mut rebuilt| {
+                    let mut assign = assign.clone();
+                    if matches!(&rebuilt.prop, MemberProp::Ident(prop) if mismatched.iter().any(|name| *name == *prop.sym)) {
+                        let span = rebuilt.span;
+                        // The value is viewed as `any` too, so the slot converts it itself.
+                        rebuilt.obj = Box::new(Expr::Paren(swc_ecma_ast::ParenExpr {
+                            span,
+                            expr: Box::new(Expr::TsAs(swc_ecma_ast::TsAsExpr {
+                                span,
+                                expr: rebuilt.obj,
+                                type_ann: Box::new(swc_ecma_ast::TsType::TsKeywordType(swc_ecma_ast::TsKeywordType {
+                                    span,
+                                    kind: swc_ecma_ast::TsKeywordTypeKind::TsAnyKeyword,
+                                })),
+                            })),
+                        }));
+                        if let Some(any_right) = &any_right {
+                            assign.right = Box::new(any_right.clone());
+                        }
+                    }
+                    assign.left = AssignTarget::Simple(SimpleAssignTarget::Member(rebuilt));
+                    Expr::Assign(assign)
+                });
+            }
+        }
         // `(x as K).accessor = v` on an `any` value: a dynamic write on the bound value.
         if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {
             if let Some((ident, binding)) = self.rebind_any_class_cast_receiver(&member.obj)? {

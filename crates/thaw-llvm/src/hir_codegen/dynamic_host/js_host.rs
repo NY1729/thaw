@@ -17,7 +17,10 @@ impl<'ctx> HirCompiler<'ctx> {
         compile: impl FnOnce(&mut Self, BasicValueEnum<'ctx>) -> Result<T, String>,
     ) -> Result<T, String> {
         let owned = Self::is_owned_inline_dynamic_callee(expression);
-        let callee = self.compile_expr(expression)?;
+        let callee = match self.compile_borrowed_json_receiver(expression)? {
+            Some(handle) => handle,
+            None => self.compile_expr(expression)?,
+        };
         if !owned {
             return compile(self, callee);
         }
@@ -679,8 +682,26 @@ impl<'ctx> HirCompiler<'ctx> {
             {
                 self.compile_call_dynamic_method_handle(inner_args, true)
             }
-            _ => self.compile_expr(handle),
+            _ => match self.compile_borrowed_json_receiver(handle)? {
+                Some(handle) => Ok(handle),
+                None => self.compile_expr(handle),
+            },
         }
+    }
+
+    /// A call receiver/callee that is a `Json` variable read as a `JsValue` (`cb(...)` for an `any` callback
+    /// parameter): its live handle is the variable's own lease, borrowed for the call. `JsonAsNative(_, JsValue)`
+    /// would retain a second lease (`thaw_json_handle_id`) that nothing releases.
+    fn compile_borrowed_json_receiver(
+        &mut self,
+        expression: &HirExpr,
+    ) -> Result<Option<BasicValueEnum<'ctx>>, String> {
+        let HirExpr::JsonAsNative(inner, HirType::JsValue) = expression else { return Ok(None) };
+        if !matches!(inner.as_ref(), HirExpr::Var(_)) || self.expr_hir_type(inner) != Some(HirType::Json) {
+            return Ok(None);
+        }
+        let json = self.compile_expr(inner)?;
+        Ok(Some(self.compile_borrowed_handle_id(json)?))
     }
 
     // Capture the member before evaluating argument expressions. The returned

@@ -430,13 +430,14 @@ fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
     let normalized = force_capture_of_escaping_local_classes(&normalized);
     let normalized = specialize_class_mixins(&normalized)?;
     let normalized = lift_local_classes(&normalized);
-    let normalized = lift_capturing_classes(&normalized);
+    let normalized = lift_capturing_classes(&normalized)?;
     let normalized = lift_local_type_declarations(&normalized);
     let normalized = normalize_top_level_class_expressions(&normalized)?;
     let normalized = rename_named_function_expression_self_references(&normalized);
     let normalized = hoist_class_expressions(&normalized);
     let normalized = normalize_static_computed_class_members(&normalized);
     let normalized = normalize_private_class_members(&normalized);
+    let normalized = declare_index_signature_stores(&normalized);
     let normalized = if crate::lower::implicit_any() {
         declare_assigned_class_fields(&normalized)
     } else {
