@@ -16,8 +16,10 @@ pub const DEFER_RELEASE: &str = "__thaw_js_defer_release";
 const DYNAMIC_METHOD_CALLEES: &[&str] = &[
     "callDynamicMethod",
     "callDynamicMethodHandle",
+    "callDynamicMethodHandleRaw",
     "__thaw_call_selected_dynamic_method",
     "__thaw_call_selected_dynamic_method_handle",
+    "__thaw_call_selected_dynamic_method_raw",
 ];
 
 /// In the argument graph of a dynamic method call, an object literal's `JsValue` field that is a fresh call

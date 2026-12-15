@@ -47,6 +47,16 @@ fn assert_cycles_are_flat(body: &str, imports: &str) {
 
 const TRANSFORM_OPTIONS: &str = "{ transform(chunk: any, enc: any, cb: any) { cb(null, chunk); } }";
 
+// A callback literal passed to a method of a `JsValue` receiver (the `_raw` selected-call path) registers a native
+// callback whose registration lease the call releases.
+#[test]
+fn jsvalue_receiver_listener_registrations_do_not_leak_handles() {
+    assert_cycles_are_flat(
+        "  e.on('x', () => {});\n  e.on('y', () => {});\n  done++;\n  setImmediate(() => round(i + 1));",
+        "loadScript(\"globalThis.target = { on(n, f) { return 1; } };\");\nconst e: JsValue = getDynamicValue(\"target\");",
+    );
+}
+
 #[test]
 fn stream_listener_closures_do_not_leak_handles() {
     assert_cycles_are_flat(
