@@ -284,6 +284,12 @@ impl IdentityTable {
     }
 
     /// `thaw_object_set_class_identity`: the plain case (a fresh object, or the same class again) stays compact.
+    /// The plain-instance fast path of `set_identity`: true when `object` had no record and now holds `class` (or
+    /// already held it); false leaves everything untouched for the full path.
+    fn set_compact_if_free(&mut self, object: usize, class: u32) -> bool {
+        (self.full.is_empty() || !self.full.contains_key(&object)) && self.compact.set_if_free(object, class) == Some(true)
+    }
+
     fn set_identity(&mut self, object: usize, class: u32, parts: &IdentityParts) {
         if self.full.is_empty() || !self.full.contains_key(&object) {
             match self.compact.set_if_free(object, class) {
@@ -751,6 +757,9 @@ pub unsafe extern "C" fn thaw_object_set_class_identity(
 thread_local! {
     /// Direct-mapped by marker address: the parts and class of a class constructor's constant marker.
     /// Whether `prune_object_states` is already in this thread's metadata reset hooks (the arena never removes one).
+    /// The (marker address, class index) of the last constant marker registered: a loop building one class hits it
+    /// with a single `Cell` read instead of probing `STATIC_MARKERS`.
+    static LAST_MARKER: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
     static PRUNE_HOOK_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static STATIC_MARKERS: RefCell<[Option<(usize, IdentityParts, u32)>; 32]> = const { RefCell::new([const { None }; 32]) };
 }
@@ -776,6 +785,13 @@ pub unsafe extern "C" fn thaw_object_set_class_identity_static(object: *const u8
         return false;
     }
     let address = marker as usize;
+    let (last_marker, last_class) = LAST_MARKER.with(Cell::get);
+    if last_marker == address
+        && PRUNE_HOOK_REGISTERED.with(Cell::get)
+        && OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow_mut().set_compact_if_free(object as usize, last_class))
+    {
+        return true;
+    }
     let slot = (address >> 3 ^ address >> 9) & 31;
     let hit = STATIC_MARKERS.with(|slots| {
         let slots = slots.borrow();
@@ -783,6 +799,7 @@ pub unsafe extern "C" fn thaw_object_set_class_identity_static(object: *const u8
             return false;
         };
         let _ = known;
+        LAST_MARKER.with(|last| last.set((address, *class)));
         register_prune_hook();
         OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow_mut().set_identity(object as usize, *class, parts));
         true
@@ -1803,6 +1820,41 @@ mod object_state_tests {
     }
 
     #[test]
+    fn repeated_static_registration_matches_the_string_path_for_held_and_promoted_objects() {
+        clear_object_states();
+        let markers = [
+            c"__thaw_class_identity_\u{1e}ClsA\u{1f}Root",
+            c"__thaw_class_identity_\u{1e}ClsB\u{1f}Root",
+        ];
+        let names = [c"ClsA", c"ClsB", c"Root", c"Other"];
+        let statics = [0_u8; 64];
+        let twins = [0_u8; 64];
+        for round in 0..4 {
+            for index in 0..64 {
+                // a quarter of the objects are first claimed by the other class (conflict -> promoted path)
+                let first = markers[(index + round) % 2];
+                if index % 4 == 0 && round == 0 {
+                    assert!(unsafe { thaw_object_set_class_identity(&statics[index], markers[(index + 1) % 2].as_ptr()) });
+                    assert!(unsafe { thaw_object_set_class_identity(&twins[index], markers[(index + 1) % 2].as_ptr()) });
+                }
+                assert_eq!(
+                    unsafe { thaw_object_set_class_identity_static(&statics[index], first.as_ptr()) },
+                    unsafe { thaw_object_set_class_identity(&twins[index], first.as_ptr()) },
+                );
+            }
+        }
+        for index in 0..64 {
+            for name in names {
+                assert_eq!(
+                    unsafe { thaw_object_has_class_identity(&statics[index], name.as_ptr()) },
+                    unsafe { thaw_object_has_class_identity(&twins[index], name.as_ptr()) },
+                    "object {index} {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn static_has_class_identity_agrees_with_the_string_path_for_every_name_and_slot_collision() {
         clear_object_states();
         let markers: Vec<std::ffi::CString> = (0..80)
@@ -2433,6 +2485,43 @@ mod shadow_map_tests {
                         // the address, handed out again, carries no class until one is set
                         let again = thaw_arena::thaw_arena_alloc(16, 8) as *const u8;
                         assert!(!unsafe { thaw_object_has_class_identity(again, name.as_ptr()) });
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
+    /// The last-marker fast path never lets a recycled address keep the previous occupant's class: addresses are
+    /// reclaimed by a tracing reset, handed out again, and registered with the other class (the fast path warm for
+    /// that class), on several threads at once.
+    #[test]
+    fn last_marker_fast_path_never_leaks_a_class_to_a_recycled_address() {
+        static A: &std::ffi::CStr = c"__thaw_class_identity_\u{1e}ClsA";
+        static B: &std::ffi::CStr = c"__thaw_class_identity_\u{1e}ClsB";
+        let threads: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    clear_object_states();
+                    thaw_arena::thaw_arena_enable_tracing();
+                    for round in 0..20 {
+                        let (marker, name, other) = if round % 2 == 0 { (A, c"ClsA", c"ClsB") } else { (B, c"ClsB", c"ClsA") };
+                        let mut seen = std::collections::HashSet::new();
+                        for _ in 0..64 {
+                            let object = thaw_arena::thaw_arena_alloc(16, 8) as *const u8;
+                            seen.insert(object as usize);
+                            assert!(!unsafe { thaw_object_has_class_identity(object, name.as_ptr()) });
+                            assert!(!unsafe { thaw_object_has_class_identity(object, other.as_ptr()) });
+                            assert!(unsafe { thaw_object_set_class_identity_static(object, marker.as_ptr()) });
+                            assert!(unsafe { thaw_object_has_class_identity(object, name.as_ptr()) });
+                            assert!(!unsafe { thaw_object_has_class_identity(object, other.as_ptr()) });
+                        }
+                        thaw_arena::thaw_arena_reset();
+                        // the freed addresses are reused next round by the other class
+                        let again = thaw_arena::thaw_arena_alloc(16, 8) as usize;
+                        let _ = (again, seen);
                     }
                 })
             })
