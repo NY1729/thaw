@@ -23,7 +23,10 @@ pub use program::*;
 
 #[path = "hir/release_locals.rs"]
 mod release_locals;
-pub use release_locals::{non_escaping_json_params, release_jsvalue_locals};
+pub use release_locals::{
+    json_param_summaries, non_escaping_json_params, non_escaping_json_params_with,
+    release_jsvalue_locals,
+};
 
 #[path = "hir/closure_analysis.rs"]
 mod closure_analysis;

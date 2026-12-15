@@ -639,6 +639,9 @@ pub struct HirCompiler<'ctx> {
     /// body (see `thaw_hir::non_escaping_json_params`), so the adapter destroys it at exit instead of leaving it to
     /// the arena. Consumed by `compile_value_callback_adapter`.
     callback_non_escaping_json: Vec<bool>,
+    /// `thaw_hir::json_param_summaries` of the program being compiled: lets a thunk that forwards its `Json`
+    /// parameters to a module function reuse that function's analysis.
+    json_param_summaries: HashMap<String, Vec<bool>>,
     /// The value-callback adapter (and promise finisher) already generated for a signature: the adapter's body
     /// depends only on the signature and a few flags (the closure arrives as its runtime context), so every
     /// callback of one signature shares it instead of getting its own copy (see `compile_value_callback_from_closure`).
@@ -1001,6 +1004,7 @@ impl<'ctx> HirCompiler<'ctx> {
             validating_native_argument: false,
             optional_native_args: Vec::new(),
             callback_non_escaping_json: Vec::new(),
+            json_param_summaries: HashMap::new(),
             value_callback_cache: std::collections::HashMap::new(),
             json_array_as_bytes: false,
             fresh_event_key_argument_scopes: Vec::new(),
@@ -1058,6 +1062,7 @@ impl<'ctx> HirCompiler<'ctx> {
         }
         self.declare_globals(program)?;
         self.discover_frame_async_functions(program);
+        self.json_param_summaries = thaw_hir::json_param_summaries(program);
         self.function_return_types = program
             .functions
             .iter()
