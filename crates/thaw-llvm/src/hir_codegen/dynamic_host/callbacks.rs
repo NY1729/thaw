@@ -9,8 +9,12 @@
 /// `thaw_hir::non_escaping_json_params` of a callback closure, lined up with the callback's function-type
 /// parameters (the closure may take a hidden receiver the type does not list). Empty (everything escaping) when
 /// the two cannot be lined up.
-fn aligned_non_escaping_json(closure_expr: &HirExpr, param_count: usize) -> Vec<bool> {
-    let mut flags = thaw_hir::non_escaping_json_params(closure_expr);
+fn aligned_non_escaping_json(
+    closure_expr: &HirExpr,
+    param_count: usize,
+    known: &std::collections::HashMap<String, Vec<bool>>,
+) -> Vec<bool> {
+    let mut flags = thaw_hir::non_escaping_json_params_with(closure_expr, known);
     if flags.len() < param_count {
         return Vec::new();
     }
@@ -1278,6 +1282,24 @@ impl<'ctx> HirCompiler<'ctx> {
             } else { None };
             handle_slots.push(slot);
         }
+        // A decoded JS function parameter the callee only ever calls: its origin lease is released at exit (success,
+        // failure or throw) instead of at the next arena reset. Never for a Promise-returning callback, whose body
+        // may run on after the adapter returned.
+        let mut closure_slots = Vec::with_capacity(params.len());
+        for (index, param) in params.iter().enumerate() {
+            let releasable = matches!(param, HirType::Function(..) | HirType::CallableFunction(..))
+                && !matches!(ret, HirType::Promise(_))
+                && non_escaping_json.get(index).copied().unwrap_or(false);
+            closure_slots.push(if releasable {
+                let slot = self.builder.build_alloca(ptr_type, "callback_function_closure_slot")
+                    .map_err(|error| error.to_string())?;
+                self.builder.build_store(slot, ptr_type.const_null())
+                    .map_err(|error| error.to_string())?;
+                Some(slot)
+            } else {
+                None
+            });
+        }
         let mut callback_args = vec![context.into()];
         let mut argument_json = Vec::with_capacity(params.len() + holder_offset);
         let tagged_method_receiver = method_mode && matches!(params.first(),
@@ -1402,6 +1424,9 @@ impl<'ctx> HirCompiler<'ctx> {
                     self.builder.build_store(slot, converted)
                         .map_err(|error| error.to_string())?;
                 }
+            }
+            if let (Some(slot), true) = (closure_slots[index], converted.is_pointer_value()) {
+                self.builder.build_store(slot, converted).map_err(|error| error.to_string())?;
             }
             callback_args.push(converted.into());
         }
@@ -1567,6 +1592,13 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.context.ptr_type(AddressSpace::default()).const_null(),
             )
             .map_err(|error| error.to_string())?;
+        for slot in closure_slots.iter().flatten() {
+            let closure_value = self.builder.build_load(ptr_type, *slot, "failed_callback_function_closure")
+                .map_err(|error| error.to_string())?;
+            self.builder.build_call(self.module.get_function("thaw_json_release_callback_origin").unwrap(),
+                &[closure_value.into()], "release_failed_callback_function_origin")
+                .map_err(|error| error.to_string())?;
+        }
         for slot in handle_slots.iter().flatten() {
             let handle = self.builder.build_load(self.context.i64_type(), *slot, "failed_callback_handle")
                 .map_err(|error| error.to_string())?;
@@ -1886,6 +1918,13 @@ impl<'ctx> HirCompiler<'ctx> {
                     )
                     .map_err(|error| error.to_string())?;
             }
+        }
+        for slot in closure_slots.iter().flatten() {
+            let closure_value = self.builder.build_load(ptr_type, *slot, "callback_function_closure")
+                .map_err(|error| error.to_string())?;
+            self.builder.build_call(self.module.get_function("thaw_json_release_callback_origin").unwrap(),
+                &[closure_value.into()], "release_callback_function_origin")
+                .map_err(|error| error.to_string())?;
         }
         // A private `JsValue` receiver (`this` of an object-literal method callback) holds its own lease too
         // (decoded by `thaw_json_handle_id`, recorded in its handle slot); the failure path releases it.
@@ -2594,7 +2633,8 @@ impl<'ctx> HirCompiler<'ctx> {
             return Err("native object method callback requires an object receiver".into());
         }
         let closure = self.compile_expr(closure_expr)?.into_pointer_value();
-        self.callback_non_escaping_json = aligned_non_escaping_json(closure_expr, params.len());
+        self.callback_non_escaping_json =
+            aligned_non_escaping_json(closure_expr, params.len(), &self.json_param_summaries);
         self.compile_register_native_callback_from_closure_with_mode(
             closure, &params, &ret, false, true, true,
         )
@@ -2693,7 +2733,8 @@ impl<'ctx> HirCompiler<'ctx> {
         let graph_mode = graph_mode || callback_has_this
             || (!aliased_adapter && json_callback_wants_graph(&params));
         let closure = self.compile_expr(closure_expr)?;
-        let non_escaping_json = aligned_non_escaping_json(closure_expr, params.len());
+        let non_escaping_json =
+            aligned_non_escaping_json(closure_expr, params.len(), &self.json_param_summaries);
         if optional {
             let closure = closure.into_struct_value();
             let present = self.builder
