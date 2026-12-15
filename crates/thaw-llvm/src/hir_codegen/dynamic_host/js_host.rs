@@ -759,7 +759,7 @@ impl<'ctx> HirCompiler<'ctx> {
     // before propagation to an enclosing catch or async completion.
     fn compile_selected_dynamic_arguments(
         &mut self, expression: &HirExpr, selected: BasicValueEnum<'ctx>,
-        receiver: BasicValueEnum<'ctx>, label: &str,
+        receiver: BasicValueEnum<'ctx>, label: &str, rt_defer: Option<BasicValueEnum<'ctx>>,
     ) -> Result<(BasicValueEnum<'ctx>, BasicValueEnum<'ctx>), String> {
         let cleanup = self.context.append_basic_block(self.current_function(), "selected_method_arg_cleanup");
         self.push_catch_target(cleanup);
@@ -793,6 +793,8 @@ impl<'ctx> HirCompiler<'ctx> {
         self.builder.build_call(self.module.get_function("thaw_tjs_release_handle").unwrap(),
             &[receiver.into()], "release_selected_receiver_on_argument_error")
             .map_err(|error| error.to_string())?;
+        // registrations already made by the arguments evaluated before the failure
+        self.rt_defer_drain(rt_defer)?;
         self.branch_on_pending_exception()?;
         // Entered only with an exception pending, so `call_ok` is never reached;
         // branching it into `success` would add an edge that breaks dominance.
@@ -900,6 +902,45 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(handle)
     }
 
+    /// `__thaw_js_defer_release_rt(handle)`: like `__thaw_js_defer_release`, for a registration that may be compiled
+    /// inside a wrapper lambda after the call that drains it, so the deferral is a runtime stack
+    /// (`thaw_tjs_defer_push`) rather than a compile-time slot list.
+    pub(super) fn compile_js_defer_release_rt(&mut self, args: &[HirExpr]) -> Result<BasicValueEnum<'ctx>, String> {
+        let [operand] = args else {
+            return Err("__thaw_js_defer_release_rt expects one handle".into());
+        };
+        let handle = self.compile_expr(operand)?;
+        self.builder
+            .build_call(self.module.get_function("thaw_tjs_defer_push").unwrap(), &[handle.into()], "defer_release_rt")
+            .map_err(|e| e.to_string())?;
+        Ok(handle)
+    }
+
+    /// The runtime deferred-release depth before a dynamic method call's arguments run, when they contain a
+    /// `__thaw_js_defer_release_rt` registration.
+    fn rt_defer_mark(&mut self, args: &[HirExpr]) -> Result<Option<BasicValueEnum<'ctx>>, String> {
+        let Some(call_args) = args.get(2) else { return Ok(None) };
+        if !format!("{call_args:?}").contains("__thaw_js_defer_release_rt") {
+            return Ok(None);
+        }
+        let mark = self.builder
+            .build_call(self.module.get_function("thaw_tjs_defer_mark").unwrap(), &[], "defer_mark")
+            .map_err(|e| e.to_string())?
+            .try_as_basic_value()
+            .basic()
+            .ok_or("thaw_tjs_defer_mark returned no value")?;
+        Ok(Some(mark))
+    }
+
+    fn rt_defer_drain(&mut self, mark: Option<BasicValueEnum<'ctx>>) -> Result<(), String> {
+        if let Some(mark) = mark {
+            self.builder
+                .build_call(self.module.get_function("thaw_tjs_defer_drain").unwrap(), &[mark.into()], "defer_drain")
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Releases (and clears) the handles deferred since `start` by `compile_js_defer_release`.
     fn drain_deferred_arg_releases(&mut self, start: usize) -> Result<(), String> {
         let i64_ty = self.context.i64_type();
@@ -938,6 +979,7 @@ impl<'ctx> HirCompiler<'ctx> {
         args: &[HirExpr],
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let deferred_start = self.deferred_arg_releases.len();
+        let rt_defer = self.rt_defer_mark(args)?;
         self.js_mark_handles_used();
         // May be the first thaw-js operation on the thread; Json arguments can
         // carry Host leases, so install the retained-value callbacks first
@@ -1020,6 +1062,7 @@ impl<'ctx> HirCompiler<'ctx> {
         self.clear_pending_native_text()?;
         self.mark_pending_native_text(error)?;
         self.drain_deferred_arg_releases(deferred_start)?;
+        self.rt_defer_drain(rt_defer)?;
         self.release_fresh_receiver(&args[0], handle)?;
         self.branch_on_pending_exception()?;
         let parsed = self.compile_decode_js_graph(value)?;
@@ -1032,6 +1075,7 @@ impl<'ctx> HirCompiler<'ctx> {
         args: &[HirExpr],
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let deferred_start = self.deferred_arg_releases.len();
+        let rt_defer = self.rt_defer_mark(args)?;
         self.js_mark_handles_used();
         // May be the first thaw-js operation on the thread; Json arguments can
         // carry Host leases, so install the retained-value callbacks first
@@ -1044,7 +1088,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let name = self.compile_expr(name)?;
         let selected = self.compile_select_dynamic_method(handle, name)?;
         let (call_args, args_json) =
-            self.compile_selected_dynamic_arguments(call_args, selected, handle, "dynamic_method_args")?;
+            self.compile_selected_dynamic_arguments(call_args, selected, handle, "dynamic_method_args", rt_defer)?;
         let result = self
             .builder
             .build_call(
@@ -1094,6 +1138,7 @@ impl<'ctx> HirCompiler<'ctx> {
         self.clear_pending_native_text()?;
         self.mark_pending_native_text(error)?;
         self.drain_deferred_arg_releases(deferred_start)?;
+        self.rt_defer_drain(rt_defer)?;
         self.release_fresh_receiver(&args[0], handle)?;
         self.branch_on_pending_exception()?;
         let parsed = self.compile_decode_js_graph(value)?;
@@ -1114,6 +1159,7 @@ impl<'ctx> HirCompiler<'ctx> {
         chain_intermediate: bool,
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let deferred_start = self.deferred_arg_releases.len();
+        let rt_defer = self.rt_defer_mark(args)?;
         self.js_mark_handles_used();
         // May be the first thaw-js operation on the thread; Json arguments can
         // carry Host leases, so install the retained-value callbacks first
@@ -1193,6 +1239,7 @@ impl<'ctx> HirCompiler<'ctx> {
         self.clear_pending_native_text()?;
         self.mark_pending_native_text(error)?;
         self.drain_deferred_arg_releases(deferred_start)?;
+        self.rt_defer_drain(rt_defer)?;
         self.release_fresh_receiver(&args[0], handle)?;
         self.branch_on_pending_exception()?;
         Ok(value)
@@ -1204,6 +1251,7 @@ impl<'ctx> HirCompiler<'ctx> {
         chain_intermediate: bool,
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let deferred_start = self.deferred_arg_releases.len();
+        let rt_defer = self.rt_defer_mark(args)?;
         self.js_mark_handles_used();
         // May be the first thaw-js operation on the thread; Json arguments can
         // carry Host leases, so install the retained-value callbacks first
@@ -1216,7 +1264,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let name = self.compile_expr(name)?;
         let selected = self.compile_select_dynamic_method(handle, name)?;
         let (call_args, args_json) =
-            self.compile_selected_dynamic_arguments(call_args, selected, handle, "dynamic_method_handle_args")?;
+            self.compile_selected_dynamic_arguments(call_args, selected, handle, "dynamic_method_handle_args", rt_defer)?;
         let chain_intermediate_flag = self.context.bool_type()
             .const_int(chain_intermediate as u64, false);
         let result = self
@@ -1274,6 +1322,7 @@ impl<'ctx> HirCompiler<'ctx> {
         self.clear_pending_native_text()?;
         self.mark_pending_native_text(error)?;
         self.drain_deferred_arg_releases(deferred_start)?;
+        self.rt_defer_drain(rt_defer)?;
         self.release_fresh_receiver(&args[0], handle)?;
         self.branch_on_pending_exception()?;
         Ok(value)

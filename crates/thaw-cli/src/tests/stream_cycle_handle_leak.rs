@@ -71,6 +71,51 @@ fn transform_with_end_event_cycles_do_not_leak_handles() {
     );
 }
 
+// An AOT class extending a JS class calls the inherited `on` through the untyped dynamic method path: its listener
+// literal registers a native callback whose registration lease the call must release once the arguments are encoded.
+#[test]
+fn aot_subclass_listener_registrations_do_not_leak_handles() {
+    assert_cycles_are_flat(
+        "  const t = new Echo();\n  t.on('data', () => {});\n  t.on('end', () => { done++; setImmediate(() => round(i + 1)); });\n  t.end('abc');",
+        "import { Transform } from 'node:stream';\nclass Echo extends Transform {\n  _transform(chunk: any, enc: string, cb: (e?: Error | null, d?: any) => void): void {\n    cb(null, chunk);\n  }\n}",
+    );
+}
+
+// A call whose arguments fail to encode (a cyclic chunk) after its callback literal registered must still release
+// the registration lease.
+#[test]
+fn aot_subclass_call_with_unencodable_arguments_does_not_leak_registrations() {
+    assert_cycles_are_flat(
+        "  const t = new Echo();\n  const c: any = {};\n  c.self = c;\n  try { t.write(c, () => {}); } catch (e) {}\n  done++;\n  setImmediate(() => round(i + 1));",
+        "import { Transform } from 'node:stream';\nclass Echo extends Transform {\n  _transform(chunk: any, enc: string, cb: (e?: Error | null, d?: any) => void): void {\n    cb(null, chunk);\n  }\n}",
+    );
+}
+
+// The released registration lease must not take the listener with it: an Echo listener registered through the
+// untyped path still fires, also with the arena poisoned and swept on every reset.
+#[test]
+fn aot_subclass_listener_still_fires_after_its_registration_lease_is_released() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-aot_listener_fires-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    std::fs::write(
+        &entry,
+        "import { Transform } from 'node:stream';\nclass Echo extends Transform {\n  _transform(chunk: any, enc: string, cb: (e?: Error | null, d?: any) => void): void { cb(null, chunk); }\n}\nconst out: string[] = [];\nconst t = new Echo();\nt.on('data', (d: any) => out.push(String(d)));\nt.on('end', () => console.log(out.join(',')));\nt.write('aa');\nt.write('bb');\nt.end('cc');\n",
+    )
+    .unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output)
+        .env("THAW_ARENA_POISON", "1")
+        .env("THAW_ARENA_CHECK_SWEEP", "1")
+        .env("THAW_ARENA_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "aa,bb,cc\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // The same loop driven from the stream's own 'end' callback never returns to the event loop between cycles (the
 // whole chain is one microtask drain), so nothing is reclaimed by an arena reset: the handles a callback keeps
 // (Json parameters the body only reads, the object-literal method's receiver payload) are released at callback exit.
