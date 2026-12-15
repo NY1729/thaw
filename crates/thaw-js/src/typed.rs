@@ -315,6 +315,7 @@ pub(crate) unsafe fn new_external_bytes(
     len: usize,
     release: Box<dyn FnOnce()>,
 ) -> Bytes {
+    crate::gc_registry::note_bytes(len);
     // SAFETY: see above; the Vec is never dropped, only forgotten.
     let alias = unsafe {
         Vec::from_raw_parts(
@@ -428,6 +429,7 @@ pub(crate) fn new_bytes(v: Vec<u8>) -> Bytes {
 /// A fresh, attached storage owning `v`, resizable up to `max` when given (a resizable ArrayBuffer).
 pub(crate) fn new_bytes_max(v: Vec<u8>, max: Option<usize>) -> Bytes {
     let charged = heap_limit::charge(v.len());
+    crate::gc_registry::note_bytes(v.len());
     Rc::new(Store {
         cell: RefCell::new(v),
         shared: None,

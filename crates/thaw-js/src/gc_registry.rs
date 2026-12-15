@@ -153,6 +153,31 @@ thread_local! {
     static DUE_FULL: Cell<bool> = const { Cell::new(false) };
     /// The trigger's floor on this thread (`usize::MAX` = never armed). See `threshold`.
     static FLOOR: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// Bytes of byte stores created since the last full collection (see `note_bytes`).
+    static BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Byte stores created between two forced collections: a store is one object whatever its size, so a loop that
+/// makes large buffers would otherwise hold them (and the compiled program's pinned stores behind them) until
+/// the object count alone reaches its threshold.
+const BYTES_TRIGGER: usize = 32 << 20;
+
+/// Counts `n` bytes of a new byte store; past `BYTES_TRIGGER` a full collection becomes due.
+#[inline]
+pub(crate) fn note_bytes(n: usize) {
+    if n < 4096 {
+        return;
+    }
+    let armed = FLOOR.with(Cell::get) != usize::MAX;
+    let total = BYTES.with(|b| {
+        let t = b.get().saturating_add(n);
+        b.set(t);
+        t
+    });
+    if armed && total >= BYTES_TRIGGER {
+        BYTES.with(|b| b.set(0));
+        set_due(true);
+    }
 }
 
 #[cold]
@@ -210,6 +235,7 @@ pub(crate) fn rearm(full: bool) {
     if FLOOR.with(Cell::get) != usize::MAX {
         clear_young();
         if full {
+            BYTES.with(|b| b.set(0));
             set_thresholds();
         }
     }
