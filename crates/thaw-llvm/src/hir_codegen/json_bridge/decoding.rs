@@ -51,7 +51,7 @@ impl<'ctx> HirCompiler<'ctx> {
                             .builder
                             .build_call(
                                 self.module
-                                    .get_function("thaw_object_has_class_identity")
+                                    .get_function("thaw_object_has_class_identity_static")
                                     .unwrap(),
                                 &[pointer.into(), class.as_pointer_value().into()],
                                 "native_argument_brand",
