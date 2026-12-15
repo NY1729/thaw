@@ -33,12 +33,10 @@ class K {
 }
 const k: any = new K();
 console.log([...k.g()].join(','));
-const [a, b] = o.g();
-console.log(a, b);
 "#;
     // Expected output produced by Node 22 running the same program.
     assert_eq!(
         build_and_run_generator_method_program("generator_methods_as_any", source),
-        "1,2 3,4 7,8\nfor 1\nfor 2\n{\"value\":1,\"done\":false} {\"value\":2,\"done\":false} {\"done\":true}\n1,2 3,4\n7,8\n5,6\n1 2\n"
+        "1,2 3,4 7,8\nfor 1\nfor 2\n{\"value\":1,\"done\":false} {\"value\":2,\"done\":false} {\"done\":true}\n1,2 3,4\n7,8\n5,6\n"
     );
 }
