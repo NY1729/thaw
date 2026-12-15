@@ -222,6 +222,11 @@ impl<'ctx> HirCompiler<'ctx> {
             i8_ptr.fn_type(&[i8_type.into(), i64_type.into()], false),
             Some(Linkage::External),
         );
+        self.module.add_function(
+            "thaw_non_arrow_receiver_release",
+            self.context.void_type().fn_type(&[i8_ptr.into()], false),
+            Some(Linkage::External),
+        );
 
         let strlen_type = i64_type.fn_type(&[i8_ptr.into()], false);
         self.module.add_function(
@@ -2509,6 +2514,7 @@ impl<'ctx> HirCompiler<'ctx> {
             "thaw_object_set_class_identity_static",
             "thaw_object_copy_class_identity",
             "thaw_object_has_class_identity",
+            "thaw_object_has_class_identity_static",
             "thaw_object_hide_marker",
             "thaw_object_reveal_marker",
             "thaw_object_marker_hidden",
@@ -3714,6 +3720,14 @@ impl<'ctx> HirCompiler<'ctx> {
             self.module.add_function(
                 "thaw_tjs_aot_constructed",
                 self.context.i8_type().fn_type(&[i8_ptr.into()], false),
+                Some(Linkage::External),
+            );
+            self.module.add_function(
+                "thaw_tjs_aot_written",
+                self.context.i8_type().fn_type(
+                    &[i8_ptr.into(), self.context.f64_type().into(), self.context.i8_type().into()],
+                    false,
+                ),
                 Some(Linkage::External),
             );
             self.module.add_function(

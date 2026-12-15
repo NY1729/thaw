@@ -313,6 +313,66 @@ console.log(a.n, T.n);
 "##, "5\n9 9\n");
 }
 
+// Node (recorded): a field an override wrote while the base constructor ran reads back the written value (typed or
+// not); the field definitions after `super()` then overwrite it. A never-written typed field stays a documented
+// ReferenceError (`extends_transform_typed_field_read_before_super_is_an_error`).
+#[test]
+fn extends_transform_field_written_before_super_reads_back_like_node() {
+    extends_js_realm_check("pre_super_read_back", r##"import { Transform } from 'node:stream';
+const seen: any[] = [];
+class Mine extends Transform {
+  loose: any;
+  num: number = 1;
+  get _construct(): any {
+    this.loose = 'w';
+    seen.push(this.loose);
+    this.loose = this.loose + '2';
+    seen.push(this.loose);
+    this.num = 7;
+    seen.push(this.num);
+    return undefined;
+  }
+}
+const m = new Mine();
+console.log(JSON.stringify(seen), m.loose, m.num);
+"##, "[\"w\",\"w2\",7] undefined 1\n");
+}
+
+#[test]
+fn extends_transform_derived_class_field_writes_read_back_like_node() {
+    extends_js_realm_check("pre_super_derived", r##"import { Transform } from 'node:stream';
+const seen: any[] = [];
+class Base extends Transform {
+  a: any;
+  n: number = 1;
+}
+class Derived extends Base {
+  b: any;
+  s: string = 'init';
+  get _construct(): any {
+    this.a = 'A';
+    this.b = 'B';
+    this.s = 'S';
+    seen.push(this.a, this.b, this.s);
+    return undefined;
+  }
+}
+const d = new Derived();
+console.log(JSON.stringify(seen), d.a, d.b, d.s, d.n);
+"##, "[\"A\",\"B\",\"S\"] undefined undefined init 1\n");
+}
+
+// More than 64 fields: the written set is not a fixed-width mask.
+#[test]
+fn extends_transform_class_with_many_fields_reads_back_pre_super_writes_like_node() {
+    let mut source = String::from("import { Transform } from 'node:stream';\nconst seen: any[] = [];\nclass Big extends Transform {\n");
+    for index in 0..70 {
+        source.push_str(&format!("  f{index}: any;\n"));
+    }
+    source.push_str("  get _construct(): any {\n    this.f69 = \"last\";\n    this.f3 = \"three\";\n    seen.push(this.f69, this.f3, this.f4, this.f68);\n    return undefined;\n  }\n}\nconst b = new Big();\nconsole.log(JSON.stringify(seen), b.f69, b.f3);\n");
+    extends_js_realm_check("pre_super_many_fields", &source, "[\"last\",\"three\",null,null] undefined undefined\n");
+}
+
 // A class declared inside a function that captures a local and extends a JS-realm class (Node-recorded output).
 #[test]
 fn extends_transform_local_class_capturing_locals_matches_node() {

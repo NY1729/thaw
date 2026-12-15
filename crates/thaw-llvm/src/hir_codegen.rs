@@ -635,6 +635,10 @@ pub struct HirCompiler<'ctx> {
     validating_native_argument: bool,
     /// Trailing arguments of the native callback being registered that Node lets a caller omit (see `optional_native_args`).
     optional_native_args: Vec<bool>,
+    /// Per visible parameter of the native callback being registered: its `Json` box is never kept by the closure
+    /// body (see `thaw_hir::non_escaping_json_params`), so the adapter destroys it at exit instead of leaving it to
+    /// the arena. Consumed by `compile_value_callback_adapter`.
+    callback_non_escaping_json: Vec<bool>,
     /// The value-callback adapter (and promise finisher) already generated for a signature: the adapter's body
     /// depends only on the signature and a few flags (the closure arrives as its runtime context), so every
     /// callback of one signature shares it instead of getting its own copy (see `compile_value_callback_from_closure`).
@@ -996,6 +1000,7 @@ impl<'ctx> HirCompiler<'ctx> {
             compiling_js_dynamic_arguments: false,
             validating_native_argument: false,
             optional_native_args: Vec::new(),
+            callback_non_escaping_json: Vec::new(),
             value_callback_cache: std::collections::HashMap::new(),
             json_array_as_bytes: false,
             fresh_event_key_argument_scopes: Vec::new(),

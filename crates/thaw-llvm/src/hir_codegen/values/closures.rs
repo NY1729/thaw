@@ -1052,7 +1052,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     .builder
                     .build_call(
                         self.module
-                            .get_function("thaw_object_has_class_identity")
+                            .get_function("thaw_object_has_class_identity_static")
                             .unwrap(),
                         &[pointer.into(), expected.as_pointer_value().into()],
                         "receiver_class_identity",
@@ -1580,7 +1580,7 @@ impl<'ctx> HirCompiler<'ctx> {
                             .builder
                             .build_call(
                                 self.module
-                                    .get_function("thaw_object_has_class_identity")
+                                    .get_function("thaw_object_has_class_identity_static")
                                     .unwrap(),
                                 &[pointer.into(), expected.as_pointer_value().into()],
                                 "receiver_union_is_class",
@@ -1719,7 +1719,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 .builder
                 .build_call(
                     self.module
-                        .get_function("thaw_object_has_class_identity")
+                        .get_function("thaw_object_has_class_identity_static")
                         .unwrap(),
                     &[
                         value.into_pointer_value().into(),
@@ -2601,7 +2601,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 .builder
                 .build_call(
                     self.module
-                        .get_function("thaw_object_has_class_identity")
+                        .get_function("thaw_object_has_class_identity_static")
                         .unwrap(),
                     &[receiver.into(), expected.as_pointer_value().into()],
                     "method_receiver_identity",
