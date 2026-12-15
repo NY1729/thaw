@@ -2670,14 +2670,10 @@ fn decode_external_node(it: &mut Interp, parts: &[(String, Native)]) -> Result<V
     Ok(created)
 }
 
-/// Whether `text` is a native unique or registered Symbol's text: `\u{3}[R]<digits>` then end or `:`.
+/// Whether `text` names a live thaw-js unique symbol that crossed to native code (see `symbol_table::unique_wire`).
+/// A native-made symbol's text stays a string here: compiled objects key their symbol properties by that text.
 fn is_symbol_number_text(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix('\u{3}') else {
-        return false;
-    };
-    let rest = rest.strip_prefix('R').unwrap_or(rest);
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    digits > 0 && matches!(rest.as_bytes().get(digits), None | Some(b':'))
+    crate::symbol_table::by_unique_wire(text).is_some()
 }
 
 /// One graph-wire token (`{"v":..}`, `{"r":i}`, `{"nf":..}`, `{"u":1}`) as a value.
