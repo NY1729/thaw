@@ -3317,6 +3317,7 @@ impl<'a> FnLowerer<'a> {
                     "constructDynamicValue"
                     | crate::compiler_helpers::CONSTRUCT_DERIVED
                     | crate::compiler_helpers::AOT_CLASS_HANDLE
+                    | crate::compiler_helpers::AOT_EVAL_CLASS_HANDLE
                     | crate::compiler_helpers::REGISTER_AOT_CLASS
                     | crate::compiler_helpers::AOT_BASE_HANDLE => return Ok(HirType::JsValue),
                     crate::compiler_helpers::AOT_CONSTRUCTED => return Ok(HirType::Bool),

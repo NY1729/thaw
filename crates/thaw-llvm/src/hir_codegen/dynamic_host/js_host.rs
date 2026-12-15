@@ -1887,6 +1887,23 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(phi.as_basic_value())
     }
 
+    /// `__thaw_aot_eval_class_handle("C", token)`: a new lease on the JS class of one evaluation of `C`.
+    pub(super) fn compile_aot_eval_class_handle(
+        &mut self,
+        args: &[HirExpr],
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let [class, token] = args else {
+            return Err("__thaw_aot_eval_class_handle expects a class name literal and a token".into());
+        };
+        let shared = self.compile_aot_class_handle(std::slice::from_ref(class))?;
+        let token = self.compile_expr(token)?;
+        Ok(self.builder.build_call(
+            self.module.get_function("thaw_tjs_aot_eval_class").unwrap(),
+            &[shared.into(), token.into()],
+            "aot_eval_class",
+        ).map_err(|error| error.to_string())?.try_as_basic_value().basic().unwrap())
+    }
+
     /// `__thaw_aot_base_handle(object)`: a new lease on the base instance of an AOT object.
     pub(super) fn compile_aot_base_handle(
         &mut self,

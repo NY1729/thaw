@@ -335,11 +335,12 @@ Readable.from(['y']).pipe(b);
 // PR B: every evaluation owns its JS class, so the class value of a local JS-base class is `A`, `a.constructor === A`,
 // `a instanceof A` and `a instanceof B` is false. The shared lifted class cannot tell evaluations apart yet.
 #[test]
-#[ignore = "per-evaluation JS class identity of a local JS-base class (PR B)"]
 fn extends_transform_local_class_value_identity_matches_node() {
     extends_js_realm_check("local_identity", r##"import { Transform } from 'node:stream';
+import { EventEmitter } from 'node:events';
 function make(suffix: string) {
   class Local extends Transform {
+    static tag = 'T';
     _transform(chunk: any, enc: any, cb: any) { this.push(String(chunk) + suffix); cb(); }
   }
   return Local;
@@ -347,29 +348,40 @@ function make(suffix: string) {
 const A = make('-a'), B = make('-b');
 const a = new A(), b = new B();
 console.log(a.constructor === A, b.constructor === B, a instanceof A, b instanceof B, a instanceof Transform, A.name, a.constructor === b.constructor, a instanceof B);
-"##, "true true true true true Local false false\n");
+console.log(A !== B, Object.getPrototypeOf(A) === Transform, Object.getPrototypeOf(a) === A.prototype, A.prototype.isPrototypeOf(a), A.prototype.isPrototypeOf(b), a instanceof EventEmitter, (A as any).tag);
+const out: string[] = [];
+a.on('data', (d: any) => out.push(String(d)));
+b.on('data', (d: any) => out.push(String(d)));
+a.end('x');
+b.end('y');
+setTimeout(() => console.log(out.join(',')), 20);
+"##, "true true true true true Local false false\ntrue true true true false true T\nx-a,y-b\n");
 }
 
-// Until PR B, the class value of a capturing local JS-base class is a build error, never a silent wrong answer.
+// A local class derived from another capturing local JS-base class: its class value extends the base's value, so
+// `getPrototypeOf(Derived) === Base`; the derived constructor forwards its rest arguments to the base.
 #[test]
-fn extends_transform_local_class_value_use_is_a_clear_build_error() {
-    for (name, tail) in [
-        ("instanceof", "const t: any = new Local0();\n  console.log(t instanceof Local0);"),
-        ("constructor", "const t: any = new Local0();\n  console.log(t.constructor === Local0);"),
-        ("returned", "return Local0;"),
-    ] {
-        let dir = std::env::temp_dir().join(format!("thaw-cli-local_value_error_{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let entry = dir.join("main.ts");
-        let source = format!(
-            "import {{ Transform }} from 'node:stream';\nfunction make(suffix: string): any {{\n  class Local0 extends Transform {{\n    _transform(chunk: any, enc: any, cb: any) {{ this.push(String(chunk) + suffix); cb(); }}\n  }}\n  {tail}\n}}\nmake('-a');\n"
-        );
-        std::fs::write(&entry, source).unwrap();
-        let error = build(&entry, &dir.join("app"), &[], &[], &[], &dir.join("registry"), &[]).err().map(|error| error.to_string());
-        let _ = std::fs::remove_dir_all(&dir);
-        let error = error.unwrap_or_else(|| panic!("{name}: expected a build error"));
-        assert!(error.contains("its class value") && error.contains("every evaluation needs its own JS class"), "{name}: {error}");
-    }
+fn extends_transform_local_class_derived_from_a_local_class_matches_node() {
+    extends_js_realm_check("local_derived", r##"import { Transform } from 'node:stream';
+function make(s: string): any {
+  class Base extends Transform {
+    _transform(c: any, e: any, cb: any) { this.push(String(c) + s); cb(); }
+  }
+  class Derived extends Base {
+    tag(): string { return 'd' + s; }
+  }
+  return { Base: Base, Derived: Derived };
+}
+const m1 = make('-1'), m2 = make('-2');
+const d1 = new m1.Derived(), d2 = new m2.Derived();
+console.log(d1 instanceof m1.Derived, d1 instanceof m1.Base, d1 instanceof m2.Base, Object.getPrototypeOf(m1.Derived) === m1.Base, d1.tag(), d2.tag(), d1.constructor === m1.Derived);
+const out: string[] = [];
+d1.on('data', (d: any) => out.push(String(d)));
+d2.on('data', (d: any) => out.push(String(d)));
+d1.end('x');
+d2.end('y');
+setTimeout(() => console.log(out.join(',')), 20);
+"##, "true true false true d-1 d-2 true\nx-1,y-2\n");
 }
 
 #[test]

@@ -521,6 +521,8 @@ struct CaptureLifter {
     identity: bool,
     /// Class name -> the constant holding its evaluation's constructor value (hidden-argument uses of the name).
     value_names: HashMap<String, String>,
+    /// The constants (of `value_names`) holding the value of a class whose chain ends in a JS-realm base.
+    js_base_values: std::collections::HashSet<String>,
     /// The first unsupported use found (reported as the build error).
     error: Option<String>,
 }
@@ -1085,18 +1087,19 @@ impl VisitMut for CaptureLifter {
             let original = declaration.ident.sym.to_string();
             // every evaluation of a local JS-base class needs its own JS class, which the shared lifted class cannot
             // give: its class value may only be the target of `new`
-            if matches!(declaration.class.super_class.as_deref(), Some(Expr::Ident(base)) if js_base_ctor_params(base.sym.as_ref()).is_some()) {
+            let direct_js_base = match declaration.class.super_class.as_deref() {
+                Some(Expr::Ident(base)) if js_base_ctor_params(base.sym.as_ref()).is_some() => Some(base.sym.to_string()),
+                _ => None,
+            };
+            let mut value_used = false;
+            if direct_js_base.is_some() {
                 let mut uses = NonNewUses { name: &original, found: false };
                 for (position, statement) in statements.iter().enumerate() {
                     if position != index {
                         statement.visit_with(&mut uses);
                     }
                 }
-                if uses.found {
-                    self.error.get_or_insert(format!(
-                        "class `{original}` extends a JavaScript-realm class and captures locals of an enclosing function: its class value (instanceof, .constructor, passing, storing or extending it) is not supported yet, because every evaluation needs its own JS class; use it only as `new {original}(...)`"
-                    ));
-                }
+                value_used = uses.found;
             }
             statements[index] = token_statement;
             // the per-evaluation constructor value (needs plain parameters and no statics to forward)
@@ -1113,17 +1116,24 @@ impl VisitMut for CaptureLifter {
                 _ => None,
             };
             let inherits_value = base_value.is_some();
-            let constructor_statement = if (self.identity || !info.statics.is_empty() || inherits_value)
+            // the JS class an evaluation's class value extends: the JS-realm base itself, or the (JS-base) local base's value
+            let js_base_arg = direct_js_base.clone().or_else(|| {
+                base_value.clone().filter(|value| self.js_base_values.contains(value))
+            });
+            let constructor_statement = if (self.identity || value_used || !info.statics.is_empty() || inherits_value)
                 && !(declaration.class.body.iter().any(|member| matches!(member,
                     ClassMember::ClassProp(property) if property.is_static)
                     || matches!(member, ClassMember::Method(method) if method.is_static)
                     || matches!(member, ClassMember::StaticBlock(_))) && info.statics.is_empty())
                 && info.original_params.iter().all(|parameter| matches!(parameter, ParamOrTsParamProp::Param(param) if forwarded_param_name(&param.pat).is_some()))
             {
-                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info, &self.value_names, base_value.as_deref()))
+                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info, &self.value_names, base_value.as_deref(), js_base_arg.as_deref()))
             } else {
                 None
             };
+            if constructor_statement.is_some() && js_base_arg.is_some() {
+                self.js_base_values.insert(constructor_value.clone());
+            }
             if constructor_statement.is_some() {
                 self.value_names.insert(original.clone(), constructor_value.clone());
             }
@@ -1166,6 +1176,7 @@ fn eval_constructor_statement(
     info: &LiftedCaptureClass,
     value_names: &HashMap<String, String>,
     base_value: Option<&str>,
+    js_base: Option<&str>,
 ) -> Stmt {
     // the class's own name stands for this very constructor value
     let mut forwarded: Vec<String> = info
@@ -1181,10 +1192,11 @@ fn eval_constructor_statement(
         }
     }
     let mut statement = capture_snippet_stmt(&format!(
-        "const {value}: any = (globalThis as any).__thaw_register_eval_ctor({}, \"{original}\", \"{lifted_name}\", function (): {lifted_name} {{ return new {lifted_name}({}); }}, {});",
+        "const {value}: any = (globalThis as any).__thaw_register_eval_ctor({}, \"{original}\", \"{lifted_name}\", function (): {lifted_name} {{ return new {lifted_name}({}); }}, {}, {});",
         info.token,
         forwarded.join(", "),
         base_value.unwrap_or("undefined"),
+        js_base.unwrap_or("undefined"),
     ));
     let params = info
         .original_params
@@ -1415,6 +1427,7 @@ fn lift_capturing_classes(module: &Module) -> Result<Module, String> {
         cell_types: BTreeSet::new(),
         identity: module_reads_class_identity(module),
         value_names: HashMap::new(),
+        js_base_values: std::collections::HashSet::new(),
         error: None,
     };
     let mut result = module.clone();

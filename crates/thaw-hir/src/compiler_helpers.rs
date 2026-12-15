@@ -29,6 +29,9 @@ pub const CONSTRUCT_DERIVED: &str = "__thaw_construct_derived";
 /// `(className: Str) -> JsValue`: the per-evaluation JS-visible class function (`C'`) of an AOT class
 /// with a JS-realm base; registers it (thunk table) on first use (family 2, W4).
 pub const AOT_CLASS_HANDLE: &str = "__thaw_aot_class_handle";
+/// `(className: Str, token: F64) -> JsValue`: the JS class of one evaluation of a capturing local class with a
+/// JS-realm base (its registered class value), or `C'` itself when no value was registered.
+pub const AOT_EVAL_CLASS_HANDLE: &str = "__thaw_aot_eval_class_handle";
 /// `(base: JsValue, name: Str, layout: Str, (kind: F64, key: Str, thunk: JsValue)...) -> JsValue`: builds `C'`
 /// (`thaw_tjs_register_aot_class`); the thunk handles are released after the call.
 pub const REGISTER_AOT_CLASS: &str = "__thaw_register_aot_class";
@@ -137,6 +140,10 @@ pub const HOST_PROVIDED_HELPERS: &[(&str, &str)] = &[
     ),
     (
         AOT_CLASS_HANDLE,
+        "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
+    ),
+    (
+        AOT_EVAL_CLASS_HANDLE,
         "crates/thaw-llvm/src/hir_codegen/invocations/dynamic_calls.rs",
     ),
     (

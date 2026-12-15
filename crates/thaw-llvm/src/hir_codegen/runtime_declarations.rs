@@ -3722,6 +3722,11 @@ impl<'ctx> HirCompiler<'ctx> {
                 Some(Linkage::External),
             );
             self.module.add_function(
+                "thaw_tjs_aot_eval_class",
+                i64_type.fn_type(&[i64_type.into(), self.context.f64_type().into()], false),
+                Some(Linkage::External),
+            );
+            self.module.add_function(
                 "thaw_tjs_aot_self",
                 i64_type.fn_type(&[i64_type.into()], false),
                 Some(Linkage::External),
