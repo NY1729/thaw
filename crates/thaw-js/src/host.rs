@@ -2702,6 +2702,16 @@ fn decode_external_node(it: &mut Interp, parts: &[(String, Native)]) -> Result<V
     Ok(created)
 }
 
+/// Whether `text` is a native unique or registered Symbol's text: `\u{3}[R]<digits>` then end or `:`.
+fn is_symbol_number_text(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('\u{3}') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('R').unwrap_or(rest);
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && matches!(rest.as_bytes().get(digits), None | Some(b':'))
+}
+
 /// One graph-wire token (`{"v":..}`, `{"r":i}`, `{"nf":..}`, `{"u":1}`) as a value.
 pub(crate) fn graph_token(
     it: &mut Interp,
@@ -2721,10 +2731,13 @@ pub(crate) fn graph_token(
     match (key.as_str(), payload) {
         // A well-known symbol crosses as its private `"\u{1f}@@name"` string: re-key it here so a
         // dynamic `defineProperty`/`fromEntries` key is the real symbol (the retired-engine graph decoder did).
-        ("v", Native::Str(s)) if s.starts_with("\u{1f}@@") => match dynamic_property_key(it, s) {
-            Ok(key) => Ok(it.key_value(&key)),
-            Err(_) => Ok(to_value(it, payload)),
-        },
+        // A unique or registered symbol crosses as its `\u{3}[R]<id>[:description]` text, decoded the same way.
+        ("v", Native::Str(s)) if s.starts_with("\u{1f}@@") || is_symbol_number_text(s) => {
+            match dynamic_property_key(it, s) {
+                Ok(key) => Ok(it.key_value(&key)),
+                Err(_) => Ok(to_value(it, payload)),
+            }
+        }
         ("v", v) => Ok(to_value(it, v)),
         ("u", _) => Ok(Value::Undefined),
         ("nf", Native::Str(s)) => Ok(Value::Number(match s.as_str() {
@@ -3428,6 +3441,17 @@ pub(crate) fn dynamic_property_key(it: &mut Interp, name: &str) -> Result<String
         .call(&decode, &Value::Undefined, &[Value::str(name)])
         .map_err(|c| classify(it, c))?;
     Ok(it.key_of(&key).to_string())
+}
+
+/// The native text (`\u{3}<id>[:description]`) a symbol was decoded from by `__thaw_property_key`, if compiled
+/// code made it: compiled code keys its symbol properties by that text, so it must see the same text again.
+fn native_symbol_text(it: &mut Interp, symbol: &Value) -> Option<String> {
+    let global = it.global.clone();
+    let lookup = it.lookup(&global, "__thaw_symbol_native_text")?;
+    match it.call(&lookup, &Value::Undefined, std::slice::from_ref(symbol)) {
+        Ok(Value::Undefined) | Err(_) => None,
+        Ok(text) => Some(it.to_str(&text).to_string()),
+    }
 }
 
 fn property(p: &mut Package, owner: usize, value: &Value, key: &str) -> Result<i64, HostError> {
@@ -4360,20 +4384,34 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
                 },
             },
             // A Symbol the native side can name: `W<name>` for a well-known one, `R<key>` for a `Symbol.for` one,
-            // empty for a unique symbol (it has no native text) or a non-symbol.
+            // `U<text>` for a unique symbol (the text names it again, see `symbol_table::unique_wire`), empty for a non-symbol.
             61 => match &v {
+                // a symbol compiled code made and passed in keeps the text compiled code knows it by
+                Value::Object(o)
+                    if matches!(&*o.kind.borrow(), Kind::Symbol { .. })
+                        && native_symbol_text(it, &v).is_some() =>
+                {
+                    format!("U{}", native_symbol_text(it, &v).unwrap_or_default())
+                }
                 Value::Object(o) => match &*o.kind.borrow() {
                     Kind::Symbol { desc, .. } if crate::symbol_table::is_well_known(o) => desc
                         .as_deref()
                         .and_then(|text| text.strip_prefix("Symbol."))
                         .map_or_else(String::new, |name| format!("W{name}")),
-                    Kind::Symbol { .. } => {
+                    Kind::Symbol { id, desc } => {
                         let registry = it
                             .symbol_registry
                             .clone()
                             .unwrap_or_else(crate::symbol_table::registry);
-                        crate::symbol_table::key_in_registry(&registry, o)
-                            .map_or_else(String::new, |key| format!("R{key}"))
+                        crate::symbol_table::key_in_registry(&registry, o).map_or_else(
+                            || {
+                                format!(
+                                    "U{}",
+                                    crate::symbol_table::unique_wire(*id, desc.as_deref())
+                                )
+                            },
+                            |key| format!("R{key}"),
+                        )
                     }
                     _ => String::new(),
                 },
@@ -4576,7 +4614,13 @@ fn json_key_or_symbol(key_json: *const c_char) -> Result<(String, bool), String>
             }
         }
     }
-    json_key(key_json).map(|key| (key, false))
+    // A compiled symbol key is its native text (`\u{3}<id>[:description]`): it names the same symbol as the
+    // `{"v":..}` token decoded in `graph_token`, so it is decoded the same way. A real string key spelled like
+    // that text is not a symbol: callers check for an own string property of that name first.
+    json_key(key_json).map(|key| {
+        let symbolic = is_symbol_number_text(&key);
+        (key, symbolic)
+    })
 }
 
 /// Host-side `target[key] = value` under strict mode (compiled code is strict): a refused write (a frozen or
