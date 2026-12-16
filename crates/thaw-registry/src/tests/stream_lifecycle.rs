@@ -239,7 +239,7 @@ fn streams_auto_destroy_after_completion_and_honor_close_options() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[["end","close"],true,true,["finish","close"],true,true,false,false,["finish"],true,true,false,true,true]"#
+        r#"[["end","close"],true,true,["finish","close"],true,true,false,false,["finish"],true,true,false,false,false]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -883,5 +883,36 @@ module.exports = async function () { var out = {}; for (var name in cases) { var
     assert_eq!(
         one_chunk_result("builtin_stream_scheduling_order_matrix", program),
         r#"{"writeEnd":"write write-cb tick end-cb finish close","writeAsyncEnd":"tick written write-cb written write-cb2 end-cb finish","endOnly":"end-cb finish tick","pushFlowing":"sync resume data:a tick end","pushLater":"data:b after-push","pushInRead":"sync data:x0 data:x1 tick end","transform":"data:x sync tick","fromSync":"sync data:a data:b tick end","fromNoConsumer":"sync tick","instanceofWritable":"true,true,true,false,false,true,true,true,true","pipeline":"w:a w:b tick pipeline-done:ok","finishedPass":"tick finished:ok"}"#
+    );
+}
+
+// A Readable emits 'end' only once the buffered data was consumed (read(), a data listener, pipe or resume()):
+// push(null) with no consumer leaves it pending. The expected line is the output of the same program run by Node v22.
+#[test]
+fn readable_end_waits_for_a_consumer_matches_node() {
+    let program = r#"var stream = require('node:stream');
+function done(log) { return new Promise(function(resolve) { setImmediate(function() { setImmediate(function() { setImmediate(function() { resolve(log.join(' ')); }); }); }); }); }
+function mk() { return new stream.Readable({ read: function() {} }); }
+var cases = {
+  noConsumer: function(log) { var r = mk(); r.on('end', function() { log.push('end'); }); r.on('close', function() { log.push('close'); }); r.push('a'); r.push(null); log.push('ended=' + r.readableEnded); },
+  noConsumerEmpty: function(log) { var r = mk(); r.on('end', function() { log.push('end'); }); r.push(null); },
+  onData: function(log) { var r = mk(); r.on('data', function(d) { log.push('data:' + d); }); r.on('end', function() { log.push('end'); }); r.push('a'); r.push(null); },
+  readableRead: function(log) { var r = mk(); r.on('readable', function() { var c; while ((c = r.read()) !== null) log.push('read:' + c); log.push('readable'); }); r.on('end', function() { log.push('end'); }); r.push('a'); r.push(null); },
+  manualRead: function(log) { var r = mk(); r.on('end', function() { log.push('end'); }); r.push('a'); r.push(null); log.push('r1=' + r.read()); process.nextTick(function() { log.push('tick'); }); },
+  pipe: function(log) { var r = mk(), w = new stream.PassThrough(); w.on('data', function(d) { log.push('w:' + d); }); w.on('end', function() { log.push('w-end'); }); r.push('a'); r.push(null); r.pipe(w); },
+  resume: function(log) { var r = mk(); r.on('end', function() { log.push('end'); }); r.push(null); setImmediate(function() { log.push('resume'); r.resume(); }); },
+  duplexFrom: function(log) { var d = stream.Duplex.from(Promise.resolve('a')); stream.finished(d, { writable: false }, function(e) { log.push('finished:' + (e ? e.message : 'ok')); }); d.on('data', function(x) { log.push('data:' + x); }); },
+  duplexFromNoConsumer: function(log) { var d = stream.Duplex.from(Promise.resolve('a')); d.on('end', function() { log.push('end'); }); },
+  finishedNoConsumer: function(log) { var r = mk(); stream.finished(r, function(e) { log.push('finished:' + (e ? e.code : 'ok')); }); r.push('a'); r.push(null); },
+  finishedResume: function(log) { var r = mk(); stream.finished(r, function(e) { log.push('finished:' + (e ? e.code : 'ok')); }); r.push('a'); r.push(null); r.resume(); },
+  fromNoConsumer: function(log) { var r = stream.Readable.from(['a']); r.on('end', function() { log.push('end'); }); },
+  passThroughEnd: function(log) { var p = new stream.PassThrough(); p.on('end', function() { log.push('end'); }); p.end('x'); },
+  passThroughEndRead: function(log) { var p = new stream.PassThrough(); p.on('end', function() { log.push('end'); }); p.end('x'); p.read(); }
+};
+module.exports = async function () { var out = {}; for (var name in cases) { var log = []; cases[name](log); out[name] = await done(log); } return JSON.stringify(out); };
+"#;
+    assert_eq!(
+        one_chunk_result("builtin_readable_end_waits_for_consumer", program),
+        r#"{"noConsumer":"ended=false","noConsumerEmpty":"","onData":"data:a end","readableRead":"read:a readable end","manualRead":"r1=a end tick","pipe":"w:a w-end","resume":"resume end","duplexFrom":"data:a finished:ok","duplexFromNoConsumer":"","finishedNoConsumer":"","finishedResume":"finished:ok","fromNoConsumer":"","passThroughEnd":"","passThroughEndRead":"end"}"#
     );
 }
