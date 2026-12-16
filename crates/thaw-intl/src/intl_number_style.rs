@@ -87,7 +87,7 @@ fn intl_alternate_representative(representative: &str) -> Option<String> {
 fn intl_dimension_numeric_probe(locale_tag: &str, digits: &str, grouping: bool) -> Option<String> {
     use std::str::FromStr;
     let locale = icu_locale::Locale::from_str(locale_tag).ok()?;
-    let curated: icu_locale::Locale = resolve_curated_locale(&locale.id).parse().ok()?;
+    let curated: icu_locale::Locale = data_locale(&locale);
     let mut prefs = icu_decimal::DecimalFormatterPreferences::from(&curated);
     prefs.numbering_system = icu_decimal::DecimalFormatterPreferences::from(&locale).numbering_system;
     let options: icu_decimal::options::DecimalFormatterOptions = if grouping {
