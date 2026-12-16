@@ -6426,7 +6426,12 @@ fn is_live_value(it: &Interp, v: &Value) -> bool {
                         || o.props()
                             .borrow()
                             .iter()
-                            .any(|p| !p.enumerable || matches!(p.slot, Slot::Accessor { .. }))))
+                            // a symbol-keyed property (`[Symbol.iterator]`) has no plain-copy form: the object stays live
+                            .any(|p| {
+                                !p.enumerable
+                                    || matches!(p.slot, Slot::Accessor { .. })
+                                    || p.key.starts_with("@@sym:")
+                            })))
         }
         _ => false,
     }
