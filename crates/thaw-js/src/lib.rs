@@ -427,10 +427,15 @@ pub struct ObjData {
     /// An object a native addon holds a finalizable reference to (`napi_weak`): its drop queues the release.
     watched: Cell<bool>,
     /// Bit 0 `name`, bit 1 `length`: a closure's synthesized own key that was `delete`d (no real `Prop` to remove).
+    /// Bit 4 (`CROSSED_BIT`, on a Symbol only, which is never a closure): its native text was handed to compiled code
+    /// (`symbol_table::mark_crossed`), so that text may be kept forever and the symbol is never swept from the id
+    /// table. Kept in this byte so `ObjData` stays at its pinned size.
     fn_gone: Cell<u8>,
     /// a builtin method / namespace function (the table says it has no `prototype`): no [[Construct]]
     pub(crate) no_ctor: Cell<bool>,
 }
+
+const CROSSED_BIT: u8 = 0x10;
 
 impl ObjData {
     pub(crate) fn set_watched(&self) {
@@ -652,6 +657,14 @@ impl ObjData {
 
     pub(crate) fn synth_gone(&self, key: &str) -> bool {
         self.fn_gone.get() & if key == "name" { 1 } else { 2 } != 0
+    }
+
+    pub(crate) fn is_crossed(&self) -> bool {
+        self.fn_gone.get() & CROSSED_BIT != 0
+    }
+
+    pub(crate) fn set_crossed(&self) {
+        self.fn_gone.set(self.fn_gone.get() | CROSSED_BIT);
     }
 
     pub(crate) fn mark_synth_gone(&self, key: &str) {
@@ -2192,6 +2205,8 @@ pub struct Interp {
     pub(crate) symbol_registry: Option<Obj>,
     /// Ids of the symbols this realm made: its teardown forgets their native pins (napi_symbols::forget_objects).
     pub(crate) symbols_made: Vec<u64>,
+    /// `symbols_made.len()` at which the list is next compacted.
+    pub(crate) symbols_made_at: usize,
     /// The intrinsic global `eval`: a call through an identifier `eval` that resolves to it is direct.
     pub(crate) intrinsic_eval: Option<Obj>,
     /// Completion value of the direct eval running at the given call depth (see `note_completion`).
@@ -2362,6 +2377,7 @@ impl Interp {
             symbol_ctor: None,
             symbol_registry: None,
             symbols_made: Vec::new(),
+            symbols_made_at: 0,
             intrinsic_eval: None,
             eval_completion: None,
             annexb_ok: HashSet::new(),
@@ -10076,6 +10092,8 @@ mod fs_tests;
 mod leak_audit_tests;
 #[cfg(all(test, unix))]
 mod node_twin_rest_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod symbol_sweep_tests;
 #[cfg(test)]
 mod tests;
 
@@ -10104,7 +10122,7 @@ impl Interp {
         let mut cleared: std::collections::HashSet<usize> = Default::default();
         // the symbols this realm made stay alive (shared), but their native pins are forgotten as before
         for id in &self.symbols_made {
-            if let Some(s) = symbol_table::by_id(*id) {
+            if let Some(s) = symbol_table::peek_id(*id) {
                 cleared.insert(Rc::as_ptr(&s) as usize);
             }
         }
