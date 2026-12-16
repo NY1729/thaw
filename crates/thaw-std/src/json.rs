@@ -7646,6 +7646,16 @@ fn frame_bag_has(suffix: &[u8], key: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+/// The string value of `key` in the frame's `\u{5}` bag (a hidden `\0` key included), if any.
+fn frame_bag_text(suffix: &[u8], key: &[u8]) -> Option<String> {
+    let at = suffix.iter().position(|byte| *byte == 5)?;
+    let bag = JsonParser::new(&suffix[at + 1..]).parse()?;
+    match bag.as_object()?.get(key)? {
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
 /// A native Error nested in an inspected value prints with its props and frames, like `console.log` of it.
 fn native_error_node(error: *const c_char, stack: &mut Vec<usize>) -> crate::inspect::Node {
     use crate::inspect::Node;
@@ -7701,10 +7711,18 @@ fn tagged_error_node(
                 .unwrap_or(b"Error");
             String::from_utf8_lossy(chain).into_owned()
         });
+    // A Node-internal error (`\0node`) with an `ERR_` code prints as `Name [CODE]: message`.
+    let name = match (
+        frame_bag_text(frame.suffix, b"\0node"),
+        fields.get(b"code".as_slice()).and_then(Value::as_str),
+    ) {
+        (Some(_), Some(code)) if code.starts_with("ERR_") => format!("{name} [{code}]"),
+        _ => name,
+    };
     let message = text(&mut fields, b"message")
         .unwrap_or_else(|| String::from_utf8_lossy(frame.display).into_owned());
     let mut stack_like = false;
-    let base = match text(&mut fields, b"stack") {
+    let mut base = match text(&mut fields, b"stack") {
         Some(stack) if stack.contains("\n    at ") => stack,
         Some(stack) => format!("[{stack}]"),
         None => {
@@ -7729,6 +7747,15 @@ fn tagged_error_node(
             }
         }
     };
+    // An Error an emitter threw for an 'error' event nobody listened to names the emitter (`\0emit`, the class
+    // name, empty for a plain EventEmitter), like Node's enhanced stack.
+    if let Some(on) = frame_bag_text(frame.suffix, b"\0emit") {
+        base.push_str("\nEmitted 'error' event");
+        if !on.is_empty() {
+            base.push_str(&format!(" on {on} instance"));
+        }
+        base.push_str(" at:");
+    }
     // Node drops `name`/`message` from the key list when the stack already shows them.
     // A `cause` from the frame's cause marker (the constructor option) is non-enumerable.
     let marker_cause = (frame.suffix.contains(&2) && !frame_bag_has(frame.suffix, b"cause"))
@@ -7872,10 +7899,18 @@ fn legacy_props_text_to_tagged(raw: &[u8]) -> Option<*const c_char> {
     let (head, bag) = raw.split_at(bag);
     let split = head.get(1..)?.iter().position(|byte| *byte == 1)? + 1;
     let (name, message) = (&head[1..split], &head[split + 1..]);
-    if message.iter().any(|byte| matches!(byte, 2..=4)) {
-        return None;
-    }
+    // an optional `\u{3}code` segment sits between the message and the bag (`frame_error`'s wire)
+    let (message, code) = match message.iter().position(|byte| matches!(byte, 2..=4)) {
+        None => (message, None),
+        Some(at)
+            if message[at] == 3 && !message[at + 1..].iter().any(|byte| matches!(byte, 2..=4)) =>
+        {
+            (&message[..at], Some(&message[at..]))
+        }
+        Some(_) => return None,
+    };
     let mut wire = thaw_arena::error_wire::encode_tagged(name, message, None)?;
+    wire.extend_from_slice(code.unwrap_or_default());
     wire.extend_from_slice(bag);
     Some(thaw_arena::owned_string(wire) as *const c_char)
 }
