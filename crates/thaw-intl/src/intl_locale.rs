@@ -126,6 +126,21 @@ fn resolve_curated_locale(requested: &icu_locale::LanguageIdentifier) -> &'stati
     DEFAULT_CURATED_LOCALE
 }
 
+/// The locale to request data with: the nearest curated locale, narrowed to the requested region
+/// when it has the same language (`ar-EG` -> `ar-EG`, `en-AU` -> `en-AU`, `de-AT` -> `de-AT`).
+/// The baked provider falls back through the locale parents (`en-AU` -> `en-001` -> `en`), so a
+/// region without its own entries still resolves, now to the regional parent instead of the
+/// curated sibling (`en-AU` used to format as `en-US`). A different language keeps the curated
+/// locale, as before.
+fn data_locale(requested: &icu_locale::Locale) -> icu_locale::Locale {
+    let mut locale: icu_locale::Locale =
+        resolve_curated_locale(&requested.id).parse().expect("resolve_curated_locale returns a valid tag");
+    if locale.id.language == requested.id.language && requested.id.region.is_some() {
+        locale.id.region = requested.id.region;
+    }
+    locale
+}
+
 fn json_string_or_null(value: Option<&str>) -> String {
     value
         .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()))

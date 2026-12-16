@@ -403,7 +403,7 @@ fn intl_datetime_resolved_options_json(locale_tag: &str) -> String {
 
     let resolve = || -> Option<serde_json::Value> {
         let locale = icu_locale::Locale::from_str(locale_tag).ok()?;
-        let curated: icu_locale::Locale = resolve_curated_locale(&locale.id).parse().ok()?;
+        let curated = data_locale(&locale);
         let mut prefs = icu_datetime::DateTimeFormatterPreferences::from(&curated);
         let requested = icu_datetime::DateTimeFormatterPreferences::from(&locale);
         prefs.calendar_algorithm = requested.calendar_algorithm;
@@ -547,7 +547,7 @@ fn intl_datetime_skeleton_parts_json(
 
     let locale = icu_locale::Locale::from_str(locale_tag).ok()?;
     let curated_tag = resolve_curated_locale(&locale.id);
-    let curated_locale: icu_locale::Locale = curated_tag.parse().ok()?;
+    let curated_locale = data_locale(&locale);
     let mut prefs = icu_datetime::DateTimeFormatterPreferences::from(&curated_locale);
     let requested_prefs = icu_datetime::DateTimeFormatterPreferences::from(&locale);
     prefs.calendar_algorithm = requested_prefs.calendar_algorithm;
@@ -870,9 +870,7 @@ fn intl_datetime_format_parts_json(locale_tag: &str, options_json: &str, zoned_p
     let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
         return "[]".to_string();
     };
-    let curated_tag = resolve_curated_locale(&locale.id);
-    let curated_locale: icu_locale::Locale =
-        curated_tag.parse().expect("resolve_curated_locale returns a valid tag");
+    let curated_locale = data_locale(&locale);
     // `curated_locale` only carries language/script/region (`thaw-icu-
     // data` only vendors data keyed by those) -- its own `-u-ca-`/
     // `-u-nu-` extensions, if any, come back from `resolve_curated_
