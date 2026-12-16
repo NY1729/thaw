@@ -2750,12 +2750,10 @@ pub(crate) fn graph_token(
         // A well-known symbol crosses as its private `"\u{1f}@@name"` string: re-key it here so a
         // dynamic `defineProperty`/`fromEntries` key is the real symbol (the retired-engine graph decoder did).
         // A unique or registered symbol crosses as its `\u{3}[R]<id>[:description]` text, decoded the same way.
-        ("v", Native::Str(s)) if is_symbol_wire_text(s) => {
-            match dynamic_property_key(it, s) {
-                Ok(key) => Ok(it.key_value(&key)),
-                Err(_) => Ok(to_value(it, payload)),
-            }
-        }
+        ("v", Native::Str(s)) if is_symbol_wire_text(s) => match dynamic_property_key(it, s) {
+            Ok(key) => Ok(it.key_value(&key)),
+            Err(_) => Ok(to_value(it, payload)),
+        },
         ("v", v) => Ok(to_value(it, v)),
         ("u", _) => Ok(Value::Undefined),
         ("nf", Native::Str(s)) => Ok(Value::Number(match s.as_str() {
