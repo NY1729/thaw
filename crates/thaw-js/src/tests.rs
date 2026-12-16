@@ -2278,7 +2278,10 @@ fn a_registered_callback_slot_is_never_shared_across_threads() {
     let here = register();
     assert_eq!(register(), here, "the same thread dedupes");
     let there = std::thread::spawn(register).join().unwrap();
-    assert_ne!(there, here, "another thread must not reuse this thread's slot");
+    assert_ne!(
+        there, here,
+        "another thread must not reuse this thread's slot"
+    );
 }
 
 #[test]
