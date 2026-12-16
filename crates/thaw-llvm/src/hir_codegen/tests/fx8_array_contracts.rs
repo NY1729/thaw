@@ -35,7 +35,7 @@ fn fx8_contract_array_to_locale_string_formats_elements() {
             "fx8_contract_array_to_locale_string_formats_elements"
         ),
         "1.234,5,6
-1/1/1970, 12:00:00 AM
+1/1/1970, 12:00:00 AM
 1,235,6
 "
     );

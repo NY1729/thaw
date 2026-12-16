@@ -1072,7 +1072,7 @@ show('en-US', {hour:'2-digit',minute:'2-digit',hourCycle:'h23',timeZone:'UTC'}, 
         Step::Call(
             "all",
             r#"[]"#,
-            r#"["2024年7月4日","2024/07/04","木曜日","4. Juli 2024","16:30","jeudi 4 juillet 2024","٤ يوليو ٢٠٢٤","4 PM","16","24:00","24:00","00:00"]"#,
+            r#"["2024年7月4日","2024/07/04","木曜日","4. Juli 2024","16:30","jeudi 4 juillet 2024","٤ يوليو ٢٠٢٤","4 PM","16","24:00","24:00","00:00"]"#,
         ),
     ]);
 }
@@ -1142,7 +1142,7 @@ return error.constructor.name;
         Step::Call(
             "all",
             r#"[]"#,
-            r#"["Thursday, July 4, 2024","July 4, 2024","Jul 4, 2024","7/4/24","4:30:45 PM Coordinated Universal Time","4:30:45 PM UTC","4:30:45 PM","4:30 PM","Thursday, July 4, 2024 at 4:30 PM"]"#,
+            r#"["Thursday, July 4, 2024","July 4, 2024","Jul 4, 2024","7/4/24","4:30:45 PM Coordinated Universal Time","4:30:45 PM UTC","4:30:45 PM","4:30 PM","Thursday, July 4, 2024 at 4:30 PM"]"#,
         ),
         Step::Call("styleOption", r#"[]"#, r#""short""#),
         Step::Call("rejectsMixed", r#"[]"#, r#""TypeError""#),
@@ -1179,7 +1179,7 @@ return new Intl.DateTimeFormat('en-US', { fractionalSecondDigits: 2 }).resolvedO
         Step::Call(
             "all",
             r#"[]"#,
-            r#"["6","67","678","1:05:45.678 PM","1:05:45.67 PM","13:05:45,678"]"#,
+            r#"["6","67","678","1:05:45.678 PM","1:05:45.67 PM","13:05:45,678"]"#,
         ),
         Step::Call("rejectsInvalid", r#"[]"#, r#""RangeError""#),
         Step::Call("option", r#"[]"#, r#"2"#),
@@ -1208,7 +1208,7 @@ return bad;
         Step::Call(
             "show",
             r#"[{"hourCycle":"h23","hour12":true}]"#,
-            r#"["h12",true,"1:05 PM"]"#,
+            r#"["h12",true,"1:05 PM"]"#,
         ),
         Step::Call(
             "show",
@@ -1218,7 +1218,7 @@ return bad;
         Step::Call(
             "show",
             r#"[{"hourCycle":"h11"}]"#,
-            r#"["h11",true,"1:05 PM"]"#,
+            r#"["h11",true,"1:05 PM"]"#,
         ),
         Step::Call("show", r#"[{"hour12":false}]"#, r#"["h23",false,"13:05"]"#),
         Step::Call(
