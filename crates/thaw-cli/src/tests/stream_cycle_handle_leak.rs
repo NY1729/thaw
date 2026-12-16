@@ -151,7 +151,6 @@ fn transform_cycles_driven_from_the_end_callback_do_not_leak_handles() {
 // Every evaluation of a capturing local JS-base class owns a JS class (its class value); a loop that builds one per
 // cycle and drops it must stay flat: the evaluation's class, its instance and the memo table entry all collect.
 #[test]
-#[ignore = "leak: the stream instance of each evaluation keeps 4 realm handles (the same family as the Echo/thunk leak), so the evaluation's class stays reachable; 8000 cycles end at about 32000 handles and 250 MB"]
 fn local_js_base_class_per_evaluation_does_not_leak() {
     assert_cycles_are_flat(
         "  const A: any = make('x' + i);\n  const t = new A();\n  t.on('data', () => {});\n  if (t instanceof A) done++;\n  setImmediate(() => round(i + 1));",
