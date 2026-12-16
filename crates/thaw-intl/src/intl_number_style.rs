@@ -139,7 +139,12 @@ fn intl_percent_sign(text: String) -> String {
         text.replace('%', "\u{66a}")
     } else if text.chars().any(|c| ('\u{660}'..='\u{669}').contains(&c)) {
         // the data may already carry the bare sign: CLDR's Arabic-Indic percent sign is followed by the letter mark
-        text.replace('%', "\u{66a}").replace("\u{66a}\u{61c}", "\u{66a}").replace('\u{66a}', "\u{66a}\u{61c}")
+        let text = text.replace('%', "\u{66a}").replace("\u{66a}\u{61c}", "\u{66a}").replace('\u{66a}', "\u{66a}\u{61c}");
+        // CLDR's Arabic minus is preceded by the Arabic letter mark; the percent pattern's sign came out with LRM
+        match text.strip_prefix("\u{200e}-") {
+            Some(rest) => format!("\u{61c}-{rest}"),
+            None => text,
+        }
     } else {
         text
     }
