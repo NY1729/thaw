@@ -427,13 +427,15 @@ pub struct ObjData {
     /// An object a native addon holds a finalizable reference to (`napi_weak`): its drop queues the release.
     watched: Cell<bool>,
     /// Bit 0 `name`, bit 1 `length`: a closure's synthesized own key that was `delete`d (no real `Prop` to remove).
+    /// Bit 4 (`CROSSED_BIT`, on a Symbol only, which is never a closure): its native text was handed to compiled code
+    /// (`symbol_table::mark_crossed`), so that text may be kept forever and the symbol is never swept from the id
+    /// table. Kept in this byte so `ObjData` stays at its pinned size.
     fn_gone: Cell<u8>,
     /// a builtin method / namespace function (the table says it has no `prototype`): no [[Construct]]
     pub(crate) no_ctor: Cell<bool>,
-    /// A unique Symbol whose native text was handed to compiled code (`symbol_table::mark_crossed`): that text may be
-    /// kept forever, so the symbol is never swept from the id table.
-    pub(crate) crossed: Cell<bool>,
 }
+
+const CROSSED_BIT: u8 = 0x10;
 
 impl ObjData {
     pub(crate) fn set_watched(&self) {
@@ -655,6 +657,14 @@ impl ObjData {
 
     pub(crate) fn synth_gone(&self, key: &str) -> bool {
         self.fn_gone.get() & if key == "name" { 1 } else { 2 } != 0
+    }
+
+    pub(crate) fn is_crossed(&self) -> bool {
+        self.fn_gone.get() & CROSSED_BIT != 0
+    }
+
+    pub(crate) fn set_crossed(&self) {
+        self.fn_gone.set(self.fn_gone.get() | CROSSED_BIT);
     }
 
     pub(crate) fn mark_synth_gone(&self, key: &str) {
@@ -1924,7 +1934,6 @@ fn new_obj(proto: Option<Obj>, kind: Kind) -> Obj {
         watched: Cell::new(false),
         fn_gone: Cell::new(0),
         no_ctor: Cell::new(false),
-        crossed: Cell::new(false),
     });
     gc_registry::register_obj(&obj);
     account(&obj);

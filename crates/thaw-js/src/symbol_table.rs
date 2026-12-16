@@ -101,7 +101,7 @@ fn verify() -> bool {
 
 /// Marks `sym` as crossed: its native text was handed to compiled code, so it is never swept.
 pub(crate) fn mark_crossed(sym: &Obj) {
-    sym.crossed.set(true);
+    sym.set_crossed();
 }
 
 /// The ids of the symbols some live object has a property keyed by (`@@sym:<id>`), or `None` when an object's
@@ -128,7 +128,7 @@ pub(crate) fn sweep() -> usize {
             let mut m = m.borrow_mut();
             let before = m.len();
             m.retain(|id, sym| {
-                let keep = Rc::strong_count(sym) > 1 || sym.crossed.get() || keyed.contains(id);
+                let keep = Rc::strong_count(sym) > 1 || sym.is_crossed() || keyed.contains(id);
                 if !keep && verify() {
                     LIMBO.with(|l| l.borrow_mut().insert(*id, sym.clone()));
                 }
