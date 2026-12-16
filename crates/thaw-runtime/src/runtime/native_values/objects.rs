@@ -454,7 +454,7 @@ pub unsafe extern "C" fn thaw_object_delete_field(object: *const u8, key: *const
     if thaw_object_state(object, 1) {
         return false;
     }
-    thaw_arena::register_metadata_reset_hook(prune_object_states);
+    register_identity_hook();
     mark_meta_used();
     ANY_FIELD_DELETED.set(true);
     thaw_arena::bump_object_epoch();
@@ -749,7 +749,7 @@ pub unsafe extern "C" fn thaw_object_set_property_flags(
         thaw_object_field_restore(object, property_ptr);
         return true;
     }
-    thaw_arena::register_metadata_reset_hook(prune_object_states);
+    register_identity_hook();
     mark_meta_used();
     thaw_arena::bump_object_epoch();
     OBJECT_PROPERTY_FLAGS.with(|stored| {
@@ -794,7 +794,7 @@ pub unsafe extern "C" fn thaw_object_set_class_identity(
         return false;
     }
     let registered = with_identity(marker, |parts, class| {
-        thaw_arena::register_metadata_reset_hook(prune_object_states);
+        register_identity_hook();
         OBJECT_CLASS_IDENTITIES
             .with(|stored| stored.borrow_mut().set_identity(object as usize, class, parts));
     });
@@ -811,11 +811,42 @@ thread_local! {
     static STATIC_MARKERS: RefCell<[Option<(usize, IdentityParts, u32)>; 32]> = const { RefCell::new([const { None }; 32]) };
 }
 
+/// Frees the thread's identity table when the thread exits.
+struct IdentityTeardown;
+
+thread_local! {
+    static IDENTITY_TEARDOWN: IdentityTeardown = const { IdentityTeardown };
+}
+
+#[cfg(test)]
+static IDENTITY_TEARDOWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for IdentityTeardown {
+    fn drop(&mut self) {
+        let _ = OBJECT_CLASS_IDENTITIES.try_with(|stored| {
+            if let Ok(mut table) = stored.try_borrow_mut() {
+                // SAFETY: the slot is replaced by an empty table right away, so it is never dropped twice.
+                drop(unsafe { std::mem::ManuallyDrop::take(&mut *table) });
+                *table = std::mem::ManuallyDrop::new(IdentityTable::new());
+            }
+        });
+        #[cfg(test)]
+        IDENTITY_TEARDOWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The table is about to be populated on this thread: arrange its reset hook and its thread-exit teardown.
+fn register_identity_hook() {
+    // the table is a `ManuallyDrop` (see `OBJECT_CLASS_IDENTITIES`): free it at thread exit
+    IDENTITY_TEARDOWN.with(|_| {});
+    thaw_arena::register_metadata_reset_hook(prune_object_states);
+}
+
 /// Registers the identity table's reset hook once per thread (a plain flag load afterwards).
 #[inline]
 fn register_prune_hook() {
     if !PRUNE_HOOK_REGISTERED.with(Cell::get) {
-        thaw_arena::register_metadata_reset_hook(prune_object_states);
+        register_identity_hook();
         PRUNE_HOOK_REGISTERED.with(|registered| registered.set(true));
     }
 }
@@ -928,7 +959,7 @@ unsafe fn with_identity<R>(pointer: *const c_char, f: impl FnOnce(&IdentityParts
 /// Both pointers are opaque identities; `target` names a compiler-owned object.
 pub unsafe extern "C" fn thaw_object_copy_class_identity(source: *const u8, target: *const u8) -> bool {
     if source.is_null() || target.is_null() { return false; }
-    thaw_arena::register_metadata_reset_hook(prune_object_states);
+    register_identity_hook();
     OBJECT_CLASS_IDENTITIES.with(|stored| {
         let mut stored = stored.borrow_mut();
         if stored.copy_compact(source as usize, target as usize) {
@@ -1043,7 +1074,7 @@ pub unsafe extern "C" fn thaw_object_hide_marker(
     if !marker.starts_with("__thaw_class_identity_\u{1e}") {
         return false;
     }
-    thaw_arena::register_metadata_reset_hook(prune_object_states);
+    register_identity_hook();
     OBJECT_CLASS_IDENTITIES.with(|stored| {
         let mut stored = stored.borrow_mut();
         if stored.get(&(object as usize)).is_some_and(|known| known.hidden_markers.contains(marker) && known.own_key_order.is_none()) {
@@ -1098,7 +1129,7 @@ pub extern "C" fn thaw_object_order_begin(object: *const u8) -> bool {
     if object.is_null() {
         return false;
     }
-    thaw_arena::register_metadata_reset_hook(prune_object_states);
+    register_identity_hook();
     OBJECT_CLASS_IDENTITIES.with(|stored| {
         stored.borrow_mut().entry_mut(object as usize).own_key_order = Some(Box::default());
     });
@@ -1190,7 +1221,7 @@ pub extern "C" fn thaw_object_set_state(object: *const u8, operation: u8) -> boo
         3 => NON_EXTENSIBLE | SEALED | FROZEN,
         _ => return false,
     };
-    thaw_arena::register_metadata_reset_hook(prune_object_states);
+    register_identity_hook();
     mark_meta_used();
     thaw_arena::bump_object_epoch();
     OBJECT_STATES.with(|states| {
@@ -1219,7 +1250,7 @@ pub extern "C" fn thaw_object_copy_state(source: *const u8, target: *const u8) -
     else {
         return false;
     };
-    thaw_arena::register_metadata_reset_hook(prune_object_states);
+    register_identity_hook();
     mark_meta_used();
     thaw_arena::bump_object_epoch();
     OBJECT_STATES.with(|states| {
@@ -1268,7 +1299,7 @@ pub unsafe extern "C" fn thaw_object_set_accessor(
     let Ok(property) = thaw_arena::NativeStr::from_ptr(property).to_str() else {
         return false;
     };
-    thaw_arena::register_metadata_reset_hook(prune_object_states);
+    register_identity_hook();
     mark_meta_used();
     OBJECT_ACCESSORS.with(|accessors| {
         let mut accessors = accessors.borrow_mut();
@@ -1459,7 +1490,7 @@ pub unsafe extern "C" fn thaw_object_register_field_offsets(
             return object_layout_contains(physical, descriptor)
                 && fields.keys().all(|name| offsets.contains_key(name));
         }
-        thaw_arena::register_metadata_reset_hook(prune_object_states);
+        register_identity_hook();
         all.insert(owner as usize, (descriptor.to_owned(), fields));
         true
     })
@@ -1531,7 +1562,7 @@ pub unsafe extern "C" fn thaw_object_register_projector(
             if object_layout_contains(existing, layout) { return true; }
             if !object_layout_contains(layout, existing) { return false; }
         }
-        thaw_arena::register_metadata_reset_hook(prune_object_states);
+        register_identity_hook();
         let old = projectors.insert(owner as usize, (layout.to_owned(), closure as usize))
             .map(|(_, pointer)| pointer).unwrap_or_default();
         thaw_arena::replace_reference(owner as usize, old, closure as usize);
@@ -1563,7 +1594,7 @@ pub unsafe extern "C" fn thaw_object_register_describer(owner: *mut u8, closure:
         return false;
     }
     OBJECT_DESCRIBERS.with(|describers| {
-        thaw_arena::register_metadata_reset_hook(prune_object_states);
+        register_identity_hook();
         let old = describers.borrow_mut().insert(owner as usize, closure as usize).unwrap_or_default();
         thaw_arena::replace_reference(owner as usize, old, closure as usize);
         true
@@ -2696,6 +2727,21 @@ mod foreign_memory_reset_tests {
 
     /// A live object that is not arena memory keeps its class identity and object state across a tracing reset even
     /// when its address lies between two real bump chunks (the addresses are only table keys here, never read).
+    /// A thread that registers class identities gives its table back when it exits (the table lives in a
+    /// `ManuallyDrop`, so the thread-exit guard must run).
+    #[test]
+    fn a_thread_that_registered_identities_frees_its_table_on_exit() {
+        let before = IDENTITY_TEARDOWNS.load(std::sync::atomic::Ordering::SeqCst);
+        std::thread::spawn(|| unsafe {
+            let object = thaw_arena::thaw_arena_alloc(16, 8);
+            assert!(thaw_object_set_class_identity_static(object, c"__thaw_class_identity_\u{1e}Teardown".as_ptr()));
+            assert!(thaw_object_has_class_identity_static(object, c"Teardown".as_ptr()));
+        })
+        .join()
+        .unwrap();
+        assert!(IDENTITY_TEARDOWNS.load(std::sync::atomic::Ordering::SeqCst) > before);
+    }
+
     #[test]
     fn identity_and_state_of_a_foreign_address_between_chunks_survive_a_reset() {
         std::thread::spawn(|| {
