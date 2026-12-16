@@ -522,6 +522,9 @@ fn poll_fd_waits(timeout: Option<Duration>) -> usize {
         if registered {
             (watcher.callback)(watcher.context, events);
             watcher_count += 1;
+            if CALLBACK_FAILED.with(Cell::get) {
+                break;
+            }
         }
     }
     count + watcher_count
@@ -1170,6 +1173,11 @@ pub extern "C" fn thaw_runtime_run_until_idle() -> usize {
             break;
         }
         count += 1;
+        // A native-called callback threw: stop here so the terminal checkpoint reports it (or hands it to an
+        // `uncaughtException` listener) before any later callback can run with the error still pending.
+        if CALLBACK_FAILED.with(Cell::get) {
+            break;
+        }
     }
     count
 }
