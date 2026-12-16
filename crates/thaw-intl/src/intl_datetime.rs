@@ -88,9 +88,10 @@ fn intl_time_zone_name(
     time_zone: &str,
     timestamp_ms: f64,
     offset_minutes: i32,
-    generic: bool,
+    style: &str,
 ) -> Option<String> {
     use icu_datetime::{DateTimeFormatterPreferences, NoCalendarFormatter, fieldsets::zone};
+    let generic = style == "longGeneric";
     use icu_time::zone::{IanaParser, UtcOffset, ZoneNameTimestamp};
     use std::str::FromStr;
 
@@ -111,6 +112,17 @@ fn intl_time_zone_name(
         .with_zone_name_timestamp(ZoneNameTimestamp::from_epoch_seconds(
             (timestamp_ms / 1000.0).floor() as i64,
         ));
+    let short_name = |generic: bool| -> Option<String> {
+        let text = if generic {
+            NoCalendarFormatter::try_new_unstable(provider, prefs.clone(), zone::GenericShort).ok()?.format(&info).to_string()
+        } else {
+            NoCalendarFormatter::try_new_unstable(provider, prefs.clone(), zone::SpecificShort).ok()?.format(&info).to_string()
+        };
+        Some(text)
+    };
+    if style == "short" || style == "shortGeneric" {
+        return short_name(style == "shortGeneric");
+    }
     if generic {
         // Real `Intl`'s `longGeneric` for a zone that *never* observes
         // DST is identical to its `long` (standard) name (confirmed
