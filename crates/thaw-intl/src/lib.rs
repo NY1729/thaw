@@ -29,6 +29,7 @@ include!("intl_list.rs");
 include!("intl_plurals.rs");
 include!("intl_relative_time.rs");
 include!("intl_segmenter.rs");
+include!("intl_display_names.rs");
 
 unsafe fn bytes<'a>(value: *const c_char) -> &'a [u8] {
     if value.is_null() {
@@ -874,6 +875,7 @@ pub const JS_NATIVES: &[&str] = &[
     "list_format",
     "datetime_format_parts",
     "datetime_skeleton_parts",
+    "display_name",
 ];
 
 pub fn js_native(name: &str, a: &[String]) -> Option<String> {
@@ -935,6 +937,7 @@ pub fn js_native(name: &str, a: &[String]) -> Option<String> {
         "list_format" => intl_list_format(s(0), s(1), s(2), s(3)),
         "datetime_format_parts" => intl_datetime_format_parts_json(s(0), s(1), s(2)),
         "datetime_skeleton_parts" => intl_datetime_skeleton_parts_native(s(0), s(1), s(2)),
+        "display_name" => intl_display_name(s(0), s(1), s(2), s(3), s(4)),
         _ => return None,
     })
 }
