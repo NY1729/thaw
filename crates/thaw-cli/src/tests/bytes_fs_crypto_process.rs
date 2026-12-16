@@ -1842,6 +1842,14 @@ fn native_worker_program_output(name: &str, files: &[(&str, &str)]) -> String {
     let output = dir.join("app");
     build(&dir.join(files[0].0), &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
     let result = run_app(Command::new(&output).current_dir(&dir));
+    // Printed only when the calling test fails (libtest captures it): an assertion on `stdout` alone hides how the app ended.
+    // (`ExitStatus` prints the exit code, or the terminating signal on unix.)
+    eprintln!(
+        "app {name}: {}\nstdout:\n{}\nstderr:\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let _ = std::fs::remove_dir_all(dir);
     String::from_utf8_lossy(&result.stdout).into_owned()
