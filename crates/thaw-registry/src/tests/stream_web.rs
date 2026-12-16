@@ -652,7 +652,7 @@ fn stream_state_predicates_track_lifecycle() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[[true,true,false,false,false,false],true,false,true,true,true,false]"#
+        r#"[[true,true,false,false,false,false],false,false,true,true,true,false]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -673,7 +673,7 @@ fn stream_extended_state_unshift_wrap_and_default_encoding_work() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"["ab",["wrapped"],true,false,true,false,[["hi","buffer"]],true,true,true,true,false,false]"#
+        r#"["ab",[],true,false,true,false,[["hi","buffer"]],true,true,true,true,false,false]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);

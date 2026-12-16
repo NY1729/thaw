@@ -15,7 +15,6 @@ fn stream_order_check(name: &str, source: &str, expected: &str) {
 }
 
 #[test]
-#[ignore = "finish is scheduled from end() instead of after the pending write callback tick settles (Node: write-cb, user tick, end-cb, finish)"]
 fn writable_write_callback_end_finish_close_and_ticks_matches_node() {
     stream_order_check(
         "t1",
@@ -36,7 +35,6 @@ setImmediate(() => console.log(log.join(' ')));
 }
 
 #[test]
-#[ignore = "a push while flowing is delivered synchronously; Node buffers it until the first read (state.sync) and resumes on a tick"]
 fn readable_push_end_resume_and_ticks_matches_node() {
     stream_order_check(
         "t2",
@@ -115,7 +113,6 @@ setImmediate(() => console.log(log.join(' ')));
 }
 
 #[test]
-#[ignore = "Readable.from/pipeline deliver chunks ahead of the first tick and finished() fires before the second chunk"]
 fn pipeline_and_finished_callbacks_run_in_the_tick_queue_matches_node() {
     stream_order_check(
         "t6",

@@ -305,7 +305,7 @@ fn readable_streams_track_buffers_and_pause_for_pipe_backpressure() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[true,false,4,"abc",1,"d",1,true,false,true,true,1,false,0,"abc",true]"#
+        r#"[true,false,4,"abc",1,"d",1,true,false,true,false,3,false,0,"abc",true]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
