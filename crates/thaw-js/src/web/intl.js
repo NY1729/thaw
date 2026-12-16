@@ -61,7 +61,7 @@
       const tag = INTL_LOCALE_TAGS.has(candidate) ? INTL_LOCALE_TAGS.get(candidate) : `${candidate}`;
       if (typeof __thaw_intl_locale_parse === 'function') {
         const parsed = JSON.parse(__thaw_intl_locale_parse(tag));
-        if (!parsed.valid) throw new RangeError(`Invalid language tag: ${tag}`);
+        if (!parsed.valid) throw new RangeError('Incorrect locale information provided');
         if (!seen.has(parsed.tag)) {
           seen.add(parsed.tag);
           canonical.push(parsed);
@@ -284,10 +284,10 @@
 
   // Real ECMA-402 constructors throw a `RangeError` for an option value
   // outside its enum (rather than silently substituting the default).
-  function intlEnumOption(value, allowed, fallback, name) {
+  function intlEnumOption(value, allowed, fallback, name, owner) {
     if (value === undefined) return fallback;
     const text = String(value);
-    if (!allowed.includes(text)) throw new RangeError(`Invalid ${name}: ${text}`);
+    if (!allowed.includes(text)) throw new RangeError(`Value ${text} out of range for ${owner} options property ${name}`);
     return text;
   }
 
@@ -1235,13 +1235,13 @@
       if (!['standard', 'accounting'].includes(this._currencySign)) {
         throw new RangeError(`Invalid currencySign: ${this._currencySign}`);
       }
-      this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode');
+      this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode', 'Intl.NumberFormat');
       this._numberingSystem = opts.numberingSystem;
       const requestedNotation = opts.notation === undefined ? 'standard' : String(opts.notation);
       if (!['standard', 'scientific', 'engineering', 'compact'].includes(requestedNotation)) {
         throw new RangeError(`Invalid notation: ${requestedNotation}`);
       }
-      this._compactDisplay = intlEnumOption(opts.compactDisplay, ['short', 'long'], 'short', 'compactDisplay');
+      this._compactDisplay = intlEnumOption(opts.compactDisplay, ['short', 'long'], 'short', 'compactDisplay', 'Intl.NumberFormat');
       // `scientific`/`engineering`/`compact` are implemented for the plain
       // decimal style only (the overwhelmingly common case); anything else
       // keeps standard formatting and reports `standard`, so
@@ -2100,13 +2100,14 @@
       const opts = options || {};
       this._useRealLocaleData = typeof __thaw_intl_list_format === 'function';
       this.locale = this._useRealLocaleData ? intlRequestedLocale(locale) : 'en-US';
-      this._type = intlEnumOption(opts.type, ['conjunction', 'disjunction', 'unit'], 'conjunction', 'type');
-      this._style = intlEnumOption(opts.style, ['long', 'short', 'narrow'], 'long', 'style');
+      this._type = intlEnumOption(opts.type, ['conjunction', 'disjunction', 'unit'], 'conjunction', 'type', 'Intl.ListFormat');
+      this._style = intlEnumOption(opts.style, ['long', 'short', 'narrow'], 'long', 'style', 'Intl.ListFormat');
     }
 
     format(list) {
       const items = Array.from(list);
-      if (items.some(item => typeof item !== 'string')) throw new TypeError('ListFormat items must be strings');
+      const bad = items.find(item => typeof item !== 'string');
+      if (bad !== undefined || items.some(item => typeof item !== 'string')) throw new TypeError(`Iterable yielded ${String(bad)} which is not a string`);
       if (this._useRealLocaleData) {
         const kind = this._type === 'disjunction' ? 'or' : this._type === 'unit' ? 'unit' : 'and';
         return __thaw_intl_list_format(this.locale, kind, this._style, JSON.stringify(items));
@@ -2121,7 +2122,8 @@
     // ECMA-402 `formatToParts`: format unique placeholders, then split the result around them.
     formatToParts(list) {
       const items = Array.from(list);
-      if (items.some(item => typeof item !== 'string')) throw new TypeError('ListFormat items must be strings');
+      const bad = items.find(item => typeof item !== 'string');
+      if (bad !== undefined || items.some(item => typeof item !== 'string')) throw new TypeError(`Iterable yielded ${String(bad)} which is not a string`);
       const marks = items.map((_, i) => `\uFDD0${i}\uFDD1`);
       const text = this.format(marks);
       const parts = [];
@@ -2161,11 +2163,27 @@
           throw new TypeError("First argument to Intl.Locale constructor can't be empty or missing");
         }
         const base = INTL_LOCALE_TAGS.has(tag) ? INTL_LOCALE_TAGS.get(tag) : String(tag);
-        const opts = options || {};
+        const opts = options === undefined ? {} : Object(options);
         const original = JSON.parse(__thaw_intl_locale_parse(base));
-        if (!original.valid) throw new RangeError(`Invalid language tag: ${tag}`);
+        if (!original.valid) throw new RangeError('Incorrect locale information provided');
         let effectiveTag = original.tag;
-        const overrides = [['ca', opts.calendar], ['nu', opts.numberingSystem], ['co', opts.collation]]
+        const subtags0 = effectiveTag.split('-');
+        const identity = ['language', 'script', 'region'].map(key => {
+          const value = opts[key];
+          return value === undefined ? original[key] : String(value);
+        });
+        if (identity.some((value, index) => value !== [original.language, original.script, original.region][index])) {
+          const baseLength = 1 + (original.script ? 1 : 0) + (original.region ? 1 : 0);
+          effectiveTag = [...identity.filter(Boolean), ...subtags0.slice(baseLength)].join('-');
+          if (identity[0] === null || !/^[A-Za-z]{2,3}$|^[A-Za-z]{5,8}$/.test(identity[0])) {
+            throw new RangeError('Incorrect locale information provided');
+          }
+        }
+        const keyword = (name, value) => value === undefined ? undefined
+          : name === 'kn' ? (value ? '' : 'false') : String(value);
+        const overrides = [['ca', opts.calendar], ['nu', opts.numberingSystem], ['co', opts.collation],
+          ['hc', opts.hourCycle], ['kf', opts.caseFirst], ['kn', opts.numeric === undefined ? undefined : !!opts.numeric]]
+          .map(([key, value]) => [key, keyword(key, value)])
           .filter(([, value]) => value !== undefined);
         if (overrides.length) {
           const subtags = effectiveTag.split('-');
@@ -2192,7 +2210,7 @@
           effectiveTag = subtags.join('-');
         }
         const parsed = JSON.parse(__thaw_intl_locale_parse(effectiveTag));
-        if (!parsed.valid) throw new RangeError(`Invalid language tag: ${tag}`);
+        if (!parsed.valid) throw new RangeError('Incorrect locale information provided');
         this._tag = parsed.tag;
         INTL_LOCALE_TAGS.set(this, parsed.tag);
         this._baseName = parsed.baseName;
@@ -2202,6 +2220,9 @@
         this._calendar = parsed.calendar;
         this._numberingSystem = parsed.numberingSystem;
         this._collation = parsed.collation;
+        this._hourCycle = parsed.hourCycle;
+        this._caseFirst = parsed.caseFirst;
+        this._numeric = parsed.numeric;
       }
 
       get language() {
@@ -2226,6 +2247,18 @@
 
       get collation() {
         return this._collation === null ? undefined : this._collation;
+      }
+
+      get hourCycle() {
+        return this._hourCycle === null ? undefined : this._hourCycle;
+      }
+
+      get caseFirst() {
+        return this._caseFirst === null ? undefined : this._caseFirst;
+      }
+
+      get numeric() {
+        return this._numeric === '' || this._numeric === 'true';
       }
 
       get baseName() {
@@ -2264,14 +2297,14 @@
     constructor(locale, options) {
       const opts = options || {};
       this.locale = intlRequestedLocale(locale);
-      this._type = intlEnumOption(opts.type, ['cardinal', 'ordinal'], 'cardinal', 'type');
+      this._type = intlEnumOption(opts.type, ['cardinal', 'ordinal'], 'cardinal', 'type', 'Intl.PluralRules');
       this._significant = opts.minimumSignificantDigits !== undefined || opts.maximumSignificantDigits !== undefined;
       this._minimumIntegerDigits = intlIntegerOption(opts.minimumIntegerDigits, 1, 1, 21);
       this._minimumFractionDigits = intlIntegerOption(opts.minimumFractionDigits, 0, 0, 100);
       this._maximumFractionDigits = intlIntegerOption(opts.maximumFractionDigits, Math.max(this._minimumFractionDigits, 3), this._minimumFractionDigits, 100);
       this._minimumSignificantDigits = intlIntegerOption(opts.minimumSignificantDigits, 1, 1, 21);
       this._maximumSignificantDigits = intlIntegerOption(opts.maximumSignificantDigits, Math.max(this._minimumSignificantDigits, 21), this._minimumSignificantDigits, 21);
-      this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode');
+      this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode', 'Intl.PluralRules');
     }
 
     _operandString(value) {
@@ -2347,11 +2380,11 @@
     constructor(locale, options) {
       const opts = options || {};
       this.locale = intlRequestedLocale(locale).replace(/-u-co-search$/, '');
-      this._sensitivity = intlEnumOption(opts.sensitivity, ['base', 'accent', 'case', 'variant'], 'variant', 'sensitivity');
-      this._usage = intlEnumOption(opts.usage, ['sort', 'search'], 'sort', 'usage');
+      this._sensitivity = intlEnumOption(opts.sensitivity, ['base', 'accent', 'case', 'variant'], 'variant', 'sensitivity', 'Intl.Collator');
+      this._usage = intlEnumOption(opts.usage, ['sort', 'search'], 'sort', 'usage', 'Intl.Collator');
       this._ignorePunctuation = Boolean(opts.ignorePunctuation);
       this._numeric = Boolean(opts.numeric);
-      this._caseFirst = intlEnumOption(opts.caseFirst, ['upper', 'lower', 'false'], 'false', 'caseFirst');
+      this._caseFirst = intlEnumOption(opts.caseFirst, ['upper', 'lower', 'false'], 'false', 'caseFirst', 'Intl.Collator');
     }
 
     get compare() {
@@ -2399,7 +2432,7 @@
     constructor(locale, options) {
       const opts = options || {};
       this.locale = intlRequestedLocale(locale);
-      this._granularity = intlEnumOption(opts.granularity, ['grapheme', 'word', 'sentence'], 'grapheme', 'granularity');
+      this._granularity = intlEnumOption(opts.granularity, ['grapheme', 'word', 'sentence'], 'grapheme', 'granularity', 'Intl.Segmenter');
     }
 
     resolvedOptions() {
@@ -2466,7 +2499,7 @@
 
     format(value, unit) {
       const number = Number(value);
-      if (!Number.isFinite(number)) throw new RangeError('value must be finite');
+      if (!Number.isFinite(number)) throw new RangeError('Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()');
       const resolvedUnit = INTL_RELATIVE_TIME_UNITS[unit];
       if (!resolvedUnit) {
         throw new RangeError(`Invalid unit argument for Intl.RelativeTimeFormat.prototype.format() '${unit}'`);
