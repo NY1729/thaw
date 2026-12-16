@@ -5622,7 +5622,9 @@ impl<'a> FnLowerer<'a> {
                     && Self::fixed_object_supports_live_projection(result_type)
             }
             HirType::Promise(inner) => Self::callback_result_needs_live_projection(inner),
-            _ => false,
+            // a sync generator object: reified as an iterator-protocol object (see `project_live_callback_result`)
+            ty => is_generator_producer_type(ty)
+                && matches!(ty, HirType::Function(_, result) if matches!(result.as_ref(), HirType::Array(_))),
         }
     }
 
@@ -5669,6 +5671,13 @@ impl<'a> FnLowerer<'a> {
                     ),
                     HirType::Promise(Box::new(projected_type)),
                 )))
+            }
+            // A generator a callback returns is an internal producer closure: handed over as one it reaches thaw-js
+            // as a bare function handle, which is not iterable. The `any` view of a generator is its protocol object
+            // (`next`/`return`/`throw` and `[Symbol.iterator]`), the same one `coerce_to_declared(Json)` builds.
+            ty if Self::callback_result_needs_live_projection(ty) => {
+                let json = self.coerce_to_declared(&HirType::Json, value)?;
+                Ok(Some((json, HirType::Json)))
             }
             _ => Ok(None),
         }
