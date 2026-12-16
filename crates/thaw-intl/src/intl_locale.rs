@@ -267,6 +267,10 @@ fn intl_locale_maximize_json(tag: &str) -> String {
 /// language alone (`Intl.Locale.prototype.minimize()`, M3).
 fn intl_locale_minimize_json(tag: &str) -> String {
     intl_locale_transform_json(tag, |expander, id| {
+        // CLDR "Remove Likely Subtags" starts from the maximized form: `und` is `en-Latn-US`, which removes to `en`.
+        if id.language.is_unknown() && id.script.is_none() && id.region.is_none() {
+            maximize_likely(expander, id);
+        }
         expander.minimize(id);
     })
 }
