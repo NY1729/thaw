@@ -895,6 +895,7 @@ function done(log) { return new Promise(function(resolve) { setImmediate(functio
 function mk() { return new stream.Readable({ read: function() {} }); }
 var cases = {
   noConsumer: function(log) { var r = mk(); r.on('end', function() { log.push('end'); }); r.on('close', function() { log.push('close'); }); r.push('a'); r.push(null); log.push('ended=' + r.readableEnded); },
+  endedThenReadable: function(log) { var r = mk(); r.push(null); r.on('readable', function() { log.push('readable'); }); r.on('end', function() { log.push('end'); }); },
   noConsumerEmpty: function(log) { var r = mk(); r.on('end', function() { log.push('end'); }); r.push(null); },
   onData: function(log) { var r = mk(); r.on('data', function(d) { log.push('data:' + d); }); r.on('end', function() { log.push('end'); }); r.push('a'); r.push(null); },
   readableRead: function(log) { var r = mk(); r.on('readable', function() { var c; while ((c = r.read()) !== null) log.push('read:' + c); log.push('readable'); }); r.on('end', function() { log.push('end'); }); r.push('a'); r.push(null); },
@@ -913,6 +914,6 @@ module.exports = async function () { var out = {}; for (var name in cases) { var
 "#;
     assert_eq!(
         one_chunk_result("builtin_readable_end_waits_for_consumer", program),
-        r#"{"noConsumer":"ended=false","noConsumerEmpty":"","onData":"data:a end","readableRead":"read:a readable end","manualRead":"r1=a end tick","pipe":"w:a w-end","resume":"resume end","duplexFrom":"data:a finished:ok","duplexFromNoConsumer":"","finishedNoConsumer":"","finishedResume":"finished:ok","fromNoConsumer":"","passThroughEnd":"","passThroughEndRead":"end"}"#
+        r#"{"noConsumer":"ended=false","endedThenReadable":"readable end","noConsumerEmpty":"","onData":"data:a end","readableRead":"read:a readable end","manualRead":"r1=a end tick","pipe":"w:a w-end","resume":"resume end","duplexFrom":"data:a finished:ok","duplexFromNoConsumer":"","finishedNoConsumer":"","finishedResume":"finished:ok","fromNoConsumer":"","passThroughEnd":"","passThroughEndRead":"end"}"#
     );
 }
