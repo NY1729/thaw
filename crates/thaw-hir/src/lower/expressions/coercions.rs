@@ -6028,6 +6028,15 @@ impl<'a> FnLowerer<'a> {
         right: HirExpr,
         right_type: HirType,
     ) -> Result<HirExpr, String> {
+        // An AOT object with a JS base is, to the realm, its base instance (it crosses into JS as that).
+        let (left, left_type) = if has_js_base(&left_type) {
+            (
+                HirExpr::Call(Box::new(HirExpr::Var(crate::compiler_helpers::AOT_BASE_HANDLE.into())), vec![left]),
+                HirType::JsValue,
+            )
+        } else {
+            (left, left_type)
+        };
         let left_name = format!("__thaw_dynamic_instanceof_left_{}", self.next_binding);
         self.next_binding += 1;
         let right_name = format!("__thaw_dynamic_instanceof_right_{}", self.next_binding);

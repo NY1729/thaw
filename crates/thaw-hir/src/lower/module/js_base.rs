@@ -59,7 +59,7 @@ fn js_base_key(ty: &HirType) -> Option<String> {
     }
     let (marker, _) = fields.first()?;
     let chain = marker.strip_prefix("__thaw_class_identity_\u{1e}")?;
-    chain.rsplit('\u{1f}').next().filter(|key| key.contains("::")).map(str::to_owned)
+    chain.rsplit('\u{1f}').next().filter(|key| key.contains("::") || key.starts_with("Intl.")).map(str::to_owned)
 }
 
 /// Whether instances of `ty` carry a hidden JS base instance.

@@ -5884,7 +5884,7 @@ impl<'a> FnLowerer<'a> {
             .ok_or("an AOT class with a JS base has an identity chain")?
             .to_string();
         let parent = chain.split('\u{1f}').nth(1).ok_or("class has no parent in its identity chain")?.to_string();
-        let base = if parent.contains("::") {
+        let base = if parent.contains("::") || parent.starts_with("Intl.") {
             HirExpr::Call(
                 Box::new(HirExpr::Var("getDynamicValue".into())),
                 vec![HirExpr::Lit(HirLit::Str(parent))],

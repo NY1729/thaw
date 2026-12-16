@@ -191,7 +191,8 @@ fn imported_class_key(name: &str) -> Option<String> {
         .rsplit_once("$overload")
         .map_or(rest, |(class, _)| class);
     let rest = rest.rsplit_once("$arity").map_or(rest, |(class, _)| class);
-    rest.contains("::").then(|| rest.to_string())
+    // a package class is `pkg::Class`; an `Intl` constructor is the global `Intl.X`
+    (rest.contains("::") || rest.starts_with("Intl.")).then(|| rest.to_string())
 }
 
 fn ordinary_js_typed_symbol(name: &str) -> Option<String> {
