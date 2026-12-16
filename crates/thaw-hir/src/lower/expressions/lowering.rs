@@ -2380,7 +2380,10 @@ impl<'a> FnLowerer<'a> {
                     // `x instanceof C` on an optional / nullable value: absent is never an instance;
                     // a present one is tested through its payload.
                     if let HirType::Optional(inner) | HirType::Nullable(inner) | HirType::Nullish(inner) = &value_type {
-                        if matches!(inner.as_ref(), HirType::Object(_) | HirType::Map(..) | HirType::Set(_) | HirType::Array(_)) {
+                        if matches!(
+                            inner.as_ref(),
+                            HirType::Object(_) | HirType::Map(..) | HirType::Set(_) | HirType::Array(_) | HirType::JsValue
+                        ) {
                             let inner = inner.as_ref().clone();
                             let id = self.next_binding;
                             self.next_binding += 1;
@@ -2681,6 +2684,30 @@ impl<'a> FnLowerer<'a> {
                                 result = self.lower_logical_expr(result, check, false)?;
                             }
                         }
+                        // A live `JsValue` member (`Transform | string` holding a stream): the realm decides, after the tag.
+                        if !all_arrays && !extends_error_family {
+                            for (index, element) in elements.iter().enumerate() {
+                                if *element != HirType::JsValue {
+                                    continue;
+                                }
+                                let check = HirExpr::BinOp(
+                                    BinOp::EqEqEq,
+                                    Box::new(HirExpr::UnionTag(
+                                        Box::new(HirExpr::Var(name.clone())),
+                                        elements.clone(),
+                                    )),
+                                    Box::new(HirExpr::Lit(HirLit::F64(index as f64))),
+                                );
+                                let projected = HirExpr::UnionValue(
+                                    Box::new(HirExpr::Var(name.clone())),
+                                    index,
+                                    elements.clone(),
+                                );
+                                let live = self.lower_live_handle_instanceof(projected, class.sym.as_ref())?;
+                                let check = self.lower_logical_expr(check, live, true)?;
+                                result = self.lower_logical_expr(result, check, false)?;
+                            }
+                        }
                         // Caught JS engine exceptions can retain their original
                         // object in the Json arm. Check the union tag before
                         // projecting it, then hand that authenticated value to
@@ -2902,6 +2929,11 @@ impl<'a> FnLowerer<'a> {
                             self.signatures.contains_key(&class_constructor_symbol(name))
                         })
                     {
+                        // An `any` left operand against a class this program only imports from the JS realm
+                        // (`a instanceof Transform`): the realm decides by the live value's constructor chain.
+                        if value_type == HirType::Json && !self.scope.contains_key(&self.resolve_binding(class.sym.as_ref())) {
+                            return self.json_value_instanceof_by_name(class.sym.as_ref(), value);
+                        }
                         return Err(format!(
                             "native `instanceof` right operand `{}` is not a known class",
                             class.sym

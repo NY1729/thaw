@@ -5849,6 +5849,36 @@ impl<'a> FnLowerer<'a> {
         ))))
     }
 
+    /// `value instanceof <imported class>` for an `any` (`Json`) left operand: the realm walks the value's
+    /// constructor-name chain for `class_name` (the same helper as `dynamic_value_check_by_name`), the value
+    /// travelling as a Json argument that decodes back to the live object (a plain Json value never matches).
+    fn json_value_instanceof_by_name(&mut self, class_name: &str, value: HirExpr) -> Result<HirExpr, String> {
+        let name = format!("__thaw_json_instanceof_left_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), HirType::Json);
+        let json_arguments = self.coerce_to_declared(
+            &HirType::Json,
+            HirExpr::ArrayLit(vec![
+                HirExpr::Lit(HirLit::Str(class_name.to_string())),
+                HirExpr::Var(name.clone()),
+            ]),
+        )?;
+        let result = HirExpr::JsonAsBool(Box::new(HirExpr::Call(
+            Box::new(HirExpr::Var("callDynamicValueMixedExact".into())),
+            vec![
+                HirExpr::Call(
+                    Box::new(HirExpr::Var("getDynamicValue".into())),
+                    vec![HirExpr::Lit(HirLit::Str(
+                        crate::compiler_helpers::INSTANCEOF_DYNAMIC_VALUE_BY_NAME.into(),
+                    ))],
+                ),
+                json_arguments,
+                HirExpr::ArrayLit(Vec::new()),
+            ],
+        )));
+        self.wrap_call_argument_bindings(result, &[(name, HirType::Json, value)])
+    }
+
     /// `value instanceof target` for two live `JsValue` handles -- a real
     /// runtime `instanceof` between a dynamic result and a class's own
     /// decorator "class token". Used when the left operand is a `JsValue`
