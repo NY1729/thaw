@@ -44,11 +44,20 @@ function main(): void {
   take(o.g());
   const [g1] = gen();
   console.log(g1);
+  const bag = new Bag();
+  const [bp, bq] = bag;
+  console.log(bp, bq, [...bag].join(','));
+  const [bh, ...bt] = new Bag();
+  console.log(bh, bt.join(','));
+}
+class Bag {
+  items = [1, 2, 3];
+  *[Symbol.iterator](): Generator<number> { for (const x of this.items) yield x; }
 }
 "#;
     // Expected output produced by Node 22 running the same program.
     assert_eq!(
         build_and_run_iterator_destructuring_program("any_iterator_destructuring", source),
-        "1 2\n1 2,3\n4 undefined\n1 2\n1 a\n7 8\n9 8\nh i\n1 2\n1\n"
+        "1 2\n1 2,3\n4 undefined\n1 2\n1 a\n7 8\n9 8\nh i\n1 2\n1\n1 2 1,2,3\n1 2,3\n"
     );
 }

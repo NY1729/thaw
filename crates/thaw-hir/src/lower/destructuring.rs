@@ -33,6 +33,14 @@ impl<'a> FnLowerer<'a> {
         statements.extend(self.lower_stmt_seq(&looped)?);
         Ok(HirExpr::Var(items))
     }
+    /// The item type an array pattern pulls from a class instance whose `[Symbol.iterator]` is a method (a generator
+    /// or one returning an iterator object), through the method's declared result.
+    pub(super) fn class_iterable_element_type(&self, ty: &HirType) -> Option<HirType> {
+        let class = class_name_from_type(ty)?;
+        let signature = self.signatures.get(&class_method_symbol(class, "__thaw_symbol_iterator"))?;
+        iterable_element_type(&signature.ret)
+    }
+
     /// A dynamic (`Json` / `JsValue`) array-pattern source as a Json array: a live thaw-js iterable or a reified
     /// compiled generator (`__thawNativeIterator`) has its needed prefix collected, anything else is left as is.
     /// Returns the bound normalized source.
@@ -227,7 +235,7 @@ impl<'a> FnLowerer<'a> {
         // `const [a, b] = iterable|generator`: step the iterator only as far as the
         // pattern needs (closing it afterwards), then destructure the collected prefix.
         if let Pat::Array(array_pattern) = pattern {
-            if let Some(element) = iterable_element_type(ty) {
+            if let Some(element) = iterable_element_type(ty).or_else(|| self.class_iterable_element_type(ty)) {
                 let collected =
                     self.collect_iterable_prefix(array_pattern, value, ty, &element, statements)?;
                 let collected_type = HirType::Array(Box::new(element));
