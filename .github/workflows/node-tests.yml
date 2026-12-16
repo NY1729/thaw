@@ -1,0 +1,132 @@
+name: node-tests
+
+# Non-gating measurement of Node's own test suite (tools/node-tests) against thaw AOT. Manual (workflow_dispatch) and
+# nightly only, never on pull requests. Each shard builds the release thaw binary (cached), runs its slice of
+# tools/node-tests/eligible.txt, and uploads the raw results plus a failure-signature summary as an artifact.
+# The ratchet (compare.py) output is written to the job summary but never fails the job.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: node-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "4"
+
+jobs:
+  shards:
+    name: shard list
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.m.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        run: echo "shards=$(jq -c 'keys' tools/node-tests/shards.json)" >> "$GITHUB_OUTPUT"
+
+  shard:
+    name: node-tests ${{ matrix.shard }}
+    needs: shards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.shards.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Free disk space
+        run: |
+          (sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift >/dev/null 2>&1 &)
+          df -h /
+      - name: Install system dependencies
+        run: sudo apt-get -o Acquire::Retries=3 install -y libuv1-dev
+      - name: Cache runtime static libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+            target/thaw-*
+          key: thaw-runtime-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/thaw-arena/**', 'crates/thaw-icu-data/**', 'crates/thaw-runtime/**', 'crates/thaw-std/**', 'crates/thaw-jit/**', 'crates/thaw-js/**', 'crates/thaw-node-builtins/**', 'crates/thaw-parser/**', 'crates/thaw-intl/**', 'crates/thaw-napi/**') }}
+          restore-keys: |
+            thaw-runtime-${{ runner.os }}-
+      - name: Restore LLVM 22 cache
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm-22
+          key: llvm-22.1.8-Linux-X64-df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384
+      - name: Install LLVM 22
+        env:
+          LLVM_ASSET: LLVM-22.1.8-Linux-X64.tar.xz
+          LLVM_SHA256: df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384
+        run: |
+          prefix="$HOME/llvm-22"
+          if [[ ! -x "$prefix/bin/llvm-config" ]]; then
+            work=$(mktemp -d "$HOME/llvm-install.XXXXXX")
+            curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 600 \
+              -o "$work/llvm.tar.xz" "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/$LLVM_ASSET"
+            echo "$LLVM_SHA256  $work/llvm.tar.xz" | sha256sum -c -
+            mkdir "$work/extract"
+            tar -xJf "$work/llvm.tar.xz" -C "$work/extract" --strip-components=1
+            rm -f "$work/llvm.tar.xz"
+            rm -rf "$prefix"
+            mv "$work/extract" "$prefix"
+            rm -rf "$work"
+          fi
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
+      - name: Build thaw
+        run: cargo build --release -p thaw-cli
+      - name: Fetch Node's tests at the pinned commit
+        run: bash tools/node-tests/fetch.sh "$RUNNER_TEMP/node-tests-src"
+      - name: Run shard
+        env:
+          NODE_TESTS_DIR: ${{ runner.temp }}/node-tests-src
+          NODE_TESTS_WORK: ${{ runner.temp }}/node-tests-work
+          NODE_TESTS_CACHE: ${{ runner.temp }}/node-tests-cache
+          RUST_MIN_STACK: "16777216"
+        run: |
+          export THAW="$PWD/target/release/thaw"
+          mkdir -p "$NODE_TESTS_WORK" "$RUNNER_TEMP/out"
+          bash tools/node-tests/run-shard.sh "${{ matrix.shard }}" "$RUNNER_TEMP/out/results.jsonl" 4
+      - name: Ratchet and failure signatures (non-gating)
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/out/results.jsonl"
+          [ -f "$f" ] || exit 0
+          python3 -I tools/node-tests/compare.py "$f" > "$RUNNER_TEMP/out/ratchet.md" || true
+          python3 -I - "$f" > "$RUNNER_TEMP/out/signatures.md" <<'PY'
+          import collections, json, re, sys
+          rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+          c = collections.Counter()
+          for r in rows:
+              if r['status'] != 'pass':
+                  sig = re.sub(r'\d+', 'N', (r.get('message') or '').splitlines()[0] if r.get('message') else '')[:160]
+                  c[(r['status'], sig)] += 1
+          st = collections.Counter(r['status'] for r in rows)
+          print('statuses: ' + ', '.join(f'{k} {v}' for k, v in sorted(st.items())) + '\n')
+          print('| count | status | signature |\n|---|---|---|')
+          for (s, sig), n in c.most_common(60):
+              print(f'| {n} | {s} | {sig.replace("|", "/")} |')
+          PY
+          { echo "### shard ${{ matrix.shard }}"; cat "$RUNNER_TEMP/out/signatures.md" "$RUNNER_TEMP/out/ratchet.md"; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: node-tests-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
