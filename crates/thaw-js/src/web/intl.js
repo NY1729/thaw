@@ -337,6 +337,39 @@
     return increment ? intlIncrementDecimal(kept) : kept;
   }
 
+  // Rounds `digits * 10^-scale` to a multiple of `increment * 10^-maxFrac` (ECMA-402 `roundingIncrement`),
+  // exactly, in BigInt. Returns the units as digits at scale `maxFrac`.
+  const INTL_ROUNDING_INCREMENTS = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000];
+  function intlRoundToIncrement(digits, scale, maxFrac, increment, negative, mode) {
+    const unit = BigInt(maxFrac);
+    const step = BigInt(increment);
+    let value = BigInt(digits);
+    let denominator;
+    if (scale <= unit) {
+      value *= 10n ** (unit - scale);
+      denominator = step;
+    } else {
+      denominator = 10n ** (scale - unit) * step;
+    }
+    let quotient = value / denominator;
+    const remainder = value % denominator;
+    if (remainder !== 0n) {
+      const twice = remainder * 2n;
+      const aboveHalf = twice > denominator;
+      const tie = twice === denominator;
+      const up = mode === 'expand' ||
+        (mode === 'ceil' && !negative) ||
+        (mode === 'floor' && negative) ||
+        (mode === 'halfExpand' && (aboveHalf || tie)) ||
+        (mode === 'halfTrunc' && aboveHalf) ||
+        (mode === 'halfEven' && (aboveHalf || (tie && quotient % 2n !== 0n))) ||
+        (mode === 'halfCeil' && (aboveHalf || (tie && !negative))) ||
+        (mode === 'halfFloor' && (aboveHalf || (tie && negative)));
+      if (up) quotient += 1n;
+    }
+    return { digits: (quotient * step).toString(), scale: unit };
+  }
+
   // Rounds a *signed* value to the nearest multiple of `increment` under
   // the requested ECMA-402 `roundingMode` (default `halfExpand`).
   function intlRound(value, increment, mode) {
@@ -1236,6 +1269,16 @@
         throw new RangeError(`Invalid currencySign: ${this._currencySign}`);
       }
       this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode', 'Intl.NumberFormat');
+      this._roundingIncrement = opts.roundingIncrement === undefined ? 1 : Number(opts.roundingIncrement);
+      if (!INTL_ROUNDING_INCREMENTS.includes(this._roundingIncrement)) {
+        throw new RangeError('roundingIncrement value is out of range.');
+      }
+      if (this._roundingIncrement !== 1) {
+        if (this._significant) throw new TypeError('RoundingType is not fractionDigits');
+        if (this._maximumFractionDigits !== this._minimumFractionDigits) {
+          throw new RangeError('maximumFractionDigits value is out of range.');
+        }
+      }
       this._numberingSystem = opts.numberingSystem;
       const requestedNotation = opts.notation === undefined ? 'standard' : String(opts.notation);
       if (!['standard', 'scientific', 'engineering', 'compact'].includes(requestedNotation)) {
@@ -1317,7 +1360,8 @@
         : typeof value === 'string' ? value.trim()
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
             !Number.isFinite(value * 100) ? String(value)
-        : null;
+        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && this._roundingIncrement !== 1
+          ? intlExpandExponential(String(value)) : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
       if (!match) return null;
@@ -1365,9 +1409,16 @@
         locale: this.locale,
         numberingSystem: resolvedLocale && resolvedLocale.numberingSystem ? resolvedLocale.numberingSystem : 'latn',
         style: this._style,
-        useGrouping: this._useGrouping,
-        minimumIntegerDigits: this._minimumIntegerDigits,
       };
+      if (this._style === 'unit') {
+        result.unit = this._unit;
+        result.unitDisplay = this._unitDisplay;
+      } else if (this._style === 'currency') {
+        result.currency = this._currency;
+        result.currencyDisplay = this._currencyDisplay;
+        result.currencySign = this._currencySign;
+      }
+      result.minimumIntegerDigits = this._minimumIntegerDigits;
       if (this._significant) {
         result.minimumSignificantDigits = this._minimumSignificantDigits;
         result.maximumSignificantDigits = this._maximumSignificantDigits;
@@ -1379,18 +1430,11 @@
         result.minimumFractionDigits = minFrac;
         result.maximumFractionDigits = Math.max(minFrac, maxFrac);
       }
-      if (this._style === 'unit') {
-        result.unit = this._unit;
-        result.unitDisplay = this._unitDisplay;
-      } else if (this._style === 'currency') {
-        result.currency = this._currency;
-        result.currencyDisplay = this._currencyDisplay;
-        result.currencySign = this._currencySign;
-      }
+      result.useGrouping = this._useGrouping;
       result.notation = this._notation;
       if (this._notation === 'compact') result.compactDisplay = this._compactDisplay;
       result.signDisplay = this._signDisplay;
-      result.roundingIncrement = 1;
+      result.roundingIncrement = this._roundingIncrement;
       result.roundingMode = this._roundingMode;
       result.roundingPriority = 'auto';
       result.trailingZeroDisplay = 'auto';
@@ -1406,7 +1450,7 @@
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
             !Number.isFinite(value * 100) ? String(value)
         // a non-default rounding mode must round the shortest decimal form, not the binary float (1 / 1e-9 is not exact)
-        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && this._roundingMode !== 'halfExpand'
+        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && (this._roundingMode !== 'halfExpand' || this._roundingIncrement !== 1 || Math.abs(value) >= 1e21)
           ? intlExpandExponential(String(value)) : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
@@ -1418,7 +1462,10 @@
       const cut = this._significant
         ? BigInt(Math.max(0, digits.length - this._maximumSignificantDigits))
         : scale > BigInt(this._maximumFractionDigits) ? scale - BigInt(this._maximumFractionDigits) : 0n;
-      if (cut > 0n) {
+      if (this._roundingIncrement !== 1 && !this._significant) {
+        ({ digits, scale } = intlRoundToIncrement(digits, scale, this._maximumFractionDigits, this._roundingIncrement,
+          match[1] === '-', this._roundingMode));
+      } else if (cut > 0n) {
         digits = intlRoundDecimalDigits(digits, cut, match[1] === '-', this._roundingMode);
         scale -= cut;
       }
