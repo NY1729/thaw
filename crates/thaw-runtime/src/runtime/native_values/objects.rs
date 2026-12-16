@@ -30,7 +30,10 @@ thread_local! {
     // the compiled object stores only that field's Boolean value. Keep the
     // marker beside the allocation so an extracted method can validate the
     // actual receiver after function values flow through aliases/containers.
-    static OBJECT_CLASS_IDENTITIES: RefCell<IdentityTable> = const { RefCell::new(IdentityTable::new()) };
+    // ManuallyDrop: no destructor means no lazy-registration accessor call on every `with` (the table's pages and maps
+    // are leaked when the thread exits, like the thread's arena chunks).
+    static OBJECT_CLASS_IDENTITIES: RefCell<std::mem::ManuallyDrop<IdentityTable>> =
+        const { RefCell::new(std::mem::ManuallyDrop::new(IdentityTable::new())) };
 }
 
 
@@ -209,12 +212,33 @@ struct IdentityTable {
     /// Per class: answers of `has_identity` for the names asked so far (a class's ancestry never changes, and `classes`
     /// only grows, so an answer cannot go stale). Keyed by the name's bytes, never its address.
     memos: Vec<std::cell::RefCell<NameMemo>>,
+    /// Per class: answers for program-constant names, keyed by the name's address (see `has_identity_static`).
+    addr_memos: Vec<AddrMemo>,
     by_marker: PtrMap<u32>,
+}
+
+/// A few (name address, answer) pairs, replaced round-robin: a plain `Cell` read for the common repeated query.
+#[derive(Default)]
+struct AddrMemo {
+    slots: [Cell<(usize, bool)>; 4],
+    next: Cell<u8>,
+}
+
+impl AddrMemo {
+    fn get(&self, address: usize) -> Option<bool> {
+        self.slots.iter().map(Cell::get).find(|(known, _)| *known == address).map(|(_, answer)| answer)
+    }
+
+    fn put(&self, address: usize, answer: bool) {
+        let at = usize::from(self.next.get()) & 3;
+        self.slots[at].set((address, answer));
+        self.next.set(((at + 1) & 3) as u8);
+    }
 }
 
 impl IdentityTable {
     const fn new() -> Self {
-        Self { full: ptr_map(), compact: ShadowMap::new(), classes: Vec::new(), memos: Vec::new(), by_marker: ptr_map() }
+        Self { full: ptr_map(), compact: ShadowMap::new(), classes: Vec::new(), memos: Vec::new(), addr_memos: Vec::new(), by_marker: ptr_map() }
     }
 
     /// The shared class record of `parts` (registered once per distinct marker, by the caller's cache).
@@ -226,6 +250,7 @@ impl IdentityTable {
         }
         let index = self.classes.len() as u32;
         self.memos.push(std::cell::RefCell::new(NameMemo::default()));
+        self.addr_memos.push(AddrMemo::default());
         self.by_marker.insert(key, index);
         self.classes.push(ObjectClassMetadata {
             ancestry: Some(parts.ancestry.clone()),
@@ -251,6 +276,28 @@ impl IdentityTable {
         let answer = ancestry_names(&self.classes[class as usize], expected);
         memo.put(expected, answer);
         answer
+    }
+
+    /// `has_identity` for a program-constant name already answered for this object's class: `Some(answer)`, or
+    /// `None` when the full path must run (the object has its own record, or the name is new to the class).
+    #[inline]
+    fn has_identity_known(&self, object: usize, name_address: usize) -> Option<bool> {
+        if !self.full.is_empty() && self.full.contains_key(&object) {
+            return None;
+        }
+        match self.compact.get(object) {
+            None => Some(false),
+            Some(class) => self.addr_memos[class as usize].get(name_address),
+        }
+    }
+
+    /// Records the answer for `object`'s class (a plain class instance only; an object with its own record varies).
+    fn remember_identity(&self, object: usize, name_address: usize, answer: bool) {
+        if self.full.is_empty() || !self.full.contains_key(&object) {
+            if let Some(class) = self.compact.get(object) {
+                self.addr_memos[class as usize].put(name_address, answer);
+            }
+        }
     }
 
     /// The metadata of `object`: its own record, or the shared record of its class. Read-only.
@@ -784,14 +831,21 @@ pub unsafe extern "C" fn thaw_object_set_class_identity_static(object: *const u8
     if object.is_null() || marker.is_null() {
         return false;
     }
-    let address = marker as usize;
+    // The constructor loop of one class: the same marker as last time and the object's shadow slot is free.
     let (last_marker, last_class) = LAST_MARKER.with(Cell::get);
-    if last_marker == address
+    if last_marker == marker as usize
         && PRUNE_HOOK_REGISTERED.with(Cell::get)
         && OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow_mut().set_compact_if_free(object as usize, last_class))
     {
         return true;
     }
+    unsafe { set_class_identity_static_slow(object, marker) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn set_class_identity_static_slow(object: *const u8, marker: *const c_char) -> bool {
+    let address = marker as usize;
     let slot = (address >> 3 ^ address >> 9) & 31;
     let hit = STATIC_MARKERS.with(|slots| {
         let slots = slots.borrow();
@@ -927,6 +981,9 @@ pub unsafe extern "C" fn thaw_object_has_class_identity_static(
         return false;
     }
     let address = expected as usize;
+    if let Some(answer) = OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow().has_identity_known(object as usize, address)) {
+        return answer;
+    }
     let slot = (address >> 3 ^ address >> 9) & 31;
     let length = STATIC_NAMES.with(|names| {
         let (known, length) = names[slot].get();
@@ -938,7 +995,12 @@ pub unsafe extern "C" fn thaw_object_has_class_identity_static(
         length
     });
     let expected = std::slice::from_raw_parts(expected.cast::<u8>(), length);
-    OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow().has_identity(object as usize, expected))
+    OBJECT_CLASS_IDENTITIES.with(|stored| {
+        let stored = stored.borrow();
+        let answer = stored.has_identity(object as usize, expected);
+        stored.remember_identity(object as usize, address, answer);
+        answer
+    })
 }
 
 /// `object.constructor.name` for a class instance: its most-derived class, without the
