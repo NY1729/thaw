@@ -1577,6 +1577,32 @@ if (isMainThread) {
 }
 
 #[test]
+fn native_worker_threads_unhandled_worker_error_is_reported_and_exits_1() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_unhandled_error-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    std::fs::write(&entry, r#"import { Worker, isMainThread } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+
+if (isMainThread) {
+  const worker = new Worker(fileURLToPath(import.meta.url));
+  worker.on("exit", (code: number) => {
+    console.log("exit event", code);
+  });
+} else {
+  throw new Error("worker failed");
+}
+"#).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = run_app(&mut Command::new(&output));
+    // Node: the worker's error has no 'error' listener, so it is uncaught in the parent: printed, exit code 1.
+    assert_eq!(result.status.code(), Some(1), "{}", String::from_utf8_lossy(&result.stdout));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("worker failed"), "{}", String::from_utf8_lossy(&result.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn native_worker_threads_terminate_ends_a_waiting_worker_with_exit_1() {
     let dir = std::env::temp_dir().join(format!("thaw-cli-native_worker_threads_terminate_ends_a_waiting_worker_with_exit_1-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
