@@ -99,6 +99,21 @@ fn resolve_curated_locale(requested: &icu_locale::LanguageIdentifier) -> &'stati
     DEFAULT_CURATED_LOCALE
 }
 
+/// The locale to request data with: the nearest curated locale, narrowed to the requested region
+/// when it has the same language (`ar-EG` -> `ar-EG`, `en-AU` -> `en-AU`, `de-AT` -> `de-AT`).
+/// The baked provider falls back through the locale parents (`en-AU` -> `en-001` -> `en`), so a
+/// region without its own entries still resolves, now to the regional parent instead of the
+/// curated sibling (`en-AU` used to format as `en-US`). A different language keeps the curated
+/// locale, as before.
+fn data_locale(requested: &icu_locale::Locale) -> icu_locale::Locale {
+    let mut locale: icu_locale::Locale =
+        resolve_curated_locale(&requested.id).parse().expect("resolve_curated_locale returns a valid tag");
+    if locale.id.language == requested.id.language && requested.id.region.is_some() {
+        locale.id.region = requested.id.region;
+    }
+    locale
+}
+
 fn json_string_or_null(value: Option<&str>) -> String {
     value
         .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()))
@@ -153,8 +168,7 @@ fn unicode_keywords(locale: &icu_locale::Locale) -> UnicodeKeywords {
 /// real Node). Use `intl_locale_resolve_json` instead when a *formatter*
 /// needs a concrete calendar/numbering system to pick data with.
 fn intl_locale_parse_json(tag: &str) -> String {
-    use std::str::FromStr;
-    let Ok(locale) = icu_locale::Locale::from_str(tag) else {
+    let Some(locale) = parse_bcp47(tag) else {
         return r#"{"valid":false}"#.to_string();
     };
     let get = |key: &str| {
@@ -166,7 +180,7 @@ fn intl_locale_parse_json(tag: &str) -> String {
             .map(|value| value.to_string())
     };
     format!(
-        r#"{{"valid":true,"tag":{},"baseName":{},"language":"{}","script":{},"region":{},"calendar":{},"numberingSystem":{},"collation":{}}}"#,
+        r#"{{"valid":true,"tag":{},"baseName":{},"language":"{}","script":{},"region":{},"calendar":{},"numberingSystem":{},"collation":{},"hourCycle":{},"caseFirst":{},"numeric":{}}}"#,
         serde_json::to_string(&locale.to_string()).unwrap(),
         serde_json::to_string(&locale.id.to_string()).unwrap(),
         locale.id.language,
@@ -175,7 +189,20 @@ fn intl_locale_parse_json(tag: &str) -> String {
         json_string_or_null(get("ca").as_deref()),
         json_string_or_null(get("nu").as_deref()),
         json_string_or_null(get("co").as_deref()),
+        json_string_or_null(get("hc").as_deref()),
+        json_string_or_null(get("kf").as_deref()),
+        json_string_or_null(get("kn").as_deref()),
     )
+}
+
+/// BCP-47 separates subtags with `-` only; icu4x's lenient parser also takes `_` (`en_US`),
+/// which `Intl.Locale` and `Intl.getCanonicalLocales` must reject.
+fn parse_bcp47(tag: &str) -> Option<icu_locale::Locale> {
+    use std::str::FromStr;
+    if tag.contains('_') {
+        return None;
+    }
+    icu_locale::Locale::from_str(tag).ok()
 }
 
 /// `__thaw_intl_locale_resolve(tag)`: resolves a requested BCP-47 tag to
@@ -193,8 +220,7 @@ fn intl_locale_parse_json(tag: &str) -> String {
 /// graceful-degradation philosophy (an unrecognized `timeZone` is the
 /// one thing that legitimately throws, per `intl.rs`).
 fn intl_locale_resolve_json(tag: &str) -> String {
-    use std::str::FromStr;
-    let Ok(locale) = icu_locale::Locale::from_str(tag) else {
+    let Some(locale) = parse_bcp47(tag) else {
         return r#"{"valid":false}"#.to_string();
     };
     let curated_tag = resolve_curated_locale(&locale.id);
@@ -237,8 +263,7 @@ fn intl_locale_transform_json(
     tag: &str,
     transform: impl FnOnce(&icu_locale::LocaleExpander, &mut icu_locale::LanguageIdentifier),
 ) -> String {
-    use std::str::FromStr;
-    let Ok(mut locale) = icu_locale::Locale::from_str(tag) else {
+    let Some(mut locale) = parse_bcp47(tag) else {
         return r#"{"valid":false}"#.to_string();
     };
     transform(&locale_expander(), &mut locale.id);

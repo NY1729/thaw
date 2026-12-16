@@ -54,19 +54,7 @@
    "kind": "DIFF"
   },
   {
-   "id": "async.stream-error-nolistener",
-   "kind": "DIFF"
-  },
-  {
    "id": "async.stream-error-code",
-   "kind": "DIFF"
-  },
-  {
-   "id": "async.stream-read-throws",
-   "kind": "DIFF"
-  },
-  {
-   "id": "async.writable-final-error",
    "kind": "DIFF"
   },
   {
@@ -242,15 +230,7 @@
    "kind": "DIFF"
   },
   {
-   "id": "syserr.fs-stream-enoent-nolistener",
-   "kind": "DIFF"
-  },
-  {
    "id": "syserr.fs-uncaught-promises",
-   "kind": "DIFF"
-  },
-  {
-   "id": "syserr.fs-uncaught-stream",
    "kind": "DIFF"
   },
   {

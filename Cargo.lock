@@ -3198,6 +3198,7 @@ dependencies = [
 name = "thaw-hir"
 version = "0.1.0"
 dependencies = [
+ "icu_locale_core",
  "rustc-hash",
  "swc_common",
  "swc_ecma_ast",

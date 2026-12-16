@@ -110,6 +110,7 @@ EventEmitter.prototype.emit = function emit(type, ...args) {
 
       // Note: The comments on the `throw` lines are intentional, they show
       // up in Node's output if this results in an unhandled exception.
+      try { Object.defineProperty(er, Symbol.for('thaw.emittedErrorOn'), { value: (this.constructor && this.constructor.name !== 'EventEmitter' && this.constructor.name) || '', configurable: true }); } catch (_) {}
       throw er; // Unhandled 'error' event
     }
 
