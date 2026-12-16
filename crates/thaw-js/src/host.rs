@@ -4405,6 +4405,8 @@ pub extern "C" fn thaw_tjs_host_query_result(handle: u64, operation: u8) -> Thaw
                             .unwrap_or_else(crate::symbol_table::registry);
                         crate::symbol_table::key_in_registry(&registry, o).map_or_else(
                             || {
+                                // the text may be kept by compiled code for good: the symbol is never swept
+                                crate::symbol_table::mark_crossed(o);
                                 format!(
                                     "U{}",
                                     crate::symbol_table::unique_wire(*id, desc.as_deref())
