@@ -180,13 +180,36 @@
     return `GMT${sign}${hourText}${minuteText}`;
   }
 
+  const INTL_TIME_PART_TYPES = new Set(['hour', 'minute', 'second', 'dayPeriod', 'fractionalSecond']);
+  const INTL_DATE_ZONE_GLUE = new WeakMap();
+  // A zone name after date-only fields joins like a time does (CLDR's date-time glue: ", ",
+  // " at ", " um ", ...), and the glue width follows the date fields (a long month uses the long
+  // glue). Read it off the same date fields formatted with an hour.
+  function intlDateZoneGlue(dtf) {
+    if (INTL_DATE_ZONE_GLUE.has(dtf)) return INTL_DATE_ZONE_GLUE.get(dtf);
+    let glue = ', ';
+    try {
+      const fields = { weekday: dtf._weekday, era: dtf._era, year: dtf._year, month: dtf._month, day: dtf._day, timeZone: 'UTC' };
+      const text = parts => parts.map(part => part.value).join('');
+      const dateOnly = text(new DateTimeFormatImpl(dtf.locale, fields).formatToParts(0));
+      const probe = new DateTimeFormatImpl(dtf.locale, { ...fields, hour: 'numeric' }).formatToParts(0);
+      const index = probe.findIndex(part => part.type === 'hour');
+      const head = text(probe.slice(0, index));
+      // The glue is what the hour adds after the date text (the date's own trailing literal, such
+      // as Japanese "日", stays with the date).
+      if (index > 0 && head.startsWith(dateOnly) && head.length > dateOnly.length) glue = head.slice(dateOnly.length);
+    } catch (_) {}
+    INTL_DATE_ZONE_GLUE.set(dtf, glue);
+    return glue;
+  }
+
   function intlTimeZoneName(style, zoned, locale) {
     if (style === 'longOffset') {
       return intlOffsetString(zoned.offsetMinutes, true);
     }
     if (style === 'long') {
       if (typeof __thaw_intl_time_zone_name === 'function') {
-        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, false);
+        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, 'long');
         if (name) return name;
       }
       // Real per-zone English long name (e.g. "Eastern Daylight
@@ -200,12 +223,16 @@
     }
     if (style === 'longGeneric') {
       if (typeof __thaw_intl_time_zone_name === 'function') {
-        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, true);
+        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, 'longGeneric');
         if (name) return name;
       }
       // Same table, DST-independent form (e.g. "Eastern Time" rather
       // than "Eastern Standard/Daylight Time").
       return zoned.longGenericName != null ? zoned.longGenericName : intlOffsetString(zoned.offsetMinutes, true);
+    }
+    if ((style === 'short' || style === 'shortGeneric') && typeof __thaw_intl_time_zone_name === 'function') {
+      const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, style);
+      if (name) return name;
     }
     // 'short' / 'shortOffset' / 'shortGeneric' -- 'shortOffset' always
     // wants a numeric offset; the others prefer `jiff`'s own
@@ -335,6 +362,39 @@
       (mode === 'halfFloor' && (aboveHalf || (tie && negative)))
     );
     return increment ? intlIncrementDecimal(kept) : kept;
+  }
+
+  // Rounds `digits * 10^-scale` to a multiple of `increment * 10^-maxFrac` (ECMA-402 `roundingIncrement`),
+  // exactly, in BigInt. Returns the units as digits at scale `maxFrac`.
+  const INTL_ROUNDING_INCREMENTS = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000];
+  function intlRoundToIncrement(digits, scale, maxFrac, increment, negative, mode) {
+    const unit = BigInt(maxFrac);
+    const step = BigInt(increment);
+    let value = BigInt(digits);
+    let denominator;
+    if (scale <= unit) {
+      value *= 10n ** (unit - scale);
+      denominator = step;
+    } else {
+      denominator = 10n ** (scale - unit) * step;
+    }
+    let quotient = value / denominator;
+    const remainder = value % denominator;
+    if (remainder !== 0n) {
+      const twice = remainder * 2n;
+      const aboveHalf = twice > denominator;
+      const tie = twice === denominator;
+      const up = mode === 'expand' ||
+        (mode === 'ceil' && !negative) ||
+        (mode === 'floor' && negative) ||
+        (mode === 'halfExpand' && (aboveHalf || tie)) ||
+        (mode === 'halfTrunc' && aboveHalf) ||
+        (mode === 'halfEven' && (aboveHalf || (tie && quotient % 2n !== 0n))) ||
+        (mode === 'halfCeil' && (aboveHalf || (tie && !negative))) ||
+        (mode === 'halfFloor' && (aboveHalf || (tie && negative)));
+      if (up) quotient += 1n;
+    }
+    return { digits: (quotient * step).toString(), scale: unit };
   }
 
   // Rounds a *signed* value to the nearest multiple of `increment` under
@@ -556,7 +616,7 @@
       this._timeStyle = opts.timeStyle;
       if (this._dateStyle !== undefined || this._timeStyle !== undefined) {
         if (['weekday', 'era', 'year', 'month', 'day', 'hour', 'minute', 'second', 'dayPeriod', 'fractionalSecondDigits'].some(key => opts[key] !== undefined)) {
-          throw new TypeError('dateStyle/timeStyle can not be used with individual field options');
+          throw new TypeError('Invalid option : option');
         }
         for (const [key, value] of [['dateStyle', this._dateStyle], ['timeStyle', this._timeStyle]]) {
           if (value !== undefined && !['full', 'long', 'medium', 'short'].includes(value)) {
@@ -660,19 +720,31 @@
         if (this._timeStyle) result.timeStyle = this._timeStyle;
         return result;
       }
+      if (this._hour) {
+        result.hourCycle = this._hourCycle;
+        result.hour12 = this._hourCycle === 'h11' || this._hourCycle === 'h12';
+      }
       if (this._weekday) result.weekday = this._weekday;
       if (this._era) result.era = this._era;
       if (this._year) result.year = this._year;
       if (this._month) result.month = this._month;
       if (this._day) result.day = this._day;
-      if (this._hour) {
-        result.hour = this._hour;
-        result.hourCycle = this._hourCycle;
-        result.hour12 = this._hourCycle === 'h11' || this._hourCycle === 'h12';
-      }
-      if (this._minute) result.minute = this._minute;
-      if (this._second) result.second = this._second;
       if (this._dayPeriod) result.dayPeriod = this._dayPeriod;
+      if (this._hour || this._minute || this._second) {
+        // The resolved width is the one the chosen pattern really renders ("HH" -> "2-digit"), so
+        // format a probe instant whose fields have one digit and read the part lengths back.
+        const probe = new DateTimeFormatImpl(this.locale, {
+          hour: this._hour, minute: this._minute, second: this._second,
+          hourCycle: this._hour ? this._hourCycle : undefined, timeZone: 'UTC',
+        }).formatToParts(Date.UTC(2024, 0, 1, 9, 5, 5));
+        const width = (type, requested) => {
+          const part = probe.find(p => p.type === type);
+          return part && part.value.length > 1 ? '2-digit' : requested;
+        };
+        if (this._hour) result.hour = width('hour', this._hour);
+        if (this._minute) result.minute = width('minute', this._minute);
+        if (this._second) result.second = width('second', this._second);
+      }
       if (this._fractionalSecondDigits !== undefined) result.fractionalSecondDigits = this._fractionalSecondDigits;
       if (this._timeZoneName) result.timeZoneName = this._timeZoneName;
       return result;
@@ -899,7 +971,10 @@
         }
       }
       if (this._timeZoneName) {
-        if (parts.length) parts.push({ type: 'literal', value: ' ' });
+        if (parts.length) {
+          const hasTime = parts.some(part => INTL_TIME_PART_TYPES.has(part.type));
+          parts.push({ type: 'literal', value: hasTime ? ' ' : intlDateZoneGlue(this) });
+        }
         parts.push({ type: 'timeZoneName', value: intlTimeZoneName(this._timeZoneName, zoned, this.locale) });
       }
       // `icu_datetime` renders a non-Gregorian `relatedYear` (Chinese/Dangi)
@@ -1236,6 +1311,16 @@
         throw new RangeError(`Invalid currencySign: ${this._currencySign}`);
       }
       this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode', 'Intl.NumberFormat');
+      this._roundingIncrement = opts.roundingIncrement === undefined ? 1 : Number(opts.roundingIncrement);
+      if (!INTL_ROUNDING_INCREMENTS.includes(this._roundingIncrement)) {
+        throw new RangeError('roundingIncrement value is out of range.');
+      }
+      if (this._roundingIncrement !== 1) {
+        if (this._significant) throw new TypeError('RoundingType is not fractionDigits');
+        if (this._maximumFractionDigits !== this._minimumFractionDigits) {
+          throw new RangeError('maximumFractionDigits value is out of range.');
+        }
+      }
       this._numberingSystem = opts.numberingSystem;
       const requestedNotation = opts.notation === undefined ? 'standard' : String(opts.notation);
       if (!['standard', 'scientific', 'engineering', 'compact'].includes(requestedNotation)) {
@@ -1317,7 +1402,8 @@
         : typeof value === 'string' ? value.trim()
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
             !Number.isFinite(value * 100) ? String(value)
-        : null;
+        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && this._roundingIncrement !== 1
+          ? intlExpandExponential(String(value)) : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
       if (!match) return null;
@@ -1365,9 +1451,16 @@
         locale: this.locale,
         numberingSystem: resolvedLocale && resolvedLocale.numberingSystem ? resolvedLocale.numberingSystem : 'latn',
         style: this._style,
-        useGrouping: this._useGrouping,
-        minimumIntegerDigits: this._minimumIntegerDigits,
       };
+      if (this._style === 'unit') {
+        result.unit = this._unit;
+        result.unitDisplay = this._unitDisplay;
+      } else if (this._style === 'currency') {
+        result.currency = this._currency;
+        result.currencyDisplay = this._currencyDisplay;
+        result.currencySign = this._currencySign;
+      }
+      result.minimumIntegerDigits = this._minimumIntegerDigits;
       if (this._significant) {
         result.minimumSignificantDigits = this._minimumSignificantDigits;
         result.maximumSignificantDigits = this._maximumSignificantDigits;
@@ -1379,18 +1472,11 @@
         result.minimumFractionDigits = minFrac;
         result.maximumFractionDigits = Math.max(minFrac, maxFrac);
       }
-      if (this._style === 'unit') {
-        result.unit = this._unit;
-        result.unitDisplay = this._unitDisplay;
-      } else if (this._style === 'currency') {
-        result.currency = this._currency;
-        result.currencyDisplay = this._currencyDisplay;
-        result.currencySign = this._currencySign;
-      }
+      result.useGrouping = this._useGrouping;
       result.notation = this._notation;
       if (this._notation === 'compact') result.compactDisplay = this._compactDisplay;
       result.signDisplay = this._signDisplay;
-      result.roundingIncrement = 1;
+      result.roundingIncrement = this._roundingIncrement;
       result.roundingMode = this._roundingMode;
       result.roundingPriority = 'auto';
       result.trailingZeroDisplay = 'auto';
@@ -1406,7 +1492,7 @@
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
             !Number.isFinite(value * 100) ? String(value)
         // a non-default rounding mode must round the shortest decimal form, not the binary float (1 / 1e-9 is not exact)
-        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && this._roundingMode !== 'halfExpand'
+        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && (this._roundingMode !== 'halfExpand' || this._roundingIncrement !== 1 || Math.abs(value) >= 1e21)
           ? intlExpandExponential(String(value)) : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
@@ -1418,7 +1504,10 @@
       const cut = this._significant
         ? BigInt(Math.max(0, digits.length - this._maximumSignificantDigits))
         : scale > BigInt(this._maximumFractionDigits) ? scale - BigInt(this._maximumFractionDigits) : 0n;
-      if (cut > 0n) {
+      if (this._roundingIncrement !== 1 && !this._significant) {
+        ({ digits, scale } = intlRoundToIncrement(digits, scale, this._maximumFractionDigits, this._roundingIncrement,
+          match[1] === '-', this._roundingMode));
+      } else if (cut > 0n) {
         digits = intlRoundDecimalDigits(digits, cut, match[1] === '-', this._roundingMode);
         scale -= cut;
       }
