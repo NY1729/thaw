@@ -2712,6 +2712,24 @@ fn is_symbol_number_text(text: &str) -> bool {
     digits > 0 && matches!(rest.as_bytes().get(digits), None | Some(b':'))
 }
 
+/// Whether `text` is the wire text of a Symbol: `\u{1f}@@name` (well-known) or `\u{3}[R]<id>[:desc]` (unique or
+/// registered). The one shape test every compiled-to-thaw-js key decode uses.
+/// Residual: a real string spelled exactly like this text is read as the Symbol (see the option-B memo).
+pub(crate) fn is_symbol_wire_text(text: &str) -> bool {
+    text.starts_with("\u{1f}@@") || is_symbol_number_text(text)
+}
+
+/// The thaw-js property key for a key compiled code sent as `name`: the Symbol's internal key (`@@sym:<id>`) when
+/// `name` is Symbol wire text, `name` itself otherwise. The single decode point for graph keys, descriptor name
+/// lists, by-key host operations and Symbol tokens.
+pub(crate) fn symbol_aware_key(it: &mut Interp, name: &str) -> Result<String, HostError> {
+    if is_symbol_wire_text(name) {
+        dynamic_property_key(it, name)
+    } else {
+        Ok(name.to_string())
+    }
+}
+
 /// One graph-wire token (`{"v":..}`, `{"r":i}`, `{"nf":..}`, `{"u":1}`) as a value.
 pub(crate) fn graph_token(
     it: &mut Interp,
@@ -2732,12 +2750,10 @@ pub(crate) fn graph_token(
         // A well-known symbol crosses as its private `"\u{1f}@@name"` string: re-key it here so a
         // dynamic `defineProperty`/`fromEntries` key is the real symbol (the retired-engine graph decoder did).
         // A unique or registered symbol crosses as its `\u{3}[R]<id>[:description]` text, decoded the same way.
-        ("v", Native::Str(s)) if s.starts_with("\u{1f}@@") || is_symbol_number_text(s) => {
-            match dynamic_property_key(it, s) {
-                Ok(key) => Ok(it.key_value(&key)),
-                Err(_) => Ok(to_value(it, payload)),
-            }
-        }
+        ("v", Native::Str(s)) if is_symbol_wire_text(s) => match dynamic_property_key(it, s) {
+            Ok(key) => Ok(it.key_value(&key)),
+            Err(_) => Ok(to_value(it, payload)),
+        },
         ("v", v) => Ok(to_value(it, v)),
         ("u", _) => Ok(Value::Undefined),
         ("nf", Native::Str(s)) => Ok(Value::Number(match s.as_str() {
@@ -2836,7 +2852,7 @@ fn graph_key(
     cx: &mut GraphCx,
 ) -> Result<String, String> {
     if let Native::Str(name) = key {
-        return Ok(name.clone());
+        return symbol_aware_key(it, name).map_err(|_| "malformed graph property key".to_string());
     }
     let value = match key {
         Native::Object(fields) if graph_field(fields, "nsy").is_some() => {
@@ -4620,7 +4636,7 @@ fn json_key_or_symbol(key_json: *const c_char) -> Result<(String, bool), String>
     // `{"v":..}` token decoded in `graph_token`, so it is decoded the same way. A real string key spelled like
     // that text is not a symbol: callers check for an own string property of that name first.
     json_key(key_json).map(|key| {
-        let symbolic = is_symbol_number_text(&key);
+        let symbolic = is_symbol_wire_text(&key);
         (key, symbolic)
     })
 }

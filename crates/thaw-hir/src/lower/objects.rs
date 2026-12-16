@@ -868,7 +868,7 @@ impl<'a> FnLowerer<'a> {
             let PropOrSpread::Prop(property) = property else {
                 unreachable!()
             };
-            let is_symbol_key = match property.as_ref() {
+            let mut is_symbol_key = match property.as_ref() {
                 Prop::KeyValue(KeyValueProp { key, .. }) => self.is_compiler_symbol_property(key),
                 Prop::Method(property) => self.is_compiler_symbol_property(&property.key),
                 Prop::Getter(property) => self.is_compiler_symbol_property(&property.key),
@@ -900,6 +900,7 @@ impl<'a> FnLowerer<'a> {
                                 return Err("unsupported object literal key".into());
                             };
                             let key = self.lower_expr(&computed.expr)?;
+                            is_symbol_key |= self.infer_expr_type(&key)? == HirType::Symbol;
                             self.coerce_primitive_to_string(key)?
                         }
                     };
@@ -966,6 +967,7 @@ impl<'a> FnLowerer<'a> {
                                 return Err("unsupported object method key".into());
                             };
                             let key = self.lower_expr(&computed.expr)?;
+                            is_symbol_key |= self.infer_expr_type(&key)? == HirType::Symbol;
                             self.coerce_primitive_to_string(key)?
                         }
                     };
@@ -985,6 +987,7 @@ impl<'a> FnLowerer<'a> {
                                 return Err("unsupported object getter key".into());
                             };
                             let key = self.lower_expr(&computed.expr)?;
+                            is_symbol_key |= self.infer_expr_type(&key)? == HirType::Symbol;
                             self.coerce_primitive_to_string(key)?
                         }
                     };
@@ -1004,6 +1007,7 @@ impl<'a> FnLowerer<'a> {
                                 return Err("unsupported object setter key".into());
                             };
                             let key = self.lower_expr(&computed.expr)?;
+                            is_symbol_key |= self.infer_expr_type(&key)? == HirType::Symbol;
                             self.coerce_primitive_to_string(key)?
                         }
                     };
@@ -5747,6 +5751,10 @@ impl<'a> FnLowerer<'a> {
                 let name = symbol.strip_prefix(&prefix)?;
                 // the evaluation token method of a lifted class is projected: the engine reads it to link the instance to its
                 // evaluation's prototype
+                // `[Symbol.iterator]` is mangled `__thaw_symbol_iterator`; JS sees the well-known symbol's wire key
+                if name == "__thaw_symbol_iterator" {
+                    return Some((well_known_symbol_key("iterator"), symbol.clone()));
+                }
                 (!name.is_empty() && (!name.contains("__thaw") || (name.starts_with("__thaw_tokof_") && !name.contains("__thaw_unbound"))) && !name.contains('\u{1e}'))
                     .then(|| (name.to_string(), symbol.clone()))
             })
