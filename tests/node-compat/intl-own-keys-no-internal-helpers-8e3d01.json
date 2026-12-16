@@ -1,0 +1,5 @@
+{
+  "name": "Intl prototypes and constructors expose no internal helper keys",
+  "expect": "matched",
+  "source": "function main() {\nconst f: any = Intl;\nfor (const n of [\"NumberFormat\", \"DateTimeFormat\", \"PluralRules\", \"Collator\", \"ListFormat\"]) {\n  console.log(n, JSON.stringify(Object.getOwnPropertyNames(f[n].prototype).filter((k: any) => typeof k === \"string\").sort()), JSON.stringify(Object.getOwnPropertyNames(f[n]).sort()));\n}\nconsole.log(JSON.stringify(new f.ListFormat(\"en\", { type: \"disjunction\" }).resolvedOptions()));\nconsole.log(new f.NumberFormat(\"de\").format(1234.5), new f.Collator(\"sv\").compare(\"a\", \"b\"), new f.PluralRules(\"en\").select(1));\n}\n"
+}

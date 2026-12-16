@@ -688,9 +688,9 @@
         throw new RangeError('Invalid time value');
       }
       const parts = this._useRealLocaleData
-        ? this._formatToPartsRealLocale(zoned)
-        : this._formatToPartsEnglishFastPath(zoned);
-      return this._dayPeriod === undefined ? parts : this._withFlexibleDayPeriod(parts, zoned);
+        ? __intlHiddenDateTimeFormatImpl._formatToPartsRealLocale.call(this, zoned)
+        : __intlHiddenDateTimeFormatImpl._formatToPartsEnglishFastPath.call(this, zoned);
+      return this._dayPeriod === undefined ? parts : __intlHiddenDateTimeFormatImpl._withFlexibleDayPeriod.call(this, parts, zoned);
     }
 
     // Swap the AM/PM-style `dayPeriod` part for the locale's flexible name; a
@@ -824,7 +824,7 @@
         if (skeletonParts.length) parts = skeletonParts;
       }
       if (parts === null && timeOnlyNoHour) {
-        return this._formatTimeOnlyParts(zoned);
+        return __intlHiddenDateTimeFormatImpl._formatTimeOnlyParts.call(this, zoned);
       }
       if (parts === null) {
         parts = JSON.parse(
@@ -1053,7 +1053,7 @@
     }
 
     get format() {
-      return intlBoundFunction(DTF_FORMAT, this, DateTimeFormatImpl, 'Intl.DateTimeFormat.prototype.format', dtf => date => dtf._format(date));
+      return intlBoundFunction(DTF_FORMAT, this, DateTimeFormatImpl, 'Intl.DateTimeFormat.prototype.format', dtf => date => __intlHiddenDateTimeFormatImpl._format.call(dtf, date));
     }
 
     // The ECMA-402 default field set (year/month/day numeric) when no
@@ -1095,7 +1095,7 @@
         throw new RangeError('Invalid time value');
       }
       if (this._useRealLocaleData && typeof __thaw_intl_datetime_range_icu4c === 'function') {
-        const options = this._effectiveOptions();
+        const options = __intlHiddenDateTimeFormatImpl._effectiveOptions.call(this);
         const startParts = { ...start, timeZone: this._timeZone };
         const endParts = { ...end, timeZone: this._timeZone };
         const formatted = __thaw_intl_datetime_range_icu4c(
@@ -1134,7 +1134,7 @@
         throw new RangeError('Invalid time value');
       }
       if (this._useRealLocaleData && typeof __thaw_intl_datetime_range_parts_icu4c === 'function') {
-        const options = this._effectiveOptions();
+        const options = __intlHiddenDateTimeFormatImpl._effectiveOptions.call(this);
         const startParts = { ...start, timeZone: this._timeZone };
         const endParts = { ...end, timeZone: this._timeZone };
         const parts = JSON.parse(
@@ -1164,6 +1164,9 @@
       ];
     }
   }
+
+  const __intlHiddenDateTimeFormatImpl = {};
+  for (const name of ['_effectiveOptions', '_format', '_formatTimeOnlyParts', '_formatToPartsEnglishFastPath', '_formatToPartsRealLocale', '_withFlexibleDayPeriod']) { __intlHiddenDateTimeFormatImpl[name] = DateTimeFormatImpl.prototype[name]; delete DateTimeFormatImpl.prototype[name]; }
 
   class NumberFormatImpl {
     constructor(locale, options) {
@@ -1276,9 +1279,9 @@
     // (`en`/`de`/`fr`/`ja`/`ar`/`bn`), where localized exponent symbols
     // aren't available without new data.
     _formatScientific(number, original) {
-      const exact = this._exactScientificDigits(original);
+      const exact = __intlHiddenNumberFormatImpl._exactScientificDigits.call(this, original);
       if (exact !== null) {
-        const render = digits => this._renderDigits(digits, false);
+        const render = digits => __intlHiddenNumberFormatImpl._renderDigits.call(this, digits, false);
         return { text: `${render(exact.mantissa)}E${exact.exponent < 0n ? '-' : ''}${render(String(exact.exponent < 0n ? -exact.exponent : exact.exponent))}`,
           nonzero: exact.nonzero };
       }
@@ -1335,13 +1338,13 @@
       const raw = `${signed}${padded.slice(0, width)}${padded.length > width ? `.${padded.slice(width)}` : ''}`;
       // Percent's two decimal places are already reflected in exponent10;
       // rounding this mantissa must not scale it again, including on carry.
-      let rounded = this._exactStandardDigits(raw, false);
+      let rounded = __intlHiddenNumberFormatImpl._exactStandardDigits.call(this, raw, false);
       if (rounded === null) return null;
       const carryWidth = this._notation === 'engineering' ? 3 : 1;
       if (rounded.intPart.length > carryWidth) {
         exponent += BigInt(carryWidth);
         const shifted = `${signed}${rounded.intPart.slice(0, -carryWidth)}.${rounded.intPart.slice(-carryWidth)}${rounded.fracPart}`;
-        rounded = this._exactStandardDigits(shifted, false);
+        rounded = __intlHiddenNumberFormatImpl._exactStandardDigits.call(this, shifted, false);
         if (rounded === null) return null;
       }
       return { mantissa: rounded.fracPart ? `${rounded.intPart}.${rounded.fracPart}` : rounded.intPart,
@@ -1355,7 +1358,7 @@
           ((typeof value === 'string' && value.trim().length > 10000) ||
            (typeof value === 'bigint' && value.toString().length > 32000))) return null;
       return this._notation === 'scientific' || this._notation === 'engineering'
-        ? this._exactScientificDigits(value) : this._exactStandardDigits(value);
+        ? __intlHiddenNumberFormatImpl._exactScientificDigits.call(this, value) : __intlHiddenNumberFormatImpl._exactStandardDigits.call(this, value);
     }
 
     resolvedOptions() {
@@ -1457,7 +1460,7 @@
     _standardDigits(number, original) {
       let intPart;
       let fracPart;
-      const exact = this._exactStandardDigits(original);
+      const exact = __intlHiddenNumberFormatImpl._exactStandardDigits.call(this, original);
       if (exact !== null) {
         intPart = exact.intPart;
         fracPart = exact.fracPart;
@@ -1518,13 +1521,13 @@
     }
 
     get format() {
-      return intlBoundFunction(NF_FORMAT, this, NumberFormatImpl, 'Intl.NumberFormat.prototype.format', nf => value => nf._format(value));
+      return intlBoundFunction(NF_FORMAT, this, NumberFormatImpl, 'Intl.NumberFormat.prototype.format', nf => value => __intlHiddenNumberFormatImpl._format.call(nf, value));
     }
 
     _format(value) {
       const input = Number(value);
       const number = this._style === 'percent' ? input * 100 : input;
-      const exact = this._exactNotationDigits(value);
+      const exact = __intlHiddenNumberFormatImpl._exactNotationDigits.call(this, value);
       // NaN and the infinities take the locale's symbols and the style's pattern from the same native formatter
       // `toLocaleString` uses (the digit-string paths below cannot represent them).
       if (!Number.isFinite(input) && exact === null && this._notation === 'standard' &&
@@ -1546,12 +1549,12 @@
           this._compactDisplay === 'long'));
       }
       if (this._notation !== 'standard') {
-        const scientific = this._formatScientific(number, value);
-        return `${this._signFor(number, exact,
+        const scientific = __intlHiddenNumberFormatImpl._formatScientific.call(this, number, value);
+        return `${__intlHiddenNumberFormatImpl._signFor.call(this, number, exact,
           Number.isFinite(number) || exact !== null ? scientific.nonzero : null)}${scientific.text}`;
       }
-      const { intPart, fracPart, groupDigits, nonzero } = this._standardDigits(number, value);
-      const sign = this._signFor(number, exact,
+      const { intPart, fracPart, groupDigits, nonzero } = __intlHiddenNumberFormatImpl._standardDigits.call(this, number, value);
+      const sign = __intlHiddenNumberFormatImpl._signFor.call(this, number, exact,
         Number.isFinite(number) || exact !== null ? nonzero : null);
       const digits = fracPart ? `${intPart}.${fracPart}` : intPart;
       const signedDigits = `${sign}${digits}`;
@@ -1559,8 +1562,8 @@
         // The cached percent formatter emits no group parts to strip, so an
         // ungrouped request swaps the grouped core out through the exact-core path.
         const result = (digits.length > 32000 || !groupDigits) && typeof __thaw_intl_percent_format_large === 'function'
-          ? __thaw_intl_percent_format_large(this.locale, this._styleProbeRepresentative(signedDigits),
-              this._renderDigits(digits, groupDigits), groupDigits)
+          ? __thaw_intl_percent_format_large(this.locale, __intlHiddenNumberFormatImpl._styleProbeRepresentative.call(this, signedDigits),
+              __intlHiddenNumberFormatImpl._renderDigits.call(this, digits, groupDigits), groupDigits)
           : __thaw_intl_percent_format(this.locale, signedDigits, groupDigits);
         if (result) return result;
       }
@@ -1572,8 +1575,8 @@
         if (typeof __thaw_intl_currency_format === 'function') {
           const result = digits.length > 32000 && typeof __thaw_intl_currency_format_large === 'function'
             ? __thaw_intl_currency_format_large(this.locale,
-                this._currencyDisplay === 'name' ? this._styleRepresentative(value) : this._styleProbeRepresentative(value),
-                this._renderDigits(digits, groupDigits), this._currency, this._currencyDisplay, groupDigits)
+                this._currencyDisplay === 'name' ? __intlHiddenNumberFormatImpl._styleRepresentative.call(this, value) : __intlHiddenNumberFormatImpl._styleProbeRepresentative.call(this, value),
+                __intlHiddenNumberFormatImpl._renderDigits.call(this, digits, groupDigits), this._currency, this._currencyDisplay, groupDigits)
             : __thaw_intl_currency_format(this.locale, value, this._currency, this._currencyDisplay, groupDigits);
           if (result) {
             return accounting ? `(${result})` : result;
@@ -1584,15 +1587,15 @@
       }
       if (this._style === 'unit' && typeof __thaw_intl_unit_format === 'function') {
         const result = digits.length > 32000 && typeof __thaw_intl_unit_format_large === 'function'
-          ? __thaw_intl_unit_format_large(this.locale, this._styleRepresentative(signedDigits),
-              this._renderDigits(digits, groupDigits), this._unit, this._unitDisplay, groupDigits)
+          ? __thaw_intl_unit_format_large(this.locale, __intlHiddenNumberFormatImpl._styleRepresentative.call(this, signedDigits),
+              __intlHiddenNumberFormatImpl._renderDigits.call(this, digits, groupDigits), this._unit, this._unitDisplay, groupDigits)
           : __thaw_intl_unit_format(this.locale, signedDigits, this._unit, this._unitDisplay, groupDigits);
         if (result) return result;
       }
       // Sign is handled here, not passed to the native call: it's
       // applied identically across every curated locale (confirmed),
       // so there's no need to push it through a locale-data lookup.
-      const rendered = this._renderDigits(digits, groupDigits);
+      const rendered = __intlHiddenNumberFormatImpl._renderDigits.call(this, digits, groupDigits);
       const signed = `${sign}${rendered}`;
       if (this._style === 'percent') return `${signed}%`;
       if (this._style === 'currency') return `${this._currency} ${signed}`;
@@ -1609,7 +1612,7 @@
       // fixed_decimal has an i16 magnitude. The common path stays native;
       // long exact input uses symbols sampled from that same locale.
       if (text.length <= 32000) return String(__thaw_intl_number_format(this.locale, text, grouping));
-      const { glyphs, group, primary, secondary, decimal } = this._largeLocaleSymbols();
+      const { glyphs, group, primary, secondary, decimal } = __intlHiddenNumberFormatImpl._largeLocaleSymbols.call(this);
       const sign = text.startsWith('-') || text.startsWith('+') ? text[0] : '';
       const unsigned = sign ? text.slice(1) : text;
       const [integer, fraction] = unsigned.split('.');
@@ -1702,8 +1705,8 @@
 
     _numericParts(intPart, fracPart, groupDigits) {
       const parts = [];
-      const whole = this._renderDigits(intPart, groupDigits);
-      const separator = groupDigits ? this._groupSeparator() : null;
+      const whole = __intlHiddenNumberFormatImpl._renderDigits.call(this, intPart, groupDigits);
+      const separator = groupDigits ? __intlHiddenNumberFormatImpl._groupSeparator.call(this) : null;
       if (separator && whole.includes(separator)) {
         whole.split(separator).forEach((segment, index) => {
           if (index > 0) parts.push({ type: 'group', value: separator });
@@ -1713,8 +1716,8 @@
         parts.push({ type: 'integer', value: whole });
       }
       if (fracPart) {
-        parts.push({ type: 'decimal', value: this._decimalSeparator() });
-        parts.push({ type: 'fraction', value: this._renderDigits(fracPart, false) });
+        parts.push({ type: 'decimal', value: __intlHiddenNumberFormatImpl._decimalSeparator.call(this) });
+        parts.push({ type: 'fraction', value: __intlHiddenNumberFormatImpl._renderDigits.call(this, fracPart, false) });
       }
       return parts;
     }
@@ -1733,7 +1736,7 @@
       const parts = [];
       let buffer = '';
       const flush = () => {
-        if (buffer) parts.push({ type: this._affixType(), value: buffer });
+        if (buffer) parts.push({ type: __intlHiddenNumberFormatImpl._affixType.call(this), value: buffer });
         buffer = '';
       };
       for (const character of text) {
@@ -1756,7 +1759,7 @@
       const separatorIndex = text.indexOf('E');
       const mantissa = text.slice(0, separatorIndex);
       const exponent = text.slice(separatorIndex + 1);
-      const decimal = this._decimalSeparator();
+      const decimal = __intlHiddenNumberFormatImpl._decimalSeparator.call(this);
       let whole = mantissa;
       let fraction = '';
       const dot = mantissa.indexOf(decimal);
@@ -1788,9 +1791,9 @@
     // Splits an already-rendered compact string (`"1.2K"`, `"123.456"`,
     // `"1.2 thousand"`, `"1.5万"`) into numeric + compact parts.
     _compactParts(text) {
-      const digits = this._localizedDigitSet();
-      const decimal = this._decimalSeparator();
-      const group = this._groupSeparator();
+      const digits = __intlHiddenNumberFormatImpl._localizedDigitSet.call(this);
+      const decimal = __intlHiddenNumberFormatImpl._decimalSeparator.call(this);
+      const group = __intlHiddenNumberFormatImpl._groupSeparator.call(this);
       let split = 0;
       while (split < text.length) {
         const character = text[split];
@@ -1838,13 +1841,13 @@
     // `compact` parts; `scientific`/`engineering` emit mantissa +
     // `exponentSeparator`/`exponentInteger` parts.
     formatToParts(value) {
-      const exact = this._exactNotationDigits(value);
+      const exact = __intlHiddenNumberFormatImpl._exactNotationDigits.call(this, value);
       const input = exact !== null ? value : Number(value);
-      const full = this._format(input);
+      const full = __intlHiddenNumberFormatImpl._format.call(this, input);
       const number = this._style === 'percent' ? Number(input) * 100 : Number(input);
       if (!Number.isFinite(number) && exact === null) {
         const type = Number.isNaN(number) ? 'nan' : 'infinity';
-        const sign = this._signFor(number, exact);
+        const sign = __intlHiddenNumberFormatImpl._signFor.call(this, number, exact);
         const marker = type === 'nan'
           ? (typeof __thaw_intl_nan_symbol === 'function' ? String(__thaw_intl_nan_symbol(this.locale)) : 'NaN')
           : '\u221e';
@@ -1855,21 +1858,21 @@
         // the locale's own minus may be U+2212 (fi, fa) rather than the ASCII hyphen `_signFor` returns
         const signText = sign ? [sign, '\u2212', '-'].find(candidate => prefix.includes(candidate)) : undefined;
         const signIndex = signText ? prefix.indexOf(signText) : -1;
-        if (signIndex < 0) parts.push(...this._affixParts(prefix));
+        if (signIndex < 0) parts.push(...__intlHiddenNumberFormatImpl._affixParts.call(this, prefix));
         else {
-          parts.push(...this._affixParts(prefix.slice(0, signIndex)));
+          parts.push(...__intlHiddenNumberFormatImpl._affixParts.call(this, prefix.slice(0, signIndex)));
           parts.push({ type: sign === '-' ? 'minusSign' : 'plusSign', value: signText });
-          parts.push(...this._affixParts(prefix.slice(signIndex + signText.length)));
+          parts.push(...__intlHiddenNumberFormatImpl._affixParts.call(this, prefix.slice(signIndex + signText.length)));
         }
         parts.push({ type, value: marker });
-        parts.push(...this._affixParts(full.slice(index + marker.length)));
+        parts.push(...__intlHiddenNumberFormatImpl._affixParts.call(this, full.slice(index + marker.length)));
         return parts;
       }
       const scientific = this._notation === 'scientific' || this._notation === 'engineering'
-        ? this._formatScientific(number, input) : null;
+        ? __intlHiddenNumberFormatImpl._formatScientific.call(this, number, input) : null;
       const standardDigits = this._notation === 'standard'
-        ? this._standardDigits(number, input) : null;
-      const sign = this._signFor(number, exact,
+        ? __intlHiddenNumberFormatImpl._standardDigits.call(this, number, input) : null;
+      const sign = __intlHiddenNumberFormatImpl._signFor.call(this, number, exact,
         scientific ? scientific.nonzero : standardDigits ? standardDigits.nonzero : null);
       if (this._notation === 'compact') {
         const parts = [];
@@ -1878,17 +1881,17 @@
           parts.push({ type: 'minusSign', value: '-' });
           text = text.slice(1);
         }
-        parts.push(...this._compactParts(text));
+        parts.push(...__intlHiddenNumberFormatImpl._compactParts.call(this, text));
         return parts;
       }
       if (this._notation === 'scientific' || this._notation === 'engineering') {
         const parts = [];
         if (sign) parts.push({ type: sign === '-' ? 'minusSign' : 'plusSign', value: sign });
-        parts.push(...this._scientificParts(scientific.text));
+        parts.push(...__intlHiddenNumberFormatImpl._scientificParts.call(this, scientific.text));
         return parts;
       }
       const { intPart, fracPart, groupDigits } = standardDigits;
-      const numeric = this._numericParts(intPart, fracPart, groupDigits);
+      const numeric = __intlHiddenNumberFormatImpl._numericParts.call(this, intPart, fracPart, groupDigits);
       const core = numeric.map(part => part.value).join('');
       const index = full.indexOf(core);
       if (index < 0) {
@@ -1901,9 +1904,9 @@
         parts.push({ type: sign === '-' ? 'minusSign' : 'plusSign', value: sign });
         prefix = prefix.slice(sign.length);
       }
-      parts.push(...this._affixParts(prefix));
+      parts.push(...__intlHiddenNumberFormatImpl._affixParts.call(this, prefix));
       parts.push(...numeric);
-      parts.push(...this._affixParts(suffix));
+      parts.push(...__intlHiddenNumberFormatImpl._affixParts.call(this, suffix));
       return parts;
     }
 
@@ -1973,23 +1976,23 @@
     formatRange(start, end) {
       const startNumber = this._style === 'percent' ? Number(start) * 100 : Number(start);
       const endNumber = this._style === 'percent' ? Number(end) * 100 : Number(end);
-      const startExact = this._exactNotationDigits(start);
-      const endExact = this._exactNotationDigits(end);
+      const startExact = __intlHiddenNumberFormatImpl._exactNotationDigits.call(this, start);
+      const endExact = __intlHiddenNumberFormatImpl._exactNotationDigits.call(this, end);
       if ((!Number.isFinite(startNumber) && startExact === null) ||
           (!Number.isFinite(endNumber) && endExact === null)) {
         throw new RangeError('Invalid value');
       }
       const scientific = this._notation === 'scientific' || this._notation === 'engineering';
       const nativeExact = intlNativeRangeInputFits(start) && intlNativeRangeInputFits(end) &&
-        (!scientific || (this._exactStandardDigits(start) !== null && this._exactStandardDigits(end) !== null));
+        (!scientific || (__intlHiddenNumberFormatImpl._exactStandardDigits.call(this, start) !== null && __intlHiddenNumberFormatImpl._exactStandardDigits.call(this, end) !== null));
       if (nativeExact && typeof __thaw_intl_number_range_icu4c === 'function') {
         const asText = (number, exact, { intPart, fracPart }) =>
           `${(exact ? exact.negative : number < 0 || Object.is(number, -0)) ? '-' : ''}${intPart}${fracPart ? `.${fracPart}` : ''}`;
-        const startText = asText(startNumber, startExact, this._standardDigits(startNumber, start));
-        const endText = asText(endNumber, endExact, this._standardDigits(endNumber, end));
+        const startText = asText(startNumber, startExact, __intlHiddenNumberFormatImpl._standardDigits.call(this, startNumber, start));
+        const endText = asText(endNumber, endExact, __intlHiddenNumberFormatImpl._standardDigits.call(this, endNumber, end));
         const formatted = __thaw_intl_number_range_icu4c(
           this.locale,
-          this._rangeSkeleton(),
+          __intlHiddenNumberFormatImpl._rangeSkeleton.call(this),
           startText,
           endText,
         );
@@ -1999,12 +2002,12 @@
         ? (scientific
           ? startExact.mantissa === endExact.mantissa && startExact.exponent === endExact.exponent
           : startExact.intPart === endExact.intPart && startExact.fracPart === endExact.fracPart) &&
-          this._signFor(startNumber, startExact) === this._signFor(endNumber, endExact)
+          __intlHiddenNumberFormatImpl._signFor.call(this, startNumber, startExact) === __intlHiddenNumberFormatImpl._signFor.call(this, endNumber, endExact)
         : startNumber === endNumber;
-      if (same) return `~${this._format(start)}`;
-      const separator = this._numberRangeSeparator();
-      if (!this._rangeSharesAffixes()) {
-        return `${this._format(start)}${separator}${this._format(end)}`;
+      if (same) return `~${__intlHiddenNumberFormatImpl._format.call(this, start)}`;
+      const separator = __intlHiddenNumberFormatImpl._numberRangeSeparator.call(this);
+      if (!__intlHiddenNumberFormatImpl._rangeSharesAffixes.call(this)) {
+        return `${__intlHiddenNumberFormatImpl._format.call(this, start)}${separator}${__intlHiddenNumberFormatImpl._format.call(this, end)}`;
       }
       const { shared, startMiddle, endMiddle, trailing } = intlPartitionRange(
         this.formatToParts(start),
@@ -2038,24 +2041,24 @@
     formatRangeToParts(start, end) {
       const startNumber = this._style === 'percent' ? Number(start) * 100 : Number(start);
       const endNumber = this._style === 'percent' ? Number(end) * 100 : Number(end);
-      const startExact = this._exactNotationDigits(start);
-      const endExact = this._exactNotationDigits(end);
+      const startExact = __intlHiddenNumberFormatImpl._exactNotationDigits.call(this, start);
+      const endExact = __intlHiddenNumberFormatImpl._exactNotationDigits.call(this, end);
       if ((!Number.isFinite(startNumber) && startExact === null) ||
           (!Number.isFinite(endNumber) && endExact === null)) {
         throw new RangeError('Invalid value');
       }
       const scientific = this._notation === 'scientific' || this._notation === 'engineering';
       const nativeExact = intlNativeRangeInputFits(start) && intlNativeRangeInputFits(end) &&
-        (!scientific || (this._exactStandardDigits(start) !== null && this._exactStandardDigits(end) !== null));
+        (!scientific || (__intlHiddenNumberFormatImpl._exactStandardDigits.call(this, start) !== null && __intlHiddenNumberFormatImpl._exactStandardDigits.call(this, end) !== null));
       if (nativeExact && typeof __thaw_intl_number_range_parts_icu4c === 'function') {
         const asText = (number, exact, { intPart, fracPart }) =>
           `${(exact ? exact.negative : number < 0 || Object.is(number, -0)) ? '-' : ''}${intPart}${fracPart ? `.${fracPart}` : ''}`;
         const parts = JSON.parse(
           __thaw_intl_number_range_parts_icu4c(
             this.locale,
-            this._rangeSkeleton(),
-            asText(startNumber, startExact, this._standardDigits(startNumber, start)),
-            asText(endNumber, endExact, this._standardDigits(endNumber, end)),
+            __intlHiddenNumberFormatImpl._rangeSkeleton.call(this),
+            asText(startNumber, startExact, __intlHiddenNumberFormatImpl._standardDigits.call(this, startNumber, start)),
+            asText(endNumber, endExact, __intlHiddenNumberFormatImpl._standardDigits.call(this, endNumber, end)),
           ),
         );
         if (parts.length) return parts;
@@ -2064,7 +2067,7 @@
         ? (scientific
           ? startExact.mantissa === endExact.mantissa && startExact.exponent === endExact.exponent
           : startExact.intPart === endExact.intPart && startExact.fracPart === endExact.fracPart) &&
-          this._signFor(startNumber, startExact) === this._signFor(endNumber, endExact)
+          __intlHiddenNumberFormatImpl._signFor.call(this, startNumber, startExact) === __intlHiddenNumberFormatImpl._signFor.call(this, endNumber, endExact)
         : startNumber === endNumber;
       if (same) {
         return [
@@ -2072,8 +2075,8 @@
           ...this.formatToParts(start).map(part => ({ ...part, source: 'shared' })),
         ];
       }
-      const separator = this._numberRangeSeparator();
-      if (!this._rangeSharesAffixes()) {
+      const separator = __intlHiddenNumberFormatImpl._numberRangeSeparator.call(this);
+      if (!__intlHiddenNumberFormatImpl._rangeSharesAffixes.call(this)) {
         return [
           ...this.formatToParts(start).map(part => ({ ...part, source: 'startRange' })),
           { type: 'literal', value: separator, source: 'shared' },
@@ -2094,6 +2097,9 @@
       ];
     }
   }
+
+  const __intlHiddenNumberFormatImpl = {};
+  for (const name of ['_affixParts', '_affixType', '_compactParts', '_decimalSeparator', '_exactNotationDigits', '_exactScientificDigits', '_exactStandardDigits', '_format', '_formatScientific', '_groupSeparator', '_largeLocaleSymbols', '_localizedDigitSet', '_numberRangeSeparator', '_numericParts', '_rangeSharesAffixes', '_rangeSkeleton', '_renderDigits', '_scientificParts', '_signFor', '_standardDigits', '_styleProbeRepresentative', '_styleRepresentative']) { __intlHiddenNumberFormatImpl[name] = NumberFormatImpl.prototype[name]; delete NumberFormatImpl.prototype[name]; }
 
   class ListFormat {
     constructor(locale, options) {
@@ -2116,6 +2122,10 @@
       const conjunction = this._type === 'disjunction' ? 'or' : 'and';
       if (items.length === 2) return `${items[0]} ${conjunction} ${items[1]}`;
       return `${items.slice(0, -1).join(', ')}, ${conjunction} ${items[items.length - 1]}`;
+    }
+
+    resolvedOptions() {
+      return { locale: this.locale, type: this._type, style: this._style };
     }
 
     // ECMA-402 `formatToParts`: format unique placeholders, then split the result around them.
@@ -2244,13 +2254,16 @@
       }
 
       maximize() {
-        return this._withTransformedSubtags(JSON.parse(__thaw_intl_locale_maximize(this._tag)));
+        return __intlHiddenLocale._withTransformedSubtags.call(this, JSON.parse(__thaw_intl_locale_maximize(this._tag)));
       }
 
       minimize() {
-        return this._withTransformedSubtags(JSON.parse(__thaw_intl_locale_minimize(this._tag)));
+        return __intlHiddenLocale._withTransformedSubtags.call(this, JSON.parse(__thaw_intl_locale_minimize(this._tag)));
       }
   }
+
+  const __intlHiddenLocale = {};
+  for (const name of ['_withTransformedSubtags']) { __intlHiddenLocale[name] = Locale.prototype[name]; delete Locale.prototype[name]; }
 
   // `Intl.PluralRules` (M8) -- entirely new, no prior English-only
   // version existed. `minimum`/`maximumFractionDigits` and
@@ -2291,7 +2304,7 @@
     select(value) {
       const number = Number(value);
       if (!Number.isFinite(number) || typeof __thaw_intl_plural_category !== 'function') return 'other';
-      return __thaw_intl_plural_category(this.locale, this._type, this._operandString(number));
+      return __thaw_intl_plural_category(this.locale, this._type, __intlHiddenPluralRules._operandString.call(this, number));
     }
 
     // `Intl.PluralRules.prototype.selectRange` (ECMA-402) with real
@@ -2308,8 +2321,8 @@
         return __thaw_intl_plural_range_icu4c(
           this.locale,
           this._type,
-          this._operandString(startNumber),
-          this._operandString(endNumber),
+          __intlHiddenPluralRules._operandString.call(this, startNumber),
+          __intlHiddenPluralRules._operandString.call(this, endNumber),
         );
       }
       return 'other';
@@ -2340,6 +2353,9 @@
     }
   }
 
+  const __intlHiddenPluralRules = {};
+  for (const name of ['_operandString']) { __intlHiddenPluralRules[name] = PluralRules.prototype[name]; delete PluralRules.prototype[name]; }
+
   // `Intl.Collator` (M9). `usage: 'search'` selects the search collation
   // (`intl_collator.rs`); a `-u-co-search` locale extension is ignored, as
   // in Node, so it is dropped from the resolved locale.
@@ -2355,7 +2371,7 @@
     }
 
     get compare() {
-      return intlBoundFunction(COLLATOR_COMPARE, this, CollatorImpl, 'Intl.Collator.prototype.compare', c => (a, b) => c._compare(a, b));
+      return intlBoundFunction(COLLATOR_COMPARE, this, CollatorImpl, 'Intl.Collator.prototype.compare', c => (a, b) => __intlHiddenCollatorImpl._compare.call(c, a, b));
     }
 
     _compare(a, b) {
@@ -2384,10 +2400,13 @@
     }
   }
 
+  const __intlHiddenCollatorImpl = {};
+  for (const name of ['_compare']) { __intlHiddenCollatorImpl[name] = CollatorImpl.prototype[name]; delete CollatorImpl.prototype[name]; }
+
   // `Intl.NumberFormat`, `DateTimeFormat` and `Collator` are callable without `new`, as in Node.
-  function NumberFormat(...args) { return Reflect.construct(NumberFormatImpl, args, new.target || NumberFormat); }
-  function DateTimeFormat(...args) { return Reflect.construct(DateTimeFormatImpl, args, new.target || DateTimeFormat); }
-  function Collator(...args) { return Reflect.construct(CollatorImpl, args, new.target || Collator); }
+  function NumberFormat() { 'use strict'; return Reflect.construct(NumberFormatImpl, arguments, new.target || NumberFormat); }
+  function DateTimeFormat() { 'use strict'; return Reflect.construct(DateTimeFormatImpl, arguments, new.target || DateTimeFormat); }
+  function Collator() { 'use strict'; return Reflect.construct(CollatorImpl, arguments, new.target || Collator); }
   intlCallable(NumberFormatImpl, NumberFormat);
   intlCallable(DateTimeFormatImpl, DateTimeFormat);
   intlCallable(CollatorImpl, Collator);
