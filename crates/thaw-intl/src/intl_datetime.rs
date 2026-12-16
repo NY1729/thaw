@@ -114,9 +114,9 @@ fn intl_time_zone_name(
         ));
     let short_name = |generic: bool| -> Option<String> {
         let text = if generic {
-            NoCalendarFormatter::try_new_unstable(provider, prefs.clone(), zone::GenericShort).ok()?.format(&info).to_string()
+            NoCalendarFormatter::try_new_unstable(provider, prefs, zone::GenericShort).ok()?.format(&info).to_string()
         } else {
-            NoCalendarFormatter::try_new_unstable(provider, prefs.clone(), zone::SpecificShort).ok()?.format(&info).to_string()
+            NoCalendarFormatter::try_new_unstable(provider, prefs, zone::SpecificShort).ok()?.format(&info).to_string()
         };
         Some(text)
     };
