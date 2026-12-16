@@ -2272,6 +2272,16 @@ unsafe extern "C" fn capture_adapter(
 }
 
 #[test]
+fn a_registered_callback_slot_is_never_shared_across_threads() {
+    use crate::host::thaw_tjs_register_callback;
+    let register = || thaw_tjs_register_callback(capture_adapter as *const _, std::ptr::null(), 1);
+    let here = register();
+    assert_eq!(register(), here, "the same thread dedupes");
+    let there = std::thread::spawn(register).join().unwrap();
+    assert_ne!(there, here, "another thread must not reuse this thread's slot");
+}
+
+#[test]
 fn error_frame_handed_back_to_compiled_callback_keeps_frame() {
     use crate::host::{thaw_tjs_register_callback, Native, Package};
     let capture = thaw_tjs_register_callback(capture_adapter as *const _, std::ptr::null(), 1);

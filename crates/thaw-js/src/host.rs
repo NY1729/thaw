@@ -6853,7 +6853,10 @@ fn register_callback(
     let mut callbacks = CALLBACKS.lock().unwrap();
     let (adapter, context) = (adapter as usize, context as usize);
     if let Some(id) = callbacks.iter().position(|c| {
+        // Same thread only: a closure address recurs across worker threads (a finished worker's arena is reused), and
+        // a slot shared across threads would call another thread's closure, or one its owner already released.
         c.live
+            && c.thread == std::thread::current().id()
             && (if identity != 0 && c.identity != 0 {
                 c.identity == identity
             } else {
