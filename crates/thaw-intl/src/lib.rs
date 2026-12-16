@@ -874,6 +874,7 @@ pub const JS_NATIVES: &[&str] = &[
     "list_format",
     "datetime_format_parts",
     "datetime_skeleton_parts",
+    "locale_data",
 ];
 
 pub fn js_native(name: &str, a: &[String]) -> Option<String> {
@@ -935,6 +936,7 @@ pub fn js_native(name: &str, a: &[String]) -> Option<String> {
         "list_format" => intl_list_format(s(0), s(1), s(2), s(3)),
         "datetime_format_parts" => intl_datetime_format_parts_json(s(0), s(1), s(2)),
         "datetime_skeleton_parts" => intl_datetime_skeleton_parts_native(s(0), s(1), s(2)),
+        "locale_data" => intl_locale_data_json(s(0)),
         _ => return None,
     })
 }

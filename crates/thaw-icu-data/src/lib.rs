@@ -257,6 +257,7 @@ pub mod unit_names {
 impl_data_provider!(ThawIcuDataProvider);
 include!("m12_data.rs");
 include!("datetime_skeletons_data.rs.data");
+include!("locale_data.rs.data");
 
 #[cfg(test)]
 mod tests {
