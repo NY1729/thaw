@@ -870,7 +870,6 @@ fn intl_datetime_format_parts_json(locale_tag: &str, options_json: &str, zoned_p
     let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
         return "[]".to_string();
     };
-    let curated_tag = resolve_curated_locale(&locale.id);
     let curated_locale = data_locale(&locale);
     // `curated_locale` only carries language/script/region (`thaw-icu-
     // data` only vendors data keyed by those) -- its own `-u-ca-`/
