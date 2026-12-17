@@ -898,7 +898,17 @@ impl<'ctx> HirCompiler<'ctx> {
             HirType::Null => Ok(self.context.bool_type().const_int(1, false).into()),
             HirType::Undefined => Ok(self.context.bool_type().const_zero().into()),
             HirType::Optional(payload) => {
-                let absent = self.compile_json_is_napi_undefined(json)?;
+                let mut absent = self.compile_json_is_napi_undefined(json)?;
+                // A package calls a `resolve`-like `(value?: Promise<T>) => void` callback with `null`
+                // (Node's `end(cb)`/`write(cb)` pass `null`); decoding that as a never-settling
+                // Promise would make `resolve(null)` adopt it and hang, so null is absent here.
+                if matches!(**payload, HirType::Promise(_)) {
+                    let is_null = self.compile_json_is_null_value(json)?;
+                    absent = self
+                        .builder
+                        .build_or(absent, is_null, "json_optional_promise_absent")
+                        .map_err(|error| error.to_string())?;
+                }
                 let present = self
                     .builder
                     .build_not(absent, "json_optional_present")

@@ -190,7 +190,7 @@ fn writable_end_callbacks_settle_once_before_finish() {
     let dir = temp_registry("builtin_stream_repeated_end");
     fs::write(
             dir.join("index.js"),
-            "var stream = require('node:stream'); module.exports = async function () { var events = [], writable = new stream.Writable({ write: function(chunk, encoding, callback) { events.push('write:' + chunk.toString()); callback(); }, final: function(callback) { events.push('final'); callback(); } }); writable.on('finish', function() { events.push('finish'); }); writable.end('x', function(error) { events.push('first:' + (error && error.code || 'ok')); }); events.push('after-first'); writable.end(function(error) { events.push('second:' + (error && error.code || 'ok')); }); events.push('after-second'); var immediate = writable.writableFinished; await new Promise(function(resolve) { queueMicrotask(resolve); }); writable.end(function(error) { events.push('late:' + (error && error.code || 'ok')); }); events.push('after-late'); await new Promise(function(resolve) { queueMicrotask(resolve); }); return [immediate, writable.writableFinished, events]; };",
+            "var stream = require('node:stream'); module.exports = async function () { var events = [], writable = new stream.Writable({ write: function(chunk, encoding, callback) { events.push('write:' + chunk.toString()); callback(); }, final: function(callback) { events.push('final'); callback(); } }); writable.on('finish', function() { events.push('finish'); }); writable.end('x', function(error) { events.push('first:' + (error && error.code || 'ok')); }); events.push('after-first'); writable.end(function(error) { events.push('second:' + (error && error.code || 'ok')); }); events.push('after-second'); var immediate = writable.writableFinished; await new Promise(function(resolve) { queueMicrotask(resolve); }); writable.end(function(error) { events.push('late:' + (error && error.code || 'ok')); }); events.push('after-late'); await new Promise(function(resolve) { setImmediate(resolve); }); return [immediate, writable.writableFinished, events]; };",
         )
         .unwrap();
     let empty_node_modules = temp_registry("builtin_stream_repeated_end_node_modules");
@@ -200,7 +200,7 @@ fn writable_end_callbacks_settle_once_before_finish() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[false,true,["write:x","final","after-first","after-second","first:ok","second:ok","finish","after-late","late:ok"]]"#
+        r#"[false,true,["write:x","final","after-first","after-second","first:ok","second:ok","finish","after-late","late:ERR_STREAM_ALREADY_FINISHED"]]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -242,7 +242,7 @@ fn writable_final_exceptions_and_repeated_callbacks_destroy_stream() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[[["after:true","error:undefined:final-threw","close","end:final-threw"],true,true,false],[["after:true","error:ERR_MULTIPLE_CALLBACK:Callback called multiple times","close","end:ERR_MULTIPLE_CALLBACK"],true,true,false]]"#
+        r#"[[["after:true","error:undefined:final-threw","close","end:final-threw"],true,true,false],[["after:true","error:ERR_MULTIPLE_CALLBACK:Callback called multiple times","close","end:ERR_MULTIPLE_CALLBACK"],true,true,true]]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
