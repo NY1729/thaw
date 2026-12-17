@@ -2143,6 +2143,12 @@ fn settle_promise(
     promise: *mut ThawPromise, result: *const u8, rejected: bool,
     provenance: *const ExceptionProvenance,
 ) -> u8 {
+    if thaw_arena::poison_enabled()
+        && DESTROYED_PROMISES.with(|dead| dead.borrow().contains(&(promise as usize)))
+    {
+        eprintln!("thaw: a destroyed Promise at {promise:p} was settled (use after free)");
+        std::process::abort();
+    }
     let Some(promise) = (unsafe { promise.as_mut() }) else {
         return 0;
     };
@@ -2188,7 +2194,18 @@ fn destroy_promise_box(promise: *mut ThawPromise) {
     TIMERS.with(|timers| timers.borrow_mut().retain(|timer| timer.promise != promise));
     FD_WAITS.with(|waits| waits.borrow_mut().retain(|wait| wait.promise != promise));
     thaw_arena::forget_references(promise as usize);
+    if thaw_arena::poison_enabled() {
+        // THAW_ARENA_POISON: keep the box as a tombstone (never reused) so a later settle of a destroyed Promise is
+        // reported by `settle_promise` instead of corrupting the allocator's free lists.
+        DESTROYED_PROMISES.with(|dead| dead.borrow_mut().insert(promise as usize));
+        return;
+    }
     unsafe { drop(Box::from_raw(promise)); }
+}
+
+thread_local! {
+    /// Addresses of Promises destroyed under THAW_ARENA_POISON (their boxes are leaked on purpose).
+    static DESTROYED_PROMISES: RefCell<std::collections::HashSet<usize>> = RefCell::new(std::collections::HashSet::new());
 }
 
 unsafe fn retain_native_promise_internal(promise: *mut ThawPromise) -> u8 {

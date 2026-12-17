@@ -1,0 +1,5 @@
+{
+  "name": "an any-typed number formatter result with options the native formatters lack never prints a plain number",
+  "expect": "matched",
+  "source": "function show(v: any): string {\n  return JSON.stringify(v);\n}\nfunction run(f: () => any): void {\n  try {\n    console.log(show(f()));\n  } catch (e: any) {\n    console.log(\"THROW\", e.name);\n  }\n}\nfunction main(): void {\n  run(() => new Intl.NumberFormat(\"en\", { notation: \"compact\", compactDisplay: \"long\" }).format(1234567));\n  run(() => new Intl.NumberFormat(\"en\", { notation: \"scientific\" }).format(123456));\n  run(() => new Intl.NumberFormat(\"en\", { notation: \"engineering\" }).format(123456));\n  const n: any = 1234.5;\n  console.log(n.toLocaleString(\"en-US\", { timeZone: \"UTC\" }));\n  const mixed: any[] = [new Date(Date.UTC(2021, 5, 1)), 5];\n  console.log(mixed.map((v) => v.toLocaleString(\"en-US\", { timeZone: \"UTC\" })).join(\" | \"));\n}\n"
+}

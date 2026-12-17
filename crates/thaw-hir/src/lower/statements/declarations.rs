@@ -1780,7 +1780,9 @@ impl<'a> FnLowerer<'a> {
                 && matches!(&decl.name, Pat::Array(_) | Pat::Object(_));
             let destructurable_iterable =
                 matches!(&decl.name, Pat::Array(_))
-                    && (ty == HirType::JsValue || iterable_element_type(&ty).is_some());
+                    && (ty == HirType::JsValue
+                        || iterable_element_type(&ty).is_some()
+                        || self.class_iterable_element_type(&ty).is_some());
             if !matches!(ty, HirType::Object(_) | HirType::Tuple(_))
                 && !destructurable_iterable
                 && !destructurable_string

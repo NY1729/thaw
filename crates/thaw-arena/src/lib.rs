@@ -18,6 +18,11 @@ mod stats;
 pub use stats::{
     register_stats_provider, stats_enabled, stats_summary, thaw_arena_print_stats, StatsSink,
 };
+/// Whether `THAW_ARENA_POISON` is set: the runtime also poisons its own freed objects (a destroyed Promise is kept
+/// as a tombstone and settling it aborts, see `thaw-runtime`).
+pub fn poison_enabled() -> bool {
+    stats::poison_enabled()
+}
 mod string_cache;
 mod strings;
 #[cfg(test)]

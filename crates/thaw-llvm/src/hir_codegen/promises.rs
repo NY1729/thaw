@@ -1530,9 +1530,18 @@ impl<'ctx> HirCompiler<'ctx> {
         ).map_err(|error| error.to_string())?;
         self.compile_throw_builtin_error("Error", "Promise resolver allocation failed")?;
         self.builder.position_at_end(have_state);
+        // The resolver closures can outlive every other owner of the Promise (`new Promise(r => setTimeout(r, 1))`
+        // whose Promise is never used): store it as an arena Promise slot so the resolvers' reachable state holds
+        // an internal reference (and a tracing edge) instead of a raw pointer the last `thaw_promise_destroy` frees.
         self.builder
-            .build_store(resolver_state, promise)
+            .build_store(resolver_state, self.context.ptr_type(AddressSpace::default()).const_null())
             .map_err(|error| error.to_string())?;
+        self.store_arena_promise_slot(
+            resolver_state,
+            resolver_state,
+            &HirType::Promise(Box::new(resolved.clone())),
+            promise.into(),
+        )?;
         let called_slot = unsafe {
             self.builder
                 .build_in_bounds_gep(
