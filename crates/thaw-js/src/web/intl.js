@@ -2288,6 +2288,17 @@
   // ever get called from a code path that already checked the native
   // global exists (`_useRealLocaleData`), so the class body itself
   // never touches anything unavailable.
+  // CLDR/IANA data behind the `Intl.Locale` data getters, cached per instance (not a prototype member).
+  const INTL_LOCALE_DATA = new WeakMap();
+  function intlLocaleData(locale) {
+    let data = INTL_LOCALE_DATA.get(locale);
+    if (data === undefined) {
+      data = JSON.parse(__thaw_intl_locale_data(locale._baseName));
+      INTL_LOCALE_DATA.set(locale, data);
+    }
+    return data;
+  }
+
   class Locale {
       constructor(tag, options) {
         if (tag === undefined || tag === null) {
@@ -2394,6 +2405,37 @@
 
       get baseName() {
         return this._baseName;
+      }
+
+      // Unicode-extension values (`-u-ca-`, `-u-co-`, `-u-hc-`, `-u-nu-`) replace the locale's own list.
+      get calendars() {
+        return this._calendar === null ? intlLocaleData(this).calendars.slice() : [this._calendar];
+      }
+
+      get collations() {
+        return this._collation === null ? intlLocaleData(this).collations.slice() : [this._collation];
+      }
+
+      get hourCycles() {
+        return this._hourCycle === null ? [intlLocaleData(this).hourCycle] : [this._hourCycle];
+      }
+
+      get numberingSystems() {
+        return this._numberingSystem === null ? [intlLocaleData(this).numberingSystem] : [this._numberingSystem];
+      }
+
+      get textInfo() {
+        return { direction: intlLocaleData(this).direction };
+      }
+
+      get timeZones() {
+        const zones = intlLocaleData(this).timeZones;
+        return zones === null || zones === undefined ? undefined : zones.slice();
+      }
+
+      get weekInfo() {
+        const info = intlLocaleData(this).weekInfo;
+        return { firstDay: info.firstDay, weekend: info.weekend.slice(), minimalDays: info.minimalDays };
       }
 
       toString() {

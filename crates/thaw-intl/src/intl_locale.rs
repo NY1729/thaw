@@ -54,10 +54,37 @@ fn locale_expander() -> icu_locale::LocaleExpander {
         .expect("thaw-icu-data should carry locale likely-subtags data")
 }
 
+/// Likely-subtags expansion plus the two cases the baked data leaves out: `nb` (stored under its alias `no`) and
+/// `und` (CLDR's `und` -> `en-Latn-US`).
+fn maximize_likely(expander: &icu_locale::LocaleExpander, id: &mut icu_locale::LanguageIdentifier) {
+    expander.maximize(id);
+    if id.region.is_some() {
+        return;
+    }
+    if id.language.as_str() == "nb" {
+        let mut alias = id.clone();
+        alias.language = icu_locale::subtags::language!("no");
+        expander.maximize(&mut alias);
+        id.script = alias.script;
+        id.region = alias.region;
+    } else if id.language.is_unknown() && id.script.is_none() {
+        if let Ok(en) = icu_locale::LanguageIdentifier::try_from_str("en-Latn-US") {
+            *id = en;
+        }
+    }
+}
+
 /// `(language, script, region)` of a tag's *maximized* form -- script/
 /// region are empty strings when likely-subtags expansion doesn't fill
 /// them in (shouldn't happen for a valid `language` subtag, but a plain
 /// string comparison stays simple either way).
+/// The expander with the extended (rare-language) likely-subtags data, for `Intl.Locale` itself; the formatters
+/// only need the common set and do not pay for the extended table.
+fn locale_expander_extended() -> icu_locale::LocaleExpander {
+    icu_locale::LocaleExpander::try_new_extended_unstable(&thaw_icu_data::ThawIcuDataProvider)
+        .expect("thaw-icu-data should carry the extended locale likely-subtags data")
+}
+
 fn maximized_triple(id: &icu_locale::LanguageIdentifier) -> (String, String, String) {
     let mut id = id.clone();
     locale_expander().maximize(&mut id);
@@ -269,7 +296,7 @@ fn intl_locale_resolve_json(tag: &str) -> String {
 /// tag that doesn't parse.
 fn intl_locale_maximize_json(tag: &str) -> String {
     intl_locale_transform_json(tag, |expander, id| {
-        expander.maximize(id);
+        maximize_likely(expander, id);
     })
 }
 
@@ -278,6 +305,10 @@ fn intl_locale_maximize_json(tag: &str) -> String {
 /// language alone (`Intl.Locale.prototype.minimize()`, M3).
 fn intl_locale_minimize_json(tag: &str) -> String {
     intl_locale_transform_json(tag, |expander, id| {
+        // CLDR "Remove Likely Subtags" starts from the maximized form: `und` is `en-Latn-US`, which removes to `en`.
+        if id.language.is_unknown() && id.script.is_none() && id.region.is_none() {
+            maximize_likely(expander, id);
+        }
         expander.minimize(id);
     })
 }
@@ -289,7 +320,7 @@ fn intl_locale_transform_json(
     let Some(mut locale) = parse_bcp47(tag) else {
         return r#"{"valid":false}"#.to_string();
     };
-    transform(&locale_expander(), &mut locale.id);
+    transform(&locale_expander_extended(), &mut locale.id);
     format!(
         r#"{{"valid":true,"tag":{},"language":"{}","script":{},"region":{}}}"#,
         serde_json::to_string(&locale.to_string()).unwrap(),
@@ -297,4 +328,96 @@ fn intl_locale_transform_json(
         json_string_or_null(locale.id.script.as_ref().map(|s| s.as_str())),
         json_string_or_null(locale.id.region.as_ref().map(|r| r.as_str())),
     )
+}
+
+/// `__thaw_intl_locale_data(baseName)`: the data behind `Intl.Locale`'s `calendars`, `collations`, `hourCycles`,
+/// `numberingSystems`, `textInfo`, `timeZones` and `weekInfo` getters for a locale without Unicode extensions
+/// (the caller substitutes a `-u-ca/co/hc/nu` value when the tag has one).
+fn intl_locale_data_json(tag: &str) -> String {
+    use serde_json::json;
+    let Some(locale) = parse_bcp47(tag) else {
+        return r#"{"valid":false}"#.to_string();
+    };
+    let mut maximized = locale.id.clone();
+    maximize_likely(&locale_expander_extended(), &mut maximized);
+    let language = locale.id.language.to_string();
+    let script = maximized.script.map(|s| s.to_string());
+    // The tag's own region when it has one (`en-ZZ` stays `ZZ`, whose data is the world default), else the likely one.
+    let region = locale
+        .id
+        .region
+        .or(maximized.region)
+        .map(|r| r.to_string())
+        .unwrap_or_else(|| "001".to_string());
+    // `lang-Script-Region`, `lang-Script`, `lang` of the maximized tag, then the tag's own chain.
+    let mut chain: Vec<String> = Vec::new();
+    if let (Some(script), Some(region)) = (&script, maximized.region) {
+        chain.push(format!("{language}-{script}-{region}"));
+    }
+    if let Some(script) = &script {
+        chain.push(format!("{language}-{script}"));
+    }
+    if let Some(region) = locale.id.region {
+        chain.push(format!("{language}-{region}"));
+    }
+    chain.push(language.clone());
+
+    let calendars: Vec<&str> = thaw_icu_data::calendar_preference(&region)
+        .or_else(|| thaw_icu_data::calendar_preference("001"))
+        .unwrap_or(&["gregory"])
+        .to_vec();
+    let mut collations: Vec<&str> = thaw_icu_data::collation_types("root").unwrap_or(&[]).to_vec();
+    for entry in &chain {
+        collations.extend_from_slice(thaw_icu_data::collation_types(entry).unwrap_or(&[]));
+    }
+    collations.sort_unstable();
+    collations.dedup();
+    // The locale's own time pattern (curated/region tables) decides; otherwise the region's CLDR preference.
+    // A `001` ("world") region has no preference of its own, so the language's curated one applies (`en-001` is h12).
+    let explicit_region = locale.id.region.map(|r| r.to_string());
+    let exact_tag = explicit_region.as_ref().map(|r| format!("{language}-{r}"));
+    let hour_cycle = exact_tag
+        .as_deref()
+        .and_then(thaw_icu_data::preferred_hour_cycle)
+        .or_else(|| match explicit_region.as_deref() {
+            None | Some("001") => {
+                let curated = resolve_curated_locale(&locale.id);
+                // `resolve_curated_locale` falls back to en-US for languages it doesn't carry.
+                if curated.split('-').next() == Some(language.as_str()) {
+                    thaw_icu_data::preferred_hour_cycle(curated)
+                } else {
+                    None
+                }
+            }
+            Some(r) => thaw_icu_data::region_hour_cycle(r),
+        })
+        .or_else(|| thaw_icu_data::region_hour_cycle(&region))
+        .or_else(|| thaw_icu_data::region_hour_cycle("001"))
+        .unwrap_or("h23");
+    let numbering = chain.iter().find_map(|entry| thaw_icu_data::default_numbering(entry)).unwrap_or("latn");
+    let rtl = script.as_deref().is_some_and(|s| thaw_icu_data::RTL_SCRIPTS.contains(&s));
+    let (first, weekend_start, weekend_end, minimal) = thaw_icu_data::week_data(&region)
+        .or_else(|| thaw_icu_data::week_data("001"))
+        .unwrap_or((1, 6, 7, 1));
+    let mut weekend = vec![weekend_start];
+    let mut day = weekend_start;
+    while day != weekend_end {
+        day = day % 7 + 1;
+        weekend.push(day);
+    }
+    let zones = locale
+        .id
+        .region
+        .map(|r| thaw_icu_data::region_time_zones(r.as_str()).unwrap_or(&[]));
+    json!({
+        "valid": true,
+        "calendars": calendars,
+        "collations": collations,
+        "hourCycle": hour_cycle,
+        "numberingSystem": numbering,
+        "direction": if rtl { "rtl" } else { "ltr" },
+        "timeZones": zones,
+        "weekInfo": { "firstDay": first, "weekend": weekend, "minimalDays": minimal },
+    })
+    .to_string()
 }
