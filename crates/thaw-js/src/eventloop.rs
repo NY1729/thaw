@@ -452,6 +452,16 @@ impl Drop for LoopDepth {
     }
 }
 
+/// Reclaim arena garbage between two queued ticks/jobs of the outermost event loop. A long chain of
+/// `nextTick`/promise jobs (a stream cycle re-armed from its own `end` callback) never returns to a loop turn, so
+/// the per-turn reset alone would never run; every job boundary here is the same quiescent point (no compiled
+/// frame below the loop, and `ResetHold` still blocks the reset under a compiled callback's synchronous drain).
+fn reclaim_between_jobs() {
+    if LOOP_DEPTH.with(Cell::get) == 1 {
+        thaw_arena::thaw_arena_reset_if_grown();
+    }
+}
+
 fn mark_loop_started() {
     LOOP_START.with(|s| {
         if s.get().is_none() {
@@ -1062,6 +1072,7 @@ impl Interp {
                 self.drain_ticks()?;
                 while let Some((fr, j)) = self.pop_job() {
                     self.in_frame(fr, |it| it.run_job(j))?;
+                    reclaim_between_jobs();
                 }
                 // the contexts this realm created drain at the same checkpoint, after this realm's own queue
                 if self.rt.ticks.is_empty()
@@ -1113,6 +1124,7 @@ impl Interp {
             if let Err(e) = self.in_frame(fr, |it| it.call(&f, &Value::Undefined, &a)) {
                 self.uncaught(e)?;
             }
+            reclaim_between_jobs();
         }
         Ok(())
     }
@@ -3453,6 +3465,52 @@ mod cli_argv_tests {
         it.run("console.log(process.execPath)").unwrap();
         let expected = std::env::current_exe().unwrap().display().to_string();
         assert_eq!(it.out.join("").trim(), expected);
+    }
+}
+
+#[cfg(test)]
+mod reclaim_between_jobs_tests {
+    use super::*;
+
+    /// Garbage plus enough traced allocation to cross the automatic-reset threshold.
+    fn garbage_past_the_threshold() -> usize {
+        let garbage = thaw_arena::thaw_arena_alloc(64, 8) as usize;
+        for _ in 0..(2 << 20) / 4096 {
+            thaw_arena::thaw_arena_alloc(4096, 8);
+        }
+        garbage
+    }
+
+    #[test]
+    fn resets_only_at_the_outermost_loop_and_never_under_a_compiled_frame() {
+        std::thread::spawn(|| {
+            thaw_arena::thaw_arena_enable_tracing();
+            // outside any loop (depth 0) and inside a nested loop (depth 2): no reset
+            for depth in [0, 2] {
+                LOOP_DEPTH.with(|d| d.set(depth));
+                let garbage = garbage_past_the_threshold();
+                reclaim_between_jobs();
+                assert!(
+                    !thaw_arena::was_reclaimed(garbage),
+                    "depth {depth} must not reset"
+                );
+            }
+            // the outermost loop, but a compiled callback's synchronous drain (ResetHold) is below: no reset
+            LOOP_DEPTH.with(|d| d.set(1));
+            let garbage = garbage_past_the_threshold();
+            let hold = thaw_arena::ResetHold::new();
+            reclaim_between_jobs();
+            assert!(
+                !thaw_arena::was_reclaimed(garbage),
+                "a nested drain under a compiled frame must not reset"
+            );
+            drop(hold);
+            // quiescent: the same call now reclaims
+            reclaim_between_jobs();
+            assert!(thaw_arena::was_reclaimed(garbage));
+        })
+        .join()
+        .unwrap();
     }
 }
 
