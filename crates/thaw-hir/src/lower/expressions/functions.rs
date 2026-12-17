@@ -392,17 +392,24 @@ impl<'a> FnLowerer<'a> {
                     .map(|parameter| parameter.ty)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let result = arrow
-                .return_type
-                .as_ref()
-                .ok_or_else(|| "recursive local function values need a return annotation or an outer function type".to_string())
-                .and_then(|annotation| {
-                    lower_ts_type(
-                        &annotation.type_ann,
-                        self.interfaces,
-                        self.generic_interfaces,
-                    )
-                })?;
+            let result = match arrow.return_type.as_ref() {
+                Some(annotation) => lower_ts_type(
+                    &annotation.type_ann,
+                    self.interfaces,
+                    self.generic_interfaces,
+                )?,
+                // Unannotated: a body with no `return <value>` is void; one that returns values has the
+                // implicit-`any` result TypeScript gives a recursive function without an annotation.
+                None if !expression.function.is_async && !expression.function.is_generator => {
+                    match expression.function.body.as_ref() {
+                        Some(body) if function_body_returns_a_value(body) => HirType::Json,
+                        _ => HirType::Void,
+                    }
+                }
+                None => {
+                    return Err("recursive local function values need a return annotation or an outer function type".to_string())
+                }
+            };
             HirType::Function(params, Box::new(result))
         };
         let HirType::Function(params, ret) = &ty else {
