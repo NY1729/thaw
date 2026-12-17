@@ -106,18 +106,6 @@
    "kind": "DIFF"
   },
   {
-   "id": "stdio.epipe-write",
-   "kind": "RUN-FAIL"
-  },
-  {
-   "id": "stdio.epipe-async",
-   "kind": "BUILD-FAIL"
-  },
-  {
-   "id": "stdio.epipe-exit-listener",
-   "kind": "RUN-FAIL"
-  },
-  {
    "id": "inspect.error-percent-s",
    "kind": "DIFF"
   },

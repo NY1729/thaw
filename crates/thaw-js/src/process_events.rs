@@ -467,6 +467,29 @@ fn emit_event(it: &mut Interp, this: &Value, a: &[Value]) -> R<Value> {
             let er = arg(a, 1);
             if let Value::Object(o) = &er {
                 if crate::builtins::is_error_instance(o) {
+                    // the report names the emitter (`Emitted 'error' event on Socket instance at:`): a piped
+                    // stdout/stderr is a net.Socket in Node, anything else is its constructor's name
+                    let global = Value::Object(it.global_object.clone());
+                    let process = it.get(&global, "process").unwrap_or(Value::Undefined);
+                    let is_std_stream = ["stdout", "stderr"].iter().any(|name| {
+                        matches!((it.get(&process, name), this),
+                            (Ok(Value::Object(s)), Value::Object(t)) if std::rc::Rc::ptr_eq(&s, t))
+                    });
+                    let on = if is_std_stream {
+                        "Socket".to_string()
+                    } else {
+                        match it.get(this, "constructor").and_then(|c| it.get(&c, "name")) {
+                            Ok(Value::Str(name))
+                                if &*name != "EventEmitter" && &*name != "Object" =>
+                            {
+                                name.to_string()
+                            }
+                            _ => String::new(),
+                        }
+                    };
+                    let symbol = it.symbol_for("thaw.emittedErrorOn".into())?;
+                    let tag_key = it.key_of(&symbol);
+                    crate::put_hidden(o, &tag_key, Value::str(&on));
                     return Err(Ctl::Throw(er));
                 }
             }
