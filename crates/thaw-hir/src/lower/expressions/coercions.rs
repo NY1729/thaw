@@ -6028,6 +6028,15 @@ impl<'a> FnLowerer<'a> {
         right: HirExpr,
         right_type: HirType,
     ) -> Result<HirExpr, String> {
+        // An AOT object with a JS base is, to the realm, its base instance (it crosses into JS as that).
+        let (left, left_type) = if has_js_base(&left_type) {
+            (
+                HirExpr::Call(Box::new(HirExpr::Var(crate::compiler_helpers::AOT_BASE_HANDLE.into())), vec![left]),
+                HirType::JsValue,
+            )
+        } else {
+            (left, left_type)
+        };
         // Each operand is read once, left then right, by the array literal. A live
         // `JsValue` operand is converted explicitly: the Json takes its own lease, so
         // the operand local stays borrowed (`release_locals` can free it at scope end).

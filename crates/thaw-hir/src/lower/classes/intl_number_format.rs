@@ -398,3 +398,35 @@ fn resolved_options_type(literal: &str) -> String {
         .collect();
     format!("{{ {} }}", fields.join("; "))
 }
+
+/// The `Intl` constructors a class may extend.
+const INTL_CLASS_BASES: &[&str] = &[
+    "Collator", "DateTimeFormat", "DisplayNames", "DurationFormat", "ListFormat", "Locale", "NumberFormat",
+    "PluralRules", "RelativeTimeFormat", "Segmenter",
+];
+
+/// `class C extends Intl.X` names the JS-realm global class through the generated-constructor symbol a package
+/// class would have (`__thaw_class_ctor_<hex of "$new$Intl.X">`), so the JS-realm base machinery of family 2
+/// (hidden base instance, `super(..)` through the engine, inherited members forwarded to it) applies unchanged.
+fn intl_class_bases(module: &Module) -> Module {
+    struct Rewrite;
+    impl swc_ecma_visit::VisitMut for Rewrite {
+        fn visit_mut_class(&mut self, class: &mut swc_ecma_ast::Class) {
+            class.visit_mut_children_with(self);
+            let Some(base) = class.super_class.as_mut() else { return };
+            let Expr::Member(member) = base.as_ref() else { return };
+            let (Expr::Ident(namespace), MemberProp::Ident(name)) = (member.obj.as_ref(), &member.prop) else { return };
+            if namespace.sym != *"Intl" || !INTL_CLASS_BASES.contains(&name.sym.as_ref()) {
+                return;
+            }
+            let hex = format!("$new$Intl.{}", name.sym).bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+            **base = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                format!("__thaw_class_ctor_{hex}").into(),
+                swc_common::DUMMY_SP,
+            ));
+        }
+    }
+    let mut module = module.clone();
+    module.visit_mut_with(&mut Rewrite);
+    module
+}
