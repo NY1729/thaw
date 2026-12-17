@@ -10121,7 +10121,7 @@ fn compiles_set_composition_with_map_argument() {
 }
 
 /// `Intl.DisplayNames`, provided by the bundled JS
-/// `Intl` polyfill with per-language tables (English + Japanese); `Intl.DurationFormat` stays hidden like Node 22.
+/// `Intl` polyfill over baked CLDR names; `Intl.DurationFormat` stays hidden like Node 22.
 #[test]
 fn compiles_intl_display_names_and_duration_format() {
     // Node 22 and thaw-js hide Intl.DurationFormat, so feature detection must not find one.
