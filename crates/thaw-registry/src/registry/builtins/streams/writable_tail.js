@@ -1,0 +1,103 @@
+// Glue for the verbatim Node `internal/streams/*` modules above: `primordials` and the few `internal/*` modules they
+// require, written against the registry's `__thaw*` validator helpers (validators_js!), so messages and codes are Node's.
+var __streamsPrimordials = (function() {
+  function uncurry(fn) { return function(self) { return fn.apply(self, Array.prototype.slice.call(arguments, 1)); }; }
+  return {
+    ArrayIsArray: Array.isArray, ArrayPrototypeSlice: uncurry(Array.prototype.slice), Error: Error,
+    FunctionPrototypeSymbolHasInstance: uncurry(Function.prototype[Symbol.hasInstance]), MathFloor: Math.floor,
+    NumberIsInteger: Number.isInteger, ObjectDefineProperties: Object.defineProperties,
+    ObjectDefineProperty: Object.defineProperty, ObjectSetPrototypeOf: Object.setPrototypeOf, Promise: Promise,
+    PromisePrototypeThen: uncurry(Promise.prototype.then), ReflectOwnKeys: Reflect.ownKeys,
+    StringPrototypeToLowerCase: uncurry(String.prototype.toLowerCase), Symbol: Symbol,
+    SymbolAsyncIterator: Symbol.asyncIterator, SymbolFor: Symbol.for, SymbolHasInstance: Symbol.hasInstance,
+    SymbolIterator: Symbol.iterator
+  };
+})();
+// The `Stream` base of the ported classes: the registry's own event system (hoisted `Stream`), without its lifecycle fields.
+// Node's Writable seeds `this._events` and may register listeners (addAbortSignal) before calling `Stream.call(this)`: keep them.
+function NodeLegacyStream() { var seeded = this._events, events = Object.create(null); if (seeded) Object.keys(seeded).forEach(function(name) { if (seeded[name] !== undefined) events[name] = seeded[name]; }); this._events = events; }
+NodeLegacyStream.prototype = Object.create(Stream.prototype);
+NodeLegacyStream.prototype.constructor = NodeLegacyStream;
+var __streamsInternals = (function() {
+  function nodeError(Base, code, message) { var error = new Base(message); error.code = code; try { Object.defineProperty(error, '\u0000node', { value: '1' }); } catch (e) {} return error; }
+  function make(Base, code, message) { return function() { return nodeError(Base, code, message.apply(null, arguments)); }; }
+  function list(items, last) { return items.length > 2 ? items.slice(0, -1).join(', ') + ', ' + last + ' ' + items[items.length - 1] : items.join(' ' + last + ' '); }
+  function argType(name, expected, actual) {
+    var kTypes = ['string', 'function', 'number', 'object', 'Function', 'Object', 'boolean', 'bigint', 'symbol'], types = [], instances = [], other = [];
+    if (!Array.isArray(expected)) expected = [expected];
+    expected.forEach(function(value) { if (kTypes.indexOf(value) >= 0) types.push(value.toLowerCase()); else if (/^([A-Z][a-z0-9]*)+$/.test(value)) instances.push(value); else other.push(value); });
+    if (instances.length > 0) { var pos = types.indexOf('object'); if (pos !== -1) { types.splice(pos, 1); instances.push('Object'); } }
+    var message = 'The ' + (/ argument$/.test(name) ? name + ' ' : '"' + name + '" ' + (name.indexOf('.') >= 0 ? 'property' : 'argument') + ' ') + 'must be ';
+    if (types.length > 0) { message += (types.length > 2 ? 'one of type ' : types.length === 2 ? 'one of type ' : 'of type ') + list(types, 'or'); if (instances.length > 0 || other.length > 0) message += ' or '; }
+    if (instances.length > 0) { message += 'an instance of ' + list(instances, 'or'); if (other.length > 0) message += ' or '; }
+    if (other.length > 0) message += (other.length > 1 ? 'one of ' : '') + list(other.map(function(item) { return item.toLowerCase() !== item ? item : '\'' + item + '\''; }), 'or');
+    return nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', message + '. Received ' + __thawReceived(actual));
+  }
+  function AbortError(message, options) {
+    var error = new Error(message === undefined ? 'The operation was aborted' : message, options);
+    error.name = 'AbortError'; error.code = 'ABORT_ERR'; return error;
+  }
+  function aggregateTwoErrors(inner, outer) {
+    if (inner && outer && inner !== outer) {
+      if (Array.isArray(outer.errors)) { outer.errors.push(inner); return outer; }
+      var combined = new AggregateError([outer, inner], outer.message); combined.code = outer.code; return combined;
+    }
+    return inner || outer;
+  }
+  var codes = {
+    ERR_INVALID_ARG_TYPE: argType,
+    ERR_INVALID_ARG_VALUE: function(name, value, reason) { return __thawArgValue(name, value, reason); },
+    ERR_METHOD_NOT_IMPLEMENTED: make(Error, 'ERR_METHOD_NOT_IMPLEMENTED', function(method) { return 'The ' + method + ' method is not implemented'; }),
+    ERR_MULTIPLE_CALLBACK: make(Error, 'ERR_MULTIPLE_CALLBACK', function() { return 'Callback called multiple times'; }),
+    ERR_STREAM_ALREADY_FINISHED: make(Error, 'ERR_STREAM_ALREADY_FINISHED', function(method) { return 'Cannot call ' + method + ' after a stream was finished'; }),
+    ERR_STREAM_CANNOT_PIPE: make(Error, 'ERR_STREAM_CANNOT_PIPE', function() { return 'Cannot pipe, not readable'; }),
+    ERR_STREAM_DESTROYED: make(Error, 'ERR_STREAM_DESTROYED', function(method) { return 'Cannot call ' + method + ' after a stream was destroyed'; }),
+    ERR_STREAM_NULL_VALUES: make(TypeError, 'ERR_STREAM_NULL_VALUES', function() { return 'May not write null values to stream'; }),
+    ERR_STREAM_PREMATURE_CLOSE: make(Error, 'ERR_STREAM_PREMATURE_CLOSE', function() { return 'Premature close'; }),
+    ERR_STREAM_WRITE_AFTER_END: make(Error, 'ERR_STREAM_WRITE_AFTER_END', function() { return 'write after end'; }),
+    ERR_UNKNOWN_ENCODING: make(TypeError, 'ERR_UNKNOWN_ENCODING', function(encoding) { return 'Unknown encoding: ' + encoding; })
+  };
+  var disposeSymbol = typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('nodejs.dispose'), asyncDisposeSymbol = typeof Symbol.asyncDispose === 'symbol' ? Symbol.asyncDispose : Symbol.for('nodejs.asyncDispose');
+  function validateObject(value, name, options) {
+    var allowArray = options && options.allowArray, allowFunction = options && options.allowFunction, nullable = options && options.nullable;
+    if ((!nullable && value === null) || (!allowArray && Array.isArray(value)) || (typeof value !== 'object' && (!allowFunction || typeof value !== 'function'))) throw argType(name, 'Object', value);
+  }
+  return {
+    'internal/errors': { codes: codes, AbortError: AbortError, aggregateTwoErrors: aggregateTwoErrors },
+    'internal/util': {
+      kEmptyObject: Object.freeze({ __proto__: null }), SymbolDispose: disposeSymbol, SymbolAsyncDispose: asyncDisposeSymbol,
+      once: function(callback, options) { var called = false, result; return function() { if (called) { return options && options.preserveReturnValue ? result : undefined; } called = true; result = callback.apply(this, arguments); return result; }; }
+    },
+    'internal/validators': {
+      validateAbortSignal: function(signal, name) { if (signal !== undefined && (signal === null || typeof signal !== 'object' || !('aborted' in signal))) throw argType(name, 'AbortSignal', signal); },
+      validateBoolean: __thawValidateBoolean, validateFunction: __thawValidateFunction, validateInteger: __thawValidateInteger, validateObject: validateObject
+    },
+    'internal/events/abort_listener': { addAbortListener: function(signal, listener) {
+      if (!signal || typeof signal.aborted !== 'boolean') throw argType('signal', 'AbortSignal', signal);
+      if (signal.aborted) { queueMicrotask(function() { listener(); }); return { __proto__: null, [disposeSymbol]: function() {} }; }
+      signal.addEventListener('abort', listener, { once: true });
+      return { __proto__: null, [disposeSymbol]: function() { signal.removeEventListener('abort', listener); } };
+    } },
+    'events': { captureRejectionSymbol: Symbol.for('nodejs.rejection') },
+    'buffer': { Buffer: globalThis.Buffer },
+    // The event system and `instanceof Stream` stay the registry's own `Stream` (shared with Readable/Duplex until they are ported).
+    'internal/streams/legacy': { Stream: NodeLegacyStream },
+    'internal/webstreams/adapters': {},
+    // ponytail: no async-context propagation through finished() callbacks; a static require of node:async_hooks would pull it into every stream consumer.
+    'async_hooks': { AsyncResource: function() { this.runInAsyncScope = function(fn, thisArg) { return fn.apply(thisArg, Array.prototype.slice.call(arguments, 2)); }; } }
+  };
+})();
+function __streamsRequire(name) {
+  if (__streamsCache[name]) return __streamsCache[name].exports;
+  if (__streamsInternals[name]) return __streamsInternals[name];
+  var factory = __streamsModules[name];
+  if (!factory) throw new Error('stream: unexpected internal require ' + name);
+  var module = { exports: {} };
+  __streamsCache[name] = module;
+  factory(__streamsRequire, module, module.exports, __streamsPrimordials, process);
+  return module.exports;
+}
+var NodeWritable = __streamsRequire('internal/streams/writable');
+NodeLegacyStream._isArrayBufferView = ArrayBuffer.isView;
+NodeLegacyStream._isUint8Array = function(value) { return value instanceof Uint8Array; };
+NodeLegacyStream._uint8ArrayToBuffer = function(chunk) { return globalThis.Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength); };
