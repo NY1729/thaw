@@ -425,6 +425,39 @@ impl<'a> FnLowerer<'a> {
                 let forwarder = member_forwarder(member, parameter_types.len());
                 return self.lower_contextual_arrow(&forwarder, parameter_types, expected_return);
             }
+            // The same for a receiver that is an expression, not a name (`new Intl.Collator("de").compare`): evaluate it
+            // once, bind it, and forward through the bound name.
+            Expr::Member(member)
+                if !matches!(member.obj.as_ref(), Expr::Ident(_) | Expr::This(_))
+                    && matches!(member.prop, swc_ecma_ast::MemberProp::Ident(_))
+                    && {
+                        let value = self.lower_expr(expr)?;
+                        matches!(self.infer_expr_type(&value)?, HirType::JsValue | HirType::Json | HirType::Dynamic)
+                    } =>
+            {
+                let receiver = self.lower_expr(&member.obj)?;
+                let receiver_type = self.infer_expr_type(&receiver)?;
+                let name = format!("__thaw_member_receiver_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(name.clone(), receiver_type.clone());
+                let mut bound = member.clone();
+                *bound.obj = swc_ecma_ast::Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                    name.clone().into(),
+                    swc_common::DUMMY_SP,
+                ));
+                let forwarder = member_forwarder(&bound, parameter_types.len());
+                let lowered = self.lower_contextual_arrow(&forwarder, parameter_types, expected_return);
+                self.scope.remove(&name);
+                let lowered = lowered?;
+                let ty = self.infer_expr_type(&lowered)?;
+                let binder = HirExpr::Lambda(
+                    Vec::new(),
+                    vec![HirParam { name, ty: receiver_type }],
+                    ty,
+                    Box::new(HirExpr::Block(vec![HirStmt::Return(Some(lowered))])),
+                );
+                return Ok(HirExpr::Call(Box::new(binder), vec![receiver]));
+            }
             Expr::Ident(ident) => {
                 let mut name = self.resolve_binding(ident.sym.as_ref());
                 if let Some(arrow) = self.generic_arrows.get(&name).cloned() {

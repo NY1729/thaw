@@ -220,7 +220,6 @@ fn local_js_base_class_kept_with_instances_dropped_stays_usable() {
 }
 
 #[test]
-#[ignore = "leak: a class method called from JS goes through a generated thunk whose Json parameters (and the captured stream local) are not proven non-escaping; 5 handles per cycle"]
 fn transform_subclass_cycles_driven_from_the_end_callback_do_not_leak_handles() {
     assert_handles_are_flat(
         "  const t = new Echo();\n  t.on('data', () => {});\n  t.on('end', () => { done++; sum += t.total; round(i + 1); });\n  t.end('abc');",

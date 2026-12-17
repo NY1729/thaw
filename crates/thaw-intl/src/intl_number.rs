@@ -33,9 +33,7 @@ fn intl_number_format(locale_tag: &str, digits: &str, use_grouping: bool) -> Str
     let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
         return digits.to_string();
     };
-    let curated_tag = resolve_curated_locale(&locale.id);
-    let curated_locale: icu_locale::Locale =
-        curated_tag.parse().expect("resolve_curated_locale returns a valid tag");
+    let curated_locale = data_locale(&locale);
     let requested_prefs = icu_decimal::DecimalFormatterPreferences::from(&locale);
     // CLDR defines a non-Latin numbering system's *symbols* only in the
     // locales that use it (e.g. `symbols-numberSystem-arab` under
@@ -117,9 +115,7 @@ fn intl_compact_number(locale_tag: &str, digits: &str, long: bool) -> String {
     let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
         return plain.to_string();
     };
-    let curated_tag = resolve_curated_locale(&locale.id);
-    let curated_locale: icu_locale::Locale =
-        curated_tag.parse().expect("resolve_curated_locale returns a valid tag");
+    let curated_locale = data_locale(&locale);
     let requested_prefs = icu_decimal::DecimalFormatterPreferences::from(&locale);
     let base_locale = requested_prefs
         .numbering_system
