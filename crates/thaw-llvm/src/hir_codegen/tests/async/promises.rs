@@ -2702,6 +2702,48 @@ fn promise_all_over_a_conditional_owned_branch_settles() {
     assert_eq!(compile_and_run(source, "promise_all_conditional_owned_branch_false"), "all 9\nlater\n");
 }
 
+// The resolver closures of `new Promise(...)` own the Promise: it must stay alive for a late `r(...)` after every other
+// owner is gone. THAW_ARENA_POISON keeps a destroyed Promise as a tombstone and aborts on settling it, so this fails
+// deterministically (not as a rare allocator corruption) if the resolver state holds only a raw pointer.
+#[test]
+fn promise_resolved_late_after_its_last_owner_is_gone_stays_alive() {
+    let source = r#"
+        function run(c: boolean): void {
+            const slow = new Promise<number>((r: (v: number) => void): void => { setTimeout((): void => r(3), 1); });
+            Promise.all([c ? slow : Promise.resolve(9)]).then((v: number[]): void => { console.log('all', v.join(',')); });
+        }
+        function main(): void {
+            run(false);
+            setTimeout((): void => { console.log('later'); }, 50);
+        }
+    "#;
+    assert_eq!(
+        compile_and_run_with_env(source, "promise_late_resolver_unowned", &[("THAW_ARENA_POISON", "1")]),
+        "all 9\nlater\n"
+    );
+}
+
+#[test]
+fn many_unused_promises_with_late_resolvers_settle_without_touching_freed_memory() {
+    let source = r#"
+        function make(i: number): void {
+            new Promise<number>((r: (v: number) => void): void => { setTimeout((): void => r(i), 1 + (i % 5)); });
+        }
+        function main(): void {
+            for (let i = 0; i < 100; i++) { make(i); }
+            setTimeout((): void => { console.log('done'); }, 60);
+        }
+    "#;
+    assert_eq!(
+        compile_and_run_with_env(
+            source,
+            "promise_late_resolvers_loop",
+            &[("THAW_ARENA_POISON", "1"), ("THAW_ARENA_CHECK_SWEEP", "1")],
+        ),
+        "done\n"
+    );
+}
+
 // Repeated-handle callers that reach the combinators through other paths: an
 // await inside an async frame, a tuple, an array variable, a parameter (borrowed),
 // and a property read. Each occurrence must be retained, or the runtime frees early.
