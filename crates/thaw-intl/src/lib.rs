@@ -704,6 +704,14 @@ fn time_zone_name(style: &str, locale: &str, zoned: &serde_json::Value) -> Strin
     let offset = zoned["offsetMinutes"].as_i64().unwrap_or(0);
     match style {
         "longOffset" => offset_string(offset, true),
+        "short" | "shortGeneric" => intl_time_zone_name(
+            locale,
+            zoned["timeZone"].as_str().unwrap_or("UTC"),
+            zoned["timestampMs"].as_f64().unwrap_or(0.0),
+            offset as i32,
+            style,
+        )
+        .unwrap_or_else(|| offset_string(offset, false)),
         "long" | "longGeneric" => {
             let generic = style == "longGeneric";
             intl_time_zone_name(
@@ -711,7 +719,7 @@ fn time_zone_name(style: &str, locale: &str, zoned: &serde_json::Value) -> Strin
                 zoned["timeZone"].as_str().unwrap_or("UTC"),
                 zoned["timestampMs"].as_f64().unwrap_or(0.0),
                 offset as i32,
-                generic,
+                style,
             )
             .or_else(|| {
                 zoned[if generic {
@@ -874,6 +882,7 @@ pub const JS_NATIVES: &[&str] = &[
     "list_format",
     "datetime_format_parts",
     "datetime_skeleton_parts",
+    "default_time_zone",
 ];
 
 pub fn js_native(name: &str, a: &[String]) -> Option<String> {
@@ -915,7 +924,7 @@ pub fn js_native(name: &str, a: &[String]) -> Option<String> {
             intl_unit_format_large(s(0), s(1), s(2), s(3), s(4), b(5)).unwrap_or_default()
         }
         "time_zone_name" => {
-            intl_time_zone_name(s(0), s(1), f(2), f(3) as i32, b(4)).unwrap_or_default()
+            intl_time_zone_name(s(0), s(1), f(2), f(3) as i32, s(4)).unwrap_or_default()
         }
         "relative_time_format" => intl_relative_time_format(s(0), s(1), s(2), s(3), f(4)),
         "segment" => intl_segment(s(0), s(1), s(2).as_bytes()),
@@ -935,6 +944,7 @@ pub fn js_native(name: &str, a: &[String]) -> Option<String> {
         "list_format" => intl_list_format(s(0), s(1), s(2), s(3)),
         "datetime_format_parts" => intl_datetime_format_parts_json(s(0), s(1), s(2)),
         "datetime_skeleton_parts" => intl_datetime_skeleton_parts_native(s(0), s(1), s(2)),
+        "default_time_zone" => intl_default_time_zone(),
         _ => return None,
     })
 }

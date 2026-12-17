@@ -976,9 +976,14 @@ pub unsafe extern "C" fn thaw_error_set_prop(
     if key.is_null() || json.is_null() || !is_framed_error_text(error) {
         return false;
     }
-    let key = unsafe { CStr::from_ptr(key) }
+    let mut key = unsafe { CStr::from_ptr(key) }
         .to_string_lossy()
         .into_owned();
+    // A C string cannot hold NUL: compiled node:* code spells a hidden property (`\0node`, `\0emit`) with a
+    // leading U+0001, stored under the NUL-prefixed key the inspectors treat as never a property.
+    if let Some(rest) = key.strip_prefix('\u{1}') {
+        key = format!("\0{rest}");
+    }
     let json = unsafe { CStr::from_ptr(json) }
         .to_string_lossy()
         .into_owned();
