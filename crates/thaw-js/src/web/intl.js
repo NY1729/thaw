@@ -2593,7 +2593,8 @@
       if (!resolvedUnit) {
         throw new RangeError(`Invalid unit argument for Intl.RelativeTimeFormat.prototype.format() '${unit}'`);
       }
-      return __thaw_intl_relative_time_format(this.locale, resolvedUnit, this._style, this._numeric, number);
+      // -0 is the past (`0 days ago`): keep its sign through the string-typed native call
+      return __thaw_intl_relative_time_format(this.locale, resolvedUnit, this._style, this._numeric, Object.is(number, -0) ? '-0' : number);
     }
 
     formatToParts(value, unit) {

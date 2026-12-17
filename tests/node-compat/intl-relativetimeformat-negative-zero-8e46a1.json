@@ -1,0 +1,5 @@
+{
+  "name": "Intl.RelativeTimeFormat treats -0 as the past like Node",
+  "expect": "matched",
+  "source": "function main() {\nconst I: any = Intl;\nconst t = (n: string, f: () => any) => { try { console.log(n, JSON.stringify(f())); } catch (e: any) { console.log(n, 'THROW', e.name); } };\nfor (const l of ['en', 'de', 'ja', 'ar', 'ru']) for (const nu of ['always', 'auto']) for (const st of ['long', 'short']) {\n  const f = new I.RelativeTimeFormat(l, { numeric: nu, style: st });\n  for (const u of ['second', 'day', 'month', 'year']) t(l + nu + st + u, () => [f.format(-0, u), f.format(0, u), f.formatToParts(-0, u)]);\n}\n}"
+}
