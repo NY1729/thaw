@@ -575,6 +575,8 @@
       // `Intl.Locale`'s constructor already implements above -- reuse
       // its tag-rewriting approach rather than duplicating it.
       const localeTag = intlRequestedLocale(locale);
+      // resolvedOptions().locale keeps only the extensions the tag itself carried, not ones taken from options
+      this._tagLocale = this._useRealLocaleData ? localeTag : 'en-US';
       this.locale = this._useRealLocaleData
         ? (opts.calendar !== undefined || opts.numberingSystem !== undefined
             ? new Locale(localeTag, { calendar: opts.calendar, numberingSystem: opts.numberingSystem }).toString()
@@ -706,7 +708,7 @@
       const resolvedLocale = this._useRealLocaleData && typeof __thaw_intl_datetime_resolved_options === 'function'
         ? JSON.parse(__thaw_intl_datetime_resolved_options(this.locale)) : null;
       const result = {
-        locale: this.locale,
+        locale: this._tagLocale || this.locale,
         calendar: resolvedLocale && resolvedLocale.calendar ? resolvedLocale.calendar : 'gregory',
         numberingSystem: resolvedLocale && resolvedLocale.numberingSystem ? resolvedLocale.numberingSystem : 'latn',
         timeZone: this._timeZone,
@@ -1252,6 +1254,7 @@
       // An explicit `numberingSystem` overrides the locale's own default,
       // exactly like `DateTimeFormat`'s `calendar`/`numberingSystem`
       // above (reusing `Intl.Locale`'s own tag rewriting).
+      this._tagLocale = this._useRealLocaleData ? localeTag : 'en-US';
       this.locale = this._useRealLocaleData
         ? (opts.numberingSystem !== undefined
             ? new Locale(localeTag, { numberingSystem: opts.numberingSystem }).toString()
@@ -1299,6 +1302,9 @@
       if (this._maximumFractionDigits < this._minimumFractionDigits) {
         throw new RangeError('maximumFractionDigits is less than minimumFractionDigits');
       }
+      this._digitOptionsGiven = [opts.minimumFractionDigits, opts.maximumFractionDigits, opts.minimumSignificantDigits, opts.maximumSignificantDigits]
+        .some(option => option !== undefined);
+      this._useGroupingGiven = opts.useGrouping !== undefined;
       this._significant = opts.minimumSignificantDigits !== undefined || opts.maximumSignificantDigits !== undefined;
       this._minimumSignificantDigits = intlIntegerOption(opts.minimumSignificantDigits, 1, 1, 21);
       this._maximumSignificantDigits = intlIntegerOption(opts.maximumSignificantDigits, Math.max(this._minimumSignificantDigits, 21), this._minimumSignificantDigits, 21);
@@ -1311,6 +1317,8 @@
         throw new RangeError(`Invalid currencySign: ${this._currencySign}`);
       }
       this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode', 'Intl.NumberFormat');
+      this._roundingPriority = intlEnumOption(opts.roundingPriority, ['auto', 'morePrecision', 'lessPrecision'], 'auto', 'roundingPriority', 'Intl.NumberFormat');
+      this._trailingZeroDisplay = intlEnumOption(opts.trailingZeroDisplay, ['auto', 'stripIfInteger'], 'auto', 'trailingZeroDisplay', 'Intl.NumberFormat');
       this._roundingIncrement = opts.roundingIncrement === undefined ? 1 : Number(opts.roundingIncrement);
       if (!INTL_ROUNDING_INCREMENTS.includes(this._roundingIncrement)) {
         throw new RangeError('roundingIncrement value is out of range.');
@@ -1448,7 +1456,7 @@
       const resolvedLocale = this._useRealLocaleData && typeof __thaw_intl_datetime_resolved_options === 'function'
         ? JSON.parse(__thaw_intl_datetime_resolved_options(this.locale)) : null;
       const result = {
-        locale: this.locale,
+        locale: this._tagLocale || this.locale,
         numberingSystem: resolvedLocale && resolvedLocale.numberingSystem ? resolvedLocale.numberingSystem : 'latn',
         style: this._style,
       };
@@ -1461,7 +1469,20 @@
         result.currencySign = this._currencySign;
       }
       result.minimumIntegerDigits = this._minimumIntegerDigits;
-      if (this._significant) {
+      // Compact notation without digit options rounds to the nearest integer or two significant digits, whichever is
+      // more precise (CLDR's compact pattern default); the grouping then also defaults to `min2`.
+      const compactDefault = this._notation === 'compact' && !this._digitOptionsGiven;
+      if (compactDefault) {
+        result.minimumFractionDigits = 0;
+        result.maximumFractionDigits = 0;
+        result.minimumSignificantDigits = 1;
+        result.maximumSignificantDigits = 2;
+      } else if (this._roundingPriority !== 'auto') {
+        result.minimumFractionDigits = this._minimumFractionDigits;
+        result.maximumFractionDigits = this._maximumFractionDigits;
+        result.minimumSignificantDigits = this._minimumSignificantDigits;
+        result.maximumSignificantDigits = this._maximumSignificantDigits;
+      } else if (this._significant) {
         result.minimumSignificantDigits = this._minimumSignificantDigits;
         result.maximumSignificantDigits = this._maximumSignificantDigits;
       } else {
@@ -1472,14 +1493,14 @@
         result.minimumFractionDigits = minFrac;
         result.maximumFractionDigits = Math.max(minFrac, maxFrac);
       }
-      result.useGrouping = this._useGrouping;
+      result.useGrouping = compactDefault && !this._useGroupingGiven ? 'min2' : this._useGrouping;
       result.notation = this._notation;
       if (this._notation === 'compact') result.compactDisplay = this._compactDisplay;
       result.signDisplay = this._signDisplay;
       result.roundingIncrement = this._roundingIncrement;
       result.roundingMode = this._roundingMode;
-      result.roundingPriority = 'auto';
-      result.trailingZeroDisplay = 'auto';
+      result.roundingPriority = compactDefault ? 'morePrecision' : this._roundingPriority;
+      result.trailingZeroDisplay = this._trailingZeroDisplay;
       return result;
     }
 
@@ -1492,8 +1513,8 @@
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
             !Number.isFinite(value * 100) ? String(value)
         // a non-default rounding mode must round the shortest decimal form, not the binary float (1 / 1e-9 is not exact)
-        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && (this._roundingMode !== 'halfExpand' || this._roundingIncrement !== 1 || Math.abs(value) >= 1e21)
-          ? intlExpandExponential(String(value)) : null;
+        : typeof value === 'number' && Number.isFinite(value)
+          ? (Object.is(value, -0) ? '-0' : intlExpandExponential(String(value))) : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
       if (!match) return null;
@@ -1501,17 +1522,26 @@
       const fraction = match[3] === undefined ? (match[4] || '') : match[3];
       let scale = BigInt(fraction.length) - exponent - (applyPercentScale && this._style === 'percent' ? 2n : 0n);
       let digits = `${match[2] || '0'}${fraction}`.replace(/^0+/, '') || '0';
-      const cut = this._significant
+      // `roundingPriority`: both the significant- and the fraction-digit rounding apply and the one that keeps
+      // fewer (`lessPrecision`) or more (`morePrecision`) digits wins; `auto` follows which options were given.
+      let useSig = this._significant;
+      if (this._roundingPriority !== 'auto') {
+        const leading = digits === '0' ? 0 : digits.length - Number(scale) - 1;
+        const magnitudeSig = leading - this._maximumSignificantDigits + 1;
+        const magnitudeFrac = -this._maximumFractionDigits;
+        useSig = this._roundingPriority === 'morePrecision' ? magnitudeSig <= magnitudeFrac : magnitudeSig > magnitudeFrac;
+      }
+      const cut = useSig
         ? BigInt(Math.max(0, digits.length - this._maximumSignificantDigits))
         : scale > BigInt(this._maximumFractionDigits) ? scale - BigInt(this._maximumFractionDigits) : 0n;
-      if (this._roundingIncrement !== 1 && !this._significant) {
+      if (this._roundingIncrement !== 1 && !useSig) {
         ({ digits, scale } = intlRoundToIncrement(digits, scale, this._maximumFractionDigits, this._roundingIncrement,
           match[1] === '-', this._roundingMode));
       } else if (cut > 0n) {
         digits = intlRoundDecimalDigits(digits, cut, match[1] === '-', this._roundingMode);
         scale -= cut;
       }
-      if (this._significant) {
+      if (useSig) {
         if (digits === '0') {
           scale = BigInt(this._minimumSignificantDigits - 1);
         } else if (digits.length < this._minimumSignificantDigits) {
@@ -1533,13 +1563,14 @@
         : places >= digits.length ? '0' : digits.slice(0, -places) || digits;
       let fracPart = places <= 0 ? '' : places >= digits.length
         ? '0'.repeat(places - digits.length) + digits : digits.slice(-places);
-      while (fracPart.endsWith('0') && (this._significant
+      while (fracPart.endsWith('0') && (useSig
         ? significantDigits > this._minimumSignificantDigits
         : fracPart.length > this._minimumFractionDigits)) {
         fracPart = fracPart.slice(0, -1);
         significantDigits -= 1;
       }
-      if (!this._significant) fracPart = fracPart.padEnd(this._minimumFractionDigits, '0');
+      if (!useSig) fracPart = fracPart.padEnd(this._minimumFractionDigits, '0');
+      if (this._trailingZeroDisplay === 'stripIfInteger' && /^0*$/.test(fracPart)) fracPart = '';
       return { intPart, fracPart, negative: match[1] === '-', nonzero: /[1-9]/.test(digits) };
     }
 
@@ -1616,7 +1647,7 @@
       const exact = this._exactNotationDigits(value);
       // NaN and the infinities take the locale's symbols and the style's pattern from the same native formatter
       // `toLocaleString` uses (the digit-string paths below cannot represent them).
-      if (!Number.isFinite(input) && exact === null && this._notation === 'standard' &&
+      if (!Number.isFinite(input) && exact === null &&
           typeof __thaw_intl_number_non_finite === 'function') {
         const options = [`style=${this._style}`, `signDisplay=${this._signDisplay}`];
         if (this._style === 'currency') options.push(`currency=${this._currency}`, `currencyDisplay=${this._currencyDisplay}`);
@@ -1631,7 +1662,8 @@
         // mantissas half-to-even (real ECMA-402 default is `halfExpand`),
         // so an exact tie differs (`1650` -> `1.6K` vs Node's `1.7K`).
         return String(__thaw_intl_compact_number(this.locale,
-          typeof value === 'bigint' || typeof value === 'string' ? String(value) : String(number),
+          typeof value === 'bigint' || typeof value === 'string' ? String(value)
+            : Object.is(number, -0) ? '-0' : intlExpandExponential(String(number)),
           this._compactDisplay === 'long'));
       }
       if (this._notation !== 'standard') {
