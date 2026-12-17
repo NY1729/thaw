@@ -16,7 +16,7 @@ fn unhandled_error_check(name: &str, source: &str, expected: &str) {
     let shown: Vec<&str> = stderr
         .lines()
         .filter(|line| !line.starts_with("    at ") && !line.trim().is_empty())
-        .map(|line| if line.starts_with("Emitted") { line.trim_end_matches(" {") } else { line })
+        .map(|line| if line.starts_with(' ') { line } else { line.trim_end_matches(" {") })
         .collect();
     assert_eq!(shown.join("\n"), expected, "{name}");
     let _ = std::fs::remove_dir_all(dir);
@@ -81,4 +81,36 @@ fs.createReadStream('/no/such/file');
 "#,
         "Error: ENOENT: no such file or directory, open '/no/such/file'\nEmitted 'error' event on ReadStream instance at:\n  errno: -2,\n  code: 'ENOENT',\n  syscall: 'open',\n  path: '/no/such/file'\n}",
     );
+}
+
+const EMITTER_IMPORT: &str = "import { EventEmitter } from 'node:events';\n";
+
+#[test]
+fn unhandled_event_emitter_error_omits_the_class_matches_node() {
+    unhandled_error_check(
+        "ee_error",
+        &format!("{EMITTER_IMPORT}new EventEmitter().emit('error', new Error('emitted'));\n"),
+        "Error: emitted\nEmitted 'error' event at:",
+    );
+}
+
+#[test]
+fn unhandled_subclass_emitter_error_names_the_class_matches_node() {
+    unhandled_error_check(
+        "ee_subclass",
+        &format!("{EMITTER_IMPORT}class Foo extends EventEmitter {{}}\nnew Foo().emit('error', new Error('sub'));\n"),
+        "Error: sub\nEmitted 'error' event on Foo instance at:",
+    );
+}
+
+#[test]
+fn unhandled_event_emitter_non_error_reports_err_unhandled_error_matches_node() {
+    for (name, argument, expected) in [
+        ("string", "'just text'", "Error [ERR_UNHANDLED_ERROR]: Unhandled error. ('just text')\n  code: 'ERR_UNHANDLED_ERROR',\n  context: 'just text'\n}"),
+        ("undefined", "", "Error [ERR_UNHANDLED_ERROR]: Unhandled error. (undefined)\n  code: 'ERR_UNHANDLED_ERROR',\n  context: undefined\n}"),
+        ("object", "{ a: 1 }", "Error [ERR_UNHANDLED_ERROR]: Unhandled error. ({ a: 1 })\n  code: 'ERR_UNHANDLED_ERROR',\n  context: { a: 1 }\n}"),
+    ] {
+        let call = if argument.is_empty() { "emit('error')".to_string() } else { format!("emit('error', {argument})") };
+        unhandled_error_check(&format!("ee_{name}"), &format!("{EMITTER_IMPORT}new EventEmitter().{call};\n"), expected);
+    }
 }

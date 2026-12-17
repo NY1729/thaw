@@ -31,6 +31,63 @@ fn a_conditional_pin_alone_does_not_keep_its_owner_alive() {
 }
 
 #[test]
+fn an_owner_captured_through_a_cell_is_found_and_conditional() {
+    std::thread::spawn(|| {
+        thaw_arena_enable_tracing();
+        let owner = thaw_arena_alloc(16, 8) as usize;
+        // environment -> captured-variable cell -> owner (a closure capturing the instance by reference)
+        let mut cell = context_of(owner);
+        // a deep chain of captured cells: the walk is a fixpoint, not a fixed number of hops
+        for _ in 0..6 {
+            cell = context_of(cell);
+        }
+        let context = context_of(cell);
+        let owner_pin = ArenaRoot::new(owner);
+        let context_pin = ArenaRoot::new(context);
+        assert!(weaken_pin(context, &[owner]));
+        thaw_arena_reset();
+        assert!(!was_reclaimed(owner) && !was_reclaimed(context));
+        drop(owner_pin);
+        thaw_arena_reset();
+        assert!(was_reclaimed(owner) && was_reclaimed(cell) && was_reclaimed(context));
+        drop(context_pin);
+    })
+    .join()
+    .unwrap();
+}
+
+/// The owner is also held by something other than the weakened environment (here a second, unconditional environment
+/// that captures it through its own cell): it must survive every reset, and so must the weakened environment.
+#[test]
+fn an_owner_held_by_another_environment_survives_the_weakened_one() {
+    std::thread::spawn(|| {
+        thaw_arena_enable_tracing();
+        let owner = thaw_arena_alloc(16, 8) as usize;
+        let weak_context = context_of(context_of(owner));
+        let other_context = context_of(context_of(owner));
+        let weak_pin = ArenaRoot::new(weak_context);
+        let other_pin = ArenaRoot::new(other_context);
+        assert!(weaken_pin(weak_context, &[owner]));
+        for _ in 0..3 {
+            thaw_arena_reset();
+            assert!(
+                !was_reclaimed(owner)
+                    && !was_reclaimed(weak_context)
+                    && !was_reclaimed(other_context),
+                "the owner is reachable from the other environment"
+            );
+        }
+        // the other holder goes away: now nothing else reaches the owner
+        drop(other_pin);
+        thaw_arena_reset();
+        assert!(was_reclaimed(owner) && was_reclaimed(weak_context));
+        drop(weak_pin);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn a_strengthened_pin_is_unconditional_again() {
     std::thread::spawn(|| {
         thaw_arena_enable_tracing();

@@ -180,13 +180,36 @@
     return `GMT${sign}${hourText}${minuteText}`;
   }
 
+  const INTL_TIME_PART_TYPES = new Set(['hour', 'minute', 'second', 'dayPeriod', 'fractionalSecond']);
+  const INTL_DATE_ZONE_GLUE = new WeakMap();
+  // A zone name after date-only fields joins like a time does (CLDR's date-time glue: ", ",
+  // " at ", " um ", ...), and the glue width follows the date fields (a long month uses the long
+  // glue). Read it off the same date fields formatted with an hour.
+  function intlDateZoneGlue(dtf) {
+    if (INTL_DATE_ZONE_GLUE.has(dtf)) return INTL_DATE_ZONE_GLUE.get(dtf);
+    let glue = ', ';
+    try {
+      const fields = { weekday: dtf._weekday, era: dtf._era, year: dtf._year, month: dtf._month, day: dtf._day, timeZone: 'UTC' };
+      const text = parts => parts.map(part => part.value).join('');
+      const dateOnly = text(new DateTimeFormatImpl(dtf.locale, fields).formatToParts(0));
+      const probe = new DateTimeFormatImpl(dtf.locale, { ...fields, hour: 'numeric' }).formatToParts(0);
+      const index = probe.findIndex(part => part.type === 'hour');
+      const head = text(probe.slice(0, index));
+      // The glue is what the hour adds after the date text (the date's own trailing literal, such
+      // as Japanese "日", stays with the date).
+      if (index > 0 && head.startsWith(dateOnly) && head.length > dateOnly.length) glue = head.slice(dateOnly.length);
+    } catch (_) {}
+    INTL_DATE_ZONE_GLUE.set(dtf, glue);
+    return glue;
+  }
+
   function intlTimeZoneName(style, zoned, locale) {
     if (style === 'longOffset') {
       return intlOffsetString(zoned.offsetMinutes, true);
     }
     if (style === 'long') {
       if (typeof __thaw_intl_time_zone_name === 'function') {
-        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, false);
+        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, 'long');
         if (name) return name;
       }
       // Real per-zone English long name (e.g. "Eastern Daylight
@@ -200,12 +223,16 @@
     }
     if (style === 'longGeneric') {
       if (typeof __thaw_intl_time_zone_name === 'function') {
-        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, true);
+        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, 'longGeneric');
         if (name) return name;
       }
       // Same table, DST-independent form (e.g. "Eastern Time" rather
       // than "Eastern Standard/Daylight Time").
       return zoned.longGenericName != null ? zoned.longGenericName : intlOffsetString(zoned.offsetMinutes, true);
+    }
+    if ((style === 'short' || style === 'shortGeneric') && typeof __thaw_intl_time_zone_name === 'function') {
+      const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, style);
+      if (name) return name;
     }
     // 'short' / 'shortOffset' / 'shortGeneric' -- 'shortOffset' always
     // wants a numeric offset; the others prefer `jiff`'s own
@@ -589,7 +616,7 @@
       this._timeStyle = opts.timeStyle;
       if (this._dateStyle !== undefined || this._timeStyle !== undefined) {
         if (['weekday', 'era', 'year', 'month', 'day', 'hour', 'minute', 'second', 'dayPeriod', 'fractionalSecondDigits'].some(key => opts[key] !== undefined)) {
-          throw new TypeError('dateStyle/timeStyle can not be used with individual field options');
+          throw new TypeError('Invalid option : option');
         }
         for (const [key, value] of [['dateStyle', this._dateStyle], ['timeStyle', this._timeStyle]]) {
           if (value !== undefined && !['full', 'long', 'medium', 'short'].includes(value)) {
@@ -693,19 +720,31 @@
         if (this._timeStyle) result.timeStyle = this._timeStyle;
         return result;
       }
+      if (this._hour) {
+        result.hourCycle = this._hourCycle;
+        result.hour12 = this._hourCycle === 'h11' || this._hourCycle === 'h12';
+      }
       if (this._weekday) result.weekday = this._weekday;
       if (this._era) result.era = this._era;
       if (this._year) result.year = this._year;
       if (this._month) result.month = this._month;
       if (this._day) result.day = this._day;
-      if (this._hour) {
-        result.hour = this._hour;
-        result.hourCycle = this._hourCycle;
-        result.hour12 = this._hourCycle === 'h11' || this._hourCycle === 'h12';
-      }
-      if (this._minute) result.minute = this._minute;
-      if (this._second) result.second = this._second;
       if (this._dayPeriod) result.dayPeriod = this._dayPeriod;
+      if (this._hour || this._minute || this._second) {
+        // The resolved width is the one the chosen pattern really renders ("HH" -> "2-digit"), so
+        // format a probe instant whose fields have one digit and read the part lengths back.
+        const probe = new DateTimeFormatImpl(this.locale, {
+          hour: this._hour, minute: this._minute, second: this._second,
+          hourCycle: this._hour ? this._hourCycle : undefined, timeZone: 'UTC',
+        }).formatToParts(Date.UTC(2024, 0, 1, 9, 5, 5));
+        const width = (type, requested) => {
+          const part = probe.find(p => p.type === type);
+          return part && part.value.length > 1 ? '2-digit' : requested;
+        };
+        if (this._hour) result.hour = width('hour', this._hour);
+        if (this._minute) result.minute = width('minute', this._minute);
+        if (this._second) result.second = width('second', this._second);
+      }
       if (this._fractionalSecondDigits !== undefined) result.fractionalSecondDigits = this._fractionalSecondDigits;
       if (this._timeZoneName) result.timeZoneName = this._timeZoneName;
       return result;
@@ -932,7 +971,10 @@
         }
       }
       if (this._timeZoneName) {
-        if (parts.length) parts.push({ type: 'literal', value: ' ' });
+        if (parts.length) {
+          const hasTime = parts.some(part => INTL_TIME_PART_TYPES.has(part.type));
+          parts.push({ type: 'literal', value: hasTime ? ' ' : intlDateZoneGlue(this) });
+        }
         parts.push({ type: 'timeZoneName', value: intlTimeZoneName(this._timeZoneName, zoned, this.locale) });
       }
       // `icu_datetime` renders a non-Gregorian `relatedYear` (Chinese/Dangi)
