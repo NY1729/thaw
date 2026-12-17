@@ -2674,92 +2674,42 @@
     globalThis.Intl.RelativeTimeFormat = RelativeTimeFormat;
   }
 
-  // `Intl.DisplayNames`/`Intl.DurationFormat`. Neither is provided by the
-  // native icu4x primitives this file wraps, so both are pure-JS tables.
-  // The tables are keyed by *language* so a new language is added by
-  // dropping another entry into `DISPLAY_NAMES_TABLES`/`DURATION_TABLES`
-  // (an unknown language falls back to `en`).
-  const DISPLAY_NAMES_TABLES = {
-    en: {
-      language: {
-        en: 'English', fr: 'French', de: 'German', es: 'Spanish',
-        ja: 'Japanese', zh: 'Chinese', ko: 'Korean', ru: 'Russian',
-        ar: 'Arabic', pt: 'Portuguese', it: 'Italian',
-      },
-      region: {
-        US: 'United States', GB: 'United Kingdom', JP: 'Japan',
-        FR: 'France', DE: 'Germany', CN: 'China', KR: 'South Korea',
-        CA: 'Canada', AU: 'Australia', IN: 'India',
-      },
-      script: {
-        Latn: 'Latin', Cyrl: 'Cyrillic', Hans: 'Simplified Han',
-        Hant: 'Traditional Han', Jpan: 'Japanese', Kore: 'Korean',
-        Arab: 'Arabic', Grek: 'Greek', Hebr: 'Hebrew',
-      },
-      currency: {
-        USD: 'US Dollar', EUR: 'Euro', JPY: 'Japanese Yen',
-        GBP: 'British Pound', CNY: 'Chinese Yuan',
-      },
-    },
-    ja: {
-      language: {
-        en: '英語', fr: 'フランス語', de: 'ドイツ語', es: 'スペイン語',
-        ja: '日本語', zh: '中国語', ko: '韓国語', ru: 'ロシア語',
-        ar: 'アラビア語', pt: 'ポルトガル語', it: 'イタリア語',
-      },
-      region: {
-        US: 'アメリカ合衆国', GB: 'イギリス', JP: '日本', FR: 'フランス',
-        DE: 'ドイツ', CN: '中国', KR: '韓国', CA: 'カナダ',
-        AU: 'オーストラリア', IN: 'インド',
-      },
-      script: {
-        Latn: 'ラテン文字', Cyrl: 'キリル文字', Hans: '簡体字',
-        Hant: '繁体字', Jpan: '日本語', Kore: 'ハングル', Arab: 'アラビア文字',
-      },
-      currency: {
-        USD: '米ドル', EUR: 'ユーロ', JPY: '日本円', GBP: '英ポンド',
-        CNY: '中国人民元',
-      },
-    },
-  };
+  // `Intl.DisplayNames`: names come from baked CLDR data through `__thaw_intl_display_name` (icu4x display-name
+  // markers for language/region/script, `CurrencyDisplaynameV1`, and the generated calendar/dateTimeField tables).
   const DISPLAY_NAMES_TYPES = ['language', 'region', 'script', 'currency', 'calendar', 'dateTimeField'];
-
-  function primarylanguage(locale) {
-    const language = String(locale || 'en').split('-')[0].toLowerCase();
-    return DISPLAY_NAMES_TABLES[language] ? language : 'en';
+  function displayNamesOption(value, allowed, fallback, name) {
+    if (value === undefined) return fallback;
+    const text = String(value);
+    if (!allowed.includes(text)) throw new RangeError(`Value ${text} out of range for Intl.DisplayNames options property ${name}`);
+    return text;
   }
 
   class DisplayNames {
     constructor(locales, options) {
-      const opts = options || {};
-      this.locale = intlRequestedLocale(locales, 'en');
-      this._language = primarylanguage(this.locale);
-      this._type = opts.type === undefined ? 'language' : String(opts.type);
-      this._style = opts.style === undefined ? 'long' : String(opts.style);
-      this._fallback = opts.fallback === undefined ? 'code' : String(opts.fallback);
-      if (!DISPLAY_NAMES_TYPES.includes(this._type)) {
-        throw new RangeError(`Invalid type: ${this._type}`);
+      if (new.target === undefined) throw new TypeError("Constructor Intl.DisplayNames requires 'new'");
+      this.locale = intlRequestedLocale(locales, 'en').replace(/-u(?:-[a-z0-9]{2,8})+/gi, '');
+      if (options === undefined) throw new TypeError('invalid_argument');
+      if (options === null || (typeof options !== 'object' && typeof options !== 'function')) {
+        throw new TypeError('invalid_argument');
       }
+      this._style = displayNamesOption(options.style, ['narrow', 'short', 'long'], 'long', 'style');
+      this._type = displayNamesOption(options.type, DISPLAY_NAMES_TYPES, undefined, 'type');
+      if (this._type === undefined) throw new TypeError('invalid_argument');
+      this._fallback = displayNamesOption(options.fallback, ['code', 'none'], 'code', 'fallback');
+      this._languageDisplay = displayNamesOption(options.languageDisplay, ['dialect', 'standard'], 'dialect', 'languageDisplay');
     }
 
     of(code) {
-      const table = DISPLAY_NAMES_TABLES[this._language][this._type];
-      const raw = String(code);
-      const normalized = this._type === 'region' || this._type === 'currency' ? raw.toUpperCase()
-        : this._type === 'language' ? raw.toLowerCase()
-        : this._type === 'script' ? raw[0].toUpperCase() + raw.slice(1).toLowerCase() : raw;
-      const value = table !== undefined && Object.prototype.hasOwnProperty.call(table, normalized) ? table[normalized] : undefined;
-      if (value !== undefined) return value;
-      return this._fallback === 'none' ? undefined : normalized;
+      const result = JSON.parse(__thaw_intl_display_name(this.locale, this._type, this._style, this._languageDisplay, String(code)));
+      if (result.e) throw new RangeError('invalid_argument');
+      if (result.v !== undefined) return result.v;
+      return this._fallback === 'none' ? undefined : result.c;
     }
 
     resolvedOptions() {
-      return {
-        locale: this.locale,
-        style: this._style,
-        type: this._type,
-        fallback: this._fallback,
-      };
+      const resolved = { locale: this.locale, style: this._style, type: this._type, fallback: this._fallback };
+      if (this._type === 'language') resolved.languageDisplay = this._languageDisplay;
+      return resolved;
     }
   }
 

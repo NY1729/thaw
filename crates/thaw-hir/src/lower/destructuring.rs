@@ -33,6 +33,65 @@ impl<'a> FnLowerer<'a> {
         statements.extend(self.lower_stmt_seq(&looped)?);
         Ok(HirExpr::Var(items))
     }
+    /// The item type an array pattern pulls from a class instance whose `[Symbol.iterator]` is a method (a generator
+    /// or one returning an iterator object), through the method's declared result.
+    pub(super) fn class_iterable_element_type(&self, ty: &HirType) -> Option<HirType> {
+        let class = class_name_from_type(ty)?;
+        let signature = self.signatures.get(&class_method_symbol(class, "__thaw_symbol_iterator"))?;
+        iterable_element_type(&signature.ret)
+    }
+
+    /// A dynamic (`Json` / `JsValue`) array-pattern source as a Json array: a live thaw-js iterable or a reified
+    /// compiled generator (`__thawNativeIterator`) has its needed prefix collected, anything else is left as is.
+    /// Returns the bound normalized source.
+    pub(super) fn normalize_dynamic_iterable(
+        &mut self,
+        array_pattern: &swc_ecma_ast::ArrayPat,
+        value: HirExpr,
+        ty: &HirType,
+        statements: &mut Vec<HirStmt>,
+    ) -> Result<HirExpr, String> {
+        let value = self.bind_destructure_source_once(value, ty, statements);
+        let json = if *ty == HirType::JsValue {
+            self.coerce_to_declared(&HirType::Json, value)?
+        } else {
+            value
+        };
+        let source = format!("__thaw_iter_norm_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(source.clone(), HirType::Json);
+        statements.push(HirStmt::Let(source.clone(), HirType::Json, json));
+        let mut collect = Vec::new();
+        let items = self.collect_iterable_prefix(
+            array_pattern, HirExpr::Var(source.clone()), &HirType::Json, &HirType::Json, &mut collect)?;
+        collect.push(HirStmt::Return(Some(
+            self.coerce_to_declared(&HirType::Json, items)?,
+        )));
+        let is_iterable = HirExpr::Conditional(
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_json_is_live_iterable".into())),
+                vec![HirExpr::Var(source.clone())],
+            )),
+            Box::new(HirExpr::Lit(HirLit::Bool(true))),
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_json_is_native_iterator".into())),
+                vec![HirExpr::Var(source.clone())],
+            )),
+            HirType::Bool,
+        );
+        let normalized = HirExpr::Conditional(
+            Box::new(is_iterable),
+            Box::new(HirExpr::Block(collect)),
+            Box::new(HirExpr::Var(source)),
+            HirType::Json,
+        );
+        let norm = format!("__thaw_iter_norm_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(norm.clone(), HirType::Json);
+        statements.push(HirStmt::Let(norm.clone(), HirType::Json, normalized));
+        Ok(HirExpr::Var(norm))
+    }
+
     /// A `= default` on a destructured field: an empty array literal takes the field's array
     /// type (`{ list = [] }` over `list?: string[]` is a `string[]`, not `number[]`).
     fn lower_field_default(&mut self, default: &Expr, field_type: &HirType) -> Result<HirExpr, String> {
@@ -161,37 +220,9 @@ impl<'a> FnLowerer<'a> {
             if matches!(ty, HirType::Json | HirType::JsValue)
                 && !matches!(&value, HirExpr::Var(name) if name.starts_with("__thaw_iter_norm_"))
             {
-                let value = self.bind_destructure_source_once(value, ty, statements);
-                let json = if *ty == HirType::JsValue {
-                    self.coerce_to_declared(&HirType::Json, value)?
-                } else {
-                    value
-                };
-                let source = format!("__thaw_iter_norm_{}", self.next_binding);
-                self.next_binding += 1;
-                self.scope.insert(source.clone(), HirType::Json);
-                statements.push(HirStmt::Let(source.clone(), HirType::Json, json));
-                let mut collect = Vec::new();
-                let items = self.collect_iterable_prefix(
-                    array_pattern, HirExpr::Var(source.clone()), &HirType::Json, &HirType::Json, &mut collect)?;
-                collect.push(HirStmt::Return(Some(
-                    self.coerce_to_declared(&HirType::Json, items)?,
-                )));
-                let normalized = HirExpr::Conditional(
-                    Box::new(HirExpr::Call(
-                        Box::new(HirExpr::Var("__thaw_json_is_live_iterable".into())),
-                        vec![HirExpr::Var(source.clone())],
-                    )),
-                    Box::new(HirExpr::Block(collect)),
-                    Box::new(HirExpr::Var(source)),
-                    HirType::Json,
-                );
-                let norm = format!("__thaw_iter_norm_{}", self.next_binding);
-                self.next_binding += 1;
-                self.scope.insert(norm.clone(), HirType::Json);
-                statements.push(HirStmt::Let(norm.clone(), HirType::Json, normalized));
+                let norm = self.normalize_dynamic_iterable(array_pattern, value, ty, statements)?;
                 return self.lower_binding_pattern_impl(
-                    pattern, HirExpr::Var(norm), &HirType::Json, statements, immutable);
+                    pattern, norm, &HirType::Json, statements, immutable);
             }
         }
         // `const [a, b] = buffer`: the elements are read from a widened copy.
@@ -204,7 +235,7 @@ impl<'a> FnLowerer<'a> {
         // `const [a, b] = iterable|generator`: step the iterator only as far as the
         // pattern needs (closing it afterwards), then destructure the collected prefix.
         if let Pat::Array(array_pattern) = pattern {
-            if let Some(element) = iterable_element_type(ty) {
+            if let Some(element) = iterable_element_type(ty).or_else(|| self.class_iterable_element_type(ty)) {
                 let collected =
                     self.collect_iterable_prefix(array_pattern, value, ty, &element, statements)?;
                 let collected_type = HirType::Array(Box::new(element));

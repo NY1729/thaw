@@ -367,7 +367,48 @@ impl<'a> FnLowerer<'a> {
                         let plain = self.coerce_primitive_to_string(HirExpr::Var(name.clone()))?;
                         let mut result = plain;
                         // Date: the `{"timestamp": N}` shape a Date takes in a Json value
-                        if let Ok((locales, options)) = self.lower_intl_arguments(&call.args, INTL_DATE_OPTIONS, &label) {
+                        let date_arguments = self.lower_intl_arguments(&call.args, INTL_DATE_OPTIONS, &label);
+                        let number_arguments = if property.sym == *"toLocaleString" {
+                            Some(self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, &label))
+                        } else {
+                            None
+                        };
+                        // options neither formatter takes: the engine formats them (the whole program reroutes), never
+                        // a silently plain string
+                        if let (Err(reason), Some(Err(_))) = (&date_arguments, &number_arguments) {
+                            if self.intl_invalid_literal_unit(&call.args).is_none() {
+                                return Err(reason.clone());
+                            }
+                        }
+                        // a Date's own options (`timeZone`, `dateStyle`, ..) are ignored by a number receiver, which
+                        // then formats with the locale alone
+                        let number_arguments = match number_arguments {
+                            Some(Err(_)) if date_arguments.is_ok() && call.args.len() > 1 => {
+                                Some(self.lower_intl_arguments(&call.args[..1], INTL_NUMBER_OPTIONS, &label))
+                            }
+                            other => other,
+                        };
+                        let throw_unsupported = |reason: &str| {
+                            HirExpr::ThrowValue(
+                                Box::new(HirExpr::Lit(HirLit::Str(format!("\u{1}TypeError\u{1}unsupported on thaw-js: {reason}")))),
+                                Box::new(HirExpr::Lit(HirLit::Str(String::new()))),
+                            )
+                        };
+                        if let Err(reason) = &date_arguments {
+                            if property.sym == *"toLocaleString" {
+                                let is_date = HirExpr::Call(
+                                    Box::new(HirExpr::Var("__thaw_json_is_date_shape".to_string())),
+                                    vec![HirExpr::Var(name.clone())],
+                                );
+                                result = HirExpr::Conditional(
+                                    Box::new(is_date),
+                                    Box::new(throw_unsupported(reason)),
+                                    Box::new(result),
+                                    HirType::Str,
+                                );
+                            }
+                        }
+                        if let Ok((locales, options)) = date_arguments {
                             let kind = match property.sym.as_ref() {
                                 "toLocaleDateString" => 1.0,
                                 "toLocaleTimeString" => 2.0,
@@ -404,9 +445,11 @@ impl<'a> FnLowerer<'a> {
                             }))?;
                             // options the number formatter does not take keep what the Date branch (or the plain
                             // string form) does
-                            if let Ok((locales, options)) =
-                                self.lower_intl_arguments(&call.args, INTL_NUMBER_OPTIONS, &label)
-                            {
+                            let number_error = match &number_arguments {
+                                Some(Err(reason)) => Some(reason.clone()),
+                                _ => None,
+                            };
+                            if let Some(Ok((locales, options))) = number_arguments {
                                 let number = self.coerce_primitive_to_number(HirExpr::Var(name.clone()))?;
                                 let formatted = HirExpr::Call(
                                     Box::new(HirExpr::Var("__thaw_intl_number".to_string())),
@@ -422,6 +465,13 @@ impl<'a> FnLowerer<'a> {
                                     Box::new(HirExpr::Lit(HirLit::Str(String::new()))),
                                 );
                                 result = HirExpr::Conditional(Box::new(is_number), Box::new(thrown), Box::new(result), HirType::Str);
+                            } else if let Some(reason) = number_error {
+                                result = HirExpr::Conditional(
+                                    Box::new(is_number),
+                                    Box::new(throw_unsupported(&reason)),
+                                    Box::new(result),
+                                    HirType::Str,
+                                );
                             }
                         }
                         return self.wrap_call_argument_bindings(result, &[(name, receiver_type.clone(), receiver)]);
