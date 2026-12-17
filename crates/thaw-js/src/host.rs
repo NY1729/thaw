@@ -9760,7 +9760,19 @@ pub extern "C" fn thaw_tjs_drain_next_ticks() {
                 terminate_process(&mut p.interp, code);
             }
             if let Err(c) = r {
-                eprintln!("{}", classify(&mut p.interp, c));
+                // the report is the thrown Error as Node prints it (own properties, the emitter that threw it),
+                // printed after the `exit` listeners ran, which see code 1
+                let report = match &c {
+                    Ctl::Throw(v @ Value::Object(_))
+                        if matches!(p.interp.get(v, "message"), Ok(Value::Str(_))) =>
+                    {
+                        Some(uncaught_report_text(&mut p.interp, v))
+                    }
+                    _ => None,
+                };
+                let shown = classify(&mut p.interp, c).to_string();
+                p.interp.emit_exit_once(1);
+                eprintln!("{}", report.unwrap_or(shown));
                 terminate_process(&mut p.interp, 1);
             }
             Ok::<(), HostError>(())

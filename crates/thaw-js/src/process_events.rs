@@ -479,7 +479,9 @@ fn emit_event(it: &mut Interp, this: &Value, a: &[Value]) -> R<Value> {
                         "Socket".to_string()
                     } else {
                         match it.get(this, "constructor").and_then(|c| it.get(&c, "name")) {
-                            Ok(Value::Str(name)) if &*name != "EventEmitter" && &*name != "Object" => {
+                            Ok(Value::Str(name))
+                                if &*name != "EventEmitter" && &*name != "Object" =>
+                            {
                                 name.to_string()
                             }
                             _ => String::new(),
