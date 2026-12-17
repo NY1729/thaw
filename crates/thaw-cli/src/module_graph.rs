@@ -2375,6 +2375,28 @@ fn declaration_names(declaration: &Decl) -> Vec<String> {
     }
 }
 
+/// Whether the module's top-level code (outside any function body) calls `main(..)` itself, as in
+/// `if (process.argv[1] === fileURLToPath(import.meta.url)) await main()`. Such an entry must not also
+/// have `main` auto-invoked, or it would run twice.
+fn top_level_calls_main(module: &Module) -> bool {
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_call_expr(&mut self, call: &CallExpr) {
+            if let Callee::Expr(callee) = &call.callee {
+                if matches!(callee.as_ref(), Expr::Ident(id) if id.sym.as_ref() == "main") {
+                    self.0 = true;
+                }
+            }
+            call.visit_children_with(self);
+        }
+        fn visit_function(&mut self, _: &thaw_parser::ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &thaw_parser::ast::ArrowExpr) {}
+    }
+    let mut finder = Finder(false);
+    module.visit_with(&mut finder);
+    finder.0
+}
+
 fn declared_names(module: &Module) -> Vec<String> {
     module
         .body
@@ -2849,7 +2871,9 @@ pub(crate) fn bundle_with_named_source_transform(
         let own = declared_names(&module.module)
             .into_iter()
             .map(|name| {
-                let symbol = if index == entry_index && matches!(name.as_str(), "main" | "handler")
+                let symbol = if index == entry_index
+                    && matches!(name.as_str(), "main" | "handler")
+                    && !(name == "main" && top_level_calls_main(&module.module))
                 {
                     name.clone()
                 } else {
@@ -2990,7 +3014,10 @@ pub(crate) fn bundle_with_named_source_transform(
         let mut external_bindings: HashSet<String> = HashSet::new();
         let import_meta_url = file_url(&modules[index].path);
         for name in declared_names(&modules[index].module) {
-            let replacement = if is_entry && matches!(name.as_str(), "main" | "handler") {
+            let replacement = if is_entry
+                && matches!(name.as_str(), "main" | "handler")
+                && !(name == "main" && top_level_calls_main(&modules[index].module))
+            {
                 name.clone()
             } else {
                 // Do not contain HIR's reserved `__thaw_` specialization
