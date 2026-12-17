@@ -61,7 +61,7 @@
       const tag = INTL_LOCALE_TAGS.has(candidate) ? INTL_LOCALE_TAGS.get(candidate) : `${candidate}`;
       if (typeof __thaw_intl_locale_parse === 'function') {
         const parsed = JSON.parse(__thaw_intl_locale_parse(tag));
-        if (!parsed.valid) throw new RangeError(`Invalid language tag: ${tag}`);
+        if (!parsed.valid) throw new RangeError('Incorrect locale information provided');
         if (!seen.has(parsed.tag)) {
           seen.add(parsed.tag);
           canonical.push(parsed);
@@ -180,13 +180,36 @@
     return `GMT${sign}${hourText}${minuteText}`;
   }
 
+  const INTL_TIME_PART_TYPES = new Set(['hour', 'minute', 'second', 'dayPeriod', 'fractionalSecond']);
+  const INTL_DATE_ZONE_GLUE = new WeakMap();
+  // A zone name after date-only fields joins like a time does (CLDR's date-time glue: ", ",
+  // " at ", " um ", ...), and the glue width follows the date fields (a long month uses the long
+  // glue). Read it off the same date fields formatted with an hour.
+  function intlDateZoneGlue(dtf) {
+    if (INTL_DATE_ZONE_GLUE.has(dtf)) return INTL_DATE_ZONE_GLUE.get(dtf);
+    let glue = ', ';
+    try {
+      const fields = { weekday: dtf._weekday, era: dtf._era, year: dtf._year, month: dtf._month, day: dtf._day, timeZone: 'UTC' };
+      const text = parts => parts.map(part => part.value).join('');
+      const dateOnly = text(new DateTimeFormatImpl(dtf.locale, fields).formatToParts(0));
+      const probe = new DateTimeFormatImpl(dtf.locale, { ...fields, hour: 'numeric' }).formatToParts(0);
+      const index = probe.findIndex(part => part.type === 'hour');
+      const head = text(probe.slice(0, index));
+      // The glue is what the hour adds after the date text (the date's own trailing literal, such
+      // as Japanese "日", stays with the date).
+      if (index > 0 && head.startsWith(dateOnly) && head.length > dateOnly.length) glue = head.slice(dateOnly.length);
+    } catch (_) {}
+    INTL_DATE_ZONE_GLUE.set(dtf, glue);
+    return glue;
+  }
+
   function intlTimeZoneName(style, zoned, locale) {
     if (style === 'longOffset') {
       return intlOffsetString(zoned.offsetMinutes, true);
     }
     if (style === 'long') {
       if (typeof __thaw_intl_time_zone_name === 'function') {
-        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, false);
+        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, 'long');
         if (name) return name;
       }
       // Real per-zone English long name (e.g. "Eastern Daylight
@@ -200,12 +223,16 @@
     }
     if (style === 'longGeneric') {
       if (typeof __thaw_intl_time_zone_name === 'function') {
-        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, true);
+        const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, 'longGeneric');
         if (name) return name;
       }
       // Same table, DST-independent form (e.g. "Eastern Time" rather
       // than "Eastern Standard/Daylight Time").
       return zoned.longGenericName != null ? zoned.longGenericName : intlOffsetString(zoned.offsetMinutes, true);
+    }
+    if ((style === 'short' || style === 'shortGeneric') && typeof __thaw_intl_time_zone_name === 'function') {
+      const name = __thaw_intl_time_zone_name(locale, zoned.timeZone, zoned.timestampMs, zoned.offsetMinutes, style);
+      if (name) return name;
     }
     // 'short' / 'shortOffset' / 'shortGeneric' -- 'shortOffset' always
     // wants a numeric offset; the others prefer `jiff`'s own
@@ -284,10 +311,10 @@
 
   // Real ECMA-402 constructors throw a `RangeError` for an option value
   // outside its enum (rather than silently substituting the default).
-  function intlEnumOption(value, allowed, fallback, name) {
+  function intlEnumOption(value, allowed, fallback, name, owner) {
     if (value === undefined) return fallback;
     const text = String(value);
-    if (!allowed.includes(text)) throw new RangeError(`Invalid ${name}: ${text}`);
+    if (!allowed.includes(text)) throw new RangeError(`Value ${text} out of range for ${owner} options property ${name}`);
     return text;
   }
 
@@ -335,6 +362,39 @@
       (mode === 'halfFloor' && (aboveHalf || (tie && negative)))
     );
     return increment ? intlIncrementDecimal(kept) : kept;
+  }
+
+  // Rounds `digits * 10^-scale` to a multiple of `increment * 10^-maxFrac` (ECMA-402 `roundingIncrement`),
+  // exactly, in BigInt. Returns the units as digits at scale `maxFrac`.
+  const INTL_ROUNDING_INCREMENTS = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000];
+  function intlRoundToIncrement(digits, scale, maxFrac, increment, negative, mode) {
+    const unit = BigInt(maxFrac);
+    const step = BigInt(increment);
+    let value = BigInt(digits);
+    let denominator;
+    if (scale <= unit) {
+      value *= 10n ** (unit - scale);
+      denominator = step;
+    } else {
+      denominator = 10n ** (scale - unit) * step;
+    }
+    let quotient = value / denominator;
+    const remainder = value % denominator;
+    if (remainder !== 0n) {
+      const twice = remainder * 2n;
+      const aboveHalf = twice > denominator;
+      const tie = twice === denominator;
+      const up = mode === 'expand' ||
+        (mode === 'ceil' && !negative) ||
+        (mode === 'floor' && negative) ||
+        (mode === 'halfExpand' && (aboveHalf || tie)) ||
+        (mode === 'halfTrunc' && aboveHalf) ||
+        (mode === 'halfEven' && (aboveHalf || (tie && quotient % 2n !== 0n))) ||
+        (mode === 'halfCeil' && (aboveHalf || (tie && !negative))) ||
+        (mode === 'halfFloor' && (aboveHalf || (tie && negative)));
+      if (up) quotient += 1n;
+    }
+    return { digits: (quotient * step).toString(), scale: unit };
   }
 
   // Rounds a *signed* value to the nearest multiple of `increment` under
@@ -556,7 +616,7 @@
       this._timeStyle = opts.timeStyle;
       if (this._dateStyle !== undefined || this._timeStyle !== undefined) {
         if (['weekday', 'era', 'year', 'month', 'day', 'hour', 'minute', 'second', 'dayPeriod', 'fractionalSecondDigits'].some(key => opts[key] !== undefined)) {
-          throw new TypeError('dateStyle/timeStyle can not be used with individual field options');
+          throw new TypeError('Invalid option : option');
         }
         for (const [key, value] of [['dateStyle', this._dateStyle], ['timeStyle', this._timeStyle]]) {
           if (value !== undefined && !['full', 'long', 'medium', 'short'].includes(value)) {
@@ -660,19 +720,31 @@
         if (this._timeStyle) result.timeStyle = this._timeStyle;
         return result;
       }
+      if (this._hour) {
+        result.hourCycle = this._hourCycle;
+        result.hour12 = this._hourCycle === 'h11' || this._hourCycle === 'h12';
+      }
       if (this._weekday) result.weekday = this._weekday;
       if (this._era) result.era = this._era;
       if (this._year) result.year = this._year;
       if (this._month) result.month = this._month;
       if (this._day) result.day = this._day;
-      if (this._hour) {
-        result.hour = this._hour;
-        result.hourCycle = this._hourCycle;
-        result.hour12 = this._hourCycle === 'h11' || this._hourCycle === 'h12';
-      }
-      if (this._minute) result.minute = this._minute;
-      if (this._second) result.second = this._second;
       if (this._dayPeriod) result.dayPeriod = this._dayPeriod;
+      if (this._hour || this._minute || this._second) {
+        // The resolved width is the one the chosen pattern really renders ("HH" -> "2-digit"), so
+        // format a probe instant whose fields have one digit and read the part lengths back.
+        const probe = new DateTimeFormatImpl(this.locale, {
+          hour: this._hour, minute: this._minute, second: this._second,
+          hourCycle: this._hour ? this._hourCycle : undefined, timeZone: 'UTC',
+        }).formatToParts(Date.UTC(2024, 0, 1, 9, 5, 5));
+        const width = (type, requested) => {
+          const part = probe.find(p => p.type === type);
+          return part && part.value.length > 1 ? '2-digit' : requested;
+        };
+        if (this._hour) result.hour = width('hour', this._hour);
+        if (this._minute) result.minute = width('minute', this._minute);
+        if (this._second) result.second = width('second', this._second);
+      }
       if (this._fractionalSecondDigits !== undefined) result.fractionalSecondDigits = this._fractionalSecondDigits;
       if (this._timeZoneName) result.timeZoneName = this._timeZoneName;
       return result;
@@ -899,7 +971,10 @@
         }
       }
       if (this._timeZoneName) {
-        if (parts.length) parts.push({ type: 'literal', value: ' ' });
+        if (parts.length) {
+          const hasTime = parts.some(part => INTL_TIME_PART_TYPES.has(part.type));
+          parts.push({ type: 'literal', value: hasTime ? ' ' : intlDateZoneGlue(this) });
+        }
         parts.push({ type: 'timeZoneName', value: intlTimeZoneName(this._timeZoneName, zoned, this.locale) });
       }
       // `icu_datetime` renders a non-Gregorian `relatedYear` (Chinese/Dangi)
@@ -1235,13 +1310,23 @@
       if (!['standard', 'accounting'].includes(this._currencySign)) {
         throw new RangeError(`Invalid currencySign: ${this._currencySign}`);
       }
-      this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode');
+      this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode', 'Intl.NumberFormat');
+      this._roundingIncrement = opts.roundingIncrement === undefined ? 1 : Number(opts.roundingIncrement);
+      if (!INTL_ROUNDING_INCREMENTS.includes(this._roundingIncrement)) {
+        throw new RangeError('roundingIncrement value is out of range.');
+      }
+      if (this._roundingIncrement !== 1) {
+        if (this._significant) throw new TypeError('RoundingType is not fractionDigits');
+        if (this._maximumFractionDigits !== this._minimumFractionDigits) {
+          throw new RangeError('maximumFractionDigits value is out of range.');
+        }
+      }
       this._numberingSystem = opts.numberingSystem;
       const requestedNotation = opts.notation === undefined ? 'standard' : String(opts.notation);
       if (!['standard', 'scientific', 'engineering', 'compact'].includes(requestedNotation)) {
         throw new RangeError(`Invalid notation: ${requestedNotation}`);
       }
-      this._compactDisplay = intlEnumOption(opts.compactDisplay, ['short', 'long'], 'short', 'compactDisplay');
+      this._compactDisplay = intlEnumOption(opts.compactDisplay, ['short', 'long'], 'short', 'compactDisplay', 'Intl.NumberFormat');
       // `scientific`/`engineering`/`compact` are implemented for the plain
       // decimal style only (the overwhelmingly common case); anything else
       // keeps standard formatting and reports `standard`, so
@@ -1317,7 +1402,8 @@
         : typeof value === 'string' ? value.trim()
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
             !Number.isFinite(value * 100) ? String(value)
-        : null;
+        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && this._roundingIncrement !== 1
+          ? intlExpandExponential(String(value)) : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
       if (!match) return null;
@@ -1365,9 +1451,16 @@
         locale: this.locale,
         numberingSystem: resolvedLocale && resolvedLocale.numberingSystem ? resolvedLocale.numberingSystem : 'latn',
         style: this._style,
-        useGrouping: this._useGrouping,
-        minimumIntegerDigits: this._minimumIntegerDigits,
       };
+      if (this._style === 'unit') {
+        result.unit = this._unit;
+        result.unitDisplay = this._unitDisplay;
+      } else if (this._style === 'currency') {
+        result.currency = this._currency;
+        result.currencyDisplay = this._currencyDisplay;
+        result.currencySign = this._currencySign;
+      }
+      result.minimumIntegerDigits = this._minimumIntegerDigits;
       if (this._significant) {
         result.minimumSignificantDigits = this._minimumSignificantDigits;
         result.maximumSignificantDigits = this._maximumSignificantDigits;
@@ -1379,18 +1472,11 @@
         result.minimumFractionDigits = minFrac;
         result.maximumFractionDigits = Math.max(minFrac, maxFrac);
       }
-      if (this._style === 'unit') {
-        result.unit = this._unit;
-        result.unitDisplay = this._unitDisplay;
-      } else if (this._style === 'currency') {
-        result.currency = this._currency;
-        result.currencyDisplay = this._currencyDisplay;
-        result.currencySign = this._currencySign;
-      }
+      result.useGrouping = this._useGrouping;
       result.notation = this._notation;
       if (this._notation === 'compact') result.compactDisplay = this._compactDisplay;
       result.signDisplay = this._signDisplay;
-      result.roundingIncrement = 1;
+      result.roundingIncrement = this._roundingIncrement;
       result.roundingMode = this._roundingMode;
       result.roundingPriority = 'auto';
       result.trailingZeroDisplay = 'auto';
@@ -1406,7 +1492,7 @@
         : typeof value === 'number' && Number.isFinite(value) && this._style === 'percent' &&
             !Number.isFinite(value * 100) ? String(value)
         // a non-default rounding mode must round the shortest decimal form, not the binary float (1 / 1e-9 is not exact)
-        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && this._roundingMode !== 'halfExpand'
+        : typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && (this._roundingMode !== 'halfExpand' || this._roundingIncrement !== 1 || Math.abs(value) >= 1e21)
           ? intlExpandExponential(String(value)) : null;
       if (text === null) return null;
       const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
@@ -1418,7 +1504,10 @@
       const cut = this._significant
         ? BigInt(Math.max(0, digits.length - this._maximumSignificantDigits))
         : scale > BigInt(this._maximumFractionDigits) ? scale - BigInt(this._maximumFractionDigits) : 0n;
-      if (cut > 0n) {
+      if (this._roundingIncrement !== 1 && !this._significant) {
+        ({ digits, scale } = intlRoundToIncrement(digits, scale, this._maximumFractionDigits, this._roundingIncrement,
+          match[1] === '-', this._roundingMode));
+      } else if (cut > 0n) {
         digits = intlRoundDecimalDigits(digits, cut, match[1] === '-', this._roundingMode);
         scale -= cut;
       }
@@ -2100,13 +2189,14 @@
       const opts = options || {};
       this._useRealLocaleData = typeof __thaw_intl_list_format === 'function';
       this.locale = this._useRealLocaleData ? intlRequestedLocale(locale) : 'en-US';
-      this._type = intlEnumOption(opts.type, ['conjunction', 'disjunction', 'unit'], 'conjunction', 'type');
-      this._style = intlEnumOption(opts.style, ['long', 'short', 'narrow'], 'long', 'style');
+      this._type = intlEnumOption(opts.type, ['conjunction', 'disjunction', 'unit'], 'conjunction', 'type', 'Intl.ListFormat');
+      this._style = intlEnumOption(opts.style, ['long', 'short', 'narrow'], 'long', 'style', 'Intl.ListFormat');
     }
 
     format(list) {
       const items = Array.from(list);
-      if (items.some(item => typeof item !== 'string')) throw new TypeError('ListFormat items must be strings');
+      const bad = items.find(item => typeof item !== 'string');
+      if (bad !== undefined || items.some(item => typeof item !== 'string')) throw new TypeError(`Iterable yielded ${String(bad)} which is not a string`);
       if (this._useRealLocaleData) {
         const kind = this._type === 'disjunction' ? 'or' : this._type === 'unit' ? 'unit' : 'and';
         return __thaw_intl_list_format(this.locale, kind, this._style, JSON.stringify(items));
@@ -2121,7 +2211,8 @@
     // ECMA-402 `formatToParts`: format unique placeholders, then split the result around them.
     formatToParts(list) {
       const items = Array.from(list);
-      if (items.some(item => typeof item !== 'string')) throw new TypeError('ListFormat items must be strings');
+      const bad = items.find(item => typeof item !== 'string');
+      if (bad !== undefined || items.some(item => typeof item !== 'string')) throw new TypeError(`Iterable yielded ${String(bad)} which is not a string`);
       const marks = items.map((_, i) => `\uFDD0${i}\uFDD1`);
       const text = this.format(marks);
       const parts = [];
@@ -2161,11 +2252,27 @@
           throw new TypeError("First argument to Intl.Locale constructor can't be empty or missing");
         }
         const base = INTL_LOCALE_TAGS.has(tag) ? INTL_LOCALE_TAGS.get(tag) : String(tag);
-        const opts = options || {};
+        const opts = options === undefined ? {} : Object(options);
         const original = JSON.parse(__thaw_intl_locale_parse(base));
-        if (!original.valid) throw new RangeError(`Invalid language tag: ${tag}`);
+        if (!original.valid) throw new RangeError('Incorrect locale information provided');
         let effectiveTag = original.tag;
-        const overrides = [['ca', opts.calendar], ['nu', opts.numberingSystem], ['co', opts.collation]]
+        const subtags0 = effectiveTag.split('-');
+        const identity = ['language', 'script', 'region'].map(key => {
+          const value = opts[key];
+          return value === undefined ? original[key] : String(value);
+        });
+        if (identity.some((value, index) => value !== [original.language, original.script, original.region][index])) {
+          const baseLength = 1 + (original.script ? 1 : 0) + (original.region ? 1 : 0);
+          effectiveTag = [...identity.filter(Boolean), ...subtags0.slice(baseLength)].join('-');
+          if (identity[0] === null || !/^[A-Za-z]{2,3}$|^[A-Za-z]{5,8}$/.test(identity[0])) {
+            throw new RangeError('Incorrect locale information provided');
+          }
+        }
+        const keyword = (name, value) => value === undefined ? undefined
+          : name === 'kn' ? (value ? '' : 'false') : String(value);
+        const overrides = [['ca', opts.calendar], ['nu', opts.numberingSystem], ['co', opts.collation],
+          ['hc', opts.hourCycle], ['kf', opts.caseFirst], ['kn', opts.numeric === undefined ? undefined : !!opts.numeric]]
+          .map(([key, value]) => [key, keyword(key, value)])
           .filter(([, value]) => value !== undefined);
         if (overrides.length) {
           const subtags = effectiveTag.split('-');
@@ -2192,7 +2299,7 @@
           effectiveTag = subtags.join('-');
         }
         const parsed = JSON.parse(__thaw_intl_locale_parse(effectiveTag));
-        if (!parsed.valid) throw new RangeError(`Invalid language tag: ${tag}`);
+        if (!parsed.valid) throw new RangeError('Incorrect locale information provided');
         this._tag = parsed.tag;
         INTL_LOCALE_TAGS.set(this, parsed.tag);
         this._baseName = parsed.baseName;
@@ -2202,6 +2309,9 @@
         this._calendar = parsed.calendar;
         this._numberingSystem = parsed.numberingSystem;
         this._collation = parsed.collation;
+        this._hourCycle = parsed.hourCycle;
+        this._caseFirst = parsed.caseFirst;
+        this._numeric = parsed.numeric;
       }
 
       get language() {
@@ -2226,6 +2336,18 @@
 
       get collation() {
         return this._collation === null ? undefined : this._collation;
+      }
+
+      get hourCycle() {
+        return this._hourCycle === null ? undefined : this._hourCycle;
+      }
+
+      get caseFirst() {
+        return this._caseFirst === null ? undefined : this._caseFirst;
+      }
+
+      get numeric() {
+        return this._numeric === '' || this._numeric === 'true';
       }
 
       get baseName() {
@@ -2264,14 +2386,14 @@
     constructor(locale, options) {
       const opts = options || {};
       this.locale = intlRequestedLocale(locale);
-      this._type = intlEnumOption(opts.type, ['cardinal', 'ordinal'], 'cardinal', 'type');
+      this._type = intlEnumOption(opts.type, ['cardinal', 'ordinal'], 'cardinal', 'type', 'Intl.PluralRules');
       this._significant = opts.minimumSignificantDigits !== undefined || opts.maximumSignificantDigits !== undefined;
       this._minimumIntegerDigits = intlIntegerOption(opts.minimumIntegerDigits, 1, 1, 21);
       this._minimumFractionDigits = intlIntegerOption(opts.minimumFractionDigits, 0, 0, 100);
       this._maximumFractionDigits = intlIntegerOption(opts.maximumFractionDigits, Math.max(this._minimumFractionDigits, 3), this._minimumFractionDigits, 100);
       this._minimumSignificantDigits = intlIntegerOption(opts.minimumSignificantDigits, 1, 1, 21);
       this._maximumSignificantDigits = intlIntegerOption(opts.maximumSignificantDigits, Math.max(this._minimumSignificantDigits, 21), this._minimumSignificantDigits, 21);
-      this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode');
+      this._roundingMode = intlEnumOption(opts.roundingMode, INTL_ROUNDING_MODES, 'halfExpand', 'roundingMode', 'Intl.PluralRules');
     }
 
     _operandString(value) {
@@ -2347,11 +2469,11 @@
     constructor(locale, options) {
       const opts = options || {};
       this.locale = intlRequestedLocale(locale).replace(/-u-co-search$/, '');
-      this._sensitivity = intlEnumOption(opts.sensitivity, ['base', 'accent', 'case', 'variant'], 'variant', 'sensitivity');
-      this._usage = intlEnumOption(opts.usage, ['sort', 'search'], 'sort', 'usage');
+      this._sensitivity = intlEnumOption(opts.sensitivity, ['base', 'accent', 'case', 'variant'], 'variant', 'sensitivity', 'Intl.Collator');
+      this._usage = intlEnumOption(opts.usage, ['sort', 'search'], 'sort', 'usage', 'Intl.Collator');
       this._ignorePunctuation = Boolean(opts.ignorePunctuation);
       this._numeric = Boolean(opts.numeric);
-      this._caseFirst = intlEnumOption(opts.caseFirst, ['upper', 'lower', 'false'], 'false', 'caseFirst');
+      this._caseFirst = intlEnumOption(opts.caseFirst, ['upper', 'lower', 'false'], 'false', 'caseFirst', 'Intl.Collator');
     }
 
     get compare() {
@@ -2399,7 +2521,7 @@
     constructor(locale, options) {
       const opts = options || {};
       this.locale = intlRequestedLocale(locale);
-      this._granularity = intlEnumOption(opts.granularity, ['grapheme', 'word', 'sentence'], 'grapheme', 'granularity');
+      this._granularity = intlEnumOption(opts.granularity, ['grapheme', 'word', 'sentence'], 'grapheme', 'granularity', 'Intl.Segmenter');
     }
 
     resolvedOptions() {
@@ -2466,7 +2588,7 @@
 
     format(value, unit) {
       const number = Number(value);
-      if (!Number.isFinite(number)) throw new RangeError('value must be finite');
+      if (!Number.isFinite(number)) throw new RangeError('Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()');
       const resolvedUnit = INTL_RELATIVE_TIME_UNITS[unit];
       if (!resolvedUnit) {
         throw new RangeError(`Invalid unit argument for Intl.RelativeTimeFormat.prototype.format() '${unit}'`);
@@ -2510,92 +2632,42 @@
     globalThis.Intl.RelativeTimeFormat = RelativeTimeFormat;
   }
 
-  // `Intl.DisplayNames`/`Intl.DurationFormat`. Neither is provided by the
-  // native icu4x primitives this file wraps, so both are pure-JS tables.
-  // The tables are keyed by *language* so a new language is added by
-  // dropping another entry into `DISPLAY_NAMES_TABLES`/`DURATION_TABLES`
-  // (an unknown language falls back to `en`).
-  const DISPLAY_NAMES_TABLES = {
-    en: {
-      language: {
-        en: 'English', fr: 'French', de: 'German', es: 'Spanish',
-        ja: 'Japanese', zh: 'Chinese', ko: 'Korean', ru: 'Russian',
-        ar: 'Arabic', pt: 'Portuguese', it: 'Italian',
-      },
-      region: {
-        US: 'United States', GB: 'United Kingdom', JP: 'Japan',
-        FR: 'France', DE: 'Germany', CN: 'China', KR: 'South Korea',
-        CA: 'Canada', AU: 'Australia', IN: 'India',
-      },
-      script: {
-        Latn: 'Latin', Cyrl: 'Cyrillic', Hans: 'Simplified Han',
-        Hant: 'Traditional Han', Jpan: 'Japanese', Kore: 'Korean',
-        Arab: 'Arabic', Grek: 'Greek', Hebr: 'Hebrew',
-      },
-      currency: {
-        USD: 'US Dollar', EUR: 'Euro', JPY: 'Japanese Yen',
-        GBP: 'British Pound', CNY: 'Chinese Yuan',
-      },
-    },
-    ja: {
-      language: {
-        en: '英語', fr: 'フランス語', de: 'ドイツ語', es: 'スペイン語',
-        ja: '日本語', zh: '中国語', ko: '韓国語', ru: 'ロシア語',
-        ar: 'アラビア語', pt: 'ポルトガル語', it: 'イタリア語',
-      },
-      region: {
-        US: 'アメリカ合衆国', GB: 'イギリス', JP: '日本', FR: 'フランス',
-        DE: 'ドイツ', CN: '中国', KR: '韓国', CA: 'カナダ',
-        AU: 'オーストラリア', IN: 'インド',
-      },
-      script: {
-        Latn: 'ラテン文字', Cyrl: 'キリル文字', Hans: '簡体字',
-        Hant: '繁体字', Jpan: '日本語', Kore: 'ハングル', Arab: 'アラビア文字',
-      },
-      currency: {
-        USD: '米ドル', EUR: 'ユーロ', JPY: '日本円', GBP: '英ポンド',
-        CNY: '中国人民元',
-      },
-    },
-  };
+  // `Intl.DisplayNames`: names come from baked CLDR data through `__thaw_intl_display_name` (icu4x display-name
+  // markers for language/region/script, `CurrencyDisplaynameV1`, and the generated calendar/dateTimeField tables).
   const DISPLAY_NAMES_TYPES = ['language', 'region', 'script', 'currency', 'calendar', 'dateTimeField'];
-
-  function primarylanguage(locale) {
-    const language = String(locale || 'en').split('-')[0].toLowerCase();
-    return DISPLAY_NAMES_TABLES[language] ? language : 'en';
+  function displayNamesOption(value, allowed, fallback, name) {
+    if (value === undefined) return fallback;
+    const text = String(value);
+    if (!allowed.includes(text)) throw new RangeError(`Value ${text} out of range for Intl.DisplayNames options property ${name}`);
+    return text;
   }
 
   class DisplayNames {
     constructor(locales, options) {
-      const opts = options || {};
-      this.locale = intlRequestedLocale(locales, 'en');
-      this._language = primarylanguage(this.locale);
-      this._type = opts.type === undefined ? 'language' : String(opts.type);
-      this._style = opts.style === undefined ? 'long' : String(opts.style);
-      this._fallback = opts.fallback === undefined ? 'code' : String(opts.fallback);
-      if (!DISPLAY_NAMES_TYPES.includes(this._type)) {
-        throw new RangeError(`Invalid type: ${this._type}`);
+      if (new.target === undefined) throw new TypeError("Constructor Intl.DisplayNames requires 'new'");
+      this.locale = intlRequestedLocale(locales, 'en').replace(/-u(?:-[a-z0-9]{2,8})+/gi, '');
+      if (options === undefined) throw new TypeError('invalid_argument');
+      if (options === null || (typeof options !== 'object' && typeof options !== 'function')) {
+        throw new TypeError('invalid_argument');
       }
+      this._style = displayNamesOption(options.style, ['narrow', 'short', 'long'], 'long', 'style');
+      this._type = displayNamesOption(options.type, DISPLAY_NAMES_TYPES, undefined, 'type');
+      if (this._type === undefined) throw new TypeError('invalid_argument');
+      this._fallback = displayNamesOption(options.fallback, ['code', 'none'], 'code', 'fallback');
+      this._languageDisplay = displayNamesOption(options.languageDisplay, ['dialect', 'standard'], 'dialect', 'languageDisplay');
     }
 
     of(code) {
-      const table = DISPLAY_NAMES_TABLES[this._language][this._type];
-      const raw = String(code);
-      const normalized = this._type === 'region' || this._type === 'currency' ? raw.toUpperCase()
-        : this._type === 'language' ? raw.toLowerCase()
-        : this._type === 'script' ? raw[0].toUpperCase() + raw.slice(1).toLowerCase() : raw;
-      const value = table !== undefined && Object.prototype.hasOwnProperty.call(table, normalized) ? table[normalized] : undefined;
-      if (value !== undefined) return value;
-      return this._fallback === 'none' ? undefined : normalized;
+      const result = JSON.parse(__thaw_intl_display_name(this.locale, this._type, this._style, this._languageDisplay, String(code)));
+      if (result.e) throw new RangeError('invalid_argument');
+      if (result.v !== undefined) return result.v;
+      return this._fallback === 'none' ? undefined : result.c;
     }
 
     resolvedOptions() {
-      return {
-        locale: this.locale,
-        style: this._style,
-        type: this._type,
-        fallback: this._fallback,
-      };
+      const resolved = { locale: this.locale, style: this._style, type: this._type, fallback: this._fallback };
+      if (this._type === 'language') resolved.languageDisplay = this._languageDisplay;
+      return resolved;
     }
   }
 

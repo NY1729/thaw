@@ -18,6 +18,11 @@ mod stats;
 pub use stats::{
     register_stats_provider, stats_enabled, stats_summary, thaw_arena_print_stats, StatsSink,
 };
+/// Whether `THAW_ARENA_POISON` is set: the runtime also poisons its own freed objects (a destroyed Promise is kept
+/// as a tombstone and settling it aborts, see `thaw-runtime`).
+pub fn poison_enabled() -> bool {
+    stats::poison_enabled()
+}
 mod string_cache;
 mod strings;
 #[cfg(test)]
@@ -315,26 +320,48 @@ impl Drop for ArenaRoot {
 }
 
 /// Makes the pin on `context` (one `ArenaRoot`) conditional: until `strengthen_pins` or the pin's release, a reset
-/// roots `context` only if one of the allocations that its own words point at, among `owners`, is live by other roots.
+/// roots `context` only if one of `owners` that it reaches through the words of traced allocations (its own, and those
+/// of every allocation they point at, up to a scan budget) is live by other roots.
 /// For a pin held on behalf of an object (a callback closure environment of an object's wrapper) that must not keep
 /// that object alive by itself. Returns false, changing nothing, when `context` is not pinned, is not a traced
 /// allocation, or mentions none of `owners` (the pin then stays unconditional).
 pub fn weaken_pin(context: usize, owners: &[usize]) -> bool {
+    /// The most bytes `weaken_pin` scans: the walk follows traced allocations to a fixpoint (an owner captured through
+    /// any number of cells is found), but a closure whose environment reaches a huge graph must not make every
+    /// collection scan it. Hitting the budget only ends the search early, so an owner not yet found stays
+    /// unconditionally pinned (a leak as before, never a premature release: `found` only ever holds owners the walk
+    /// actually reached from `context`).
+    const WEAK_PIN_SCAN_BYTES: usize = 1 << 20;
     let Some((base, record)) = locate_allocation(context) else {
         return false;
     };
+    let owner_bases: Vec<usize> = owners
+        .iter()
+        .filter_map(|&owner| locate_allocation(owner).map(|(b, _)| b))
+        .collect();
+    // The words of the environment and of every traced allocation reachable from it: a closure capturing an owner by
+    // reference holds it through a cell, not in its own words. An owner is not walked into (its own contents are
+    // not the environment's).
     let mut found = Vec::new();
-    for offset in (0..record.size.saturating_sub(std::mem::size_of::<usize>() - 1))
-        .step_by(std::mem::size_of::<usize>())
-    {
-        let word = unsafe { ((base + offset) as *const usize).read_unaligned() };
-        for &owner in owners {
-            if let Some((owner_base, _)) = locate_allocation(owner) {
-                if word >= owner_base
-                    && locate_allocation(word).is_some_and(|(b, _)| b == owner_base)
-                {
-                    found.push(owner_base);
-                }
+    let mut seen = std::collections::HashSet::from([base]);
+    let mut work = vec![(base, record.size)];
+    let mut scanned = 0usize;
+    while let Some((start, size)) = work.pop() {
+        scanned = scanned.saturating_add(size);
+        if scanned > WEAK_PIN_SCAN_BYTES {
+            break;
+        }
+        for offset in (0..size.saturating_sub(std::mem::size_of::<usize>() - 1))
+            .step_by(std::mem::size_of::<usize>())
+        {
+            let word = unsafe { ((start + offset) as *const usize).read_unaligned() };
+            let Some((word_base, word_record)) = locate_allocation(word) else {
+                continue;
+            };
+            if owner_bases.contains(&word_base) {
+                found.push(word_base);
+            } else if seen.insert(word_base) {
+                work.push((word_base, word_record.size));
             }
         }
     }

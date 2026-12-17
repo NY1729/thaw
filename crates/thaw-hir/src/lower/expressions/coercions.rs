@@ -6037,17 +6037,21 @@ impl<'a> FnLowerer<'a> {
         } else {
             (left, left_type)
         };
-        let left_name = format!("__thaw_dynamic_instanceof_left_{}", self.next_binding);
-        self.next_binding += 1;
-        let right_name = format!("__thaw_dynamic_instanceof_right_{}", self.next_binding);
-        self.next_binding += 1;
-        self.scope.insert(left_name.clone(), left_type.clone());
-        self.scope.insert(right_name.clone(), right_type.clone());
+        // Each operand is read once, left then right, by the array literal. A live
+        // `JsValue` operand is converted explicitly: the Json takes its own lease, so
+        // the operand local stays borrowed (`release_locals` can free it at scope end).
+        let operand = |expr: HirExpr, ty: &HirType| {
+            if *ty == HirType::JsValue {
+                HirExpr::JsValueAsJson(Box::new(expr))
+            } else {
+                expr
+            }
+        };
         let json_arguments = self.coerce_to_declared(
             &HirType::Json,
             HirExpr::ArrayLit(vec![
-                HirExpr::Var(left_name.clone()),
-                HirExpr::Var(right_name.clone()),
+                operand(left, &left_type),
+                operand(right, &right_type),
             ]),
         )?;
         let result = HirExpr::JsonAsBool(Box::new(HirExpr::Call(
@@ -6063,13 +6067,7 @@ impl<'a> FnLowerer<'a> {
                 HirExpr::ArrayLit(Vec::new()),
             ],
         )));
-        self.wrap_call_argument_bindings(
-            result,
-            &[
-                (left_name, left_type, left),
-                (right_name, right_type, right),
-            ],
-        )
+        Ok(result)
     }
 
     /// The live "class token" `JsValue` symbol a decorated class's bare

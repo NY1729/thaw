@@ -609,9 +609,14 @@ const DYNAMIC_HELPERS: &str = r#"
     for (var key in error) {
       if (key === 'message' || key === 'name' || key === 'stack') continue;
       var value = error[key], type = typeof value;
+      // an own `undefined` (`context: undefined`) crosses as the napi undefined marker, which decodes back to undefined
+      if (type === 'undefined' && Object.prototype.hasOwnProperty.call(error, key)) { out[key] = { '$__thaw_napi_undefined$': true }; continue; }
       if (type === 'string' || type === 'number' || type === 'boolean' || value === null || type === 'object') out[key] = value;
     }
     if (error['\u0000node']) out['\u0000node'] = '1';
+    // an emitter names itself on the Error it throws for an unlistened 'error' event (empty: a plain EventEmitter)
+    var emittedOn = error[Symbol.for('thaw.emittedErrorOn')];
+    if (typeof emittedOn === 'string') out['\u0000emit'] = emittedOn;
     // cycle- and depth-safe: a nested response/request graph (axios) is copied as far as it is a tree
     var stack = [];
     return JSON.stringify(out, function (k, v) {
