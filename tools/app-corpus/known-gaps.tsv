@@ -6,7 +6,6 @@ build-manifest-hash.mjs	BUILD-FAIL	error: unsupported on thaw-js: generator retu
 fs-ops.mjs	RUN-FAIL	TypeError: Invalid JavaScript method receiver
 log-pipeline.mjs	BUILD-FAIL	error: unsupported on thaw-js: class `__thawmod0_LineSplit` extends the external JavaScript class `node:stream::Transform`, which AOT classes cannot subclass yet (supported builtin bases: Map, Set, Ar
 server-rest-json.mjs	BUILD-FAIL	error: unsupported on thaw-js: destructuring requires a fixed-shape object or tuple, got JsValue
-server-static.mjs	DIFF	stdout line 6: node=closed thaw=GET / 200 text/html; charset=utf-8 "<p>index</p>"
 task-runner.mjs	BUILD-FAIL	error: unsupported on thaw-js: cannot infer Promise type from resolve argument: unknown variable `code`
 text-templating.mjs	BUILD-FAIL	error: unsupported on thaw-js: `.map()` requires a homogeneous array, got Json
 ts-inventory.ts	BUILD-FAIL	error: unsupported on thaw-js: unsupported type annotation TsTypeQuery(TsTypeQuery { span: 30222..30237, expr_name: TsEntityName(Ident(Ident { span: 30229..30237, ctxt: #0, sym: "Category", optional: 
