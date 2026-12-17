@@ -47,6 +47,20 @@ r.on('data', () => {});
 }
 
 #[test]
+fn unhandled_stream_error_keeps_its_code_matches_node() {
+    unhandled_error_check(
+        "stream_code",
+        r#"import { Readable } from 'node:stream';
+const r = new Readable({ read() {} });
+const e: any = new Error('stream coded');
+e.code = 'E_STREAM';
+r.destroy(e);
+"#,
+        "Error: stream coded\nEmitted 'error' event on Readable instance at:\n  code: 'E_STREAM'\n}",
+    );
+}
+
+#[test]
 fn unhandled_writable_error_names_the_stream_matches_node() {
     unhandled_error_check(
         "writable",

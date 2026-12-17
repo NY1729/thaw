@@ -3798,6 +3798,16 @@ fn ordered_json(value: &Value) -> Value {
         }
         return Value::shared_object(node.into_iter().collect());
     }
+    // A Json copy of an Error names its live Error: the props assigned since the copy was made
+    // (`e.code = ...` on an `any`) live in that Error's side table, so thaw-js gets the live text.
+    if DATE_WIRE.with(Cell::get) {
+        if let Some(live) = error_ref(value).map(|error| {
+            let bytes = unsafe { CStr::from_ptr(thaw_error_json_text(error)) }.to_bytes();
+            String::from_utf8_lossy(bytes).into_owned()
+        }) {
+            return Value::String(live);
+        }
+    }
     // A BigInt crosses as `{"__thaw_tjs_bigint__": "<decimal>"}` and a negative zero or a
     // non-finite number as `{"__thaw_tjs_num__": "-0" | "NaN" | "Infinity" | "-Infinity"}`,
     // which JSON numbers cannot carry, so thaw-js revives them.
