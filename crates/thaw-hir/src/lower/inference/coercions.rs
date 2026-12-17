@@ -2736,6 +2736,35 @@ impl<'a> FnLowerer<'a> {
                     Ok(absent_after(value, HirExpr::OptionalNone(payload.as_ref().clone())))
                 }
                 actual if actual == *declared => Ok(value),
+                // A dynamic value read into `T | undefined`: its `undefined`/`null` is the absent state, not a
+                // number or string conversion of it (which would give NaN / "undefined").
+                actual @ (HirType::Json | HirType::JsValue)
+                    if !matches!(
+                        payload.as_ref(),
+                        HirType::Json | HirType::JsValue | HirType::Dynamic | HirType::Undefined | HirType::Void | HirType::Null
+                    ) =>
+                {
+                    let value = if actual == HirType::JsValue {
+                        self.coerce_to_declared(&HirType::Json, value)?
+                    } else {
+                        value
+                    };
+                    let name = format!("__thaw_optional_dynamic_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(name.clone(), HirType::Json);
+                    let var = HirExpr::Var(name.clone());
+                    let present = self.coerce_to_declared(payload.as_ref(), var.clone())?;
+                    let result = HirExpr::Conditional(
+                        Box::new(HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_json_is_nullish".into())),
+                            vec![var],
+                        )),
+                        Box::new(HirExpr::OptionalNone(payload.as_ref().clone())),
+                        Box::new(HirExpr::OptionalSome(Box::new(present), payload.as_ref().clone())),
+                        declared.clone(),
+                    );
+                    self.wrap_call_argument_bindings(result, &[(name, HirType::Json, value)])
+                }
                 _ => {
                     let mut value = self.coerce_to_declared(payload.as_ref(), value)?;
                     // An empty `[]` infers as `number[]`; `OptionalSome` checks its
