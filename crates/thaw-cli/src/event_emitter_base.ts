@@ -3,7 +3,10 @@
 // listener and an array for several; `once` listeners are wrapper functions carrying `.listener`.
 // (Keys go through String(): a method parameter typed `string` is not accepted as an assignment key otherwise.)
 function __thawEventsCoded(error: any, code: string): any {
-  Object.defineProperty(error, "code", { value: code, writable: true, enumerable: true, configurable: true });
+  // assignment, so the code lives in the Error's own-property table (defineProperty is not carried to the report);
+  // `\u0001node` marks a Node-internal error, which prints as `Name [CODE]: message`
+  error.code = code;
+  error["\u0001node"] = "1";
   return error;
 }
 function __thawEventsReceived(value: any): string {
@@ -127,7 +130,13 @@ class EventEmitter {
     if (events != null) doError = doError && events.error === undefined;
     if (doError) {
       const error = args[0];
-      if (error instanceof Error) throw error;
+      if (error instanceof Error) {
+        // the report names the emitter (`Emitted 'error' event on X instance at:`; no class for a plain EventEmitter)
+        const named: any = error;
+        const owner: string = String(this.constructor.name);
+        named["\u0001emit"] = owner === "EventEmitter" ? "" : owner;
+        throw error;
+      }
       const unhandled: any = new Error("Unhandled error. (" + (typeof error === "string" ? "'" + error + "'" : String(error)) + ")");
       __thawEventsCoded(unhandled, "ERR_UNHANDLED_ERROR");
       unhandled.context = error;
