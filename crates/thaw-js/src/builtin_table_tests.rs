@@ -20,12 +20,9 @@ fn missing_path() -> std::path::PathBuf {
 const INTL_PENDING: &[&str] = &[
     "Intl.ListFormat.prototype\tresolvedOptions",
     "Intl.Locale.prototype\tcalendars",
-    "Intl.Locale.prototype\tcaseFirst",
     "Intl.Locale.prototype\tcollations",
-    "Intl.Locale.prototype\thourCycle",
     "Intl.Locale.prototype\thourCycles",
     "Intl.Locale.prototype\tnumberingSystems",
-    "Intl.Locale.prototype\tnumeric",
     "Intl.Locale.prototype\ttextInfo",
     "Intl.Locale.prototype\ttimeZones",
     "Intl.Locale.prototype\tweekInfo",

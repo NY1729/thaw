@@ -384,6 +384,20 @@ fn write_try_parts_json(
 
 /// Maps a resolved `AnyCalendarKind` to the CLDR calendar key used by
 /// `thaw_icu_data::datetime_skeletons`.
+/// The process's own time zone (`TZ`, else the `/etc/localtime` link, else UTC): what `Intl.DateTimeFormat`
+/// resolves when no `timeZone` option is given, like Node.
+fn intl_default_time_zone() -> String {
+    std::env::var("TZ")
+        .ok()
+        .map(|name| name.trim_start_matches(':').to_string())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            let target = std::fs::read_link("/etc/localtime").ok()?.to_string_lossy().into_owned();
+            target.split_once("zoneinfo/").map(|(_, name)| name.to_string())
+        })
+        .unwrap_or_else(|| "UTC".to_string())
+}
+
 #[allow(deprecated)] // `AnyCalendarKind::JapaneseExtended` is a deprecated alias for `Japanese`.
 fn skeleton_calendar_name(kind: icu_calendar::AnyCalendarKind) -> Option<&'static str> {
     use icu_calendar::AnyCalendarKind as K;
