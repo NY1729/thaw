@@ -31,6 +31,17 @@ const CURATED_LOCALES: &[&str] = &[
     "fa",
 ];
 
+/// Region variants of curated languages that carry their own data (decimal symbols, date names
+/// and patterns, ...). Requests for them use the region (`ar-EG`, `en-AU`); the generated tables
+/// store them as a diff against the nearest curated sibling. Keep in sync with the datagen list in
+/// `thaw-icu-data/src/lib.rs` and `tools/gen_datetime_skeletons.py`.
+const REGION_LOCALES: &[&str] = &[
+    "en-AU", "en-CA", "en-IN", "en-NZ", "en-ZA", "en-IE", "en-SG", "en-001", "es-MX", "es-AR",
+    "es-CO", "es-CL", "es-US", "fr-CA", "fr-CH", "fr-BE", "de-AT", "de-CH", "pt-PT", "zh-HK",
+    "nl-BE", "it-CH", "ar-EG", "ar-AE", "ar-MA", "ar-IQ", "ar-DZ", "ar-TN", "ar-JO", "ar-KW",
+    "ar-LB", "ar-QA", "ar-OM", "ar-YE", "ar-SY", "ar-SD", "ar-LY", "ru-UA", "sv-FI",
+];
+
 const DEFAULT_CURATED_LOCALE: &str = "en-US";
 
 // Not cached in a `static`: `LocaleExpander`'s `DataPayload` type isn't
@@ -112,6 +123,18 @@ fn data_locale(requested: &icu_locale::Locale) -> icu_locale::Locale {
         locale.id.region = requested.id.region;
     }
     locale
+}
+
+/// Tag of the skeleton/hour-cycle tables for `requested`: its own region tag when it is one of the
+/// `REGION_LOCALES`, else the nearest curated locale.
+pub(crate) fn skeleton_locale_tag(requested: &icu_locale::Locale) -> String {
+    if let Some(region) = requested.id.region {
+        let tag = format!("{}-{}", requested.id.language, region);
+        if REGION_LOCALES.contains(&tag.as_str()) {
+            return tag;
+        }
+    }
+    resolve_curated_locale(&requested.id).to_string()
 }
 
 fn json_string_or_null(value: Option<&str>) -> String {
