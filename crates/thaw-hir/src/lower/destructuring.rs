@@ -41,6 +41,68 @@ impl<'a> FnLowerer<'a> {
         iterable_element_type(&signature.ret)
     }
 
+    /// `__thaw_top_array(source, count, hasRest)`, the source of a top-level array pattern (which is expanded into
+    /// index reads before types are known): once the source type is known, a Map/Set becomes its entries, an iterable,
+    /// a generator, a class with a `[Symbol.iterator]` method or a dynamic value has the pattern's prefix collected
+    /// into an array, and anything else (arrays, tuples, strings) is returned unchanged.
+    pub(super) fn lower_top_level_array_source(&mut self, call: &swc_ecma_ast::CallExpr) -> Result<HirExpr, String> {
+        let number = |index: usize| match call.args.get(index).map(|argument| argument.expr.as_ref()) {
+            Some(Expr::Lit(swc_ecma_ast::Lit::Num(number))) => Ok(number.value as usize),
+            _ => Err("array pattern source expects a source, a count and a rest flag".to_string()),
+        };
+        let (count, has_rest) = (number(1)?, number(2)? != 0);
+        let value = self.lower_expr(&call.args[0].expr)?;
+        let ty = self.infer_expr_type(&value)?;
+        let mut elems: Vec<Option<Pat>> = vec![None; count];
+        if has_rest {
+            if let Some(last) = elems.last_mut() {
+                *last = Some(Pat::Rest(swc_ecma_ast::RestPat {
+                    span: Default::default(),
+                    dot3_token: Default::default(),
+                    arg: Box::new(Pat::Ident(swc_ecma_ast::BindingIdent {
+                        id: swc_ecma_ast::Ident::new_no_ctxt("_".into(), Default::default()),
+                        type_ann: None,
+                    })),
+                    type_ann: None,
+                }));
+            }
+        }
+        let pattern = swc_ecma_ast::ArrayPat { span: Default::default(), elems, optional: false, type_ann: None };
+        if matches!(ty, HirType::Map(..) | HirType::Set(_)) {
+            return self.native_collection_entries(value);
+        }
+        let dynamic = matches!(ty, HirType::Json | HirType::JsValue);
+        let element = iterable_element_type(&ty).or_else(|| self.class_iterable_element_type(&ty));
+        if !dynamic && element.is_none() {
+            return Ok(value);
+        }
+        // The source is evaluated once, as the parameter of an immediately called lambda that runs the collection.
+        let parameter = format!("__thaw_top_src_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(parameter.clone(), ty.clone());
+        let mut statements = Vec::new();
+        let (result, result_type) = if dynamic {
+            let normalized = self.normalize_dynamic_iterable(
+                &pattern, HirExpr::Var(parameter.clone()), &ty, &mut statements)?;
+            (normalized, HirType::Json)
+        } else {
+            let element = element.expect("checked above");
+            let collected = self.collect_iterable_prefix(
+                &pattern, HirExpr::Var(parameter.clone()), &ty, &element, &mut statements)?;
+            (collected, HirType::Array(Box::new(element)))
+        };
+        statements.push(HirStmt::Return(Some(result)));
+        Ok(HirExpr::Call(
+            Box::new(HirExpr::Lambda(
+                Vec::new(),
+                vec![HirParam { name: parameter, ty }],
+                result_type,
+                Box::new(HirExpr::Block(statements)),
+            )),
+            vec![value],
+        ))
+    }
+
     /// A dynamic (`Json` / `JsValue`) array-pattern source as a Json array: a live thaw-js iterable or a reified
     /// compiled generator (`__thawNativeIterator`) has its needed prefix collected, anything else is left as is.
     /// Returns the bound normalized source.

@@ -6905,6 +6905,7 @@ impl<'a> FnLowerer<'a> {
                             if argument.spread.is_some() {
                                 let source = self.lower_expr(&argument.expr)?;
                                 let source = self.project_native_base(source)?;
+                                let source = self.collect_class_iterable_spread(source)?;
                                 let source = self.bytes_to_f64_array(source)?;
                                 // A single spread of a runtime-length
                                 // `number[]` (not an array literal or

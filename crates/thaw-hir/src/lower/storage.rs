@@ -2033,7 +2033,7 @@ impl Visit for ObservedMembers {
             // only accept the bare payload, so they stay lenient.
             if matches!(callee.as_ref(), Expr::Ident(ident) if !matches!(ident.sym.as_ref(),
                 "Number" | "parseInt" | "parseFloat" | "isNaN" | "isFinite" | "BigInt" | "Boolean"
-                | "Symbol" | "Array" | "Object" | "setTimeout" | "setInterval" | "require"))
+                | "Symbol" | "Array" | "Object" | "setTimeout" | "setInterval" | "require" | "__thaw_top_array"))
             {
                 for argument in &call.args {
                     if argument.spread.is_none() {
