@@ -2875,6 +2875,51 @@ mod foreign_memory_reset_tests {
         .unwrap();
     }
 
+    /// Every table operation that can end the plain-table state (or drop a shadow page) must withdraw the published
+    /// cursor. Each case republishes it, runs one operation, and asserts it is gone, so removing any one
+    /// `invalidate_shadow_cursor()` fails exactly its own case.
+    #[test]
+    fn each_identity_table_mutation_withdraws_the_shadow_cursor() {
+        fn publish(objects: &[*const u8]) {
+            let a = c"__thaw_class_identity_\u{1e}A";
+            for object in objects {
+                assert!(unsafe { thaw_object_set_class_identity_static(*object, a.as_ptr()) });
+            }
+            assert!(SHADOW_CURSOR.with(|cursor| !cursor.get().1.is_null()), "the cursor is published");
+        }
+        fn withdrawn(case: &str) {
+            assert!(SHADOW_CURSOR.with(|cursor| cursor.get().1.is_null()), "{case} withdraws the cursor");
+        }
+        std::thread::spawn(|| unsafe {
+            let objects: Vec<*const u8> = (0..8).map(|_| thaw_arena::thaw_arena_alloc(16, 8).cast_const()).collect();
+            let table = |op: &dyn Fn(&mut IdentityTable)| OBJECT_CLASS_IDENTITIES.with(|stored| op(&mut stored.borrow_mut()));
+
+            publish(&objects[..4]);
+            assert!(thaw_object_copy_class_identity(objects[1], objects[5]));
+            withdrawn("copy_compact");
+
+            publish(&objects[..4]);
+            table(&|t| t.retain(|_| true));
+            withdrawn("retain");
+
+            publish(&objects[..4]);
+            table(&|t| t.prune_reclaimed());
+            withdrawn("prune_reclaimed");
+
+            publish(&objects[..4]);
+            table(&|t| t.clear());
+            withdrawn("clear");
+
+            // last: a misaligned address lands in the `wide` map, so the table is no longer plain afterwards
+            publish(&objects[..4]);
+            let a = c"__thaw_class_identity_\u{1e}A";
+            assert!(thaw_object_set_class_identity_static(objects[6].add(1), a.as_ptr()));
+            withdrawn("set_identity (a wide entry)");
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn identity_and_state_of_a_foreign_address_between_chunks_survive_a_reset() {
         std::thread::spawn(|| {
