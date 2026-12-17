@@ -22,5 +22,7 @@ for (const [y, m, dd, h] of [[2021, 2, 14, 2], [2021, 2, 14, 3], [2021, 10, 7, 1
 for (const t of [0, 1e12, 1615705200000, 1636264800000, -1e12, 253402300799000]) { const x = new Date(t); console.log(t, x.getHours(), x.getDate(), x.getTimezoneOffset(), nz(x.toString())); }
 console.log(new Date(NaN).getTime(), String(new Date(NaN)), new Date(8.64e15 + 1).getTime(), isNaN(new Date('x')), new Date(null).getTime(), new Date(2020, 0).getMonth());
 const inv = new Date(NaN); inv.setFullYear(2000); console.log(inv.getFullYear(), inv.getMonth(), new Date(NaN).setHours(1));
-console.log(new Date(2020, 5, 15, 8, 5, 9).toLocaleDateString('en-US'), new Date(2020, 5, 15, 18, 5, 9).toLocaleTimeString('en-US'), new Date(2020, 5, 15, 0, 5, 9).toLocaleString('en-US'));
-console.log(new Date(Date.UTC(2020, 5, 15, 8, 5, 9)).toLocaleString('en-US', { timeZone: 'UTC' }));
+// Node's toLocale*String uses a plain space before AM/PM; the Intl build keeps CLDR's U+202F, so compare with it normalised
+const plain = s => s.replace(/\u202f/g, ' ');
+console.log(new Date(2020, 5, 15, 8, 5, 9).toLocaleDateString('en-US'), plain(new Date(2020, 5, 15, 18, 5, 9).toLocaleTimeString('en-US')), plain(new Date(2020, 5, 15, 0, 5, 9).toLocaleString('en-US')));
+console.log(plain(new Date(Date.UTC(2020, 5, 15, 8, 5, 9)).toLocaleString('en-US', { timeZone: 'UTC' })));
