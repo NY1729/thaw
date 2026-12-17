@@ -169,6 +169,7 @@ const BORROWING_CALLEES: &[&str] = &[
     "callDynamicMethodHandleRaw",
     "__thaw_call_selected_dynamic_method_handle",
     "__thaw_call_selected_dynamic_method",
+    "__thaw_call_selected_dynamic_method_raw",
     "getDynamicProperty",
     "readDynamicValue",
 ];
@@ -608,6 +609,14 @@ fn visit_expr(expr: &mut HirExpr, cx: &Cx) {
         allow_json_param_use(expr, cx);
     }
     match expr {
+        // The Json takes its own lease on the handle (the caller keeps its own reference), so a local
+        // converted to Json is only borrowed.
+        HirExpr::JsValueAsJson(inner) => {
+            if let HirExpr::Var(name) = inner.as_ref() {
+                cx.allow(name);
+            }
+            visit_expr(inner, cx);
+        }
         HirExpr::NonArrowThis { payload, .. } => visit_expr(payload, cx),
         HirExpr::NonArrowReceiverPack { value, .. } => visit_expr(value, cx),
         HirExpr::FfiCall(_, args) => {
@@ -707,7 +716,6 @@ fn visit_expr(expr: &mut HirExpr, cx: &Cx) {
         | HirExpr::JsonAsString(inner)
         | HirExpr::JsonAsBool(inner)
         | HirExpr::JsonAsNative(inner, _)
-        | HirExpr::JsValueAsJson(inner)
         | HirExpr::OptionalSome(inner, _)
         | HirExpr::OptionalIsNone(inner, _)
         | HirExpr::OptionalValue(inner, _)
@@ -956,6 +964,22 @@ mod tests {
         release_jsvalue_locals(&mut p);
         assert_eq!(p.functions[0].body.len(), 3);
         assert_eq!(p.functions[0].body[2], release_stmt("t"));
+    }
+
+    #[test]
+    fn local_converted_to_json_or_called_through_the_raw_method_helper_is_released() {
+        let to_json = HirStmt::Expr(call(
+            "sink",
+            vec![HirExpr::JsValueAsJson(Box::new(HirExpr::Var("r".into())))],
+        ));
+        let raw = HirStmt::Expr(call(
+            "__thaw_call_selected_dynamic_method_raw",
+            vec![HirExpr::Var("r".into())],
+        ));
+        let mut p = program(vec![fresh_let(), to_json, raw]);
+        release_jsvalue_locals(&mut p);
+        assert_eq!(p.functions[0].body.len(), 4);
+        assert_eq!(p.functions[0].body[3], release_stmt("r"));
     }
 
     #[test]
