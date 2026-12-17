@@ -255,6 +255,11 @@ impl<'a> FnLowerer<'a> {
                 !method_elements && self.sparse_arrays.contains(&resolved)
             }
             Expr::Call(call) => match call.callee.as_expr().map(Box::as_ref) {
+                // `__thaw_top_array(source, ..)` is the source itself, or its collected prefix (never holey).
+                Some(Expr::Ident(callee)) if callee.sym == *"__thaw_top_array" => call
+                    .args
+                    .first()
+                    .is_some_and(|argument| self.expression_may_be_sparse_array(&argument.expr)),
                 Some(Expr::Member(member))
                     if matches!(
                         (member.obj.as_ref(), &member.prop),

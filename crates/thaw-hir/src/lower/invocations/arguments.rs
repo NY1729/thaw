@@ -8,6 +8,33 @@ struct NativeSpreadOptions {
 }
 
 impl<'a> FnLowerer<'a> {
+    /// `f(...instance)` where the class declares `[Symbol.iterator]`: the instance is bound once and spread as
+    /// `[...instance]` (which steps the iterator), so the call sees an ordinary array source. Other values pass through.
+    fn collect_class_iterable_spread(&mut self, value: HirExpr) -> Result<HirExpr, String> {
+        let ty = self.infer_expr_type(&value)?;
+        if self.class_iterable_element_type(&ty).is_none() {
+            return Ok(value);
+        }
+        let span = swc_common::DUMMY_SP;
+        let name = format!("__thaw_spread_instance_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), ty.clone());
+        if let HirExpr::Var(source) = &value {
+            if let Some(alias) = self.native_class_aliases.get(source).cloned() {
+                self.native_class_aliases.insert(name.clone(), alias);
+            }
+        }
+        let array = Expr::Array(swc_ecma_ast::ArrayLit {
+            span,
+            elems: vec![Some(swc_ecma_ast::ExprOrSpread {
+                spread: Some(span),
+                expr: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(name.as_str().into(), span))),
+            })],
+        });
+        let collected = self.lower_expr(&array)?;
+        self.wrap_call_argument_bindings(collected, &[(name, ty, value)])
+    }
+
     fn lower_literal_call_spread(
         &mut self,
         argument: &swc_ecma_ast::ExprOrSpread,
@@ -176,6 +203,7 @@ impl<'a> FnLowerer<'a> {
             };
             let value = if argument.spread.is_some() {
                 let value = self.project_native_base(value)?;
+                let value = self.collect_class_iterable_spread(value)?;
                 self.bytes_to_f64_array(value)?
             } else {
                 value

@@ -320,6 +320,33 @@ pub fn normalize_top_level_destructuring(module: &Module) -> Result<Module, Stri
             }
         };
         let temporary_ident = swc_ecma_ast::Ident::new_no_ctxt(temporary.clone().into(), span);
+        // An array pattern reads its source through `__thaw_top_array(source, count, hasRest)`, which (once the source
+        // type is known) collects the needed prefix of an iterable, a generator or a dynamic value into an array and
+        // leaves an array or tuple as it is.
+        let value = match pattern {
+            Pat::Array(array) => {
+                let number = |value: f64| swc_ecma_ast::ExprOrSpread {
+                    spread: None,
+                    expr: Box::new(Expr::Lit(Lit::Num(swc_ecma_ast::Number { span, value, raw: None }))),
+                };
+                let has_rest = array.elems.iter().any(|element| matches!(element, Some(Pat::Rest(_))));
+                Expr::Call(CallExpr {
+                    span,
+                    ctxt: Default::default(),
+                    callee: Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                        "__thaw_top_array".into(),
+                        span,
+                    )))),
+                    args: vec![
+                        swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(value) },
+                        number(array.elems.len() as f64),
+                        number(if has_rest { 1.0 } else { 0.0 }),
+                    ],
+                    type_args: None,
+                })
+            }
+            _ => value,
+        };
         out.push(swc_ecma_ast::VarDecl {
             span,
             ctxt: Default::default(),

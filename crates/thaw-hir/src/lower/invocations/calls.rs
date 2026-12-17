@@ -3196,6 +3196,11 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        if matches!(callee_expr.as_ref(), Expr::Ident(identifier) if identifier.sym == *"__thaw_top_array")
+        {
+            return self.lower_top_level_array_source(call);
+        }
+
         if matches!(callee_expr.as_ref(), Expr::Ident(identifier) if identifier.sym == *"__thaw_object_rest")
         {
             if call.args.is_empty() || call.args.iter().any(|argument| argument.spread.is_some()) {
@@ -5775,6 +5780,7 @@ impl<'a> FnLowerer<'a> {
             }
 
             value = self.project_native_base(value)?;
+            value = self.collect_class_iterable_spread(value)?;
             value = self.bytes_to_f64_array(value)?;
             let mut source_type = self.infer_expr_type(&value)?;
             let rest_element = signature
