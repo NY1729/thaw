@@ -1174,10 +1174,19 @@ impl<'a> FnLowerer<'a> {
                     .insert(temporary.clone(), discriminants);
             }
             let mut statements = Vec::new();
+            // `[a, b] = anyIterable`: a live iterable or a reified generator is collected first, like `const [a, b] = ..`
+            let (source, source_type) = match (&pattern, &ty) {
+                (Pat::Array(array_pattern), HirType::Json) => (
+                    self.normalize_dynamic_iterable(
+                        array_pattern, HirExpr::Var(temporary.clone()), &ty, &mut statements)?,
+                    HirType::Json,
+                ),
+                _ => (HirExpr::Var(temporary.clone()), ty.clone()),
+            };
             self.lower_assignment_pattern(
                 &pattern,
-                HirExpr::Var(temporary.clone()),
-                &ty,
+                source,
+                &source_type,
                 &mut statements,
             )?;
             statements.push(HirStmt::Return(Some(HirExpr::Var(temporary.clone()))));
