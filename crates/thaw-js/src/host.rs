@@ -3591,6 +3591,17 @@ pub extern "C" fn thaw_tjs_exception_native_token(handle: u64) -> u64 {
     .unwrap_or(0)
 }
 
+/// The class name an emitter recorded (under `Symbol.for('thaw.emittedErrorOn')`) on the Error it threw for an
+/// 'error' event nobody listened to; `Some("")` names no class.
+fn emitted_error_on(it: &mut Interp, v: &Value) -> Option<String> {
+    let sym = it.symbol_for("thaw.emittedErrorOn".into()).ok()?;
+    let key = it.key_of(&sym);
+    match it.get(v, &key) {
+        Ok(Value::Str(on)) => Some(on.to_string()),
+        _ => None,
+    }
+}
+
 /// How an uncaught thaw-js throw prints: an Error as `Name: message` plus its own enumerable props in
 /// Node's `{ k: v, ... }` form, anything else as `console.log` would.
 fn uncaught_report_text(it: &mut Interp, v: &Value) -> String {
@@ -3603,6 +3614,15 @@ fn uncaught_report_text(it: &mut Interp, v: &Value) -> String {
     } else {
         format!("{name}: {message}")
     };
+    // an Error thrown by an emitter with no 'error' listener names the emitter, as Node's
+    // kEnhanceStackBeforeInspector does (`Emitted 'error' event on Readable instance at:`)
+    if let Some(on) = emitted_error_on(it, v) {
+        text.push_str("\nEmitted 'error' event");
+        if !on.is_empty() {
+            text.push_str(&format!(" on {on} instance"));
+        }
+        text.push_str(" at:");
+    }
     let mut props = Vec::new();
     for key in it.own_keys(v) {
         if matches!(&*key, "stack" | "message")
@@ -9602,10 +9622,21 @@ pub extern "C" fn thaw_tjs_run_event_loop() -> i32 {
                 p.interp.turn_hook = Some(drain_native_continuations);
                 p.interp.slice_end =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(SLICE_MS));
-                let r = p
-                    .interp
-                    .run_loop_only()
-                    .map_err(|c| classify(&mut p.interp, c));
+                let r = p.interp.run_loop_only().map_err(|c| {
+                    // the terminal report prints the thrown Error with its own properties, as Node does
+                    let report = match &c {
+                        Ctl::Throw(v @ Value::Object(_))
+                            if matches!(p.interp.get(v, "message"), Ok(Value::Str(_))) =>
+                        {
+                            Some(uncaught_report_text(&mut p.interp, v))
+                        }
+                        _ => None,
+                    };
+                    match (classify(&mut p.interp, c), report) {
+                        (HostError::Thrown(_), Some(text)) => HostError::Thrown(text),
+                        (error, _) => error,
+                    }
+                });
                 p.interp.slice_end = None;
                 p.interp.turn_hook = None;
                 // the slice ended with work left: not idle, so no exit handling; the next round re-enters this package
