@@ -398,6 +398,29 @@ impl Visit for IdentifierUseCollector<'_> {
     fn visit_continue_stmt(&mut self, _: &swc_ecma_ast::ContinueStmt) {}
 }
 
+/// Whether a function body has a `return <value>` of its own (nested functions, arrows and classes have theirs).
+struct ValueReturnCollector {
+    found: bool,
+}
+
+impl Visit for ValueReturnCollector {
+    fn visit_return_stmt(&mut self, statement: &swc_ecma_ast::ReturnStmt) {
+        self.found |= statement.arg.is_some();
+    }
+
+    fn visit_function(&mut self, _: &swc_ecma_ast::Function) {}
+
+    fn visit_arrow_expr(&mut self, _: &swc_ecma_ast::ArrowExpr) {}
+
+    fn visit_class(&mut self, _: &swc_ecma_ast::Class) {}
+}
+
+fn function_body_returns_a_value(body: &swc_ecma_ast::FunctionBody) -> bool {
+    let mut collector = ValueReturnCollector { found: false };
+    body.visit_with(&mut collector);
+    collector.found
+}
+
 fn named_function_is_recursive(expression: &swc_ecma_ast::FnExpr) -> bool {
     let Some(name) = &expression.ident else {
         return false;
