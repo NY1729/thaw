@@ -6525,16 +6525,8 @@ impl<'a> FnLowerer<'a> {
                                 key.as_ref(),
                                 "calendar" | "collation" | "currency" | "numberingSystem" | "timeZone" | "unit"
                             ) {
-                                // V8: `RangeError: Invalid key : <key>` (an arrow thunk lowers the throw in expression position).
-                                let source =
-                                    format!("(() => {{ throw new RangeError({:?}); }})();", format!("Invalid key : {key}"));
-                                let module = thaw_parser::parse_typescript(&source)?;
-                                let Some(swc_ecma_ast::ModuleItem::Stmt(swc_ecma_ast::Stmt::Expr(statement))) =
-                                    module.body.first()
-                                else {
-                                    return Err("internal: Intl.supportedValuesOf throw did not parse".into());
-                                };
-                                return self.lower_expr(statement.expr.as_ref());
+                                // V8: `RangeError: Invalid key : <key>`.
+                                return self.lower_range_error_throw(&format!("Invalid key : {key}"));
                             }
                             let values = supported_values_of(&key);
                             return Ok(HirExpr::ArrayLit(
@@ -6544,12 +6536,12 @@ impl<'a> FnLowerer<'a> {
                                     .collect(),
                             ));
                         }
-            let canonical = |value: &str| HirExpr::Lit(HirLit::Str(canonicalize_locale(value)));
                         match argument {
                             Expr::Lit(Lit::Str(value)) => {
-                                return Ok(HirExpr::ArrayLit(vec![canonical(
-                                    &value.value.to_string_lossy(),
-                                )]));
+                                let Some(tag) = canonicalize_locale(&value.value.to_string_lossy()) else {
+                                    return self.lower_range_error_throw(INVALID_LOCALE_MESSAGE);
+                                };
+                                return Ok(HirExpr::ArrayLit(vec![HirExpr::Lit(HirLit::Str(tag))]));
                             }
                             Expr::Array(array) => {
                                 let mut seen: Vec<String> = Vec::new();
@@ -6566,7 +6558,9 @@ impl<'a> FnLowerer<'a> {
                                 "`Intl.getCanonicalLocales` requires string-literal locales".into(),
                                         );
                                     };
-                                    let tag = canonicalize_locale(&value.value.to_string_lossy());
+                                    let Some(tag) = canonicalize_locale(&value.value.to_string_lossy()) else {
+                                        return self.lower_range_error_throw(INVALID_LOCALE_MESSAGE);
+                                    };
                                     if !seen.contains(&tag) {
                                         seen.push(tag.clone());
                                         locales.push(HirExpr::Lit(HirLit::Str(tag)));
@@ -7273,35 +7267,16 @@ impl<'a> FnLowerer<'a> {
     }
 }
 
-/// Simplified BCP-47 canonicalization: the language subtag is lowercased,
-/// a 4-letter script subtag is title-cased, and a 2/3-letter region subtag
-/// is uppercased. `Intl.getCanonicalLocales`'s step beyond this (likely
-/// subtags, grandfathered tags, extension ordering) is not modeled.
-fn canonicalize_locale(value: &str) -> String {
-    value
-        .replace('_', "-")
-        .split('-')
-        .enumerate()
-        .map(|(index, part)| {
-            if index == 0 {
-                part.to_ascii_lowercase()
-            } else if part.len() == 4 {
-                let mut characters = part.chars();
-                match characters.next() {
-                    Some(first) => {
-                        first.to_ascii_uppercase().to_string()
-                            + &characters.as_str().to_ascii_lowercase()
-                    }
-                    None => String::new(),
-                }
-            } else if part.len() == 2 || part.len() == 3 {
-                part.to_ascii_uppercase()
-            } else {
-                part.to_ascii_lowercase()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("-")
+const INVALID_LOCALE_MESSAGE: &str = "Incorrect locale information provided";
+
+/// BCP-47 canonical form of a locale tag (case, extension order), or `None` for a tag that is not
+/// well-formed (`Intl.getCanonicalLocales` throws a `RangeError` for it). Subtags are separated by
+/// `-` only. Likely-subtags and alias replacement are not modeled.
+fn canonicalize_locale(value: &str) -> Option<String> {
+    if value.contains('_') {
+        return None;
+    }
+    icu_locale_core::Locale::try_from_str(value).ok().map(|locale| locale.to_string())
 }
 
 /// `Intl.supportedValuesOf(key)`: Node 22's own lists (supported_values_of.tsv, `key<TAB>v1,v2,...`), so the
@@ -7428,4 +7403,16 @@ fn contextual_from_entries_arguments(args: &[swc_ecma_ast::ExprOrSpread]) -> Opt
     let mut rewritten_call = call.clone();
     rewritten_call.args = vec![ExprOrSpread { spread: None, expr: Box::new(Expr::Arrow(rewritten_arrow)) }];
     Some(vec![ExprOrSpread { spread: None, expr: Box::new(Expr::Call(rewritten_call)) }])
+}
+
+impl FnLowerer<'_> {
+    /// Lowers `throw new RangeError(message)` in expression position (an arrow thunk).
+    fn lower_range_error_throw(&mut self, message: &str) -> Result<HirExpr, String> {
+        let source = format!("(() => {{ throw new RangeError({message:?}); }})();");
+        let module = thaw_parser::parse_typescript(&source)?;
+        let Some(swc_ecma_ast::ModuleItem::Stmt(swc_ecma_ast::Stmt::Expr(statement))) = module.body.first() else {
+            return Err("internal: RangeError throw did not parse".into());
+        };
+        self.lower_expr(statement.expr.as_ref())
+    }
 }

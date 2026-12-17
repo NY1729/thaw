@@ -1,0 +1,5 @@
+{
+  "name": "an Intl method value from a new expression works as an array callback like Node",
+  "expect": "matched",
+  "source": "function main(): void {\n  console.log(JSON.stringify([\"b\", \"a\", \"ä\", \"z\", \"A\"].sort(new Intl.Collator(\"de\").compare)));\n  console.log(JSON.stringify([\"z\", \"ä\", \"a\", \"ö\"].sort(new Intl.Collator(\"sv\").compare)));\n  console.log(JSON.stringify([\"10\", \"9\", \"2\"].sort(new Intl.Collator(\"en\", { numeric: true }).compare)));\n  console.log(JSON.stringify([1000, 2000.5].map(new Intl.NumberFormat(\"de\").format)));\n  const coll = new Intl.Collator(\"de\");\n  console.log(JSON.stringify([\"b\", \"a\", \"ä\"].sort(coll.compare)));\n}\n"
+}
