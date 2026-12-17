@@ -21,18 +21,18 @@ array de-DE                  "1.234,5,1.234"
 array en-US default          "1,234.5,x,"
 date de-DE date              "1.1.1970"
 date ja-JP time              "0:00:00"
-date en-US default           "1/1/1970, 12:00:00 AM"
+date en-US default           "1/1/1970, 12:00:00 AM"
 date en-US full              "Thursday, January 1, 1970"
 date en-GB weekday           "Thursday, 1 January 1970"
-date NY tzname               "12/31/1969, 7:00:00 PM EST"
+date NY tzname               "12/31/1969, 7:00:00 PM EST"
 time h23                     "00:00:00"
-time short                   "12:00 AM"
+time short                   "12:00 AM"
 date ja Tokyo                "1970/1/1"
 date month only              "January"
 date invalid                 "Invalid Date"
 date de-DE toLocaleString    "1.1.1970, 00:00:00"
 time de-DE fields            "00:00"
-date dateStyle+timeStyle     "Jan 1, 1970, 12:00 AM"
+date dateStyle+timeStyle     "Jan 1, 1970, 12:00 AM"
 date fr-FR toLocaleString    "01/01/1971 00:00:00"
 cmp sv                       -1
 cmp de umlaut                -1
@@ -78,7 +78,7 @@ lower tr-TR region           "ı"
 bigint bad                   THREW RangeError
 date timeStyle on date       THREW TypeError
 time dateStyle on time       THREW TypeError
-date dayPeriod               "1/1/1970, 12 AM"
+date dayPeriod               "1/1/1970, 12 AM"
 num this wrong               THREW TypeError
 date this wrong              THREW TypeError
 lc wrong this                THREW TypeError

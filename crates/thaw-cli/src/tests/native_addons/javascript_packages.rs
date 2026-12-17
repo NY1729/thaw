@@ -2493,7 +2493,7 @@ function main(): void {
          -300\n\
          2024-07-04 16:30:45\n\
          July 4, 2024\n\
-         July 4, 2024 at 12:30 PM EDT\n\
+         July 4, 2024 at 12:30 PM EDT\n\
          3 days\n"
     );
     let _ = std::fs::remove_dir_all(dir);

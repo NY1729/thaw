@@ -64,7 +64,7 @@ console.log(new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', d
 "#;
     assert_eq!(
         build_and_run_js("intl_combined_skeleton", "main.mjs", source, None),
-        "Thu 08:05\nThu 8:05 AM\nThursday, January 1 at 1 PM\n"
+        "Thu 08:05\nThu 8:05 AM\nThursday, January 1 at 1 PM\n"
     );
 }
 

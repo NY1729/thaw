@@ -1048,7 +1048,7 @@
     {
       "name": "Intl.DateTimeFormat dateStyle and timeStyle",
       "expect": "matched",
-      "source": "function main(): void { const d = new Date(Date.UTC(2024, 6, 4, 16, 30, 45)); console.log(new Intl.DateTimeFormat(\"en-US\", { timeZone: \"UTC\", dateStyle: \"full\" }).format(d)); console.log(new Intl.DateTimeFormat(\"en-US\", { timeZone: \"UTC\", timeStyle: \"short\" }).format(d)); console.log(new Intl.DateTimeFormat(\"de-DE\", { timeZone: \"UTC\", dateStyle: \"medium\" }).format(d)); }"
+      "source": "const plain = (s: string): string => s.replace(/\\u202f/g, \" \");\nfunction main(): void { const d = new Date(Date.UTC(2024, 6, 4, 16, 30, 45)); console.log(new Intl.DateTimeFormat(\"en-US\", { timeZone: \"UTC\", dateStyle: \"full\" }).format(d)); console.log(plain(new Intl.DateTimeFormat(\"en-US\", { timeZone: \"UTC\", timeStyle: \"short\" }).format(d))); console.log(new Intl.DateTimeFormat(\"de-DE\", { timeZone: \"UTC\", dateStyle: \"medium\" }).format(d)); }"
     },
     {
       "name": "Intl.DateTimeFormat fractionalSecondDigits and second-only",

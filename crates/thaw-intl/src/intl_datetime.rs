@@ -680,11 +680,10 @@ fn intl_datetime_skeleton_parts_native(
     else {
         return "[]".to_string();
     };
-    // CLDR patterns use U+202F (narrow no-break space) e.g. before ru/bg's
-    // `г.` era, but real Node's DateTimeFormat always renders a plain space
-    // (verified across every curated locale) -- unlike NumberFormat, where
-    // fr's U+202F grouping is legitimate.
-    parts.replace('\u{202f}', " ")
+    // CLDR's U+202F (narrow no-break space, e.g. before `PM`) is kept: ECMA-402 defines format() as
+    // the join of the formatToParts values. V8 patches format() back to a plain space (recorded as a
+    // known Node divergence).
+    parts
 }
 
 #[allow(deprecated)] // `AnyCalendarKind::JapaneseExtended` is a deprecated alias for `Japanese`.
@@ -1017,14 +1016,8 @@ fn intl_datetime_format_parts_json(locale_tag: &str, options_json: &str, zoned_p
         }
         (false, false) => None,
     };
-    let formatted = formatted.unwrap_or_else(|| "[]".to_string());
-    // CLDR patterns use U+202F (narrow no-break space) e.g. between a
-    // numeric hour and the day-period marker for English (`4\u{202f}PM`)
-    // or before ru/bg's `г.` era, but real Node's DateTimeFormat always
-    // renders a plain space (verified across every curated locale and
-    // field combination). Unlike NumberFormat, where fr's U+202F grouping
-    // is legitimate, so this must not leak into `intl_number.rs`.
-    formatted.replace('\u{202f}', " ")
+    // U+202F is kept as in CLDR (see `intl_datetime_skeleton_parts_native`).
+    formatted.unwrap_or_else(|| "[]".to_string())
 }
 
 #[cfg(test)]
