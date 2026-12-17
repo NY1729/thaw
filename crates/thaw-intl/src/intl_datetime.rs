@@ -384,6 +384,20 @@ fn write_try_parts_json(
 
 /// Maps a resolved `AnyCalendarKind` to the CLDR calendar key used by
 /// `thaw_icu_data::datetime_skeletons`.
+/// The process's own time zone (`TZ`, else the `/etc/localtime` link, else UTC): what `Intl.DateTimeFormat`
+/// resolves when no `timeZone` option is given, like Node.
+fn intl_default_time_zone() -> String {
+    std::env::var("TZ")
+        .ok()
+        .map(|name| name.trim_start_matches(':').to_string())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            let target = std::fs::read_link("/etc/localtime").ok()?.to_string_lossy().into_owned();
+            target.split_once("zoneinfo/").map(|(_, name)| name.to_string())
+        })
+        .unwrap_or_else(|| "UTC".to_string())
+}
+
 #[allow(deprecated)] // `AnyCalendarKind::JapaneseExtended` is a deprecated alias for `Japanese`.
 fn skeleton_calendar_name(kind: icu_calendar::AnyCalendarKind) -> Option<&'static str> {
     use icu_calendar::AnyCalendarKind as K;
@@ -455,7 +469,8 @@ fn intl_datetime_resolved_options_json(locale_tag: &str) -> String {
             .get(&"hc".parse().ok()?).map(|value| value.to_string());
         let hour_cycle = requested_hour_cycle.as_deref()
             .filter(|cycle| matches!(*cycle, "h11" | "h12" | "h23" | "h24"))
-            .or(thaw_icu_data::preferred_hour_cycle(resolve_curated_locale(&locale.id)))
+            .or(thaw_icu_data::preferred_hour_cycle(&skeleton_locale_tag(&locale))
+                .or(thaw_icu_data::preferred_hour_cycle(resolve_curated_locale(&locale.id))))
             .unwrap_or("h23");
         Some(serde_json::json!({ "calendar": calendar, "numberingSystem": numbering, "hourCycle": hour_cycle }))
     };
@@ -558,7 +573,8 @@ fn intl_datetime_skeleton_parts_json(
     use std::str::FromStr;
 
     let locale = icu_locale::Locale::from_str(locale_tag).ok()?;
-    let curated_tag = resolve_curated_locale(&locale.id);
+    let curated_tag = skeleton_locale_tag(&locale);
+    let curated_tag = curated_tag.as_str();
     let curated_locale = data_locale(&locale);
     let mut prefs = icu_datetime::DateTimeFormatterPreferences::from(&curated_locale);
     let requested_prefs = icu_datetime::DateTimeFormatterPreferences::from(&locale);
@@ -580,7 +596,8 @@ fn intl_datetime_skeleton_parts_json(
     let kind = probe.calendar().kind();
     let calendar_name = skeleton_calendar_name(kind)?;
 
-    let (formats, glue) = thaw_icu_data::datetime_skeletons(calendar_name, curated_tag)?;
+    let (formats, glue) = thaw_icu_data::datetime_skeletons(calendar_name, curated_tag)
+        .or_else(|| thaw_icu_data::datetime_skeletons(calendar_name, resolve_curated_locale(&locale.id)))?;
     let skeletons: Vec<(Vec<Field>, Pattern<'static>)> = formats
         .iter()
         .filter_map(|(skeleton, pattern)| {
@@ -593,7 +610,8 @@ fn intl_datetime_skeleton_parts_json(
         .map(|value| value.to_string());
     let locale_hour_cycle = requested_hour_cycle.as_deref()
         .filter(|cycle| matches!(*cycle, "h11" | "h12" | "h23" | "h24"))
-        .or(thaw_icu_data::preferred_hour_cycle(curated_tag));
+        .or(thaw_icu_data::preferred_hour_cycle(curated_tag))
+        .or(thaw_icu_data::preferred_hour_cycle(resolve_curated_locale(&locale.id)));
     let (fields, hour_symbol) = skeleton_fields(&options, locale_hour_cycle);
     if fields.is_empty() {
         return None;

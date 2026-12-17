@@ -38,22 +38,6 @@
    "kind": "DIFF"
   },
   {
-   "id": "async.emitter-error-noerr",
-   "kind": "DIFF"
-  },
-  {
-   "id": "async.emitter-error-string",
-   "kind": "DIFF"
-  },
-  {
-   "id": "async.emitter-error-undefined",
-   "kind": "DIFF"
-  },
-  {
-   "id": "async.emitter-error-object",
-   "kind": "DIFF"
-  },
-  {
    "id": "async.stream-error-code",
    "kind": "DIFF"
   },

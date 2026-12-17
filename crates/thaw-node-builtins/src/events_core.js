@@ -118,6 +118,7 @@ EventEmitter.prototype.emit = function emit(type, ...args) {
 
     // At least give some kind of context to the user
     const err = new Error('Unhandled error. (' + stringifiedEr + ')'); err.code = 'ERR_UNHANDLED_ERROR';
+    try { Object.defineProperty(err, '\u0000node', { value: '1', configurable: true }); } catch (_) {}
     err.context = er;
     throw err; // Unhandled 'error' event
   }
