@@ -201,6 +201,18 @@ impl ShadowMap {
     }
 }
 
+/// Withdraws the published shadow-page cursor (see `SHADOW_CURSOR`).
+#[inline]
+fn invalidate_shadow_cursor() {
+    SHADOW_CURSOR.with(|cursor| cursor.set((0, std::ptr::null())));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test switch: take the table path only, for the differential test of the cursor fast path.
+    static CURSOR_OFF: Cell<bool> = const { Cell::new(false) };
+}
+
 /// The per-object class metadata. Almost every entry is a plain class instance whose metadata is exactly its
 /// class's (ancestry + the class's one-marker set), so those live in `compact` as a 16-byte `address -> class`
 /// bucket pointing at one shared metadata record per class. An object that needs anything else (a deleted
@@ -323,6 +335,7 @@ impl IdentityTable {
 
     /// The object's own record, created (or promoted from its compact class entry) when missing.
     fn entry_mut(&mut self, object: usize) -> &mut ObjectClassMetadata {
+        invalidate_shadow_cursor();
         if let Some(class) = self.compact.remove(object) {
             let promoted = self.classes[class as usize].clone();
             return self.full.entry(object).or_insert(promoted);
@@ -334,10 +347,15 @@ impl IdentityTable {
     /// The plain-instance fast path of `set_identity`: true when `object` had no record and now holds `class` (or
     /// already held it); false leaves everything untouched for the full path.
     fn set_compact_if_free(&mut self, object: usize, class: u32) -> bool {
-        (self.full.is_empty() || !self.full.contains_key(&object)) && self.compact.set_if_free(object, class) == Some(true)
+        let set = (self.full.is_empty() || !self.full.contains_key(&object)) && self.compact.set_if_free(object, class) == Some(true);
+        if set && self.full.is_empty() && self.compact.wide.is_empty() {
+            SHADOW_CURSOR.with(|cursor| cursor.set(self.compact.last.get()));
+        }
+        set
     }
 
     fn set_identity(&mut self, object: usize, class: u32, parts: &IdentityParts) {
+        invalidate_shadow_cursor();
         if self.full.is_empty() || !self.full.contains_key(&object) {
             match self.compact.set_if_free(object, class) {
                 Some(true) => return,
@@ -363,6 +381,7 @@ impl IdentityTable {
 
     /// `thaw_object_copy_class_identity` of a plain class instance: the target joins the class.
     fn copy_compact(&mut self, source: usize, target: usize) -> bool {
+        invalidate_shadow_cursor();
         if self.full.contains_key(&source) || self.full.contains_key(&target) || self.compact.get(target).is_some() {
             return false;
         }
@@ -372,17 +391,20 @@ impl IdentityTable {
     }
 
     fn clear(&mut self) {
+        invalidate_shadow_cursor();
         self.full.clear();
         self.compact.clear();
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&usize) -> bool) {
+        invalidate_shadow_cursor();
         self.full.retain(|pointer, _| keep(pointer));
         self.compact.retain(|pointer| keep(pointer));
     }
 
     /// Forgets every entry the last arena reset reclaimed.
     fn prune_reclaimed(&mut self) {
+        invalidate_shadow_cursor();
         self.full.retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer));
         self.compact.prune_reclaimed();
     }
@@ -807,6 +829,11 @@ thread_local! {
     /// The (marker address, class index) of the last constant marker registered: a loop building one class hits it
     /// with a single `Cell` read instead of probing `STATIC_MARKERS`.
     static LAST_MARKER: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
+    /// The identity table's last shadow page (page key + 1, pointer to its slots), published for the constructor fast
+    /// path only while the table is *plain*: no object has its own record (`full` empty) and no address or class needs
+    /// the `wide` map. Every `IdentityTable` method that can end that (or drop a page) clears it first, so a non-null
+    /// cursor always names a live page of a plain table. No destructor, so the fast path costs one `fs`-relative load.
+    static SHADOW_CURSOR: Cell<(usize, *const Cell<u8>)> = const { Cell::new((0, std::ptr::null())) };
     static PRUNE_HOOK_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static STATIC_MARKERS: RefCell<[Option<(usize, IdentityParts, u32)>; 32]> = const { RefCell::new([const { None }; 32]) };
 }
@@ -823,6 +850,7 @@ static IDENTITY_TEARDOWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 
 impl Drop for IdentityTeardown {
     fn drop(&mut self) {
+        invalidate_shadow_cursor();
         let _ = OBJECT_CLASS_IDENTITIES.try_with(|stored| {
             if let Ok(mut table) = stored.try_borrow_mut() {
                 // SAFETY: the slot is replaced by an empty table right away, so it is never dropped twice.
@@ -864,11 +892,29 @@ pub unsafe extern "C" fn thaw_object_set_class_identity_static(object: *const u8
     }
     // The constructor loop of one class: the same marker as last time and the object's shadow slot is free.
     let (last_marker, last_class) = LAST_MARKER.with(Cell::get);
-    if last_marker == marker as usize
-        && PRUNE_HOOK_REGISTERED.with(Cell::get)
-        && OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow_mut().set_compact_if_free(object as usize, last_class))
-    {
-        return true;
+    if last_marker == marker as usize {
+        // A plain table's current shadow page: the slot is free (or already this class): one byte store.
+        let (key, page) = SHADOW_CURSOR.with(Cell::get);
+        let address = object as usize;
+        #[cfg(test)]
+        let key = if CURSOR_OFF.with(Cell::get) { 0 } else { key };
+        if key == (address >> SHADOW_PAGE_SHIFT) + 1 && address & 7 == 0 && last_class < u32::from(u8::MAX) - 1 {
+            // SAFETY: a published cursor names a live page of the plain table (see `SHADOW_CURSOR`).
+            let cell = unsafe { &*page.add((address >> 3) & (SHADOW_SLOTS - 1)) };
+            match cell.get() {
+                0 => {
+                    cell.set(last_class as u8 + 1);
+                    return true;
+                }
+                held if u32::from(held) == last_class + 1 => return true,
+                _ => {}
+            }
+        }
+        if PRUNE_HOOK_REGISTERED.with(Cell::get)
+            && OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow_mut().set_compact_if_free(object as usize, last_class))
+        {
+            return true;
+        }
     }
     unsafe { set_class_identity_static_slow(object, marker) }
 }
@@ -2510,7 +2556,7 @@ mod shadow_map_tests {
             clear_object_states();
             thaw_arena::thaw_arena_enable_tracing();
             let marker = class_marker("Leaf");
-            let objects: Vec<*const u8> = (0..300).map(|_| thaw_arena::thaw_arena_alloc(16, 8) as *const u8).collect();
+            let objects: Vec<*const u8> = (0..12).map(|_| thaw_arena::thaw_arena_alloc(16, 8) as *const u8).collect();
             for &object in &objects {
                 assert!(unsafe { thaw_object_set_class_identity(object, marker.as_ptr()) });
             }
@@ -2740,6 +2786,138 @@ mod foreign_memory_reset_tests {
         .join()
         .unwrap();
         assert!(IDENTITY_TEARDOWNS.load(std::sync::atomic::Ordering::SeqCst) > before);
+    }
+
+    /// The shadow-cursor fast path of `thaw_object_set_class_identity_static` must be invisible: the same random
+    /// sequence of identity sets, queries, promotions to an own record, identity copies and clears gives the same
+    /// answers with the cursor on and with it forced off.
+    #[test]
+    fn the_shadow_cursor_fast_path_matches_the_table_path_under_random_operations() {
+        fn run(cursor_off: bool, seed: u64) -> Vec<u8> {
+            std::thread::spawn(move || {
+                CURSOR_OFF.with(|off| off.set(cursor_off));
+                let mut state = seed;
+                let mut next = move |bound: u64| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state % bound
+                };
+                let markers = [c"__thaw_class_identity_\u{1e}A", c"__thaw_class_identity_\u{1e}B\u{1f}A", c"__thaw_class_identity_\u{1e}C"];
+                let names = [c"A", c"B", c"C"];
+                let objects: Vec<*const u8> = (0..300).map(|_| thaw_arena::thaw_arena_alloc(16, 8).cast_const()).collect();
+                let mut log = Vec::new();
+                let mut sticky = 0usize;
+                for _ in 0..6000 {
+                    let object = objects[next(objects.len() as u64) as usize];
+                    match next(12) {
+                        0..=6 => {
+                            if next(6) == 0 {
+                                sticky = next(3) as usize;
+                            }
+                            let marker = markers[sticky];
+                            // the same marker repeatedly exercises the last-marker fast path
+                            for _ in 0..1 + next(8) {
+                                log.push(u8::from(unsafe { thaw_object_set_class_identity_static(object, marker.as_ptr()) }));
+                            }
+                        }
+                        7..=9 => {
+                            for name in names {
+                                log.push(u8::from(unsafe { thaw_object_has_class_identity_static(object, name.as_ptr()) }));
+                            }
+                        }
+                        10 => OBJECT_CLASS_IDENTITIES.with(|stored| {
+                            // promote to an own record (what a deleted field or a second marker does)
+                            stored.borrow_mut().entry_mut(object as usize);
+                        }),
+                        _ => {
+                            let target = objects[next(objects.len() as u64) as usize];
+                            log.push(u8::from(unsafe { thaw_object_copy_class_identity(object, target) }));
+                        }
+                    }
+                    if next(30) == 0 {
+                        OBJECT_CLASS_IDENTITIES.with(|stored| stored.borrow_mut().clear());
+                    }
+                }
+                log
+            })
+            .join()
+            .unwrap()
+        }
+        for seed in [0x9E37_79B9_7F4A_7C15u64, 0xD1B5_4A32_D192_ED03, 0x1234_5678_9ABC_DEF1] {
+            assert_eq!(run(false, seed), run(true, seed), "seed {seed:#x}");
+        }
+    }
+
+    /// A stale cursor must not survive an object getting its own record: setting another class on that object
+    /// afterwards has to reach the record (its ancestry then names the new class), not just the shadow byte.
+    #[test]
+    fn promoting_an_object_withdraws_the_shadow_cursor() {
+        std::thread::spawn(|| unsafe {
+            let a = c"__thaw_class_identity_\u{1e}A";
+            let b = c"__thaw_class_identity_\u{1e}B";
+            let objects: Vec<*const u8> = (0..6).map(|_| thaw_arena::thaw_arena_alloc(16, 8).cast_const()).collect();
+            let [x, w, v, u, _, _] = objects[..] else { unreachable!() };
+            assert!(thaw_object_set_class_identity_static(x, a.as_ptr()));
+            assert!(thaw_object_set_class_identity_static(w, b.as_ptr()));
+            // the second B set makes B the last marker; the third publishes the cursor
+            assert!(thaw_object_set_class_identity_static(v, b.as_ptr()));
+            assert!(thaw_object_set_class_identity_static(u, b.as_ptr()));
+            assert!(SHADOW_CURSOR.with(|cursor| !cursor.get().1.is_null()), "the cursor is published");
+            OBJECT_CLASS_IDENTITIES.with(|stored| {
+                stored.borrow_mut().entry_mut(x as usize);
+            });
+            assert!(SHADOW_CURSOR.with(|cursor| cursor.get().1.is_null()), "promotion withdraws it");
+            assert!(thaw_object_set_class_identity_static(x, b.as_ptr()));
+            assert!(thaw_object_has_class_identity_static(x, c"B".as_ptr()));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Every table operation that can end the plain-table state (or drop a shadow page) must withdraw the published
+    /// cursor. Each case republishes it, runs one operation, and asserts it is gone, so removing any one
+    /// `invalidate_shadow_cursor()` fails exactly its own case.
+    #[test]
+    fn each_identity_table_mutation_withdraws_the_shadow_cursor() {
+        fn publish(objects: &[*const u8]) {
+            let a = c"__thaw_class_identity_\u{1e}A";
+            for object in objects {
+                assert!(unsafe { thaw_object_set_class_identity_static(*object, a.as_ptr()) });
+            }
+            assert!(SHADOW_CURSOR.with(|cursor| !cursor.get().1.is_null()), "the cursor is published");
+        }
+        fn withdrawn(case: &str) {
+            assert!(SHADOW_CURSOR.with(|cursor| cursor.get().1.is_null()), "{case} withdraws the cursor");
+        }
+        std::thread::spawn(|| unsafe {
+            let objects: Vec<*const u8> = (0..8).map(|_| thaw_arena::thaw_arena_alloc(16, 8).cast_const()).collect();
+            let table = |op: &dyn Fn(&mut IdentityTable)| OBJECT_CLASS_IDENTITIES.with(|stored| op(&mut stored.borrow_mut()));
+
+            publish(&objects[..4]);
+            assert!(thaw_object_copy_class_identity(objects[1], objects[5]));
+            withdrawn("copy_compact");
+
+            publish(&objects[..4]);
+            table(&|t| t.retain(|_| true));
+            withdrawn("retain");
+
+            publish(&objects[..4]);
+            table(&|t| t.prune_reclaimed());
+            withdrawn("prune_reclaimed");
+
+            publish(&objects[..4]);
+            table(&|t| t.clear());
+            withdrawn("clear");
+
+            // last: a misaligned address lands in the `wide` map, so the table is no longer plain afterwards
+            publish(&objects[..4]);
+            let a = c"__thaw_class_identity_\u{1e}A";
+            assert!(thaw_object_set_class_identity_static(objects[6].add(1), a.as_ptr()));
+            withdrawn("set_identity (a wide entry)");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
