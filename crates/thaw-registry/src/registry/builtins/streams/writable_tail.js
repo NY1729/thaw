@@ -21,6 +21,9 @@ var __streamsPrimordials = (function() {
     SymbolIterator: Symbol.iterator,
     ArrayPrototypeIndexOf: uncurry(Array.prototype.indexOf), NumberIsNaN: Number.isNaN, NumberParseInt: Number.parseInt,
     ObjectKeys: Object.keys, SafeSet: Set, SymbolSpecies: __streamsFastBufferKey,
+    ArrayPrototypePush: uncurry(Array.prototype.push), Boolean: Boolean, Number: Number, FunctionPrototypeCall: function(fn, self) { return fn.apply(self, Array.prototype.slice.call(arguments, 2)); },
+    ObjectGetOwnPropertyDescriptor: Object.getOwnPropertyDescriptor, PromiseReject: function(reason) { return Promise.reject(reason); }, PromiseResolve: function(value) { return Promise.resolve(value); },
+    PromiseWithResolvers: function() { var resolve, reject, promise = new Promise(function(res, rej) { resolve = res; reject = rej; }); return { promise: promise, resolve: resolve, reject: reject }; },
     TypedArrayPrototypeSet: function(target, source, offset) { return Uint8Array.prototype.set.call(target, source, offset); }
   };
 })();
@@ -68,6 +71,12 @@ var __streamsInternals = (function() {
     ERR_STREAM_WRITE_AFTER_END: make(Error, 'ERR_STREAM_WRITE_AFTER_END', function() { return 'write after end'; }),
     ERR_UNKNOWN_ENCODING: make(TypeError, 'ERR_UNKNOWN_ENCODING', function(encoding) { return 'Unknown encoding: ' + encoding; }),
     ERR_OUT_OF_RANGE: function(name, range, value) { return __thawOutOfRange(name, range, value); },
+    ERR_MISSING_ARGS: function() {
+      var args = Array.prototype.slice.call(arguments).map(function(arg) { return Array.isArray(arg) ? '(' + arg.map(function(a) { return '"' + a + '"'; }).join(' or ') + ')' : '"' + arg + '"'; }), text;
+      if (args.length === 1) text = args[0] + ' argument'; else if (args.length === 2) text = args[0] + ' and ' + args[1] + ' arguments'; else text = args.slice(0, -1).join(', ') + ', and ' + args[args.length - 1] + ' arguments';
+      return nodeError(TypeError, 'ERR_MISSING_ARGS', 'The ' + text + ' must be specified');
+    },
+    ERR_INVALID_RETURN_VALUE: function(input, name, value) { return nodeError(TypeError, 'ERR_INVALID_RETURN_VALUE', 'Expected ' + input + ' to be returned from the "' + name + '" function but got ' + __thawReceived(value) + '.'); },
     ERR_STREAM_PUSH_AFTER_EOF: make(Error, 'ERR_STREAM_PUSH_AFTER_EOF', function() { return 'stream.push() after EOF'; }),
     ERR_STREAM_UNSHIFT_AFTER_END_EVENT: make(Error, 'ERR_STREAM_UNSHIFT_AFTER_END_EVENT', function() { return 'stream.unshift() after end event'; })
   };
@@ -100,6 +109,11 @@ var __streamsInternals = (function() {
     // The event system and `instanceof Stream` stay the registry's own `Stream` (shared with Duplex until it is ported).
     'internal/streams/legacy': { Stream: NodeLegacyStream, prependListener: function(emitter, event, fn) { return emitter.prependListener(event, fn); } },
     'internal/webstreams/adapters': {},
+    'stream': { get Duplex() { return __streamsRequire('internal/streams/duplex'); } },
+    'internal/assert': function assert(value, message) { if (!value) throw new Error(message || 'Assertion failed'); },
+    'internal/abort_controller': { AbortController: globalThis.AbortController, AbortSignal: globalThis.AbortSignal },
+    'internal/blob': { isBlob: function(value) { return typeof globalThis.Blob === 'function' && value instanceof globalThis.Blob; } },
+    'internal/event_target': { kWeakHandler: Symbol('kWeak'), kResistStopPropagation: Symbol('kResistStopPropagation') },
     // ponytail: no async-context propagation through finished() callbacks; a static require of node:async_hooks would pull it into every stream consumer.
     'async_hooks': { AsyncResource: function() { this.runInAsyncScope = function(fn, thisArg) { return fn.apply(thisArg, Array.prototype.slice.call(arguments, 2)); }; } }
   };

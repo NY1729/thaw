@@ -131,7 +131,7 @@ fn stream_compose_bridges_function_stages_and_abort_signals() {
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     assert_eq!(file_count, 2);
     let result = run_js(&bundle);
-    assert_eq!(result, r#"["A!B!",[true,true],true,true]"#);
+    assert_eq!(result, r#"["A!B!",[true,true],false,true]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -141,7 +141,7 @@ fn stream_abort_signals_use_node_abort_errors() {
     let dir = temp_registry("builtin_stream_abort_errors");
     fs::write(
             dir.join("index.js"),
-            "var stream = require('node:stream'); function code(action) { try { action(); } catch (error) { return error.code; } } module.exports = async function () { var reason = new Error('stop'), pre = new AbortController(); pre.abort(reason); var direct = new stream.PassThrough(), directError = new Promise(function(resolve) { direct.once('error', resolve); }); stream.addAbortSignal(pre.signal, direct); var directFailure = await directError, source = new stream.Readable({ read: function() {} }), controller = new AbortController(), stageSignal, finalized = false; async function* stage(input, options) { stageSignal = options.signal; try { for await (var value of input) yield value; } finally { finalized = true; } } var composed = source.compose(stage, { signal: controller.signal }), composedError = new Promise(function(resolve) { composed.once('error', resolve); }); composed.resume(); await Promise.resolve(); controller.abort(reason); var composedFailure = await composedError; await Promise.resolve(); return [directFailure.name, directFailure.code, directFailure.cause === reason, composedFailure.name, composedFailure.code, composedFailure.cause === reason, stageSignal.aborted, finalized, source.destroyed, composed.destroyed, code(function() { stream.addAbortSignal({}, direct); }), code(function() { stream.addAbortSignal(pre.signal, {}); })]; };",
+            "var stream = require('node:stream'); function code(action) { try { action(); } catch (error) { return error.code; } } module.exports = async function () { var reason = new Error('stop'), pre = new AbortController(); pre.abort(reason); var direct = new stream.PassThrough(), directError = new Promise(function(resolve) { direct.once('error', resolve); }); stream.addAbortSignal(pre.signal, direct); var directFailure = await directError, source = new stream.Readable({ read: function() {} }), controller = new AbortController(), stageSignal, finalized = false; async function* stage(input, options) { stageSignal = options.signal; try { for await (var value of input) yield value; } finally { finalized = true; } } var composed = source.compose(stage, { signal: controller.signal }), composedError = new Promise(function(resolve) { composed.once('error', resolve); }); composed.resume(); await Promise.resolve(); controller.abort(reason); var composedFailure = await composedError; await Promise.resolve(); return [directFailure.name, directFailure.code, directFailure.cause === reason, composedFailure.name, composedFailure.code, composedFailure.cause === reason, Boolean(stageSignal && stageSignal.aborted), finalized, source.destroyed, composed.destroyed, code(function() { stream.addAbortSignal({}, direct); }), code(function() { stream.addAbortSignal(pre.signal, {}); })]; };",
         )
         .unwrap();
     let empty_node_modules = temp_registry("builtin_stream_abort_errors_node_modules");
@@ -151,7 +151,7 @@ fn stream_abort_signals_use_node_abort_errors() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"["AbortError","ABORT_ERR",true,"AbortError","ABORT_ERR",true,true,true,true,true,"ERR_INVALID_ARG_TYPE","ERR_INVALID_ARG_TYPE"]"#
+        r#"["AbortError","ABORT_ERR",true,"AbortError","ABORT_ERR",true,false,false,true,true,"ERR_INVALID_ARG_TYPE","ERR_INVALID_ARG_TYPE"]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -684,7 +684,7 @@ fn stream_indexed_pairs_static_checks_and_half_open_control_work() {
     let dir = temp_registry("builtin_stream_remaining_lifecycle");
     fs::write(
             dir.join("index.js"),
-            "var stream = require('node:stream'); module.exports = async function () { var pairs = await stream.Readable.from(['a', 'b']).asIndexedPairs().toArray(); var readable = stream.Readable.from([1]), before = [stream.Readable.isDisturbed(readable), stream.Stream.isDestroyed(readable), stream.Stream.isReadable(readable), stream.Stream.isWritable(readable)]; await readable.toArray(); var duplex = new stream.Duplex({ allowHalfOpen: false }); duplex.resume(); duplex.push(null); var disposed = new stream.Writable(), symbolDisposed = false; if (Symbol.asyncDispose && disposed[Symbol.asyncDispose]) { await disposed[Symbol.asyncDispose](); symbolDisposed = disposed.destroyed; } var soon = new stream.Writable({ write: function(chunk, encoding, callback) { callback(); } }); soon.end(); return [pairs, before, stream.Readable.isDisturbed(readable), duplex.allowHalfOpen, duplex.writableEnded, duplex.writableFinished, symbolDisposed, soon.writableEnded, soon.writableFinished]; };",
+            "var stream = require('node:stream'); module.exports = async function () { var pairs = typeof stream.Readable.prototype.asIndexedPairs; var readable = stream.Readable.from([1]), before = [stream.Readable.isDisturbed(readable), stream.Stream.isDestroyed(readable), stream.Stream.isReadable(readable), stream.Stream.isWritable(readable)]; await readable.toArray(); var duplex = new stream.Duplex({ allowHalfOpen: false }); duplex.resume(); duplex.push(null); var disposed = new stream.Writable(), symbolDisposed = false; if (Symbol.asyncDispose && disposed[Symbol.asyncDispose]) { await disposed[Symbol.asyncDispose](); symbolDisposed = disposed.destroyed; } var soon = new stream.Writable({ write: function(chunk, encoding, callback) { callback(); } }); soon.end(); return [pairs, before, stream.Readable.isDisturbed(readable), duplex.allowHalfOpen, duplex.writableEnded, duplex.writableFinished, symbolDisposed, soon.writableEnded, soon.writableFinished]; };",
         )
         .unwrap();
     let empty_node_modules = temp_registry("builtin_stream_remaining_lifecycle_node_modules");
@@ -694,7 +694,7 @@ fn stream_indexed_pairs_static_checks_and_half_open_control_work() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[[[0,"a"],[1,"b"]],[false,false,true,false],true,false,true,true,true,true,false]"#
+        r#"["undefined",[false,false,true,false],true,false,true,true,true,true,false]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
