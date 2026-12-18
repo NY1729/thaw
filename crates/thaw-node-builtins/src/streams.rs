@@ -24,4 +24,7 @@ pub const STREAMS_WRITABLE_MODULES: &str = concat!(
     define!("internal/streams/end-of-stream", "streams_eos.js"),
     define!("internal/streams/utils", "streams_utils.js"),
     define!("internal/streams/add-abort-signal", "streams_abort.js"),
+    // Stage 2: the Readable side.
+    define!("internal/streams/readable", "streams_readable.js"),
+    define!("internal/streams/from", "streams_from.js"),
 );

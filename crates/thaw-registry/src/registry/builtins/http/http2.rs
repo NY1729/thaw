@@ -134,7 +134,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
 
              function headersSentError() { var error = new Error('Response has already been initiated.'); error.code = 'ERR_HTTP2_HEADERS_SENT'; return error; }
              function Http2ServerRequest(stream, headers, options, rawHeaders) {
-               streamModule.Readable.call(this, Object.assign({ autoDestroy: false }, options));
+               streamModule[Symbol.for('thaw.legacyReadable')].call(this, Object.assign({ autoDestroy: false }, options));
                var request = this;
                this.stream = stream; this.headers = headers; this.rawHeaders = rawHeaders || []; this.trailers = {}; this.rawTrailers = [];
                this.httpVersion = '2.0'; this.httpVersionMajor = 2; this.httpVersionMinor = 0; this.complete = false; this.aborted = false;
@@ -146,7 +146,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                stream.on('error', function(error) { request.destroy(error); });
                stream.on('close', function() { request.destroy(); });
              }
-             Http2ServerRequest.prototype = Object.create(streamModule.Readable.prototype); Http2ServerRequest.prototype.constructor = Http2ServerRequest;
+             Http2ServerRequest.prototype = Object.create(streamModule[Symbol.for('thaw.legacyReadable')].prototype); Http2ServerRequest.prototype.constructor = Http2ServerRequest;
              Http2ServerRequest.prototype._read = function() { if (this.stream && !this.stream.destroyed) this.stream.resume(); };
              ['method', 'authority', 'scheme'].forEach(function(name) { var header = ':' + name; Object.defineProperty(Http2ServerRequest.prototype, name, { configurable: true, enumerable: true, get: function() { return this.headers[header]; }, set: function(value) { this.headers[header] = String(value); } }); });
              Object.defineProperty(Http2ServerRequest.prototype, 'url', { configurable: true, enumerable: true, get: function() { return this.headers[':path']; }, set: function(value) { this.headers[':path'] = String(value); } });
