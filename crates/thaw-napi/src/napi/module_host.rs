@@ -5003,9 +5003,7 @@ fn text_result(result: Result<String, String>) -> ThawResult {
 /// returned pointer so the consumer's decode may take over the napi/host
 /// leases the wire names (an ungranted wire can transfer none).
 fn graph_text_result(result: Result<String, String>, graph: bool) -> ThawResult {
-    eprintln!("DIAG graph_text_result graph={} in={:?}", graph, result.as_ref().map(|t| t.chars().take(300).collect::<String>()));
     let result = text_result(result);
-    eprintln!("DIAG text_result value_null={} error_null={}", result.value.is_null(), result.error.is_null());
     if graph && !result.value.is_null() && !unsafe { thaw_arena::register_owned_graph_wire(result.value) } {
         // ponytail: leases named by an ungrantable wire leak; arena id exhaustion is the only cause.
         unsafe { thaw_arena::destroy_string(result.value) };
