@@ -24,6 +24,52 @@ impl Visit for ScopeBindings {
     fn visit_class(&mut self, _: &swc_ecma_ast::Class) {}
 }
 
+/// Names bound at module level: like `ScopeBindings`, but a class, function, `let` or `const` inside a nested block
+/// is scoped to that block (only `var` hoists out of it).
+#[derive(Default)]
+struct TopBindings {
+    names: HashSet<String>,
+    block_depth: usize,
+    var_depth: usize,
+}
+
+impl Visit for TopBindings {
+    fn visit_binding_ident(&mut self, binding: &swc_ecma_ast::BindingIdent) {
+        if self.block_depth == 0 || self.var_depth > 0 {
+            self.names.insert(binding.id.sym.to_string());
+        }
+    }
+    fn visit_simple_assign_target(&mut self, target: &SimpleAssignTarget) {
+        if !matches!(target, SimpleAssignTarget::Ident(_)) {
+            target.visit_children_with(self);
+        }
+    }
+    fn visit_block_stmt(&mut self, block: &swc_ecma_ast::BlockStmt) {
+        self.block_depth += 1;
+        block.visit_children_with(self);
+        self.block_depth -= 1;
+    }
+    fn visit_var_decl(&mut self, declaration: &swc_ecma_ast::VarDecl) {
+        let hoisted = declaration.kind == VarDeclKind::Var;
+        self.var_depth += usize::from(hoisted);
+        declaration.visit_children_with(self);
+        self.var_depth -= usize::from(hoisted);
+    }
+    fn visit_fn_decl(&mut self, declaration: &FnDecl) {
+        if self.block_depth == 0 {
+            self.names.insert(declaration.ident.sym.to_string());
+        }
+    }
+    fn visit_class_decl(&mut self, declaration: &ClassDecl) {
+        if self.block_depth == 0 {
+            self.names.insert(declaration.ident.sym.to_string());
+        }
+    }
+    fn visit_function(&mut self, _: &swc_ecma_ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &swc_ecma_ast::ArrowExpr) {}
+    fn visit_class(&mut self, _: &swc_ecma_ast::Class) {}
+}
+
 /// Every name bound anywhere inside a node, and every identifier it mentions.
 #[derive(Default)]
 struct BoundAndMentioned {
@@ -54,12 +100,60 @@ struct LocalClassLifter {
     class_counts: HashMap<String, usize>,
     scopes: Vec<HashSet<String>>,
     lifted: Vec<ModuleItem>,
+    /// Classes lifted out of a module-level block: they stay in front of the statement that held them.
+    in_place: Vec<ModuleItem>,
+    /// Names bound in each enclosing block (a module-level block has no function scope of its own).
+    block_scopes: Vec<HashSet<String>>,
+    renamed: usize,
 }
 
 impl LocalClassLifter {
+    fn clashes(&self, name: &str) -> bool {
+        self.top_names.contains(name) || self.class_counts.get(name) != Some(&1)
+    }
+
+    /// A class that shares its name with another class or a module-level binding gets a unique name; its
+    /// references in the block are renamed with it and a static `name` keeps the original visible.
+    fn rename_clashing_classes(&mut self, statements: &mut [Stmt]) {
+        for index in 0..statements.len() {
+            let Stmt::Decl(Decl::Class(declaration)) = &statements[index] else { continue };
+            let name = declaration.ident.sym.to_string();
+            if !self.clashes(&name) {
+                continue;
+            }
+            // another binding of the name in this block keeps the original statement (and its diagnostic)
+            let mut usage = BoundAndMentioned::default();
+            statements.visit_with(&mut usage);
+            if usage.bound.contains(&name) {
+                continue;
+            }
+            let renamed = format!("{name}__thaw_block{}", self.renamed);
+            self.renamed += 1;
+            let mut renamer = ClassSelfReferenceRenamer { from: &name, to: &renamed, shadowed: Vec::new() };
+            for (position, statement) in statements.iter_mut().enumerate() {
+                match statement {
+                    Stmt::Decl(Decl::Class(declaration)) if position == index => {
+                        declaration.class.visit_mut_with(&mut renamer);
+                        declaration.ident.sym = renamed.as_str().into();
+                        let has_name = declaration.class.body.iter().any(|member| {
+                            matches!(member, swc_ecma_ast::ClassMember::ClassProp(property)
+                                if property.is_static
+                                    && matches!(&property.key, swc_ecma_ast::PropName::Ident(key) if key.sym == *"name"))
+                        });
+                        if !has_name {
+                            declaration.class.body.push(static_name_member(&name));
+                        }
+                    }
+                    other => other.visit_mut_with(&mut renamer),
+                }
+            }
+            self.class_counts.insert(renamed, 1);
+        }
+    }
+
     fn liftable(&self, declaration: &ClassDecl) -> bool {
         let name = declaration.ident.sym.to_string();
-        if self.top_names.contains(&name) || self.class_counts.get(&name) != Some(&1) {
+        if self.clashes(&name) {
             return false;
         }
         let mut usage = BoundAndMentioned::default();
@@ -68,7 +162,7 @@ impl LocalClassLifter {
             *mention == name
                 || usage.bound.contains(mention)
                 || self.class_counts.get(mention) == Some(&1)
-                || !self.scopes.iter().any(|scope| scope.contains(mention))
+                || !self.scopes.iter().chain(&self.block_scopes).any(|scope| scope.contains(mention))
         })
     }
 
@@ -115,14 +209,27 @@ impl VisitMut for LocalClassLifter {
         self.scopes.pop();
     }
 
+    fn visit_mut_block_stmt(&mut self, block: &mut swc_ecma_ast::BlockStmt) {
+        let mut bindings = ScopeBindings::default();
+        block.visit_with(&mut bindings);
+        self.block_scopes.push(bindings.0);
+        block.visit_mut_children_with(self);
+        self.block_scopes.pop();
+    }
+
     fn visit_mut_stmts(&mut self, statements: &mut Vec<Stmt>) {
         statements.visit_mut_children_with(self);
+        self.rename_clashing_classes(statements);
         let mut kept = Vec::with_capacity(statements.len());
         for statement in statements.drain(..) {
             match statement {
                 Stmt::Decl(Decl::Class(declaration)) if self.liftable(&declaration) => {
-                    self.lifted
-                        .push(ModuleItem::Stmt(Stmt::Decl(Decl::Class(declaration))));
+                    let item = ModuleItem::Stmt(Stmt::Decl(Decl::Class(declaration)));
+                    if self.scopes.is_empty() {
+                        self.in_place.push(item);
+                    } else {
+                        self.lifted.push(item);
+                    }
                 }
                 other => kept.push(other),
             }
@@ -153,7 +260,7 @@ fn lift_local_classes(module: &Module) -> Module {
     if counts.0.is_empty() {
         return module.clone();
     }
-    let mut top = ScopeBindings::default();
+    let mut top = TopBindings::default();
     for item in &module.body {
         match item {
             ModuleItem::Stmt(statement) => statement.visit_with(&mut top),
@@ -161,9 +268,18 @@ fn lift_local_classes(module: &Module) -> Module {
         }
     }
     // Names declared at module level, plus everything imported or exported.
-    let mut top_names = top.0;
+    let mut top_names = top.names;
     for item in &module.body {
         match item {
+            ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => {
+                for specifier in &import.specifiers {
+                    top_names.insert(match specifier {
+                        swc_ecma_ast::ImportSpecifier::Named(named) => named.local.sym.to_string(),
+                        swc_ecma_ast::ImportSpecifier::Default(default) => default.local.sym.to_string(),
+                        swc_ecma_ast::ImportSpecifier::Namespace(namespace) => namespace.local.sym.to_string(),
+                    });
+                }
+            }
             ModuleItem::Stmt(Stmt::Decl(Decl::TsInterface(declaration))) => {
                 top_names.insert(declaration.id.sym.to_string());
             }
@@ -186,9 +302,18 @@ fn lift_local_classes(module: &Module) -> Module {
         class_counts: counts.0,
         scopes: Vec::new(),
         lifted: Vec::new(),
+        in_place: Vec::new(),
+        block_scopes: Vec::new(),
+        renamed: 0,
     };
     let mut result = module.clone();
-    result.visit_mut_with(&mut lifter);
+    let mut items = Vec::with_capacity(result.body.len());
+    for mut item in std::mem::take(&mut result.body) {
+        item.visit_mut_with(&mut lifter);
+        items.append(&mut lifter.in_place);
+        items.push(item);
+    }
+    result.body = items;
     if lifter.lifted.is_empty() {
         return result;
     }

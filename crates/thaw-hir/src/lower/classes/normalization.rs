@@ -217,6 +217,23 @@ impl VisitMut for ClassSelfReferenceRenamer<'_> {
         }
     }
 
+    /// `{ Foo }` reads the binding but names the property `Foo`: keep the key, rename the value.
+    fn visit_mut_prop(&mut self, property: &mut swc_ecma_ast::Prop) {
+        if let swc_ecma_ast::Prop::Shorthand(identifier) = property {
+            if !self.is_shadowed() && identifier.sym == *self.from {
+                let key = swc_ecma_ast::PropName::Ident(IdentName::new(identifier.sym.clone(), identifier.span));
+                let mut value = identifier.clone();
+                value.sym = self.to.into();
+                *property = swc_ecma_ast::Prop::KeyValue(swc_ecma_ast::KeyValueProp {
+                    key,
+                    value: Box::new(Expr::Ident(value)),
+                });
+            }
+            return;
+        }
+        property.visit_mut_children_with(self);
+    }
+
     fn visit_mut_ts_type_ref(&mut self, reference: &mut swc_ecma_ast::TsTypeRef) {
         reference.visit_mut_children_with(self);
         if let swc_ecma_ast::TsEntityName::Ident(identifier) = &mut reference.type_name {
