@@ -21,10 +21,7 @@ fn intl_list_format(locale_tag: &str, kind: &str, style: &str, items_json: &str)
     let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
         return fallback();
     };
-    let curated_tag = resolve_curated_locale(&locale.id);
-    let curated_locale: icu_locale::Locale =
-        curated_tag.parse().expect("resolve_curated_locale returns a valid tag");
-    let prefs = icu_list::ListFormatterPreferences::from(&curated_locale);
+    let prefs = icu_list::ListFormatterPreferences::from(&locale);
 
     let length = match style {
         "short" => icu_list::options::ListLength::Short,
@@ -41,5 +38,12 @@ fn intl_list_format(locale_tag: &str, kind: &str, style: &str, items_json: &str)
     let Ok(formatter) = formatter else {
         return fallback();
     };
-    formatter.format(items.iter()).to_string()
+    // icu4x writes the Hebrew vav conjunction before a non-Hebrew item with U+2011; ICU4C (Node) writes a hyphen-minus.
+    formatter.format(items.iter()).to_string().replace("\u{5d5}\u{2011}", "\u{5d5}-")
+}
+
+/// `__thaw_intl_list_locale(tag) -> String`: the locale `Intl.ListFormat` resolves `tag` to (`lt` for `lt-LT`),
+/// or `""` for a language without list data.
+fn intl_list_locale(locale_tag: &str) -> String {
+    resolve_data_locale(locale_tag, true, |locale| marker_has_locale::<icu_list::provider::ListAndV1>("W", locale))
 }

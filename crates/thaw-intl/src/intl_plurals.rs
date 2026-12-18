@@ -105,44 +105,96 @@ fn intl_plural_categories(locale_tag: &str, kind: &str) -> String {
     serde_json::to_string(&names).unwrap_or_else(|_| "[\"other\"]".to_string())
 }
 
-/// `__thaw_intl_plural_locale(tag) -> String`: the locale `Intl.PluralRules` resolves `tag` to (the locale the
-/// plural data falls back to: `lt` for `lt-LT`), or `""` when only the root data applies (`und`, unknown languages).
-fn intl_plural_locale(locale_tag: &str) -> String {
-    use icu_provider::{DataIdentifierBorrowed, DataLocale, DataProvider, DataRequest};
+/// Languages that CLDR ships script-specific locales for (`zh-Hant`, `sr-Latn`, ...): an explicit script is part of
+/// the resolved locale there (`zh-Hans`), and dropped elsewhere (`ru-Cyrl` -> `ru`).
+const MULTI_SCRIPT_LANGUAGES: &[&str] = &[
+    "az", "bal", "bm", "bs", "en", "ff", "ha", "hi", "iu", "kaa", "kk", "kok", "ks", "ku", "kxv", "mn", "mni", "ms",
+    "pa", "sat", "sd", "shi", "sr", "suz", "uz", "vai", "yue", "zh",
+];
+
+/// The locale a service's data resolves `locale_tag` to. `has_data` says whether the data has an entry of its own
+/// for a locale. With `keep_requested` (services whose locale set is ICU's full availability, like `Intl.ListFormat`)
+/// the result is the requested language, script and region when the language has data (the script only for
+/// `MULTI_SCRIPT_LANGUAGES`, the region only when it is a real one: `lt-LT`, `en-ZZ` -> `en`); otherwise it is the
+/// most specific of language-script-region, language-region, language-script, language with data of its own (plural
+/// rules: `lt-LT` -> `lt`). `""` when the language is unknown. A language whose data is the root data (`zh`, `ja`
+/// plural rules: only `other`) still counts when likely-subtags data knows it.
+fn resolve_data_locale(
+    locale_tag: &str,
+    keep_requested: bool,
+    has_data: impl Fn(&icu_provider::DataLocale) -> bool,
+) -> String {
     use std::str::FromStr;
 
     let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
         return String::new();
     };
-    let mut requested = locale.id.clone();
-    requested.variants.clear();
-    let data_locale = DataLocale::from(&requested);
-    let request = || DataRequest { id: DataIdentifierBorrowed::for_locale(&data_locale), ..Default::default() };
-    // The baked provider falls back on its own (`lt-LT` -> `lt` -> `und`); the response names the locale it used.
-    let resolved = |metadata: icu_provider::DataResponseMetadata| {
-        metadata.locale.unwrap_or(data_locale)
+    let expander = locale_expander_extended();
+    let known_language = {
+        let mut language = icu_locale::LanguageIdentifier::from(locale.id.language);
+        expander.maximize(&mut language);
+        !locale.id.language.is_unknown() && language.region.is_some()
     };
-    let used = DataProvider::<icu_plurals::provider::PluralsCardinalV1>::load(&thaw_icu_data::ThawIcuDataProvider, request())
-        .map(|response| resolved(response.metadata))
-        .or_else(|_| {
-            DataProvider::<icu_plurals::provider::PluralsOrdinalV1>::load(&thaw_icu_data::ThawIcuDataProvider, request())
-                .map(|response| resolved(response.metadata))
-        });
-    match used {
-        Ok(used) if used.language != icu_locale::subtags::Language::UNKNOWN => used.to_string(),
-        // Languages whose only category is `other` (`zh`, `ja`, ...) have no plural data of their own: a language
-        // with likely-subtags data is still a supported one.
-        _ => {
-            let mut language = icu_locale::LanguageIdentifier::from(requested.language);
-            if !language.language.is_unknown() {
-                locale_expander_extended().maximize(&mut language);
-                if language.region.is_some() {
-                    return requested.language.to_string();
-                }
-            }
-            String::new()
+    let mut found = None;
+    for candidate in plural_locale_candidates(&locale) {
+        if !candidate.language.is_unknown() && has_data(&icu_provider::DataLocale::from(&candidate)) {
+            found = Some(candidate);
+            break;
         }
     }
+    if found.is_none() && !known_language {
+        return String::new();
+    }
+    if !keep_requested {
+        return found.map_or_else(|| locale.id.language.to_string(), |candidate| candidate.to_string());
+    }
+    let mut resolved = icu_locale::LanguageIdentifier::from(locale.id.language);
+    if MULTI_SCRIPT_LANGUAGES.contains(&locale.id.language.as_str()) {
+        resolved.script = locale.id.script;
+    }
+    if let Some(region) = locale.id.region {
+        if known_region(region) {
+            resolved.region = Some(region);
+        }
+    }
+    resolved.to_string()
+}
+
+/// Whether `region` has an English display name (a real CLDR region, not `ZZ` or an unassigned code).
+fn known_region(region: icu_locale::subtags::Region) -> bool {
+    let english: icu_locale::Locale = "en".parse().expect("valid tag");
+    icu_experimental::displaynames::multi::RegionDisplayNames::try_new_unstable(
+        &thaw_icu_data::ThawIcuDataProvider,
+        icu_experimental::displaynames::DisplayNamesPreferences::from(&english),
+        Default::default(),
+    )
+    .is_ok_and(|names| region.as_str() != "ZZ" && names.of(region).is_some())
+}
+
+/// Whether the baked data of marker `M` has an entry of its own for `locale` (no fallback).
+fn marker_has_locale<M>(attributes: &str, locale: &icu_provider::DataLocale) -> bool
+where
+    M: icu_provider::DataMarker,
+    thaw_icu_data::ThawIcuDataProvider: icu_provider::DataProvider<M>,
+{
+    let attributes = icu_provider::DataMarkerAttributes::from_str_or_panic(attributes);
+    let mut request = icu_provider::DataRequest {
+        id: icu_provider::DataIdentifierBorrowed::for_marker_attributes_and_locale(attributes, locale),
+        ..Default::default()
+    };
+    request.metadata.silent = true;
+    // The baked provider falls back on its own; the response names the locale it actually used.
+    icu_provider::DataProvider::<M>::load(&thaw_icu_data::ThawIcuDataProvider, request)
+        .is_ok_and(|response| response.metadata.locale.is_none_or(|used| used == *locale))
+}
+
+/// `__thaw_intl_plural_locale(tag) -> String`: the locale `Intl.PluralRules` resolves `tag` to (the locale the
+/// plural data falls back to: `lt` for `lt-LT`), or `""` when only the root data applies.
+fn intl_plural_locale(locale_tag: &str) -> String {
+    use icu_plurals::provider::{PluralsCardinalV1, PluralsOrdinalV1};
+    resolve_data_locale(locale_tag, false, |locale| {
+        marker_has_locale::<PluralsCardinalV1>("", locale) || marker_has_locale::<PluralsOrdinalV1>("", locale)
+    })
 }
 
 /// The candidate data locales of `locale` for plural data, most specific first: language-script-region,
