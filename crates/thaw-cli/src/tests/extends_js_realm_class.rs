@@ -392,6 +392,47 @@ Readable.from(['y']).pipe(b);
 "##, "true true Local\na x-a\nb yy-b\n");
 }
 
+// Classes in bare module-level blocks (the layout of Node's own tests): the same name in several blocks, a capture of
+// a block-local const, and JS-realm bases (Node-recorded output).
+#[test]
+fn classes_declared_in_module_level_blocks_match_node() {
+    extends_js_realm_check("module_blocks", r##"import { Transform } from 'node:stream';
+const base = 5;
+{
+  class Foo { toString(): string { return 'Bar'; } }
+  console.log(String(new Foo()), new Foo() instanceof Foo, new Foo().constructor.name);
+}
+{
+  class Foo { x: number = 1; }
+  class Sub extends Foo { y: number = 2; }
+  console.log(new Sub().x, new Sub().y, new Foo().constructor.name);
+}
+{
+  const n: number = 3;
+  class Cap { v: number = n + base; }
+  console.log(new Cap().v);
+}
+const out: string[] = [];
+{
+  class Up extends Transform {
+    _transform(c: any, e: any, cb: any) { this.push(String(c).toUpperCase()); cb(); }
+  }
+  const t = new Up();
+  t.on('data', (d: any) => out.push(String(d)));
+  t.end('ab');
+}
+{
+  class Up extends Transform {
+    _transform(c: any, e: any, cb: any) { this.push(String(c) + '!'); cb(); }
+  }
+  const t = new Up();
+  t.on('data', (d: any) => out.push(String(d)));
+  t.end('cd');
+}
+setTimeout(() => console.log(out.sort().join(',')), 20);
+"##, "Bar true Foo\n1 2 Foo\n8\nAB,cd!\n");
+}
+
 // PR B: every evaluation owns its JS class, so the class value of a local JS-base class is `A`, `a.constructor === A`,
 // `a instanceof A` and `a instanceof B` is false. The shared lifted class cannot tell evaluations apart yet.
 #[test]
