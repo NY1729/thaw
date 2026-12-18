@@ -84,6 +84,10 @@ fn write_object_cached(
     });
     if let (Some(dir), Some(key)) = (&dir, &key) {
         if std::fs::copy(dir.join(key), obj_path).is_ok() {
+            // Recently used entries survive `prune_object_cache`, which drops the oldest first.
+            if let Ok(file) = std::fs::File::options().write(true).open(dir.join(key)) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
             phase_mark("object-cache-hit");
             return Ok(());
         }
@@ -98,8 +102,84 @@ fn write_object_cached(
         {
             let _ = std::fs::remove_file(&tmp);
         }
+        prune_object_cache_if_due(dir);
     }
     Ok(())
+}
+
+/// Size cap of the object cache in MiB: `THAW_BUILD_CACHE_MAX_MB`, default 4096, `0` = unlimited.
+fn object_cache_cap_bytes() -> u64 {
+    std::env::var("THAW_BUILD_CACHE_MAX_MB")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(4096)
+        .saturating_mul(1 << 20)
+}
+
+/// Prunes at most once an hour (a `.pruned` marker's mtime), so the directory scan is not paid per build.
+fn prune_object_cache_if_due(dir: &Path) {
+    let cap = object_cache_cap_bytes();
+    let marker = dir.join(".pruned");
+    let due = std::fs::metadata(&marker)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_none_or(|age| age >= std::time::Duration::from_secs(3600));
+    if cap != 0 && due {
+        let _ = std::fs::write(&marker, b"");
+        prune_object_cache(dir, cap);
+    }
+}
+
+/// Removes the least recently used `.o` files (oldest mtime first) until the total is at most `cap` bytes.
+/// Stale `.tmp` files from interrupted stores go first. Errors are ignored: another process may be pruning too.
+fn prune_object_cache(dir: &Path, cap: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !meta.is_file() || !(name.ends_with(".o") || name.ends_with(".tmp")) {
+            continue;
+        }
+        total += meta.len();
+        let stale_tmp = name.ends_with(".tmp");
+        files.push((!stale_tmp, meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), entry.path()));
+    }
+    // `.tmp` (false) sorts before `.o` (true), then oldest first.
+    files.sort();
+    for (_, _, len, path) in files {
+        if total <= cap {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total -= len;
+        }
+    }
+}
+
+#[test]
+fn object_cache_pruning_drops_the_least_recently_used_files_first() {
+    let dir = std::env::temp_dir().join(format!("thaw-cache-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = std::time::SystemTime::now();
+    for (name, age_secs) in [("old.o", 300u64), ("mid.o", 200), ("new.o", 100)] {
+        let path = dir.join(name);
+        std::fs::write(&path, [0u8; 10]).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(now - std::time::Duration::from_secs(age_secs)).unwrap();
+    }
+    std::fs::write(dir.join("notes.txt"), [0u8; 100]).unwrap();
+    prune_object_cache(&dir, 20);
+    assert!(!dir.join("old.o").exists());
+    assert!(dir.join("mid.o").exists() && dir.join("new.o").exists());
+    assert!(dir.join("notes.txt").exists(), "only cache objects are removed");
+    prune_object_cache(&dir, 0);
+    assert!(!dir.join("mid.o").exists() && !dir.join("new.o").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 thread_local! {

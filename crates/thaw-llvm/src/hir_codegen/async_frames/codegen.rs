@@ -143,7 +143,10 @@ impl<'ctx> HirCompiler<'ctx> {
         self.bind_async_frame_locals(frame, plan)?;
         // Arena allocation is not zeroed outside tracing mode. Initialize
         // compiler-private provenance before any source statement executes.
-        for (_, native_slot, original_slot, valid_slot, _) in self.catch_native_text.values() {
+        // Name order: the map's own order would change the IR from run to run.
+        let mut catch_cells: Vec<_> = self.catch_native_text.iter().collect();
+        catch_cells.sort_by(|a, b| a.0.cmp(b.0));
+        for (_, (_, native_slot, original_slot, valid_slot, _)) in catch_cells {
             for slot in [native_slot, original_slot] {
                 self.builder.build_store(*slot, ptr_ty.const_null())
                     .map_err(|error| error.to_string())?;
