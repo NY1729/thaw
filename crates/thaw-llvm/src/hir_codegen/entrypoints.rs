@@ -65,7 +65,7 @@ impl<'ctx> HirCompiler<'ctx> {
             let register = self.module.add_function("thaw_arena_register_root",
                 self.context.void_type().fn_type(&[pointer.into()], false),
                 Some(Linkage::External));
-            for (slot, ty, _) in self.global_variables.values().cloned().collect::<Vec<_>>() {
+            for (slot, ty, _) in self.global_variables_sorted() {
                 self.register_arena_root_slots(register, slot, ty).unwrap();
             }
             for slot in &self.module_exception_roots {
@@ -657,7 +657,7 @@ impl<'ctx> HirCompiler<'ctx> {
             self.context.void_type().fn_type(&[pointer.into()], false),
             Some(Linkage::External),
         );
-        for (slot, ty, _) in self.global_variables.values().cloned().collect::<Vec<_>>() {
+        for (slot, ty, _) in self.global_variables_sorted() {
             self.register_arena_root_slots(register, slot, ty)?;
         }
         for slot in &self.module_exception_roots {

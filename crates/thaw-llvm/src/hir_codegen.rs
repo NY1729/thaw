@@ -1362,6 +1362,17 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(())
     }
 
+    /// The global slots in name order: emitting from the `HashMap` order would make the IR (and the
+    /// object cache key derived from it) differ from run to run.
+    fn global_variables_sorted(&self) -> Vec<(PointerValue<'ctx>, BasicTypeEnum<'ctx>, HirType)> {
+        let mut globals: Vec<_> = self.global_variables.iter().collect();
+        globals.sort_by(|a, b| a.0.cmp(b.0));
+        globals
+            .into_iter()
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+
     fn seed_global_variables(&mut self) {
         for (name, (pointer, llvm_type, hir_type)) in &self.global_variables {
             self.variables.insert(name.clone(), (*pointer, *llvm_type));
