@@ -6134,6 +6134,7 @@ pub extern "C" fn thaw_json_discard_graph_wire(source: *const c_char) {
 pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
     GRAPH_ERROR.with(|error| error.set(false));
     if source.is_null() {
+        eprintln!("DIAG graph decode: null source");
         GRAPH_ERROR.with(|error| error.set(true));
         return leak(Value::Null);
     }
