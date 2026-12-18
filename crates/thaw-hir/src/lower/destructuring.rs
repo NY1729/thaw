@@ -113,7 +113,7 @@ impl<'a> FnLowerer<'a> {
         ty: &HirType,
         statements: &mut Vec<HirStmt>,
     ) -> Result<HirExpr, String> {
-        let value = self.bind_destructure_source_once(value, ty, statements);
+        let value = self.bind_destructure_source_once(value, ty, None, statements);
         let json = if *ty == HirType::JsValue {
             self.coerce_to_declared(&HirType::Json, value)?
         } else {
@@ -177,8 +177,14 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         value: HirExpr,
         ty: &HirType,
+        object_pattern: Option<&swc_ecma_ast::ObjectPat>,
         statements: &mut Vec<HirStmt>,
     ) -> HirExpr {
+        // V8 names the destructured source when it is a plain binding.
+        let label = match &value {
+            HirExpr::Var(name) => self.destructure_labels.get(name).cloned(),
+            _ => None,
+        };
         let union = match &value {
             HirExpr::Var(name) => self.union_discriminants.get(name).cloned(),
             _ => None,
@@ -236,11 +242,38 @@ impl<'a> FnLowerer<'a> {
             _ => None,
         };
         if let Some(nullish) = nullish {
+            let is_null = match ty {
+                HirType::JsValue => self.dynamic_value_is_null(source.clone()),
+                _ => HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_is_null".into())), vec![source.clone()]),
+            };
+            let first_key = object_pattern.and_then(|pattern| match pattern.props.first()? {
+                swc_ecma_ast::ObjectPatProp::KeyValue(entry) => match &entry.key {
+                    swc_ecma_ast::PropName::Ident(ident) => Some(ident.sym.to_string()),
+                    swc_ecma_ast::PropName::Str(text) => Some(text.value.to_string_lossy().into_owned()),
+                    _ => None,
+                },
+                swc_ecma_ast::ObjectPatProp::Assign(entry) => Some(entry.key.sym.to_string()),
+                swc_ecma_ast::ObjectPatProp::Rest(_) => None,
+            });
+            let message = |kind: &str| {
+                let text = if object_pattern.is_none() {
+                    match &label {
+                        Some(label) => format!("{label} is not iterable"),
+                        None if kind == "null" => "object null is not iterable (cannot read property Symbol(Symbol.iterator))".to_string(),
+                        None => "undefined is not iterable (cannot read property Symbol(Symbol.iterator))".to_string(),
+                    }
+                } else {
+                    let shown = label.as_deref().unwrap_or(kind);
+                    match &first_key {
+                        Some(key) => format!("Cannot destructure property '{key}' of '{shown}' as it is {kind}."),
+                        None => format!("Cannot destructure '{shown}' as it is {kind}."),
+                    }
+                };
+                HirStmt::Throw(HirExpr::Lit(HirLit::Str(format!("\u{1}TypeError\u{1}{text}"))))
+            };
             statements.push(HirStmt::If(
                 nullish,
-                vec![HirStmt::Throw(HirExpr::Lit(HirLit::Str(
-                    "\u{1}TypeError\u{1}Cannot destructure null or undefined".into(),
-                )))],
+                vec![HirStmt::If(is_null, vec![message("null")], vec![message("undefined")])],
                 Vec::new(),
             ));
         }
@@ -290,7 +323,8 @@ impl<'a> FnLowerer<'a> {
         // `const [a, b] = buffer`: the elements are read from a widened copy.
         let value = if matches!(pattern, Pat::Array(_)) { self.bytes_to_f64_array(value)? } else { value };
         let value = if matches!(pattern, Pat::Object(_) | Pat::Array(_)) {
-            self.bind_destructure_source_once(value, ty, statements)
+            self.bind_destructure_source_once(
+                value, ty, if let Pat::Object(object) = pattern { Some(object) } else { None }, statements)
         } else {
             value
         };

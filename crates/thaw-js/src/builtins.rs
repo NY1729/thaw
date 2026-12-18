@@ -3355,10 +3355,12 @@ impl Interp {
                 .strip_prefix("get ")
                 .or_else(|| name.strip_prefix("set "))
                 .unwrap_or(&name);
+            // an identifier, or an array-index name (`0`, a wasm export's function name)
             let ident = |t: &str| {
-                !t.starts_with(|c: char| c.is_ascii_digit())
-                    && t.chars()
-                        .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                t.chars().all(|c| c.is_ascii_digit())
+                    || (!t.starts_with(|c: char| c.is_ascii_digit())
+                        && t.chars()
+                            .all(|c| c.is_alphanumeric() || c == '_' || c == '$'))
             };
             let name =
                 if bare.is_empty() || ident(bare) || (bare.starts_with('[') && bare.ends_with(']'))

@@ -1015,6 +1015,26 @@ impl VisitMut for CaptureLifter {
         self.scopes.pop();
     }
 
+    /// A module-level block (`{ const n = 1; class C { f = n } }`) is the scope its classes capture from, like a
+    /// function body: it runs once, so the captured values are bound by value as in a function.
+    fn visit_mut_block_stmt(&mut self, block: &mut swc_ecma_ast::BlockStmt) {
+        if !self.scopes.is_empty() {
+            block.visit_mut_children_with(self);
+            return;
+        }
+        let mut body = swc_ecma_ast::FunctionBody { span: block.span, stmts: std::mem::take(&mut block.stmts) };
+        let mut scope = capture_scope(&[], Some(&body));
+        if self.box_assigned_captures(&scope, &mut body) {
+            scope = capture_scope(&[], Some(&body));
+        }
+        block.stmts = body.stmts;
+        self.scopes.push(scope);
+        let outer_values = self.value_names.clone();
+        block.visit_mut_children_with(self);
+        self.value_names = outer_values;
+        self.scopes.pop();
+    }
+
     /// A class expression that captures locals (`return class { l = label }`) becomes a constructor function that
     /// binds the captures and a fresh per-evaluation token: `new C(args)` on the returned value runs
     /// `new Lifted(captures, token, args)` (a constructor function that returns an object yields that object).

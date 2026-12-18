@@ -3124,6 +3124,34 @@ fn a_local_class_whose_value_escapes_is_lifted_per_evaluation() {
 }
 
 #[test]
+fn classes_in_module_level_blocks_are_lifted_with_unique_names() {
+    // the same name in two blocks, a name shared with a module-level binding, a block-scoped class that extends
+    // a renamed sibling: all lower (no "declared inside a function" error), each class once
+    let program = lower(
+        "class Shared { a: number = 0; }
+         { class Foo { x: number = 1; } console.log(new Foo().x); }
+         { class Foo { x: number = 2; } class Bar extends Foo { y: number = 3; } console.log(new Bar().y); }
+         { class Shared { b: number = 4; } console.log(new Shared().b); }
+         function main(): void {}",
+    );
+    let names: Vec<&str> = program.functions.iter().map(|function| function.name.as_str()).collect();
+    let count = |needle: &str| names.iter().filter(|name| name.contains(needle) && name.contains("constructor")).count();
+    assert_eq!(count("Foo__thaw_block"), 2, "{names:?}");
+    assert_eq!(count("Shared__thaw_block"), 1, "{names:?}");
+    assert_eq!(count("Bar"), 1, "{names:?}");
+}
+
+#[test]
+fn a_module_level_block_class_capturing_a_block_local_is_lifted_by_value() {
+    let program = lower(
+        "{ const n: number = 3; class Cap { v: number = n; } console.log(new Cap().v); }
+         function main(): void {}",
+    );
+    let names: Vec<&str> = program.functions.iter().map(|function| function.name.as_str()).collect();
+    assert!(names.iter().any(|name| name.contains("Cap__thaw_lifted")), "{names:?}");
+}
+
+#[test]
 fn class_mixins_are_specialised_per_call_site() {
     let program = lower(
         "class Base { x = 1; }

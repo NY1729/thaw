@@ -17,9 +17,7 @@ fn missing_path() -> std::path::PathBuf {
 
 /// Intl rows the polyfill does not serve yet under `--features intl` (`owner<TAB>key`). Each row is
 /// removed when it is served; the test fails while a listed row is served but still here.
-const INTL_PENDING: &[&str] = &[
-    "Intl.ListFormat.prototype\tresolvedOptions",
-];
+const INTL_PENDING: &[&str] = &[];
 
 /// The listed `owner<TAB>key` rows (comments and blank lines skipped).
 fn listed_missing() -> BTreeSet<String> {

@@ -2271,7 +2271,8 @@ impl<'a> FnLowerer<'a> {
             return self.lower_assignment_pattern(pattern, projected, &base, statements);
         }
         let value = if matches!(pattern, Pat::Object(_) | Pat::Array(_)) {
-            self.bind_destructure_source_once(value, ty, statements)
+            self.bind_destructure_source_once(
+                value, ty, if let Pat::Object(object) = pattern { Some(object) } else { None }, statements)
         } else {
             value
         };
