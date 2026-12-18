@@ -715,13 +715,13 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           SHARDS: "2"
-          CARGO_TEST_ARGS: -p thaw-js --lib
+          CARGO_TEST_ARGS: -p thaw-js --lib --features intl,wasm
         run: tools/ci/run-shard.sh
       - name: thaw-js binaries, integration tests and doc-tests
         if: matrix.shard == 0
         run: |
-          cargo test -p thaw-js --bins --test '*'
-          cargo test -p thaw-js --doc
+          cargo test -p thaw-js --features intl,wasm --bins --test '*'
+          cargo test -p thaw-js --features intl,wasm --doc
       - name: Collect diagnostics
         if: always()
         run: |
