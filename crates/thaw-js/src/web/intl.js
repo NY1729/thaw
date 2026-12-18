@@ -46,6 +46,11 @@
     return typeof __thaw_intl_plural_locale === 'function' ? __thaw_intl_plural_locale(tag) : '';
   }
 
+  // `Intl.ListFormat`'s own locale set, like `intlPluralLocale`.
+  function intlListLocale(tag) {
+    return typeof __thaw_intl_list_locale === 'function' ? __thaw_intl_list_locale(tag) : '';
+  }
+
   function intlRequestedLocale(locales, fallback = 'en-US', resolver = undefined) {
     if (locales === undefined) return fallback;
     if (locales === null) throw new TypeError('Invalid locales list');
@@ -2234,13 +2239,13 @@
     constructor(locale, options) {
       const opts = options || {};
       this._useRealLocaleData = typeof __thaw_intl_list_format === 'function';
-      this.locale = this._useRealLocaleData ? intlRequestedLocale(locale) : 'en-US';
+      this.locale = this._useRealLocaleData ? intlRequestedLocale(locale, 'en-US', intlListLocale) : 'en-US';
       this._type = intlEnumOption(opts.type, ['conjunction', 'disjunction', 'unit'], 'conjunction', 'type', 'Intl.ListFormat');
       this._style = intlEnumOption(opts.style, ['long', 'short', 'narrow'], 'long', 'style', 'Intl.ListFormat');
     }
 
     format(list) {
-      const items = Array.from(list);
+      const items = list === undefined ? [] : Array.from(list);
       const bad = items.find(item => typeof item !== 'string');
       if (bad !== undefined || items.some(item => typeof item !== 'string')) throw new TypeError(`Iterable yielded ${String(bad)} which is not a string`);
       if (this._useRealLocaleData) {
@@ -2260,7 +2265,7 @@
 
     // ECMA-402 `formatToParts`: format unique placeholders, then split the result around them.
     formatToParts(list) {
-      const items = Array.from(list);
+      const items = list === undefined ? [] : Array.from(list);
       const bad = items.find(item => typeof item !== 'string');
       if (bad !== undefined || items.some(item => typeof item !== 'string')) throw new TypeError(`Iterable yielded ${String(bad)} which is not a string`);
       const marks = items.map((_, i) => `\uFDD0${i}\uFDD1`);
@@ -3053,8 +3058,9 @@
     }
     return out;
   } }.getCanonicalLocales;
-  const intlSupported = (locales, pluralOnly) => intlLocaleList(locales).filter(tag => {
-    if (pluralOnly) return intlPluralLocale(tag) !== '';
+  const intlSupported = (locales, ctorName) => intlLocaleList(locales).filter(tag => {
+    if (ctorName === 'PluralRules') return intlPluralLocale(tag) !== '';
+    if (ctorName === 'ListFormat') return intlListLocale(tag) !== '';
     if (typeof __thaw_intl_locale_resolve !== 'function') return tag === 'en-US' || tag === 'en';
     const resolved = JSON.parse(__thaw_intl_locale_resolve(tag));
     return resolved.valid && resolved.language === tag.split('-')[0];
@@ -3072,7 +3078,7 @@
     const ctor = globalThis.Intl[name];
     if (typeof ctor === 'function' && !ctor.supportedLocalesOf) {
       // method shorthand: no `prototype`, as for Node's built-ins
-      Object.defineProperty(ctor, 'supportedLocalesOf', { value: { supportedLocalesOf(locales) { return intlSupported(locales, name === 'PluralRules'); } }.supportedLocalesOf, writable: true, configurable: true });
+      Object.defineProperty(ctor, 'supportedLocalesOf', { value: { supportedLocalesOf(locales) { return intlSupported(locales, name); } }.supportedLocalesOf, writable: true, configurable: true });
     }
   }
   // Node: constructor lengths are 0, except `Locale` (1) and `DisplayNames` (2). The declared params are the polyfill's own.
