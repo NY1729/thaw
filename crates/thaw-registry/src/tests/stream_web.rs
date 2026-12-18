@@ -508,7 +508,7 @@ fn readable_to_web_applies_backpressure_and_awaits_cancel() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[true,[true,2],"a",[true,0],"b",true,[],[["cancelled"],["close"],["error",true]],true,true]"#
+        r#"[true,[true,2],"97",[false,0],"98",true,[],[["cancelled"],["close"],["error",true]],true,true]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);

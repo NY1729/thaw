@@ -41,7 +41,17 @@
 
   const INTL_LOCALE_TAGS = new WeakMap();
 
-  function intlRequestedLocale(locales, fallback = 'en-US') {
+  // `Intl.PluralRules`' own locale set: the resolved data locale of `tag` (`lt` for `lt-LT`), or '' when there is none.
+  function intlPluralLocale(tag) {
+    return typeof __thaw_intl_plural_locale === 'function' ? __thaw_intl_plural_locale(tag) : '';
+  }
+
+  // `Intl.ListFormat`'s own locale set, like `intlPluralLocale`.
+  function intlListLocale(tag) {
+    return typeof __thaw_intl_list_locale === 'function' ? __thaw_intl_list_locale(tag) : '';
+  }
+
+  function intlRequestedLocale(locales, fallback = 'en-US', resolver = undefined) {
     if (locales === undefined) return fallback;
     if (locales === null) throw new TypeError('Invalid locales list');
     const localeObject = typeof locales === 'string' || INTL_LOCALE_TAGS.has(locales)
@@ -74,7 +84,10 @@
       }
     }
     for (const parsed of canonical) {
-      if (typeof __thaw_intl_locale_resolve === 'function') {
+      if (resolver) {
+        const resolved = resolver(parsed.tag);
+        if (resolved) return resolved;
+      } else if (typeof __thaw_intl_locale_resolve === 'function') {
         const resolved = JSON.parse(__thaw_intl_locale_resolve(parsed.tag));
         if (resolved.valid && resolved.language === parsed.language) return parsed.tag;
       } else {
@@ -2226,13 +2239,13 @@
     constructor(locale, options) {
       const opts = options || {};
       this._useRealLocaleData = typeof __thaw_intl_list_format === 'function';
-      this.locale = this._useRealLocaleData ? intlRequestedLocale(locale) : 'en-US';
+      this.locale = this._useRealLocaleData ? intlRequestedLocale(locale, 'en-US', intlListLocale) : 'en-US';
       this._type = intlEnumOption(opts.type, ['conjunction', 'disjunction', 'unit'], 'conjunction', 'type', 'Intl.ListFormat');
       this._style = intlEnumOption(opts.style, ['long', 'short', 'narrow'], 'long', 'style', 'Intl.ListFormat');
     }
 
     format(list) {
-      const items = Array.from(list);
+      const items = list === undefined ? [] : Array.from(list);
       const bad = items.find(item => typeof item !== 'string');
       if (bad !== undefined || items.some(item => typeof item !== 'string')) throw new TypeError(`Iterable yielded ${String(bad)} which is not a string`);
       if (this._useRealLocaleData) {
@@ -2252,7 +2265,7 @@
 
     // ECMA-402 `formatToParts`: format unique placeholders, then split the result around them.
     formatToParts(list) {
-      const items = Array.from(list);
+      const items = list === undefined ? [] : Array.from(list);
       const bad = items.find(item => typeof item !== 'string');
       if (bad !== undefined || items.some(item => typeof item !== 'string')) throw new TypeError(`Iterable yielded ${String(bad)} which is not a string`);
       const marks = items.map((_, i) => `\uFDD0${i}\uFDD1`);
@@ -2472,7 +2485,7 @@
   class PluralRules {
     constructor(locale, options) {
       const opts = options || {};
-      this.locale = intlRequestedLocale(locale);
+      this.locale = intlRequestedLocale(locale, 'en-US', intlPluralLocale);
       this._type = intlEnumOption(opts.type, ['cardinal', 'ordinal'], 'cardinal', 'type', 'Intl.PluralRules');
       this._significant = opts.minimumSignificantDigits !== undefined || opts.maximumSignificantDigits !== undefined;
       this._minimumIntegerDigits = intlIntegerOption(opts.minimumIntegerDigits, 1, 1, 21);
@@ -2503,25 +2516,21 @@
       return __thaw_intl_plural_category(this.locale, this._type, __intlHiddenPluralRules._operandString.call(this, number));
     }
 
-    // `Intl.PluralRules.prototype.selectRange` (ECMA-402) with real
-    // ICU4C semantics (opt-in `--icu4c`). ICU4X's vendored plural-range
-    // data diverges from ICU4C/Node, so without the backend this
-    // degrades to the always-valid `"other"` category.
+    // `Intl.PluralRules.prototype.selectRange` (ECMA-402) from CLDR's plural ranges (`PluralRulesWithRanges`).
     selectRange(start, end) {
       const startNumber = Number(start);
       const endNumber = Number(end);
       if (!Number.isFinite(startNumber) || !Number.isFinite(endNumber)) {
         throw new RangeError('selectRange requires finite start and end values');
       }
-      if (typeof __thaw_intl_plural_range_icu4c === 'function') {
-        return __thaw_intl_plural_range_icu4c(
+      return typeof __thaw_intl_plural_range === 'function'
+        ? __thaw_intl_plural_range(
           this.locale,
           this._type,
           __intlHiddenPluralRules._operandString.call(this, startNumber),
           __intlHiddenPluralRules._operandString.call(this, endNumber),
-        );
-      }
-      return 'other';
+        )
+        : 'other';
     }
 
     resolvedOptions() {
@@ -3049,7 +3058,9 @@
     }
     return out;
   } }.getCanonicalLocales;
-  const intlSupported = locales => intlLocaleList(locales).filter(tag => {
+  const intlSupported = (locales, ctorName) => intlLocaleList(locales).filter(tag => {
+    if (ctorName === 'PluralRules') return intlPluralLocale(tag) !== '';
+    if (ctorName === 'ListFormat') return intlListLocale(tag) !== '';
     if (typeof __thaw_intl_locale_resolve !== 'function') return tag === 'en-US' || tag === 'en';
     const resolved = JSON.parse(__thaw_intl_locale_resolve(tag));
     return resolved.valid && resolved.language === tag.split('-')[0];
@@ -3067,7 +3078,7 @@
     const ctor = globalThis.Intl[name];
     if (typeof ctor === 'function' && !ctor.supportedLocalesOf) {
       // method shorthand: no `prototype`, as for Node's built-ins
-      Object.defineProperty(ctor, 'supportedLocalesOf', { value: { supportedLocalesOf(locales) { return intlSupported(locales); } }.supportedLocalesOf, writable: true, configurable: true });
+      Object.defineProperty(ctor, 'supportedLocalesOf', { value: { supportedLocalesOf(locales) { return intlSupported(locales, name); } }.supportedLocalesOf, writable: true, configurable: true });
     }
   }
   // Node: constructor lengths are 0, except `Locale` (1) and `DisplayNames` (2). The declared params are the polyfill's own.
