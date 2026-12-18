@@ -1,5 +1,13 @@
 // Glue for the verbatim Node `internal/streams/*` modules above: `primordials` and the few `internal/*` modules they
 // require, written against the registry's `__thaw*` validator helpers (validators_js!), so messages and codes are Node's.
+// readable.js takes `FastBuffer = Buffer[SymbolSpecies]` (Buffer itself in Node) and calls `new FastBuffer(...)`; the realm's Buffer has
+// no species, so a private symbol carries an equivalent constructor.
+var __streamsFastBufferKey = Symbol('thaw.fastBuffer');
+Object.defineProperty(globalThis.Buffer, __streamsFastBufferKey, { value: function FastBuffer(source, offset, length) {
+  if (source === undefined) return globalThis.Buffer.alloc(0);
+  if (typeof source === 'number') return globalThis.Buffer.allocUnsafe(source);
+  return globalThis.Buffer.from(source, offset, length);
+} });
 var __streamsPrimordials = (function() {
   function uncurry(fn) { return function(self) { return fn.apply(self, Array.prototype.slice.call(arguments, 1)); }; }
   return {
@@ -10,7 +18,10 @@ var __streamsPrimordials = (function() {
     PromisePrototypeThen: uncurry(Promise.prototype.then), ReflectOwnKeys: Reflect.ownKeys,
     StringPrototypeToLowerCase: uncurry(String.prototype.toLowerCase), Symbol: Symbol,
     SymbolAsyncIterator: Symbol.asyncIterator, SymbolFor: Symbol.for, SymbolHasInstance: Symbol.hasInstance,
-    SymbolIterator: Symbol.iterator
+    SymbolIterator: Symbol.iterator,
+    ArrayPrototypeIndexOf: uncurry(Array.prototype.indexOf), NumberIsNaN: Number.isNaN, NumberParseInt: Number.parseInt,
+    ObjectKeys: Object.keys, SafeSet: Set, SymbolSpecies: __streamsFastBufferKey,
+    TypedArrayPrototypeSet: function(target, source, offset) { return Uint8Array.prototype.set.call(target, source, offset); }
   };
 })();
 // The `Stream` base of the ported classes: the registry's own event system (hoisted `Stream`), without its lifecycle fields.
@@ -55,7 +66,10 @@ var __streamsInternals = (function() {
     ERR_STREAM_NULL_VALUES: make(TypeError, 'ERR_STREAM_NULL_VALUES', function() { return 'May not write null values to stream'; }),
     ERR_STREAM_PREMATURE_CLOSE: make(Error, 'ERR_STREAM_PREMATURE_CLOSE', function() { return 'Premature close'; }),
     ERR_STREAM_WRITE_AFTER_END: make(Error, 'ERR_STREAM_WRITE_AFTER_END', function() { return 'write after end'; }),
-    ERR_UNKNOWN_ENCODING: make(TypeError, 'ERR_UNKNOWN_ENCODING', function(encoding) { return 'Unknown encoding: ' + encoding; })
+    ERR_UNKNOWN_ENCODING: make(TypeError, 'ERR_UNKNOWN_ENCODING', function(encoding) { return 'Unknown encoding: ' + encoding; }),
+    ERR_OUT_OF_RANGE: function(name, range, value) { return __thawOutOfRange(name, range, value); },
+    ERR_STREAM_PUSH_AFTER_EOF: make(Error, 'ERR_STREAM_PUSH_AFTER_EOF', function() { return 'stream.push() after EOF'; }),
+    ERR_STREAM_UNSHIFT_AFTER_END_EVENT: make(Error, 'ERR_STREAM_UNSHIFT_AFTER_END_EVENT', function() { return 'stream.unshift() after end event'; })
   };
   var disposeSymbol = typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('nodejs.dispose'), asyncDisposeSymbol = typeof Symbol.asyncDispose === 'symbol' ? Symbol.asyncDispose : Symbol.for('nodejs.asyncDispose');
   function validateObject(value, name, options) {
@@ -78,10 +92,13 @@ var __streamsInternals = (function() {
       signal.addEventListener('abort', listener, { once: true });
       return { __proto__: null, [disposeSymbol]: function() { signal.removeEventListener('abort', listener); } };
     } },
-    'events': { captureRejectionSymbol: Symbol.for('nodejs.rejection') },
+    'events': { captureRejectionSymbol: Symbol.for('nodejs.rejection'), listenerCount: function(emitter, name) { return emitter.listenerCount(name); } },
     'buffer': { Buffer: globalThis.Buffer },
-    // The event system and `instanceof Stream` stay the registry's own `Stream` (shared with Readable/Duplex until they are ported).
-    'internal/streams/legacy': { Stream: NodeLegacyStream },
+    'internal/util/debuglog': { debuglog: function() { return function() {}; } },
+    // The registry's own decoder (hoisted `StreamStringDecoder`); a static require of node:string_decoder would add a bundled module.
+    'string_decoder': { StringDecoder: StreamStringDecoder },
+    // The event system and `instanceof Stream` stay the registry's own `Stream` (shared with Duplex until it is ported).
+    'internal/streams/legacy': { Stream: NodeLegacyStream, prependListener: function(emitter, event, fn) { return emitter.prependListener(event, fn); } },
     'internal/webstreams/adapters': {},
     // ponytail: no async-context propagation through finished() callbacks; a static require of node:async_hooks would pull it into every stream consumer.
     'async_hooks': { AsyncResource: function() { this.runInAsyncScope = function(fn, thisArg) { return fn.apply(thisArg, Array.prototype.slice.call(arguments, 2)); }; } }
@@ -98,6 +115,7 @@ function __streamsRequire(name) {
   return module.exports;
 }
 var NodeWritable = __streamsRequire('internal/streams/writable');
+var NodeReadable = __streamsRequire('internal/streams/readable');
 NodeLegacyStream._isArrayBufferView = ArrayBuffer.isView;
 NodeLegacyStream._isUint8Array = function(value) { return value instanceof Uint8Array; };
 NodeLegacyStream._uint8ArrayToBuffer = function(chunk) { return globalThis.Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength); };
