@@ -26,7 +26,7 @@ icu_list = { version = "=2.3.0", default-features = false }
 icu_segmenter = { version = "=2.3.0", default-features = false, features = ["auto"] }
 icu_locale = { version = "=2.3.1", default-features = false }
 icu_provider = { version = "=2.3.1", default-features = false }
-icu_plurals = { version = "=2.3.0", default-features = false }
+icu_plurals = { version = "=2.3.0", default-features = false, features = ["unstable"] }
 icu_time = { version = "=2.3.0", default-features = false }
 writeable = "=0.6.4"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
