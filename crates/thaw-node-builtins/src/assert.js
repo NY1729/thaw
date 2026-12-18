@@ -48,7 +48,10 @@ function AssertionError(options) {
   this.actual = options.actual; this.expected = options.expected; this.operator = options.operator;
   this.generatedMessage = options.generatedMessage !== undefined ? options.generatedMessage : options.message === undefined;
   this.message = options.message !== undefined ? String(options.message) : options.operator === 'strictEqual' ? strictText(options.actual, options.expected) : options.operator === 'deepStrictEqual' ? deepText(options.actual, options.expected) : 'Expected values to satisfy ' + (options.operator || 'assertion');
+  // Like Node, the stack header names the code: `AssertionError [ERR_ASSERTION]: message`.
+  this.name = 'AssertionError [ERR_ASSERTION]';
   if (Error.captureStackTrace) Error.captureStackTrace(this, options.stackStartFn || AssertionError);
+  this.name = 'AssertionError';
 }
 AssertionError.prototype = Object.create(Error.prototype); AssertionError.prototype.constructor = AssertionError;
 function failure(actual, expected, message, operator, start, text, custom) {

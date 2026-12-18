@@ -2644,6 +2644,23 @@ impl<'a> FnLowerer<'a> {
                         let name = format!("__thaw_instanceof_value_{}", self.next_binding);
                         self.next_binding += 1;
                         self.scope.insert(name.clone(), value_type.clone());
+                        // A class of a JS-realm package (`assert.AssertionError`): the realm answers for whichever
+                        // member holds the value, against the live class itself.
+                        if !extends_error_family {
+                            if let Some(key) = crate::lower::imported_class_key(class.sym.as_ref()) {
+                                let target = HirExpr::Call(
+                                    Box::new(HirExpr::Var("getDynamicValue".into())),
+                                    vec![HirExpr::Lit(HirLit::Str(key))],
+                                );
+                                let host = self.lower_host_instanceof(
+                                    HirExpr::Var(name.clone()),
+                                    value_type.clone(),
+                                    target,
+                                    HirType::JsValue,
+                                )?;
+                                return self.wrap_call_argument_bindings(host, &[(name, value_type.clone(), value)]);
+                            }
+                        }
                         let all_arrays = class.sym == *"Array" && matching.len() == elements.len();
                         let mut result = HirExpr::Lit(HirLit::Bool(all_arrays));
                         if !all_arrays {

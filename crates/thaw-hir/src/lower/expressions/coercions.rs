@@ -5941,6 +5941,8 @@ impl<'a> FnLowerer<'a> {
                     .filter_map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok())
                     .collect();
                 let export = String::from_utf8_lossy(&bytes).into_owned();
+                // A constructor wrapper is a factory, not the class: compare against the live class itself.
+                let export = crate::lower::imported_class_key(class).unwrap_or(export);
                 let target = HirExpr::Call(
                     Box::new(HirExpr::Var("getDynamicValue".into())),
                     vec![HirExpr::Lit(HirLit::Str(export))],
@@ -6043,6 +6045,9 @@ impl<'a> FnLowerer<'a> {
         let operand = |expr: HirExpr, ty: &HirType| {
             if *ty == HirType::JsValue {
                 HirExpr::JsValueAsJson(Box::new(expr))
+            } else if *ty == crate::caught_exception_carrier_type() {
+                // A caught exception (the carrier union) crosses as the same Json a `catch (e: any)` binds.
+                HirExpr::Call(Box::new(crate::caught_exception_json_adapter()), vec![expr])
             } else {
                 expr
             }

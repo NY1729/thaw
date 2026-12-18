@@ -157,7 +157,7 @@ pub(crate) fn js_class_value_key(simple: &str) -> Option<String> {
 /// The live-class key (`<pkg>::<Class>`) an imported class is read through, when `name` is a
 /// class's generated constructor: `__thaw_class_ctor_<hex of "$new$pkg::Class">` (a JS-realm class
 /// reached through its dispatcher) or a typed `$new$` symbol with optional `$overload`/`$arity` suffixes.
-fn imported_class_key(name: &str) -> Option<String> {
+pub(crate) fn imported_class_key(name: &str) -> Option<String> {
     let bare = name
         .strip_prefix("__thawmod")
         .and_then(|rest| rest.split_once('_'))
