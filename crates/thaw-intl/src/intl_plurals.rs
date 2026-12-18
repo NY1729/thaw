@@ -26,10 +26,7 @@ fn intl_plural_category(locale_tag: &str, kind: &str, digits: &str) -> String {
     let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
         return fallback;
     };
-    let curated_tag = resolve_curated_locale(&locale.id);
-    let curated_locale: icu_locale::Locale =
-        curated_tag.parse().expect("resolve_curated_locale returns a valid tag");
-    let prefs = icu_plurals::PluralRulesPreferences::from(&curated_locale);
+    let prefs = icu_plurals::PluralRulesPreferences::from(&locale);
 
     let rules = if kind == "ordinal" {
         icu_plurals::PluralRules::try_new_ordinal_unstable(&thaw_icu_data::ThawIcuDataProvider, prefs)
@@ -75,10 +72,7 @@ fn intl_plural_categories(locale_tag: &str, kind: &str) -> String {
     let fallback = Some(vec![icu_plurals::PluralCategory::Other]);
     let categories = (|| {
         let locale = icu_locale::Locale::from_str(locale_tag).ok()?;
-        let curated_tag = resolve_curated_locale(&locale.id);
-        let curated_locale: icu_locale::Locale =
-            curated_tag.parse().ok()?;
-        let prefs = icu_plurals::PluralRulesPreferences::from(&curated_locale);
+        let prefs = icu_plurals::PluralRulesPreferences::from(&locale);
         let rules = if kind == "ordinal" {
             icu_plurals::PluralRules::try_new_ordinal_unstable(
                 &thaw_icu_data::ThawIcuDataProvider,
@@ -109,4 +103,107 @@ fn intl_plural_categories(locale_tag: &str, kind: &str) -> String {
     let mut names: Vec<&str> = categories.into_iter().map(plural_category_name).collect();
     names.sort_by_key(|name| order(name));
     serde_json::to_string(&names).unwrap_or_else(|_| "[\"other\"]".to_string())
+}
+
+/// `__thaw_intl_plural_locale(tag) -> String`: the locale `Intl.PluralRules` resolves `tag` to (the locale the
+/// plural data falls back to: `lt` for `lt-LT`), or `""` when only the root data applies (`und`, unknown languages).
+fn intl_plural_locale(locale_tag: &str) -> String {
+    use icu_provider::{DataIdentifierBorrowed, DataLocale, DataProvider, DataRequest};
+    use std::str::FromStr;
+
+    let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
+        return String::new();
+    };
+    let mut requested = locale.id.clone();
+    requested.variants.clear();
+    let data_locale = DataLocale::from(&requested);
+    let request = || DataRequest { id: DataIdentifierBorrowed::for_locale(&data_locale), ..Default::default() };
+    // The baked provider falls back on its own (`lt-LT` -> `lt` -> `und`); the response names the locale it used.
+    let resolved = |metadata: icu_provider::DataResponseMetadata| {
+        metadata.locale.unwrap_or(data_locale)
+    };
+    let used = DataProvider::<icu_plurals::provider::PluralsCardinalV1>::load(&thaw_icu_data::ThawIcuDataProvider, request())
+        .map(|response| resolved(response.metadata))
+        .or_else(|_| {
+            DataProvider::<icu_plurals::provider::PluralsOrdinalV1>::load(&thaw_icu_data::ThawIcuDataProvider, request())
+                .map(|response| resolved(response.metadata))
+        });
+    match used {
+        Ok(used) if used.language != icu_locale::subtags::Language::UNKNOWN => used.to_string(),
+        // Languages whose only category is `other` (`zh`, `ja`, ...) have no plural data of their own: a language
+        // with likely-subtags data is still a supported one.
+        _ => {
+            let mut language = icu_locale::LanguageIdentifier::from(requested.language);
+            if !language.language.is_unknown() {
+                locale_expander_extended().maximize(&mut language);
+                if language.region.is_some() {
+                    return requested.language.to_string();
+                }
+            }
+            String::new()
+        }
+    }
+}
+
+/// The candidate data locales of `locale` for plural data, most specific first: language-script-region,
+/// language-region, language-script, language.
+fn plural_locale_candidates(locale: &icu_locale::Locale) -> Vec<icu_locale::LanguageIdentifier> {
+    let id = &locale.id;
+    let mut candidates: Vec<icu_locale::LanguageIdentifier> = Vec::new();
+    for (script, region) in [(id.script, id.region), (None, id.region), (id.script, None), (None, None)] {
+        let mut candidate = icu_locale::LanguageIdentifier::from(id.language);
+        candidate.script = script;
+        candidate.region = region;
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+/// `__thaw_intl_plural_range(locale, kind, start, end) -> String`: `Intl.PluralRules.prototype.selectRange`'s
+/// category: the locale's CLDR plural-range entry for the cardinal categories of the two operands (the end
+/// category when the table lists none), `"other"` for a locale without ranges, an ordinal range or an operand
+/// that does not resolve.
+fn intl_plural_range(locale_tag: &str, kind: &str, start: &str, end: &str) -> String {
+    use icu_plurals::provider::{PluralsRangesV1, RawPluralCategory, UnvalidatedPluralRange};
+    use icu_provider::{DataIdentifierBorrowed, DataLocale, DataProvider, DataRequest};
+    use std::str::FromStr;
+
+    let fallback = "other".to_string();
+    // CLDR defines plural ranges for cardinal numbers only; ICU's answers for ordinals are artefacts of its
+    // table layout, so an ordinal range is `other`.
+    if kind == "ordinal" {
+        return fallback;
+    }
+    let (Ok(start), Ok(end)) = (
+        icu_decimal::input::Decimal::from_str(start),
+        icu_decimal::input::Decimal::from_str(end),
+    ) else {
+        return fallback;
+    };
+    let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
+        return fallback;
+    };
+    let prefs = icu_plurals::PluralRulesPreferences::from(&locale);
+    let Ok(rules) = icu_plurals::PluralRules::try_new_cardinal_unstable(&thaw_icu_data::ThawIcuDataProvider, prefs) else {
+        return fallback;
+    };
+    let (start_category, end_category) = (rules.category_for(&start), rules.category_for(&end));
+    let key = UnvalidatedPluralRange::from_range(
+        RawPluralCategory::from(start_category),
+        RawPluralCategory::from(end_category),
+    );
+    for candidate in plural_locale_candidates(&locale) {
+        let data_locale = DataLocale::from(&candidate);
+        let request = DataRequest { id: DataIdentifierBorrowed::for_locale(&data_locale), ..Default::default() };
+        if let Ok(response) = DataProvider::<PluralsRangesV1>::load(&thaw_icu_data::ThawIcuDataProvider, request) {
+            // The table lists only the pairs whose result is not the end category.
+            return match response.payload.get().ranges.get_copied(&key) {
+                Some(category) => plural_category_name(category.into()).to_string(),
+                None => plural_category_name(end_category).to_string(),
+            };
+        }
+    }
+    fallback
 }

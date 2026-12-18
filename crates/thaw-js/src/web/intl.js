@@ -41,7 +41,12 @@
 
   const INTL_LOCALE_TAGS = new WeakMap();
 
-  function intlRequestedLocale(locales, fallback = 'en-US') {
+  // `Intl.PluralRules`' own locale set: the resolved data locale of `tag` (`lt` for `lt-LT`), or '' when there is none.
+  function intlPluralLocale(tag) {
+    return typeof __thaw_intl_plural_locale === 'function' ? __thaw_intl_plural_locale(tag) : '';
+  }
+
+  function intlRequestedLocale(locales, fallback = 'en-US', resolver = undefined) {
     if (locales === undefined) return fallback;
     if (locales === null) throw new TypeError('Invalid locales list');
     const localeObject = typeof locales === 'string' || INTL_LOCALE_TAGS.has(locales)
@@ -74,7 +79,10 @@
       }
     }
     for (const parsed of canonical) {
-      if (typeof __thaw_intl_locale_resolve === 'function') {
+      if (resolver) {
+        const resolved = resolver(parsed.tag);
+        if (resolved) return resolved;
+      } else if (typeof __thaw_intl_locale_resolve === 'function') {
         const resolved = JSON.parse(__thaw_intl_locale_resolve(parsed.tag));
         if (resolved.valid && resolved.language === parsed.language) return parsed.tag;
       } else {
@@ -2472,7 +2480,7 @@
   class PluralRules {
     constructor(locale, options) {
       const opts = options || {};
-      this.locale = intlRequestedLocale(locale);
+      this.locale = intlRequestedLocale(locale, 'en-US', intlPluralLocale);
       this._type = intlEnumOption(opts.type, ['cardinal', 'ordinal'], 'cardinal', 'type', 'Intl.PluralRules');
       this._significant = opts.minimumSignificantDigits !== undefined || opts.maximumSignificantDigits !== undefined;
       this._minimumIntegerDigits = intlIntegerOption(opts.minimumIntegerDigits, 1, 1, 21);
@@ -2503,25 +2511,21 @@
       return __thaw_intl_plural_category(this.locale, this._type, __intlHiddenPluralRules._operandString.call(this, number));
     }
 
-    // `Intl.PluralRules.prototype.selectRange` (ECMA-402) with real
-    // ICU4C semantics (opt-in `--icu4c`). ICU4X's vendored plural-range
-    // data diverges from ICU4C/Node, so without the backend this
-    // degrades to the always-valid `"other"` category.
+    // `Intl.PluralRules.prototype.selectRange` (ECMA-402) from CLDR's plural ranges (`PluralRulesWithRanges`).
     selectRange(start, end) {
       const startNumber = Number(start);
       const endNumber = Number(end);
       if (!Number.isFinite(startNumber) || !Number.isFinite(endNumber)) {
         throw new RangeError('selectRange requires finite start and end values');
       }
-      if (typeof __thaw_intl_plural_range_icu4c === 'function') {
-        return __thaw_intl_plural_range_icu4c(
+      return typeof __thaw_intl_plural_range === 'function'
+        ? __thaw_intl_plural_range(
           this.locale,
           this._type,
           __intlHiddenPluralRules._operandString.call(this, startNumber),
           __intlHiddenPluralRules._operandString.call(this, endNumber),
-        );
-      }
-      return 'other';
+        )
+        : 'other';
     }
 
     resolvedOptions() {
@@ -3049,7 +3053,8 @@
     }
     return out;
   } }.getCanonicalLocales;
-  const intlSupported = locales => intlLocaleList(locales).filter(tag => {
+  const intlSupported = (locales, pluralOnly) => intlLocaleList(locales).filter(tag => {
+    if (pluralOnly) return intlPluralLocale(tag) !== '';
     if (typeof __thaw_intl_locale_resolve !== 'function') return tag === 'en-US' || tag === 'en';
     const resolved = JSON.parse(__thaw_intl_locale_resolve(tag));
     return resolved.valid && resolved.language === tag.split('-')[0];
@@ -3067,7 +3072,7 @@
     const ctor = globalThis.Intl[name];
     if (typeof ctor === 'function' && !ctor.supportedLocalesOf) {
       // method shorthand: no `prototype`, as for Node's built-ins
-      Object.defineProperty(ctor, 'supportedLocalesOf', { value: { supportedLocalesOf(locales) { return intlSupported(locales); } }.supportedLocalesOf, writable: true, configurable: true });
+      Object.defineProperty(ctor, 'supportedLocalesOf', { value: { supportedLocalesOf(locales) { return intlSupported(locales, name === 'PluralRules'); } }.supportedLocalesOf, writable: true, configurable: true });
     }
   }
   // Node: constructor lengths are 0, except `Locale` (1) and `DisplayNames` (2). The declared params are the polyfill's own.
