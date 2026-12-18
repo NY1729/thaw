@@ -34,6 +34,7 @@ thread_local! {
 
 /// `THAW_TIMINGS=1`: print the wall-clock ms since the previous mark (the first mark starts the clock).
 fn phase_mark(name: &str) {
+    progress::mark(name);
     if std::env::var_os("THAW_TIMINGS").is_none() {
         return;
     }
