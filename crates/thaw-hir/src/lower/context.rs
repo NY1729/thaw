@@ -45,6 +45,8 @@ struct FnLowerer<'a> {
     exception_object_narrowings: HashMap<Symbol, HirType>,
     union_narrowings: HashMap<Symbol, (Vec<usize>, Vec<HirType>)>,
     union_discriminants: HashMap<Symbol, HashMap<Symbol, Vec<Option<HirLit>>>>,
+    /// A destructuring temporary bound to a plain identifier initializer, to its source name (V8 quotes it).
+    destructure_labels: HashMap<Symbol, String>,
     array_element_discriminants: HashMap<Symbol, HashMap<Symbol, Vec<Option<HirLit>>>>,
     nested_array_discriminants: HashMap<Symbol, NestedArrayDiscriminants>,
     object_array_property_discriminants: HashMap<Symbol, ObjectArrayPropertyDiscriminants>,

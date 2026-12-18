@@ -1833,6 +1833,16 @@ impl<'a> FnLowerer<'a> {
                 self.object_function_property_discriminants
                     .insert(temporary.clone(), discriminants);
             }
+            if let Expr::Ident(source) = init {
+                // A module-scope binding is mangled `__thawmod<n>_<name>`; V8 quotes the source name.
+                let name = source.sym.as_str();
+                let name = name
+                    .strip_prefix("__thawmod")
+                    .and_then(|rest| rest.split_once('_'))
+                    .filter(|(digits, _)| digits.bytes().all(|byte| byte.is_ascii_digit()))
+                    .map_or(name, |(_, bare)| bare);
+                self.destructure_labels.insert(temporary.clone(), name.to_string());
+            }
             statements.push(HirStmt::Let(temporary.clone(), ty.clone(), value));
             self.lower_binding_pattern_impl(
                 &decl.name,

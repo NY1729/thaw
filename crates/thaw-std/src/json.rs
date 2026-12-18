@@ -11183,6 +11183,38 @@ pub unsafe extern "C" fn thaw_json_is_null(value: *const Value) -> u8 {
 }
 
 #[no_mangle]
+/// V8's TypeError text for a property access through a nullish `any` receiver:
+/// `Cannot read properties of null (reading 'k')` / `Cannot set properties of undefined (setting 'k')`.
+///
+/// # Safety
+///
+/// `value` must be null or a valid JSON `Value`; `key` a NUL-terminated string.
+pub unsafe extern "C" fn thaw_json_nullish_access_message(
+    value: *const Value,
+    key: *const c_char,
+    setting: u8,
+) -> *const c_char {
+    let kind = if unsafe { thaw_json_is_null(value) } != 0 {
+        "null"
+    } else {
+        "undefined"
+    };
+    let key = if key.is_null() {
+        String::new()
+    } else {
+        wtf8_to_string(unsafe { CStr::from_ptr(key) }.to_bytes())
+    };
+    let (action, preposition) = if setting != 0 {
+        ("set", "setting")
+    } else {
+        ("read", "reading")
+    };
+    thaw_arena::owned_string(format!(
+        "Cannot {action} properties of {kind} ({preposition} '{key}')"
+    ))
+}
+
+#[no_mangle]
 /// Backs `typeof json === "undefined"`/strict `=== undefined` for a
 /// `Json` value -- the napi-undefined sentinel
 /// (`napi_undefined_value`), checked by `is_napi_undefined`'s exact
