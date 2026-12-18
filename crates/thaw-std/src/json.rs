@@ -6169,6 +6169,7 @@ pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
     } else {
         napi_wire_lease_tokens(unsafe { &*graph })
     };
+    let diag = (parse_error, grant.is_some(), bytes_match, leases.len(), napi_leases.len());
     let decoded = if parse_error
         || (grant.is_some() && !bytes_match)
         || (grant.is_none() && (!leases.is_empty() || !napi_leases.is_empty()))
@@ -6195,6 +6196,7 @@ pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
     match decoded {
         Some(value) => leak(value),
         None => {
+            eprintln!("DIAG graph decode failed: {:?} text={:.400}", diag, unsafe { std::ffi::CStr::from_ptr(source) }.to_string_lossy());
             GRAPH_ERROR.with(|error| error.set(true));
             leak(Value::Null)
         }
