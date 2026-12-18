@@ -76,6 +76,7 @@ impl<'a> FnLowerer<'a> {
             exception_object_narrowings: HashMap::new(),
             union_narrowings: HashMap::new(),
             union_discriminants: HashMap::new(),
+            destructure_labels: HashMap::new(),
             array_element_discriminants: HashMap::new(),
             nested_array_discriminants: HashMap::new(),
             object_array_property_discriminants: HashMap::new(),
