@@ -62,6 +62,20 @@ fn node_compat_jobs() -> Result<usize, String> {
     }
 }
 
+/// `THAW_NODE_COMPAT_SHARD=<index>/<count>` (e.g. `1/2`): run only the cases whose position in the manifest
+/// is congruent to `index` modulo `count`, so CI can split one large manifest over several jobs.
+fn node_compat_shard() -> Result<Option<(usize, usize)>, String> {
+    let Ok(value) = std::env::var("THAW_NODE_COMPAT_SHARD") else {
+        return Ok(None);
+    };
+    value
+        .split_once('/')
+        .and_then(|(index, count)| Some((index.parse::<usize>().ok()?, count.parse::<usize>().ok()?)))
+        .filter(|(index, count)| *count > 0 && index < count)
+        .map(Some)
+        .ok_or_else(|| format!("THAW_NODE_COMPAT_SHARD must be `<index>/<count>` with index < count, not `{value}`"))
+}
+
 /// Reads a manifest: a single JSON file with a `cases` array, or a directory whose direct
 /// `*.json` children are one case each (read in file-name order; duplicate names are an
 /// error). A missing `X.json` falls back to the directory `X/` so `tests/node-compat.json`
@@ -112,9 +126,23 @@ fn load_node_compat_manifest(path: &Path) -> Result<serde_json::Value, String> {
 /// stored by index, so the report is the same as a serial run.
 fn node_compatibility_report(path: &Path) -> Result<serde_json::Value, String> {
     let document = load_node_compat_manifest(path)?;
-    let cases = document["cases"]
+    let all_cases = document["cases"]
         .as_array()
         .ok_or("Node compatibility manifest must contain a `cases` array")?;
+    let shard = node_compat_shard()?;
+    let selected: Vec<serde_json::Value>;
+    let cases = match shard {
+        Some((index, count)) => {
+            selected = all_cases
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| position % count == index)
+                .map(|(_, case)| case.clone())
+                .collect();
+            &selected
+        }
+        None => all_cases,
+    };
     let root = std::env::temp_dir().join(format!("thaw-node-compat-{}", std::process::id()));
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     let jobs = node_compat_jobs()?;

@@ -167,13 +167,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The node-compat manifest (1340+ cases, ~40 min of case runs) is split over two jobs by case position.
           - group: node-compat
             manifests: "node-compat"
+            shard: "0/2"
+          - group: node-compat-2
+            manifests: "node-compat"
+            shard: "1/2"
           - group: others
             manifests: "typescript-runtime-compat builtins-compat path-contracts-compat process-credentials-compat text-encoding-contracts-compat"
     name: node-compat (${{ matrix.group }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       # every tracing arena reset also runs the reference sweep and asserts it agrees (see thaw-arena)
       THAW_ARENA_CHECK_SWEEP: "1"
@@ -260,7 +265,10 @@ jobs:
           GROUP: ${{ matrix.group }}
           # runners have 4 vCPU; the default is cores/2 = 2 workers
           THAW_NODE_COMPAT_JOBS: "4"
+          # empty for the unsharded groups (an unset shard runs everything)
+          SHARD: ${{ matrix.shard }}
         run: |
+          if [[ -n "$SHARD" ]]; then export THAW_NODE_COMPAT_SHARD="$SHARD"; fi
           if [[ "$GROUP" == others ]]; then
             cargo run -p thaw-cli -- compat tests/typescript-compat.json
           fi
