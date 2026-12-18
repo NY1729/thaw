@@ -1435,12 +1435,15 @@ fn build_with_native_mode_routed(
     let shared_rt_lib = rt_variant.map(|variant| build_rt_shared_library(shared_rt_js, variant)).transpose()?;
     let static_rt_libs = match shared_rt_lib {
         Some(_) => None,
-        None => Some((
-            build_staticlib("thaw-arena")?,
-            build_staticlib("thaw-runtime")?,
-            build_staticlib("thaw-std")?,
-            build_staticlib("thaw-jit")?,
-        )),
+        None => {
+            prebuild_staticlibs(&["thaw-arena", "thaw-runtime", "thaw-std", "thaw-jit"]);
+            Some((
+                build_staticlib("thaw-arena")?,
+                build_staticlib("thaw-runtime")?,
+                build_staticlib("thaw-std")?,
+                build_staticlib("thaw-jit")?,
+            ))
+        }
     };
     // thaw-js carries its own copy of thaw-intl (a leaf crate, `Intl` polyfill natives) when the program
     // references `Intl`; its `thaw_intl_*` exports then also serve the native locale calls, so the
@@ -2499,12 +2502,52 @@ fn build_staticlib_with_options(
     if let Some(path) = prepared_staticlib(pkg, no_default_features, features) {
         return Ok(path);
     }
-    static STATICLIB_MEMO: StaticlibMemo = std::sync::Mutex::new(std::collections::BTreeMap::new());
     memoized_staticlib(
         &STATICLIB_MEMO,
         staticlib_build_key(pkg, no_default_features, features),
         || cargo_build_staticlib(pkg, no_default_features, features),
     )
+}
+
+static STATICLIB_MEMO: StaticlibMemo = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Runs the cargo checks for several default-feature archives concurrently and memoizes the results, so the
+/// `build_staticlib` calls that follow hit the memo. Each cargo spawn costs ~80 ms even when nothing is stale
+/// and a build needs four runtime archives; one `cargo build` per archive keeps each archive's feature set (a
+/// single `-p a -p b` call would unify features and rebuild). Prepared or already memoized archives are
+/// skipped; a failure is left for the per-archive build to report.
+fn prebuild_staticlibs(pkgs: &[&str]) {
+    let missing: Vec<&str> = pkgs
+        .iter()
+        .copied()
+        .filter(|pkg| {
+            prepared_staticlib(pkg, false, &[]).is_none()
+                && !STATICLIB_MEMO
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&staticlib_build_key(pkg, false, &[]))
+                    .is_some_and(|path| path.is_file())
+        })
+        .collect();
+    if missing.len() < 2 {
+        return;
+    }
+    let results: Vec<Result<PathBuf, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = missing
+            .iter()
+            .map(|pkg| scope.spawn(|| cargo_build_staticlib(pkg, false, &[])))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|_| Err("cargo thread panicked".into())))
+            .collect()
+    });
+    let mut memo = STATICLIB_MEMO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (pkg, result) in missing.iter().zip(results) {
+        if let Ok(path) = result {
+            memo.insert(staticlib_build_key(pkg, false, &[]), path);
+        }
+    }
 }
 
 /// Process-wide memo of cargo's staticlib results. `thaw node-compat` builds the same few
