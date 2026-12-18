@@ -870,6 +870,14 @@ impl<'a> FnLowerer<'a> {
             array_type.clone(),
             self.coerce_to_declared(&array_type, HirExpr::Var(receiver_name.clone()))?,
         )];
+        // A callback that returns promises makes a native `Promise` array, which a Json value cannot hold (the join with
+        // the non-array branch would be a compile error): the result stays that native array, with no run-time array test.
+        if !mutates
+            && matches!(&native_type, HirType::Array(element) if matches!(element.as_ref(), HirType::Promise(_)))
+        {
+            let result = self.wrap_call_argument_bindings(native, &bindings)?;
+            return Ok(Some(self.wrap_call_argument_bindings(result, &[(receiver_name, HirType::Json, receiver)])?));
+        }
         let void = native_type == HirType::Void;
         let undefined = HirExpr::Call(Box::new(HirExpr::Var(crate::compiler_helpers::JSON_UNDEFINED.into())), Vec::new());
         let mut tail = HirExpr::Var(receiver_name.clone());
