@@ -260,6 +260,7 @@ impl<'ctx> HirCompiler<'ctx> {
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let obj = self.compile_expr(obj)?;
         let key = self.compile_expr(key)?;
+        self.compile_guard_json_nullish_access(obj, key.into_pointer_value(), false)?;
         let value = self.builder
             .build_call(
                 self.module.get_function("thaw_json_get").unwrap(),
@@ -292,7 +293,7 @@ impl<'ctx> HirCompiler<'ctx> {
         if !owned {
             // PutValue happens after RHS evaluation. A nullish reference
             // fails here, before frozen/sealed state or the native write.
-            self.compile_guard_json_non_nullish(object, "Cannot set properties of null or undefined")?;
+            self.compile_guard_json_nullish_access(object, key.into_pointer_value(), true)?;
             // `owned` means this write is populating a brand-new object
             // literal still under construction (never observable/frozen
             // yet) -- only a write through an existing binding needs the
@@ -596,6 +597,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .try_as_basic_value()
             .basic()
             .ok_or("thaw_number_to_string returned no value")?;
+        self.compile_guard_json_nullish_access(obj_val, key.into_pointer_value(), false)?;
         let index_fn = self.module.get_function("thaw_json_index").unwrap();
         let call = self
             .builder
@@ -633,7 +635,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .basic()
             .ok_or("thaw_number_to_string returned no value")?;
         let value = self.compile_expr(value)?;
-        self.compile_guard_json_non_nullish(object, "Cannot set properties of null or undefined")?;
+        self.compile_guard_json_nullish_access(object, key.into_pointer_value(), true)?;
         self.compile_guard_json_write(object, key.into_pointer_value(), None, None)?;
         let result = self.builder
             .build_call(

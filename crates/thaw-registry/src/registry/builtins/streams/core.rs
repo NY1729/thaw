@@ -74,6 +74,6 @@ fn assemble(own: &'static str) -> &'static str {
         // The vendored modules' `require('internal/...')` / `require('events')` calls resolve inside the bundle
         // (`__streamsRequire`); renamed so the bundler does not mistake them for package dependencies.
         let modules = thaw_node_builtins::STREAMS_WRITABLE_MODULES.replace("require('", "__streamsRequire('");
-        [validators_js!(), include_str!("writable_head.js"), &modules, include_str!("writable_tail.js"), own].concat()
+        [validators_js!(), include_str!("writable_head.js"), &modules, include_str!("writable_tail.js"), own, include_str!("duplex_tail.js")].concat()
     })
 }

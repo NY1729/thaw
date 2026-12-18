@@ -1617,6 +1617,26 @@ impl<'ctx> HirCompiler<'ctx> {
         value: BasicValueEnum<'ctx>,
         message: &str,
     ) -> Result<(), String> {
+        self.compile_guard_json_non_nullish_with(value, message, None)
+    }
+
+    /// Throws V8's `Cannot read|set properties of null|undefined (reading|setting 'key')` when `value`
+    /// is nullish; `key` is the NUL-terminated property key and `setting` picks the verb.
+    fn compile_guard_json_nullish_access(
+        &mut self,
+        value: BasicValueEnum<'ctx>,
+        key: PointerValue<'ctx>,
+        setting: bool,
+    ) -> Result<(), String> {
+        self.compile_guard_json_non_nullish_with(value, "", Some((key, setting)))
+    }
+
+    fn compile_guard_json_non_nullish_with(
+        &mut self,
+        value: BasicValueEnum<'ctx>,
+        message: &str,
+        access: Option<(PointerValue<'ctx>, bool)>,
+    ) -> Result<(), String> {
         let nullish = self.builder.build_call(
             self.module.get_function("thaw_json_is_nullish").unwrap(),
             &[value.into()], "json_receiver_nullish",
@@ -1631,7 +1651,18 @@ impl<'ctx> HirCompiler<'ctx> {
         self.builder.build_conditional_branch(is_nullish, invalid, valid)
             .map_err(|error| error.to_string())?;
         self.builder.position_at_end(invalid);
-        self.compile_throw_type_error(message)?;
+        match access {
+            Some((key, setting)) => {
+                let text = self.builder.build_call(
+                    self.module.get_function("thaw_json_nullish_access_message").unwrap(),
+                    &[value.into(), key.into(), self.context.i8_type().const_int(u64::from(setting), false).into()],
+                    "json_nullish_access_message",
+                ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
+                    .ok_or("nullish access message returned no value")?.into_pointer_value();
+                self.compile_throw_builtin_error_with("TypeError", text)?;
+            }
+            None => self.compile_throw_type_error(message)?,
+        }
         self.builder.position_at_end(valid);
         Ok(())
     }

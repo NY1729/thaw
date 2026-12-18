@@ -3145,7 +3145,7 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
         &value_referenced_classes,
     )?;
 
-    let extern_functions = signatures
+    let mut extern_functions: Vec<FfiSignature> = signatures
         .iter()
         .filter(|(name, sig)| sig.is_extern && dynamic_symbol(name).is_none())
         .map(|(name, sig)| FfiSignature {
@@ -3164,6 +3164,8 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
             aggregate_return_layout: None,
         })
         .collect();
+    // `signatures` is a HashMap: a fixed order keeps the emitted IR (and the object cache key) stable.
+    extern_functions.sort_by(|a, b| a.symbol.cmp(&b.symbol));
 
     let mut specialized = Vec::new();
     for fn_decl in fn_decls {

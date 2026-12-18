@@ -9,6 +9,7 @@ mod module_graph;
 mod msvc;
 mod napi_win;
 mod native_workers;
+mod progress;
 mod rt_dll;
 // thaw-js calls thaw-std symbols that MSVC's linker wants defined even in this (non-program) binary.
 #[cfg(windows)]
@@ -19,7 +20,7 @@ include!("node_compat.rs");
 include!("completeness.rs");
 include!("js_infer_report.rs");
 
-const USAGE: &str = "usage: thaw <script.ts> [arguments...]\n       thaw prepare\n       thaw install [directory]\n       thaw add <package>... [--prefix <directory>]\n       thaw run <file.ts> [arguments...]\n       thaw run <package-script> [--prefix <directory>]\n       thaw x <package>[@<version>] [--] [arguments...]\n       thaw dev <input.ts|project> [build options]\n       thaw build <input.ts|project> [-o <output>] [--static] [--external-native] [--no-install] [--icu4c] [--fast-compile] [--assets <directory> | --vite <directory>] [--link <path>]... [--bridge <path.d.ts>]... [--ffi-metadata <path.json>]... [--registry <dir>] [--use <package>]...\n       thaw inspect <executable>\n       thaw install-rt <abi-hash>\n       thaw napi-lib\n       thaw rt list|prune --keep <abi-hash>...\n       thaw compat [manifest.json]\n       thaw node-compat [manifest.json|directory]\n       thaw completeness [--json] [--with-node]\n       thaw registry add <package>[@<version>] [--registry <dir>] [--from-node-modules <dir>]\n       thaw --help\n       thaw --version";
+const USAGE: &str = "usage: thaw <script.ts> [arguments...]\n       thaw prepare\n       thaw install [directory]\n       thaw add <package>... [--prefix <directory>]\n       thaw run <file.ts> [arguments...]\n       thaw run <package-script> [--prefix <directory>]\n       thaw x <package>[@<version>] [--] [arguments...]\n       thaw dev <input.ts|project> [build options]\n       thaw build <input.ts|project> [-o <output>] [--static] [--external-native] [--no-install] [--icu4c] [--fast-compile] [-q|--quiet] [--assets <directory> | --vite <directory>] [--link <path>]... [--bridge <path.d.ts>]... [--ffi-metadata <path.json>]... [--registry <dir>] [--use <package>]...\n       thaw inspect <executable>\n       thaw install-rt <abi-hash>\n       thaw napi-lib\n       thaw rt list|prune --keep <abi-hash>...\n       thaw compat [manifest.json]\n       thaw node-compat [manifest.json|directory]\n       thaw completeness [--json] [--with-node]\n       thaw registry add <package>[@<version>] [--registry <dir>] [--from-node-modules <dir>]\n       thaw --help\n       thaw --version";
 
 fn main() {
     // The compiler recurses deeply on large sources; the 8 MB main-thread stack overflows, so run
@@ -893,8 +894,17 @@ fn build_option_value(args: &[String], index: usize) -> Result<Option<&str>, Str
 }
 
 fn run_build(args: &[String]) -> Result<(), String> {
-    let output = build_to_output(args)?;
-    println!("built `{}`", output.display());
+    let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
+    let show_progress = progress::wanted(quiet);
+    if show_progress {
+        progress::enable();
+    }
+    let result = build_to_output(args);
+    progress::finish(result.is_ok());
+    let output = result?;
+    if !quiet {
+        println!("built `{}`", output.display());
+    }
     Ok(())
 }
 
@@ -968,6 +978,8 @@ fn build_to_output(args: &[String]) -> Result<PathBuf, String> {
                 vite = Some(PathBuf::from(value));
             }
             "--static" => static_link = true,
+            // Handled by `run_build` (no progress lines, no `built` line).
+            "-q" | "--quiet" => {}
             "--external-native" => embed_native_addons = false,
             "--no-install" => install_missing = false,
             "--icu4c" => icu4c = true,

@@ -27,4 +27,13 @@ pub const STREAMS_WRITABLE_MODULES: &str = concat!(
     // Stage 2: the Readable side.
     define!("internal/streams/readable", "streams_readable.js"),
     define!("internal/streams/from", "streams_from.js"),
+    // Stage 3: Duplex, Transform, PassThrough, pipeline, compose and the Readable operators.
+    define!("internal/streams/duplex", "streams_duplex.js"),
+    define!("internal/streams/transform", "streams_transform.js"),
+    define!("internal/streams/passthrough", "streams_passthrough.js"),
+    define!("internal/streams/duplexify", "streams_duplexify.js"),
+    define!("internal/streams/pipeline", "streams_pipeline.js"),
+    define!("internal/streams/compose", "streams_compose.js"),
+    define!("internal/streams/operators", "streams_operators.js"),
+    define!("internal/streams/duplexpair", "streams_duplexpair.js"),
 );

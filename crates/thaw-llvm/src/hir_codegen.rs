@@ -1362,6 +1362,17 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(())
     }
 
+    /// The global slots in name order: emitting from the `HashMap` order would make the IR (and the
+    /// object cache key derived from it) differ from run to run.
+    fn global_variables_sorted(&self) -> Vec<(PointerValue<'ctx>, BasicTypeEnum<'ctx>, HirType)> {
+        let mut globals: Vec<_> = self.global_variables.iter().collect();
+        globals.sort_by(|a, b| a.0.cmp(b.0));
+        globals
+            .into_iter()
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+
     fn seed_global_variables(&mut self) {
         for (name, (pointer, llvm_type, hir_type)) in &self.global_variables {
             self.variables.insert(name.clone(), (*pointer, *llvm_type));
@@ -3050,7 +3061,9 @@ impl<'ctx> HirCompiler<'ctx> {
         self.module
             .set_data_layout(&target_machine.get_target_data().get_data_layout());
         // Win64 returns structs over 8 bytes through a hidden pointer, which is how the runtime archives are compiled.
-        if triple.as_str().to_string_lossy().contains("windows") {
+        // Windows arm64 returns a 16-byte struct in x0:x1 like LLVM's own lowering, so only x86_64 needs the rewrite.
+        let triple_text = triple.as_str().to_string_lossy();
+        if triple_text.contains("windows") && triple_text.starts_with("x86_64") {
             win_abi::lower_aggregate_returns(
                 self.context,
                 &self.module,
