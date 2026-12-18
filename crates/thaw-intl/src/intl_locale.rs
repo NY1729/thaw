@@ -252,7 +252,56 @@ fn parse_bcp47(tag: &str) -> Option<icu_locale::Locale> {
     if tag.contains('_') {
         return None;
     }
-    icu_locale::Locale::from_str(tag).ok()
+    let mut locale = icu_locale::Locale::from_str(tag).ok()?;
+    canonicalize_locale(&mut locale);
+    Some(locale)
+}
+
+/// UTS #35 canonicalization (`iw` -> `he`, `sr-CS` -> `sr-RS`, `cmn` -> `zh`, deprecated variants and regions)
+/// of the language identifier, plus the Unicode extension values CLDR renames (`ca-islamicc`,
+/// `ks-primary`, `kn-true`).
+fn canonicalize_locale(locale: &mut icu_locale::Locale) {
+    thread_local! {
+        static CANONICALIZER: Option<icu_locale::LocaleCanonicalizer<icu_locale::LocaleExpander>> =
+            icu_locale::LocaleCanonicalizer::try_new_extended_unstable(&thaw_icu_data::ThawIcuDataProvider).ok();
+    }
+    // The baked data carries every marker the canonicalizer needs; without it the tag stays as parsed.
+    CANONICALIZER.with(|canonicalizer| {
+        if let Some(canonicalizer) = canonicalizer {
+            canonicalizer.canonicalize(locale);
+        }
+    });
+    use icu_locale::extensions::unicode::key;
+    let rename = |locale: &mut icu_locale::Locale, key: icu_locale::extensions::unicode::Key, from: &str, to: &str| {
+        let Some(current) = locale.extensions.unicode.keywords.get(&key) else { return };
+        if current.to_string() == from {
+            if let Ok(new) = to.parse::<icu_locale::extensions::unicode::Value>() {
+                locale.extensions.unicode.keywords.set(key, new);
+            }
+        }
+    };
+    rename(locale, key!("ca"), "islamicc", "islamic-civil");
+    rename(locale, key!("ca"), "ethiopic-amete-alem", "ethioaa");
+    rename(locale, key!("ks"), "primary", "level1");
+    rename(locale, key!("ks"), "secondary", "level2");
+    rename(locale, key!("ks"), "tertiary", "level3");
+    rename(locale, key!("ks"), "quaternary", "level4");
+    rename(locale, key!("ks"), "identical", "identic");
+    // A boolean key's `yes`/`true` is the key's default: `en-u-kb-yes` -> `en-u-kb`.
+    for boolean in [key!("kb"), key!("kc"), key!("kh"), key!("kk"), key!("kn")] {
+        rename(locale, boolean, "yes", "");
+        rename(locale, boolean, "true", "");
+    }
+    // The `posix` variant is `-u-va-posix`.
+    if let Ok(posix) = icu_locale::subtags::Variant::try_from_str("posix") {
+        if locale.id.variants.contains(&posix) {
+            let remaining: Vec<_> = locale.id.variants.iter().copied().filter(|variant| *variant != posix).collect();
+            locale.id.variants = icu_locale::subtags::Variants::from_vec_unchecked(remaining);
+            if let Ok(value) = "posix".parse::<icu_locale::extensions::unicode::Value>() {
+                locale.extensions.unicode.keywords.set(key!("va"), value);
+            }
+        }
+    }
 }
 
 /// `__thaw_intl_locale_resolve(tag)`: resolves a requested BCP-47 tag to
