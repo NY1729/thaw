@@ -2624,10 +2624,7 @@ impl Interp {
             })
         });
         let exit_code_set = self.native(|it, _, a| {
-            let code = match arg(a, 0) {
-                Value::Undefined | Value::Null => None,
-                v => Some(it.num(&v)),
-            };
+            let code = crate::process_members::validate_exit_code(it, &arg(a, 0))?;
             it.set_exit_code(code);
             Ok(Value::Undefined)
         });
@@ -2748,16 +2745,30 @@ impl Interp {
         let hrtime = self.native(|it, _, a| {
             let ns = hrtime_ns();
             let (mut s, mut n) = ((ns / 1_000_000_000) as f64, (ns % 1_000_000_000) as f64);
-            if let Value::Object(_) = arg(a, 0) {
-                it.sparse_unsupported(&arg(a, 0))?;
-                let prev = it.array_items(&arg(a, 0));
-                if prev.len() == 2 {
-                    s -= it.num(&prev[0]);
-                    n -= it.num(&prev[1]);
-                    if n < 0.0 {
-                        s -= 1.0;
-                        n += 1e9;
-                    }
+            let time = arg(a, 0);
+            if !matches!(time, Value::Undefined) {
+                if !matches!(&time, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Array(_)))
+                {
+                    return Err(crate::process_members::invalid_type(
+                        it,
+                        "time",
+                        "must be an instance of Array",
+                        &time,
+                    ));
+                }
+                it.sparse_unsupported(&time)?;
+                let prev = it.array_items(&time);
+                if prev.len() != 2 {
+                    let length = Value::Number(prev.len() as f64);
+                    return Err(crate::process_members::out_of_range(
+                        it, "time", "2", &length,
+                    ));
+                }
+                s -= it.num(&prev[0]);
+                n -= it.num(&prev[1]);
+                if n < 0.0 {
+                    s -= 1.0;
+                    n += 1e9;
                 }
             }
             Ok(it.array(vec![Value::Number(s), Value::Number(n)]))
@@ -2919,9 +2930,9 @@ impl Interp {
             Ok(Value::Undefined)
         });
         self.set_native(&p, "exit", |it, _, a| {
-            let code = match arg(a, 0) {
-                Value::Undefined => it.exit_code(),
-                v => it.num(&v) as i32,
+            let code = match crate::process_members::validate_exit_code(it, &arg(a, 0))? {
+                None => it.exit_code(),
+                Some(n) => n as i32,
             };
             // The host ends the process at its boundary (host.rs), so every realm's exit listeners run.
             it.set_exit_code(Some(code as f64));
@@ -2939,13 +2950,21 @@ impl Interp {
             }
             let warning = match &first {
                 Value::Object(o) if crate::builtins::is_error_instance(o) => first.clone(),
-                _ => {
+                Value::Str(_) => {
                     let msg = it.to_str(&first);
                     let e = it.make_error("Error", &msg)?;
                     if let Value::Object(o) = &e {
                         put(o, "name", Value::str("Warning"));
                     }
                     e
+                }
+                _ => {
+                    return Err(crate::process_members::invalid_type(
+                        it,
+                        "warning",
+                        "must be of type string or an instance of Error",
+                        &first,
+                    ));
                 }
             };
             if let Value::Object(o) = &warning {
