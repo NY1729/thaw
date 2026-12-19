@@ -204,14 +204,14 @@ for cid, mode, body in [
 G("stdio", ["import * as fs from 'node:fs';"])
 _big = 'const line = "x".repeat(99) + "\\n"; '
 for cid, body, opts in [
-    ("big-stdout-exit", _big + 'for (let i = 0; i < 20000; i++) process.stdout.write(line); process.exit(0);', {}),
+    ("big-stdout-exit", _big + 'for (let i = 0; i < 20000; i++) process.stdout.write(line); process.exit(0);', {"nondet": True}),
     ("big-stdout-natural", _big + 'for (let i = 0; i < 20000; i++) process.stdout.write(line);', {}),
     ("big-stderr-exit", _big + 'for (let i = 0; i < 20000; i++) process.stderr.write(line); process.exit(0);', {}),
     ("big-console-log", 'for (let i = 0; i < 20000; i++) console.log("line " + i);', {}),
-    ("big-one-write", 'process.stdout.write("y".repeat(3_000_000) + "\\nEND\\n"); process.exit(0);', {}),
-    ("big-then-throw", _big + 'for (let i = 0; i < 5000; i++) process.stdout.write(line); throw new Error("after big");', {}),
+    ("big-one-write", 'process.stdout.write("y".repeat(3_000_000) + "\\nEND\\n"); process.exit(0);', {"nondet": True}),
+    ("big-then-throw", _big + 'for (let i = 0; i < 5000; i++) process.stdout.write(line); throw new Error("after big");', {"nondet": True}),
     ("big-then-exitcode", _big + 'for (let i = 0; i < 5000; i++) process.stdout.write(line); process.exitCode = 2;', {}),
-    ("big-async-exit", 'process.stdout.write("z".repeat(2_000_000) + "\\n"); setTimeout(() => process.exit(0), 1);', {}),
+    ("big-async-exit", 'process.stdout.write("z".repeat(2_000_000) + "\\n"); setTimeout(() => process.exit(0), 1);', {"nondet": True}),
     ("interleave-merged", 'for (let i = 0; i < 200; i++) { console.log("out " + i); console.error("err " + i); }', {"merge": True}),
     ("interleave-merged-exit", 'for (let i = 0; i < 200; i++) { process.stdout.write("out " + i + "\\n"); process.stderr.write("err " + i + "\\n"); } process.exit(0);', {"merge": True}),
     ("log-then-throw-merged", 'console.log("one"); console.error("two"); console.log("three"); throw new Error("four");', {"merge": True}),

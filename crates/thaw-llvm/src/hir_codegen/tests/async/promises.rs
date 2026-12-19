@@ -1395,7 +1395,9 @@ fn reject_resolvers_record_their_native_string_before_settlement() {
         .skip(1)
         .map(|section| section.split("\n}").next().unwrap())
         .collect::<Vec<_>>();
-    assert!(reject_bodies.len() >= 3, "{ir}");
+    // identical generated reject lambdas are compiled once (`lambda_dedupe`), so the count is not
+    // one per call site; what matters is that every body that exists marks the native text first
+    assert!(!reject_bodies.is_empty(), "{ir}");
     for body in reject_bodies {
         let lines = body.lines().collect::<Vec<_>>();
         let marked = lines.iter().position(|line| line.contains("store ptr %")

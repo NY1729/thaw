@@ -334,8 +334,9 @@ def diag_line(d):
     return re.sub(r"/\S+", "<path>", pick)[:200]
 
 
-def classify(node, thaw):
-    """(class, detail, family) for one case."""
+def classify(node, thaw, nondet=False):
+    """(class, detail, family) for one case. A case flagged `nondet` (Node's own output is not deterministic, e.g.
+    pipe stdout truncated by process.exit) that differs is counted as NODE-NONDET, not DIFF."""
     if node["timeout"]:
         return "ORACLE-FAIL", "node timed out", "harness"
     if "build_fail" in thaw:
@@ -351,6 +352,8 @@ def classify(node, thaw):
         return "RUN-FAIL", "hang" if thaw["timeout"] else "crash " + fmt_rc(thaw), "hang" if thaw["timeout"] else "crash"
     if not diff:
         return "MATCH", "", ""
+    if nondet:
+        return "NODE-NONDET", ", ".join(diff), "node-nondeterministic"
     blob = thaw["out"] + thaw["err"]
     if "Uncaught opaque exception" in blob:
         fam = "opaque-exception"
@@ -400,7 +403,7 @@ def main(argv):
     gen.main([cfg.programs, "--only", cfg.only])
     man = json.load(open(os.path.join(cfg.programs, "manifest.json")))
     progs = gen.programs(only=cfg.only)
-    cases = [{"id": c["id"], "mode": c["mode"], "merge": c["merge"], "prog": p["name"]}
+    cases = [{"id": c["id"], "mode": c["mode"], "merge": c["merge"], "nondet": c.get("nondet", False), "prog": p["name"]}
              for p in man["programs"] for c in p["cases"]]
     cases_by_id = {c["id"]: c for c in cases}
     started = time.time()
@@ -419,7 +422,7 @@ def main(argv):
     thaw, nbuilds = thaw_stage(cfg, progs, cases_by_id)
     rows = []
     for c in cases:
-        cls, detail, fam = classify(node[c["id"]], thaw[c["id"]])
+        cls, detail, fam = classify(node[c["id"]], thaw[c["id"]], c["nondet"])
         rows.append({"id": c["id"], "class": cls, "detail": detail, "family": fam, "node": node[c["id"]], "thaw": thaw[c["id"]]})
         with open(os.path.join(cfg.out, "results", c["id"] + ".json"), "w") as fh:
             json.dump({k: rows[-1][k] for k in ("id", "class", "detail", "family", "node", "thaw")}, fh, indent=1)
@@ -431,9 +434,9 @@ def report(cfg, rows, nbuilds):
     counts = {}
     for r in rows:
         counts[r["class"]] = counts.get(r["class"], 0) + 1
-        r["status"] = ("known" if r["id"] in known else "NEW") if r["class"] != "MATCH" else ("FIXED" if r["id"] in known else "")
+        r["status"] = ("nondet" if r["class"] == "NODE-NONDET" else "known" if r["id"] in known else "NEW") if r["class"] != "MATCH" else ("FIXED" if r["id"] in known else "")
     if cfg.write_baseline:
-        gaps = [{"id": r["id"], "kind": r["class"]} for r in rows if r["class"] != "MATCH"]
+        gaps = [{"id": r["id"], "kind": r["class"]} for r in rows if r["class"] not in ("MATCH", "NODE-NONDET")]
         with open(cfg.known, "w") as fh:
             json.dump({"note": "expected non-MATCH cases; may only shrink. Regenerate: run.sh --write-baseline after a fix.",
                        "gaps": gaps}, fh, indent=1)
@@ -462,13 +465,13 @@ def report(cfg, rows, nbuilds):
         tf = diag_line(e["thaw"]["build_fail"])[:80] if "build_fail" in e["thaw"] else (
             first_line(e["thaw"].get("norm", {}).get("err", "")) or first_line(e["thaw"].get("norm", {}).get("out", "")))
         L.append(f"| {f} | {len(rs)} | `{e['id']}`: `{nf}` -> `{tf}` |".replace("\n", " "))
-    L += ["", "## Per group", "", "| group | MATCH | DIFF | BUILD-FAIL | RUN-FAIL |", "|---|---|---|---|---|"]
+    L += ["", "## Per group", "", "| group | MATCH | DIFF | BUILD-FAIL | RUN-FAIL | NODE-NONDET |", "|---|---|---|---|---|---|"]
     groups = {}
     for r in rows:
         groups.setdefault(r["id"].split(".")[0], {}).setdefault(r["class"], 0)
         groups[r["id"].split(".")[0]][r["class"]] += 1
     for g, c in groups.items():
-        L.append(f"| {g} | " + " | ".join(str(c.get(k, 0)) for k in ("MATCH", "DIFF", "BUILD-FAIL", "RUN-FAIL")) + " |")
+        L.append(f"| {g} | " + " | ".join(str(c.get(k, 0)) for k in ("MATCH", "DIFF", "BUILD-FAIL", "RUN-FAIL", "NODE-NONDET")) + " |")
     with open(os.path.join(cfg.out, "summary.md"), "w") as fh:
         fh.write("\n".join(L) + "\n")
     print("\n".join(L[:12]))

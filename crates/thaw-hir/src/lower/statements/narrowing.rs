@@ -1962,6 +1962,16 @@ impl<'a> FnLowerer<'a> {
                             }
                         }
                     }
+                    // An awaited loop body (`for await`) lowers to an immediately called async lambda.
+                    HirStmt::Expr(HirExpr::AwaitPromise(awaited, _)) => {
+                        if let HirExpr::Call(callee, _) = awaited.as_ref() {
+                            if let HirExpr::Lambda(_, _, _, body) = callee.as_ref() {
+                                if let HirExpr::Block(inner) = body.as_ref() {
+                                    collect(inner, yields, returns, yielded, returned, locals);
+                                }
+                            }
+                        }
+                    }
                     HirStmt::If(_, then_body, else_body) => {
                         collect(then_body, yields, returns, yielded, returned, locals);
                         collect(else_body, yields, returns, yielded, returned, locals);

@@ -56,7 +56,8 @@ def main(argv):
             assert c["id"] not in seen, f"duplicate case id {c['id']}"
             seen.add(c["id"])
         manifest["programs"].append({"name": p["name"], "group": p["group"], "cases": [
-            {"id": c["id"], "mode": c.get("mode", "run"), "merge": bool(c.get("merge"))} for c in p["cases"]]})
+            {"id": c["id"], "mode": c.get("mode", "run"), "merge": bool(c.get("merge")),
+             "nondet": bool(c.get("nondet"))} for c in p["cases"]]})
         manifest["cases"] += len(p["cases"])
     with open(os.path.join(a.out, "manifest.json"), "w") as fh:
         json.dump(manifest, fh, indent=1)

@@ -1150,6 +1150,9 @@ impl<'ctx> HirCompiler<'ctx> {
     /// `thaw_object_meta_used` (acquire): 0 while no accessor, descriptor flag, integrity state or deleted field
     /// exists on any thread, so the per-field runtime lookups can be skipped.
     pub(super) fn object_meta_used(&mut self) -> Result<inkwell::values::IntValue<'ctx>, String> {
+        if self.assume_meta_unused {
+            return Ok(self.context.bool_type().const_zero());
+        }
         let i8_type = self.context.i8_type();
         let global = self.module.get_global("__thaw_object_meta_slot").unwrap_or_else(|| {
             // starts at 1 ("check"): a program entry that never registers the slot stays correct
@@ -1174,6 +1177,10 @@ impl<'ctx> HirCompiler<'ctx> {
         setter: bool,
     ) -> Result<PointerValue<'ctx>, String> {
         let pointer_type = self.context.ptr_type(AddressSpace::default());
+        if self.assume_meta_unused {
+            // no accessor exists while object metadata is unused: the lookup is statically absent
+            return Ok(pointer_type.const_null());
+        }
         let used = self.object_meta_used()?;
         let function = self.current_function();
         let lookup = self.context.append_basic_block(function, "object_accessor_lookup");

@@ -1146,7 +1146,7 @@ fn lower_function_statements(
 ) -> Result<(), String> {
     if is_generator {
         let HirType::Function(params, declared_generated) = declared_ret else {
-            unreachable!("generator signatures lower to lazy functions");
+            return Err("a generator whose parameter types cannot be inferred needs type annotations".into());
         };
         let (generated, async_generator) = match declared_generated.as_ref() {
             HirType::Array(_) => (declared_generated.as_ref().clone(), false),
@@ -1214,7 +1214,7 @@ fn lower_function_statements(
             HirType::Array(Box::new(HirType::Bool)),
             HirExpr::ArrayLit(Vec::new()),
         ));
-        let lowered_generator_body = lowerer.lower_stmts(statements)?;
+        let lowered_generator_body = inline_generator_loops(lowerer.lower_stmts(statements)?, &values);
         if hir_type_contains_dynamic(declared_ret) {
             let (yielded, returned) =
                 lowerer.infer_generator_types(&lowered_generator_body, &values, &returns)?;
