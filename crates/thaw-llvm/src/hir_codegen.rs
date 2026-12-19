@@ -562,6 +562,8 @@ pub struct HirCompiler<'ctx> {
     /// `try`) resolves this completion instead of returning from the segment.
     async_return_frames: HashMap<PointerValue<'ctx>, (PointerValue<'ctx>, HirType)>,
     next_lambda: usize,
+    /// Canonical lambda text -> (entry, this adapter, symbol) of the function already compiled for it.
+    lambda_dedupe: HashMap<String, (FunctionValue<'ctx>, FunctionValue<'ctx>, String)>,
     /// Definition sites of the source functions (`HirProgram::fn_locs`), by HIR name.
     fn_locs: HashMap<String, SourceLoc>,
     /// Native class instance layouts (`HirProgram::class_layouts`).
@@ -971,6 +973,7 @@ impl<'ctx> HirCompiler<'ctx> {
             active_async_completion: None,
             async_return_frames: HashMap::new(),
             next_lambda: 0,
+            lambda_dedupe: HashMap::new(),
             fn_locs: HashMap::new(),
             class_layouts: Vec::new(),
             stack_locs: HashMap::new(),
@@ -2774,6 +2777,7 @@ include!("hir_codegen/json_discard.rs");
 include!("hir_codegen/values/expressions.rs");
 include!("hir_codegen/values/unions.rs");
 include!("hir_codegen/values/closures.rs");
+include!("hir_codegen/values/lambda_dedupe.rs");
 include!("hir_codegen/timers.rs");
 
 include!("hir_codegen/collections.rs");

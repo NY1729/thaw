@@ -4656,7 +4656,8 @@ fn class_projection_callbacks_of_one_signature_share_their_adapter() {
     let adapters = ir.matches("\ndefine internal ptr @__thaw_napi_value_callback_").count();
     let guards = ir.matches("\ndefine internal ptr @__thaw_callback_pending_guard_").count();
     let lambdas = ir.matches("\ndefine internal i64 @__thaw_lambda_").count();
-    assert!(lambdas > 150, "the projections must still register their callbacks ({lambdas})");
-    // before the sharing there was one adapter and one guard per registered callback (about one per lambda)
-    assert!(adapters * 2 <= lambdas && guards * 2 <= lambdas, "adapters {adapters}, guards {guards}, lambdas {lambdas}");
+    // identical generated lambdas are compiled once (`lambda_dedupe`), so the count is far below one per callback
+    assert!(lambdas > 20, "the projections must still register their callbacks ({lambdas})");
+    // before the sharing there was one adapter and one guard per registered callback: at least 166 here
+    assert!(adapters <= 90 && guards <= 90, "adapters {adapters}, guards {guards}, lambdas {lambdas}");
 }
