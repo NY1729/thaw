@@ -920,13 +920,13 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
           session._frame(0, 1, incoming.id, Buffer.from('x'));
           var updates = frames.filter(function(value) { return value[3] === 8; }).map(function(value) { return value[8]; });
           var normal = session.request({ ':path': '/normal' });
-          normal.readableEnded = normal.writableEnded = true; normal._maybeClose();
+          normal._readableState.endEmitted = normal.writableEnded = true; normal._maybeClose();
           var paused = session.request({ ':path': '/paused' }, { endStream: true }), pausedEvents = [];
           paused.pause(); paused.on('data', function(value) { pausedEvents.push('data:' + value.toString()); });
           paused.on('end', function() { pausedEvents.push('end'); });
           paused.on('close', function() { pausedEvents.push('close'); });
           session._frame(0, 1, paused.id, Buffer.from('body'));
-          var beforeResume = [session._streams.has(paused.id), paused.closed, !!paused.readableEnded, paused._chunks.length, pausedEvents.length];
+          var beforeResume = [session._streams.has(paused.id), paused.closed, !!paused.readableEnded, paused._readableState.buffer.length, pausedEvents.length];
           paused.resume();
           var closeOnData = 0, callbackResults = [], finishes = 0;
           session._send = function(value) { frames.push(Buffer.from(value)); if (value[3] === 0 && value[8] === closeOnData) { var active = session._streams.get(closeOnData); if (active) active.close(); } return true; };
@@ -940,7 +940,7 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
           empty.on('finish', function() { finishes++; });
           closeOnData = empty.id;
           empty.end(function(error) { callbackResults.push(error ? 'empty-failed' : 'empty-success'); });
-          return Promise.resolve().then(function() { return [events, localData, session._streams.has(local.id), session._streams.has(peer.id), session._streams.has(normal.id), ended, updates, beforeResume, pausedEvents, session._streams.has(paused.id), callbackResults, finishes, beforePositiveWindow === afterPositiveWindow, !!positive.writableEnded, !!empty.writableEnded]; });
+          return new Promise(function(resolve) { setImmediate(resolve); }).then(function() { return [events, localData, session._streams.has(local.id), session._streams.has(peer.id), session._streams.has(normal.id), ended, updates, beforeResume, pausedEvents, session._streams.has(paused.id), callbackResults, finishes, beforePositiveWindow === afterPositiveWindow, !!positive.writableEnded, !!empty.writableEnded]; });
         };"#,
     )
     .unwrap();
@@ -948,7 +948,57 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
     let (bundle, _, _, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[["local-close","peer-aborted","peer-close","local-failed","peer-failed"],0,false,false,false,0,[0],[true,false,false,1,0],["data:body","end","close"],false,["positive-failed","empty-failed"],0,true,false,false]"#);
+    assert_eq!(result, r#"[["local-close","peer-aborted","peer-close","local-failed","peer-failed"],0,false,false,false,0,[0,5],[true,false,false,1,0],["data:body","end","close"],false,["positive-failed","empty-failed"],0,true,false,false]"#);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
+// Stream state fields (destroyed, closed, readable, readableEnded, readableLength, writableEnded, writableFinished,
+// errored) at each lifecycle event of a client and a server stream over loopback h2c. The expected JSON is the output
+// of the same program under Node 22 (each side's events are listed separately: their interleaving is not fixed).
+#[test]
+#[ignore = "Http2Stream still uses the legacy stream classes: finish/end/close ordering and writable fields differ (migration stages 1-3)"]
+fn http2_stream_state_fields_follow_node_across_the_lifecycle() {
+    let dir = temp_registry("builtin_http2_state_fields");
+    fs::write(
+        dir.join("index.js"),
+        r##"var http2 = require('node:http2');
+function snap(s) { return [!!s.destroyed, !!s.closed, !!s.readable, !!s.readableEnded, s.readableLength, !!s.writableEnded, !!s.writableFinished, s.errored ? 'err' : null]; }
+function scenario(name, serverFn, clientFn) {
+  return new Promise(function(resolve, reject) {
+    var log = [], server = http2.createServer();
+    function rec(who, ev, s) { log.push([who, ev, snap(s)]); }
+    function watch(who, s) { ['end', 'finish', 'close', 'error'].forEach(function(ev) { s.on(ev, function() { rec(who, ev, s); }); }); }
+    server.on('stream', function(stream) { watch('S', stream); rec('S', 'created', stream); serverFn(stream, rec); });
+    server.listen(0, '127.0.0.1', function() {
+      var session = http2.connect('http://127.0.0.1:' + server.address().port);
+      session.on('error', function() {});
+      var c = session.request({ ':path': '/' }, { endStream: false }); watch('C', c); rec('C', 'created', c);
+      clientFn(c, rec);
+      c.on('close', function() { setTimeout(function() { session.close(); server.close(function() { resolve([name, log.filter(function(e){return e[0]=="C"}), log.filter(function(e){return e[0]=="S"})]); }); }, 20); });
+    });
+  });
+}
+module.exports = async function() {
+  var out = [];
+  out.push(await scenario('normal', function(s, rec) { s.respond({ ':status': 200 }); s.write('ab'); s.end('cd'); rec('S', 'ended-call', s); },
+    function(c, rec) { c.on('response', function() { rec('C', 'response', c); }); c.on('data', function() { rec('C', 'data', c); }); c.end(); rec('C', 'ended-call', c); }));
+  out.push(await scenario('client-close', function(s, rec) { s.on('aborted', function() { rec('S', 'aborted', s); }); s.on('data', function() {}); },
+    function(c, rec) { c.write('x'); setTimeout(function() { c.close(); rec('C', 'close-call', c); }, 10); }));
+  out.push(await scenario('server-destroy', function(s, rec) { s.respond({ ':status': 200 }); s.destroy(); rec('S', 'destroy-call', s); },
+    function(c, rec) { c.on('data', function() {}); c.end(); }));
+  return JSON.stringify(out);
+};
+"##,
+    )
+    .unwrap();
+    let empty_node_modules = temp_registry("builtin_http2_state_fields_modules");
+    let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(
+        result,
+        r##"[["normal",[["C","created",[false,false,true,false,0,false,false,null]],["C","ended-call",[false,false,true,false,0,true,false,null]],["C","finish",[false,false,true,false,0,true,true,null]],["C","response",[false,false,true,false,0,true,true,null]],["C","data",[false,false,true,false,0,true,true,null]],["C","data",[false,false,true,false,0,true,true,null]],["C","end",[false,false,false,true,0,true,true,null]],["C","close",[true,true,false,true,0,true,true,null]]],[["S","created",[false,false,true,false,0,false,false,null]],["S","ended-call",[false,false,true,false,0,true,false,null]],["S","end",[false,false,false,true,0,true,false,null]],["S","close",[true,true,false,true,0,true,false,null]]]],["client-close",[["C","created",[false,false,true,false,0,false,false,null]],["C","close-call",[false,true,true,false,0,true,false,null]],["C","finish",[false,true,true,false,0,true,true,null]],["C","end",[false,true,false,true,0,true,true,null]],["C","close",[true,true,false,true,0,true,true,null]]],[["S","created",[false,false,true,false,0,false,false,null]],["S","end",[false,false,false,true,0,false,false,null]],["S","aborted",[false,true,false,true,0,false,false,null]],["S","finish",[true,true,false,true,0,true,true,null]],["S","close",[true,true,false,true,0,true,true,null]]]],["server-destroy",[["C","created",[false,false,true,false,0,false,false,null]],["C","finish",[false,false,true,false,0,true,true,null]],["C","end",[false,true,false,true,0,true,true,null]],["C","close",[true,true,false,true,0,true,true,null]]],[["S","created",[false,false,true,false,0,false,false,null]],["S","destroy-call",[true,true,false,false,0,true,false,null]],["S","close",[true,true,false,false,0,true,false,null]]]]]"##
+    );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -1016,7 +1066,7 @@ module.exports = function () {
   var raised = [first._receiveWindow, second._receiveWindow];
   session._frame(0, 0, first.id, Buffer.from('ab'));
   var updates = frames.filter(function(value) { return value[3] === 8; }).length;
-  return [original, reduced, newWindow, rejected, raised[0], raised[1], received, first._receiveWindow, updates];
+  return new Promise(function(resolve) { setImmediate(function() { resolve([original, reduced, newWindow, rejected, raised[0], raised[1], received, first._receiveWindow, updates]); }); });
 };"#,
     )
     .unwrap();
@@ -2365,7 +2415,7 @@ module.exports = function() {
     var session = new http2.Http2Session(empty ? 999991 : 999992, false, 'tcp'), stream = new http2.Http2Stream(session, 1), marker = new Error('finish marker'), events = [], caught = false;
     session._send = function() { return true; };
     session._streams.set(1, stream);
-    stream.readableEnded = true;
+    stream._readableState.endEmitted = true;
     stream.on('finish', function() { events.push('finish'); throw marker; });
     stream.on('close', function() { events.push('close'); if (empty) throw new Error('close marker'); });
     try { if (empty) stream.end(function(error) { events.push(error ? 'callback:failure' : 'callback:ok'); });
@@ -2380,7 +2430,7 @@ module.exports = function() {
     session._send = function() {
       if (!server && !stream) {
         stream = session._streams.get(1);
-        stream.readableEnded = true;
+        stream._readableState.endEmitted = true;
         stream.on('finish', function() { events.push('finish'); throw marker; });
         stream.on('close', function() { events.push('close'); });
       }
@@ -2389,7 +2439,7 @@ module.exports = function() {
     if (server) {
       stream = new http2.ServerHttp2Stream(session, 2);
       session._streams.set(2, stream);
-      stream.readableEnded = true;
+      stream._readableState.endEmitted = true;
       stream.on('finish', function() { events.push('finish'); throw marker; });
       stream.on('close', function() { events.push('close'); throw new Error('close marker'); });
     }
@@ -2621,7 +2671,7 @@ module.exports = function() {
   safeDestroy(throwing);
   var finalStream = new http2.ServerHttp2Stream(throwing, 1);
   throwing._streams.set(1, finalStream);
-  finalStream.readableEnded = true;
+  finalStream._readableState.endEmitted = true;
   finalStream.on('finish', function() { throw marker; });
   throwing.close(function(error) { if (!error) throwingClosed++; });
   var caughtFinish = false;

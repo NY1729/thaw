@@ -8896,6 +8896,17 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
                 let offset = unsafe { thaw_bytes_byte_offset(bytes.record) };
                 return track_typed_decode_child(leak(number_value(offset)));
             }
+            // `view.buffer`: the ArrayBuffer over the same store (so `new DataView(buf.buffer, ...)` aliases it).
+            b"buffer" if matches!(bytes.kind(), 0 | 2 | 3) => {
+                let record = unsafe { thaw_bytes_buffer(bytes.record) };
+                if !record.is_null() {
+                    return track_typed_decode_child(leak(Value::Bytes(Rc::new(BytesRef {
+                        record,
+                        _root: thaw_arena::ArenaRoot::new(record as usize),
+                        typed: 0,
+                    }))));
+                }
+            }
             // The legacy wrapper fields.
             // `.data` is the same view, so a decode into a byte buffer aliases it.
             b"data" => return track_typed_decode_child(leak(value.clone())),
