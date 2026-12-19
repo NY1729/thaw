@@ -3596,6 +3596,142 @@ pub fn enum_keys_as_literals(module: &Module) -> Module {
     result
 }
 
+/// `typeof Name` for a top-level `const Name = { A: 'a', B: 1 }` (optionally `as const`): spell the type as the
+/// object type of its literal fields, and `(typeof Name)[keyof typeof Name]` as the union of the field value
+/// types, the usual enum-like idiom. `as const` keeps literal types; a plain object widens them.
+pub fn const_object_typeof_types(module: &Module) -> Module {
+    use swc_ecma_ast::*;
+    type Fields = Vec<(String, TsType)>;
+    let span = swc_common::DUMMY_SP;
+    let mut objects: HashMap<String, Fields> = HashMap::new();
+    let mut declared: HashMap<String, usize> = HashMap::new();
+    for item in &module.body {
+        let declaration = match item {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Var(declaration))) => declaration,
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl { decl: Decl::Var(declaration), .. })) => declaration,
+            _ => continue,
+        };
+        for declarator in &declaration.decls {
+            let Pat::Ident(binding) = &declarator.name else { continue };
+            let name = binding.id.sym.to_string();
+            *declared.entry(name.clone()).or_default() += 1;
+            let (Some(init), VarDeclKind::Const) = (declarator.init.as_deref(), declaration.kind) else { continue };
+            let (init, literal) = match init {
+                Expr::TsConstAssertion(assertion) => (assertion.expr.as_ref(), true),
+                other => (other, false),
+            };
+            let Expr::Object(object) = init else { continue };
+            let mut fields = Fields::new();
+            let all_literal = object.props.iter().all(|prop| {
+                let PropOrSpread::Prop(prop) = prop else { return false };
+                let Prop::KeyValue(pair) = prop.as_ref() else { return false };
+                let key = match &pair.key {
+                    PropName::Ident(key) => key.sym.to_string(),
+                    PropName::Str(key) => key.value.to_string_lossy().into_owned(),
+                    _ => return false,
+                };
+                let keyword = |kind| TsType::TsKeywordType(TsKeywordType { span, kind });
+                let ty = match (pair.value.as_ref(), literal) {
+                    (Expr::Lit(Lit::Str(text)), true) => {
+                        TsType::TsLitType(TsLitType { span, lit: TsLit::Str(text.clone()) })
+                    }
+                    (Expr::Lit(Lit::Num(number)), true) => {
+                        TsType::TsLitType(TsLitType { span, lit: TsLit::Number(number.clone()) })
+                    }
+                    (Expr::Lit(Lit::Bool(flag)), true) => {
+                        TsType::TsLitType(TsLitType { span, lit: TsLit::Bool(*flag) })
+                    }
+                    (Expr::Lit(Lit::Str(_)), false) => keyword(TsKeywordTypeKind::TsStringKeyword),
+                    (Expr::Lit(Lit::Num(_)), false) => keyword(TsKeywordTypeKind::TsNumberKeyword),
+                    (Expr::Lit(Lit::Bool(_)), false) => keyword(TsKeywordTypeKind::TsBooleanKeyword),
+                    _ => return false,
+                };
+                fields.push((key, ty));
+                true
+            });
+            if all_literal && !fields.is_empty() {
+                objects.insert(name, fields);
+            }
+        }
+    }
+    objects.retain(|name, _| declared.get(name) == Some(&1));
+    if objects.is_empty() {
+        return module.clone();
+    }
+    fn strip(ty: &TsType) -> &TsType {
+        match ty {
+            TsType::TsParenthesizedType(inner) => strip(&inner.type_ann),
+            other => other,
+        }
+    }
+    fn query_target(ty: &TsType) -> Option<String> {
+        let TsType::TsTypeQuery(query) = strip(ty) else { return None };
+        let TsTypeQueryExpr::TsEntityName(TsEntityName::Ident(name)) = &query.expr_name else { return None };
+        query.type_args.is_none().then(|| name.sym.to_string())
+    }
+    struct Rewrite<'a> {
+        objects: &'a HashMap<String, Fields>,
+    }
+    impl VisitMut for Rewrite<'_> {
+        fn visit_mut_ts_type(&mut self, ty: &mut TsType) {
+            if let TsType::TsIndexedAccessType(indexed) = ty {
+                let keys = match strip(&indexed.index_type) {
+                    TsType::TsTypeOperator(operator) if operator.op == TsTypeOperatorOp::KeyOf => query_target(&operator.type_ann),
+                    _ => None,
+                };
+                if let (Some(object), Some(keys)) = (query_target(&indexed.obj_type), keys) {
+                    if let (true, Some(fields)) = (object == keys, self.objects.get(&object)) {
+                        let mut types: Vec<Box<TsType>> = Vec::new();
+                        for (_, field) in fields {
+                            let field = Box::new(field.clone());
+                            if !types.iter().any(|seen| swc_common::EqIgnoreSpan::eq_ignore_span(seen, &field)) {
+                                types.push(field);
+                            }
+                        }
+                        *ty = if types.len() == 1 {
+                            *types.remove(0)
+                        } else {
+                            TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(TsUnionType {
+                                span: indexed.span,
+                                types,
+                            }))
+                        };
+                        return;
+                    }
+                }
+            }
+            if let Some(fields) = query_target(ty).and_then(|name| self.objects.get(&name)) {
+                let members = fields
+                    .iter()
+                    .map(|(key, field)| {
+                        TsTypeElement::TsPropertySignature(TsPropertySignature {
+                            span: swc_common::DUMMY_SP,
+                            readonly: true,
+                            key: Box::new(Expr::Lit(Lit::Str(Str {
+                                span: swc_common::DUMMY_SP,
+                                value: key.as_str().into(),
+                                raw: None,
+                            }))),
+                            computed: false,
+                            optional: false,
+                            type_ann: Some(Box::new(TsTypeAnn {
+                                span: swc_common::DUMMY_SP,
+                                type_ann: Box::new(field.clone()),
+                            })),
+                        })
+                    })
+                    .collect();
+                *ty = TsType::TsTypeLit(TsTypeLit { span: swc_common::DUMMY_SP, members });
+                return;
+            }
+            ty.visit_mut_children_with(self);
+        }
+    }
+    let mut result = module.clone();
+    result.visit_mut_with(&mut Rewrite { objects: &objects });
+    result
+}
+
 /// JS programs: a top-level `const f = (a, b) => ...` with an untyped parameter becomes
 /// `function f(a, b) { ... }`, so its parameters are inferred from call sites like any function
 /// declaration (a closure parameter is otherwise `any`, which copies records passed to it).
