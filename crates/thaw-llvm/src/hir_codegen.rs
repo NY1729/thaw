@@ -1125,7 +1125,8 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.assume_meta_unused = false;
                 self.split_initializer = None;
                 hot?;
-                if let Some(function) = self.module.get_function(&Self::llvm_symbol_for(&func.name)) {
+                if let Some(function) = self.module.get_function(&Self::llvm_symbol_for(&func.name))
+                {
                     self.inline_hot_initializer(function);
                 }
                 continue;
@@ -2559,11 +2560,16 @@ impl<'ctx> HirCompiler<'ctx> {
             "thaw_object_accessor",
             "thaw_object_property_flags",
         ];
-        let reachable = self.assume_meta_unused.then(|| Self::blocks_reachable_past_constant_branches(function));
+        let reachable = self
+            .assume_meta_unused
+            .then(|| Self::blocks_reachable_past_constant_branches(function));
         for block in function.get_basic_blocks() {
             // The hot half of a split initializer folded its metadata checks to constants: blocks only those
             // branches could reach (the frozen and accessor paths) are dead and must not count as calls.
-            if reachable.as_ref().is_some_and(|reachable| !reachable.contains(&block)) {
+            if reachable
+                .as_ref()
+                .is_some_and(|reachable| !reachable.contains(&block))
+            {
                 continue;
             }
             // The guard's own cold path calls the shared error setter; it dies with the guard.
