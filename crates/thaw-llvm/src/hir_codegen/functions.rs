@@ -380,7 +380,7 @@ impl<'ctx> HirCompiler<'ctx> {
         if rest.ends_with("_constructor") {
             return Some("\u{1}".to_string());
         }
-        if let Some(class) = rest.strip_suffix("_initialize") {
+        if let Some(class) = rest.strip_suffix("_initialize").or_else(|| rest.strip_suffix(COLD_INITIALIZER_SUFFIX)) {
             return Some(format!("new {}", plain(class)));
         }
         for (marker, prefix) in [("_getter_", "get"), ("_setter_", "set")] {
@@ -589,5 +589,124 @@ impl<'ctx> HirCompiler<'ctx> {
             .add_function(&sig.symbol, fn_type, Some(Linkage::External));
         function.set_call_conventions(Self::ffi_calling_convention(sig.calling_convention));
         Ok(function)
+    }
+}
+
+/// Suffix of the cold half of a split class initializer; `class_member_frame_name` gives both halves the same
+/// `new <Class>` frame.
+const COLD_INITIALIZER_SUFFIX: &str = "_initialize_cold";
+
+impl<'ctx> HirCompiler<'ctx> {
+    /// The cold half of a class initializer that is only plain stores of numeric parameters or literals into `this`
+    /// (nothing in its hot path can throw, call out, or capture): the full body, unchanged, under another symbol.
+    /// The initializer itself then becomes a metadata check plus those stores, small enough to inline into the
+    /// constructor wrapper. Initializers with a base call, closures, strings or anything else stay whole.
+    fn cold_initializer(func: &HirFunction) -> Option<HirFunction> {
+        let class = func.name.strip_suffix("_initialize")?;
+        let numeric = |ty: &HirType| matches!(ty, HirType::F64 | HirType::Bool);
+        let (last, stores) = func.body.split_last()?;
+        let returns_this = matches!(last, HirStmt::Return(Some(HirExpr::Var(name))) if name == "__thaw_this");
+        let simple = |statement: &HirStmt| match statement {
+            HirStmt::Expr(HirExpr::PropAssign(object, _, _, value)) => {
+                matches!(object.as_ref(), HirExpr::Var(name) if name == "__thaw_this")
+                    && match value.as_ref() {
+                        HirExpr::Var(name) => func.params.iter().any(|param| &param.name == name && numeric(&param.ty)),
+                        HirExpr::Lit(HirLit::F64(_)) | HirExpr::Lit(HirLit::Bool(_)) => true,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        };
+        if func.is_async || !returns_this || stores.is_empty() || !stores.iter().all(simple) || class.is_empty() {
+            return None;
+        }
+        let mut cold = func.clone();
+        cold.name = format!("{class}{COLD_INITIALIZER_SUFFIX}");
+        Some(cold)
+    }
+
+    /// Entry of the hot half: when object metadata is in use anywhere, run the cold half (the original body) and
+    /// return its result; otherwise fall through to the stores, which then skip every metadata lookup.
+    fn emit_split_initializer_entry(&mut self, function: FunctionValue<'ctx>, cold: &str) -> Result<(), String> {
+        let cold_function = self
+            .module
+            .get_function(&Self::llvm_symbol_for(cold))
+            .ok_or("cold initializer was declared in the prior pass")?;
+        self.assume_meta_unused = false;
+        let used = self.object_meta_used();
+        self.assume_meta_unused = true;
+        let used = used?;
+        let slow = self.context.append_basic_block(function, "initializer_cold");
+        let fast = self.context.append_basic_block(function, "initializer_hot");
+        self.builder.build_conditional_branch(used, slow, fast).map_err(|e| e.to_string())?;
+        self.builder.position_at_end(slow);
+        let arguments: Vec<_> = function.get_param_iter().map(Into::into).collect();
+        let result = self
+            .builder
+            .build_call(cold_function, &arguments, "initializer_cold_result")
+            .map_err(|e| e.to_string())?;
+        match result.try_as_basic_value().basic() {
+            Some(value) => self.builder.build_return(Some(&value)),
+            None => self.builder.build_return(None),
+        }
+        .map_err(|e| e.to_string())?;
+        self.builder.position_at_end(fast);
+        Ok(())
+    }
+}
+
+impl<'ctx> HirCompiler<'ctx> {
+    /// After the hot half is compiled: it is now a metadata check, a call to the cold half and plain stores, which
+    /// `relax_leaf_function` has released from `noinline` and the stack guard; inline it into its callers (the
+    /// constructor wrapper). Kept out-of-line if anything kept it `noinline`.
+    fn inline_hot_initializer(&self, function: FunctionValue<'ctx>) {
+        let noinline = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
+        if function.get_enum_attribute(inkwell::attributes::AttributeLoc::Function, noinline).is_none() {
+            function.add_attribute(
+                inkwell::attributes::AttributeLoc::Function,
+                self.context
+                    .create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline"), 0),
+            );
+        }
+    }
+}
+
+impl<'ctx> HirCompiler<'ctx> {
+    /// The blocks of `function` reachable from its entry, following only the taken edge of a conditional branch
+    /// whose condition is a constant.
+    fn blocks_reachable_past_constant_branches(function: FunctionValue<'ctx>) -> HashSet<inkwell::basic_block::BasicBlock<'ctx>> {
+        let mut seen = HashSet::new();
+        let mut pending: Vec<_> = function.get_first_basic_block().into_iter().collect();
+        while let Some(block) = pending.pop() {
+            if !seen.insert(block) {
+                continue;
+            }
+            let Some(terminator) = block.get_terminator() else { continue };
+            let operand_block = |index: u32| terminator.get_operand(index).and_then(|operand| match operand {
+                inkwell::values::Operand::Block(block) => Some(block),
+                inkwell::values::Operand::Value(_) => None,
+            });
+            if terminator.get_opcode() == inkwell::values::InstructionOpcode::Br && terminator.get_num_operands() == 3 {
+                // operands of a conditional `br`: condition, false target, true target
+                let constant = terminator
+                    .get_operand(0)
+                    .and_then(|operand| match operand {
+                        inkwell::values::Operand::Value(value) => Some(value),
+                        inkwell::values::Operand::Block(_) => None,
+                    })
+                    .and_then(|value| match value {
+                        BasicValueEnum::IntValue(int) => int.get_zero_extended_constant(),
+                        _ => None,
+                    });
+                match constant {
+                    Some(0) => pending.extend(operand_block(1)),
+                    Some(_) => pending.extend(operand_block(2)),
+                    None => pending.extend(operand_block(1).into_iter().chain(operand_block(2))),
+                }
+            } else {
+                pending.extend((0..terminator.get_num_operands()).filter_map(operand_block));
+            }
+        }
+        seen
     }
 }
