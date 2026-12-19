@@ -258,6 +258,7 @@ impl_data_provider!(ThawIcuDataProvider);
 include!("m12_data.rs");
 include!("datetime_skeletons_data.rs.data");
 include!("datetime_intervals_data.rs.data");
+include!("datetime_append_data.rs.data");
 include!("locale_data.rs.data");
 include!("display_names_data.rs.data");
 
