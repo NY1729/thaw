@@ -1151,7 +1151,7 @@ fn lower_function_statements(
 ) -> Result<(), String> {
     if is_generator {
         let HirType::Function(params, declared_generated) = declared_ret else {
-            unreachable!("generator signatures lower to lazy functions");
+            return Err("a generator whose parameter types cannot be inferred needs type annotations".into());
         };
         let (generated, async_generator) = match declared_generated.as_ref() {
             HirType::Array(_) => (declared_generated.as_ref().clone(), false),
