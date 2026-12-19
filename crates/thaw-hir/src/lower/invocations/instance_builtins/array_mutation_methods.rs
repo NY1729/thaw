@@ -759,20 +759,22 @@ impl<'a> FnLowerer<'a> {
                         let mut present = elements.iter().filter(|element| **element != HirType::Undefined);
                         let first = present.next();
                         if present.any(|element| Some(element) != first) {
+                            // Convert the already-lowered native tuple the way `const j: any = tuple` does and
+                            // iterate that binding: re-lowering a bare `as any` cast leaves native elements
+                            // (a Date record, a Map) unconverted and the dynamic loop reads them as Json.
+                            let json_receiver = self.coerce_to_declared(&HirType::Json, receiver)?;
+                            let name = format!("__thaw_tuple_for_each_{}", self.next_binding);
+                            self.next_binding += 1;
+                            self.scope.insert(name.clone(), HirType::Json);
                             let mut widened = call.clone();
                             let mut widened_member = member.clone();
-                            widened_member.obj = Box::new(Expr::TsAs(swc_ecma_ast::TsAsExpr {
-                                span: member.span,
-                                expr: member.obj.clone(),
-                                type_ann: Box::new(swc_ecma_ast::TsType::TsKeywordType(
-                                    swc_ecma_ast::TsKeywordType {
-                                        span: member.span,
-                                        kind: swc_ecma_ast::TsKeywordTypeKind::TsAnyKeyword,
-                                    },
-                                )),
-                            }));
+                            widened_member.obj = Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                                name.as_str().into(),
+                                member.span,
+                            )));
                             widened.callee = Callee::Expr(Box::new(Expr::Member(widened_member)));
-                            return self.lower_expr(&Expr::Call(widened));
+                            let result = self.lower_expr(&Expr::Call(widened))?;
+                            return self.wrap_call_argument_bindings(result, &[(name, HirType::Json, json_receiver)]);
                         }
                     }
                     // A union whose members are all arrays (`number[] |
