@@ -2213,6 +2213,16 @@ impl VisitMut for RenameReferences<'_> {
         }
     }
 
+    /// `typeof Name` names a value binding, which this module renamed like any other reference.
+    fn visit_mut_ts_type_query(&mut self, query: &mut thaw_parser::ast::TsTypeQuery) {
+        query.visit_mut_children_with(self);
+        if let thaw_parser::ast::TsTypeQueryExpr::TsEntityName(TsEntityName::Ident(ident)) =
+            &mut query.expr_name
+        {
+            self.rename_ident(ident);
+        }
+    }
+
     fn visit_mut_ts_interface_decl(&mut self, interface: &mut TsInterfaceDecl) {
         interface.visit_mut_children_with(self);
         self.rename_ident(&mut interface.id);

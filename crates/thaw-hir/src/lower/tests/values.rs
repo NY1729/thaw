@@ -4478,3 +4478,16 @@ fn from_entries_accepts_a_json_entry_source_and_a_bool_union_member_reads_undefi
          }",
     );
 }
+
+#[test]
+fn typeof_const_object_annotations_lower() {
+    let program = lower(
+        "const Category = { Tool: 'tool', Food: 'food' } as const;\n\
+         type Category = (typeof Category)[keyof typeof Category];\n\
+         const Limits = { max: 10, min: 1 };\n\
+         function label(category: Category): string { return category === Category.Tool ? 'tools' : 'food'; }\n\
+         function span(limits: typeof Limits): number { return limits.max - limits.min; }\n\
+         function main(): void { console.log(label(Category.Food), span(Limits)); }",
+    );
+    assert!(program.functions.iter().any(|function| function.name == "span"));
+}
