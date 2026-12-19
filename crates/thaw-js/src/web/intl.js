@@ -51,6 +51,31 @@
     return typeof __thaw_intl_list_locale === 'function' ? __thaw_intl_list_locale(tag) : '';
   }
 
+  // `Intl.Collator`'s own locale set: the resolved data locale of `tag`, or '' when there is none.
+  function intlCollatorLocale(tag) {
+    return typeof __thaw_intl_collator_locale === 'function' ? __thaw_intl_collator_locale(tag) : '';
+  }
+
+  // The `-u-` keywords of a canonical tag (`{ co: 'phonebk', kn: '' }`); the first of a repeated key wins.
+  function intlUnicodeKeywords(tag) {
+    const kw = {};
+    const tokens = tag.split('-');
+    let i = tokens.indexOf('u');
+    if (i < 0) return kw;
+    let key = null;
+    for (i++; i < tokens.length && tokens[i].length > 1; i++) {
+      if (tokens[i].length === 2) { key = tokens[i]; if (!(key in kw)) kw[key] = ''; else key = null; }
+      else if (key !== null) kw[key] = kw[key] ? `${kw[key]}-${tokens[i]}` : tokens[i];
+    }
+    return kw;
+  }
+
+  // The collation type `Intl.Collator` reports as "default" for `base` (`zh`: pinyin, `zh-Hant`/`zh-TW`: stroke).
+  function intlDefaultCollation(base) {
+    if (!/^zh(-|$)/.test(base)) return '';
+    return /-Hant(-|$)|^zh-(TW|HK|MO)(-|$)/.test(base) ? 'stroke' : 'pinyin';
+  }
+
   function intlRequestedLocale(locales, fallback = 'en-US', resolver = undefined) {
     if (locales === undefined) return fallback;
     if (locales === null) throw new TypeError('Invalid locales list');
@@ -2567,12 +2592,46 @@
   class CollatorImpl {
     constructor(locale, options) {
       const opts = options || {};
-      this.locale = intlRequestedLocale(locale).replace(/-u-co-search$/, '');
-      this._sensitivity = intlEnumOption(opts.sensitivity, ['base', 'accent', 'case', 'variant'], 'variant', 'sensitivity', 'Intl.Collator');
+      let requested = {};
+      const base = intlRequestedLocale(locale, 'en-US', tag => {
+        const resolved = intlCollatorLocale(tag);
+        if (resolved) requested = intlUnicodeKeywords(tag);
+        return resolved;
+      });
       this._usage = intlEnumOption(opts.usage, ['sort', 'search'], 'sort', 'usage', 'Intl.Collator');
-      this._ignorePunctuation = Boolean(opts.ignorePunctuation);
-      this._numeric = Boolean(opts.numeric);
-      this._caseFirst = intlEnumOption(opts.caseFirst, ['upper', 'lower', 'false'], 'false', 'caseFirst', 'Intl.Collator');
+      let collation = requested.co;
+      let fromOption = false;
+      if (opts.collation !== undefined) {
+        fromOption = true;
+        collation = String(opts.collation);
+        if (!/^[a-z0-9]{3,8}(-[a-z0-9]{3,8})*$/i.test(collation)) throw new RangeError(`Invalid collation : ${collation}`);
+        collation = collation.toLowerCase();
+      }
+      const types = typeof __thaw_intl_locale_data === 'function' ? JSON.parse(__thaw_intl_locale_data(base)).collations || [] : [];
+      if (this._usage === 'search' || collation === undefined || collation === 'search' || !types.includes(collation)) collation = undefined;
+      const isDefault = collation === intlDefaultCollation(base);
+      this._collation = collation === undefined || isDefault ? 'default' : collation;
+      // A collation option naming the locale's own default type leaves the locale unchanged.
+      if (isDefault && fromOption) collation = undefined;
+      let numeric = requested.kn === '' || requested.kn === 'true' ? true : requested.kn === 'false' ? false : undefined;
+      if (opts.numeric !== undefined) numeric = Boolean(opts.numeric);
+      const kf = ['upper', 'lower', 'false'].includes(requested.kf) ? requested.kf : undefined;
+      this._sensitivity = intlEnumOption(opts.sensitivity, ['base', 'accent', 'case', 'variant'], 'variant', 'sensitivity', 'Intl.Collator');
+      const caseFirst = intlEnumOption(opts.caseFirst, ['upper', 'lower', 'false'], undefined, 'caseFirst', 'Intl.Collator');
+      const defaults = typeof __thaw_intl_collator_defaults === 'function'
+        ? JSON.parse(__thaw_intl_collator_defaults(this._usage === 'search' ? `${base}-u-co-search` : collation !== undefined ? `${base}-u-co-${collation}` : base)) : { caseFirst: 'false', ignorePunctuation: false };
+      this._caseFirst = caseFirst !== undefined ? caseFirst : kf !== undefined ? kf : defaults.caseFirst;
+      this._numeric = numeric === undefined ? false : numeric;
+      this._ignorePunctuation = opts.ignorePunctuation === undefined ? defaults.ignorePunctuation : Boolean(opts.ignorePunctuation);
+      let tag = base;
+      const ext = [];
+      // Node also leaves the type out of the locale for a bare `zh-<region>` base (`zh-TW`, `zh-CN`) when it came from the option.
+      if (collation !== undefined && !(fromOption && /^zh-[A-Z]{2}$/.test(base))) ext.push(`co-${collation}`);
+      if (kf !== undefined) ext.push(`kf-${kf}`);
+      if (requested.kn === '' || requested.kn === 'true') ext.push('kn');
+      else if (requested.kn === 'false') ext.push('kn-false');
+      if (ext.length) tag += `-u-${ext.join('-')}`;
+      this.locale = tag;
     }
 
     get compare() {
@@ -2598,7 +2657,7 @@
         usage: this._usage,
         sensitivity: this._sensitivity,
         ignorePunctuation: this._ignorePunctuation,
-        collation: 'default',
+        collation: this._collation,
         numeric: this._numeric,
         caseFirst: this._caseFirst,
       };
@@ -3061,6 +3120,7 @@
   const intlSupported = (locales, ctorName) => intlLocaleList(locales).filter(tag => {
     if (ctorName === 'PluralRules') return intlPluralLocale(tag) !== '';
     if (ctorName === 'ListFormat') return intlListLocale(tag) !== '';
+    if (ctorName === 'Collator') return intlCollatorLocale(tag) !== '';
     if (typeof __thaw_intl_locale_resolve !== 'function') return tag === 'en-US' || tag === 'en';
     const resolved = JSON.parse(__thaw_intl_locale_resolve(tag));
     return resolved.valid && resolved.language === tag.split('-')[0];
