@@ -10369,13 +10369,31 @@ fn pump_watches() -> usize {
     }
     packages.sort_unstable();
     packages.dedup();
-    for package in packages {
-        if let Err(e) = with_package(package, |p| {
-            p.interp.run_jobs().map_err(|c| classify(&mut p.interp, c))
-        }) {
-            eprintln!("{e}");
+    // Promise jobs first: a watched Promise they settle queues a native continuation that must run before any
+    // pending nextTick (Node: an ES module body runs in a microtask). Ticks run only when no watch settled.
+    for micro_only in [true, false] {
+        for &package in &packages {
+            if let Err(e) = with_package(package, |p| {
+                if micro_only {
+                    p.interp.run_micro_jobs()
+                } else {
+                    p.interp.run_jobs()
+                }
+                .map_err(|c| classify(&mut p.interp, c))
+            }) {
+                eprintln!("{e}");
+            }
+        }
+        let settled = settle_watches();
+        if settled > 0 {
+            return settled;
         }
     }
+    0
+}
+
+/// Settle every watched Promise that left Pending; returns how many settled.
+fn settle_watches() -> usize {
     let watches = WATCHES.with(|w| std::mem::take(&mut *w.borrow_mut()));
     let mut waiting = Vec::new();
     let mut settled = Vec::new();

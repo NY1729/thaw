@@ -173,6 +173,42 @@ fn passthrough_cycles_chained_through_next_tick_keep_memory_flat() {
     );
 }
 
+// Node (ES module): an `await` chain whose promises settle synchronously keeps running ahead of the pending ticks, so a
+// highWaterMark-1 Readable that pushes inside `_read` delivers one chunk per iteration (4,4,4), not 4 then 8.
+#[test]
+fn sync_push_readable_for_await_delivers_one_chunk_per_iteration_matches_node() {
+    stream_order_check(
+        "sync_for_await",
+        r#"import { Readable } from 'node:stream';
+async function main(): Promise<void> {
+  let i = 0;
+  const r: any = new Readable({ highWaterMark: 1, read() { const self: any = this; self.push(i < 3 ? Buffer.alloc(4, 97 + i) : null); i++; } });
+  const got: number[] = [];
+  for await (const c of r) got.push((c as any).length);
+  console.log(got.join(','), i);
+}
+"#,
+        "4,4,4 4",
+    );
+}
+
+#[test]
+fn async_while_loop_iterations_do_not_yield_to_pending_ticks_matches_node() {
+    stream_order_check(
+        "while_ticks",
+        r#"export {};
+const log: string[] = [];
+async function main(): Promise<void> {
+  process.nextTick(() => log.push('tick'));
+  let n = 0;
+  while (n < 3) { await null; log.push('iter' + n); n++; }
+  setTimeout(() => console.log(log.join(' ')), 5);
+}
+"#,
+        "iter0 iter1 iter2 tick",
+    );
+}
+
 #[test]
 fn passthrough_cycles_chained_through_the_end_event_keep_memory_flat() {
     assert_cycles_are_flat(

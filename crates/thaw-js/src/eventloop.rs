@@ -1117,6 +1117,21 @@ impl Interp {
         }
     }
 
+    /// Run promise jobs only (queued `nextTick` callbacks stay queued). A native wait uses this first, so a native
+    /// continuation whose watched Promise those jobs settle runs before the ticks, as an ES module body does in Node.
+    pub fn run_micro_jobs(&mut self) -> R<()> {
+        loop {
+            while let Some((fr, j)) = self.pop_job() {
+                self.in_frame(fr, |it| it.run_job(j))?;
+                reclaim_between_jobs();
+            }
+            if !(self.rt.micro.borrow().is_empty() && !crate::vm::drain_owned_jobs(self)?) {
+                continue;
+            }
+            return Ok(());
+        }
+    }
+
     /// Run queued `nextTick` callbacks only (promise jobs stay queued). The routed entry drains ticks before
     /// the native promise queue, as Node does for a main's own ticks.
     pub fn drain_ticks(&mut self) -> R<()> {
@@ -1820,6 +1835,15 @@ impl Interp {
     /// One non-blocking turn of this realm's loop (jobs, platform events, due timers, immediates), for a realm
     /// driven from another realm's nested wait (`host::drive_other_realms_once`).
     pub(crate) fn drive_once(&mut self) -> R<()> {
+        // Promise jobs and the native continuations they release run before any pending nextTick (Node: the
+        // microtask queue, shared with the compiled code's promises, drains before the tick queue).
+        loop {
+            self.run_micro_jobs()?;
+            crate::host::native_checkpoint();
+            if self.rt.micro.borrow().is_empty() {
+                break;
+            }
+        }
         self.run_jobs()?;
         self.rt.first_turn = false;
         self.rt.now = clock_ms();
