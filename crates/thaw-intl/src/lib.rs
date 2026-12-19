@@ -91,10 +91,6 @@ fn resolve_locale(locales: &str) -> String {
     "en-US".to_string()
 }
 
-fn flag(options: &Options, key: &str) -> bool {
-    options.get(key).is_some_and(|value| value == "true")
-}
-
 // ---------------------------------------------------------------- collation
 
 thread_local! {
@@ -129,9 +125,11 @@ pub unsafe extern "C" fn thaw_intl_compare(
             let collator = intl_collator_build(
                 &locale,
                 options.get("sensitivity").map_or("variant", String::as_str),
-                flag(&options, "ignorePunctuation"),
-                flag(&options, "numeric"),
-                options.get("caseFirst").map_or("false", String::as_str),
+                options
+                    .get("ignorePunctuation")
+                    .map(|value| value == "true"),
+                options.get("numeric").map(|value| value == "true"),
+                options.get("caseFirst").map_or("default", String::as_str),
                 false,
             );
             *cell = Some((key, collator));
@@ -884,6 +882,8 @@ pub const JS_NATIVES: &[&str] = &[
     "plural_range",
     "list_format",
     "list_locale",
+    "collator_locale",
+    "collator_defaults",
     "datetime_format_parts",
     "datetime_skeleton_parts",
     "locale_data",
@@ -951,6 +951,8 @@ pub fn js_native(name: &str, a: &[String]) -> Option<String> {
         "plural_range" => intl_plural_range(s(0), s(1), s(2), s(3)),
         "list_format" => intl_list_format(s(0), s(1), s(2), s(3)),
         "list_locale" => intl_list_locale(s(0)),
+        "collator_locale" => intl_collator_locale(s(0)),
+        "collator_defaults" => intl_collator_defaults(s(0)),
         "datetime_format_parts" => intl_datetime_format_parts_json(s(0), s(1), s(2)),
         "datetime_skeleton_parts" => intl_datetime_skeleton_parts_native(s(0), s(1), s(2)),
         "locale_data" => intl_locale_data_json(s(0)),

@@ -26,27 +26,32 @@
 fn intl_collator_build(
     locale_tag: &str,
     sensitivity: &str,
-    ignore_punctuation: bool,
-    numeric: bool,
+    ignore_punctuation: Option<bool>,
+    numeric: Option<bool>,
     case_first: &str,
     search: bool,
 ) -> Option<icu_collator::Collator> {
     use std::str::FromStr;
 
-    let locale = icu_locale::Locale::from_str(locale_tag).ok()?;
-    let curated_tag = resolve_curated_locale(&locale.id);
-    let tag = if search { format!("{curated_tag}-u-co-search") } else { curated_tag.to_owned() };
-    let curated_locale: icu_locale::Locale =
-        tag.parse().expect("resolve_curated_locale returns a valid tag");
-    let mut prefs = icu_collator::CollatorPreferences::from(&curated_locale);
-    prefs.numeric_ordering = Some(if numeric {
-        icu_collator::preferences::CollationNumericOrdering::True
-    } else {
-        icu_collator::preferences::CollationNumericOrdering::False
-    });
+    let mut locale = icu_locale::Locale::from_str(locale_tag).ok()?;
+    if search {
+        locale.extensions.unicode.keywords.set(
+            icu_locale::extensions::unicode::key!("co"),
+            icu_locale::extensions::unicode::value!("search"),
+        );
+    }
+    let mut prefs = icu_collator::CollatorPreferences::from(&locale);
+    if let Some(numeric) = numeric {
+        prefs.numeric_ordering = Some(if numeric {
+            icu_collator::preferences::CollationNumericOrdering::True
+        } else {
+            icu_collator::preferences::CollationNumericOrdering::False
+        });
+    }
     prefs.case_first = match case_first {
         "upper" => Some(icu_collator::preferences::CollationCaseFirst::Upper),
         "lower" => Some(icu_collator::preferences::CollationCaseFirst::Lower),
+        "false" => Some(icu_collator::preferences::CollationCaseFirst::False),
         _ => None,
     };
 
@@ -60,9 +65,15 @@ fn intl_collator_build(
     if sensitivity == "case" {
         options.case_level = Some(icu_collator::options::CaseLevel::On);
     }
-    if ignore_punctuation {
-        options.alternate_handling = Some(icu_collator::options::AlternateHandling::Shifted);
-        options.max_variable = Some(icu_collator::options::MaxVariable::Punctuation);
+    match ignore_punctuation {
+        Some(true) => {
+            options.alternate_handling = Some(icu_collator::options::AlternateHandling::Shifted);
+            options.max_variable = Some(icu_collator::options::MaxVariable::Punctuation);
+        }
+        Some(false) => {
+            options.alternate_handling = Some(icu_collator::options::AlternateHandling::NonIgnorable);
+        }
+        None => {}
     }
     icu_collator::Collator::try_new_unstable(&thaw_icu_data::ThawIcuDataProvider, prefs, options).ok()
 }
@@ -97,8 +108,8 @@ fn intl_collator_compare(
     let Some(collator) = intl_collator_build(
         locale_tag,
         sensitivity,
-        ignore_punctuation,
-        numeric,
+        Some(ignore_punctuation),
+        Some(numeric),
         case_first,
         usage == "search",
     ) else {
@@ -109,4 +120,64 @@ fn intl_collator_compare(
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
     }
+}
+
+/// The locales Node's ICU has collation data of its own for (`Intl.Collator.supportedLocalesOf` and the resolved
+/// locale draw from this set; every other tag resolves to its longest prefix in it).
+const COLLATOR_LOCALES: &[&str] = &[
+  "af", "am", "ar", "ar-SA", "as", "az", "be", "bg", "blo", "bn", "bo", "br", "bs", "bs-Cyrl", "ca", "ceb",
+  "chr", "cs", "cy", "da", "de", "de-AT", "dsb", "dz", "ee", "el", "en", "en-US", "eo", "es", "et", "fa",
+  "fa-AF", "ff", "ff-Adlm", "fi", "fil", "fo", "fr", "fr-CA", "fy", "ga", "gl", "gu", "ha", "haw", "he",
+  "he-IL", "hi", "hr", "hsb", "hu", "hy", "id", "id-ID", "ig", "is", "it", "ja", "ka", "kk", "kk-Arab", "kl",
+  "km", "kn", "ko", "kok", "ku", "ky", "lb", "lij", "lkt", "ln", "lo", "lt", "lv", "mk", "ml", "mn", "mr",
+  "ms", "mt", "my", "nb", "nb-NO", "ne", "nl", "nn", "no", "nso", "om", "or", "pa", "pa-Guru", "pa-IN", "pl",
+  "ps", "pt", "ro", "ru", "sa", "se", "si", "sk", "sl", "smn", "sq", "sr", "sr-BA", "sr-Cyrl", "sr-Cyrl-BA",
+  "sr-Cyrl-ME", "sr-Cyrl-RS", "sr-Latn", "sr-Latn-BA", "sr-Latn-RS", "sr-ME", "sr-RS", "st", "sv", "sw", "ta",
+  "te", "th", "tk", "tn", "to", "tr", "ug", "uk", "ur", "uz", "vi", "wae", "wo", "xh", "yi", "yo", "zh",
+  "zh-CN", "zh-HK", "zh-Hans", "zh-Hans-CN", "zh-Hans-SG", "zh-Hant", "zh-Hant-HK", "zh-Hant-MO",
+  "zh-Hant-TW", "zh-MO", "zh-SG", "zh-TW", "zu",
+];
+
+/// `__thaw_intl_collator_locale(tag) -> String`: the locale `Intl.Collator` resolves `tag` to (`de-AT` stays,
+/// `de-CH` -> `de`), or `""` for a language without collation data.
+fn intl_collator_locale(locale_tag: &str) -> String {
+    use std::str::FromStr;
+    let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
+        return String::new();
+    };
+    let mut parts = vec![locale.id.language.to_string()];
+    parts.extend(locale.id.script.map(|script| script.to_string()));
+    parts.extend(locale.id.region.map(|region| region.to_string()));
+    while !parts.is_empty() {
+        let candidate = parts.join("-");
+        if COLLATOR_LOCALES.contains(&candidate.as_str()) {
+            return candidate;
+        }
+        parts.pop();
+    }
+    String::new()
+}
+
+/// `__thaw_intl_collator_defaults(tag) -> JSON`: the `caseFirst` ("upper"/"lower"/"false") and `ignorePunctuation`
+/// the locale's own collation data defaults to (`da`: upper, `th`: ignore punctuation).
+fn intl_collator_defaults(locale_tag: &str) -> String {
+    use std::str::FromStr;
+    let default = r#"{"caseFirst":"false","ignorePunctuation":false}"#.to_string();
+    let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else { return default };
+    let prefs = icu_collator::CollatorPreferences::from(&locale);
+    let Ok(collator) = icu_collator::Collator::try_new_unstable(
+        &thaw_icu_data::ThawIcuDataProvider,
+        prefs,
+        icu_collator::options::CollatorOptions::default(),
+    ) else {
+        return default;
+    };
+    let resolved = collator.as_borrowed().resolved_options();
+    let case_first = match resolved.case_first {
+        icu_collator::preferences::CollationCaseFirst::Upper => "upper",
+        icu_collator::preferences::CollationCaseFirst::Lower => "lower",
+        _ => "false",
+    };
+    let shifted = resolved.alternate_handling == icu_collator::options::AlternateHandling::Shifted;
+    format!(r#"{{"caseFirst":"{case_first}","ignorePunctuation":{shifted}}}"#)
 }
