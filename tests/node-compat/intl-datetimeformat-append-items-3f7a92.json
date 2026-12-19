@@ -1,0 +1,5 @@
+{
+  "name": "Intl.DateTimeFormat appends fields missing from the matched skeleton through appendItems",
+  "expect": "matched",
+  "source": "function main() {\nconst a = Date.UTC(2024, 0, 5, 9, 30, 15);\nconst opts: any[] = [{weekday:'long',month:'long'},{weekday:'short',month:'short'},{weekday:'long',month:'numeric'},{weekday:'long',year:'numeric'},{weekday:'short',year:'numeric',month:'long'},{weekday:'long',year:'numeric',month:'numeric'},{era:'short',month:'long'},{era:'short',weekday:'long'},{era:'short',day:'numeric'},{weekday:'long',month:'long',hour:'numeric',minute:'numeric'}];\nfor (const l of ['en-US','en-GB','de','fr','ja','ru','ar','zh']) {\n  for (const o of opts) {\n    console.log(l, JSON.stringify(o), String(new Intl.DateTimeFormat(l, {timeZone:'UTC', ...o}).format(a)).replace(/\\u202f/g, ' '));\n  }\n}\n}\n"
+}

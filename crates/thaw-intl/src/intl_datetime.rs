@@ -617,7 +617,10 @@ fn intl_datetime_skeleton_parts_json(
         return None;
     }
 
-    let pattern = create_best_pattern_for_fields(&skeletons, glue, &fields, hour_symbol)?;
+    let append = thaw_icu_data::datetime_append_items(curated_tag)
+        .or_else(|| thaw_icu_data::datetime_append_items(resolve_curated_locale(&locale.id)));
+    let pattern =
+        create_best_pattern_for_fields(&skeletons, glue, append.as_ref(), &fields, hour_symbol)?;
 
     let zoned: serde_json::Value = serde_json::from_str(zoned_parts_json).ok()?;
     let get = |name: &str| zoned.get(name).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
