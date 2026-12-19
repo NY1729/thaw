@@ -713,6 +713,7 @@ fn lower_class_methods(
         lowerer.remember_source_return(method.function.span);
         for (pattern, parameter) in method.function.params.iter().map(|parameter| &parameter.pat).zip(params.iter().skip(receiver_offset)) {
             lowerer.remember_source_parameter(&parameter.name, pattern);
+            register_parameter_discriminants(&mut lowerer, &parameter.name, pattern, generic_interfaces);
         }
         lowerer.class_static_context = method.is_static;
         lowerer.class_context = Some(class_name.clone());
@@ -857,6 +858,9 @@ fn lower_class_methods(
                     interfaces.get(base.sym.as_ref()).cloned().unwrap_or(HirType::Void),
                     base.sym.to_string(),
                 ));
+            }
+            for (source, parameter) in method.function.params.iter().zip(&unbound_params) {
+                register_parameter_discriminants(&mut unbound, &parameter.name, &source.pat, generic_interfaces);
             }
             for parameter in &unbound_params {
                 unbound
@@ -1023,76 +1027,7 @@ fn lower_fn_decl(
         if promise_rejection_callback && index == 0 {
             lowerer.promise_catch_bindings.insert(param.name.clone());
         }
-        let annotation = match &source.pat {
-            Pat::Ident(binding) => binding.type_ann.as_ref(),
-            Pat::Object(pattern) => pattern.type_ann.as_ref(),
-            Pat::Array(pattern) => pattern.type_ann.as_ref(),
-            _ => None,
-        };
-        if let Some(annotation) = annotation {
-            lowerer.register_object_union_discriminants(&param.name, &annotation.type_ann);
-            let element_discriminants =
-                array_element_union_discriminants(&annotation.type_ann, generic_interfaces);
-            if !element_discriminants.is_empty() {
-                lowerer
-                    .array_element_discriminants
-                    .insert(param.name.clone(), element_discriminants);
-            }
-            let nested_discriminants =
-                nested_array_union_discriminants(&annotation.type_ann, generic_interfaces);
-            if !nested_discriminants.is_empty() {
-                lowerer
-                    .nested_array_discriminants
-                    .insert(param.name.clone(), nested_discriminants);
-            }
-            let property_discriminants =
-                object_array_property_discriminants(&annotation.type_ann, generic_interfaces);
-            if !property_discriminants.is_empty() {
-                lowerer
-                    .object_array_property_discriminants
-                    .insert(param.name.clone(), property_discriminants);
-            }
-            let function_property_discriminants =
-                object_function_property_discriminants(&annotation.type_ann, generic_interfaces);
-            if !function_property_discriminants.is_empty() {
-                lowerer
-                    .object_function_property_discriminants
-                    .insert(param.name.clone(), function_property_discriminants);
-            }
-            let return_discriminants =
-                function_return_discriminants(&annotation.type_ann, generic_interfaces);
-            if !return_discriminants.is_empty() {
-                lowerer
-                    .function_value_discriminants
-                    .insert(param.name.clone(), return_discriminants);
-            }
-            let return_array_discriminants =
-                function_return_array_discriminants(&annotation.type_ann, generic_interfaces);
-            if !return_array_discriminants.is_empty() {
-                lowerer
-                    .function_value_array_discriminants
-                    .insert(param.name.clone(), return_array_discriminants);
-            }
-            let return_property_discriminants = function_return_object_array_property_discriminants(
-                &annotation.type_ann,
-                generic_interfaces,
-            );
-            if !return_property_discriminants.is_empty() {
-                lowerer
-                    .function_value_object_array_property_discriminants
-                    .insert(param.name.clone(), return_property_discriminants);
-            }
-            let return_function_property_discriminants =
-                function_return_object_function_property_discriminants(
-                    &annotation.type_ann,
-                    generic_interfaces,
-                );
-            if !return_function_property_discriminants.is_empty() {
-                lowerer
-                    .function_value_object_function_property_discriminants
-                    .insert(param.name.clone(), return_function_property_discriminants);
-            }
-        }
+        register_parameter_discriminants(&mut lowerer, &param.name, &source.pat, generic_interfaces);
     }
     let mut body = Vec::new();
     if promise_rejection_callback {
@@ -1140,6 +1075,66 @@ fn lower_fn_decl(
         is_async: func.is_async && !func.is_generator,
         body,
     })
+}
+
+/// Records the discriminant tables of a parameter's annotated type so `switch`/`if` narrowing of a union-typed
+/// parameter works, in plain functions and in class methods alike.
+fn register_parameter_discriminants(
+    lowerer: &mut FnLowerer<'_>,
+    name: &str,
+    pattern: &Pat,
+    generic_interfaces: &GenericInterfaces,
+) {
+    let annotation = match pattern {
+        Pat::Ident(binding) => binding.type_ann.as_ref(),
+        Pat::Object(pattern) => pattern.type_ann.as_ref(),
+        Pat::Array(pattern) => pattern.type_ann.as_ref(),
+        _ => None,
+    };
+    let Some(annotation) = annotation else {
+        return;
+    };
+    let name = name.to_string();
+    lowerer.register_object_union_discriminants(&name, &annotation.type_ann);
+    let element_discriminants = array_element_union_discriminants(&annotation.type_ann, generic_interfaces);
+    if !element_discriminants.is_empty() {
+        lowerer.array_element_discriminants.insert(name.clone(), element_discriminants);
+    }
+    let nested_discriminants = nested_array_union_discriminants(&annotation.type_ann, generic_interfaces);
+    if !nested_discriminants.is_empty() {
+        lowerer.nested_array_discriminants.insert(name.clone(), nested_discriminants);
+    }
+    let property_discriminants = object_array_property_discriminants(&annotation.type_ann, generic_interfaces);
+    if !property_discriminants.is_empty() {
+        lowerer.object_array_property_discriminants.insert(name.clone(), property_discriminants);
+    }
+    let function_property_discriminants =
+        object_function_property_discriminants(&annotation.type_ann, generic_interfaces);
+    if !function_property_discriminants.is_empty() {
+        lowerer.object_function_property_discriminants.insert(name.clone(), function_property_discriminants);
+    }
+    let return_discriminants = function_return_discriminants(&annotation.type_ann, generic_interfaces);
+    if !return_discriminants.is_empty() {
+        lowerer.function_value_discriminants.insert(name.clone(), return_discriminants);
+    }
+    let return_array_discriminants = function_return_array_discriminants(&annotation.type_ann, generic_interfaces);
+    if !return_array_discriminants.is_empty() {
+        lowerer.function_value_array_discriminants.insert(name.clone(), return_array_discriminants);
+    }
+    let return_property_discriminants =
+        function_return_object_array_property_discriminants(&annotation.type_ann, generic_interfaces);
+    if !return_property_discriminants.is_empty() {
+        lowerer
+            .function_value_object_array_property_discriminants
+            .insert(name.clone(), return_property_discriminants);
+    }
+    let return_function_property_discriminants =
+        function_return_object_function_property_discriminants(&annotation.type_ann, generic_interfaces);
+    if !return_function_property_discriminants.is_empty() {
+        lowerer
+            .function_value_object_function_property_discriminants
+            .insert(name, return_function_property_discriminants);
+    }
 }
 
 fn lower_function_statements(
