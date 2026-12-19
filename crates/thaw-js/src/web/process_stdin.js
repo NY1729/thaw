@@ -48,6 +48,14 @@
       return this;
     },
     removeListener(name, listener) { return this.off(name, listener); },
+    // Node never ends process.stdout / process.stderr when a source ends.
+    pipe(destination, options) {
+      this.on('data', chunk => { destination.write(chunk); });
+      const keepOpen = destination === process.stdout || destination === process.stderr;
+      if (!keepOpen && !(options && options.end === false)) this.on('end', () => { destination.end(); });
+      if (typeof destination.emit === 'function') destination.emit('pipe', this);
+      return destination;
+    },
     resume() { stdinPaused = false; startStdin(); process.nextTick(drainStdin); return this; },
     pause() { stdinPaused = true; return this; },
     [Symbol.asyncIterator]() {
