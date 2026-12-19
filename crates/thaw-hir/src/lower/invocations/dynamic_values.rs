@@ -1149,7 +1149,7 @@ impl<'a> FnLowerer<'a> {
         if self.scope.contains_key(&name) {
             return None;
         }
-        match crate::lower::dynamic_symbol(&name) {
+        match crate::lower::dynamic_or_wrapper_symbol(&name) {
             Some((DynamicBackend::ThawJs, symbol)) if !symbol.starts_with('$') => {
                 Some(HirExpr::Call(
                     Box::new(HirExpr::Var("getDynamicValue".into())),
