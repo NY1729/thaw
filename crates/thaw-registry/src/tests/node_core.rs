@@ -953,6 +953,56 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+// Stream state fields (destroyed, closed, readable, readableEnded, readableLength, writableEnded, writableFinished,
+// errored) at each lifecycle event of a client and a server stream over loopback h2c. The expected JSON is the output
+// of the same program under Node 22 (each side's events are listed separately: their interleaving is not fixed).
+#[test]
+#[ignore = "Http2Stream still uses the legacy stream classes: finish/end/close ordering and writable fields differ (migration stages 1-3)"]
+fn http2_stream_state_fields_follow_node_across_the_lifecycle() {
+    let dir = temp_registry("builtin_http2_state_fields");
+    fs::write(
+        dir.join("index.js"),
+        r##"var http2 = require('node:http2');
+function snap(s) { return [!!s.destroyed, !!s.closed, !!s.readable, !!s.readableEnded, s.readableLength, !!s.writableEnded, !!s.writableFinished, s.errored ? 'err' : null]; }
+function scenario(name, serverFn, clientFn) {
+  return new Promise(function(resolve, reject) {
+    var log = [], server = http2.createServer();
+    function rec(who, ev, s) { log.push([who, ev, snap(s)]); }
+    function watch(who, s) { ['end', 'finish', 'close', 'error'].forEach(function(ev) { s.on(ev, function() { rec(who, ev, s); }); }); }
+    server.on('stream', function(stream) { watch('S', stream); rec('S', 'created', stream); serverFn(stream, rec); });
+    server.listen(0, '127.0.0.1', function() {
+      var session = http2.connect('http://127.0.0.1:' + server.address().port);
+      session.on('error', function() {});
+      var c = session.request({ ':path': '/' }, { endStream: false }); watch('C', c); rec('C', 'created', c);
+      clientFn(c, rec);
+      c.on('close', function() { setTimeout(function() { session.close(); server.close(function() { resolve([name, log.filter(function(e){return e[0]=="C"}), log.filter(function(e){return e[0]=="S"})]); }); }, 20); });
+    });
+  });
+}
+module.exports = async function() {
+  var out = [];
+  out.push(await scenario('normal', function(s, rec) { s.respond({ ':status': 200 }); s.write('ab'); s.end('cd'); rec('S', 'ended-call', s); },
+    function(c, rec) { c.on('response', function() { rec('C', 'response', c); }); c.on('data', function() { rec('C', 'data', c); }); c.end(); rec('C', 'ended-call', c); }));
+  out.push(await scenario('client-close', function(s, rec) { s.on('aborted', function() { rec('S', 'aborted', s); }); s.on('data', function() {}); },
+    function(c, rec) { c.write('x'); setTimeout(function() { c.close(); rec('C', 'close-call', c); }, 10); }));
+  out.push(await scenario('server-destroy', function(s, rec) { s.respond({ ':status': 200 }); s.destroy(); rec('S', 'destroy-call', s); },
+    function(c, rec) { c.on('data', function() {}); c.end(); }));
+  return JSON.stringify(out);
+};
+"##,
+    )
+    .unwrap();
+    let empty_node_modules = temp_registry("builtin_http2_state_fields_modules");
+    let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(
+        result,
+        r##"[["normal",[["C","created",[false,false,true,false,0,false,false,null]],["C","ended-call",[false,false,true,false,0,true,false,null]],["C","finish",[false,false,true,false,0,true,true,null]],["C","response",[false,false,true,false,0,true,true,null]],["C","data",[false,false,true,false,0,true,true,null]],["C","data",[false,false,true,false,0,true,true,null]],["C","end",[false,false,false,true,0,true,true,null]],["C","close",[true,true,false,true,0,true,true,null]]],[["S","created",[false,false,true,false,0,false,false,null]],["S","ended-call",[false,false,true,false,0,true,false,null]],["S","end",[false,false,false,true,0,true,false,null]],["S","close",[true,true,false,true,0,true,false,null]]]],["client-close",[["C","created",[false,false,true,false,0,false,false,null]],["C","close-call",[false,true,true,false,0,true,false,null]],["C","finish",[false,true,true,false,0,true,true,null]],["C","end",[false,true,false,true,0,true,true,null]],["C","close",[true,true,false,true,0,true,true,null]]],[["S","created",[false,false,true,false,0,false,false,null]],["S","end",[false,false,false,true,0,false,false,null]],["S","aborted",[false,true,false,true,0,false,false,null]],["S","finish",[true,true,false,true,0,true,true,null]],["S","close",[true,true,false,true,0,true,true,null]]]],["server-destroy",[["C","created",[false,false,true,false,0,false,false,null]],["C","finish",[false,false,true,false,0,true,true,null]],["C","end",[false,true,false,true,0,true,true,null]],["C","close",[true,true,false,true,0,true,true,null]]],[["S","created",[false,false,true,false,0,false,false,null]],["S","destroy-call",[true,true,false,false,0,true,false,null]],["S","close",[true,true,false,false,0,true,false,null]]]]]"##
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
 #[test]
 fn http2_zero_initial_window_blocks_data_until_window_update() {
     // Real Node (verified with a raw SETTINGS peer): the SETTINGS ACK is written first and the
