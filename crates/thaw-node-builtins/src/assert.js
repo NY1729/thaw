@@ -44,9 +44,13 @@ return 'Expected "actual" to be reference-equal to "expected":\n' + diff(actual,
 function deepText(actual, expected) { return plain(actual, expected) ? 'Expected values to be strictly deep-equal:\n\n' + show(actual) + ' !== ' + show(expected) + '\n' : 'Expected values to be strictly deep-equal:\n' + diff(actual, expected); }
 function notText(actual, single, multi) { var text = show(actual); return text.indexOf('\n') < 0 ? single + ': ' + text : multi + ':\n\n' + text + '\n'; }
 function AssertionError(options) {
-  options = options || {}; this.name = 'AssertionError'; this.code = 'ERR_ASSERTION';
-  this.actual = options.actual; this.expected = options.expected; this.operator = options.operator;
+  options = options || {};
+  // Own keys in Node's order; `name` is non-enumerable and the hidden marker makes an uncaught one print `Name [CODE]: message`.
   this.generatedMessage = options.generatedMessage !== undefined ? options.generatedMessage : options.message === undefined;
+  this.code = 'ERR_ASSERTION';
+  this.actual = options.actual; this.expected = options.expected; this.operator = options.operator; this.diff = 'simple';
+  Object.defineProperty(this, 'name', { value: 'AssertionError', writable: true, configurable: true, enumerable: false });
+  Object.defineProperty(this, '\u0000node', { value: '1', configurable: true });
   this.message = options.message !== undefined ? String(options.message) : options.operator === 'strictEqual' ? strictText(options.actual, options.expected) : options.operator === 'deepStrictEqual' ? deepText(options.actual, options.expected) : 'Expected values to satisfy ' + (options.operator || 'assertion');
   // Like Node, the stack header names the code: `AssertionError [ERR_ASSERTION]: message`.
   this.name = 'AssertionError [ERR_ASSERTION]';

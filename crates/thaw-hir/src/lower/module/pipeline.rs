@@ -418,7 +418,7 @@ fn unexport_class_declarations(module: &Module) -> Module {
 }
 
 fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
-    let module = &unexport_class_declarations(module);
+    let module = &const_object_typeof_types(&unexport_class_declarations(module));
     reject_forward_parameter_references(module)?;
     let merged = normalize_interface_merges(module)?;
     let merged = flatten_namespaces(&merged);

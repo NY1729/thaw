@@ -699,12 +699,41 @@ fn received(it: &mut Interp, v: &Value) -> String {
     }
 }
 
-fn invalid_type(it: &mut Interp, name: &str, expected: &str, v: &Value) -> Ctl {
+pub(crate) fn invalid_type(it: &mut Interp, name: &str, expected: &str, v: &Value) -> Ctl {
     let msg = format!(
         "The \"{name}\" argument {expected}. Received {}",
         received(it, v)
     );
     node_error(it, "TypeError", "ERR_INVALID_ARG_TYPE", &msg)
+}
+
+/// Node's `ERR_OUT_OF_RANGE`: `The value of "name" is out of range. It must be <range>. Received <value>`.
+pub(crate) fn out_of_range(it: &mut Interp, name: &str, range: &str, v: &Value) -> Ctl {
+    let shown = it.to_str(v);
+    let msg =
+        format!("The value of \"{name}\" is out of range. It must be {range}. Received {shown}");
+    node_error(it, "RangeError", "ERR_OUT_OF_RANGE", &msg)
+}
+
+/// `process.exitCode = v` / `process.exit(v)`: an integer or an integer string (Node 22), else a thrown
+/// `ERR_INVALID_ARG_TYPE` / `ERR_OUT_OF_RANGE`. `undefined` and `null` clear the code (`None`).
+pub(crate) fn validate_exit_code(it: &mut Interp, v: &Value) -> R<Option<f64>> {
+    let number = match v {
+        Value::Undefined | Value::Null => return Ok(None),
+        Value::Number(n) => *n,
+        Value::Str(s)
+            if !s.is_empty()
+                && s.trim() == &**s
+                && s.parse::<f64>().is_ok_and(|n| n.fract() == 0.0) =>
+        {
+            s.parse::<f64>().unwrap_or(0.0)
+        }
+        _ => return Err(invalid_type(it, "code", "must be of type number", v)),
+    };
+    if number.fract() != 0.0 || !number.is_finite() {
+        return Err(out_of_range(it, "code", "an integer", v));
+    }
+    Ok(Some(number))
 }
 
 /// `process.loadEnvFile(path = '.env')`: dotenv lines into the environment, unset names only. A missing file throws
