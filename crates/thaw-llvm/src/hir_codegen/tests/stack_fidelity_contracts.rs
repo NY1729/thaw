@@ -469,3 +469,41 @@ function main(): void {
         "object true Error x\nError: x|at thrower|at wrap|at main\n"
     );
 }
+
+#[test]
+fn split_initializer_halves_share_the_new_frame_name() {
+    for symbol in [
+        "__thaw_class_P_initialize",
+        "__thaw_class_P_initialize_cold",
+        "__thaw_class___thawmod0_P_initialize",
+        "__thaw_class___thawmod0_P_initialize_cold",
+    ] {
+        assert_eq!(super::HirCompiler::class_member_frame_name(symbol).as_deref(), Some("new P"), "{symbol}");
+    }
+    assert_eq!(super::HirCompiler::class_member_frame_name("__thaw_class_P_constructor").as_deref(), Some("\u{1}"));
+}
+
+// A class whose initializer is plain numeric stores is split into a hot half (inlined into the constructor) and a
+// cold half (the full body). Both halves must behave the same, including once object metadata is in use anywhere.
+#[test]
+fn split_initializer_behaves_the_same_before_and_after_metadata_is_used() {
+    let source = r#"class P { x: number; y: number; ok: boolean; constructor(x: number, y: number, ok: boolean) { this.x = x; this.y = y; this.ok = ok; } sum(): number { return this.x + this.y; } }
+class Q { w: number = 7; v: number; constructor(v: number) { this.v = v; } }
+function main(): void {
+  const before = new P(1, 2, true);
+  const q0 = new Q(3);
+  console.log(before.sum(), before.ok, q0.w, q0.v, Object.keys(before).join(","));
+  const holder: any = {};
+  Object.defineProperty(holder, "a", { get() { return 5; }, configurable: true });
+  const after = new P(3, 4, false);
+  const q1 = new Q(9);
+  console.log(after.sum(), after.ok, q1.w, q1.v, Object.keys(after).join(","), before.sum());
+  Object.freeze(after);
+  console.log(Object.isFrozen(after), after.x);
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "split_initializer_meta"),
+        "3 true 7 3 x,y,ok\n7 false 7 9 x,y,ok 3\ntrue 3\n"
+    );
+}

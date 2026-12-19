@@ -528,6 +528,11 @@ pub struct HirCompiler<'ctx> {
     js_promotion_retain_flags: HashMap<(String, String), PointerValue<'ctx>>,
     /// Names captured by real (non-inlined) closures; see `function_body_text`.
     real_closure_names: std::collections::BTreeSet<String>,
+    /// Set while compiling the hot half of a split class initializer: the entry already branched to the cold half when
+    /// object metadata is in use, so the per-field accessor and descriptor lookups are skipped.
+    assume_meta_unused: bool,
+    /// The cold half's name while its hot half is being compiled (the entry calls it when metadata is in use).
+    split_initializer: Option<String>,
     /// Loop-local string variable cell -> its `[owned, len, cap]` append state.
     string_append_states: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
     async_frame_cells: HashSet<PointerValue<'ctx>>,
@@ -952,6 +957,8 @@ impl<'ctx> HirCompiler<'ctx> {
             captured_js_retains: Vec::new(),
             js_promotion_retain_flags: HashMap::new(),
             real_closure_names: std::collections::BTreeSet::new(),
+            assume_meta_unused: false,
+            split_initializer: None,
             string_append_states: HashMap::new(),
             async_frame_cells: HashSet::new(),
             async_frame_slot_owners: HashMap::new(),
@@ -1079,6 +1086,9 @@ impl<'ctx> HirCompiler<'ctx> {
         }
         for func in &program.functions {
             self.declare_function(func)?;
+            if let Some(cold) = Self::cold_initializer(func) {
+                self.declare_function(&cold)?;
+            }
         }
         self.real_closure_names = thaw_hir::closure_captured_names_by_real_closures(program)
             .into_iter()
@@ -1105,6 +1115,20 @@ impl<'ctx> HirCompiler<'ctx> {
                         matches!(step, HirInitStep::ModuleBoundary { index: owner, runtime: true, .. } if *owner == index)
                     }))
             {
+                continue;
+            }
+            if let Some(cold) = Self::cold_initializer(func) {
+                self.compile_function_body(&cold)?;
+                self.split_initializer = Some(cold.name.clone());
+                self.assume_meta_unused = true;
+                let hot = self.compile_function_body(func);
+                self.assume_meta_unused = false;
+                self.split_initializer = None;
+                hot?;
+                if let Some(function) = self.module.get_function(&Self::llvm_symbol_for(&func.name))
+                {
+                    self.inline_hot_initializer(function);
+                }
                 continue;
             }
             self.compile_function_body(func)?;
@@ -2536,7 +2560,18 @@ impl<'ctx> HirCompiler<'ctx> {
             "thaw_object_accessor",
             "thaw_object_property_flags",
         ];
+        let reachable = self
+            .assume_meta_unused
+            .then(|| Self::blocks_reachable_past_constant_branches(function));
         for block in function.get_basic_blocks() {
+            // The hot half of a split initializer folded its metadata checks to constants: blocks only those
+            // branches could reach (the frozen and accessor paths) are dead and must not count as calls.
+            if reachable
+                .as_ref()
+                .is_some_and(|reachable| !reachable.contains(&block))
+            {
+                continue;
+            }
             // The guard's own cold path calls the shared error setter; it dies with the guard.
             if block
                 .get_name()
@@ -2559,7 +2594,9 @@ impl<'ctx> HirCompiler<'ctx> {
                 };
                 let name = callee.get_name().to_string_lossy().into_owned();
                 let intrinsic = name.starts_with("llvm.") && !name.starts_with("llvm.coro.");
-                if !(intrinsic || NON_REENTRANT.contains(&name.as_str())) {
+                // the cold half of a split initializer runs under its own guard and `new X` frame
+                let cold_initializer = name.ends_with(COLD_INITIALIZER_SUFFIX);
+                if !(intrinsic || cold_initializer || NON_REENTRANT.contains(&name.as_str())) {
                     return;
                 }
             }
@@ -2690,6 +2727,9 @@ impl<'ctx> HirCompiler<'ctx> {
 
         let entry = self.context.append_basic_block(function, "entry");
         self.builder.position_at_end(entry);
+        if let Some(cold) = self.split_initializer.clone() {
+            self.emit_split_initializer_entry(function, &cold)?;
+        }
 
         self.variables.clear();
         self.stack_promise_slots.clear();
