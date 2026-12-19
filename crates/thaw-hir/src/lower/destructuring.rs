@@ -445,6 +445,22 @@ impl<'a> FnLowerer<'a> {
                 let function_discriminants = self.hir_function_property_discriminants(&value);
                 let object_function_discriminants =
                     self.hir_object_function_property_discriminants(&value);
+                // A dynamic (`any`) value bound to an annotated native binding is unboxed, like `const s: string = anyValue`
+                // (a callback default parameter inferred as `string` over a dynamic regex group).
+                let value = match &binding.type_ann {
+                    Some(annotation)
+                        if matches!(self.infer_expr_type(&value)?, HirType::Json | HirType::JsValue) =>
+                    {
+                        let annotated =
+                            lower_ts_type(&annotation.type_ann, self.interfaces, self.generic_interfaces)?;
+                        if annotated == HirType::Json {
+                            value
+                        } else {
+                            self.coerce_to_declared(&annotated, value)?
+                        }
+                    }
+                    _ => value,
+                };
                 let binding_type = if let Some(annotation) = &binding.type_ann {
                     let annotated = lower_ts_type(
                         &annotation.type_ann,
