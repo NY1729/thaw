@@ -81,11 +81,9 @@ impl<'ctx> HirCompiler<'ctx> {
         // Module initialization can fail after loading an addon. Every exit
         // must have the process reporters installed before reaching cleanup.
         self.configure_unhandled_rejection_reporter();
-        self.call_module_init_if_present(cleanup);
-        if self.uses_thaw_js && self.host_symbol_table {
-            self.emit_host_symbol_table_registration().unwrap();
-        }
-        // A thaw-js build calls the same CLI shim, renamed to `thaw_tjs_run_cli` by the rename table.
+        // A thaw-js build calls the same CLI shim, renamed to `thaw_tjs_run_cli` by the rename table. It runs before module
+        // initialization: a program that re-runs itself as `node -e ...` (`process.execPath`) must not execute its own
+        // top-level code first.
         if self.uses_thaw_js {
             let status = self
                 .builder
@@ -117,6 +115,10 @@ impl<'ctx> HirCompiler<'ctx> {
             self.builder
                 .build_store(js_status_slot, self.context.i32_type().const_zero())
                 .unwrap();
+        }
+        self.call_module_init_if_present(cleanup);
+        if self.uses_thaw_js && self.host_symbol_table {
+            self.emit_host_symbol_table_registration().unwrap();
         }
         let main_returns_promise = self.frame_async_functions.contains_key("main")
             || self.promise_returning_functions.contains("main");
