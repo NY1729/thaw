@@ -199,6 +199,243 @@
     };
   }
 
+  // `Intl.DateTimeFormat.prototype.formatRange` (CLDR `intervalFormats`, ICU's `DateIntervalFormat` algorithm):
+  // pick the greatest calendar field that differs, look its interval pattern up by the format's skeleton and
+  // fill the pattern's fields from the two endpoints' own formatted parts (so field widths and digits are the
+  // format's own). Without a matching pattern, the two full formats join with the locale's fallback pattern.
+  const INTL_RANGE_FIELD_TYPE = {
+    G: 'era', y: 'year', Y: 'year', u: 'year', r: 'year', U: 'yearName', M: 'month', L: 'month', d: 'day',
+    E: 'weekday', c: 'weekday', e: 'weekday', a: 'dayPeriod', b: 'dayPeriod', B: 'dayPeriod',
+    h: 'hour', H: 'hour', K: 'hour', k: 'hour', m: 'minute', s: 'second', S: 'fractionalSecond',
+    v: 'timeZoneName', z: 'timeZoneName', Z: 'timeZoneName', O: 'timeZoneName', V: 'timeZoneName',
+  };
+  const INTL_RANGE_DATE_TYPES = new Set(['era', 'year', 'yearName', 'month', 'day', 'weekday', 'relatedYear']);
+
+  // The quote-aware tokens of a CLDR pattern: literal text and `{ letter, count }` fields.
+  function intlPatternTokens(pattern) {
+    const tokens = [];
+    let literal = '';
+    const flush = () => { if (literal) { tokens.push({ literal }); literal = ''; } };
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i];
+      if (ch === "'") {
+        if (pattern[i + 1] === "'") { literal += "'"; i++; continue; }
+        i++;
+        while (i < pattern.length && pattern[i] !== "'") literal += pattern[i++];
+        continue;
+      }
+      if (/[A-Za-z]/.test(ch)) {
+        flush();
+        let count = 1;
+        while (pattern[i + 1] === ch) { count++; i++; }
+        tokens.push({ letter: ch, count });
+      } else {
+        literal += ch;
+      }
+    }
+    flush();
+    return tokens;
+  }
+
+  function intlRangeSkeleton(dtf) {
+    let k = '';
+    const text = (value, one, two) => value === '2-digit' ? two : one;
+    if (dtf._era) k += dtf._era === 'long' ? 'GGGG' : dtf._era === 'narrow' ? 'GGGGG' : 'G';
+    if (dtf._year) k += text(dtf._year, 'y', 'yy');
+    if (dtf._month) k += { numeric: 'M', '2-digit': 'MM', short: 'MMM', long: 'MMMM', narrow: 'MMMMM' }[dtf._month];
+    if (dtf._weekday) k += dtf._weekday === 'long' ? 'EEEE' : dtf._weekday === 'narrow' ? 'EEEEE' : 'E';
+    if (dtf._day) k += text(dtf._day, 'd', 'dd');
+    if (dtf._dayPeriod) k += dtf._dayPeriod === 'long' ? 'BBBB' : dtf._dayPeriod === 'narrow' ? 'BBBBB' : 'B';
+    if (dtf._hour) k += (dtf._hourCycle === 'h23' || dtf._hourCycle === 'h24' ? 'H' : 'h').repeat(dtf._hour === '2-digit' ? 2 : 1);
+    if (dtf._minute) k += text(dtf._minute, 'm', 'mm');
+    if (dtf._second) k += text(dtf._second, 's', 'ss');
+    if (dtf._timeZoneName) k += 'v';
+    return k;
+  }
+
+  // A format with the options of `dtf`'s own fields (plus `extra`; `drop` removes field groups).
+  function intlRangeVariant(dtf, extra, drop) {
+    const keep = group => !(drop && drop.includes(group));
+    const options = {
+      timeZone: dtf._timeZone,
+      weekday: keep('date') ? dtf._weekday : undefined, era: keep('date') ? dtf._era : undefined,
+      year: keep('date') ? dtf._year : undefined, month: keep('date') ? dtf._month : undefined,
+      day: keep('date') ? dtf._day : undefined,
+      hour: keep('time') ? dtf._hour : undefined, minute: keep('time') ? dtf._minute : undefined,
+      second: keep('time') ? dtf._second : undefined, dayPeriod: keep('time') ? dtf._dayPeriod : undefined,
+      fractionalSecondDigits: keep('time') ? dtf._fractionalSecondDigits : undefined,
+      timeZoneName: keep('time') ? dtf._timeZoneName : undefined,
+      hourCycle: dtf._hour && keep('time') ? dtf._hourCycle : undefined, ...extra,
+    };
+    return new DateTimeFormatImpl(dtf.locale, options);
+  }
+
+  const INTL_RANGE_FORMAT = new WeakMap();
+  // ICU builds the interval skeleton from the resolved *pattern* (`y年M月d日` -> `yMd`), so the range is formatted
+  // by a format whose fields have the widths the pattern actually shows.
+  function intlRangeFormat(dtf, instantMs) {
+    if (INTL_RANGE_FORMAT.has(dtf)) return INTL_RANGE_FORMAT.get(dtf);
+    const widths = {};
+    for (const part of dtf.formatToParts(instantMs)) {
+      const twoDigit = /^0\p{Nd}$/u.test(part.value);
+      if (part.type === 'year') widths.year = /^\p{Nd}{2}$/u.test(part.value) ? '2-digit' : 'numeric';
+      else if (part.type === 'month') widths.month = /^\p{Nd}+/u.test(part.value) ? (twoDigit ? '2-digit' : 'numeric') : dtf._month;
+      else if (part.type === 'day') widths.day = twoDigit ? '2-digit' : 'numeric';
+      else if (part.type === 'hour') widths.hour = twoDigit ? '2-digit' : 'numeric';
+    }
+    const extra = {};
+    for (const key of ['year', 'month', 'day', 'hour']) if (widths[key] !== undefined && dtf['_' + key] !== undefined) extra[key] = widths[key];
+    const derived = Object.keys(extra).length ? intlRangeVariant(dtf, extra) : dtf;
+    INTL_RANGE_FORMAT.set(dtf, derived);
+    return derived;
+  }
+
+  const INTL_RANGE_GLUE = new Map();
+  // CLDR's medium date-time glue (`{1}, {0}`): the text between the date and the time of a medium/short format.
+  function intlRangeGlue(dtf) {
+    const key = dtf.locale;
+    if (INTL_RANGE_GLUE.has(key)) return INTL_RANGE_GLUE.get(key);
+    let glue = ', ';
+    try {
+      const parts = new DateTimeFormatImpl(dtf.locale, { timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short' }).formatToParts(0);
+      const isTime = part => !INTL_RANGE_DATE_TYPES.has(part.type) && part.type !== 'literal';
+      const firstTime = parts.findIndex(isTime);
+      let lastDate = -1;
+      parts.forEach((part, i) => { if (INTL_RANGE_DATE_TYPES.has(part.type)) lastDate = i; });
+      if (firstTime > lastDate && lastDate >= 0) glue = parts.slice(lastDate + 1, firstTime).map(part => part.value).join('');
+    } catch (e) { /* keep the default */ }
+    INTL_RANGE_GLUE.set(key, glue);
+    return glue;
+  }
+
+  function intlRangeParts(original, startMs, endMs, start, end) {
+    if (typeof __thaw_intl_datetime_interval !== 'function') return null;
+    const dtf = intlRangeFormat(original, startMs);
+    const sourced = (parts, source) => parts.map(part => ({ type: part.type, value: part.value, source }));
+    const finish = list => {
+      const merged = [];
+      for (const part of list) {
+        const last = merged[merged.length - 1];
+        if (last && last.type === 'literal' && part.type === 'literal' && last.source === part.source) last.value += part.value;
+        else merged.push(part);
+      }
+      return merged;
+    };
+    const single = () => sourced(original.formatToParts(startMs), 'shared');
+    // Greatest differing calendar field.
+    const eraOf = parts => (parts.year <= 0 ? 0 : 1);
+    let field = '';
+    if (eraOf(start) !== eraOf(end)) field = 'G';
+    else if (start.year !== end.year) field = 'y';
+    else if (start.month !== end.month) field = 'M';
+    else if (start.day !== end.day) field = 'd';
+    else if ((start.hour >= 12) !== (end.hour >= 12)) field = 'a';
+    else if (start.hour !== end.hour) field = 'h';
+    else if (start.minute !== end.minute) field = 'm';
+    else if (start.second !== end.second) field = 's';
+    else if (startMs !== endMs) field = 'S';
+    if (field === '') return single();
+    const hasDate = Boolean(dtf._era || dtf._year || dtf._month || dtf._weekday || dtf._day);
+    const hasTime = Boolean(dtf._dayPeriod || dtf._hour || dtf._minute || dtf._second || dtf._timeZoneName);
+    const levels = ['G', 'y', 'M', 'd', 'a', 'h', 'm', 's', 'S'];
+    let smallest = -1;
+    const note = (condition, level) => { if (condition) smallest = Math.max(smallest, levels.indexOf(level)); };
+    note(dtf._era, 'G'); note(dtf._year, 'y'); note(dtf._month, 'M'); note(dtf._weekday || dtf._day, 'd');
+    note(dtf._dayPeriod || dtf._hour, 'a'); note(dtf._hour, 'h'); note(dtf._minute, 'm'); note(dtf._second, 's');
+    note(dtf._fractionalSecondDigits !== undefined, 'S');
+    if (hasTime && !dtf._hour && !dtf._minute && !dtf._second) smallest = Math.max(smallest, levels.indexOf('a'));
+    const dateField = 'GyMd'.includes(field);
+    if (levels.indexOf(field) > smallest && !(dateField && !hasDate && hasTime)) return single();
+
+    // The format that carries the whole date-time for the fallback join (time-only formats gain a short date;
+    // a year difference the format cannot show adds the year).
+    let full = dtf;
+    let extendedFull = false;
+    if (!hasDate && hasTime && dateField) full = intlRangeVariant(dtf, { year: 'numeric', month: 'numeric', day: 'numeric' });
+    else if (dtf._day && (field === 'G' || field === 'y' || field === 'M') && (!dtf._year || !dtf._month)) {
+      // A day without the month/year that differ gains them (`1/5 – 2/14`, `Jan 5, 2024 – May 19, 2025`).
+      const extra = {};
+      if (!dtf._month) extra.month = 'numeric';
+      if (!dtf._year && field !== 'M') extra.year = 'numeric';
+      if (Object.keys(extra).length) { full = intlRangeVariant(dtf, extra); extendedFull = true; }
+    }
+    const fallbackJoin = fallback => {
+      const split = fallback.split(/\{0\}|\{1\}/);
+      const literal = text => (text ? [{ type: 'literal', value: text, source: 'shared' }] : []);
+      return finish([
+        ...literal(split[0]), ...sourced(full.formatToParts(startMs), 'startRange'), ...literal(split[1]),
+        ...sourced(full.formatToParts(endMs), 'endRange'), ...literal(split[2]),
+      ]);
+    };
+    const fallbackOnly = () => {
+      const info = JSON.parse(__thaw_intl_datetime_interval(dtf.locale, '', ''));
+      return info.fallback ? fallbackJoin(info.fallback) : null;
+    };
+    if (extendedFull) return fallbackOnly();
+    const composite = hasDate && hasTime;
+    if (composite && (dateField || field === 's' || field === 'S')) return fallbackOnly();
+    if (!hasDate && hasTime && dateField) return fallbackOnly();
+    // A date with a time range: the date stays single, the time is the interval (joined by the medium glue).
+    const timeFormat = composite ? intlRangeVariant(dtf, undefined, ['date']) : dtf;
+    const prefix = composite
+      ? [...sourced(intlRangeVariant(dtf, undefined, ['time']).formatToParts(startMs), 'shared'),
+        { type: 'literal', value: intlRangeGlue(dtf), source: 'shared' }]
+      : [];
+    const skeleton = intlRangeSkeleton(timeFormat);
+    // Interval patterns are keyed by 24-hour `H`; a month on its own never uses one.
+    const key = field === 'S' ? 's' : field === 'h' && timeFormat._hourCycle !== 'h12' && timeFormat._hourCycle !== 'h11' ? 'H' : field;
+    if (/^M+$/.test(skeleton)) return fallbackOnly();
+    const info = JSON.parse(__thaw_intl_datetime_interval(dtf.locale, skeleton, key));
+    if (!info.fallback) return null;
+    if (!info.pattern) return fallbackJoin(info.fallback);
+    // Split the pattern where its first repeated field starts.
+    const tokens = intlPatternTokens(info.pattern);
+    const seen = new Set();
+    let split = tokens.length;
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i].letter === undefined) continue;
+      const type = INTL_RANGE_FIELD_TYPE[tokens[i].letter] || tokens[i].letter;
+      if (seen.has(type)) { split = i; break; }
+      seen.add(type);
+    }
+    if (split === tokens.length) return fallbackJoin(info.fallback);
+    const halves = [tokens.slice(0, split), tokens.slice(split)];
+    const typesOf = half => new Set(half.filter(t => t.letter).map(t => INTL_RANGE_FIELD_TYPE[t.letter] || t.letter));
+    const repeated = [...typesOf(halves[0])].filter(type => typesOf(halves[1]).has(type));
+    const used = [new Set(), new Set()];
+    const sources = [timeFormat.formatToParts(startMs), timeFormat.formatToParts(endMs)];
+    const out = [];
+    for (let h = 0; h < 2; h++) {
+      const pieces = [];
+      for (const token of halves[h]) {
+        if (token.letter === undefined) { pieces.push({ type: 'literal', value: token.literal }); continue; }
+        const type = INTL_RANGE_FIELD_TYPE[token.letter];
+        const index = type === undefined ? -1 : sources[h].findIndex((part, i) => part.type === type && !used[h].has(i));
+        if (index < 0) return fallbackJoin(info.fallback);
+        used[h].add(index);
+        let value = sources[h][index].value;
+        // Parts such as `1月` or `2024 г.` carry the unit the pattern itself spells as a literal.
+        if (['year', 'month', 'day', 'hour', 'minute', 'second'].includes(type)) {
+          const digits = /^(\p{Nd}+)\P{Nd}+$/u.exec(value);
+          if (digits) value = digits[1];
+        }
+        // The pattern's own digit width for numeric month, day and hour (`M/d` over `01/05`, `HH` over `9`).
+        if ((type === 'month' || type === 'day' || type === 'hour') && /^\p{Nd}+$/u.test(value)) {
+          if (token.count === 1) value = value.replace(/^0(?=\p{Nd})/u, '');
+          else if (value.length === 1) value = `0${value}`;
+        }
+        pieces.push({ type, value, field: true });
+      }
+      const flags = pieces.map(piece => piece.field && repeated.includes(piece.type));
+      const first = flags.indexOf(true);
+      const last = flags.lastIndexOf(true);
+      pieces.forEach((piece, i) => {
+        out.push({ type: piece.type, value: piece.value, source: first >= 0 && i >= first && i <= last ? (h === 0 ? 'startRange' : 'endRange') : 'shared' });
+      });
+    }
+    return finish([...prefix, ...out]);
+  }
+
   // Real Intl's own `timeZoneName: 'shortOffset'`/`'longOffset'` (and
   // this polyfill's honest fallback for `'short'`/`'long'`/`*Generic`
   // when `jiff`'s abbreviation isn't a plain alphabetic code, or for
@@ -1221,6 +1458,12 @@
         );
         if (formatted) return formatted;
       }
+      const ranged = intlRangeParts(this, startMs, endMs, start, end);
+      // A range that collapses to one value reads as `format()` does (plain space before AM/PM).
+      if (ranged) {
+        const text = ranged.map(part => part.value).join('');
+        return ranged.every(part => part.source === 'shared') ? text.replace(/\u202f/g, ' ') : text;
+      }
       const startParts = this.formatToParts(startMs);
       if (startMs === endMs) return startParts.map(part => part.value).join('');
       const { shared, startMiddle, endMiddle, trailing } = intlPartitionRange(
@@ -1262,6 +1505,8 @@
         );
         if (parts.length) return parts;
       }
+      const ranged = intlRangeParts(this, startMs, endMs, start, end);
+      if (ranged) return ranged;
       const startParts = this.formatToParts(startMs);
       if (startMs === endMs) {
         return startParts.map(part => ({ ...part, source: 'shared' }));

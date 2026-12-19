@@ -665,6 +665,55 @@ fn intl_datetime_skeleton_parts_json(
     )
 }
 
+/// `__thaw_intl_datetime_interval(locale, skeleton, field) -> JSON {"fallback", "pattern"}`: the locale's CLDR
+/// interval fallback (`{0} - {1}`) and, for the best-matching interval skeleton of `skeleton`, the pattern for the
+/// greatest-difference calendar field `field` (`y`, `M`, `d`, `a`, `h`, `m`; `""` when there is none).
+fn intl_datetime_interval(locale_tag: &str, skeleton: &str, field: &str) -> String {
+    use std::str::FromStr;
+
+    let Ok(locale) = icu_locale::Locale::from_str(locale_tag) else {
+        return String::new();
+    };
+    // The locale's calendar (explicit `-u-ca-` or its CLDR default, `buddhist` for `th`), as `DateTimeFormatter` resolves it.
+    let curated_locale = data_locale(&locale);
+    let mut prefs = icu_datetime::DateTimeFormatterPreferences::from(&curated_locale);
+    prefs.calendar_algorithm = icu_datetime::DateTimeFormatterPreferences::from(&locale).calendar_algorithm;
+    let calendar = icu_datetime::DateTimeFormatter::try_new_unstable(
+        &thaw_icu_data::ThawIcuDataProvider,
+        prefs,
+        icu_datetime::fieldsets::YMD::medium(),
+    )
+    .ok()
+    .and_then(|probe| skeleton_calendar_name(probe.calendar().kind()))
+    .unwrap_or("gregorian");
+    let table = thaw_icu_data::datetime_intervals(calendar, &skeleton_locale_tag(&locale))
+        .or_else(|| thaw_icu_data::datetime_intervals(calendar, resolve_curated_locale(&locale.id)))
+        .or_else(|| thaw_icu_data::datetime_intervals("gregorian", &skeleton_locale_tag(&locale)))
+        .or_else(|| thaw_icu_data::datetime_intervals("gregorian", resolve_curated_locale(&locale.id)));
+    let Some((fallback, rows)) = table else {
+        return String::new();
+    };
+    let mut pattern = "";
+    if let Some(requested) = parse_skeleton(skeleton).filter(|fields| !fields.is_empty()) {
+        let dummy: Pattern<'static> = "d".parse().expect("valid pattern");
+        let candidates: Vec<(Vec<Field>, Pattern<'static>)> = rows
+            .iter()
+            .map(|(key, _)| (parse_skeleton(key).unwrap_or_default(), dummy.clone()))
+            .collect();
+        if let Some(best) = find_best_skeleton(&candidates, &requested) {
+            if best.missing_fields == 0 {
+                let index = candidates
+                    .iter()
+                    .position(|(fields, _)| std::ptr::eq(fields.as_ptr(), best.skeleton.as_ptr()));
+                if let Some(index) = index {
+                    pattern = rows[index].1.iter().find(|(key, _)| *key == field).map_or("", |(_, value)| value);
+                }
+            }
+        }
+    }
+    serde_json::json!({ "fallback": fallback, "pattern": pattern }).to_string()
+}
+
 /// `__thaw_intl_datetime_skeleton_parts(locale, options_json,
 /// zoned_parts_json) -> parts JSON`, or `"[]"` when skeleton matching
 /// isn't available (caller then falls back to the icu4x field-set
