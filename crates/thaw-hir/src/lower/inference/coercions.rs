@@ -1676,10 +1676,12 @@ impl<'a> FnLowerer<'a> {
             ));
         }
         if *declared == HirType::JsValue
-            && matches!(
+            && (matches!(
                 inferred,
                 HirType::Array(_) | HirType::Tuple(_) | HirType::Object(_) | HirType::Dictionary(_)
-            )
+                    | HirType::F64 | HirType::Bool
+            ) || matches!(&inferred, HirType::Optional(inner)
+                if matches!(inner.as_ref(), HirType::F64 | HirType::Bool | HirType::Str)))
         {
             if native_type_contains_symbol(&inferred) {
                 return Ok(HirExpr::Call(

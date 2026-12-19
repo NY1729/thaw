@@ -1219,7 +1219,7 @@ fn lower_function_statements(
             HirType::Array(Box::new(HirType::Bool)),
             HirExpr::ArrayLit(Vec::new()),
         ));
-        let lowered_generator_body = lowerer.lower_stmts(statements)?;
+        let lowered_generator_body = inline_generator_loops(lowerer.lower_stmts(statements)?, &values);
         if hir_type_contains_dynamic(declared_ret) {
             let (yielded, returned) =
                 lowerer.infer_generator_types(&lowered_generator_body, &values, &returns)?;
