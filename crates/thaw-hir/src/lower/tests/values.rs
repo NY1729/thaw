@@ -4478,3 +4478,11 @@ fn from_entries_accepts_a_json_entry_source_and_a_bool_union_member_reads_undefi
          }",
     );
 }
+
+#[test]
+fn replace_callback_default_parameter_over_dynamic_group_lowers() {
+    let program = lower(
+        "function main(): void { console.log('ab'.replace(/(a)(x)?/g, (_, k, b = '') => k + b)); }",
+    );
+    assert!(!program.functions.is_empty());
+}
