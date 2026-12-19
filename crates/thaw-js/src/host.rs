@@ -3609,8 +3609,15 @@ fn uncaught_report_text(it: &mut Interp, v: &Value) -> String {
     else {
         return console_text(it, v);
     };
+    // a Node-internal error (hidden `\0node` flag) with an `ERR_` code prints as `Name [CODE]: message`
+    let name = match (it.get(v, "\0node"), it.get(v, "code")) {
+        (Ok(Value::Str(_)), Ok(Value::Str(code))) if code.starts_with("ERR_") => {
+            format!("{name} [{code}]")
+        }
+        _ => name.to_string(),
+    };
     let mut text = if message.is_empty() {
-        name.to_string()
+        name
     } else {
         format!("{name}: {message}")
     };

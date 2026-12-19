@@ -4496,3 +4496,16 @@ fn switch_narrowed_union_property_as_method_argument_lowers() {
     );
     assert!(!program.functions.is_empty());
 }
+
+#[test]
+fn typeof_const_object_annotations_lower() {
+    let program = lower(
+        "const Category = { Tool: 'tool', Food: 'food' } as const;\n\
+         type Category = (typeof Category)[keyof typeof Category];\n\
+         const Limits = { max: 10, min: 1 };\n\
+         function label(category: Category): string { return category === Category.Tool ? 'tools' : 'food'; }\n\
+         function span(limits: typeof Limits): number { return limits.max - limits.min; }\n\
+         function main(): void { console.log(label(Category.Food), span(Limits)); }",
+    );
+    assert!(program.functions.iter().any(|function| function.name == "span"));
+}
