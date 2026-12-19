@@ -2197,6 +2197,31 @@ impl<'ctx> HirCompiler<'ctx> {
         let [milliseconds] = args else {
             return Err("sleep expects exactly one millisecond argument".to_string());
         };
+        // `sleep(0)` is the back-edge yield of an async loop: it is a promise-job hop, not a timer turn, so
+        // nextTick callbacks and timers wait until the loop's microtask chain drains (Node's `await` in a loop).
+        if matches!(milliseconds, HirExpr::Lit(HirLit::F64(zero)) if *zero == 0.0) {
+            let promise = self
+                .builder
+                .build_call(self.module.get_function("thaw_promise_new").unwrap(), &[], "yield_promise")
+                .map_err(|e| e.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "thaw_promise_new returned no value".to_string())?;
+            // a non-null sentinel payload, as the timer queue resolves a sleep
+            let sentinel = self
+                .context
+                .i64_type()
+                .const_int(8, false)
+                .const_to_pointer(self.context.ptr_type(AddressSpace::default()));
+            self.builder
+                .build_call(
+                    self.module.get_function("thaw_promise_resolve").unwrap(),
+                    &[promise.into(), sentinel.into()],
+                    "yield_resolve",
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(promise);
+        }
         let milliseconds = self.compile_expr(milliseconds)?.into_float_value();
         let milliseconds = self
             .builder
