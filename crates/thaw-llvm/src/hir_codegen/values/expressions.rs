@@ -906,33 +906,38 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.builder.position_at_end(check_frozen);
                 // While no descriptor flag / integrity state / deleted field exists anywhere, every field has the
                 // default flags (7: writable | enumerable | configurable): skip the runtime lookup.
-                let meta_used = self.object_meta_used()?;
-                let function = self.current_function();
-                let flags_lookup = self.context.append_basic_block(function, "object_write_flags_lookup");
-                let flags_done = self.context.append_basic_block(function, "object_write_flags_done");
-                let flags_skipped = self.builder.get_insert_block().ok_or("no insert block")?;
-                self.builder.build_conditional_branch(meta_used, flags_lookup, flags_done)
-                    .map_err(|error| error.to_string())?;
-                self.builder.position_at_end(flags_lookup);
-                let property = self.compile_expr(&HirExpr::Lit(HirLit::Str(field.clone())))?
-                    .into_pointer_value();
-                let looked_up = self.builder.build_call(
-                    self.module.get_function("thaw_object_property_flags").unwrap(),
-                    &[object.into(), property.into()], "object_write_property_flags",
-                )
-                    .map_err(|error| error.to_string())?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or("thaw_object_property_flags returned no value")?
-                    .into_int_value();
-                let flags_lookup_end = self.builder.get_insert_block().ok_or("no insert block")?;
-                self.builder.build_unconditional_branch(flags_done).map_err(|error| error.to_string())?;
-                self.builder.position_at_end(flags_done);
-                let default_flags = self.context.i8_type().const_int(7, false);
-                let flags_phi = self.builder.build_phi(self.context.i8_type(), "object_write_flags")
-                    .map_err(|error| error.to_string())?;
-                flags_phi.add_incoming(&[(&default_flags, flags_skipped), (&looked_up, flags_lookup_end)]);
-                let flags = flags_phi.as_basic_value().into_int_value();
+                let flags = if self.assume_meta_unused {
+                    // the hot half of a split initializer: metadata is unused, so every field has the default flags
+                    self.context.i8_type().const_int(7, false)
+                } else {
+                    let meta_used = self.object_meta_used()?;
+                    let function = self.current_function();
+                    let flags_lookup = self.context.append_basic_block(function, "object_write_flags_lookup");
+                    let flags_done = self.context.append_basic_block(function, "object_write_flags_done");
+                    let flags_skipped = self.builder.get_insert_block().ok_or("no insert block")?;
+                    self.builder.build_conditional_branch(meta_used, flags_lookup, flags_done)
+                        .map_err(|error| error.to_string())?;
+                    self.builder.position_at_end(flags_lookup);
+                    let property = self.compile_expr(&HirExpr::Lit(HirLit::Str(field.clone())))?
+                        .into_pointer_value();
+                    let looked_up = self.builder.build_call(
+                        self.module.get_function("thaw_object_property_flags").unwrap(),
+                        &[object.into(), property.into()], "object_write_property_flags",
+                    )
+                        .map_err(|error| error.to_string())?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or("thaw_object_property_flags returned no value")?
+                        .into_int_value();
+                    let flags_lookup_end = self.builder.get_insert_block().ok_or("no insert block")?;
+                    self.builder.build_unconditional_branch(flags_done).map_err(|error| error.to_string())?;
+                    self.builder.position_at_end(flags_done);
+                    let default_flags = self.context.i8_type().const_int(7, false);
+                    let flags_phi = self.builder.build_phi(self.context.i8_type(), "object_write_flags")
+                        .map_err(|error| error.to_string())?;
+                    flags_phi.add_incoming(&[(&default_flags, flags_skipped), (&looked_up, flags_lookup_end)]);
+                    flags_phi.as_basic_value().into_int_value()
+                };
                 let writable = self.builder.build_and(
                     flags, self.context.i8_type().const_int(1, false),
                     "object_write_writable_bit",

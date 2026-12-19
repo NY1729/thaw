@@ -4488,6 +4488,17 @@ fn replace_callback_default_parameter_over_dynamic_group_lowers() {
 }
 
 #[test]
+fn generic_class_instance_field_without_annotation_lowers() {
+    let program = lower(
+        "interface Item { sku: string; }\n\
+         class Repo<T> { items: T[] = []; }\n\
+         class Inv { readonly repo = new Repo<Item>(); }\n\
+         function main(): void { console.log(new Inv().repo.items.length); }",
+    );
+    assert!(program.functions.iter().any(|function| function.name == "main"));
+}
+
+#[test]
 fn typeof_const_object_annotations_lower() {
     let program = lower(
         "const Category = { Tool: 'tool', Food: 'food' } as const;\n\

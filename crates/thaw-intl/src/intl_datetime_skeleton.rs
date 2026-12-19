@@ -500,6 +500,50 @@ fn flexible_period_without_hour_pattern(
     Some(pattern_from_items(filtered))
 }
 
+/// Index of a field in CLDR `appendItems` order `[era, year, month, weekday, day]`
+/// (also ICU's field order, which decides which field gets appended).
+fn append_index(field: &Field) -> Option<usize> {
+    match field.symbol {
+        FieldSymbol::Era => Some(0),
+        FieldSymbol::Year(_) => Some(1),
+        FieldSymbol::Month(_) => Some(2),
+        FieldSymbol::Weekday(_) => Some(3),
+        FieldSymbol::Day(_) => Some(4),
+        _ => None,
+    }
+}
+
+/// Best pattern for the date fields. When no available skeleton covers every requested field
+/// (`{weekday, month}`), ICU matches the rest and appends the highest-order field through the
+/// locale's `appendItems` (`January Friday`, `AD (month: January)`).
+fn date_pattern_with_appends(
+    skeletons: &[(Vec<Field>, Pattern<'static>)],
+    append: Option<&[(&str, &str); 5]>,
+    fields: &[Field],
+) -> Option<Pattern<'static>> {
+    let plain = |fields: &[Field]| match get_best_available_format_pattern(skeletons, fields) {
+        BestSkeleton::AllFieldsMatch(p) | BestSkeleton::MissingOrExtraFields(p) => Some(p),
+        BestSkeleton::NoMatch => None,
+    };
+    let lacking = find_best_skeleton(skeletons, fields).is_some_and(|m| {
+        fields.iter().any(|f| !m.skeleton.iter().any(|s| skeleton_cmp(s.symbol, f.symbol) == CmpOrdering::Equal))
+    });
+    let Some(append) = append.filter(|_| lacking && fields.len() > 1) else {
+        return plain(fields);
+    };
+    let ranks: Option<Vec<usize>> = fields.iter().map(append_index).collect();
+    let Some(ranks) = ranks else { return plain(fields) };
+    let top = (0..fields.len()).max_by_key(|&i| ranks[i])?;
+    let rest: Vec<Field> =
+        fields.iter().enumerate().filter(|&(i, _)| i != top).map(|(_, f)| *f).collect();
+    let base = date_pattern_with_appends(skeletons, Some(append), &rest)?;
+    let added = plain(&fields[top..=top])?;
+    let (format, name) = append[ranks[top]];
+    let quoted = format!("'{}'", name.replace('\'', "''"));
+    let glue = format.replace("{2}", &quoted).parse::<GenericPattern>().ok()?;
+    glue.combined(added, base).ok()
+}
+
 /// Matches a full requested field set (date and/or time) against the
 /// locale's `availableFormats` table and returns the final pattern,
 /// combining date and time with `glue` (`[full, long, medium, short]`)
@@ -507,6 +551,7 @@ fn flexible_period_without_hour_pattern(
 pub fn create_best_pattern_for_fields(
     skeletons: &[(Vec<Field>, Pattern<'static>)],
     glue: &[&str],
+    append: Option<&[(&str, &str); 5]>,
     fields: &[Field],
     hour_symbol: Option<FieldSymbol>,
 ) -> Option<Pattern<'static>> {
@@ -531,10 +576,7 @@ pub fn create_best_pattern_for_fields(
     let date_pattern = if date_fields.is_empty() {
         None
     } else {
-        match get_best_available_format_pattern(skeletons, &date_fields) {
-            BestSkeleton::AllFieldsMatch(p) | BestSkeleton::MissingOrExtraFields(p) => Some(p),
-            BestSkeleton::NoMatch => None,
-        }
+        date_pattern_with_appends(skeletons, append, &date_fields)
     };
     let time_pattern = if time_fields.is_empty() {
         None

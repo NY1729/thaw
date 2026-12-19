@@ -1676,10 +1676,12 @@ impl<'a> FnLowerer<'a> {
             ));
         }
         if *declared == HirType::JsValue
-            && matches!(
+            && (matches!(
                 inferred,
                 HirType::Array(_) | HirType::Tuple(_) | HirType::Object(_) | HirType::Dictionary(_)
-            )
+                    | HirType::F64 | HirType::Bool
+            ) || matches!(&inferred, HirType::Optional(inner)
+                if matches!(inner.as_ref(), HirType::F64 | HirType::Bool | HirType::Str)))
         {
             if native_type_contains_symbol(&inferred) {
                 return Ok(HirExpr::Call(
@@ -2001,9 +2003,14 @@ impl<'a> FnLowerer<'a> {
             // lambdas that call the producer) so the `any` view behaves
             // like a JS Generator.
             if is_generator_producer_type(&actual) {
-                if !matches!(&actual, HirType::Function(_, result) if matches!(result.as_ref(), HirType::Array(_))) {
-                    return Err("cannot coerce an async Generator to a dynamic (any) value".into());
+                let is_async_generator = matches!(&actual, HirType::Function(_, result)
+                    if matches!(result.as_ref(), HirType::Promise(inner) if matches!(inner.as_ref(), HirType::Array(_))));
+                if !is_async_generator
+                    && !matches!(&actual, HirType::Function(_, result) if matches!(result.as_ref(), HirType::Array(_)))
+                {
+                    return Err("cannot coerce a generator to a dynamic (any) value".into());
                 }
+                let iterator_key = if is_async_generator { "\u{1f}@@asyncIterator" } else { "\u{1f}@@iterator" };
                 let mut bindings = Vec::new();
                 let object = self.generator_protocol_object(
                     &value, &actual, swc_common::DUMMY_SP, swc_common::SyntaxContext::empty(),
@@ -2027,7 +2034,7 @@ impl<'a> FnLowerer<'a> {
                         Box::new(HirExpr::Block(vec![
                             HirStmt::Expr(HirExpr::JsonSet(
                                 Box::new(HirExpr::Var(name.clone())),
-                                Box::new(HirExpr::Lit(HirLit::Str("\u{1f}@@iterator".into()))),
+                                Box::new(HirExpr::Lit(HirLit::Str(iterator_key.into()))),
                                 Box::new(iterator),
                                 HirType::Function(Vec::new(), Box::new(HirType::Json)),
                                 false,

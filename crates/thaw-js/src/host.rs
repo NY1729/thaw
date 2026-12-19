@@ -8748,7 +8748,9 @@ pub fn to_value(it: &mut Interp, n: &Native) -> Value {
             let o = it.plain();
             for (k, v) in fields {
                 let v = to_value(it, v);
-                crate::put(&o, k, v);
+                // A Symbol member (a compiled generator's `\u{1f}@@iterator`) crosses as wire text.
+                let key = symbol_aware_key(it, k).unwrap_or_else(|_| k.clone());
+                crate::put(&o, &key, v);
             }
             Value::Object(o)
         }

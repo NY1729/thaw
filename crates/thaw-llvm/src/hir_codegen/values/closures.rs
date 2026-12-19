@@ -2144,6 +2144,15 @@ impl<'ctx> HirCompiler<'ctx> {
             .map(|param| param.ty.clone())
             .collect::<Vec<_>>();
         let function_type = self.function_type(&param_types, ret)?;
+        // An identical generated lambda was compiled before: point this closure at that function.
+        let dedupe_key = self.lambda_dedupe_key(captures, params, ret, body);
+        if let Some((entry, this_adapter, symbol)) =
+            dedupe_key.as_ref().and_then(|key| self.lambda_dedupe.get(key)).cloned()
+        {
+            let closure = self.allocate_lambda_environment(entry, this_adapter, captures)?;
+            self.last_lambda_symbol = Some(symbol);
+            return Ok(closure.into());
+        }
         let name = format!("__thaw_lambda_{}", self.next_lambda);
         self.next_lambda += 1;
         let function = self
@@ -2330,6 +2339,9 @@ impl<'ctx> HirCompiler<'ctx> {
         self.arena_variables = saved_arena_variables;
         self.builder.position_at_end(parent_block);
         result?;
+        if let Some(key) = dedupe_key {
+            self.lambda_dedupe.insert(key, (entry, this_adapter, name.clone()));
+        }
         self.last_lambda_symbol = Some(name.clone());
         Ok(closure.into())
     }

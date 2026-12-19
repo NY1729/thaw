@@ -325,6 +325,77 @@ fn generator_statements_emit_value(statements: &[HirStmt], values: &str) -> bool
     })
 }
 
+fn statements_return_early(statements: &[HirStmt]) -> bool {
+    statements.iter().any(|statement| match statement {
+        HirStmt::Return(_) => true,
+        HirStmt::If(_, then_body, else_body) => {
+            statements_return_early(then_body) || statements_return_early(else_body)
+        }
+        HirStmt::While(_, body) | HirStmt::Finally(body, _) => statements_return_early(body),
+        HirStmt::Try(body, _, catch_body, _) => {
+            statements_return_early(body) || statements_return_early(catch_body)
+        }
+        _ => false,
+    })
+}
+
+/// A `for`/`for await` over a generator source is lowered as an immediately called lambda that owns the source
+/// producer. A `yield` inside it cannot suspend the enclosing generator's state machine, so a loop that emits
+/// values and never returns early is spliced back into the generator body (the producer becomes a local).
+pub(crate) fn inline_generator_loops(statements: Vec<HirStmt>, values: &str) -> Vec<HirStmt> {
+    let mut out = Vec::with_capacity(statements.len());
+    for statement in statements {
+        let inlinable = match &statement {
+            HirStmt::Expr(HirExpr::AwaitPromise(call, _)) => inlinable_loop_call(call, values),
+            HirStmt::Expr(call) => inlinable_loop_call(call, values),
+            _ => false,
+        };
+        match statement {
+            HirStmt::Expr(expr) if inlinable => {
+                let call = match expr {
+                    HirExpr::AwaitPromise(call, _) => *call,
+                    call => call,
+                };
+                let HirExpr::Call(callee, mut args) = call else { unreachable!() };
+                let HirExpr::Lambda(_, mut params, _, body) = *callee else { unreachable!() };
+                let HirExpr::Block(mut inner) = *body else { unreachable!() };
+                if matches!(inner.last(), Some(HirStmt::Return(None))) {
+                    inner.pop();
+                }
+                let param = params.remove(0);
+                out.push(HirStmt::Let(param.name, param.ty, args.remove(0)));
+                out.extend(inline_generator_loops(inner, values));
+            }
+            HirStmt::If(condition, then_body, else_body) => out.push(HirStmt::If(
+                condition,
+                inline_generator_loops(then_body, values),
+                inline_generator_loops(else_body, values),
+            )),
+            HirStmt::While(condition, body) => {
+                out.push(HirStmt::While(condition, inline_generator_loops(body, values)))
+            }
+            HirStmt::Try(body, name, catch_body, finally) => out.push(HirStmt::Try(
+                inline_generator_loops(body, values),
+                name,
+                inline_generator_loops(catch_body, values),
+                finally,
+            )),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn inlinable_loop_call(call: &HirExpr, values: &str) -> bool {
+    let HirExpr::Call(callee, args) = call else { return false };
+    let HirExpr::Lambda(_, params, _, body) = callee.as_ref() else { return false };
+    let HirExpr::Block(inner) = body.as_ref() else { return false };
+    args.len() == 1
+        && params.len() == 1
+        && generator_statements_emit_value(inner, values)
+        && !statements_return_early(&inner[..inner.len().saturating_sub(1)])
+}
+
 fn generator_placeholder(ty: &HirType) -> Option<HirExpr> {
     Some(match ty {
         HirType::F64 => HirExpr::Lit(HirLit::F64(0.0)),
