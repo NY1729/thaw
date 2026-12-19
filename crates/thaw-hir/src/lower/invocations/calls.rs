@@ -7085,13 +7085,20 @@ impl<'a> FnLowerer<'a> {
                 }
                 self.lower_expr(&Expr::Call(from))
             }
-            "dispose" | "asyncDispose" => {
+            "dispose" | "asyncDispose" | "asyncIterator" => {
                 // `obj[Symbol.dispose]()` / `obj[Symbol.asyncDispose]()`
                 // invoke the method stored under the symbol's sentinel key.
                 // Re-enter the ordinary field-call path with a computed
                 // string key so the receiver-aware method call is reused.
                 if !call.args.is_empty() {
                     return Err(format!("`[Symbol.{symbol}]()` expects no arguments"));
+                }
+                // A compiled async generator is its own async iterator.
+                if symbol == "asyncIterator" {
+                    let receiver = self.lower_expr(&member.obj)?;
+                    if is_generator_producer_type(&self.infer_expr_type(&receiver)?) {
+                        return Ok(receiver);
+                    }
                 }
                 let synthetic = CallExpr {
                     span: call.span,
