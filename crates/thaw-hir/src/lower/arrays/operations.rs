@@ -337,6 +337,12 @@ impl<'a> FnLowerer<'a> {
         ];
         let callback_call =
             self.lower_array_callback_call(&callback_name, params, &available)?;
+        // A reducer lowered with a dynamic (Json) result still has to leave the accumulator in its own type.
+        let callback_call = if self.infer_expr_type(&callback_call)? == accumulator_type {
+            callback_call
+        } else {
+            self.coerce_to_declared(&accumulator_type, callback_call)?
+        };
         let accumulate = if initial.is_some() {
             HirStmt::Expr(HirExpr::Assign(
                 accumulator_name.clone(),
