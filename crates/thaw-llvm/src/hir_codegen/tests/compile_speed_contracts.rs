@@ -95,3 +95,37 @@ fn error_inspector_is_linked_only_for_programs_that_can_throw() {
         assert!(ir.contains("call void @thaw_runtime_set_error_inspector"), "{source}\n{ir}");
     }
 }
+
+// A plain numeric class initializer is split: the hot half is one `__thaw_object_meta_slot` check that calls the cold
+// half (the full original body, with every accessor and descriptor-flag lookup) when metadata is in use, and then
+// plain stores with no lookup of its own. Dropping the check, or leaving a lookup in the hot half, must fail here.
+#[test]
+fn split_initializer_hot_half_checks_metadata_once_and_the_cold_half_keeps_the_lookups() {
+    let ir = compile_speed_ir(
+        r#"
+        class P { x: number; y: number; constructor(x: number, y: number) { this.x = x; this.y = y; } }
+        class S { name: string; constructor(name: string) { this.name = name; } }
+        class D extends P { z: number; constructor(x: number, y: number, z: number) { super(x, y); this.z = z; } }
+        function main(): void { console.log(new P(1, 2).x, new S("a").name, new D(1, 2, 3).z); }
+    "#,
+    );
+    let body = |name: &str| -> String {
+        let start = ir.find(&format!("define internal ptr @{name}(")).unwrap_or_else(|| panic!("no {name}:\n{ir}"));
+        let rest = &ir[start..];
+        rest[..rest.find("\n}\n").expect("function end")].to_string()
+    };
+    let (hot, cold) = (body("__thaw_class_P_initialize"), body("__thaw_class_P_initialize_cold"));
+    assert!(hot.contains("load atomic i8, ptr @__thaw_object_meta_slot acquire"), "hot half lost its metadata check:\n{hot}");
+    assert!(hot.contains("call ptr @__thaw_class_P_initialize_cold("), "hot half does not reach the cold half:\n{hot}");
+    assert!(
+        hot.contains("br i1 %object_meta_set, label %initializer_cold, label %initializer_hot"),
+        "the cold half must be chosen by the loaded metadata flag, not a constant:\n{hot}"
+    );
+    for lookup in ["thaw_object_property_flags", "thaw_object_accessor"] {
+        assert!(!hot.contains(lookup), "hot half does its own `{lookup}`:\n{hot}");
+        assert!(cold.contains(lookup), "cold half lost `{lookup}`:\n{cold}");
+    }
+    assert!(!ir.contains("__thaw_class_S_initialize_cold"), "a string-field initializer must stay whole");
+    assert!(!ir.contains("__thaw_class_D_initialize_cold"), "an initializer with a base call must stay whole");
+    assert!(body("__thaw_class_S_initialize").contains("thaw_object_property_flags"), "the whole initializer keeps its lookups");
+}
