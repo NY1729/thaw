@@ -70,14 +70,6 @@
    "kind": "DIFF"
   },
   {
-   "id": "stdio.big-one-write",
-   "kind": "DIFF"
-  },
-  {
-   "id": "stdio.big-async-exit",
-   "kind": "DIFF"
-  },
-  {
    "id": "stdio.log-then-throw-merged",
    "kind": "DIFF"
   },
