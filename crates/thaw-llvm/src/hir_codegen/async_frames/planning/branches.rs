@@ -77,6 +77,12 @@ impl<'ctx> HirCompiler<'ctx> {
             },
         ));
 
+        // A rejection caught by an enclosing `catch` leaves this `if` too: its branch guards are switched off with
+        // the try guard, as a loop's guards are, so the rest of the branch does not run on the resumed frame.
+        let branch_handler = rejection_handler.map(|mut handler| {
+            handler.disable_guards.extend([then_guard.clone(), else_guard.clone()]);
+            handler
+        });
         for stmt in then_body {
             self.append_guarded_async_stmt(
                 segments,
@@ -87,7 +93,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 frame_names,
                 extra_locals,
                 guarded_rethrow_handlers,
-                rejection_handler.clone(),
+                branch_handler.clone(),
                 next_temporary,
                 next_guard,
             )?;
@@ -102,7 +108,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 frame_names,
                 extra_locals,
                 guarded_rethrow_handlers,
-                rejection_handler.clone(),
+                branch_handler.clone(),
                 next_temporary,
                 next_guard,
             )?;
