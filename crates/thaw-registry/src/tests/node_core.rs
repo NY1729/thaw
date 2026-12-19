@@ -920,13 +920,13 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
           session._frame(0, 1, incoming.id, Buffer.from('x'));
           var updates = frames.filter(function(value) { return value[3] === 8; }).map(function(value) { return value[8]; });
           var normal = session.request({ ':path': '/normal' });
-          normal.readableEnded = normal.writableEnded = true; normal._maybeClose();
+          normal._readableState.endEmitted = normal.writableEnded = true; normal._maybeClose();
           var paused = session.request({ ':path': '/paused' }, { endStream: true }), pausedEvents = [];
           paused.pause(); paused.on('data', function(value) { pausedEvents.push('data:' + value.toString()); });
           paused.on('end', function() { pausedEvents.push('end'); });
           paused.on('close', function() { pausedEvents.push('close'); });
           session._frame(0, 1, paused.id, Buffer.from('body'));
-          var beforeResume = [session._streams.has(paused.id), paused.closed, !!paused.readableEnded, paused._chunks.length, pausedEvents.length];
+          var beforeResume = [session._streams.has(paused.id), paused.closed, !!paused.readableEnded, paused._readableState.buffer.length, pausedEvents.length];
           paused.resume();
           var closeOnData = 0, callbackResults = [], finishes = 0;
           session._send = function(value) { frames.push(Buffer.from(value)); if (value[3] === 0 && value[8] === closeOnData) { var active = session._streams.get(closeOnData); if (active) active.close(); } return true; };
@@ -940,7 +940,7 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
           empty.on('finish', function() { finishes++; });
           closeOnData = empty.id;
           empty.end(function(error) { callbackResults.push(error ? 'empty-failed' : 'empty-success'); });
-          return Promise.resolve().then(function() { return [events, localData, session._streams.has(local.id), session._streams.has(peer.id), session._streams.has(normal.id), ended, updates, beforeResume, pausedEvents, session._streams.has(paused.id), callbackResults, finishes, beforePositiveWindow === afterPositiveWindow, !!positive.writableEnded, !!empty.writableEnded]; });
+          return new Promise(function(resolve) { setImmediate(resolve); }).then(function() { return [events, localData, session._streams.has(local.id), session._streams.has(peer.id), session._streams.has(normal.id), ended, updates, beforeResume, pausedEvents, session._streams.has(paused.id), callbackResults, finishes, beforePositiveWindow === afterPositiveWindow, !!positive.writableEnded, !!empty.writableEnded]; });
         };"#,
     )
     .unwrap();
@@ -948,7 +948,7 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
     let (bundle, _, _, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[["local-close","peer-aborted","peer-close","local-failed","peer-failed"],0,false,false,false,0,[0],[true,false,false,1,0],["data:body","end","close"],false,["positive-failed","empty-failed"],0,true,false,false]"#);
+    assert_eq!(result, r#"[["local-close","peer-aborted","peer-close","local-failed","peer-failed"],0,false,false,false,0,[0,5],[true,false,false,1,0],["data:body","end","close"],false,["positive-failed","empty-failed"],0,true,false,false]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -1066,7 +1066,7 @@ module.exports = function () {
   var raised = [first._receiveWindow, second._receiveWindow];
   session._frame(0, 0, first.id, Buffer.from('ab'));
   var updates = frames.filter(function(value) { return value[3] === 8; }).length;
-  return [original, reduced, newWindow, rejected, raised[0], raised[1], received, first._receiveWindow, updates];
+  return new Promise(function(resolve) { setImmediate(function() { resolve([original, reduced, newWindow, rejected, raised[0], raised[1], received, first._receiveWindow, updates]); }); });
 };"#,
     )
     .unwrap();
@@ -2415,7 +2415,7 @@ module.exports = function() {
     var session = new http2.Http2Session(empty ? 999991 : 999992, false, 'tcp'), stream = new http2.Http2Stream(session, 1), marker = new Error('finish marker'), events = [], caught = false;
     session._send = function() { return true; };
     session._streams.set(1, stream);
-    stream.readableEnded = true;
+    stream._readableState.endEmitted = true;
     stream.on('finish', function() { events.push('finish'); throw marker; });
     stream.on('close', function() { events.push('close'); if (empty) throw new Error('close marker'); });
     try { if (empty) stream.end(function(error) { events.push(error ? 'callback:failure' : 'callback:ok'); });
@@ -2430,7 +2430,7 @@ module.exports = function() {
     session._send = function() {
       if (!server && !stream) {
         stream = session._streams.get(1);
-        stream.readableEnded = true;
+        stream._readableState.endEmitted = true;
         stream.on('finish', function() { events.push('finish'); throw marker; });
         stream.on('close', function() { events.push('close'); });
       }
@@ -2439,7 +2439,7 @@ module.exports = function() {
     if (server) {
       stream = new http2.ServerHttp2Stream(session, 2);
       session._streams.set(2, stream);
-      stream.readableEnded = true;
+      stream._readableState.endEmitted = true;
       stream.on('finish', function() { events.push('finish'); throw marker; });
       stream.on('close', function() { events.push('close'); throw new Error('close marker'); });
     }
@@ -2671,7 +2671,7 @@ module.exports = function() {
   safeDestroy(throwing);
   var finalStream = new http2.ServerHttp2Stream(throwing, 1);
   throwing._streams.set(1, finalStream);
-  finalStream.readableEnded = true;
+  finalStream._readableState.endEmitted = true;
   finalStream.on('finish', function() { throw marker; });
   throwing.close(function(error) { if (!error) throwingClosed++; });
   var caughtFinish = false;
