@@ -5543,7 +5543,13 @@ impl<'a> FnLowerer<'a> {
                 && (!generic_placeholder)
                     .then_some(expected)
                     .flatten()
-                    .is_none_or(|ty| matches!(ty, HirType::Dynamic | HirType::Json | HirType::JsValue))
+                    .is_none_or(|ty| {
+                        matches!(ty, HirType::Dynamic | HirType::Json | HirType::JsValue)
+                            // A thaw-js function taking a callback (`promisify(gzip)`) gets the real function, not a typed
+                            // stub that treats the callback `promisify` appends as its options argument.
+                            || (matches!(ty, HirType::Function(..) | HirType::CallableFunction(..))
+                                && matches!(crate::lower::dynamic_or_wrapper_symbol(&callee_name), Some((DynamicBackend::ThawJs, _))))
+                    })
             {
                 self.ambient_js_export_argument(&argument.expr, argument.spread.is_some())
             } else {

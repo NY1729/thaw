@@ -130,6 +130,15 @@ fn dynamic_symbol(name: &str) -> Option<(DynamicBackend, String)> {
         .map(|symbol| (backend, symbol))
 }
 
+/// `dynamic_symbol`, also for the typed wrapper (`__thaw_typed_wrapper_tjs_<hex>`) the bridge generates around a thaw-js
+/// function: it names the same real JS function.
+fn dynamic_or_wrapper_symbol(name: &str) -> Option<(DynamicBackend, String)> {
+    dynamic_symbol(name).or_else(|| {
+        let hex = name.strip_prefix("__thaw_typed_wrapper_tjs_")?;
+        dynamic_symbol(&format!("__thaw_typed_tjs_{hex}"))
+    })
+}
+
 /// Module values (`__thaw_value_<pkg>_<Class>`) that are JS-realm classes, mapped to their `<pkg>::<Class>` key.
 /// A program that uses such a class as a value (`Transform.prototype`) binds `extends Transform` to the value
 /// local instead of the constructor symbol; this table lets the class layout still recognise the base.
