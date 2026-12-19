@@ -1292,6 +1292,22 @@ impl VisitMut for KnownGenericClassTypeRewriter<'_, '_> {
         }
     }
 
+    /// `readonly repo = new Repo<Item>()`: a field initializer with explicit type arguments types the field
+    /// through the specialization, like the annotation `repo: Repo<Item>` does.
+    fn visit_mut_new_expr(&mut self, expression: &mut swc_ecma_ast::NewExpr) {
+        expression.visit_mut_children_with(self);
+        let Some(arguments) = expression.type_args.as_ref() else {
+            return;
+        };
+        let Expr::Ident(class) = expression.callee.as_mut() else {
+            return;
+        };
+        if let Some(symbol) = self.resolve(class.sym.as_ref(), &arguments.params) {
+            class.sym = symbol.into();
+            expression.type_args = None;
+        }
+    }
+
     fn visit_mut_class(&mut self, class: &mut swc_ecma_ast::Class) {
         class.visit_mut_children_with(self);
         let Some(arguments) = class.super_type_params.as_ref() else {

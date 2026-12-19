@@ -4478,3 +4478,14 @@ fn from_entries_accepts_a_json_entry_source_and_a_bool_union_member_reads_undefi
          }",
     );
 }
+
+#[test]
+fn generic_class_instance_field_without_annotation_lowers() {
+    let program = lower(
+        "interface Item { sku: string; }\n\
+         class Repo<T> { items: T[] = []; }\n\
+         class Inv { readonly repo = new Repo<Item>(); }\n\
+         function main(): void { console.log(new Inv().repo.items.length); }",
+    );
+    assert!(program.functions.iter().any(|function| function.name == "main"));
+}
