@@ -3905,7 +3905,13 @@ impl WireOut {
                 _ => None,
             };
             if let Some(items) = bytes {
-                self.nodes.push(format!("{{\"b\":[{}]}}", items.join(",")));
+                let kind = if is_buffer_value(&v) {
+                    ""
+                } else {
+                    ",\"k\":\"Uint8Array\""
+                };
+                self.nodes
+                    .push(format!("{{\"b\":[{}]{kind}}}", items.join(",")));
                 return Ok(format!("{{\"r\":{}}}", self.nodes.len() - 1));
             }
         }
@@ -7618,7 +7624,14 @@ fn external_bytes_of(v: &Value) -> Option<((crate::typed::Bytes, usize, usize), 
             Kind::Typed(t) if !t.track && !t.rz => {
                 let len = t.view_len().unwrap_or(0);
                 (len > 0 && crate::typed::bytes_is_plain_owned(&t.data))
-                    .then(|| ((t.data.clone(), t.off, len), t.ty.wire_kind().unwrap_or(0)))
+                    // kind 3 is a plain `Uint8Array` (0 is a `Buffer`), so the compiled side keeps the kind
+                    .then(|| {
+                        (
+                            (t.data.clone(), t.off, len),
+                            t.ty.wire_kind()
+                                .unwrap_or(if is_buffer_value(v) { 0 } else { 3 }),
+                        )
+                    })
             }
             _ => None,
         },
@@ -10764,7 +10777,10 @@ mod live_result_lease_tests {
             "new Uint8Array(new ArrayBuffer(2, { maxByteLength: 4 }))",
         );
         let (_, out) = token_of(&mut it, &growable);
-        assert_eq!(out.nodes, vec!["{\"b\":[0,0]}".to_string()]);
+        assert_eq!(
+            out.nodes,
+            vec!["{\"b\":[0,0],\"k\":\"Uint8Array\"}".to_string()]
+        );
 
         // a plain user object with the Buffer shape is still an object node, not bytes
         let literal = object(&mut it, "({type: 'Buffer', data: [1, 2]})");

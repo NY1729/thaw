@@ -83,6 +83,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 | "__thaw_bytes_widen_list"
                 | "__thaw_bytes_narrow_list"
                 | "__thaw_bytes_as_u8"
+                | "__thaw_bytes_retag_like"
                 | "__thaw_bytes_clone"
                 | "__thaw_bytes_buffer"
                 | "__thaw_bytes_fill"
@@ -878,6 +879,23 @@ impl<'ctx> HirCompiler<'ctx> {
                     .ok_or_else(|| format!("`{name}` returned no value"))?
                     .into_pointer_value();
                 return Ok(self.compile_array_wrap(result)?.into());
+            }
+            // `result` takes the Buffer / plain `Uint8Array` kind of `like` (a derived view keeps its source's kind).
+            "__thaw_bytes_retag_like" => {
+                let [result, like] = args else {
+                    return Err("`__thaw_bytes_retag_like` expects a result and a source buffer".into());
+                };
+                let result = self.compile_bytes_record(result)?;
+                let like = self.compile_bytes_record(like)?;
+                let retagged = self
+                    .builder
+                    .build_call(self.module.get_function("thaw_bytes_retag_like").unwrap(), &[result.into(), like.into()], "bytes_retag")
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("`__thaw_bytes_retag_like` returned no value".to_string())?
+                    .into_pointer_value();
+                return Ok(self.compile_array_wrap(retagged)?.into());
             }
             "__thaw_bytes_store_array" => {
                 let [receiver, array] = args else {

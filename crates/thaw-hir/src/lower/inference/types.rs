@@ -1224,6 +1224,7 @@ impl<'a> FnLowerer<'a> {
                     | "__thaw_bytes_from_array" | "__thaw_bytes_concat"
                     | "__thaw_bytes_slice"
                     | "__thaw_bytes_as_u8"
+                    | "__thaw_bytes_retag_like"
                     | "__thaw_bytes_clone"
                     | "__thaw_bytes_buffer"
                     | "__thaw_bytes_from_buffer_like"

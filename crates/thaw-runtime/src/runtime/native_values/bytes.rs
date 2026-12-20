@@ -779,6 +779,22 @@ pub unsafe extern "C" fn thaw_bytes_as_u8(buffer: *mut u8) -> *mut u8 {
 }
 
 #[no_mangle]
+/// Gives `result` (a fresh byte buffer) the kind of `like`: a plain `Uint8Array` stays one through
+/// `map` / `filter` / `toSorted` / `toReversed` / `with`, a `Buffer` stays a `Buffer`.
+///
+/// # Safety
+///
+/// `result` / `like` must be null or byte view records.
+pub unsafe extern "C" fn thaw_bytes_retag_like(result: *mut u8, like: *const u8) -> *mut u8 {
+    let like_is_buffer = unsafe { coerce_view(like).as_ref() }
+        .is_some_and(|view| view_flags(view) & BYTE_VIEW_BUFFER != 0);
+    if !like_is_buffer {
+        return unsafe { thaw_bytes_as_u8(result) };
+    }
+    result
+}
+
+#[no_mangle]
 /// `Buffer.from(buffer)`: a fresh copy that is a `Buffer`.
 ///
 /// # Safety
@@ -2453,6 +2469,22 @@ mod view_tests {
             let other = thaw_bytes_from_external(backing.as_mut_ptr(), 32, 0, 32, 0, 424243);
             thaw_arena::store_detached(424242);
             assert_eq!((*other.cast::<ByteView>()).len as f64, 32.0);
+        }
+    }
+
+    #[test]
+    fn derived_views_keep_the_plain_uint8array_kind() {
+        unsafe {
+            let plain = thaw_bytes_as_u8(thaw_bytes_alloc(4.0));
+            let kind = |view: *const u8| thaw_bytes_console_info(view, 0.0);
+            assert_eq!(kind(plain), 3.0);
+            assert_eq!(kind(thaw_bytes_subarray(plain, 1.0, 3.0)), 3.0);
+            assert_eq!(kind(thaw_bytes_slice(plain, 1.0, 3.0)), 3.0);
+            let buffer = thaw_bytes_alloc(4.0);
+            assert_eq!(kind(thaw_bytes_slice(buffer, 1.0, 3.0)), 0.0);
+            // a freshly narrowed result takes its source's kind
+            assert_eq!(kind(thaw_bytes_retag_like(thaw_bytes_alloc(2.0), plain)), 3.0);
+            assert_eq!(kind(thaw_bytes_retag_like(thaw_bytes_alloc(2.0), buffer)), 0.0);
         }
     }
 

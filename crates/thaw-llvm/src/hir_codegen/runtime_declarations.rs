@@ -1824,6 +1824,11 @@ impl<'ctx> HirCompiler<'ctx> {
             self.module.add_function(name, i8_ptr.fn_type(&[i8_ptr.into()], false), Some(Linkage::External));
         }
         self.module.add_function(
+            "thaw_bytes_retag_like",
+            i8_ptr.fn_type(&[i8_ptr.into(), i8_ptr.into()], false),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_bytes_store_array",
             self.context.void_type().fn_type(&[i8_ptr.into(), i8_ptr.into()], false),
             Some(Linkage::External),

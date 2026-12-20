@@ -315,6 +315,7 @@ impl<'ctx> HirCompiler<'ctx> {
                         | "__thaw_bytes_subarray"
                         | "__thaw_bytes_clone"
                         | "__thaw_bytes_as_u8"
+                        | "__thaw_bytes_retag_like"
                         | "__thaw_bytes_buffer"
                         | "__thaw_bytes_from_buffer_like"
                         | "__thaw_typed_alloc"
