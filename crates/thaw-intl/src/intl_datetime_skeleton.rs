@@ -20,7 +20,7 @@
 
 use core::cmp::Ordering as CmpOrdering;
 
-use icu_datetime::provider::fields::{Field, FieldLength, FieldSymbol};
+use icu_datetime::provider::fields::{Field, FieldLength, FieldSymbol, Hour};
 use icu_datetime::provider::pattern::runtime::{GenericPattern, Pattern};
 use icu_datetime::provider::pattern::PatternItem;
 
@@ -562,7 +562,15 @@ pub fn create_best_pattern_for_fields(
     if !date_fields.is_empty() && !time_fields.is_empty() {
         if let Some(matched) = find_best_skeleton(skeletons, fields) {
             // No requested field missing (`MMMMEd` for a request with an hour would drop the hour).
-            if matched.missing_fields == 0 && matched.distance < EXTRA_FIELD {
+            // A 12-hour match for a 24-hour request (or the reverse) is not the whole
+            // skeleton: ICU then builds the date and time halves separately (`Eh` for `EH`
+            // would keep its day period and lose the zero padding).
+            let twelve = |symbol: FieldSymbol| matches!(symbol, FieldSymbol::Hour(Hour::H11 | Hour::H12));
+            let same_cycle = match (hour_symbol, matched.skeleton.iter().find(|f| matches!(f.symbol, FieldSymbol::Hour(_)))) {
+                (Some(requested), Some(found)) => twelve(requested) == twelve(found.symbol),
+                _ => true,
+            };
+            if same_cycle && matched.missing_fields == 0 && matched.distance < EXTRA_FIELD {
                 let mut pattern = matched.value.clone();
                 adjust_pattern_field_lengths(fields, matched.skeleton, &mut pattern);
                 if let Some(symbol) = hour_symbol {
