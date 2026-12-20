@@ -60,6 +60,7 @@ struct DateTimeOptions {
     day_period: Option<String>,
     hour12: Option<bool>,
     hour_cycle: Option<String>,
+    time_zone_name: Option<String>,
 }
 
 /// Whether an IANA zone's UTC offset ever changes across a year --
@@ -183,6 +184,7 @@ impl DateTimeOptions {
             day_period: field("dayPeriod"),
             hour12: value.get("hour12").and_then(|v| v.as_bool()),
             hour_cycle: field("hourCycle"),
+            time_zone_name: field("timeZoneName"),
         }
     }
 
@@ -398,6 +400,35 @@ fn intl_default_time_zone() -> String {
         .unwrap_or_else(|| "UTC".to_string())
 }
 
+const ZONE_MARKER: char = '\u{E000}';
+
+/// Turns the marker literal left by the skeleton path into an empty `timeZoneName` part.
+fn split_zone_marker(parts_json: &str) -> String {
+    let Ok(serde_json::Value::Array(parts)) = serde_json::from_str::<serde_json::Value>(parts_json) else {
+        return parts_json.to_string();
+    };
+    if !parts_json.contains(ZONE_MARKER) && !parts_json.contains("\\ue000") {
+        return parts_json.to_string();
+    }
+    let mut out = Vec::new();
+    for part in parts {
+        let text = part.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        if part.get("type").and_then(|v| v.as_str()) == Some("literal") && text.contains(ZONE_MARKER) {
+            let (before, after) = text.split_once(ZONE_MARKER).unwrap_or((text, ""));
+            if !before.is_empty() {
+                out.push(serde_json::json!({"type": "literal", "value": before}));
+            }
+            out.push(serde_json::json!({"type": "timeZoneName", "value": ""}));
+            if !after.is_empty() {
+                out.push(serde_json::json!({"type": "literal", "value": after}));
+            }
+        } else {
+            out.push(part);
+        }
+    }
+    serde_json::Value::Array(out).to_string()
+}
+
 #[allow(deprecated)] // `AnyCalendarKind::JapaneseExtended` is a deprecated alias for `Japanese`.
 fn skeleton_calendar_name(kind: icu_calendar::AnyCalendarKind) -> Option<&'static str> {
     use icu_calendar::AnyCalendarKind as K;
@@ -557,6 +588,22 @@ fn skeleton_fields(
     if let Some(style) = options.second.as_deref() {
         fields.push(Field { symbol: FieldSymbol::Second(Second::Second), length: numeric_length(style) });
     }
+    // The zone rides along in the skeleton only so the time pattern is the locale's own
+    // (`Hmv` pads the hour, `HH:mm v`); its text is filled in JS-side.
+    if options.hour.is_some() {
+        let (symbol, length) = match options.time_zone_name.as_deref() {
+            Some("short") => ('z', FieldLength::One),
+            Some("long") => ('z', FieldLength::Four),
+            Some("shortOffset") => ('O', FieldLength::One),
+            Some("longOffset") => ('O', FieldLength::Four),
+            Some("shortGeneric") => ('v', FieldLength::One),
+            Some("longGeneric") => ('v', FieldLength::Four),
+            _ => ('\0', FieldLength::One),
+        };
+        if let Ok(symbol) = FieldSymbol::try_from(symbol) {
+            fields.push(Field { symbol, length });
+        }
+    }
     fields.sort_by(field_cmp);
     (fields, hour_symbol)
 }
@@ -598,12 +645,29 @@ fn intl_datetime_skeleton_parts_json(
 
     let (formats, glue) = thaw_icu_data::datetime_skeletons(calendar_name, curated_tag)
         .or_else(|| thaw_icu_data::datetime_skeletons(calendar_name, resolve_curated_locale(&locale.id)))?;
-    let skeletons: Vec<(Vec<Field>, Pattern<'static>)> = formats
+    let mut skeletons: Vec<(Vec<Field>, Pattern<'static>)> = formats
         .iter()
         .filter_map(|(skeleton, pattern)| {
             Some((parse_skeleton(skeleton)?, pattern.parse::<Pattern>().ok()?))
         })
         .collect();
+    // A non-Gregorian calendar table only carries its era-prefixed date items; its time
+    // skeletons (`Hmv`, ...) are the Gregorian ones, as in ICU's resource inheritance.
+    if calendar_name != "gregorian" {
+        if let Some((gregorian, _)) = thaw_icu_data::datetime_skeletons("gregorian", curated_tag)
+            .or_else(|| thaw_icu_data::datetime_skeletons("gregorian", resolve_curated_locale(&locale.id)))
+        {
+            for (skeleton, pattern) in gregorian.iter() {
+                let (Some(fields), Ok(pattern)) = (parse_skeleton(skeleton), pattern.parse::<Pattern>()) else {
+                    continue;
+                };
+                let time_only = group_by_type(&fields).0.is_empty();
+                if time_only && !skeletons.iter().any(|(existing, _)| *existing == fields) {
+                    skeletons.push((fields, pattern));
+                }
+            }
+        }
+    }
 
     let requested_hour_cycle = locale.extensions.unicode.keywords
         .get(&"hc".parse().ok()?)
@@ -621,6 +685,20 @@ fn intl_datetime_skeleton_parts_json(
         .or_else(|| thaw_icu_data::datetime_append_items(resolve_curated_locale(&locale.id)));
     let pattern =
         create_best_pattern_for_fields(&skeletons, glue, append.as_ref(), &fields, hour_symbol)?;
+    // The zone field has no data here: leave a marker literal that
+    // `intl_datetime_skeleton_parts_native` turns into an empty `timeZoneName` part.
+    let pattern = pattern_from_items(
+        pattern
+            .items
+            .iter()
+            .map(|item| match item {
+                PatternItem::Field(field) if matches!(field.symbol, FieldSymbol::TimeZone(_)) => {
+                    PatternItem::Literal(ZONE_MARKER)
+                }
+                other => other,
+            })
+            .collect(),
+    );
 
     let zoned: serde_json::Value = serde_json::from_str(zoned_parts_json).ok()?;
     let get = |name: &str| zoned.get(name).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -732,6 +810,7 @@ fn intl_datetime_skeleton_parts_native(
     else {
         return "[]".to_string();
     };
+    let parts = split_zone_marker(&parts);
     // CLDR's U+202F (narrow no-break space, e.g. before `PM`) is kept: ECMA-402 defines format() as
     // the join of the formatToParts values. V8 patches format() back to a plain space (recorded as a
     // known Node divergence).

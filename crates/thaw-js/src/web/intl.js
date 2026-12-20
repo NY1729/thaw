@@ -1094,6 +1094,7 @@
         dayPeriod: this._dayPeriod,
         hour12: this._explicitHour12,
         hourCycle: this._explicitHourCycle,
+        timeZoneName: this._timeZoneName,
       };
       // `month:'narrow'`/`weekday:'narrow'` need real ICU4C (`udat`),
       // since ICU4X's field-set builder has no Narrow `Length` and even
@@ -1162,11 +1163,14 @@
         parts === null &&
         (!timeOnlyNoHour || skeletonTimeOnly) &&
         this._dateStyle === undefined &&
-        this._timeStyle === undefined &&
+        (this._timeStyle === undefined || this._timeStyle === 'short' || this._timeStyle === 'medium') &&
         typeof __thaw_intl_datetime_skeleton_parts === 'function'
       ) {
+        // `timeStyle` is the locale's `timeFormats` pattern verbatim: request the widths of the `Hm`/`Hms`
+        // skeleton keys (a bare `m`/`s`) so no width is adjusted away from it.
+        const skeletonOptions = this._timeStyle === undefined ? options : { ...options, minute: 'numeric', second: this._second && 'numeric' };
         const skeletonParts = JSON.parse(
-          __thaw_intl_datetime_skeleton_parts(this.locale, JSON.stringify(options), JSON.stringify(zoned)),
+          __thaw_intl_datetime_skeleton_parts(this.locale, JSON.stringify(skeletonOptions), JSON.stringify(zoned)),
         );
         // Non-empty means real UTS-35 skeleton matching ran; its field
         // widths are already Node-final, so skip the pad/unpad fixups.
@@ -1247,7 +1251,11 @@
           parts.push({ type: 'fractionalSecond', value: render(fraction) });
         }
       }
-      if (this._timeZoneName) {
+      const zonePart = parts.find(part => part.type === 'timeZoneName');
+      if (zonePart) {
+        // The skeleton matched a pattern that carries the zone (`HH:mm v`).
+        zonePart.value = intlTimeZoneName(this._timeZoneName, zoned, this.locale);
+      } else if (this._timeZoneName) {
         if (parts.length) {
           const hasTime = parts.some(part => INTL_TIME_PART_TYPES.has(part.type));
           parts.push({ type: 'literal', value: hasTime ? ' ' : intlDateZoneGlue(this) });

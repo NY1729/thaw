@@ -1,0 +1,5 @@
+{
+  "name": "Intl.DateTimeFormat time widths with a zone, weekday+hour and timeStyle follow the locale patterns",
+  "expect": "matched",
+  "source": "function main() {\nconst a = Date.UTC(2024, 0, 5, 9, 30, 15);\nconst rows: any[] = [\n  [['en-GB','de','fr','it','nl','sv','tr','ru','pl','pt-BR','he'], [{hour:'numeric',minute:'2-digit',timeZoneName:'short'}]],\n  [['en-US','en-GB','de','es','ja'], [{weekday:'long',hour:'numeric'},{weekday:'long',hour:'numeric',hour12:true},{weekday:'long',hour:'numeric',hour12:false},{weekday:'long',hour:'numeric',minute:'numeric'}]],\n  [['es','es-MX','de','fr','it'], [{timeStyle:'short'},{timeStyle:'medium'}]],\n];\nfor (const [locales, opts] of rows) {\n  for (const l of locales) {\n    for (const o of opts) {\n      console.log(l, JSON.stringify(o), String(new Intl.DateTimeFormat(l, {timeZone:'UTC', ...o}).format(a)).replace(/\\u202f/g, ' '));\n    }\n  }\n}\n}\n"
+}
