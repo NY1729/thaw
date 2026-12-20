@@ -943,6 +943,31 @@ impl<'a> FnLowerer<'a> {
                     {
                         Some(HirType::Function(vec![HirType::Json; arrow.params.len()], Box::new(HirType::Json)))
                     }
+                    // TypeScript: `const tick = () => { ..setImmediate(tick).. }` whose block body returns nothing and whose
+                    // parameters are annotated has a signature that does not depend on `tick` itself: pre-bind it.
+                    Expr::Arrow(arrow)
+                        if !implicit_any()
+                            && var_decl.kind == VarDeclKind::Const
+                            && !arrow.is_async
+                            && !arrow.is_generator
+                            && arrow.type_params.is_none()
+                            && arrow.return_type.is_none()
+                            && matches!(arrow.body.as_ref(), swc_ecma_ast::ArrowFunctionBody::FunctionBody(block)
+                                if !function_body_returns_a_value(block))
+                            && Self::initializer_closure_references(init, &name) =>
+                    {
+                        arrow
+                            .params
+                            .iter()
+                            .map(|param| match param {
+                                Pat::Ident(binding) => binding.type_ann.as_ref().and_then(|annotation| {
+                                    lower_ts_type(&annotation.type_ann, self.interfaces, self.generic_interfaces).ok()
+                                }),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .map(|params| HirType::Function(params, Box::new(HirType::Void)))
+                    }
                     // `const f = function again() { ..again.. }`: same untyped signature for a recursive named expression.
                     Expr::Fn(function)
                         if implicit_any()
