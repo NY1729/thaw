@@ -4480,6 +4480,24 @@ fn from_entries_accepts_a_json_entry_source_and_a_bool_union_member_reads_undefi
 }
 
 #[test]
+fn switch_narrowed_union_property_as_method_argument_lowers() {
+    let program = lower(
+        "type Event = { kind: 'add'; item: number } | { kind: 'remove'; sku: string };\n\
+         class Box { look(sku: string): string { return sku + '?'; } }\n\
+         const box = new Box();\n\
+         class Inv {\n\
+           apply(e: Event): void {\n\
+             switch (e.kind) {\n\
+               case 'remove': { console.log(box.look(e.sku)); break; }\n\
+             }\n\
+           }\n\
+         }\n\
+         new Inv().apply({ kind: 'remove', sku: 'x' });",
+    );
+    assert!(!program.functions.is_empty());
+}
+
+#[test]
 fn generic_class_instance_field_without_annotation_lowers() {
     let program = lower(
         "interface Item { sku: string; }\n\
