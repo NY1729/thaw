@@ -1003,6 +1003,43 @@ module.exports = async function() {
 }
 
 #[test]
+fn http2_pipeline_into_server_stream_of_an_ended_request_finishes_cleanly() {
+    let dir = temp_registry("builtin_http2_pipeline_ended_request");
+    fs::write(
+        dir.join("index.js"),
+        r##"var http2 = require('node:http2'), stream = require('node:stream');
+module.exports = function() {
+  return new Promise(function(resolve) {
+    var server = http2.createServer(), out = { server: [], client: [] }, body = '', session, done = false;
+    function finish() { if (done) return; done = true; out.server.sort(); out.client.push(body); try { session.close(); } catch (e) {} server.close(function() { resolve(JSON.stringify(out)); }); setTimeout(function() { resolve(JSON.stringify(out)); }, 500); }
+    server.on('stream', function(s) {
+      s.on('close', function() { out.server.push('close'); });
+      s.respond({ ':status': 200 });
+      stream.pipeline(stream.Readable.from(['ab', 'cd']), s, function(err) { out.server.push('cb:' + (err ? err.code || err.message : 'ok')); });
+    });
+    server.listen(0, '127.0.0.1', function() {
+      session = http2.connect('http://127.0.0.1:' + server.address().port);
+      session.on('error', function() {});
+      var c = session.request({ ':path': '/' }, { endStream: true });
+      c.setEncoding('utf8'); c.on('data', function(d) { body += d; });
+      c.on('close', function() { out.client.push('close'); setTimeout(finish, 100); });
+      setTimeout(finish, 3000);
+    });
+  });
+};"##,
+    )
+    .unwrap();
+    let empty_node_modules = temp_registry("builtin_http2_pipeline_ended_request_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    // Recorded from Node 22.
+    assert_eq!(result, r##"{"server":["cb:ok","close"],"client":["close","abcd"]}"##);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
+#[test]
 fn http2_zero_initial_window_blocks_data_until_window_update() {
     // Real Node (verified with a raw SETTINGS peer): the SETTINGS ACK is written first and the
     // newly unblocked DATA frame follows it, so the data frame is the LAST frame after the update.
