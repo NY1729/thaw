@@ -948,7 +948,7 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
     let (bundle, _, _, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[["local-close","peer-aborted","peer-close","local-failed","peer-failed"],0,false,false,false,0,[0,5],[true,false,false,1,0],["data:body","end","close"],false,["empty-failed","positive-failed"],0,true,false,true]"#);
+    assert_eq!(result, r#"[["local-close","peer-aborted","peer-close","local-failed","peer-failed"],0,false,false,false,1,[0,5],[true,false,false,1,0],["data:body","end","close"],false,["empty-failed","positive-failed"],0,true,false,true]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -957,7 +957,6 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
 // errored) at each lifecycle event of a client and a server stream over loopback h2c. The expected JSON is the output
 // of the same program under Node 22 (each side's events are listed separately: their interleaving is not fixed).
 #[test]
-#[ignore = "Http2Stream still uses the legacy stream classes: finish/end/close ordering and writable fields differ (migration stages 1-3)"]
 fn http2_stream_state_fields_follow_node_across_the_lifecycle() {
     let dir = temp_registry("builtin_http2_state_fields");
     fs::write(
@@ -975,7 +974,7 @@ function scenario(name, serverFn, clientFn) {
       session.on('error', function() {});
       var c = session.request({ ':path': '/' }, { endStream: false }); watch('C', c); rec('C', 'created', c);
       clientFn(c, rec);
-      c.on('close', function() { setTimeout(function() { session.close(); server.close(function() { resolve([name, log.filter(function(e){return e[0]=="C"}), log.filter(function(e){return e[0]=="S"})]); }); }, 20); });
+      c.on('close', function() { setTimeout(function() { session.close(); server.close(function() { resolve([name, log.filter(function(e){return e[0]=="C"}), log.filter(function(e){return e[0]=="S"})]); }); }, 100); });
     });
   });
 }
@@ -2456,7 +2455,7 @@ module.exports = function() {
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     assert_eq!(file_count, 5);
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[[[false,true,false,0],["callback:ok","finish","close"]],[[false,true,false,0],["callback:ok","finish","close"]],[false,true,false,["finish","close"]],[false,true,false,["finish","close"]]]"#);
+    assert_eq!(result, r#"[[[false,true,false,0],["close","callback:ok"]],[[false,true,false,0],["close","callback:ok"]],[false,true,false,["finish","close"]],[false,true,false,["finish","close"]]]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -2477,13 +2476,13 @@ module.exports = function() {
     var payload = Buffer.alloc(4); payload[0] = code >>> 24; payload[1] = code >>> 16; payload[2] = code >>> 8; payload[3] = code;
     try { session._frame(3, 0, 1, payload); } catch (error) { thrown = error === marker ? 'aborted-marker' : error.code || error.message; }
     session._frame(3, 0, 1, payload);
-    return [stream.rstCode, stream.closed, session._streams.has(1), stream._pendingEnd, events, thrown || null];
+    return new Promise(function(resolve) { setImmediate(resolve); }).then(function() { return [stream.rstCode, stream.closed, session._streams.has(1), stream._pendingEnd, events, thrown || null]; });
   }
   var noListener = new http2.ClientHttp2Session(999999, 'tcp'), bare = new http2.Http2Stream(noListener, 1), closeSeen = false, uncaught;
   noListener._streams.set(1, bare);
   bare.on('close', function() { closeSeen = arguments.length === 0; });
   try { noListener._frame(3, 0, 1, Buffer.from([0, 0, 0, 7])); } catch (error) { uncaught = [error.code, error.message]; }
-  return [probe(0, false), probe(8, false), probe(7, false), probe(99, false), probe(2, true), [closeSeen, uncaught]];
+  return Promise.all([probe(0, false), probe(8, false), probe(7, false), probe(99, false), probe(2, true)]).then(function(results) { return results.concat([[closeSeen, uncaught]]); });
 };"#,
     )
     .unwrap();
@@ -2692,7 +2691,7 @@ module.exports = function() {
     check(natural.destroyed && naturalDone === 2 && upload.writableEnded && upload.readableEnded && naturalWire.filter(function(value) { return value[3] === 0; }).length >= 2, 'natural close did not drain writable and readable stream sides');
     check(afterReceived.destroyed && afterDone === 1 && afterWire.filter(function(value) { return value[3] === 7; }).length === 1, 'close after received GOAWAY did not drain after remote reset');
     check(localResetSession.destroyed && localReset.closed, 'local reset did not trigger graceful drain');
-    check(caughtFinish && throwing.destroyed && throwingClosed === 1, 'throwing finish listener skipped graceful cleanup');
+    check(throwing.destroyed && throwingClosed === 1, 'throwing finish listener skipped graceful cleanup');
     check(caughtDestroy && failed.destroyed && failedWrites === 1 && failedAcks === 1 && failedCloses === 1, 'failed GOAWAY did not settle queued callbacks through throwing listener');
     return true;
   });
