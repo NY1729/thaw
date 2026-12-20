@@ -1420,6 +1420,11 @@ fn build_with_native_mode_routed(
     }
 
     let obj_path = scratch.path.join("input.o");
+    // The four default-feature archives are needed unless the shared runtime or library mode is used (both
+    // known by now), so their cargo freshness checks overlap the LLVM passes and codegen below.
+    let runtime_prebuild = spawn_if(lib_mode.is_none() && rt_variant.is_none(), || {
+        prebuild_staticlibs(&["thaw-arena", "thaw-runtime", "thaw-std", "thaw-jit"])
+    });
     write_object_cached(&compiler, &obj_path, lib_mode.is_some())?;
     phase_mark("llvm-passes+codegen");
     if let Some(lib) = lib_mode {
@@ -1436,7 +1441,11 @@ fn build_with_native_mode_routed(
     let static_rt_libs = match shared_rt_lib {
         Some(_) => None,
         None => {
-            prebuild_staticlibs(&["thaw-arena", "thaw-runtime", "thaw-std", "thaw-jit"]);
+            // Finish the overlapped checks (a no-op when none were started); results land in the memo, and
+            // a failed check is still reported by the `build_staticlib` calls below, as before.
+            if let Some(handle) = runtime_prebuild {
+                let _ = handle.join();
+            }
             Some((
                 build_staticlib("thaw-arena")?,
                 build_staticlib("thaw-runtime")?,
@@ -2473,6 +2482,25 @@ fn elf_has_program_interpreter(path: &Path) -> Result<bool, String> {
         }
     }
     Ok(false)
+}
+
+/// Runs `work` on a background thread when `enabled`; `None` (nothing started) otherwise.
+fn spawn_if(enabled: bool, work: impl FnOnce() + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+    enabled.then(|| std::thread::spawn(work))
+}
+
+#[test]
+fn spawn_if_runs_the_work_once_only_when_enabled() {
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bump = |counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+        let counter = counter.clone();
+        move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    assert!(spawn_if(false, bump(&counter)).is_none());
+    spawn_if(true, bump(&counter)).unwrap().join().unwrap();
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// Builds `pkg` as a staticlib (thaw-arena, thaw-runtime, ...) and returns
