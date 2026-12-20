@@ -443,8 +443,49 @@ impl ObjData {
     }
 }
 
+thread_local! {
+    static DROPPING_OBJECTS: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_OBJECTS: RefCell<Vec<Obj>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Moves the uniquely owned objects out of `self`'s own property values and array elements, so a deep chain
+/// (`{a:{a:..}}`, 100000 levels) is released by a loop instead of by recursive drop glue overflowing the stack.
+fn take_owned_children(data: &mut ObjData) -> Vec<Obj> {
+    fn take(value: &mut Value, out: &mut Vec<Obj>) {
+        if matches!(value, Value::Object(o) if Rc::strong_count(o) == 1) {
+            if let Value::Object(o) = std::mem::replace(value, Value::Undefined) {
+                out.push(o);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for prop in data.raw_props.v.get_mut().iter_mut() {
+        if let Slot::Data(value) = &mut prop.slot {
+            take(value, &mut out);
+        }
+    }
+    if let Kind::Array(items) = data.kind.get_mut() {
+        items.iter_mut().for_each(|value| take(value, &mut out));
+    }
+    out
+}
+
 impl Drop for ObjData {
     fn drop(&mut self) {
+        let mut children = take_owned_children(self);
+        if !children.is_empty() {
+            if DROPPING_OBJECTS.with(|flag| flag.replace(true)) {
+                // Inside the draining loop below: hand the children to it.
+                let _ = DEFERRED_OBJECTS.try_with(|queue| queue.borrow_mut().append(&mut children));
+            } else {
+                while let Some(child) = children.pop() {
+                    drop(child);
+                    let _ =
+                        DEFERRED_OBJECTS.try_with(|queue| children.append(&mut queue.borrow_mut()));
+                }
+                DROPPING_OBJECTS.with(|flag| flag.set(false));
+            }
+        }
         heap_limit::credit(self.charged.get() as usize);
         crate::mem_trace::obj_dropped(self.closure_counted);
         gc_registry::unregister_obj(self);
