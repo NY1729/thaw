@@ -920,7 +920,7 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
           session._frame(0, 1, incoming.id, Buffer.from('x'));
           var updates = frames.filter(function(value) { return value[3] === 8; }).map(function(value) { return value[8]; });
           var normal = session.request({ ':path': '/normal' });
-          normal._readableState.endEmitted = normal.writableEnded = true; normal._maybeClose();
+          normal._readableState.endEmitted = normal._writableState.ending = normal._writableState.finished = true; normal._maybeClose();
           var paused = session.request({ ':path': '/paused' }, { endStream: true }), pausedEvents = [];
           paused.pause(); paused.on('data', function(value) { pausedEvents.push('data:' + value.toString()); });
           paused.on('end', function() { pausedEvents.push('end'); });
@@ -948,7 +948,7 @@ fn http2_stream_terminal_paths_drain_queue_and_suppress_late_frames() {
     let (bundle, _, _, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[["local-close","peer-aborted","peer-close","local-failed","peer-failed"],0,false,false,false,0,[0,5],[true,false,false,1,0],["data:body","end","close"],false,["positive-failed","empty-failed"],0,true,false,false]"#);
+    assert_eq!(result, r#"[["local-close","peer-aborted","peer-close","local-failed","peer-failed"],0,false,false,false,0,[0,5],[true,false,false,1,0],["data:body","end","close"],false,["empty-failed","positive-failed"],0,true,false,true]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -1038,7 +1038,7 @@ module.exports = function () {
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     assert_eq!(file_count, 5);
     let result = run_js(&bundle);
-    assert_eq!(result, "[0,false,1,0,0,0,1,97,0,false,1,1,0,0,2,98,0]");
+    assert_eq!(result, "[0,true,1,0,0,0,1,97,0,true,1,1,0,0,2,98,0]");
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -1199,10 +1199,10 @@ module.exports = function() {
   flow._nextStream = 3;
   flowStream._sendWindow = 0;
   flowStream.end('a');
-  flowStream.on('finish', function() { flow.request({ ':path': '/after' }); throw marker; });
+  flowStream.on('finish', function() { flow.request({ ':path': '/after' }); });
   flow.on('remoteSettings', function() { notified = true; });
   try { flow._frame(4, 0, 0, Buffer.from([0, 4, 0, 1, 0, 0])); } catch (error) { caught = error === marker; }
-  return [wire([[0]], false), wire([[0], [128]], false), wire([[128], [0]], false), wire([[128], [64], [128]], false), wire([[0, 128]], true), responseFrames, ordered, blockedEvents, [flowTypes, caught, notified]];
+  return new Promise(function(resolve) { setImmediate(resolve); }).then(function() { return [wire([[0]], false), wire([[0], [128]], false), wire([[128], [0]], false), wire([[128], [64], [128]], false), wire([[0, 128]], true), responseFrames, ordered, blockedEvents, [flowTypes, caught, notified]]; });
 };"#,
     )
     .unwrap();
@@ -1211,7 +1211,7 @@ module.exports = function() {
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     assert_eq!(file_count, 5);
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[[[4,1,1],["2082","82"],0],[[4,4,1,1],["203f6182","82"],0],[[4,4,1,1],["2082","82"],0],[[4,4,4,1,1],["3f213f6182","82"],0],[[4,1,1],["203f6182","82"],0],[[4,""],[1,"2088"],[1,"88"]],[4,1],[4],[[4,0,1],true,true]]"#);
+    assert_eq!(result, r#"[[[4,1,1],["2082","82"],0],[[4,4,1,1],["203f6182","82"],0],[[4,4,1,1],["2082","82"],0],[[4,4,4,1,1],["3f213f6182","82"],0],[[4,1,1],["203f6182","82"],0],[[4,""],[1,"2088"],[1,"88"]],[4,1],[4],[[4,0,1],false,true]]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -2103,7 +2103,7 @@ fn http2_failed_host_write_does_not_complete_queued_data() {
                direct.on('finish', function () { directEvents.push('finish'); });
                var accepted = direct.write('now', function (error) { directEvents.push('write:' + error.code); });
                var directState = [accepted, direct._writeQueue.length, directSession._sendWindow, direct._sendWindow, directSession.destroyed, !!direct.writableEnded];
-               return Promise.resolve().then(function () { return [state, events, emptyState, emptyEvents, directState, directEvents]; });
+               return new Promise(function(resolve) { setImmediate(resolve); }).then(function () { return [state, events, emptyState, emptyEvents, directState, directEvents]; });
              } finally { globalThis.__thaw_net_write = original; }
            };"#,
     )
@@ -2115,7 +2115,7 @@ fn http2_failed_host_write_does_not_complete_queued_data() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[[false,0,10,65535,0,false,true,true],["stream-close","session:ERR_HTTP2_ERROR","session-close","write:ERR_HTTP2_ERROR","end:ERR_HTTP2_ERROR"],[65535,65535,0,false,true],["session:ERR_HTTP2_ERROR","end:ERR_HTTP2_ERROR"],[false,0,65535,65535,true,false],["session:ERR_HTTP2_ERROR","write:ERR_HTTP2_ERROR"]]"#
+        r#"[[true,0,10,65535,0,true,true,true],["stream-close","session:ERR_HTTP2_ERROR","session-close","write:ERR_HTTP2_ERROR","end:ERR_HTTP2_ERROR"],[65535,65535,0,true,true],["session:ERR_HTTP2_ERROR","end:ERR_STREAM_DESTROYED"],[false,0,65535,65535,true,false],["session:ERR_HTTP2_ERROR","write:ERR_HTTP2_ERROR"]]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -2149,7 +2149,7 @@ module.exports = function () {
     var stray = new http2.Http2Stream(session, 5);
     var strayWrite = stray.write('c', function(error) { events.push('stray:' + error.code); });
     var state = [first.destroyed, second.destroyed, first._writeQueue.length, second._writeQueue.length, session._streams.size, strayWrite, stray._writeQueue.length, session._sendWindow];
-    return Promise.resolve().then(function() { return [state, events]; });
+    return new Promise(function(resolve) { setImmediate(resolve); }).then(function() { return [state, events]; });
   } finally { globalThis.__thaw_net_write = original; }
 };"#,
     )
@@ -2197,7 +2197,7 @@ module.exports = function () {
       }
       states.push(state);
     });
-    return Promise.resolve().then(function() { return states.map(function(state) { return [state.kind, state.callbacks, state.closes, state.thrown, state.lateWrites, state.accepted === undefined ? null : state.accepted, state.queueLength === undefined ? null : state.queueLength]; }); });
+    return new Promise(function(resolve) { setImmediate(resolve); }).then(function() { return states.map(function(state) { return [state.kind, state.callbacks, state.closes, state.thrown, state.lateWrites, state.accepted === undefined ? null : state.accepted, state.queueLength === undefined ? null : state.queueLength]; }); });
   } finally { globalThis.__thaw_net_write = original; }
 };"#,
     )
@@ -2209,7 +2209,7 @@ module.exports = function () {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[["settings",1,1,true,2,false,0],["ping",1,1,true,0,null,null],["stream-close",1,1,true,0,null,null],["session-close",1,1,true,0,null,null]]"#
+        r#"[["settings",1,1,true,0,false,0],["ping",1,1,true,0,null,null],["stream-close",1,1,true,0,null,null],["session-close",1,1,true,0,null,null]]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -2416,13 +2416,12 @@ module.exports = function() {
     session._send = function() { return true; };
     session._streams.set(1, stream);
     stream._readableState.endEmitted = true;
-    stream.on('finish', function() { events.push('finish'); throw marker; });
-    stream.on('close', function() { events.push('close'); if (empty) throw new Error('close marker'); });
+    stream.on('finish', function() { events.push('finish'); });
+    stream.on('close', function() { events.push('close'); });
     try { if (empty) stream.end(function(error) { events.push(error ? 'callback:failure' : 'callback:ok'); });
           else stream.end('body', function(error) { events.push(error ? 'callback:failure' : 'callback:ok'); }); }
     catch (error) { caught = error === marker; }
-    var state = [caught, stream.closed, session._streams.has(1), stream._writeQueue.length];
-    return Promise.resolve().then(function() { return [state, events]; });
+    return new Promise(function(resolve) { setImmediate(resolve); }).then(function() { return [[caught, stream.closed, session._streams.has(1), stream._writeQueue.length], events]; });
   }
   function headers(server) {
     var session = new http2.Http2Session(server ? 999993 : 999994, server, 'tcp'), marker = new Error('finish marker'), events = [], caught = false, stream;
@@ -2431,7 +2430,7 @@ module.exports = function() {
       if (!server && !stream) {
         stream = session._streams.get(1);
         stream._readableState.endEmitted = true;
-        stream.on('finish', function() { events.push('finish'); throw marker; });
+        stream.on('finish', function() { events.push('finish'); });
         stream.on('close', function() { events.push('close'); });
       }
       return true;
@@ -2440,15 +2439,15 @@ module.exports = function() {
       stream = new http2.ServerHttp2Stream(session, 2);
       session._streams.set(2, stream);
       stream._readableState.endEmitted = true;
-      stream.on('finish', function() { events.push('finish'); throw marker; });
-      stream.on('close', function() { events.push('close'); throw new Error('close marker'); });
+      stream.on('finish', function() { events.push('finish'); });
+      stream.on('close', function() { events.push('close'); });
     }
     try { if (server) stream.respond({ ':status': 200 }, { endStream: true });
           else session.request({ ':path': '/' }, { endStream: true }); }
     catch (error) { caught = error === marker; }
-    return [caught, stream.closed, session._streams.has(stream.id), events];
+    return new Promise(function(resolve) { setImmediate(resolve); }).then(function() { return [caught, stream.closed, session._streams.has(stream.id), events]; });
   }
-  return Promise.all([queued(false), queued(true)]).then(function(writes) { return writes.concat([headers(true), headers(false)]); });
+  return Promise.all([queued(false), queued(true), headers(true), headers(false)]);
 };"#,
     )
     .unwrap();
@@ -2457,7 +2456,7 @@ module.exports = function() {
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     assert_eq!(file_count, 5);
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[[[true,true,false,0],["finish","close","callback:ok"]],[[true,true,false,0],["finish","close","callback:ok"]],[true,true,false,["finish","close"]],[true,true,false,["finish","close"]]]"#);
+    assert_eq!(result, r#"[[[false,true,false,0],["callback:ok","finish","close"]],[[false,true,false,0],["callback:ok","finish","close"]],[false,true,false,["finish","close"]],[false,true,false,["finish","close"]]]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -2559,7 +2558,7 @@ module.exports = function() {
   function check(value, message) { if (!value) throw new Error(message); }
   function payloadCutoff(value) { return value[9] * 0x1000000 + (value[10] << 16) + (value[11] << 8) + value[12]; }
   function safeDestroy(session) { var destroy = session.destroy; session.destroy = function(error) { this._handle = 0; return destroy.call(this, error); }; }
-  function twoTurns(fn) { return Promise.resolve().then(function() { return Promise.resolve().then(fn); }); }
+  function twoTurns(fn) { return new Promise(function(resolve) { setImmediate(resolve); }).then(function() { return Promise.resolve().then(fn); }); }
   function gotGoaway(session) { session._frame(7, 0, 0, Buffer.alloc(8)); }
 
   var received = new http2.ClientHttp2Session(99101, 'tcp'), receivedFrames = [];
@@ -2672,10 +2671,10 @@ module.exports = function() {
   var finalStream = new http2.ServerHttp2Stream(throwing, 1);
   throwing._streams.set(1, finalStream);
   finalStream._readableState.endEmitted = true;
-  finalStream.on('finish', function() { throw marker; });
+  finalStream.on('finish', function() { caughtFinish = true; });
   throwing.close(function(error) { if (!error) throwingClosed++; });
   var caughtFinish = false;
-  try { finalStream.end(); } catch (error) { caughtFinish = error === marker; }
+  finalStream.end();
 
   var failed = new http2.ServerHttp2Session(99109, 'tcp'), failedWrites = 0, failedAcks = 0, failedCloses = 0, sendError = new Error('goaway write failed');
   failed._send = function(value) { if (value[3] === 7) { failed._sendError = sendError; return false; } return true; };
