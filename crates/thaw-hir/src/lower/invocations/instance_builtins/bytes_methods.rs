@@ -800,7 +800,14 @@ impl<'a> FnLowerer<'a> {
                     Box::new(HirExpr::Var("__thaw_typed_from_array".into())),
                     vec![result, kind_literal(kind)],
                 ),
-                None => HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_from_array".into())), vec![result]),
+                // a plain `Uint8Array` receiver gives a `Uint8Array` back, a `Buffer` a `Buffer`
+                None => HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_bytes_retag_like".into())),
+                    vec![
+                        HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_from_array".into())), vec![result]),
+                        HirExpr::Var(bytes_name.clone()),
+                    ],
+                ),
             }
         } else {
             result

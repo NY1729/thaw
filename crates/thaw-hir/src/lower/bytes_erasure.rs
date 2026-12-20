@@ -80,7 +80,7 @@ fn is_bytes_expr(expr: &HirExpr) -> bool {
                         | "__thaw_arraybuffer_alloc" | "__thaw_dataview_new" | "__thaw_arraybuffer_transfer"
                         | "__thaw_bytes_from_array" | "__thaw_bytes_concat" | "__thaw_bytes_slice"
                         | "__thaw_bytes_subarray" | "__thaw_bytes_clone" | "__thaw_bytes_as_u8"
-                        | "__thaw_bytes_narrow_list" | "__thaw_bytes_buffer"
+                        | "__thaw_bytes_retag_like" | "__thaw_bytes_narrow_list" | "__thaw_bytes_buffer"
                         | "__thaw_bytes_from_buffer_like" | "__thaw_typed_alloc" | "__thaw_typed_view" | "__thaw_json_as_typed"
                         | "__thaw_typed_from_array" | "__thaw_typed_subarray" | "__thaw_typed_slice"
                 ) || BYTES_FUNCTIONS.with(|names| names.borrow().contains(name))
