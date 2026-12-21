@@ -380,3 +380,37 @@ fn tls_peer_closing_without_close_notify_reads_as_eof() {
     let out = run_ok(&script);
     assert_eq!(out, "eof");
 }
+
+/// A readiness watch fires from the loop when the fd becomes readable (a pending connection on a listener), and a
+/// peer that closes first also wakes a watch on the accepted stream.
+#[test]
+fn readiness_watch_fires_for_a_pending_connection_and_for_a_peer_close() {
+    let out = run_ok(
+        r#"
+        var l = __thaw_net_listen('127.0.0.1', 0).split(':');
+        var client = __thaw_net_connect('127.0.0.1', Number(l[2])).split(':');
+        __thaw_net_watch('listener', Number(l[1]), function () {
+          var acc = __thaw_net_poll_accept(Number(l[1])).split(':');
+          console.log('accepted');
+          var h = Number(acc[1]);
+          __thaw_net_watch('tcp', h, function () { console.log('peer', __thaw_net_poll_read(h, true)); }, true);
+          __thaw_net_destroy(Number(client[1]));
+        }, true);
+        "#,
+    );
+    assert_eq!(out, "accepted|peer eof");
+}
+
+/// `drop_pending_work` (exit / fatal path) must drop readiness watchers with the timers, or a listening server's
+/// watch keeps the process alive after an unhandled rejection.
+#[test]
+fn dropping_pending_work_drops_readiness_watchers() {
+    let mut it = Interp::new();
+    it.run(
+        "var l = __thaw_net_listen('127.0.0.1', 0).split(':'); globalThis.w = __thaw_net_watch('listener', Number(l[1]), function () {}, true);",
+    )
+    .unwrap_or_else(|_| panic!("script must run"));
+    assert!(it.work_pending(), "a referenced watch keeps the loop alive");
+    it.drop_pending_work();
+    assert!(!it.work_pending(), "the watch is dropped with the other pending work");
+}

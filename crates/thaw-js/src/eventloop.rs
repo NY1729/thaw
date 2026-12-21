@@ -1158,6 +1158,7 @@ impl Interp {
     /// after an uncaught exception).
     pub(crate) fn drop_pending_work(&mut self) {
         self.rt.timers.clear();
+        self.rt.io_watches.clear();
         self.rt.immediates.clear();
         self.rt.ticks.clear();
         self.rt.micro.borrow_mut().clear();
