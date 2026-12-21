@@ -2785,13 +2785,13 @@ module.exports = async function() {
     secure._handle = 999902; secure.readable = true; secure._readReady = true; secure._isServer = true;
     plain.pause(); secure.pause(); plain._startRead(); secure._startRead();
     await Promise.resolve();
-    var userPause = netPolls === 0 && tlsPolls === 0;
+    var userPause = netPolls === 1 && tlsPolls === 0; // net.Socket reads until its buffer is full even when paused, as in Node
     plain._setHttpReadPaused(true); secure._setHttpReadPaused(true);
     plain.resume(); secure.resume(); await Promise.resolve();
-    var httpGate = netPolls === 0 && tlsPolls === 0 && !plain.isPaused() && !secure.isPaused();
+    var httpGate = netPolls === 1 && tlsPolls === 0 && !plain.isPaused() && !secure.isPaused();
     plain.pause(); secure.pause();
     plain._setHttpReadPaused(false); secure._setHttpReadPaused(false); await Promise.resolve();
-    var independent = netPolls === 0 && tlsPolls === 0 && plain.isPaused() && secure.isPaused();
+    var independent = netPolls === 1 && tlsPolls === 0 && plain.isPaused() && secure.isPaused();
     plain.resume(); secure.resume(); await Promise.resolve();
     var first = netPolls === 1 && tlsPolls === 1;
     plain._setHttpReadPaused(true); secure._setHttpReadPaused(true);
@@ -3054,7 +3054,7 @@ module.exports = function() {
   var queued = [], retired = [], marker = new Error('listener marker'), closeMarker = new Error('close marker'), nativeMarker = new Error('native marker');
   globalThis.queueMicrotask = function(task) { queued.push(task); };
   globalThis.__thaw_net_destroy = function(handle) { retired.push(handle); };
-  function drain() { while (queued.length) queued.shift()(); }
+  function drain() { do { while (queued.length) queued.shift()(); process._tickCallback(); } while (queued.length); }
   function socket(handle) { var value = new net.Socket(); value._handle = handle; value.readable = value.writable = true; return value; }
   try {
     var duplicate = socket(910001), duplicateEvents = [], duplicateCaught = false;
@@ -3101,6 +3101,7 @@ module.exports = function() {
     globalThis.__thaw_net_poll_read = function() { return 'ok:61'; };
     data.on('data', function() { dataEvents.push('data'); throw marker; });
     data.on('close', function() { dataEvents.push('close'); });
+    process._tickCallback();
     data._startRead();
     try { queued.shift()(); } catch (error) { dataCaught = error === marker; }
     drain();
@@ -3175,7 +3176,7 @@ module.exports = function() {
     if (calls[handle] === 1) return 'ok:98836e6577';
     return 'eof';
   };
-  function runMicrotask() { if (!microtasks.length) throw new Error('expected queued microtask'); microtasks.shift()(); } function drainUntil(predicate) { for (var steps = 0; !predicate() && steps < 32; steps++) { if (!microtasks.length) throw new Error('microtask predicate not reached'); microtasks.shift()(); } if (!predicate()) throw new Error('microtask drain limit'); }
+  function runMicrotask() { if (!microtasks.length) process._tickCallback(); if (!microtasks.length) throw new Error('expected queued microtask'); microtasks.shift()(); } function drainUntil(predicate) { for (var steps = 0; !predicate() && steps < 32; steps++) { if (!microtasks.length) process._tickCallback(); if (!microtasks.length) { if (predicate()) break; throw new Error('microtask predicate not reached'); } microtasks.shift()(); } if (!predicate()) throw new Error('microtask drain limit'); }
   try {
     calls.connects = 0;
     var socket = new net.Socket(), data = [], events = [];
@@ -3188,6 +3189,7 @@ module.exports = function() {
 
     socket.connect({ port: 1, host: 'localhost' });
     runConnectSteps();
+    socket._startRead();
     runMicrotask();
     runMicrotask();
     socket.pause();
@@ -3257,7 +3259,7 @@ module.exports = function() {
     if (handle === 960001) return 'eof';
     return calls[handle] === 1 ? 'ok:6e6577' : 'pending';
   };
-  function runMicrotask() { if (!microtasks.length) throw new Error('expected queued microtask'); microtasks.shift()(); }
+  function runMicrotask() { if (!microtasks.length) process._tickCallback(); if (!microtasks.length) throw new Error('expected queued microtask'); microtasks.shift()(); }
   try {
     calls.connects = 0;
     var socket = new net.Socket(), events = [], data = [];
@@ -3268,14 +3270,17 @@ module.exports = function() {
     });
     socket.on('data', function(chunk) { data.push(chunk.toString()); events.push('data'); });
     socket.on('close', function(error) { events.push('close:' + error); });
+    process._tickCallback();
     socket.connect({ port: 1, host: 'localhost' });
     runConnectSteps();
     runMicrotask();
     var caught = false;
-    try { runMicrotask(); } catch (error) { caught = error === marker; }
+    runMicrotask();
+    try { process._tickCallback(); } catch (error) { caught = error === marker; }
     runConnectSteps();
     runMicrotask();
     runMicrotask();
+    process._tickCallback();
     return [caught, socket.destroyed, socket._handle, socket.readableEnded, data, events, calls[960001], calls[960002]];
   } finally {
     globalThis.queueMicrotask = originalQueue;
@@ -3329,7 +3334,7 @@ module.exports = function() {
   globalThis.__thaw_net_destroy = function(handle) { destroyed.push(handle); return 'ok'; };
   globalThis.__thaw_net_shutdown = function(handle) { shutdowns.push(handle); return 'ok'; };
   globalThis.__thaw_net_close_listener = function() {};
-  function runMicrotask() { if (!microtasks.length) throw new Error('expected queued microtask'); microtasks.shift()(); } var caughtExpected = false; function drainUntil(predicate) { for (var drained = 0; !predicate() && drained < 32; drained++) { steps.splice(0).forEach(function(step) { step(); }); if (!microtasks.length) throw new Error('microtask predicate not reached'); try { microtasks.shift()(); } catch (error) { if (error !== marker || caughtExpected) throw error; caughtExpected = true; } } if (!predicate()) throw new Error('microtask drain limit'); }
+  function runMicrotask() { if (!microtasks.length) process._tickCallback(); if (!microtasks.length) throw new Error('expected queued microtask'); microtasks.shift()(); } var caughtExpected = false; function drainUntil(predicate) { for (var drained = 0; !predicate() && drained < 32; drained++) { steps.splice(0).forEach(function(step) { step(); }); try { process._tickCallback(); } catch (error) { if (error !== marker || caughtExpected) throw error; caughtExpected = true; } steps.splice(0).forEach(function(step) { step(); }); if (!microtasks.length) { if (predicate()) break; throw new Error('microtask predicate not reached'); } try { microtasks.shift()(); } catch (error) { if (error !== marker || caughtExpected) throw error; caughtExpected = true; } } if (!predicate()) throw new Error('microtask drain limit'); }
   try {
     var events = [], data = [];
     var server = net.createServer({ allowHalfOpen: false }, function(socket) {
@@ -3621,7 +3626,7 @@ fn net_socket_read_queue_preserves_reads_and_eof_order() {
                 calls[handle] = (calls[handle] || 0) + 1;
                 if (handle === 910001) {
                     firstSocket.pause();
-                    return 'ok:616263';
+                    return calls[handle] === 1 ? 'ok:616263' : 'pending';
                 }
                 if (handle === 910002) {
                     if (calls[handle] === 1) { secondSocket.pause(); return 'ok:78e2'; }
@@ -3683,6 +3688,7 @@ fn net_socket_read_queue_preserves_reads_and_eof_order() {
                 });
                 var queuedEof = await new Promise(function(resolve) {
                     queuedEofSocket = socketFor(910005);
+                    queuedEofSocket.writable = false;
                     queuedEofSocket.pause();
                     var events = [];
                     queuedEofSocket.on('end', function() { events.push('end'); });
@@ -3737,7 +3743,7 @@ function unhandled(emitter) {
   caught = undefined; try { emitter.emit('error', owned); } catch (error) { caught = error; }
   check(caught === owned, 'once removal restores unhandled throw');
   caught = undefined; try { emitter.emit('error'); } catch (error) { caught = error; }
-  check(caught instanceof Error && caught.message === 'Unhandled error. (undefined)' && caught.code === 'ERR_UNHANDLED_ERROR', 'fallback error');
+  check(caught instanceof Error && caught.message === 'Unhandled error. (undefined)' && caught.code === 'ERR_UNHANDLED_ERROR', 'unhandled error without listener is ERR_UNHANDLED_ERROR');
   check(emitter.emit('missing') === false, 'ordinary missing event');
 }
 module.exports = function() {
