@@ -135,3 +135,25 @@ console.log(out.join('|'));
         .join("|")
     );
 }
+
+#[test]
+fn url_parse_follows_whatwg_for_hosts_paths_and_failures() {
+    assert_eq!(
+        one(r#"
+        const h = (s, b) => new URL(s, b).href;
+        console.log(h('http://[2001:DB8:0:0:0:0:0:1]/'), h('http://EXAMPLE.com/a/../b'), h('http://m\u00fcnchen.de/'));
+        console.log(h('file:///C:/a/../b'), h('../x', 'http://a/b/c/d'), h('http://0x7f.1/'), h('data:text/plain,hi'));
+        console.log(h('//h/p', 'https://a/'), h('?q', 'http://a/p?o#f'), h('foo://h'), h('HTTP://a:80/'));
+        try { new URL('not a url'); } catch (e) { console.log(e.code, e.input, e.message); }
+        try { new URL('/x', 'bad'); } catch (e) { console.log(e.code, e.input); }
+        "#),
+        [
+            "http://[2001:db8::1]/ http://example.com/b http://xn--mnchen-3ya.de/",
+            "file:///C:/b http://a/b/x http://127.0.0.1/ data:text/plain,hi",
+            "https://h/p http://a/p?q foo://h http://a/",
+            "ERR_INVALID_URL not a url Invalid URL",
+            "ERR_INVALID_URL /x",
+        ]
+        .join("|")
+    );
+}

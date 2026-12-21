@@ -2535,6 +2535,7 @@ impl Interp {
             crate::mem_trace::mem_trace_report("web_websocket");
             node_crypto::install(&mut it);
             crate::mem_trace::mem_trace_report("node_crypto");
+            it.install_url_native();
             it.install_url();
             crate::mem_trace::mem_trace_report("url");
             // host realm only: a vm context's global keeps the plain `Object` tag, as in Node
