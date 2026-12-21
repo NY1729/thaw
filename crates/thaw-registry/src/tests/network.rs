@@ -110,7 +110,7 @@ fn net_socket_supports_write_batching_methods() {
     let dir = temp_registry("builtin_net_write_batching");
     fs::write(
         dir.join("index.js"),
-        "var net = require('node:net'); module.exports = function () { var socket = new net.Socket(); return [socket.cork() === socket, socket.uncork() === socket]; };",
+        "var net = require('node:net'); module.exports = function () { var socket = new net.Socket(); return [socket.cork() === undefined, socket.uncork() === undefined]; };",
     )
     .unwrap();
     let empty_node_modules = temp_registry("builtin_net_write_batching_node_modules");
@@ -120,6 +120,26 @@ fn net_socket_supports_write_batching_methods() {
     assert_eq!(
         result,
         "[true,true]"
+    );
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(empty_node_modules);
+}
+
+#[test]
+fn net_socket_is_a_real_duplex_with_node_write_state() {
+    let dir = temp_registry("builtin_net_real_duplex");
+    fs::write(
+        dir.join("index.js"),
+        "var net = require('node:net'), stream = require('node:stream'); module.exports = function () { var socket = new net.Socket(), writable = socket._writableState; var before = [socket instanceof stream.Duplex, socket.allowHalfOpen, socket.writableHighWaterMark, socket.writableLength, socket.bytesWritten, socket.bufferSize]; socket.connect(1, 'localhost'); socket.on('error', function() {}); socket.write('abc'); socket.write(Buffer.from('de')); var buffered = [socket.writableLength, socket.bytesWritten, socket.bufferSize, writable.ending]; socket.end(); return [before, buffered, socket.writableEnded, socket.writableFinished]; };",
+    )
+    .unwrap();
+    let empty_node_modules = temp_registry("builtin_net_real_duplex_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(
+        result,
+        "[[true,false,65536,0,0,null],[5,5,5,false],true,false]"
     );
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(empty_node_modules);
