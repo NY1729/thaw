@@ -2394,6 +2394,40 @@ fn http_server_reuse_callback_stays_bound_to_its_own_request() {
 }
 
 #[test]
+fn net_socket_keeps_one_read_poller_across_keep_alive_requests() {
+    use std::net::TcpListener;
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let dir = temp_registry("builtin_net_single_poller");
+    fs::write(dir.join("index.js"), r#"var http = require('node:http'), net = require('node:net');
+    module.exports = function(port) { return new Promise(function(resolve) {
+      var polls = 0, original = globalThis.__thaw_net_poll_read;
+      globalThis.__thaw_net_poll_read = function() { polls++; return original.apply(this, arguments); };
+      var server = http.createServer(function(request, response) { setTimeout(function() { response.end('ok'); }, 0); });
+      server.listen(port, '127.0.0.1', function() {
+        var client = net.connect(port, '127.0.0.1'), done = 0, buffer = '';
+        function send() { client.write('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'); }
+        client.on('connect', send);
+        client.on('data', function(chunk) {
+          buffer += chunk;
+          if (buffer.indexOf('ok') === -1) return;
+          buffer = ''; done++;
+          if (done < 60) { send(); return; }
+          polls = 0;
+          setTimeout(function() { var idle = polls; client.destroy(); server.close(); resolve(idle < 400); }, 200);
+        });
+      });
+    }); };"#).unwrap();
+    let empty_node_modules = temp_registry("builtin_net_single_poller_modules");
+    let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
+    assert_eq!(result, "true");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
+#[test]
 fn http_response_framing_keeps_pipelined_messages_aligned() {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
