@@ -2951,6 +2951,11 @@ impl<'a> FnLowerer<'a> {
                         if value_type == HirType::Json && !self.scope.contains_key(&self.resolve_binding(class.sym.as_ref())) {
                             return self.json_value_instanceof_by_name(class.sym.as_ref(), value);
                         }
+                        // A module class value (`net.Socket`) against a native value: the realm decides by name.
+                        if module_class_simple_name(class.sym.as_ref()).is_some() {
+                            let value = self.coerce_to_declared(&HirType::Json, value)?;
+                            return self.json_value_instanceof_by_name(class.sym.as_ref(), value);
+                        }
                         return Err(format!(
                             "native `instanceof` right operand `{}` is not a known class",
                             class.sym
