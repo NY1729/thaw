@@ -146,6 +146,23 @@ fn net_socket_is_a_real_duplex_with_node_write_state() {
 }
 
 #[test]
+fn tls_socket_is_a_real_duplex() {
+    let dir = temp_registry("builtin_tls_real_duplex");
+    fs::write(
+        dir.join("index.js"),
+        "var tls = require('node:tls'), stream = require('node:stream'); module.exports = function () { var s = new tls.TLSSocket(); return [s instanceof stream.Duplex, s.writableHighWaterMark, s.writableLength, s.bytesWritten, s.cork() === undefined, s.uncork() === undefined, typeof s.isPaused()]; };",
+    )
+    .unwrap();
+    let empty_node_modules = temp_registry("builtin_tls_real_duplex_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(result, r#"[true,65536,0,0,true,true,"boolean"]"#);
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(empty_node_modules);
+}
+
+#[test]
 fn net_socket_exchanges_bytes_with_a_real_tcp_peer() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -2017,7 +2034,7 @@ fn https_client_verifies_a_custom_ca_and_parses_http() {
     let (direct_bundle, _, direct_file_count, _) =
         bundle_commonjs_package(&direct_node_modules, "tls-pkg", &direct_dir, "index.js")
             .unwrap();
-    assert_eq!(direct_file_count, 3);
+    assert_eq!(direct_file_count, 4);
     let direct_result = run_js_with_args(&direct_bundle, vec![thaw_js::host::Native::Number(greeting_port as f64), thaw_js::host::Native::Str(ca.clone())]);
     assert_eq!(direct_result, r#"[0,"greeting",true,1,1,1]"#);
     greeting_server.join().unwrap();
@@ -2805,13 +2822,13 @@ module.exports = async function() {
     secure._handle = 999902; secure.readable = true; secure._readReady = true; secure._isServer = true;
     plain.pause(); secure.pause(); plain._startRead(); secure._startRead();
     await Promise.resolve();
-    var userPause = netPolls === 1 && tlsPolls === 0; // net.Socket reads until its buffer is full even when paused, as in Node
+    var userPause = netPolls === 1 && tlsPolls === 1; // sockets read until their buffer is full even when paused, as in Node
     plain._setHttpReadPaused(true); secure._setHttpReadPaused(true);
     plain.resume(); secure.resume(); await Promise.resolve();
-    var httpGate = netPolls === 1 && tlsPolls === 0 && !plain.isPaused() && !secure.isPaused();
+    var httpGate = netPolls === 1 && tlsPolls === 1 && !plain.isPaused() && !secure.isPaused();
     plain.pause(); secure.pause();
     plain._setHttpReadPaused(false); secure._setHttpReadPaused(false); await Promise.resolve();
-    var independent = netPolls === 1 && tlsPolls === 0 && plain.isPaused() && secure.isPaused();
+    var independent = netPolls === 1 && tlsPolls === 1 && plain.isPaused() && secure.isPaused();
     plain.resume(); secure.resume(); await Promise.resolve();
     var first = netPolls === 1 && tlsPolls === 1;
     plain._setHttpReadPaused(true); secure._setHttpReadPaused(true);
