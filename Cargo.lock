@@ -3321,6 +3321,7 @@ dependencies = [
  "thaw-wasm",
  "timezone_provider",
  "tinystr",
+ "url",
  "webpki-roots",
  "x25519-dalek",
  "x509-parser",

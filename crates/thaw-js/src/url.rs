@@ -9,6 +9,54 @@ impl Interp {
         self.run_builtin(URL_PRELUDE)
             .unwrap_or_else(|_| panic!("thaw-js URL prelude must evaluate"));
     }
+
+    /// `__thaw_url_parse(input, base?)`: WHATWG parse (the `url` crate) into
+    /// `[scheme, username, password, host|null, port, path[]|null, opaque|null, query|null, fragment|null]`,
+    /// or `undefined` when the input (or the base) is not a valid URL.
+    pub(crate) fn install_url_native(&mut self) {
+        let g = self.global.clone();
+        let f = self.native(|it, _, a| {
+            let sv =
+                |it: &mut Interp, v: &Value| crate::builtins::lossy_out(&it.to_str(v)).into_owned();
+            let input = sv(it, &arg(a, 0));
+            let base = match arg(a, 1) {
+                Value::Undefined => None,
+                v => match ::url::Url::parse(&sv(it, &v)) {
+                    Ok(b) => Some(b),
+                    Err(_) => return Ok(Value::Undefined),
+                },
+            };
+            let Ok(u) = ::url::Url::options().base_url(base.as_ref()).parse(&input) else {
+                return Ok(Value::Undefined);
+            };
+            let s = |t: &str| Value::str(&crate::builtins::from_scalar(t));
+            let opt = |t: Option<&str>| t.map_or(Value::Null, s);
+            let host = if u.has_host() || u.scheme() == "file" {
+                opt(Some(u.host_str().unwrap_or("")))
+            } else {
+                Value::Null
+            };
+            let (path, opaque) = if u.cannot_be_a_base() {
+                (Value::Null, s(u.path()))
+            } else {
+                let segs: Vec<Value> = u.path_segments().map_or(vec![], |p| p.map(s).collect());
+                (it.array(segs), Value::Null)
+            };
+            let items = vec![
+                s(u.scheme()),
+                s(u.username()),
+                s(u.password().unwrap_or("")),
+                host,
+                s(&u.port().map_or(String::new(), |p| p.to_string())),
+                path,
+                opaque,
+                opt(u.query()),
+                opt(u.fragment()),
+            ];
+            Ok(it.array(items))
+        });
+        g.declare("__thaw_url_parse", f, true);
+    }
 }
 
 const URL_PRELUDE: &str = r#"
@@ -142,63 +190,13 @@ const URL_PRELUDE: &str = r#"
     }
     return out;
   }
-  function parseInto(rec, input, base) {
-    input = String(input).replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '').replace(/[\t\n\r]/g, '');
-    var m = /^([a-zA-Z][a-zA-Z0-9+.\-]*):/.exec(input), rest, special;
-    if (m) {
-      rec.scheme = m[1].toLowerCase(); rest = input.slice(m[0].length); special = isSpecial(rec);
-      if (special && base && base.scheme === rec.scheme && !/^[\/\\]/.test(rest) && rec.scheme !== 'file') {
-        return relative(rec, rest, base);
-      }
-    } else {
-      if (!base) throw invalid(input);
-      if (base.opaque !== null && input.charAt(0) !== '#') throw invalid(input);
-      rec.scheme = base.scheme;
-      return relative(rec, input, base);
-    }
-    special = isSpecial(rec);
-    var frag = null, query = null, h = rest.indexOf('#');
-    if (h >= 0) { frag = rest.slice(h + 1); rest = rest.slice(0, h); }
-    var q = rest.indexOf('?');
-    if (q >= 0) { query = rest.slice(q + 1); rest = rest.slice(0, q); }
-    var slashes = special ? /^[\/\\]*/.exec(rest)[0].length : (rest.slice(0, 2) === '//' ? 2 : 0);
-    if (rec.scheme === 'file') {
-      if (!/^[\/\\]{2}/.test(rest)) { rec.host = ''; setPath(rec, rest, true); }
-      else { authority(rec, rest.slice(2), special); }
-    } else if (special || slashes >= 2) {
-      authority(rec, rest.slice(special ? slashes : 2), special);
-    } else if (rest.charAt(0) === '/') {
-      setPath(rec, rest, special);
-    } else {
-      rec.opaque = pct(rest, function (b) { return b >= 0x20 && b < 0x7f; });
-    }
-    if (query !== null) rec.query = pct(query, special ? SQUERY : QUERY);
-    if (frag !== null) rec.fragment = pct(frag, FRAG);
-    return rec;
-  }
-  function authority(rec, s, special) {
-    var end = s.search(special ? /[\/\\]/ : /\//);
-    var auth = end < 0 ? s : s.slice(0, end), path = end < 0 ? '' : s.slice(end);
-    var at = auth.lastIndexOf('@');
-    if (at >= 0) {
-      var ui = auth.slice(0, at), colon = ui.indexOf(':');
-      rec.username = pct(colon < 0 ? ui : ui.slice(0, colon), USER);
-      rec.password = colon < 0 ? '' : pct(ui.slice(colon + 1), USER);
-      auth = auth.slice(at + 1);
-    }
-    var hostPart = auth, port = '';
-    var pm = /:([0-9]*)$/.exec(auth);
-    if (pm && !(auth.charAt(0) === '[' && auth.indexOf(']') > auth.length - 2 - pm[1].length && auth.charAt(auth.length - 1) === ']')) { hostPart = auth.slice(0, pm.index); port = pm[1]; }
-    else if (auth.charAt(0) !== '[' && auth.indexOf(':') >= 0) throw invalid(auth);
-    if (hostPart === '' && (special && rec.scheme !== 'file')) throw invalid(auth);
-    try { rec.host = hostPart === '' ? '' : parseHost(hostPart, special); } catch (e) { if (e && e.code) throw e; throw invalid(auth); }
-    if (rec.scheme === 'file' && rec.host === 'localhost') rec.host = '';
-    if (port !== '') {
-      var pn = parseInt(port, 10);
-      if (pn > 65535) throw invalid(auth);
-      rec.port = String(pn) === SPECIAL[rec.scheme + ':'] ? '' : String(pn);
-    }
-    setPath(rec, path, special);
+  function nativeParse(input, base) {
+    var a = __thaw_url_parse(input, base);
+    if (a === undefined) throw invalid(input);
+    var r = new Rec();
+    r.scheme = a[0]; r.username = a[1]; r.password = a[2]; r.host = a[3]; r.port = a[4];
+    r.path = a[5] === null ? [] : a[5]; r.opaque = a[6]; r.query = a[7]; r.fragment = a[8];
+    return r;
   }
   function setPath(rec, path, special) {
     if (path === '' && special) { rec.path = ['']; return; }
@@ -206,32 +204,6 @@ const URL_PRELUDE: &str = r#"
     var segs = (special ? path.replace(/\\/g, '/') : path).split('/');
     segs.shift();
     rec.path = normPath(segs.map(function (s) { return pct(s, PATH); }), special);
-  }
-  function relative(rec, input, base) {
-    var special = isSpecial(rec);
-    var frag = null, query = null, h = input.indexOf('#');
-    if (h >= 0) { frag = input.slice(h + 1); input = input.slice(0, h); }
-    var q = input.indexOf('?');
-    if (q >= 0) { query = input.slice(q + 1); input = input.slice(0, q); }
-    if (special ? /^[\/\\]{2}/.test(input) : input.slice(0, 2) === '//') {
-      authority(rec, input.slice(2), special);
-      if (query !== null) rec.query = pct(query, special ? SQUERY : QUERY);
-    } else {
-      rec.username = base.username; rec.password = base.password; rec.host = base.host; rec.port = base.port;
-      if (input === '') {
-        rec.path = base.path.slice(); rec.opaque = base.opaque;
-        rec.query = query !== null ? pct(query, special ? SQUERY : QUERY) : base.query;
-      } else if (input.charAt(0) === '/' || (special && input.charAt(0) === '\\')) {
-        setPath(rec, input, special);
-        if (query !== null) rec.query = pct(query, special ? SQUERY : QUERY);
-      } else {
-        var segs = base.path.slice(0, -1).concat((special ? input.replace(/\\/g, '/') : input).split('/'));
-        rec.path = normPath(segs.map(function (s) { return pct(s, PATH); }), special);
-        if (query !== null) rec.query = pct(query, special ? SQUERY : QUERY);
-      }
-    }
-    if (frag !== null) rec.fragment = pct(frag, FRAG);
-    return rec;
   }
   function serialize(rec, noFragment) {
     var s = rec.scheme + ':';
@@ -391,9 +363,7 @@ const URL_PRELUDE: &str = r#"
   // ----- URL -----
   function URLImpl(input, base) {
     if (arguments.length === 0) { var e = new TypeError('The "url" argument must be specified'); e.code = 'ERR_MISSING_ARGS'; throw e; }
-    var baseRec = null;
-    if (base !== undefined) baseRec = parseInto(new Rec(), String(base), null);
-    var rec = parseInto(new Rec(), String(input), baseRec);
+    var rec = nativeParse(String(input), base === undefined ? undefined : String(base));
     Object.defineProperty(this, '@@rec', { value: rec, enumerable: false, writable: true });
     var sp = new USP(rec.query || '');
     sp['@@url'] = this;
@@ -410,7 +380,7 @@ const URL_PRELUDE: &str = r#"
     return u['@@rec'];
   }
   function resync(u) { var sp = u['@@sp']; sp['@@list'] = []; parseQuery(sp['@@list'], R(u).query || ''); }
-  getter(U, 'href', function () { return serialize(R(this, 'm')); }, function (v) { R(this); var r = parseInto(new Rec(), String(v), null); this['@@rec'] = r; resync(this); });
+  getter(U, 'href', function () { return serialize(R(this, 'm')); }, function (v) { R(this); var r = nativeParse(String(v)); this['@@rec'] = r; resync(this); });
   getter(U, 'origin', function () {
     var r = R(this);
     if (r.scheme === 'blob') { try { return new URLImpl(r.opaque !== null ? r.opaque : r.path.join('/')).origin; } catch (e) { return 'null'; } }
