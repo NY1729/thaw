@@ -652,7 +652,7 @@ fn stream_state_predicates_track_lifecycle() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[[true,true,false,false,false,false],false,false,true,true,true,false]"#
+        r#"[[true,true,false,false,false,null],false,false,true,false,true,false]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -694,7 +694,7 @@ fn stream_indexed_pairs_static_checks_and_half_open_control_work() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"["undefined",[false,false,true,false],true,false,true,true,true,true,false]"#
+        r#"["undefined",[false,false,true,null],true,false,true,true,true,true,false]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);

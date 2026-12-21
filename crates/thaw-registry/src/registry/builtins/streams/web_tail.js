@@ -8,6 +8,23 @@
     errors = __streamsRequire('internal/errors'), codes = errors.codes, AbortError = errors.AbortError,
     addAbortSignalNoValidate = __streamsRequire('internal/streams/add-abort-signal').addAbortSignalNoValidate;
   function noop() {}
+  // The realm's web streams keep their controller in `_controller`; Node's addAbortSignal reaches it through this symbol.
+  var controllerErrorKey = Symbol.for('nodejs.webstream.controllerErrorFunction');
+  [globalThis.ReadableStream, globalThis.WritableStream].forEach(function(Ctor) {
+    if (typeof Ctor !== 'function' || Object.prototype.hasOwnProperty.call(Ctor.prototype, controllerErrorKey)) return;
+    Object.defineProperty(Ctor.prototype, controllerErrorKey, { configurable: true, get: function() { var stream = this; return function(error) { stream._controller.error(error); }; } });
+    // end-of-stream waits on this deferred; it settles when the stream leaves its open state (observed through `_state`).
+    Object.defineProperty(Ctor.prototype, Symbol.for('nodejs.webstream.isClosedPromise'), { configurable: true, get: function() {
+      var stream = this, closed = { promise: null }, state = stream._state;
+      closed.promise = new Promise(function(resolve, reject) { closed.resolve = resolve; closed.reject = reject; });
+      function settle() { if (stream._state === 'errored') closed.reject(stream._error); else closed.resolve(); }
+      if (state === 'closed' || state === 'errored') settle();
+      else Object.defineProperty(stream, '_state', { configurable: true, enumerable: true, get: function() { return state; }, set: function(value) { state = value; if (value === 'closed' || value === 'errored') Promise.resolve().then(settle); } });
+      Object.defineProperty(stream, Symbol.for('nodejs.webstream.isClosedPromise'), { value: closed });
+      closed.promise.catch(noop);
+      return closed;
+    } });
+  });
   function invalidArg(name, type, value) { return codes.ERR_INVALID_ARG_TYPE(name, type, value); }
   function prematureToAbort(error) { return error && error.code === 'ERR_STREAM_PREMATURE_CLOSE' ? new AbortError(undefined, { cause: error }) : error; }
   function destroyStream(stream, reason) { if (stream && typeof stream.destroy === 'function') stream.destroy(reason); }
