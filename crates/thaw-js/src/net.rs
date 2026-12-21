@@ -821,6 +821,21 @@ fn net_read_all(handle: u32) -> String {
     })
 }
 
+/// The local end of a connected stream: `ok:<ip>:<port>` (IPv6 contains colons, so the port is the last field).
+fn net_local_addr(handle: u32) -> String {
+    NET_STREAMS.with(|streams| {
+        match streams
+            .borrow()
+            .1
+            .get(&handle)
+            .and_then(|stream| stream.local_addr().ok())
+        {
+            Some(local) => format!("ok:{}:{}", local.ip(), local.port()),
+            None => "err:socket is closed".to_string(),
+        }
+    })
+}
+
 fn net_close_listener(handle: u32) {
     NET_LISTENERS.with(|listeners| {
         listeners.borrow_mut().1.remove(&handle);
@@ -952,6 +967,9 @@ pub(crate) fn install(it: &mut Interp) {
     def!("__thaw_net_read", |it, _, a| Ok(Value::str(&net_read_all(
         n(it, a, 0)
     ))));
+    def!("__thaw_net_local_addr", |it, _, a| Ok(Value::str(
+        &net_local_addr(n(it, a, 0))
+    )));
     def!("__thaw_net_close_listener", |it, _, a| {
         net_close_listener(n(it, a, 0));
         Ok(Value::Undefined)

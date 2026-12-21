@@ -93,6 +93,25 @@ fn net_builtin_validates_addresses_and_block_lists() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+/// Recorded from real Node: close() before 'listening' suppresses it, closing a stopped server reports ERR_SERVER_NOT_RUNNING,
+/// a busy port gives the Node-shaped listen error, pauseOnConnect leaves the accepted socket unread, `socket.server`, the local
+/// address fields and 'ready' after 'connect'.
+#[test]
+fn net_server_lifecycle_listen_errors_and_socket_addresses_match_node() {
+    let dir = temp_registry("builtin_net_server_lifecycle");
+    fs::write(dir.join("index.js"), "var net = require('node:net'); module.exports = async function () { var out = []; var closed = net.createServer(), heard = false; closed.on('listening', function () { heard = true; }); var closedEvent = new Promise(function (r) { closed.on('close', r); }); closed.listen(0, '127.0.0.1'); closed.close(); await closedEvent; await new Promise(function (r) { setTimeout(r, 20); }); out.push(heard); out.push(await new Promise(function (r) { closed.close(function (e) { r(e && e.code); }); })); var server = net.createServer({ pauseOnConnect: true }); var accepted = new Promise(function (r) { server.on('connection', r); }); await new Promise(function (r) { server.listen(0, '127.0.0.1', r); }); var port = server.address().port; var dup = net.createServer(); out.push(await new Promise(function (r) { dup.on('error', function (e) { r([e.code, e.syscall, e.address, e.port === port, e.errno]); }); dup.listen(port, '127.0.0.1'); })); var client = new net.Socket(), order = []; client.on('connect', function () { order.push('connect'); }); client.on('ready', function () { order.push('ready'); }); client.connect(port, '127.0.0.1'); client.write('x'); var conn = await accepted; await new Promise(function (r) { setTimeout(r, 50); }); out.push([conn.server === server, conn.bytesRead, conn.localAddress, conn.localPort === port, conn.localFamily, order]); out.push([client.localAddress, client.remotePort === port, client.address().family, client.pending]); client.destroy(); conn.destroy(); server.close(); return out; };").unwrap();
+    let empty_node_modules = temp_registry("builtin_net_server_lifecycle_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(
+        result,
+        r#"[false,"ERR_SERVER_NOT_RUNNING",["EADDRINUSE","listen","127.0.0.1",true,-98],[true,0,"127.0.0.1",true,"IPv4",["connect","ready"]],["127.0.0.1",true,"IPv4",false]]"#
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
 #[test]
 fn net_block_list_matches_ipv6_numerically_and_validates_inputs() {
     let dir = temp_registry("builtin_net_ipv6_block_list");
