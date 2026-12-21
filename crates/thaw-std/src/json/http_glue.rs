@@ -36,13 +36,16 @@ pub(crate) fn header_values_json(values: &[String], numeric: bool) -> *mut Value
     })
 }
 
+#[cfg(test)]
 pub(crate) fn undefined_json() -> *mut Value {
     leak(napi_undefined_value())
 }
 
 /// One shared `undefined` per thread, for record fields that are always `undefined` (`socket.encrypted`).
 pub(crate) fn shared_undefined_json() -> *mut Value {
-    thread_local!(static UNDEFINED: *mut Value = undefined_json());
+    // A plain heap box owned by this cache for the thread's lifetime: `leak` hands out arena-owned boxes once resets
+    // run, which a reset would free under the cached pointer.
+    thread_local!(static UNDEFINED: *mut Value = Box::into_raw(Box::new(napi_undefined_value())));
     UNDEFINED.with(|pointer| *pointer)
 }
 
