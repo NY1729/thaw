@@ -827,6 +827,24 @@ fn net_close_listener(handle: u32) {
     });
 }
 
+/// The raw fd behind a net/tls stream or listener handle, for readiness watching (`None`: gone, or unsupported here).
+#[cfg(unix)]
+fn watch_fd(kind: &str, handle: u32) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    match kind {
+        "tcp" => NET_STREAMS.with(|s| s.borrow().1.get(&handle).map(|x| x.as_raw_fd())),
+        "listener" => NET_LISTENERS.with(|l| l.borrow().1.get(&handle).map(|x| x.as_raw_fd())),
+        #[cfg(feature = "tls")]
+        "tls" => crate::tls::tls_raw_fd(handle),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn watch_fd(_kind: &str, _handle: u32) -> Option<i32> {
+    None
+}
+
 pub(crate) fn s(it: &mut Interp, a: &[Value], i: usize) -> String {
     it.to_str(&arg(a, i)).to_string()
 }
@@ -908,6 +926,26 @@ pub(crate) fn install(it: &mut Interp) {
     def!("__thaw_net_accept", |it, _, a| Ok(Value::str(&net_accept(
         n(it, a, 0)
     ))));
+    // (kind, handle, callback, refed) -> watch id, or 0 when the handle cannot be watched (the caller falls back to a timer)
+    def!("__thaw_net_watch", |it, _, a| {
+        let kind = s(it, a, 0);
+        let handle = n(it, a, 1);
+        let refed = arg(a, 3).truthy();
+        Ok(Value::Number(match watch_fd(&kind, handle) {
+            Some(fd) => it.io_watch_add(fd, arg(a, 2), refed) as f64,
+            None => 0.0,
+        }))
+    });
+    def!("__thaw_net_unwatch", |it, _, a| {
+        let id = it.num(&arg(a, 0)) as u64;
+        it.io_watch_remove(id);
+        Ok(Value::Undefined)
+    });
+    def!("__thaw_net_watch_ref", |it, _, a| {
+        let id = it.num(&arg(a, 0)) as u64;
+        it.io_watch_ref(id, arg(a, 1).truthy());
+        Ok(Value::Undefined)
+    });
     def!("__thaw_net_poll_accept", |it, _, a| Ok(Value::str(
         &net_poll_accept(n(it, a, 0))
     )));

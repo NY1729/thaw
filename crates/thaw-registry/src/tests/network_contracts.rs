@@ -690,13 +690,13 @@ const s = net.createServer({ allowHalfOpen: true }, sock => { srv = sock; sock.o
 await new Promise(r => s.listen(0, '127.0.0.1', r));
 const c = await new Promise((res, rej) => { const k = net.connect(s.address().port, '127.0.0.1', () => res(k)); k.on('error', rej); });
 await new Promise(r => setTimeout(r, 30));
-const orig = globalThis.__thaw_set_timeout_ref; let flags = [];
-globalThis.__thaw_set_timeout_ref = function (fn, delay, ref) { if (fn.name === 'pump') flags.push(ref); return orig.apply(this, arguments); };
+const orig = globalThis.__thaw_net_watch_ref; let flags = [];
+globalThis.__thaw_net_watch_ref = function (id, ref) { flags.push(ref); return orig.apply(this, arguments); };
 c.unref(); srv.unref(); s.unref(); await new Promise(r => setTimeout(r, 60));
 const afterUnref = Array.from(new Set(flags)); flags = [];
 c.ref(); await new Promise(r => setTimeout(r, 60));
 const afterRef = flags.includes(true);
-globalThis.__thaw_set_timeout_ref = orig; c.destroy(); srv.destroy(); await new Promise(r => s.close(r));
+globalThis.__thaw_net_watch_ref = orig; c.destroy(); srv.destroy(); await new Promise(r => s.close(r));
 return { refFlagsAfterUnref: afterUnref, refreffedPumpExists: afterRef };
 "#####),
         r#####"{"refFlagsAfterUnref":[false],"refreffedPumpExists":true}"#####
