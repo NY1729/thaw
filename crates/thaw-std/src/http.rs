@@ -6468,6 +6468,23 @@ mod tests {
         callback.cast()
     }
 
+    // `leak` hands out arena-owned Json boxes once resets are armed: the one `undefined` every socket record shares
+    // must be a plain heap box, or the first reset frees it under the cached pointer.
+    #[test]
+    fn shared_socket_undefined_json_is_not_freed_by_an_arena_reset() {
+        std::thread::spawn(|| {
+            thaw_arena::thaw_arena_enable_tracing();
+            thaw_arena::arm_reclaim();
+            let shared = crate::http_glue::shared_undefined_json();
+            assert!(crate::json::arena_owned_json_root_token(shared).is_none());
+            thaw_arena::thaw_arena_reset();
+            assert_eq!(crate::http_glue::shared_undefined_json(), shared);
+            assert!(crate::json::arena_owned_json_root_token(shared).is_none());
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn server_box_owner_keeps_primary_handler_until_server_handle_drops() {
         std::thread::spawn(|| {
