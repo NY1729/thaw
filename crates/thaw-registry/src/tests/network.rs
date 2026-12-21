@@ -2415,7 +2415,7 @@ fn net_socket_keeps_one_read_poller_across_keep_alive_requests() {
           buffer = ''; done++;
           if (done < 60) { send(); return; }
           polls = 0;
-          setTimeout(function() { var idle = polls; client.destroy(); server.close(); resolve(idle < 400); }, 200);
+          setTimeout(function() { var idle = polls; client.destroy(); server.close(); resolve(idle < 20); }, 200);
         });
       });
     }); };"#).unwrap();

@@ -1104,6 +1104,18 @@ pub(crate) fn tls_poll_read(handle: u32) -> String {
     })
 }
 
+/// The fd under a TLS stream (client or server), for readiness watching.
+#[cfg(unix)]
+pub(crate) fn tls_raw_fd(handle: u32) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    TLS_STREAMS
+        .with(|streams| streams.borrow().1.get(&handle).map(|s| s.sock.as_raw_fd()))
+        .or_else(|| {
+            TLS_SERVER_STREAMS
+                .with(|streams| streams.borrow().1.get(&handle).map(|s| s.sock.as_raw_fd()))
+        })
+}
+
 pub(crate) fn tls_destroy(handle: u32) {
     TLS_STREAMS.with(|streams| {
         streams.borrow_mut().1.remove(&handle);

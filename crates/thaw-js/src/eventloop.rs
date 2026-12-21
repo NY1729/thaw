@@ -78,6 +78,14 @@ enum Job {
     Barrier(u64),
 }
 
+/// A one-shot readiness watch: `cb` runs once when `fd` is readable (or hung up / invalid), then the watch is gone.
+struct IoWatch {
+    id: u64,
+    fd: i32,
+    cb: Value,
+    refd: bool,
+}
+
 struct Timer {
     id: u64,
     expiry: f64,
@@ -139,6 +147,8 @@ pub(crate) struct Rt {
     pub(crate) actx: Option<Value>,
     pub(crate) cur_co: Vec<Rc<CoCtx>>,
     timers: Vec<Timer>,
+    /// One-shot fd readiness watchers (a socket waiting for bytes instead of polling on a timer).
+    io_watches: Vec<IoWatch>,
     immediates: Vec<Imm>,
     cleared: Vec<u64>,
     /// An async_hooks hook is enabled in this realm: timer operations then report to `__thaw_async_hook_bus`.
@@ -1750,6 +1760,92 @@ impl Interp {
         }
     }
 
+    /// Watch `fd` for readability: `cb` runs once, from the loop, when it is readable (or closed/invalid).
+    pub(crate) fn io_watch_add(&mut self, fd: i32, cb: Value, refd: bool) -> u64 {
+        let id = next_timer_id();
+        self.rt.io_watches.push(IoWatch { id, fd, cb, refd });
+        id
+    }
+
+    pub(crate) fn io_watch_remove(&mut self, id: u64) {
+        self.rt.io_watches.retain(|w| w.id != id);
+    }
+
+    pub(crate) fn io_watch_ref(&mut self, id: u64, refd: bool) {
+        if let Some(w) = self.rt.io_watches.iter_mut().find(|w| w.id == id) {
+            w.refd = refd;
+        }
+    }
+
+    /// Wait up to `d` for the loop's next wake-up: a plain sleep, or a `poll` on the watched fds when there are any.
+    fn io_idle(&mut self, d: Duration) -> R<()> {
+        if self.rt.io_watches.is_empty() {
+            loop_idle_sleep(d);
+            return Ok(());
+        }
+        let ms = d.as_secs_f64() * 1000.0;
+        self.io_poll(ms.ceil().max(1.0) as i32)
+    }
+
+    /// `poll` the watched fds for up to `timeout_ms` and run the callbacks of the ready ones.
+    #[cfg(unix)]
+    fn io_poll(&mut self, timeout_ms: i32) -> R<()> {
+        if self.rt.io_watches.is_empty() {
+            return Ok(());
+        }
+        let mut fds: Vec<libc::pollfd> = self
+            .rt
+            .io_watches
+            .iter()
+            .map(|w| libc::pollfd {
+                fd: w.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let started = Instant::now();
+        // SAFETY: `fds` is a live, correctly sized array of pollfd.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if timeout_ms > 0 {
+            mark_loop_started();
+            LOOP_IDLE.with(|i| i.set(i.get() + started.elapsed()));
+        }
+        if ready <= 0 {
+            return Ok(());
+        }
+        let ids: Vec<u64> = self
+            .rt
+            .io_watches
+            .iter()
+            .zip(fds.iter())
+            .filter(|(_, p)| p.revents != 0)
+            .map(|(w, _)| w.id)
+            .collect();
+        for id in ids {
+            let Some(pos) = self.rt.io_watches.iter().position(|w| w.id == id) else {
+                continue;
+            };
+            let watch = self.rt.io_watches.remove(pos);
+            if let Err(e) = self.call(&watch.cb, &Value::Undefined, &[]) {
+                self.uncaught(e)?;
+            }
+            self.run_jobs()?;
+            if self.rt.native_checkpoint {
+                crate::host::native_checkpoint();
+            }
+            self.turn_checkpoint();
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn io_poll(&mut self, timeout_ms: i32) -> R<()> {
+        if timeout_ms > 0 {
+            loop_idle_sleep(Duration::from_millis(timeout_ms as u64));
+        }
+        Ok(())
+    }
+
     fn run_immediates(&mut self) -> R<()> {
         let batch = std::mem::take(&mut self.rt.immediates);
         for im in batch {
@@ -1823,11 +1919,13 @@ impl Interp {
                     wait = wait.min(2.0);
                 }
                 if wait > 0.0 {
-                    loop_idle_sleep(Duration::from_secs_f64(wait / 1000.0));
+                    self.io_idle(Duration::from_secs_f64(wait / 1000.0))?;
                 }
             } else if self.platform_events_live() {
                 // nothing timed to wait for, but a platform event will arrive: poll again shortly
-                loop_idle_sleep(Duration::from_millis(2));
+                self.io_idle(Duration::from_millis(2))?;
+            } else if self.rt.io_watches.iter().any(|w| w.refd) {
+                self.io_idle(Duration::from_millis(50))?;
             }
         }
     }
@@ -1874,6 +1972,7 @@ impl Interp {
             return false;
         }
         self.rt.timers.iter().any(|t| t.refd)
+            || self.rt.io_watches.iter().any(|w| w.refd)
             || self.rt.immediates.iter().any(|i| i.refd)
             || crate::child::active()
             || crate::zlib::active_for(self.realm_id)
@@ -1908,6 +2007,7 @@ impl Interp {
     /// then hand pending worker events to `globalThis.__thaw_worker_dispatch`.
     fn poll_platform_events(&mut self) -> R<()> {
         crate::napi_bridge::poll();
+        self.io_poll(0)?;
         self.poll_process_signals()?;
         let g = Value::Object(self.global_object.clone());
         let f = self.get(&g, "__thaw_poll_platform_events")?;
@@ -2035,10 +2135,12 @@ impl Interp {
                     wait = wait.min(2.0);
                 }
                 if wait > 0.0 {
-                    loop_idle_sleep(Duration::from_secs_f64(wait / 1000.0));
+                    self.io_idle(Duration::from_secs_f64(wait / 1000.0))?;
                 }
             } else if self.platform_events_live() {
-                loop_idle_sleep(Duration::from_millis(2));
+                self.io_idle(Duration::from_millis(2))?;
+            } else if self.rt.io_watches.iter().any(|w| w.refd) {
+                self.io_idle(Duration::from_millis(50))?;
             }
         }
         crate::worker::set_winding(self, true);
