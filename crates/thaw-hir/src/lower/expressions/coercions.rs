@@ -5853,6 +5853,10 @@ impl<'a> FnLowerer<'a> {
     /// constructor-name chain for `class_name` (the same helper as `dynamic_value_check_by_name`), the value
     /// travelling as a Json argument that decodes back to the live object (a plain Json value never matches).
     fn json_value_instanceof_by_name(&mut self, class_name: &str, value: HirExpr) -> Result<HirExpr, String> {
+        // A module class reached through its namespace (`net.Socket`) is the typed wrapper whose name encodes
+        // `module::Class`: the realm matches the class by its simple name.
+        let decoded = module_class_simple_name(class_name);
+        let class_name = decoded.as_deref().unwrap_or(class_name);
         let name = format!("__thaw_json_instanceof_left_{}", self.next_binding);
         self.next_binding += 1;
         self.scope.insert(name.clone(), HirType::Json);
@@ -5930,7 +5934,10 @@ impl<'a> FnLowerer<'a> {
             }
             // A class exported by a thaw-js package (`net.Socket`): the generated wrapper's name encodes
             // `module::Export`; compare against that live export, not a global of that name.
-            None if class.starts_with("__thaw_typed_wrapper_tjs_") || class.starts_with("__thaw_typed_tjs_") => {
+            None if class.starts_with("__thaw_typed_wrapper_tjs_")
+                || class.starts_with("__thaw_typed_tjs_")
+                || crate::lower::imported_class_key(class).is_some() =>
+            {
                 let hex: String = class
                     .trim_start_matches("__thaw_typed_wrapper_tjs_")
                     .trim_start_matches("__thaw_typed_tjs_")
@@ -5948,6 +5955,12 @@ impl<'a> FnLowerer<'a> {
                     vec![HirExpr::Lit(HirLit::Str(export))],
                 );
                 self.dynamic_value_instanceof(HirExpr::Var(name.clone()), target)?
+            }
+            // A module class value held in a live handle (`http.Server`): the realm's own `instanceof` against it.
+            None if class.starts_with("__thaw_value_")
+                && self.scope.get(&self.resolve_binding(class)) == Some(&HirType::JsValue) =>
+            {
+                self.dynamic_value_instanceof(HirExpr::Var(name.clone()), HirExpr::Var(class.to_string()))?
             }
             // An imported JS-realm class used as a value (`Readable`): compare against the live class value.
             None if crate::lower::js_class_value_key(class).is_some() => {
@@ -6116,6 +6129,22 @@ impl<'a> FnLowerer<'a> {
 
 /// `expr` (an `Optional(f64)` array-read tree of conditionals and immediately applied lambdas whose leaves are
 /// `Some(x)` / `None`) rewritten to produce the number itself, `None` becoming NaN (what `undefined` converts to).
+/// The simple class name (`Socket`) behind an identifier that stands for a module class read as a value: the typed
+/// wrapper `__thaw_typed_wrapper_tjs_<hex of "pkg::Class">`, the dispatcher `__thaw_class_ctor_<hex>`, or the module
+/// value alias `__thaw_value_<pkg>_<Class>`.
+fn module_class_simple_name(ident: &str) -> Option<String> {
+    let key = match ident.strip_prefix("__thaw_typed_wrapper_tjs_") {
+        Some(hex) => {
+            let bytes: Vec<u8> = (0..hex.len() / 2)
+                .filter_map(|index| u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok())
+                .collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        None => crate::lower::imported_class_key(ident)?,
+    };
+    key.rsplit_once("::").map(|(_, simple)| simple.to_string())
+}
+
 fn unboxed_optional_number(expr: &HirExpr) -> Option<HirExpr> {
     let optional_f64 = |ty: &HirType| matches!(ty, HirType::Optional(payload) if payload.as_ref() == &HirType::F64);
     match expr {
