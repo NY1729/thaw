@@ -2394,6 +2394,53 @@ fn http_server_reuse_callback_stays_bound_to_its_own_request() {
 }
 
 #[test]
+fn http_server_survives_a_connection_reset_after_a_keep_alive_request() {
+    let dir = temp_registry("builtin_http_server_socket_reset");
+    fs::write(dir.join("index.js"), r#"var http = require('node:http'), EventEmitter = require('node:events'); module.exports = function() {
+      var accept, network = new EventEmitter(), socket = new EventEmitter(), errors = [], thrown = null;
+      network.createServer = function(options, callback) { accept = callback; return network; };
+      socket.write = function() { return true; };
+      socket.destroy = function() { socket.destroyed = true; };
+      var server = http.createServer({ _transport: network }, function(request, response) { response.end('ok'); });
+      server.on('clientError', function(error) { errors.push(error.code); });
+      accept(socket);
+      socket.emit('data', Buffer.from('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'));
+      var reset = new Error('read ECONNRESET'); reset.code = 'ECONNRESET';
+      try { socket.emit('error', reset); } catch (error) { thrown = error.message; }
+      return [thrown, errors, socket.listenerCount('error') > 0];
+    };"#).unwrap();
+    let empty_node_modules = temp_registry("builtin_http_server_socket_reset_modules");
+    let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(result, r#"[null,["ECONNRESET"],true]"#);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
+#[test]
+fn http_server_does_not_answer_an_empty_fresh_connection_with_408() {
+    let dir = temp_registry("builtin_http_server_fresh_no_408");
+    fs::write(dir.join("index.js"), r#"var http = require('node:http'), EventEmitter = require('node:events'); module.exports = function() {
+      return new Promise(function(resolve) {
+        var accept, network = new EventEmitter(), socket = new EventEmitter(), written = [];
+        network.createServer = function(options, callback) { accept = callback; return network; };
+        socket.write = function(chunk) { written.push(String(chunk)); return true; };
+        socket.end = function(chunk) { written.push(String(chunk)); };
+        socket.destroy = function() { socket.destroyed = true; };
+        var server = http.createServer({ _transport: network, headersTimeout: 50, requestTimeout: 50, connectionsCheckingInterval: 20 });
+        accept(socket);
+        setTimeout(function() { resolve([written, Boolean(socket.destroyed)]); }, 400);
+      });
+    };"#).unwrap();
+    let empty_node_modules = temp_registry("builtin_http_server_fresh_no_408_modules");
+    let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(result, "[[],false]");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
+#[test]
 fn http_response_framing_keeps_pipelined_messages_aligned() {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
