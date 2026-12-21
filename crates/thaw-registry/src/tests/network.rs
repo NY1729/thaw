@@ -83,7 +83,7 @@ fn net_builtin_validates_addresses_and_block_lists() {
     let empty_node_modules = temp_registry("builtin_net_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 3);
+    assert_eq!(file_count, 4); // net now requires node:events (Socket/Server are real EventEmitters)
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -145,7 +145,7 @@ fn net_socket_exchanges_bytes_with_a_real_tcp_peer() {
     let empty_node_modules = temp_registry("builtin_net_socket_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 3);
+    assert_eq!(file_count, 4);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -185,7 +185,7 @@ fn net_socket_end_delivers_bytes_received_before_a_reset() {
     let empty_node_modules = temp_registry("builtin_net_socket_partial_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 3);
+    assert_eq!(file_count, 4);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     // Same sequence as node 22 against a half-open server that resets.
     assert_eq!(result, r#"["connect","data:par","error:ECONNRESET","close:true"]"#);
@@ -1997,7 +1997,7 @@ fn https_client_verifies_a_custom_ca_and_parses_http() {
     let (direct_bundle, _, direct_file_count, _) =
         bundle_commonjs_package(&direct_node_modules, "tls-pkg", &direct_dir, "index.js")
             .unwrap();
-    assert_eq!(direct_file_count, 2);
+    assert_eq!(direct_file_count, 3);
     let direct_result = run_js_with_args(&direct_bundle, vec![thaw_js::host::Native::Number(greeting_port as f64), thaw_js::host::Native::Str(ca.clone())]);
     assert_eq!(direct_result, r#"[0,"greeting",true,1,1,1]"#);
     greeting_server.join().unwrap();
@@ -2133,7 +2133,7 @@ fn net_server_accepts_and_replies_to_a_real_tcp_client() {
     let empty_node_modules = temp_registry("builtin_net_server_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 3);
+    assert_eq!(file_count, 4);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -3656,7 +3656,7 @@ function unhandled(emitter) {
   caught = undefined; try { emitter.emit('error', owned); } catch (error) { caught = error; }
   check(caught === owned, 'once removal restores unhandled throw');
   caught = undefined; try { emitter.emit('error'); } catch (error) { caught = error; }
-  check(caught instanceof Error && caught.message === 'Unhandled error event', 'fallback error');
+  check(caught instanceof Error && caught.message === 'Unhandled error. (undefined)' && caught.code === 'ERR_UNHANDLED_ERROR', 'fallback error');
   check(emitter.emit('missing') === false, 'ordinary missing event');
 }
 module.exports = function() {
