@@ -2163,6 +2163,9 @@ fn settle_promise(
         promise.fulfilled_provenance = provenance;
     }
     promise.rejected = rejected;
+    if rejected {
+        REJECTION_SCAN_DUE.with(|due| due.set(true));
+    }
     let hook_key = promise.hook_key;
     let subscribers = std::mem::take(&mut promise.subscribers);
     for subscriber in subscribers {
@@ -2527,6 +2530,9 @@ thread_local! {
 
 fn collect_unhandled_rejections() -> Vec<UnhandledRejection> {
     let mut orphaned = ORPHANED_REJECTIONS.with(|orphaned| std::mem::take(&mut *orphaned.borrow_mut()));
+    if !REJECTION_SCAN_DUE.with(|due| due.replace(false)) {
+        return orphaned;
+    }
     let active = ACTIVE_PROMISES.with(|active| {
         active
             .borrow()

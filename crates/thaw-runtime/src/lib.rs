@@ -303,6 +303,9 @@ thread_local! {
     static FD_WATCHERS: RefCell<Vec<FdWatcher>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_PROMISE_JOINS: Cell<usize> = const { Cell::new(0) };
     static ACTIVE_PROMISES: RefCell<ActivePromises> = RefCell::new(ActivePromises::default());
+    /// Set when a promise rejects; cleared once a scan has reported every unhandled rejection, so idle polls skip the
+    /// O(live promises) scans while nothing has rejected.
+    static REJECTION_SCAN_DUE: Cell<bool> = const { Cell::new(false) };
     static UNHANDLED_REPORTER: Cell<Option<PromiseUnhandledFn>> = const { Cell::new(None) };
     static UNHANDLED_REPORTER_RESULT: Cell<Option<PromiseUnhandledResultFn>> = const { Cell::new(None) };
     static UNHANDLED_REPORTER_TEXT_RESULT: Cell<Option<PromiseUnhandledResultFn>> = const { Cell::new(None) };
@@ -1043,12 +1046,13 @@ pub extern "C" fn thaw_runtime_poll_one() -> u8 {
         // A rejection listener can enqueue a continuation or another rejection.
         // Recheck after dispatch so an idle drain does not stop before that work.
         let reporting_work = PENDING_REJECTION_HANDLED.with(|pending| pending.get() != 0)
-            || ACTIVE_PROMISES.with(|active| {
-                active.borrow().iter().any(|promise| {
-                    let promise = unsafe { &**promise };
-                    promise.rejected && !promise.handled && !promise.reported_unhandled
-                })
-            });
+            || (REJECTION_SCAN_DUE.with(Cell::get)
+                && ACTIVE_PROMISES.with(|active| {
+                    active.borrow().iter().any(|promise| {
+                        let promise = unsafe { &**promise };
+                        promise.rejected && !promise.handled && !promise.reported_unhandled
+                    })
+                }));
         // Ready continuations and rejection reports come first: promise jobs drain between timers.
         if io_events == 0
             && !reporting_work

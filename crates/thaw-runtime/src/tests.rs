@@ -724,6 +724,43 @@ fn reports_only_unsubscribed_rejected_promises() {
 }
 
 #[test]
+fn idle_polls_skip_the_rejection_scan_until_a_promise_rejects() {
+    let _guard = guard_unhandled_reports();
+    thaw_promise_set_unhandled_reporter(Some(record_unhandled_rejection));
+    let pending: Vec<_> = (0..8).map(|_| thaw_promise_new()).collect();
+    while thaw_runtime_poll_one() != 0 {}
+    assert!(
+        !REJECTION_SCAN_DUE.with(Cell::get),
+        "no rejection yet: the scan is not due"
+    );
+    assert_eq!(UNHANDLED_REJECTIONS.load(Ordering::Relaxed), 0);
+    // an unobserved rejection arms the scan, is reported once, and the scan disarms again
+    thaw_promise_reject(pending[0], c"first".as_ptr().cast());
+    assert!(REJECTION_SCAN_DUE.with(Cell::get));
+    while thaw_runtime_poll_one() != 0 {}
+    assert_eq!(UNHANDLED_REJECTIONS.load(Ordering::Relaxed), 1);
+    assert!(!REJECTION_SCAN_DUE.with(Cell::get));
+    // a later rejection re-arms it; a destroyed (orphaned) one is still reported
+    thaw_promise_reject(pending[1], c"second".as_ptr().cast());
+    unsafe { thaw_promise_destroy(pending[1]) };
+    while thaw_runtime_poll_one() != 0 {}
+    assert_eq!(UNHANDLED_REJECTIONS.load(Ordering::Relaxed), 2);
+    // a handled rejection is never reported
+    assert_eq!(
+        thaw_promise_subscribe(pending[2], ignore_promise_result, std::ptr::null_mut()),
+        1
+    );
+    thaw_promise_reject(pending[2], c"handled".as_ptr().cast());
+    while thaw_runtime_poll_one() != 0 {}
+    assert_eq!(UNHANDLED_REJECTIONS.load(Ordering::Relaxed), 2);
+    for (i, promise) in pending.into_iter().enumerate() {
+        if i != 1 {
+            unsafe { thaw_promise_destroy(promise) };
+        }
+    }
+}
+
+#[test]
 fn reports_a_rejection_handled_after_the_unhandled_checkpoint() {
     static HANDLED: AtomicU64 = AtomicU64::new(0);
     extern "C" fn record_handled() {
