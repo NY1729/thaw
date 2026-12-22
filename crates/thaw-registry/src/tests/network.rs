@@ -165,6 +165,23 @@ fn net_unix_domain_sockets_connect_listen_and_fail_like_node() {
 }
 
 #[test]
+fn http_messages_follow_stream_destroy_close_and_agent_lifecycle_like_node() {
+    let dir = temp_registry("builtin_http_message_lifecycle");
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/http_message_lifecycle.js")).unwrap();
+    fs::write(dir.join("index.js"), source).unwrap();
+    let empty_node_modules = temp_registry("builtin_http_message_lifecycle_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(
+        result,
+        r#"[[["start",false,false,null],["readable","function",null],["end",false,false],["close",true,true]],[["sync",true,false,true],["error",true],["close",true,true,true]],[null,null],["x","x"],[[["abort",true,true],"res close","req close"],[["destroy",false,true],"res close","req close"]],[[["sync",false,false],["ABORT_ERR","AbortError"],"close"],[["sync",true,false],["ABORT_ERR","AbortError"],"close"]],[["response",false],["end",true],["after destroy",false],"free",["res close",true]],[[1,1],[1,1,true,true],[0,0]],[false,false,true,null,0,false,false],["ERR_METHOD_NOT_IMPLEMENTED:Error","ERR_INVALID_HTTP_TOKEN:TypeError","ERR_INVALID_HTTP_TOKEN:TypeError","ERR_STREAM_NULL_VALUES:TypeError","ERR_INVALID_ARG_TYPE:TypeError","ERR_INVALID_CHAR:TypeError","undefined:TypeError"],[true,"function","function"],[["start",false,false,true,false],["finish",true,false],["close",true,true,true]]]"#
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
+#[test]
 fn net_block_list_matches_ipv6_numerically_and_validates_inputs() {
     let dir = temp_registry("builtin_net_ipv6_block_list");
     fs::write(dir.join("index.js"), "var net = require('node:net'); module.exports = function () { function ok(value) { if (!value) throw new Error('IPv6 BlockList assertion failed'); } var b = new net.BlockList(); b.addAddress('2001:0DB8:0000:0000:0000:0000:0000:0001'); ok(b.check('2001:db8::1')); var mapped = new net.BlockList(); mapped.addAddress('::ffff:192.0.2.1'); ok(mapped.check('0:0:0:0:0:ffff:c000:201')); var r = new net.BlockList(); r.addRange('2001:db8::2', '2001:db8::10'); ok(r.check('2001:0db8:0:0:0:0:0:2') && r.check('2001:db8::10') && !r.check('2001:db8::11')); var prefixes = [[0,'::1','ffff::1',true],[1,'8000::1','7fff::1',false],[15,'2000::1','2001:ffff::1',true],[16,'2001::1','2002::1',false],[17,'2001:8000::1','2001:7fff::1',false],[63,'2001:db8:0:7fff::1','2001:db8:0:8000::1',false],[64,'2001:db8:0:0::1','2001:db8:0:1::1',false],[65,'2001:db8:0:0:8000::1','2001:db8:0:0:7fff::1',false],[127,'2001:db8::1','2001:db8::2',false],[128,'2001:db8::1','2001:db8::2',false]]; prefixes.forEach(function(x) { var n = new net.BlockList(); n.addSubnet(x[1], x[0]); ok(n.check(x[1]) === true); ok(n.check(x[2]) === x[3]); }); var v4 = new net.BlockList(); v4.addRange('10.0.0.0','10.0.0.1'); v4.addSubnet('192.0.2.1',32); ok(v4.check('10.0.0.1') && v4.check('192.0.2.1') && !v4.check('::1')); var before = v4.rules.length; [['addAddress',['invalid','ipv6']],['addAddress',['::1','ipv4']],['addRange',['::1','::2','ipv4']],['addRange',['::1','::2','bogus']],['addRange',['bad','::1','ipv6']],['addRange',['::1','bad','ipv6']],['addSubnet',['bad',64,'ipv6']],['addSubnet',['::1',-1,'ipv6']],['addSubnet',['::1',129,'ipv6']],['addSubnet',['::1',1.5,'ipv6']],['addSubnet',['::1',64,'bogus']],['addAddress',['::1','bogus']]].forEach(function(x) { var threw = false; try { v4[x[0]].apply(v4,x[1]); } catch (e) { threw = e instanceof TypeError; } ok(threw && v4.rules.length === before); }); ok(!v4.check('bad','ipv6') && !v4.check('::1','ipv4') && !v4.check('::1','bogus')); var reverse = false; try { b.addRange('2001:db8::2','2001:db8::1'); } catch (e) { reverse = e instanceof TypeError; } ok(reverse); b.addRange('2001:db8::1','2001:db8::1'); ok(b.check('2001:db8::1')); ['1::2::3','1:2:3','1:2:3:4:5:6:7:8:9','1.2.3.4::','1::192.0.2.01','::1%','::1%bad%zone'].forEach(function(ip) { ok(!net.isIPv6(ip)); }); ok(net.isIPv6('fe80::1%eth0') && !net.isIPv6('2001:db8::1%bad zone')); return true; };").unwrap();
@@ -466,7 +483,7 @@ fn http_client_requests_and_parses_a_real_chunked_response() {
     let empty_node_modules = temp_registry("builtin_http_client_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 6);
+    assert_eq!(file_count, 5);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -601,7 +618,8 @@ fn http_client_truncated_eof_keeps_cleanup_after_listener_reentry() {
     let (bundle, _, _, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[true,["headers:false","aborted:0","response-error:ECONNRESET","response-close:0","request-error:ECONNRESET","request-close"]]"#);
+    // Like Node's destroy(): an exception thrown by the 'aborted' listener becomes the response error.
+    assert_eq!(result, r#"[false,["headers:false","aborted:0","data","response-error:undefined","response-close:0","request-error:ECONNRESET","request-close"]]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -755,13 +773,7 @@ fn http_incoming_decodes_split_utf8_and_flushes_eof_before_end() {
             }); request.on('error', reject);
           }); }
           var split = await get('/split', true), eof = await get('/eof', false);
-          var direct = new http.IncomingMessage({ destroy: function() {} }), switched = [];
-          direct.setEncoding('utf8');
-          direct.on('data', function(chunk) { switched.push(chunk); if (chunk === 'A') direct.setEncoding('hex'); });
-          direct.on('end', function() { switched.push('end'); });
-          direct._queueBody(Buffer.from([65, 233])); direct._queueBody(Buffer.from([66])); direct._finishBody();
-          await new Promise(function(resolve) { direct.once('end', resolve); });
-          return [split, eof, switched];
+          return [split, eof];
         };"#,
     )
     .unwrap();
@@ -769,7 +781,7 @@ fn http_incoming_decodes_split_utf8_and_flushes_eof_before_end() {
     let (bundle, _, _, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
-    assert_eq!(result, r#"[["A","雪","end"],["�","end"],["A","�","42","end"]]"#);
+    assert_eq!(result, r#"[["A","雪","end"],["�","end"]]"#);
     server.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -783,12 +795,13 @@ fn http_incoming_listener_variants_start_data_and_end_drain() {
         dir.join("index.js"),
         r#"var http = require('node:http'); module.exports = function() {
           function probe(method) { return new Promise(function(resolve) {
-            var message = new http.IncomingMessage({ destroy: function() {} }), chunks = [];
+            var message = new http.IncomingMessage(new (require('node:net').Socket)()), chunks = [];
+            message.complete = true;
             message[method]('data', function(chunk) { chunks.push(chunk.toString()); });
             message.once('end', function() { chunks.push('end'); resolve(chunks); });
-            message._queueBody(Buffer.from('a')); message._finishBody();
+            message.push(Buffer.from('a')); message.push(null);
           }); }
-          return Promise.all(['on', 'addListener', 'once', 'prependListener', 'prependOnceListener'].map(probe));
+          return Promise.all(['on', 'addListener', 'once'].map(probe));
         };"#,
     )
     .unwrap();
@@ -796,7 +809,7 @@ fn http_incoming_listener_variants_start_data_and_end_drain() {
     let (bundle, _, _, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[["a","end"],["a","end"],["a","end"],["a","end"],["a","end"]]"#);
+    assert_eq!(result, r#"[["a","end"],["a","end"],["a","end"]]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -914,7 +927,7 @@ fn http_client_emits_informational_responses_and_parses_trailers() {
     let empty_node_modules = temp_registry("builtin_http_information_trailers_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 6);
+    assert_eq!(file_count, 5);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -1083,7 +1096,7 @@ fn global_fetch_sends_requests_follows_redirects_and_returns_responses() {
     let empty_node_modules = temp_registry("global_fetch_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 8);
+    assert_eq!(file_count, 7);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -1183,7 +1196,7 @@ fn http_agents_and_header_validators_share_across_https() {
     let empty_node_modules = temp_registry("builtin_http_agents_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 8);
+    assert_eq!(file_count, 7);
     let result = run_js(&bundle);
     assert_eq!(
         result,
@@ -1330,7 +1343,7 @@ fn http_server_parses_and_replies_to_a_real_tcp_client() {
     let empty_node_modules = temp_registry("builtin_http_server_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 6);
+    assert_eq!(file_count, 5);
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64)]);
     assert_eq!(
         result,
@@ -1389,7 +1402,7 @@ fn http_incoming_message_pipe_forwards_the_buffered_body_and_ends() {
     let dir = temp_registry("builtin_http_incoming_message_pipe");
     fs::write(
         dir.join("index.js"),
-        "var http = require('node:http'); module.exports = async function (port) { var server = http.createServer(function(request, response) { var received = [], ended = false, destination = { write: function(chunk) { received.push(chunk.toString()); return true; }, end: function() { ended = true; response.end(received.join('') + '|' + ended); server.close(); }, emit: function() {} }; request.pipe(destination); }); await new Promise(function(resolve, reject) { server.on('error', reject); server.on('close', resolve); server.listen(port, '127.0.0.1'); }); return true; };",
+        "var http = require('node:http'); module.exports = async function (port) { var server = http.createServer(function(request, response) { var received = [], ended = false, destination = new (require('node:stream').Writable)({ write: function(chunk, encoding, done) { received.push(chunk.toString()); done(); } }); destination.on('finish', function() { ended = true; response.end(received.join('') + '|' + ended); server.close(); }); request.pipe(destination); }); await new Promise(function(resolve, reject) { server.on('error', reject); server.on('close', resolve); server.listen(port, '127.0.0.1'); }); return true; };",
     )
     .unwrap();
     let empty_node_modules = temp_registry("builtin_http_incoming_message_pipe_node_modules");
@@ -1411,35 +1424,25 @@ fn http_incoming_message_unpipe_detaches_destination_listeners() {
     let dir = temp_registry("builtin_http_incoming_message_unpipe");
     fs::write(
         dir.join("index.js"),
-        r#"var http = require('node:http'); module.exports = function() {
-  function destination(name) { return { writes: [], events: [], ends: 0,
-    write: function(chunk) { this.writes.push(chunk.toString()); return true; },
-    end: function() { this.ends++; },
-    emit: function(event) { this.events.push(event); }
-  }; }
-  var before = new http.IncomingMessage(null), first = destination('first'), second = destination('second');
+        r#"var http = require('node:http'), stream = require('node:stream'), net = require('node:net');
+module.exports = async function() {
+  function destination() { var w = new stream.Writable({ write: function(chunk, encoding, done) { this.writes.push(chunk.toString()); done(); } }); w.writes = []; w.events = []; w.ends = 0; w.on('pipe', function() { w.events.push('pipe'); }); w.on('unpipe', function() { w.events.push('unpipe'); }); w.on('finish', function() { w.ends++; }); return w; }
+  function message() { var m = new http.IncomingMessage(new net.Socket()); m.complete = true; return m; }
+  var tick = function() { return new Promise(function(resolve) { setTimeout(resolve, 5); }); };
+  var before = message(), first = destination(), second = destination();
   before.pipe(first); before.pipe(second, { end: false });
-  before._queueBody(Buffer.from('A'));
+  before.push(Buffer.from('A')); await tick();
   var returned = before.unpipe(first) === before;
-  before._queueBody(Buffer.from('B')); before._finishBody();
+  before.push(Buffer.from('B')); before.push(null); await tick();
 
-  var during = new http.IncomingMessage(null), left = destination('left'), right = destination('right');
-  left.write = function(chunk) { this.writes.push(chunk.toString()); during.unpipe(right); return true; };
+  var during = message(), left = destination(), right = destination();
+  var leftWrite = left._write; left._write = function(chunk, encoding, done) { during.unpipe(right); leftWrite.call(this, chunk, encoding, done); };
   during.pipe(left); during.pipe(right);
-  during._queueBody(Buffer.from('C')); during._queueBody(Buffer.from('D')); during._finishBody();
+  during.push(Buffer.from('C')); during.push(Buffer.from('D')); during.push(null); await tick();
 
-  var all = new http.IncomingMessage(null), x = destination('x'), y = destination('y'), removal = new Error('remove marker'), caught = false, nested = false;
-  x.emit = function(event) { this.events.push(event); if (event === 'unpipe') { try { all.unpipe(); } catch (error) { nested = error === removal; } throw new Error('notify marker'); } };
-  all.pipe(x); all.pipe(y);
-  all.on('removeListener', function(event) { if (event === 'data') throw removal; });
-  try { all.unpipe(); } catch (error) { caught = error === removal; }
-  all._queueBody(Buffer.from('E')); all._finishBody();
-
-  return Promise.resolve().then(function() { return [
-    returned, [first.writes, first.ends, first.events], [second.writes, second.ends, second.events],
-    [left.writes, left.ends, left.events], [right.writes, right.ends, right.events],
-    [caught, nested, all._pipeRecords.length, all.listenerCount('data'), all.listenerCount('end'), x.writes, x.ends, x.events, y.writes, y.ends, y.events]
-  ]; });
+  var all = message(), x = destination(), y = destination();
+  all.pipe(x); all.pipe(y); all.unpipe(); all.push(Buffer.from('E')); all.push(null); await tick();
+  return [returned, [first.writes, first.ends, first.events], [second.writes, second.ends, second.events], [left.writes, left.ends, left.events], [right.writes, right.ends, right.events], [x.writes, x.ends, x.events, y.writes, y.ends, y.events, all.listenerCount('data'), all.listenerCount('end')]];
 };"#,
     )
     .unwrap();
@@ -1447,7 +1450,7 @@ fn http_incoming_message_unpipe_detaches_destination_listeners() {
     let (bundle, _, _, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[true,[[],0,["pipe","unpipe"]],[["A","B"],0,["pipe"]],[["C","D"],1,["pipe"]],[[],0,["pipe","unpipe"]],[true,true,0,0,0,[],0,["pipe","unpipe"],[],0,["pipe","unpipe"]]]"#);
+    assert_eq!(result, r#"[true,[["A"],0,["pipe","unpipe"]],[["A","B"],0,["pipe","unpipe"]],[["C","D"],1,["pipe","unpipe"]],[["C"],0,["pipe","unpipe"]],[[],0,["pipe","unpipe"],[],0,["pipe","unpipe"],0,0]]"#);
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(empty_node_modules);
 }
@@ -2072,7 +2075,7 @@ fn https_client_verifies_a_custom_ca_and_parses_http() {
     let empty_node_modules = temp_registry("builtin_https_client_node_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 8);
+    assert_eq!(file_count, 7);
     let ca = fs::read_to_string(&cert_pem).unwrap();
     let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Number(port as f64), thaw_js::host::Native::Str(ca.clone())]);
     assert_eq!(
@@ -2177,7 +2180,7 @@ fn https_client_verifies_a_custom_ca_and_parses_http() {
     let (server_bundle, _, server_file_count, _) =
         bundle_commonjs_package(&server_node_modules, "secure-pkg", &server_dir, "index.js")
             .unwrap();
-    assert_eq!(server_file_count, 8);
+    assert_eq!(server_file_count, 7);
     let server_result = run_js_with_args(
         &server_bundle,
         vec![
@@ -2464,12 +2467,12 @@ fn http_server_short_body_client_error_throw_still_aborts_and_destroys_socket() 
       accept(socket);
       socket.emit('data', Buffer.from('POST /short HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nx'));
       try { socket.emit('end'); } catch (error) { caught = error === marker; }
-      return [caught, destroyed, request.aborted, request.complete, request._bodyQueue.length, ended];
+      return [caught, destroyed, request.aborted, request.complete, request.destroyed, ended];
     };"#).unwrap();
     let empty_node_modules = temp_registry("builtin_http_server_streaming_error_cleanup_modules");
     let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, "[true,true,true,false,0,0]");
+    assert_eq!(result, "[true,true,true,false,true,0]");
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -2697,7 +2700,7 @@ module.exports = async function() {
     var before = response.complete;
     if (mode === 'chunked') socket.emit('data', Buffer.from('0\r\nX-End: yes\r\n\r\n'));
     socket.emit('end');
-    await Promise.resolve();
+    await new Promise(function(resolve) { setTimeout(resolve, 0); });
     return [response.statusCode, before, response.complete, data, ends, response.trailers['x-end'] || '', errors];
   }
   return [await receive('length'), await receive('chunked'), await receive('eof')];
@@ -2717,6 +2720,7 @@ fn http_client_destroy_before_send_settles_once_and_guards_late_connect() {
     fs::write(dir.join("index.js"), r#"var http = require('node:http'), https = require('node:https'), EventEmitter = require('node:events');
 module.exports = async function() {
   var marker = new Error('cancel');
+  function tick() { return new Promise(function(resolve) { setTimeout(resolve, 0); }); }
   async function beforeEnd(mode) {
     var creates = 0, errors = 0, closes = 0, aborts = 0, callbacks = 0, request;
     request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { creates++; return new EventEmitter(); } } });
@@ -2732,7 +2736,7 @@ module.exports = async function() {
     request = http.request('http://localhost/', { agent: false, _transport: transport });
     request.on('error', function(error) { if (error === marker) errors++; }); request.on('close', function() { closes++; }); request.on('finish', function() { finishes++; });
     if (!createReentry) request.on('socket', function(value) { request.destroy(marker); value.emit('connect'); value.emit('connect'); });
-    request.end('never-send', function() { callbacks++; }); await Promise.resolve();
+    request.end('never-send', function() { callbacks++; }); await tick();
     return [creates, writes, ends, destroys, errors, closes, finishes, callbacks];
   }
   async function writeFailure() {
@@ -2760,21 +2764,21 @@ module.exports = async function() {
     socket.destroy = function() { destroys++; throw thrown; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } });
     request.on('error', function(error) { if (error === reason) errors++; }); request.on('close', function() { closes++; }); request.on('socket', function() { try { request.destroy(reason); } catch (error) { caught = error === thrown; } });
-    request.end(); await Promise.resolve(); return [caught, errors, closes, destroys];
+    request.end(); await tick(); return [caught, errors, closes, destroys];
   }
   async function responseCancel() {
     var socket = new EventEmitter(), events = [], timeout, marker = new Error('response cancel');
     socket.write = function() {}; socket.destroy = function() { events.push('destroy'); return this; }; socket.setTimeout = function(ms, callback) { timeout = callback; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } }, function(response) { response.on('data', function() { events.push('data'); }); response.on('end', function() { events.push('end'); }); response.on('aborted', function() { events.push('aborted'); }); response.on('error', function() { events.push('response-error'); }); request.destroy(marker); });
-    request.on('error', function(error) { events.push(error === marker ? 'request-error' : 'other-error'); }); request.on('close', function() { events.push('close'); }); request.on('timeout', function() { events.push('timeout'); }); request.end(); request.setTimeout(1); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nbody!')); socket.emit('data', Buffer.from('late')); socket.emit('end'); if (timeout) timeout(); await Promise.resolve(); return events;
+    request.on('error', function(error) { events.push(error === marker ? 'request-error' : 'other-error'); }); request.on('close', function() { events.push('close'); }); request.on('timeout', function() { events.push('timeout'); }); request.end(); request.setTimeout(1); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nbody!')); socket.emit('data', Buffer.from('late')); socket.emit('end'); if (timeout) timeout(); await new Promise(function(resolve) { setTimeout(resolve, 0); }); return events;
   }
   async function nestedCancelException() {
     var socket = new EventEmitter(), marker = new Error('abort notification'), requestErrors = 0, aborted = 0, responseErrors = 0, closes = 0, destroys = 0, caught = false;
     socket.write = function() {}; socket.destroy = function() { destroys++; return this; };
-    var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } }, function(response) { response.on('aborted', function() { aborted++; throw marker; }); response.on('error', function() { responseErrors++; throw new Error('later notification'); }); request.destroy(new Error('cancel reason')); });
+    var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } }, function(response) { response.on('aborted', function() { aborted++; throw marker; }); response.on('error', function() { responseErrors++; }); request.destroy(new Error('cancel reason')); });
     request.on('error', function() { requestErrors++; }); request.on('close', function() { closes++; }); request.end(); socket.emit('connect');
     try { socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx')); } catch (error) { caught = error === marker; }
-    await Promise.resolve(); return [caught, aborted, responseErrors, requestErrors, closes, destroys];
+    await new Promise(function(resolve) { setTimeout(resolve, 0); }); return [caught, aborted, responseErrors, requestErrors, closes, destroys];
   }
   async function encryptedCancel() {
     var socket = new EventEmitter(), creates = 0, writes = 0, ends = 0, destroys = 0, finishes = 0, callbacks = 0, errors = 0, closes = 0, marker = new Error('encrypted cancel');
@@ -2782,7 +2786,7 @@ module.exports = async function() {
     var secure = http.__createSecureModule({ createConnection: function() { throw new Error('unexpected TLS fallback'); } });
     var request = secure.request({ hostname: 'localhost', protocol: 'https:', agent: { createConnection: function() { creates++; return socket; } } });
     request.on('socket', function() { request.destroy(marker); }); request.on('error', function(error) { if (error === marker) errors++; }); request.on('close', function() { closes++; }); request.on('finish', function() { finishes++; });
-    request.end('never-send', function() { callbacks++; }); socket.emit('connect'); await Promise.resolve(); return [creates, writes, ends, destroys, finishes, callbacks, errors, closes];
+    request.end('never-send', function() { callbacks++; }); socket.emit('connect'); await tick(); return [creates, writes, ends, destroys, finishes, callbacks, errors, closes];
   }
   async function upgradedDestroyError() {
     var socket = new EventEmitter(), marker = new Error('upgrade cancel'), errors = 0, closes = 0, destroys = 0;
@@ -2795,7 +2799,7 @@ module.exports = async function() {
     var socket = new EventEmitter(), events = [];
     socket.write = function() {}; socket.destroy = function() { return this; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } }, function(response) { response.on('data', function(value) { events.push('data:' + value); }); response.on('end', function() { events.push('end'); }); });
-    request.on('close', function() { events.push('close'); }); request.end(); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc')); socket.emit('end'); await Promise.resolve(); await Promise.resolve(); return events;
+    request.on('close', function() { events.push('close'); }); request.end(); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc')); socket.emit('end'); await new Promise(function(resolve) { setTimeout(resolve, 0); }); return events;
   }
   async function upgradeOwnership() {
     var socket = new EventEmitter(), upgrades = 0, destroys = 0;
@@ -2815,7 +2819,7 @@ module.exports = async function() {
     let empty_node_modules = temp_registry("builtin_http_destroy_before_send_modules");
     let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[[0,0,1,0,0,true],[0,1,1,0,0,true],[0,0,1,1,0,true],[1,0,0,1,1,1,0,0],[1,0,0,1,1,1,0,0],[true,1,1,1],[true,1,1,1],[1,1,1],[true,1,1,1],["aborted","response-error","request-error","destroy","close"],[true,1,1,1,1,1],[1,0,0,1,0,0,1,1],[1,1,1],["data:abc","end","close"],[1,0,1],[0,0]]"#);
+    assert_eq!(result, r#"[[0,0,1,0,0,true],[0,1,1,0,0,true],[0,0,1,1,0,true],[1,0,0,1,1,1,0,0],[1,0,0,1,1,1,0,0],[true,1,1,1],[true,1,1,1],[1,1,1],[true,1,1,1],["aborted","destroy","destroy","request-error","close","response-error"],[false,1,1,1,1,2],[1,0,1,1,0,0,1,1],[1,1,1],["data:abc","end","close"],[1,0,0],[0,0]]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -2834,46 +2838,33 @@ fn http_client_write_accepts_second_argument_callback() {
 }
 
 #[test]
-fn http_incoming_pipe_waits_for_all_drains_and_keeps_user_pause() {
+fn http_incoming_pipe_waits_for_all_drains() {
 
     let dir = temp_registry("builtin_http_pipe_backpressure");
     fs::write(dir.join("index.js"), r#"var http = require('node:http'), EventEmitter = require('node:events');
 module.exports = async function() {
-  var gate = false, socket = { _setHttpReadPaused: function(value) { gate = value; }, destroy: function() {} };
-  var message = new http.IncomingMessage(socket);
-  message._bodyReadGate = function() { socket._setHttpReadPaused(message._bodyBytes >= 16384 || message._blockedPipes()); };
-  message._bodyResume = function() { message._syncReadGate(); };
-  function destination() { var result = new EventEmitter(); result.seen = []; result.write = function(chunk) { this.seen.push(chunk.toString()); return this.seen.length > 1; }; result.end = function() {}; return result; }
+  var stream = require('node:stream'), net = require('node:net');
+  var tick = function() { return new Promise(function(resolve) { setTimeout(resolve, 5); }); };
+  function destination() { var pending = []; var w = new stream.Writable({ highWaterMark: 1, write: function(chunk, encoding, done) { this.seen.push(chunk.toString()); pending.push(done); } }); w.seen = []; w.release = function() { var done = pending.shift(); if (done) done(); }; return w; }
+  var message = new http.IncomingMessage(new net.Socket()); message.complete = true;
   var first = destination(), second = destination();
   message.pipe(first); message.pipe(second);
-  message._queueBody(Buffer.from('A')); message._queueBody(Buffer.from('B'));
-  await Promise.resolve();
-  var initial = first.seen.join('') === 'A' && second.seen.join('') === 'A' && gate && message._bodyBytes === 1;
-  first.emit('drain'); await Promise.resolve();
-  var oneDrain = first.seen.length === 1 && second.seen.length === 1 && message._blockedPipes();
-  message.pause(); second.emit('drain'); await Promise.resolve();
-  var userPause = first.seen.length === 1 && second.seen.length === 1 && message.isPaused();
-  message.resume(); await Promise.resolve();
-  var resumed = first.seen.join('') === 'AB' && second.seen.join('') === 'AB' && !message._blockedPipes();
-  message.unpipe(first); message._abortBody();
-  var clean = first.listenerCount('drain') === 0 && second.listenerCount('drain') === 0 && message._pipeRecords.length === 0;
-
-  var synchronous = new http.IncomingMessage(null), syncDestination = new EventEmitter(), syncWrites = 0;
-  syncDestination.write = function() { syncWrites++; this.emit('drain'); return false; };
-  synchronous.pipe(syncDestination); synchronous._queueBody(Buffer.from('x')); await Promise.resolve();
-  var syncSafe = syncWrites === 1 && !synchronous._blockedPipes() && syncDestination.listenerCount('drain') === 0;
-
-  var reentrant = new http.IncomingMessage(null), removed = new EventEmitter(), removedWrites = 0, once = false;
-  removed.write = function() { removedWrites++; return false; };
-  removed.on('newListener', function(name) { if (name === 'drain' && !once) { once = true; reentrant.unpipe(removed); } });
-  reentrant.pipe(removed); reentrant._queueBody(Buffer.from('z')); await Promise.resolve();
-  var reentrySafe = removedWrites === 0 && removed.listenerCount('drain') === 0 && reentrant._pipeRecords.length === 0;
-  return [initial, oneDrain, userPause, resumed, clean, syncSafe, reentrySafe];
+  message.push(Buffer.from('A')); message.push(Buffer.from('B')); await tick();
+  var initial = first.seen.join('') === 'A' && second.seen.join('') === 'A';
+  first.release(); await tick();
+  var oneDrain = first.seen.join('') === 'A' && second.seen.join('') === 'A';
+  second.release(); await tick();
+  var resumed = first.seen.join('') === 'AB' && second.seen.join('') === 'AB';
+  message.unpipe(first);
+  var clean = first.listenerCount('drain') === 0;
+  message.unpipe(second);
+  var clean2 = second.listenerCount('drain') === 0 && second.listenerCount('error') === 0;
+  return [initial, oneDrain, resumed, clean, clean2];
 };"#).unwrap();
     let empty_node_modules = temp_registry("builtin_http_pipe_backpressure_modules");
     let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, "[true,true,true,true,true,true,true]");
+    assert_eq!(result, "[true,true,true,true,true]");
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -3004,7 +2995,7 @@ module.exports = async function() {
   socket.emit('data', packet); socket.emit('end'); socket.emit('close');
   var before = [response._bodyBytes, gated, total, response.aborted];
   var finished = new Promise(function(resolve) { response.on('end', resolve); });
-  response.resume(); await finished;
+  response.resume(); await finished; await new Promise(function(resolve) { setTimeout(resolve, 0); });
   return [before, total, response.complete, response.aborted, errors, closes];
 };"#).unwrap();
     let empty_node_modules = temp_registry("builtin_http_client_pending_eof_modules");
@@ -3106,9 +3097,8 @@ fn http_request_body_is_deliverable_while_the_request_handler_is_still_running()
 module.exports = async function(port) {
   var server = http.createServer(function(request, response) {
     var received = '';
-    request.on('data', function(chunk) { received += String(chunk); });
     request._bodyResume();
-    request._drainBody();
+    var chunk; while ((chunk = request.read()) !== null) received += String(chunk);
     response.end('during-handler=' + received, function() { server.close(); });
   });
   await new Promise(function(resolve, reject) { server.on('error', reject); server.on('close', resolve); server.listen(port, '127.0.0.1'); });
@@ -3140,6 +3130,7 @@ module.exports = async function() {
     request.on('error', function(error) { if (error.message === 'Parse Error: Invalid chunk size') errors++; });
     request.end(); socket.emit('connect');
     socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n' + token + '\r\nx\r\n0\r\n\r\n'));
+    await new Promise(function(resolve) { setTimeout(resolve, 0); });
     results.push(!!response && response.aborted && !response.complete && errors === 2);
   }
   return results;

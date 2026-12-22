@@ -864,7 +864,7 @@ fn internal_http_and_tls_modules_share_public_implementations() {
     let empty_node_modules = temp_registry("builtin_internal_http_tls_modules");
     let (bundle, _, file_count, _) =
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
-    assert_eq!(file_count, 15);
+    assert_eq!(file_count, 14);
     let result = run_js(&bundle);
     assert_eq!(
         result,

@@ -1439,7 +1439,7 @@ const withPrototype = fn => Object.defineProperty(fn, 'prototype', { value: Obje
                 incoming.on('data', function(chunk) { if (bodyFinished || !controller) return; controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)); if (controller.desiredSize <= 0 && incoming.pause) incoming.pause(); });
                 incoming.on('end', function() { if (bodyFinished) return; bodyFinished = true; cleanupBody(); if (controller) controller.close(); });
                 incoming.on('error', function(error) { if (bodyFinished) return; bodyFinished = true; cleanupBody(); if (controller) controller.error(error); });
-                incoming.on('aborted', function() { if (bodyFinished) return; bodyFinished = true; cleanupBody(); if (controller) controller.error(new TypeError('terminated')); });
+                incoming.on('aborted', function() { if (bodyFinished) return; bodyFinished = true; cleanupBody(); if (controller) controller.error(request.signal && request.signal.aborted ? aborted() : new TypeError('terminated')); });
                 bodyAbort = function() { if (bodyFinished) return; bodyFinished = true; cleanupBody(); if (controller) controller.error(aborted()); if (incoming.destroy) incoming.destroy(); };
                 if (request.signal) request.signal.addEventListener('abort', bodyAbort, { once: true });
                 var contentEncodings = String(responseHeaders.get('content-encoding') || '').toLowerCase().split(',').map(function(value) { return value.trim(); });
