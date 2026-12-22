@@ -139,6 +139,10 @@ thread_local! {
     static ALLOCATION_REFERENCES: RefCell<HashMap<(AllocationId, usize), Vec<usize>>> =
         RefCell::new(HashMap::new());
     static TRACING: Cell<bool> = const { Cell::new(false) };
+    /// Next allocation's upper bound and the lowest address of the slab small allocations are carved from (see
+    /// `thaw_arena_alloc`); a base of `usize::MAX` = no slab.
+    static SLAB_CURSOR: Cell<usize> = const { Cell::new(0) };
+    static SLAB_BASE: Cell<usize> = const { Cell::new(usize::MAX) };
     static PINNED: RefCell<BTreeMap<usize, usize>> = const { RefCell::new(BTreeMap::new()) };
     /// Pins made conditional by `weaken_pin`: pinned address -> (how many of its pins are conditional, the live
     /// allocations (bases) that make them count).
@@ -1024,17 +1028,23 @@ pub extern "C" fn thaw_arena_set_memory_limit(max_bytes: usize, hook: extern "C"
 /// registered process-lifetime root on the same thread.
 #[no_mangle]
 pub extern "C" fn thaw_arena_alloc(size: usize, align: usize) -> *mut u8 {
-    let Ok(layout) = Layout::from_size_align(size, align) else {
-        return std::ptr::null_mut();
-    };
-    let pointer = ARENA.with(|arena| {
-        arena
-            .borrow_mut()
-            .try_alloc_layout(layout)
-            .map(|allocation| allocation.as_ptr())
-    });
-    let Ok(pointer) = pointer else {
-        return std::ptr::null_mut();
+    let pointer = match slab_alloc(size, align) {
+        Some(pointer) => pointer,
+        None => {
+            let Ok(layout) = Layout::from_size_align(size, align) else {
+                return std::ptr::null_mut();
+            };
+            let pointer = ARENA.with(|arena| {
+                arena
+                    .borrow_mut()
+                    .try_alloc_layout(layout)
+                    .map(|allocation| allocation.as_ptr())
+            });
+            let Ok(pointer) = pointer else {
+                return std::ptr::null_mut();
+            };
+            pointer
+        }
     };
     let since = BYTES_SINCE_RESET.with(|bytes| {
         bytes.set(
@@ -1075,6 +1085,48 @@ pub extern "C" fn thaw_arena_alloc(size: usize, align: usize) -> *mut u8 {
         });
     }
     pointer
+}
+
+/// Small allocations are carved from a slab taken from the bump arena, so the common case is a cursor bump on
+/// thread-local cells instead of a lazily-initialised `RefCell<Bump>` access per allocation. Like the bump arena the
+/// slab fills downwards: the sweep splits its records into runs by descending address.
+const SLAB_BYTES: usize = 16 * 1024;
+/// Requests larger than this go to the bump arena directly.
+const SLAB_MAX_REQUEST: usize = 256;
+
+#[inline(always)]
+fn slab_alloc(size: usize, align: usize) -> Option<*mut u8> {
+    if size > SLAB_MAX_REQUEST || align > 16 || !align.is_power_of_two() {
+        return None;
+    }
+    let top = SLAB_CURSOR.get();
+    if top >= size {
+        let start = (top - size) & !(align - 1);
+        if start >= SLAB_BASE.get() {
+            SLAB_CURSOR.set(start);
+            return Some(start as *mut u8);
+        }
+    }
+    slab_alloc_refill(size, align)
+}
+
+#[cold]
+#[inline(never)]
+fn slab_alloc_refill(size: usize, align: usize) -> Option<*mut u8> {
+    let layout = Layout::from_size_align(SLAB_BYTES, 16).ok()?;
+    let slab = ARENA
+        .with(|arena| arena.borrow_mut().try_alloc_layout(layout).ok())?
+        .as_ptr() as usize;
+    SLAB_BASE.set(slab);
+    let start = (slab + SLAB_BYTES - size) & !(align - 1);
+    SLAB_CURSOR.set(start);
+    Some(start as *mut u8)
+}
+
+/// The arena is about to be reset, swapped or leaked: pointers into the current slab must not be handed out again.
+fn drop_slab() {
+    SLAB_CURSOR.set(0);
+    SLAB_BASE.set(usize::MAX);
 }
 
 pub(crate) fn bytes_since_reset() -> usize {
@@ -1576,6 +1628,7 @@ fn reset_inner() {
         strings::reset_lengths(false);
         stats::RECLAIMED_BYTES.with(|c| c.set(c.get() + since));
         stats::LIVE_AFTER_RESET.with(|c| c.set(0));
+        drop_slab();
         ARENA.with(|arena| {
             let mut arena = arena.borrow_mut();
             if stats::poison_enabled() {
@@ -1795,6 +1848,7 @@ fn reset_inner() {
         RETAINED.with(|retained| {
             let mut retained = retained.borrow_mut();
             let current = retained.len();
+            drop_slab();
             if generations.contains(&current) {
                 ARENA.with(|arena| retained.push(std::mem::take(&mut *arena.borrow_mut())));
             } else {
@@ -1900,6 +1954,7 @@ fn poison_chunks(arena: &mut Bump) {
 // Upgrade path: adopt the arena into the host thread's RETAINED generations so it is reclaimed.
 #[no_mangle]
 pub extern "C" fn thaw_arena_detach_thread() {
+    drop_slab();
     ARENA.with(|arena| std::mem::forget(std::mem::take(&mut *arena.borrow_mut())));
     RETAINED.with(|retained| std::mem::forget(std::mem::take(&mut *retained.borrow_mut())));
 }
@@ -1937,6 +1992,53 @@ mod external_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Small allocations come from slabs: across slab refills they must stay aligned and disjoint, and a reset must
+    /// not keep handing out pieces of the discarded slab.
+    #[test]
+    fn small_allocations_cross_slab_boundaries_disjoint_and_survive_reset() {
+        fn fill(count: usize) -> Vec<(usize, usize)> {
+            let mut ranges = Vec::new();
+            for index in 0..count {
+                let size = 1 + (index * 37) % 256;
+                let align = 1usize << (index % 5);
+                let pointer = thaw_arena_alloc(size, align);
+                assert!(!pointer.is_null());
+                assert_eq!(pointer as usize % align, 0);
+                unsafe { pointer.write_bytes(index as u8, size) };
+                ranges.push((pointer as usize, size));
+            }
+            for (index, (base, size)) in ranges.iter().enumerate() {
+                let bytes = unsafe { std::slice::from_raw_parts(*base as *const u8, *size) };
+                assert!(
+                    bytes.iter().all(|byte| *byte == index as u8),
+                    "allocation {index} was overwritten"
+                );
+            }
+            ranges
+        }
+        // ~400 KiB: many 16 KiB slabs
+        let mut ranges = fill(3000);
+        ranges.sort_unstable();
+        assert!(
+            ranges
+                .windows(2)
+                .all(|pair| pair[0].0 + pair[0].1 <= pair[1].0),
+            "overlapping allocations"
+        );
+        thaw_arena_reset();
+        let mut again = fill(3000);
+        again.sort_unstable();
+        assert!(
+            again
+                .windows(2)
+                .all(|pair| pair[0].0 + pair[0].1 <= pair[1].0),
+            "overlapping allocations after reset"
+        );
+        // zero-sized and over-aligned requests still work
+        assert!(!thaw_arena_alloc(0, 1).is_null());
+        assert_eq!(thaw_arena_alloc(24, 64) as usize % 64, 0);
+    }
+
     use super::*;
 
     #[test]
