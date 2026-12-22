@@ -1,0 +1,25 @@
+var net = require('node:net'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+module.exports = async function () {
+  var out = [], dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thaw-pipe-')), p = path.join(dir, 's.sock');
+  var server = net.createServer(function (c) { c.on('data', function (d) { c.end('echo:' + d); }); });
+  var accepted = new Promise(function (r) { server.on('connection', function (c) { r(c); }); });
+  await new Promise(function (r) { server.listen(p, r); });
+  out.push([server.address() === p, fs.existsSync(p)]);
+  var client = net.connect(p), got = '';
+  await new Promise(function (r) { client.on('connect', r); });
+  var conn = await accepted;
+  out.push([client.remoteAddress, client.remotePort, client.remoteFamily, conn.remoteAddress, conn.pending, client.connecting]);
+  client.write('hi'); client.on('data', function (d) { got += d; });
+  await new Promise(function (r) { client.on('close', r); });
+  out.push(got);
+  var second = net.createServer();
+  out.push(await new Promise(function (r) { second.on('error', function (e) { r([e.code, e.errno, e.syscall, e.address === p, e.port, e.message === 'listen EADDRINUSE: address already in use ' + p]); }); second.listen(p); }));
+  await new Promise(function (r) { server.close(r); });
+  out.push(fs.existsSync(p));
+  var missing = path.join(dir, 'missing.sock'), bad = net.connect(missing);
+  out.push(await new Promise(function (r) { bad.on('error', function (e) { r([e.code, e.errno, e.syscall, e.address === missing, e.port, e.message === 'connect ENOENT ' + missing]); }); }));
+  var noDir = net.createServer();
+  out.push(await new Promise(function (r) { noDir.on('error', function (e) { r([e.code, e.errno, e.syscall]); }); noDir.listen(path.join(dir, 'no', 'x.sock')); }));
+  fs.rmSync(dir, { recursive: true });
+  return out;
+};

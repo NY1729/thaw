@@ -112,6 +112,24 @@ fn net_server_lifecycle_listen_errors_and_socket_addresses_match_node() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+#[cfg(unix)]
+#[test]
+fn net_unix_domain_sockets_connect_listen_and_fail_like_node() {
+    let dir = temp_registry("builtin_net_unix_sockets");
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/net_unix_sockets.js")).unwrap();
+    fs::write(dir.join("index.js"), source).unwrap();
+    let empty_node_modules = temp_registry("builtin_net_unix_sockets_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(
+        result,
+        r#"[[true,true],[null,null,null,null,false,false],"echo:hi",["EADDRINUSE",-98,"listen",true,-1,true],false,["ENOENT",-2,"connect",true,null,true],["EACCES",-13,"listen"]]"#
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
 #[test]
 fn net_block_list_matches_ipv6_numerically_and_validates_inputs() {
     let dir = temp_registry("builtin_net_ipv6_block_list");
