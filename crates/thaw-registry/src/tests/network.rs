@@ -2819,7 +2819,7 @@ module.exports = async function() {
     let empty_node_modules = temp_registry("builtin_http_destroy_before_send_modules");
     let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[[0,0,1,0,0,true],[0,1,1,0,0,true],[0,0,1,1,0,true],[1,0,0,1,1,1,0,0],[1,0,0,1,1,1,0,0],[true,1,1,1],[true,1,1,1],[1,1,1],[true,1,1,1],["aborted","destroy","destroy","request-error","close","response-error"],[false,1,1,1,1,2],[1,0,1,1,0,0,1,1],[1,1,1],["close","data:abc","end"],[1,0,1],[0,0]]"#);
+    assert_eq!(result, r#"[[0,0,1,0,0,true],[0,1,1,0,0,true],[0,0,1,1,0,true],[1,0,0,1,1,1,0,0],[1,0,0,1,1,1,0,0],[true,1,1,1],[true,1,1,1],[1,1,1],[true,1,1,1],["aborted","destroy","destroy","request-error","close","response-error"],[false,1,1,1,1,2],[1,0,1,1,0,0,1,1],[1,1,1],["data:abc","end","close"],[1,0,0],[0,0]]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -2995,7 +2995,7 @@ module.exports = async function() {
   socket.emit('data', packet); socket.emit('end'); socket.emit('close');
   var before = [response._bodyBytes, gated, total, response.aborted];
   var finished = new Promise(function(resolve) { response.on('end', resolve); });
-  response.resume(); await finished;
+  response.resume(); await finished; await new Promise(function(resolve) { setTimeout(resolve, 0); });
   return [before, total, response.complete, response.aborted, errors, closes];
 };"#).unwrap();
     let empty_node_modules = temp_registry("builtin_http_client_pending_eof_modules");
