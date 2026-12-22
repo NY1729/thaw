@@ -794,10 +794,18 @@ struct ServerResponse {
     send_date: u64,
     /// `response.shouldKeepAlive` (readable; the connection's own keep-alive decision still governs the wire).
     should_keep_alive: u64,
+    /// `response.closed` (flips when `close` is delivered), `response.destroyed` (`destroy()` was called),
+    /// `response.writable` (stays true after `end()` like Node) and `response.writableCorked`.
+    closed: u64,
+    destroyed: u64,
+    writable: u64,
+    writable_corked: f64,
 }
 
 #[derive(Clone)]
 struct RequestListener {
+    /// Non-zero: not a listener but a marker that sets `closed` on this `RequestContext` when it is delivered.
+    mark_closed: usize,
     callback: usize,
     _root: Option<thaw_arena::ArenaRoot>,
     /// Called with the native error record `{ message, code, .. }` instead of an empty chunk.
@@ -826,6 +834,7 @@ impl RequestListener {
         let root =
             thaw_arena::contains_allocation(callback).then(|| thaw_arena::ArenaRoot::new(callback));
         Self {
+            mark_closed: 0,
             callback,
             _root: root,
             error: false,
@@ -1062,6 +1071,10 @@ impl RequestContext {
                 strict_content_length: 0,
                 send_date: 1,
                 should_keep_alive: 1,
+                closed: 0,
+                destroyed: 0,
+                writable: 1,
+                writable_corked: 0.0,
             },
             request: IncomingMessage {
                 method: std::ptr::null(),
@@ -2176,6 +2189,10 @@ fn queue_response_event(context: &mut RequestContext, event: ResponseEvent) {
     });
     if event == ResponseEvent::Close {
         due.append(&mut std::mem::take(&mut context.request_close_listeners));
+        // Delivered first: `response.closed` reads true inside the `close` listeners.
+        let mut marker = RequestListener::new(0);
+        marker.mark_closed = context as *mut RequestContext as usize;
+        due.insert(0, marker);
     }
     if !due.is_empty() {
         PENDING_RESPONSE_EVENTS.with(|queue| queue.borrow_mut().extend(due));
@@ -2242,6 +2259,14 @@ fn deliver_pending_response_events() -> bool {
         port: 0.0,
     };
     for listener in batch {
+        if listener.mark_closed != 0 {
+            unsafe {
+                (*(listener.mark_closed as *mut RequestContext))
+                    .response
+                    .closed = 1
+            };
+            continue;
+        }
         let callback = listener.callback as *const c_void;
         if listener.error && listener.json {
             unsafe {
@@ -2461,6 +2486,7 @@ unsafe extern "C" fn response_off(
 /// `response.destroy()`: drops the connection without a response, `close` fires with `writableFinished` false.
 unsafe extern "C" fn response_destroy(environment: *const c_void) -> *const c_void {
     let context = request_context(environment);
+    context.response.destroyed = 1;
     mark_response_aborted(context);
     context.state.ended = true;
     if !context.connection.is_null() && !context.abandoned {
