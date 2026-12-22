@@ -2891,7 +2891,10 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
                         // Polymorphic call sites in untyped JS: the parameter is `any`.
                         *param = HirType::Json;
                         changed = true;
-                        if ret_inferred.contains(&callee) {
+                        // A generator keeps its producer shape: only its yield/return element types are inferred.
+                        if ret_inferred.contains(&callee)
+                            && !is_generator_producer_type(&signatures[&callee].ret)
+                        {
                             signatures.get_mut(&callee).unwrap().ret = HirType::Dynamic;
                         }
                     } else if *param != actual {
