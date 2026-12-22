@@ -112,6 +112,23 @@ fn net_server_lifecycle_listen_errors_and_socket_addresses_match_node() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+#[test]
+fn net_handle_is_a_tcp_handle_object_like_node() {
+    let dir = temp_registry("builtin_net_handle_object");
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/net_handle_object.js")).unwrap();
+    fs::write(dir.join("index.js"), source).unwrap();
+    let empty_node_modules = temp_registry("builtin_net_handle_object_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(
+        result,
+        r#"[[true,"function","function"],["object",true],[["client-keepalive",true,3],["client-nodelay",true],["server-keepalive",true,2],["server-nodelay",true]],[null,null],["write EBADF","EBADF","write"]]"#
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
 #[cfg(unix)]
 #[test]
 fn net_unix_domain_sockets_connect_listen_and_fail_like_node() {
@@ -3136,7 +3153,7 @@ module.exports = function() {
     duplicate.on('close', function() { duplicateEvents.push('close'); duplicate.destroy(); throw closeMarker; });
     duplicate.destroy(new Error('failure')); duplicate.destroy(new Error('again'));
     try { drain(); } catch (error) { duplicateCaught = error === marker; }
-    var duplicateResult = [duplicateCaught, duplicateEvents, retired.slice(), duplicate.destroyed, duplicate._handle];
+    var duplicateResult = [duplicateCaught, duplicateEvents, retired.slice(), duplicate.destroyed, Number(duplicate._handle)];
     retired.length = 0;
 
     var readError = socket(910002), readEvents = [], readCaught = false;
@@ -3145,7 +3162,7 @@ module.exports = function() {
     readError.on('close', function(value) { readEvents.push('close:' + value); });
     readError._startRead();
     try { drain(); } catch (error) { readCaught = error === marker; }
-    var readResult = [readCaught, readEvents, readError.destroyed, readError._handle, retired.slice()];
+    var readResult = [readCaught, readEvents, readError.destroyed, Number(readError._handle), retired.slice()];
 
     var eof = socket(910003), eofEvents = [], eofCaught = false;
     globalThis.__thaw_net_poll_read = function() { return 'eof'; };
@@ -3153,7 +3170,7 @@ module.exports = function() {
     eof.on('close', function(value) { eofEvents.push('close:' + value); });
     eof._startRead();
     try { drain(); } catch (error) { eofCaught = error === marker; }
-    var eofResult = [eofCaught, eofEvents, eof.destroyed, eof._handle];
+    var eofResult = [eofCaught, eofEvents, eof.destroyed, Number(eof._handle)];
 
     var endDestroy = socket(910009), endDestroyEvents = [], endDestroyCaught = false;
     globalThis.__thaw_net_poll_read = function() { return 'eof'; };
@@ -3161,7 +3178,7 @@ module.exports = function() {
     endDestroy.on('close', function(value) { endDestroyEvents.push('close:' + value); });
     endDestroy._startRead();
     try { drain(); } catch (error) { endDestroyCaught = error === marker; }
-    var endDestroyResult = [endDestroyCaught, endDestroyEvents, endDestroy.destroyed, endDestroy._handle];
+    var endDestroyResult = [endDestroyCaught, endDestroyEvents, endDestroy.destroyed, Number(endDestroy._handle)];
 
     var endThrow = socket(910010), endThrowEvents = [], endThrowCaught = false;
     globalThis.__thaw_net_poll_read = function() { return 'eof'; };
@@ -3169,7 +3186,7 @@ module.exports = function() {
     endThrow.on('close', function(value) { endThrowEvents.push('close:' + value); });
     endThrow._startRead();
     try { drain(); } catch (error) { endThrowCaught = error === marker; }
-    var endThrowResult = [endThrowCaught, endThrowEvents, endThrow.destroyed, endThrow._handle];
+    var endThrowResult = [endThrowCaught, endThrowEvents, endThrow.destroyed, Number(endThrow._handle)];
 
     var data = socket(910004), dataEvents = [], dataCaught = false;
     globalThis.__thaw_net_poll_read = function() { return 'ok:61'; };
@@ -3179,20 +3196,20 @@ module.exports = function() {
     data._startRead();
     try { queued.shift()(); } catch (error) { dataCaught = error === marker; }
     drain();
-    var dataResult = [dataCaught, dataEvents, data.destroyed, data._handle, retired.slice()];
+    var dataResult = [dataCaught, dataEvents, data.destroyed, Number(data._handle), retired.slice()];
 
     var native = socket(910005), nativeEvents = [], nativeCaught = false;
     globalThis.__thaw_net_destroy = function() { throw nativeMarker; };
     native.on('close', function() { nativeEvents.push('close'); });
     try { native.destroy(); } catch (error) { nativeCaught = error === nativeMarker; }
     drain();
-    var nativeResult = [nativeCaught, nativeEvents, native.destroyed, native._handle];
+    var nativeResult = [nativeCaught, nativeEvents, native.destroyed, Number(native._handle)];
     var falsy = socket(910008), falsyEvents = [], falsyCaught = false;
     globalThis.__thaw_net_destroy = function() { throw undefined; };
     falsy.on('close', function() { falsyEvents.push('close'); });
     try { falsy.destroy(); } catch (error) { falsyCaught = error === undefined; }
     drain();
-    var falsyResult = [falsyCaught, falsyEvents, falsy.destroyed, falsy._handle];
+    var falsyResult = [falsyCaught, falsyEvents, falsy.destroyed, Number(falsy._handle)];
 
     retired.length = 0;
     globalThis.__thaw_net_destroy = function(handle) { retired.push(handle); };
@@ -3286,7 +3303,7 @@ module.exports = function() {
     staleSocket.connect({ port: 4, host: 'localhost' });
     runConnectSteps();
     drainUntil(function() { return staleConnectEvents.indexOf('connect') >= 0 && staleConnectEvents.indexOf('close:false') >= 0; });
-    return [calls[940001], calls[940002], text.indexOf('old') === -1, text.indexOf('☃') === -1, text.indexOf('new') >= 0, events, socket.readableLength, socket.readableEnded, staleConnectEvents, staleSocket._handle, staleSocket.destroyed, destroyedHandles.indexOf(940003) >= 0 || cancelled.indexOf('ok:940003') >= 0];
+    return [calls[940001], calls[940002], text.indexOf('old') === -1, text.indexOf('☃') === -1, text.indexOf('new') >= 0, events, socket.readableLength, socket.readableEnded, staleConnectEvents, Number(staleSocket._handle), staleSocket.destroyed, destroyedHandles.indexOf(940003) >= 0 || cancelled.indexOf('ok:940003') >= 0];
   } finally {
     globalThis.queueMicrotask = originalQueue;
     globalThis.setTimeout = originalTimer; globalThis.__thaw_set_timeout_ref = originalTimerRef;
@@ -3355,7 +3372,7 @@ module.exports = function() {
     runMicrotask();
     runMicrotask();
     process._tickCallback();
-    return [caught, socket.destroyed, socket._handle, socket.readableEnded, data, events, calls[960001], calls[960002]];
+    return [caught, socket.destroyed, Number(socket._handle), socket.readableEnded, data, events, calls[960001], calls[960002]];
   } finally {
     globalThis.queueMicrotask = originalQueue;
     globalThis.setTimeout = originalTimer; globalThis.__thaw_set_timeout_ref = originalTimerRef; globalThis.clearTimeout = originalClear;
@@ -3427,7 +3444,7 @@ module.exports = function() {
     drainUntil(function() { return data.length === 1 && events.indexOf('server-end') >= 0 && events.indexOf('close:false') >= 0 && events.indexOf('connect') >= 0; });
     var caught = caughtExpected;
     server.close();
-    return [caught, wasAcceptedPaused, accepted._isServer, accepted._allowHalfOpen, accepted._handle, accepted.destroyed, data, events, polls, destroyed, shutdowns, server.connections];
+    return [caught, wasAcceptedPaused, accepted._isServer, accepted._allowHalfOpen, Number(accepted._handle), accepted.destroyed, data, events, polls, destroyed, shutdowns, server.connections];
   } finally {
     globalThis.queueMicrotask = originalQueue;
     globalThis.setTimeout = originalSocketTimer;
@@ -3483,7 +3500,7 @@ module.exports = function() {
     steps.splice(0).forEach(function(step) { step(); });
     try { queued.shift()(); } catch (error) { caught = kind === 'falsy' ? error === undefined : error === marker; }
     drain();
-    return [caught, events, retired.slice(before), polls - beforePolls, socket.destroyed, socket._handle];
+    return [caught, events, retired.slice(before), polls - beforePolls, socket.destroyed, Number(socket._handle)];
   }
   try { return [probe('after'), probe('before'), probe('reentrant'), probe('falsy'), probe('immediate')]; }
   finally { globalThis.queueMicrotask = originalQueue; globalThis.setTimeout = originalTimer; globalThis.clearTimeout = originalClear; globalThis.__thaw_net_connect_start = originalStart; globalThis.__thaw_async_poll = originalAsyncPoll; globalThis.__thaw_async_cancel = originalCancel; globalThis.__thaw_net_poll_read = originalPoll; globalThis.__thaw_net_destroy = originalDestroy; }

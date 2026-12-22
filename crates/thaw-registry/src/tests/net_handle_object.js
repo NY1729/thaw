@@ -1,0 +1,41 @@
+var net = require('node:net');
+module.exports = async function () {
+  var out = [], calls = [];
+  var server = net.createServer({ noDelay: true, keepAlive: true, keepAliveInitialDelay: 2000 });
+  var serverHandle = server._handle;
+  var onconnection = null;
+  await new Promise(function (r) { server.listen(0, '127.0.0.1', r); });
+  out.push([serverHandle === null, typeof server._handle.onconnection, typeof server._handle.close]);
+  var accepted = new Promise(function (resolve) {
+    var original = server._handle.onconnection;
+    server._handle.onconnection = function (err, clientHandle) {
+      var noDelay = clientHandle.setNoDelay, keepAlive = clientHandle.setKeepAlive;
+      clientHandle.setNoDelay = function (enable) { calls.push(['server-nodelay', enable]); return noDelay.call(clientHandle, enable); };
+      clientHandle.setKeepAlive = function (enable, delay) { calls.push(['server-keepalive', enable, delay]); return keepAlive.call(clientHandle, enable, delay); };
+      original.call(server._handle, err, clientHandle);
+    };
+    server.on('connection', resolve);
+  });
+  var client = net.connect({ port: server.address().port, host: '127.0.0.1', noDelay: true, keepAlive: true, keepAliveInitialDelay: 3500 });
+  out.push([typeof client._handle, client.connecting]);
+  client._handle.setNoDelay = function (enable) { calls.push(['client-nodelay', enable]); };
+  client._handle.setKeepAlive = function (enable, delay) { calls.push(['client-keepalive', enable, delay]); };
+  await new Promise(function (r) { client.on('connect', r); });
+  var conn = await accepted;
+  out.push(calls.slice().sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }));
+  var closed = new Promise(function (r) { conn.on('close', r); });
+  conn.destroy(); client.destroy();
+  await closed;
+  out.push([conn._handle, client._handle]);
+  var peers = [];
+  server.on('connection', function (c) { c.on('error', function () {}); peers.push(c); });
+  var failure = net.connect({ port: server.address().port, host: '127.0.0.1' });
+  await new Promise(function (r) { failure.on('connect', r); });
+  var failed = new Promise(function (r) { failure.on('error', function (e) { out.push([e.message, e.code, e.syscall]); r(); }); });
+  failure._handle.close();
+  failure.write('x');
+  await failed;
+  peers.forEach(function (c) { c.destroy(); });
+  server.close();
+  return out;
+};
