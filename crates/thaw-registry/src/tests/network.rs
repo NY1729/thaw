@@ -129,6 +129,23 @@ fn net_handle_is_a_tcp_handle_object_like_node() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+#[test]
+fn net_socket_lifecycle_follows_duplex_destroy_allow_half_open_and_auto_destroy_like_node() {
+    let dir = temp_registry("builtin_net_socket_lifecycle");
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/net_socket_lifecycle.js")).unwrap();
+    fs::write(dir.join("index.js"), source).unwrap();
+    let empty_node_modules = temp_registry("builtin_net_socket_lifecycle_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(
+        result,
+        r#"[[false,1,true],[["bye"],["end:true:false","finish:false","close:false:true"]],["write:false:0","callback:EPIPE","error:EPIPE:This socket has been ended by the other party"],[["done"],["finish","end:false:false:true","closed:true"]],["write:ERR_SOCKET_CLOSED_BEFORE_CONNECTION"],[["destroyed:true","error:boom","close:true"],3,0,false]]"#
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
 #[cfg(unix)]
 #[test]
 fn net_unix_domain_sockets_connect_listen_and_fail_like_node() {
@@ -3153,6 +3170,7 @@ module.exports = function() {
     duplicate.on('close', function() { duplicateEvents.push('close'); duplicate.destroy(); throw closeMarker; });
     duplicate.destroy(new Error('failure')); duplicate.destroy(new Error('again'));
     try { drain(); } catch (error) { duplicateCaught = error === marker; }
+    try { drain(); } catch (error) { duplicateCaught = duplicateCaught && error === closeMarker; }
     var duplicateResult = [duplicateCaught, duplicateEvents, retired.slice(), duplicate.destroyed, Number(duplicate._handle)];
     retired.length = 0;
 
@@ -3170,6 +3188,7 @@ module.exports = function() {
     eof.on('close', function(value) { eofEvents.push('close:' + value); });
     eof._startRead();
     try { drain(); } catch (error) { eofCaught = error === marker; }
+    drain();
     var eofResult = [eofCaught, eofEvents, eof.destroyed, Number(eof._handle)];
 
     var endDestroy = socket(910009), endDestroyEvents = [], endDestroyCaught = false;
@@ -3186,6 +3205,7 @@ module.exports = function() {
     endThrow.on('close', function(value) { endThrowEvents.push('close:' + value); });
     endThrow._startRead();
     try { drain(); } catch (error) { endThrowCaught = error === marker; }
+    drain();
     var endThrowResult = [endThrowCaught, endThrowEvents, endThrow.destroyed, Number(endThrow._handle)];
 
     var data = socket(910004), dataEvents = [], dataCaught = false;
@@ -3200,14 +3220,15 @@ module.exports = function() {
 
     var native = socket(910005), nativeEvents = [], nativeCaught = false;
     globalThis.__thaw_net_destroy = function() { throw nativeMarker; };
+    native.on('error', function(error) { nativeEvents.push('error'); nativeCaught = error === nativeMarker; });
     native.on('close', function() { nativeEvents.push('close'); });
-    try { native.destroy(); } catch (error) { nativeCaught = error === nativeMarker; }
+    native.destroy();
     drain();
     var nativeResult = [nativeCaught, nativeEvents, native.destroyed, Number(native._handle)];
     var falsy = socket(910008), falsyEvents = [], falsyCaught = false;
     globalThis.__thaw_net_destroy = function() { throw undefined; };
     falsy.on('close', function() { falsyEvents.push('close'); });
-    try { falsy.destroy(); } catch (error) { falsyCaught = error === undefined; }
+    falsy.destroy();
     drain();
     var falsyResult = [falsyCaught, falsyEvents, falsy.destroyed, Number(falsy._handle)];
 
@@ -3237,7 +3258,7 @@ module.exports = function() {
     let empty_node_modules = temp_registry("builtin_net_terminal_cleanup_modules");
     let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[[true,["error","close"],[910001],true,0],[true,["error:ECONNRESET","close:true"],true,0,[]],[true,["end","close:false"],true,0],[false,["end","close:false"],true,0],[true,["end","close:false"],true,0],[true,["data","close"],true,0,[910004]],[true,["close"],true,0],[true,["close"],true,0],[true,[910007],0,1]]"#);
+    assert_eq!(result, r#"[[true,["error","close"],[910001],true,0],[true,["error:ECONNRESET","close:true"],true,0,[]],[true,["end","close:false"],true,0],[false,["end","close:false"],true,0],[true,["end","close:false"],true,0],[true,["data","close"],true,0,[910003,910009,910010,910004]],[true,["error","close"],true,0],[false,["close"],true,0],[true,[910007],0,1]]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
@@ -3261,13 +3282,14 @@ module.exports = function() {
   globalThis.__thaw_async_cancel = function(id) { cancelled.push(wires[id - 1]); };
   function runConnectSteps() { steps.splice(0).forEach(function(step) { step(); }); }
   globalThis.__thaw_net_destroy = function(handle) { destroyedHandles.push(handle); return 'ok'; };
+  globalThis.__thaw_net_shutdown = function() { return 'ok'; };
   globalThis.__thaw_net_poll_read = function(handle) {
     calls[handle] = (calls[handle] || 0) + 1;
     if (handle === 940001) return 'ok:6f6c64e2';
     if (calls[handle] === 1) return 'ok:98836e6577';
     return 'eof';
   };
-  function runMicrotask() { if (!microtasks.length) process._tickCallback(); if (!microtasks.length) throw new Error('expected queued microtask'); microtasks.shift()(); } function drainUntil(predicate) { for (var steps = 0; !predicate() && steps < 32; steps++) { if (!microtasks.length) process._tickCallback(); if (!microtasks.length) { if (predicate()) break; throw new Error('microtask predicate not reached'); } microtasks.shift()(); } if (!predicate()) throw new Error('microtask drain limit'); }
+  function runMicrotask() { if (!microtasks.length) process._tickCallback(); if (!microtasks.length) throw new Error('expected queued microtask'); microtasks.shift()(); } function drainUntil(predicate) { for (var steps = 0; !predicate() && steps < 32; steps++) { process._tickCallback(); if (!microtasks.length) { if (predicate()) break; throw new Error('microtask predicate not reached'); } microtasks.shift()(); } if (!predicate()) throw new Error('microtask drain limit'); }
   try {
     calls.connects = 0;
     var socket = new net.Socket(), data = [], events = [];
@@ -3345,6 +3367,7 @@ module.exports = function() {
   globalThis.__thaw_async_cancel = function() {};
   function runConnectSteps() { steps.splice(0).forEach(function(step) { step(); }); }
   globalThis.__thaw_net_destroy = function() { return 'ok'; };
+  globalThis.__thaw_net_shutdown = function() { return 'ok'; };
   globalThis.__thaw_net_poll_read = function(handle) {
     calls[handle] = (calls[handle] || 0) + 1;
     if (handle === 960001) return 'eof';
@@ -3369,6 +3392,7 @@ module.exports = function() {
     runMicrotask();
     try { process._tickCallback(); } catch (error) { caught = error === marker; }
     runConnectSteps();
+    runMicrotask();
     runMicrotask();
     runMicrotask();
     process._tickCallback();
@@ -3444,7 +3468,7 @@ module.exports = function() {
     drainUntil(function() { return data.length === 1 && events.indexOf('server-end') >= 0 && events.indexOf('close:false') >= 0 && events.indexOf('connect') >= 0; });
     var caught = caughtExpected;
     server.close();
-    return [caught, wasAcceptedPaused, accepted._isServer, accepted._allowHalfOpen, Number(accepted._handle), accepted.destroyed, data, events, polls, destroyed, shutdowns, server.connections];
+    return [caught, wasAcceptedPaused, accepted._isServer, accepted.allowHalfOpen, Number(accepted._handle), accepted.destroyed, data, events, polls, destroyed, shutdowns, server.connections];
   } finally {
     globalThis.queueMicrotask = originalQueue;
     globalThis.setTimeout = originalSocketTimer;
@@ -3467,7 +3491,7 @@ module.exports = function() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[true,true,false,false,970002,false,["new"],["server-end","close:false","connect","data"],[[970001,true],[970002,false]],[970001],[],0]"#
+        r#"[true,true,false,false,970002,false,["new"],["server-end","close:false","connect","data"],[[970001,true],[970002,true]],[970001],[],0]"#
     );
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(empty_node_modules);
@@ -3489,7 +3513,7 @@ module.exports = function() {
   globalThis.__thaw_async_cancel = function() {};
   globalThis.__thaw_net_poll_read = function() { polls++; return 'pending'; };
   globalThis.__thaw_net_destroy = function(handle) { retired.push(handle); };
-  function drain() { while (queued.length) queued.shift()(); }
+  function drain() { for (var round = 0; round < 8; round++) { process._tickCallback(); while (queued.length) queued.shift()(); } }
   function probe(kind) {
     var socket = new net.Socket(), events = [], caught = false, before = retired.length, beforePolls = polls;
     socket.on('close', function(value) { events.push('close:' + value); socket.destroy(); });
@@ -3599,7 +3623,7 @@ fn net_client_socket_keeps_write_half_when_allow_half_open() {
             let _ = stream.read_to_string(&mut late);
             late
         });
-        assert_eq!(result, if allow_half_open { r#"["end:true","close"]"# } else { r#"["end:false","close"]"# });
+        assert_eq!(result, r#"["end:true","close"]"#);
         assert_eq!(received, if allow_half_open { "late" } else { "" });
     }
 }
@@ -3729,6 +3753,7 @@ fn net_socket_read_queue_preserves_reads_and_eof_order() {
                 return 'eof';
             };
             globalThis.__thaw_net_destroy = function() { return 'ok'; };
+            globalThis.__thaw_net_shutdown = function() { return 'ok'; };
             function socketFor(handle) {
                 var socket = new net.Socket();
                 socket._handle = handle;
@@ -3781,18 +3806,17 @@ fn net_socket_read_queue_preserves_reads_and_eof_order() {
                     queuedEofSocket = socketFor(910005);
                     queuedEofSocket.writable = false;
                     queuedEofSocket.pause();
-                    var events = [];
+                    var events = [], buffered, ended, endBeforeDrain, first, remainder;
                     queuedEofSocket.on('end', function() { events.push('end'); });
                     queuedEofSocket.on('close', function() {
                         events.push('close');
-                        var buffered = queuedEofSocket.readableLength, ended = queuedEofSocket.readableEnded;
-                        var endBeforeDrain = queuedEofSocket._readableState.endEmitted;
-                        var first = queuedEofSocket.read(1), remainder = queuedEofSocket.read();
                         resolve([buffered, ended, endBeforeDrain, first && first.toString(), remainder && remainder.toString(), queuedEofSocket.readableLength, queuedEofSocket._readableState.endEmitted, events]);
                     });
                     queuedEofSocket.push(Buffer.from('6162', 'hex'));
                     queuedEofSocket.push(null);
-                    queuedEofSocket.emit('close', false);
+                    buffered = queuedEofSocket.readableLength; ended = queuedEofSocket.readableEnded;
+                    endBeforeDrain = queuedEofSocket._readableState.endEmitted;
+                    first = queuedEofSocket.read(1); remainder = queuedEofSocket.read();
                 });
                 return [closeRead, resumed, decoderEof, emptyEof, queuedEof];
             } finally {
@@ -3809,7 +3833,7 @@ fn net_socket_read_queue_preserves_reads_and_eof_order() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[[[],3,true,true,3,"ab","c",true,0,["close"]],[1,true,["x","☃"],0,true,["data:x","data:☃","end","close:false"]],[["�"],["data:�","end","close:false"],true],[["end","close:false"],true],[2,false,false,"a","b",0,false,["close","end"]]]"#
+        r#"[[[],3,true,true,3,"ab","c",true,0,["close"]],[1,true,["x","☃"],0,true,["data:x","data:☃","end","close:false"]],[["�"],["data:�","end","close:false"],true],[["end","close:false"],true],[2,false,false,"a","b",0,true,["end","close"]]]"#
     );
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(empty_node_modules);
