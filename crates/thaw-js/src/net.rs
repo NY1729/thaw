@@ -41,9 +41,89 @@ impl<T> With<T> for std::sync::LazyLock<Mutex<T>> {
 
 pub(crate) type Table<T> = std::sync::LazyLock<Mutex<T>>;
 
-pub(crate) static NET_STREAMS: Table<(u32, HashMap<u32, TcpStream>)> =
+/// A connected stream socket: TCP, or (unix only) a unix-domain stream. Windows named pipes are not supported.
+pub(crate) enum NetStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl From<TcpStream> for NetStream {
+    fn from(stream: TcpStream) -> Self {
+        NetStream::Tcp(stream)
+    }
+}
+
+macro_rules! on_stream {
+    ($self:expr, $s:ident => $e:expr) => {
+        match $self {
+            NetStream::Tcp($s) => $e,
+            #[cfg(unix)]
+            NetStream::Unix($s) => $e,
+        }
+    };
+}
+
+impl NetStream {
+    fn try_clone(&self) -> io::Result<NetStream> {
+        match self {
+            NetStream::Tcp(s) => s.try_clone().map(NetStream::Tcp),
+            #[cfg(unix)]
+            NetStream::Unix(s) => s.try_clone().map(NetStream::Unix),
+        }
+    }
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        on_stream!(self, s => s.shutdown(how))
+    }
+    fn set_nonblocking(&self, value: bool) -> io::Result<()> {
+        on_stream!(self, s => s.set_nonblocking(value))
+    }
+    fn set_read_timeout(&self, value: Option<Duration>) -> io::Result<()> {
+        on_stream!(self, s => s.set_read_timeout(value))
+    }
+}
+
+impl Read for NetStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        on_stream!(self, s => s.read(buffer))
+    }
+}
+
+impl Write for NetStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        on_stream!(self, s => s.write(buffer))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        on_stream!(self, s => s.flush())
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for NetStream {
+    fn as_raw_fd(&self) -> i32 {
+        on_stream!(self, s => s.as_raw_fd())
+    }
+}
+
+/// A listening socket: TCP, or (unix only) a unix-domain listener plus the path to unlink on close.
+pub(crate) enum NetListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixListener, std::path::PathBuf),
+}
+
+#[cfg(unix)]
+impl Drop for NetListener {
+    fn drop(&mut self) {
+        if let NetListener::Unix(_, path) = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) static NET_STREAMS: Table<(u32, HashMap<u32, NetStream>)> =
     Table::new(|| Mutex::new((1, HashMap::new())));
-pub(crate) static NET_LISTENERS: Table<(u32, HashMap<u32, TcpListener>)> =
+pub(crate) static NET_LISTENERS: Table<(u32, HashMap<u32, NetListener>)> =
     Table::new(|| Mutex::new((1, HashMap::new())));
 
 /// Ports arrive from JavaScript as 32-bit numbers; narrowing without a range
@@ -56,7 +136,11 @@ pub(crate) fn checked_port(port: u32) -> Result<u16, String> {
 fn errno_name(errno: i32) -> Option<&'static str> {
     Some(match errno {
         1 => "EPERM",
+        2 => "ENOENT",
         13 => "EACCES",
+        20 => "ENOTDIR",
+        36 => "ENAMETOOLONG",
+        88 => "ENOTSOCK",
         24 => "EMFILE",
         98 => "EADDRINUSE",
         99 => "EADDRNOTAVAIL",
@@ -121,7 +205,7 @@ fn net_register_stream(stream: TcpStream, host: &str, port: u16) -> String {
         let mut streams = streams.borrow_mut();
         let handle = streams.0;
         streams.0 = streams.0.wrapping_add(1).max(1);
-        streams.1.insert(handle, stream);
+        streams.1.insert(handle, stream.into());
         format!("ok:{handle}:{}:{}", peer.0, peer.1)
     })
 }
@@ -232,6 +316,32 @@ pub(crate) fn net_connect_start(host: &str, port: u32) -> u32 {
     })
 }
 
+/// Connects to a unix-domain socket path: the wire is `ok:<handle>` or the structured `err:` failure (`ENOENT`, `ECONNREFUSED`...).
+#[cfg(unix)]
+pub(crate) fn net_connect_path_start(path: &str) -> u32 {
+    let path = path.to_string();
+    async_op_start(move || {
+        let connected = std::os::unix::net::UnixStream::connect(&path)
+            .map_err(|error| connect_failure_wire(&error, &path));
+        Box::new(move || match connected {
+            Ok(stream) => NET_STREAMS.with(|streams| {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut streams = streams.borrow_mut();
+                let handle = streams.0;
+                streams.0 = streams.0.wrapping_add(1).max(1);
+                streams.1.insert(handle, NetStream::Unix(stream));
+                format!("ok:{handle}")
+            }),
+            Err(wire) => wire,
+        })
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn net_connect_path_start(_path: &str) -> u32 {
+    async_op_ready("err:unsupported on this platform: connecting to a pipe path".to_string())
+}
+
 /// Outbound bytes of one TCP socket. A dedicated thread owns a duplicate of the descriptor and writes in order, so a peer that
 /// stops reading blocks only that thread (the event loop keeps running); JavaScript sees the queued size for backpressure and any
 /// write failure on its next call.
@@ -255,7 +365,7 @@ struct NetWriter {
 static NET_WRITERS: Table<HashMap<u32, NetWriter>> = Table::new(|| Mutex::new(HashMap::new()));
 
 fn net_writer_loop(
-    mut stream: TcpStream,
+    mut stream: NetStream,
     receiver: std::sync::mpsc::Receiver<NetWriterMessage>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
     failure: Arc<Mutex<Option<String>>>,
@@ -527,11 +637,12 @@ pub(crate) fn net_set_option(
 ) -> String {
     let outcome: Option<io::Result<()>> = match kind {
         "tcp" => NET_STREAMS.with(|streams| {
-            streams
-                .borrow()
-                .1
-                .get(&handle)
-                .map(|stream| tcp_socket_option(stream, option, enable, delay_ms))
+            streams.borrow().1.get(&handle).map(|stream| match stream {
+                NetStream::Tcp(stream) => tcp_socket_option(stream, option, enable, delay_ms),
+                // TCP options mean nothing on a unix-domain stream (Node ignores them there).
+                #[cfg(unix)]
+                NetStream::Unix(_) => Ok(()),
+            })
         }),
         "tls" => crate::tls::socket_option(handle, option, enable, delay_ms),
         _ => None,
@@ -612,7 +723,10 @@ fn net_poll_read_stream(handle: u32, retain_on_eof: bool) -> String {
 #[cfg(feature = "tls")]
 pub(crate) fn net_take_stream(handle: u32) -> Option<TcpStream> {
     NET_WRITERS.with(|writers| writers.borrow_mut().remove(&handle));
-    NET_STREAMS.with(|streams| streams.borrow_mut().1.remove(&handle))
+    NET_STREAMS.with(|streams| match streams.borrow_mut().1.remove(&handle) {
+        Some(NetStream::Tcp(stream)) => Some(stream),
+        _ => None,
+    })
 }
 
 pub(crate) fn net_destroy(handle: u32) {
@@ -621,13 +735,13 @@ pub(crate) fn net_destroy(handle: u32) {
 
 /// True when a write would not wait for buffer space right now (`poll` with no timeout).
 #[cfg(windows)]
-fn socket_writable(_stream: &TcpStream) -> bool {
+fn socket_writable(_stream: &NetStream) -> bool {
     // ponytail: no WSAPoll yet; "not writable" makes the caller shut the socket down, which is the safe side.
     false
 }
 
 #[cfg(unix)]
-fn socket_writable(stream: &TcpStream) -> bool {
+fn socket_writable(stream: &NetStream) -> bool {
     use std::os::fd::AsRawFd;
     let mut pollfd = libc::pollfd {
         fd: stream.as_raw_fd(),
@@ -638,7 +752,7 @@ fn socket_writable(stream: &TcpStream) -> bool {
 }
 
 #[cfg(unix)]
-fn set_linger_reset(stream: &TcpStream) {
+fn set_linger_reset(stream: &NetStream) {
     use std::os::fd::AsRawFd;
     let linger = libc::linger {
         l_onoff: 1,
@@ -656,8 +770,9 @@ fn set_linger_reset(stream: &TcpStream) {
 }
 
 #[cfg(windows)]
-fn set_linger_reset(stream: &TcpStream) {
+fn set_linger_reset(stream: &NetStream) {
     // struct linger { u_short l_onoff; u_short l_linger; }
+    let NetStream::Tcp(stream) = stream;
     let _ = win_setsockopt(stream, 0xffff, 0x80, &[1, 0, 0, 0]);
 }
 
@@ -733,12 +848,34 @@ fn net_listen(host: &str, port: u16) -> String {
                 let mut listeners = listeners.borrow_mut();
                 let handle = listeners.0;
                 listeners.0 = listeners.0.wrapping_add(1).max(1);
-                listeners.1.insert(handle, listener);
+                listeners.1.insert(handle, NetListener::Tcp(listener));
                 format!("ok:{handle}:{actual_port}")
             })
         }
         Err(error) => format!("err:{error}"),
     }
+}
+
+/// Listens on a unix-domain socket path: `ok:<handle>`. The path is unlinked when the listener is dropped.
+#[cfg(unix)]
+fn net_listen_path(path: &str) -> String {
+    match std::os::unix::net::UnixListener::bind(path) {
+        Ok(listener) => NET_LISTENERS.with(|listeners| {
+            let mut listeners = listeners.borrow_mut();
+            let handle = listeners.0;
+            listeners.0 = listeners.0.wrapping_add(1).max(1);
+            listeners
+                .1
+                .insert(handle, NetListener::Unix(listener, path.into()));
+            format!("ok:{handle}")
+        }),
+        Err(error) => format!("err:{error}"),
+    }
+}
+
+#[cfg(not(unix))]
+fn net_listen_path(_path: &str) -> String {
+    "err:unsupported on this platform: listening on a pipe path".to_string()
 }
 
 fn net_accept_impl(handle: u32, nonblocking: bool) -> String {
@@ -747,12 +884,37 @@ fn net_accept_impl(handle: u32, nonblocking: bool) -> String {
         let Some(listener) = listeners.1.get(&handle) else {
             return "err:server is closed".to_string();
         };
-        if let Err(error) = listener.set_nonblocking(nonblocking) {
+        let (set, accepted): (io::Result<()>, io::Result<(NetStream, String)>) = match listener {
+            NetListener::Tcp(listener) => (
+                listener.set_nonblocking(nonblocking),
+                listener.accept().map(|(stream, peer)| {
+                    (
+                        NetStream::Tcp(stream),
+                        format!("{}:{}", peer.ip(), peer.port()),
+                    )
+                }),
+            ),
+            #[cfg(unix)]
+            NetListener::Unix(listener, _) => (
+                listener.set_nonblocking(nonblocking),
+                listener
+                    .accept()
+                    .map(|(stream, _)| (NetStream::Unix(stream), String::new())),
+            ),
+        };
+        if let Err(error) = set {
             return format!("err:{error}");
         }
-        let accepted = listener.accept();
         if nonblocking {
-            let _ = listener.set_nonblocking(false);
+            match listener {
+                NetListener::Tcp(listener) => {
+                    let _ = listener.set_nonblocking(false);
+                }
+                #[cfg(unix)]
+                NetListener::Unix(listener, _) => {
+                    let _ = listener.set_nonblocking(false);
+                }
+            }
         }
         match accepted {
             Ok((stream, peer)) => NET_STREAMS.with(|streams| {
@@ -761,7 +923,11 @@ fn net_accept_impl(handle: u32, nonblocking: bool) -> String {
                 streams.0 = streams.0.wrapping_add(1).max(1);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 streams.1.insert(stream_handle, stream);
-                format!("ok:{stream_handle}:{}:{}", peer.ip(), peer.port())
+                if peer.is_empty() {
+                    format!("ok:{stream_handle}")
+                } else {
+                    format!("ok:{stream_handle}:{peer}")
+                }
             }),
             Err(error) if nonblocking && error.kind() == io::ErrorKind::WouldBlock => {
                 "err:pending".to_string()
@@ -791,7 +957,7 @@ fn net_adopt_fd(fd: i32) -> String {
         streams.0 = streams.0.wrapping_add(1).max(1);
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        streams.1.insert(stream_handle, stream);
+        streams.1.insert(stream_handle, stream.into());
         format!("ok:{stream_handle}:{}:{}", peer.ip(), peer.port())
     })
 }
@@ -828,8 +994,11 @@ fn net_local_addr(handle: u32) -> String {
             .borrow()
             .1
             .get(&handle)
-            .and_then(|stream| stream.local_addr().ok())
-        {
+            .and_then(|stream| match stream {
+                NetStream::Tcp(stream) => stream.local_addr().ok(),
+                #[cfg(unix)]
+                NetStream::Unix(_) => None,
+            }) {
             Some(local) => format!("ok:{}:{}", local.ip(), local.port()),
             None => "err:socket is closed".to_string(),
         }
@@ -848,7 +1017,12 @@ fn watch_fd(kind: &str, handle: u32) -> Option<i32> {
     use std::os::fd::AsRawFd;
     match kind {
         "tcp" => NET_STREAMS.with(|s| s.borrow().1.get(&handle).map(|x| x.as_raw_fd())),
-        "listener" => NET_LISTENERS.with(|l| l.borrow().1.get(&handle).map(|x| x.as_raw_fd())),
+        "listener" => NET_LISTENERS.with(|l| {
+            l.borrow().1.get(&handle).map(|x| match x {
+                NetListener::Tcp(x) => x.as_raw_fd(),
+                NetListener::Unix(x, _) => x.as_raw_fd(),
+            })
+        }),
         #[cfg(feature = "tls")]
         "tls" => crate::tls::tls_raw_fd(handle),
         _ => None,
@@ -886,6 +1060,14 @@ pub(crate) fn install(it: &mut Interp) {
     def!("__thaw_net_connect_start", |it, _, a| {
         let (host, port) = (s(it, a, 0), n(it, a, 1));
         Ok(Value::Number(f64::from(net_connect_start(&host, port))))
+    });
+    def!("__thaw_net_connect_path_start", |it, _, a| {
+        let path = s(it, a, 0);
+        Ok(Value::Number(f64::from(net_connect_path_start(&path))))
+    });
+    def!("__thaw_net_listen_path", |it, _, a| {
+        let path = s(it, a, 0);
+        Ok(Value::str(&net_listen_path(&path)))
     });
     def!("__thaw_async_poll", |it, _, a| Ok(Value::str(
         &async_op_poll(n(it, a, 0))

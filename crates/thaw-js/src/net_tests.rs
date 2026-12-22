@@ -341,7 +341,7 @@ fn native_destroy_right_after_write_still_delivers_the_written_bytes() {
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .unwrap();
     let (server, _) = listener.accept().unwrap();
-    NET_STREAMS.lock().unwrap().1.insert(7777, server);
+    NET_STREAMS.lock().unwrap().1.insert(7777, server.into());
     assert_eq!(net_write(7777, b"hello"), "ok");
     net_destroy(7777);
     let mut got = Vec::new();
