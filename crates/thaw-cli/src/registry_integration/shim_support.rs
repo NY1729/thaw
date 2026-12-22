@@ -28,6 +28,8 @@ type TestClassMethodRewrite = (
     bool,
     Vec<thaw_hir::HirType>,
 );
+/// `(argument_count, rendered return, return class, params, returns void)` of an emitted class-method overload.
+type EmittedOverload = (usize, String, Option<String>, Vec<(String, thaw_hir::HirType)>, bool);
 type GeneratedClassMethod = (
     String,
     String,
@@ -652,6 +654,9 @@ fn generate_napi_class_method_overloads_with_callback_instances(
                 !napi || supported_class_method_return(&candidate.ret)
             })
             .collect::<Vec<_>>();
+        let overload_count = overloads.len();
+        // (argument_count, rendered return, return class, params) of each overload emitted below.
+        let mut emitted: Vec<EmittedOverload> = Vec::new();
         for (overload_index, overload) in overloads.into_iter().enumerate() {
             let return_type = if overload.return_instance_class.is_some() {
                 Some("JsValue".to_string())
@@ -813,6 +818,13 @@ fn generate_napi_class_method_overloads_with_callback_instances(
                         ));
                     }
                 }
+                emitted.push((
+                    argument_count,
+                    return_type.clone(),
+                    overload.return_instance_class.clone(),
+                    included_params.clone(),
+                    matches!(&overload.ret, thaw_bridge::DtsType::Native(thaw_hir::HirType::Void)),
+                ));
                 generated.push((
                     method.name.clone(),
                     symbol,
@@ -822,6 +834,76 @@ fn generate_napi_class_method_overloads_with_callback_instances(
                     overload.return_instance_class.clone(),
                 ));
             }
+        }
+        // Overloads of one arity that disagree at a parameter (`write(chunk, encoding: string)` vs `write(chunk,
+        // callback)`) cannot be told apart for an argument whose static type is unknown (`any`): stringifying it into
+        // the first overload's `encoding` is wrong when it holds a function. One more candidate takes `Json` at the
+        // disagreeing positions, so the runtime method (which implements the overload dispatch itself) sees the value
+        // as is. Scoring picks it only for unknown arguments; a typed argument still prefers its exact overload.
+        let mut arities = emitted.iter().map(|entry| entry.0).collect::<Vec<_>>();
+        arities.sort_unstable();
+        arities.dedup();
+        for argument_count in arities {
+            let group = emitted
+                .iter()
+                .filter(|entry| entry.0 == argument_count)
+                .collect::<Vec<_>>();
+            let first = group[0];
+            if group.len() < 2
+                || group.iter().any(|entry| entry.1 != first.1 || entry.2 != first.2)
+                || group.iter().any(|entry| entry.3.len() != first.3.len() || entry.4 != first.4)
+            {
+                continue;
+            }
+            let merged = first
+                .3
+                .iter()
+                .enumerate()
+                .map(|(index, (name, ty))| {
+                    let same = group.iter().all(|entry| &entry.3[index].1 == ty);
+                    (name.clone(), if same { ty.clone() } else { thaw_hir::HirType::Json })
+                })
+                .collect::<Vec<_>>();
+            if merged.iter().zip(&first.3).all(|(left, right)| left.1 == right.1) {
+                continue;
+            }
+            let params = (if is_static {
+                Vec::new()
+            } else {
+                vec!["receiver: JsValue".to_string()]
+            })
+            .into_iter()
+            .chain(merged.iter().map(|(name, ty)| {
+                format!("{name}: {}", render_dynamic_type(ty).expect("rendered for the overloads above"))
+            }))
+            .collect::<Vec<_>>()
+            .join(", ");
+            let runtime_key = format!(
+                "{}{}${}$overload{overload_count}$arity{argument_count}",
+                match (is_static, first.4) {
+                    (true, true) => "$staticmethodvoid$",
+                    (true, false) => "$staticmethod$",
+                    (false, true) => "$methodvoid$",
+                    (false, false) => "$method$",
+                },
+                class.name,
+                method.name
+            );
+            let encoded = runtime_key
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let symbol = format!("__thaw_typed_{}_{encoded}", if napi { "napi" } else { "tjs" });
+            shim.push_str(&format!("declare function {symbol}({params}): {};\n", first.1));
+            generated.push((
+                method.name.clone(),
+                symbol,
+                argument_count,
+                false,
+                merged.into_iter().map(|(_, ty)| ty).collect(),
+                first.2.clone(),
+            ));
         }
     }
     generated
