@@ -11,7 +11,13 @@ impl<'a> FnLowerer<'a> {
         let source_return = self.source_ret_type.take();
         let source_scope = self.source_scope.clone();
         let implicit_any_callbacks = std::mem::take(&mut self.implicit_any_callbacks);
+        // A nested function is not part of the enclosing generator: its `return` returns from itself, not into the
+        // generator's value/return channels.
+        let generator_yields = self.generator_yields.take();
+        let generator_finalizers = std::mem::take(&mut self.generator_finalizers);
         let result = lower(self);
+        self.generator_finalizers = generator_finalizers;
+        self.generator_yields = generator_yields;
         self.implicit_any_callbacks = implicit_any_callbacks;
         self.source_ret_type = source_return;
         self.source_scope = source_scope;
@@ -1410,6 +1416,11 @@ impl<'a> FnLowerer<'a> {
                 .zip(parameter_types)
                 .map(|(parameter, contextual)| {
                     if matches!(parameter, Pat::Assign(_)) {
+                        // A live `any` slot already carries `undefined`; wrapping it as `Optional(JsValue)` would
+                        // hand the native-callback wrapper a tagged type it decodes as always absent.
+                        if *contextual == HirType::JsValue {
+                            return Ok(HirType::JsValue);
+                        }
                         return Ok(optional_parameter_type(contextual.clone()));
                     }
                     let annotation = match parameter {
