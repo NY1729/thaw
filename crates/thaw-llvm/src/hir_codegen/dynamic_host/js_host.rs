@@ -2,7 +2,8 @@ impl<'ctx> HirCompiler<'ctx> {
     fn is_owned_inline_dynamic_callee(expression: &HirExpr) -> bool {
         matches!(expression,
             HirExpr::Call(callee, _)
-                if matches!(callee.as_ref(), HirExpr::Var(name) if name == "getDynamicValue")
+                if matches!(callee.as_ref(), HirExpr::Var(name)
+                    if matches!(name.as_str(), "getDynamicValue" | "registerNativeCallback" | "registerNativeCallbackGraph"))
         )
     }
 
