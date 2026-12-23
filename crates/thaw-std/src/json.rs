@@ -5050,6 +5050,25 @@ pub unsafe extern "C" fn thaw_json_borrowed_tracked_handle_id(value: *const Valu
     unsafe { thaw_json_borrowed_handle_id(value) }
 }
 
+/// The live framed text (props and identity) of the Error a tracked Box<Value> root holds as a string, or
+/// null. thaw-js asks for a compiled `throw` of an `any`, whose own result text is only the console form.
+///
+/// # Safety
+///
+/// As `thaw_json_borrowed_tracked_handle_id`.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_json_borrowed_tracked_error_text(
+    value: *const Value,
+) -> *const c_char {
+    if arena_owned_json_root_token(value).is_none() {
+        return std::ptr::null();
+    }
+    match unsafe { value.as_ref() }.and_then(error_ref) {
+        Some(error) => unsafe { thaw_error_json_text(error) },
+        None => std::ptr::null(),
+    }
+}
+
 /// Reads the internal dynamic-value handle marker without allocating a child JSON value.
 ///
 /// # Safety
@@ -5309,7 +5328,14 @@ fn write_graph_token(
         out.extend_from_slice(format!("{{\"r\":{index}}}").as_bytes());
     } else {
         out.extend_from_slice(b"{\"v\":");
-        write_json_value(value, out, None, 0);
+        // An Error held as a string is a copy made before later props (`e.code = ...`): send its live text.
+        match error_ref(value) {
+            Some(error) => {
+                let live = unsafe { CStr::from_ptr(thaw_error_json_text(error)) }.to_bytes();
+                write_json_string(live, out);
+            }
+            None => write_json_value(value, out, None, 0),
+        }
         out.push(b'}');
     }
 }
