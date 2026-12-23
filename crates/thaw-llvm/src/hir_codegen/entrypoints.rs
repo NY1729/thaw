@@ -1711,6 +1711,7 @@ const HOST_SYMBOLS: &[&str] = &[
     "thaw_error_set_prop",
     "thaw_function_label_for",
     "thaw_http_poll_servers",
+    "thaw_json_borrowed_tracked_error_text",
     "thaw_json_borrowed_tracked_handle_id",
     "thaw_mock_clock_clear",
     "thaw_mock_clock_set",

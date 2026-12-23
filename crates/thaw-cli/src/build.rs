@@ -2034,7 +2034,7 @@ fn js_callback_export_args() -> [&'static str; 6] {
 
 /// The thaw-js loop's native-continuation drain (`drain_native_continuations`, host.rs) looks this symbol up via
 /// RTLD_DEFAULT; it is not in `thaw-js_callback_export_args` and must be exported from a thaw-js routed build.
-fn thaw_js_extra_export_args() -> [&'static str; 12] {
+fn thaw_js_extra_export_args() -> [&'static str; 13] {
     [
         "-Wl,--export-dynamic-symbol=thaw_runtime_run_until_idle",
         // the thaw-js loop polls a compiled http server through RTLD_DEFAULT (host.rs poll_native_servers)
@@ -2043,6 +2043,7 @@ fn thaw_js_extra_export_args() -> [&'static str; 12] {
         "-Wl,--export-dynamic-symbol=thaw_error_set_prop",
         "-Wl,--export-dynamic-symbol=thaw_error_delete_prop",
         "-Wl,--export-dynamic-symbol=thaw_json_borrowed_tracked_handle_id",
+        "-Wl,--export-dynamic-symbol=thaw_json_borrowed_tracked_error_text",
         // compiled closure labels, looked up via RTLD_DEFAULT (host.rs function_label_symbol)
         "-Wl,--export-dynamic-symbol=thaw_function_label_for",
         // node:test mock.timers: the mocked clock cell the typed Date.now reads (web/test_mock_timers.rs, dlsym)
@@ -2251,6 +2252,7 @@ fn thaw_js_builds_export_the_native_continuation_drain() {
             "-Wl,--export-dynamic-symbol=thaw_error_set_prop",
             "-Wl,--export-dynamic-symbol=thaw_error_delete_prop",
             "-Wl,--export-dynamic-symbol=thaw_json_borrowed_tracked_handle_id",
+            "-Wl,--export-dynamic-symbol=thaw_json_borrowed_tracked_error_text",
             "-Wl,--export-dynamic-symbol=thaw_function_label_for",
             "-Wl,--export-dynamic-symbol=thaw_mock_clock_set",
             "-Wl,--export-dynamic-symbol=thaw_mock_clock_clear",

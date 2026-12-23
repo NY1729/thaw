@@ -41,3 +41,30 @@ ee.emit('error', e);
         "ee sees [ 'code' ] E2\n",
     );
 }
+
+#[test]
+fn any_error_keeps_props_and_identity_through_javascript_calls_and_throws_matches_node() {
+    error_props_cross_check(
+        "calls_and_throws",
+        r#"import assert from 'node:assert';
+const f: any = new Error('boom'); f.code = 'E';
+const look: any = new Function('e', 'return e.code');
+const make: any = new Function('e', 'throw e');
+const call: any = new Function('g', "try { g() } catch (e) { return e.code + '|' + e.message }");
+async function run() {
+  console.log(look(f));
+  try { make(f); } catch (e: any) { console.log(e.code, e === f); }
+  console.log(call(() => { throw f; }));
+  assert.throws(() => { throw f; }, { code: 'E' });
+  assert.throws(() => { throw f; }, (e: any) => { console.log(e.code, e === f); return true; });
+  await assert.rejects(Promise.reject(f), { code: 'E' });
+  await assert.rejects(async () => { throw f; }, { code: 'E', message: 'boom' });
+  const p: any = Promise.reject(f);
+  try { await p; } catch (e: any) { console.log('await', e.code, e === f); }
+  console.log('done');
+}
+run();
+"#,
+        "E\nE true\nE|boom\nE true\nawait E true\ndone\n",
+    );
+}

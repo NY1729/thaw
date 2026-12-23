@@ -696,7 +696,7 @@ unsafe fn error_stack(message: *const c_char, frames: bool) -> *const c_char {
             .next()
             .unwrap_or_default()
             .to_string();
-        thaw_arena::register_metadata_reset_hook(prune_error_extras);
+        arm_error_tables();
         let key = extras_key(message);
         ERROR_EXTRAS.with(|table| {
             extras_entry(&mut table.borrow_mut(), key)
@@ -826,6 +826,27 @@ fn prune_error_extras(tracing: bool) {
             table.retain(|pointer, _| !thaw_arena::was_reclaimed(*pointer));
         } else {
             table.clear();
+        }
+    });
+}
+
+fn arm_error_tables() {
+    thaw_arena::register_metadata_reset_hook(prune_error_extras);
+    thaw_arena::register_trace_hook(trace_error_tables);
+}
+
+/// The stored JSON texts of a live Error keep alive the other Errors they name.
+fn trace_error_tables(owner: usize, pending: &mut Vec<usize>) {
+    ERROR_EXTRAS.with(|table| {
+        if let Some(extras) = table.borrow().get(&owner) {
+            for text in extras.props.iter().map(|prop| &prop.1).chain(&extras.cause) {
+                thaw_arena::push_error_ids(text.as_bytes(), pending);
+            }
+        }
+    });
+    OWNER_PROPS.with(|table| {
+        if let Some(text) = table.borrow().get(&owner) {
+            thaw_arena::push_error_ids(text.as_bytes(), pending);
         }
     });
 }
@@ -987,7 +1008,7 @@ pub unsafe extern "C" fn thaw_error_set_prop(
     let json = unsafe { CStr::from_ptr(json) }
         .to_string_lossy()
         .into_owned();
-    thaw_arena::register_metadata_reset_hook(prune_error_extras);
+    arm_error_tables();
     let table_key = extras_key(error);
     ERROR_EXTRAS.with(|table| {
         let mut table = table.borrow_mut();
@@ -1108,7 +1129,7 @@ pub unsafe extern "C" fn thaw_error_delete_prop(error: *const c_char, key: *cons
         .to_string_lossy()
         .into_owned();
     let table_key = extras_key(error);
-    thaw_arena::register_metadata_reset_hook(prune_error_extras);
+    arm_error_tables();
     ERROR_EXTRAS.with(|table| {
         let mut table = table.borrow_mut();
         let extras = extras_entry(&mut table, table_key);
@@ -1312,6 +1333,7 @@ const ERROR_ID_KEY: &str = "\u{0}id";
 /// `error` must be null or a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn thaw_error_json_text(error: *const c_char) -> *const c_char {
+    thaw_arena::note_error_id();
     unsafe { error_text_with_props(error, true) }
 }
 
@@ -1410,7 +1432,7 @@ pub unsafe extern "C" fn thaw_error_register_owner_props(
     if owner.is_null() || json.is_null() {
         return false;
     }
-    thaw_arena::register_metadata_reset_hook(prune_error_extras);
+    arm_error_tables();
     let text = unsafe { CStr::from_ptr(json) }
         .to_string_lossy()
         .into_owned();
@@ -1899,7 +1921,7 @@ fn capture_frames(error: *const c_char, frame: usize, ra: usize) {
     }
     let mut pcs = caller_pcs(frame, ra, (limit as usize).min(200));
     pcs.extend(async_caller_pcs());
-    thaw_arena::register_metadata_reset_hook(prune_error_extras);
+    arm_error_tables();
     let key = extras_key(error);
     ERROR_EXTRAS.with(|table| extras_entry(&mut table.borrow_mut(), key).frames = pcs);
 }

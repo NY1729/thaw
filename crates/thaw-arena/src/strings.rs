@@ -37,15 +37,16 @@ thread_local! {
     static NATIVE_ERROR_ALIASES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
 }
 
-/// Records that `copy` is the caught-Error text of the framed Error at `identity`.
+/// Records that the owned string `copy` is a text copy of the framed Error at `identity`. The copy
+/// keeps that Error alive, and stays its alias, for as long as the arena mark reaches the copy.
 pub fn register_native_error_alias(copy: *const c_char, identity: usize) {
     if copy.is_null() || identity == 0 {
         return;
     }
-    crate::register_reset_hook(clear_native_error_aliases);
-    NATIVE_ERROR_ALIASES.with(|table| {
-        table.borrow_mut().insert(copy as usize, identity);
-    });
+    crate::register_reset_hook(prune_native_error_aliases);
+    let previous =
+        NATIVE_ERROR_ALIASES.with(|table| table.borrow_mut().insert(copy as usize, identity));
+    crate::replace_reference(copy as usize, previous.unwrap_or(0), identity);
 }
 
 /// The framed identity recorded for a caught-Error text copy, if any.
@@ -53,8 +54,12 @@ pub fn native_error_alias(pointer: usize) -> Option<usize> {
     NATIVE_ERROR_ALIASES.with(|table| table.borrow().get(&pointer).copied())
 }
 
-fn clear_native_error_aliases(_: bool) {
-    NATIVE_ERROR_ALIASES.with(|table| table.borrow_mut().clear());
+fn prune_native_error_aliases(tracing: bool) {
+    NATIVE_ERROR_ALIASES.with(|table| {
+        table
+            .borrow_mut()
+            .retain(|&copy, _| tracing && crate::has_references(copy))
+    });
 }
 
 /// Binds a private exception packet to one trusted owned result string.
@@ -381,6 +386,12 @@ pub unsafe fn destroy_string(pointer: *const c_char) {
     let exception =
         OWNED_EXCEPTIONS.with(|entries| entries.borrow_mut().remove(&(pointer as usize)));
     drop(exception);
+    if NATIVE_ERROR_ALIASES
+        .with(|table| table.borrow_mut().remove(&(pointer as usize)))
+        .is_some()
+    {
+        crate::forget_references(pointer as usize);
+    }
     graph_transfers()
         .lock()
         .unwrap()
