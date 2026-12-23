@@ -1206,7 +1206,34 @@ impl<'a> FnLowerer<'a> {
         self.coerce_to_declared_expanded(declared, value)
     }
 
+    /// A native promise stored in an `any`/live slot becomes a real JavaScript promise: a callback returning
+    /// it is registered and called once, since a callback's promise result already crosses that way.
+    fn native_promise_as_live(&mut self, declared: &HirType, value: HirExpr, actual: HirType) -> Result<HirExpr, String> {
+        let name = format!("__thaw_live_promise_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), actual.clone());
+        let source = HirExpr::Lambda(
+            vec![HirParam { name: name.clone(), ty: actual.clone() }],
+            Vec::new(), actual.clone(), Box::new(HirExpr::Var(name.clone())),
+        );
+        let callback = self.coerce_to_declared(&HirType::JsValue, source)?;
+        let no_arguments = self.coerce_to_declared(&HirType::Json, HirExpr::ArrayLit(Vec::new()))?;
+        let mut promise = HirExpr::Call(
+            Box::new(HirExpr::Var("callDynamicValueHandle".into())), vec![callback, no_arguments],
+        );
+        if *declared == HirType::Json {
+            promise = HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_from_consumed_dynamic".into())), vec![promise]);
+        }
+        self.wrap_call_argument_bindings(promise, &[(name, actual, value)])
+    }
+
     fn coerce_to_declared_expanded(&mut self, declared: &HirType, value: HirExpr) -> Result<HirExpr, String> {
+        if matches!(declared, HirType::Json | HirType::JsValue) {
+            let actual = self.infer_expr_type(&value)?;
+            if matches!(actual, HirType::Promise(_)) {
+                return self.native_promise_as_live(declared, value, actual);
+            }
+        }
         // A native typed array handed to a dynamic slot crosses to thaw-js as a typed array over the same store (no
         // copy); an `any` slot holds that live value.
         if matches!(declared, HirType::Json | HirType::JsValue) {
