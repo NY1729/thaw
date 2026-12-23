@@ -143,6 +143,9 @@ pub(crate) struct Rt {
     /// Barrier ids this realm popped while draining another barrier (so that drain is already done).
     barriers_seen: std::collections::HashSet<u64>,
     unhandled: Vec<Obj>,
+    /// Promises a call handed to compiled code unobserved: checked at the next loop turn, not at the next drain,
+    /// because compiled code attaches its handler between two host calls.
+    held_rejections: Vec<Obj>,
     /// The AsyncLocalStorage frame (an opaque JS value; None = undefined) in effect right now.
     pub(crate) actx: Option<Value>,
     pub(crate) cur_co: Vec<Rc<CoCtx>>,
@@ -267,6 +270,7 @@ impl Rt {
         out.extend(self.async_generator_function_proto.take());
         out.extend(self.process.take());
         out.append(&mut self.unhandled);
+        out.append(&mut self.held_rejections);
     }
 }
 
@@ -1964,7 +1968,12 @@ impl Interp {
 
     /// Referenced timers/immediates or queued jobs remain.
     pub fn work_pending(&self) -> bool {
-        self.loop_alive() || self.has_job_work()
+        self.loop_alive() || self.has_job_work() || !self.rt.held_rejections.is_empty()
+    }
+
+    fn report_held_rejections(&mut self) -> R<()> {
+        self.rt.unhandled.append(&mut self.rt.held_rejections);
+        self.run_jobs()
     }
 
     fn loop_alive(&self) -> bool {
@@ -2073,10 +2082,11 @@ impl Interp {
     fn loop_inner(&mut self) -> R<()> {
         mark_loop_started();
         let depth = LoopDepth::enter();
-        self.run_jobs()?;
+        self.report_held_rejections()?;
         crate::worker::set_winding(self, false);
         let mut first = true;
         while self.loop_alive() {
+            self.rt.unhandled.append(&mut self.rt.held_rejections);
             crate::napi_weak::drain();
             if crate::gc_registry::due() {
                 self.gc_safe_point();
@@ -2145,6 +2155,8 @@ impl Interp {
             }
         }
         crate::worker::set_winding(self, true);
+        // held by the last turn's callbacks
+        self.report_held_rejections()?;
         Ok(())
     }
 
@@ -2226,6 +2238,21 @@ impl Interp {
     /// terminal exit). Listeners may still change `process.exitCode`; the host reads it after this.
     pub(crate) fn emit_exit_once(&mut self, code: i32) {
         let _ = self.emit_exit_event(code);
+    }
+
+    /// Leaves the pending or rejected promise `v` unobserved, so a rejection nobody handles is still reported.
+    pub(crate) fn watch_rejection(&mut self, v: &Value) {
+        let Value::Object(o) = v else { return };
+        let rejected = match &mut *o.kind.borrow_mut() {
+            Kind::Promise(d) => {
+                d.handled = false;
+                matches!(d.state, PState::Rejected(_))
+            }
+            _ => false,
+        };
+        if rejected {
+            self.rt.held_rejections.push(o.clone());
+        }
     }
 
     /// Mark a promise as observed by the embedder (no unhandled-rejection report).

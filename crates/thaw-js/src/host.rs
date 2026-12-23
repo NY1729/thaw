@@ -1660,15 +1660,7 @@ impl Package {
                 // an awaited async export: the caller suspends on the pending marker, the host only drains jobs
                 if pending_ok {
                     // a rejection stays a (rejected) promise here: the native side settles its promise with it
-                    match settled_now(it, r.clone()) {
-                        Err(HostError::Thrown(_))
-                            if it.is_promise(&r)
-                                && matches!(it.promise_state(&r), Some(Err(_))) =>
-                        {
-                            r
-                        }
-                        other => other?,
-                    }
+                    settled_now(it, r)?
                 } else {
                     awaited(it, r)?
                 }
@@ -2527,7 +2519,8 @@ fn class_call(
         let result = if flags & 8 != 0 && await_promise && !want_handle {
             // the frame suspends on the marker's native link: the host only drains jobs, it does not run the loop
             let kept = settled_now(it, result)?;
-            if it.is_promise(&kept) && it.promise_state(&kept).is_none() {
+            // pending or rejected: the native promise settles with it
+            if it.is_promise(&kept) {
                 return Ok(pending_marker_json(store_handle(package_handle, kept)));
             }
             kept
@@ -6523,30 +6516,25 @@ fn awaited_held(it: &mut Interp, v: Value) -> Result<Value, HostError> {
         _ => true,
     };
     let out = settled_now(it, v)?;
-    if !was_handled && it.is_promise(&out) && it.promise_state(&out).is_none() {
-        // still pending and nobody observed it: a later rejection is reported as unhandled, like Node
-        if let Value::Object(o) = &out {
-            if let Kind::Promise(d) = &mut *o.kind.borrow_mut() {
-                d.handled = false;
-            }
-        }
+    if !was_handled && it.is_promise(&out) {
+        // nobody observed it yet: a rejection nobody handles is reported as unhandled, like Node
+        it.watch_rejection(&out);
     }
     Ok(out)
 }
 
-/// The value of `v` if its jobs settle it now; a Promise still pending is returned as it is, without driving
-/// timers, sockets or other realms (the caller suspends on it instead).
+/// The value of `v` if its jobs fulfil it now; a Promise still pending, or rejected, is returned as it is (the call
+/// returns it, as in Node, and the caller suspends on it), without driving timers, sockets or other realms.
 fn settled_now(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     if !it.is_promise(&v) {
         return Ok(v);
     }
     it.mark_handled(&v);
     it.run_jobs().map_err(|c| classify(it, c))?;
-    match it.promise_state(&v) {
-        Some(Ok(v)) => Ok(v),
-        Some(Err(e)) => Err(classify(it, Ctl::Throw(e))),
-        None => Ok(v),
-    }
+    Ok(match it.promise_state(&v) {
+        Some(Ok(fulfilled)) => fulfilled,
+        _ => v,
+    })
 }
 
 fn handle_marker_json(id: i64) -> String {
@@ -10279,15 +10267,33 @@ pub extern "C" fn thaw_tjs_watch_promise(handle: i64, native: *mut c_void, settl
 /// result is a new handle id as decimal text. The input handle stays the caller's.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_watch_handle(handle: i64, native: *mut c_void, settle: SettleFn) {
+    watch_handle(handle, native, settle, false);
+}
+
+/// A compiled promise resolved with a dynamic value: like `thaw_tjs_watch_handle` for a Promise or thenable
+/// (returns 1, `then` is read once), and 0 with `native` untouched for any other value.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_watch_thenable(
+    handle: i64,
+    native: *mut c_void,
+    settle: SettleFn,
+) -> u8 {
+    u8::from(watch_handle(handle, native, settle, true))
+}
+
+/// Returns whether `native` was (or will be) settled.
+fn watch_handle(handle: i64, native: *mut c_void, settle: SettleFn, only_thenable: bool) -> bool {
     // a native wait must be able to turn this realm while the awaiting frame is suspended
     ensure_js_job_hooks();
     let Some((package, value)) = (handle >= 0).then(|| slot(handle as u64)).flatten() else {
-        settle_native(
-            native,
-            settle,
-            Err("thaw-js: invalid JsValue handle".into()),
-        );
-        return;
+        if !only_thenable {
+            settle_native(
+                native,
+                settle,
+                Err("thaw-js: invalid JsValue handle".into()),
+            );
+        }
+        return !only_thenable;
     };
     // a thenable (an object with a callable `then`, a query builder) is adopted as `Promise.resolve` does
     let adopted = with_package(package, |p| {
@@ -10305,12 +10311,14 @@ pub extern "C" fn thaw_tjs_watch_handle(handle: i64, native: *mut c_void, settle
         ),
         Err(e) => {
             settle_native(native, settle, Err(e.to_string()));
-            return;
+            return true;
         }
     };
     if !is_promise {
-        settle_native(native, settle, Ok(store_handle(package, value).to_string()));
-        return;
+        if !only_thenable {
+            settle_native(native, settle, Ok(store_handle(package, value).to_string()));
+        }
+        return !only_thenable;
     }
     WATCHES.with(|w| {
         w.borrow_mut().push(Watch {
@@ -10321,6 +10329,7 @@ pub extern "C" fn thaw_tjs_watch_handle(handle: i64, native: *mut c_void, settle
             handle_result: true,
         })
     });
+    true
 }
 
 fn settle_native(native: *mut c_void, settle: SettleFn, result: Result<String, String>) {
@@ -11733,11 +11742,16 @@ mod handle_value_graph_await_tests {
     }
 
     #[test]
-    fn call_handle_value_graph_result_reports_a_rejected_promise_as_an_error() {
+    fn call_handle_value_graph_result_returns_a_rejected_promise() {
         let f = function_handle("return Promise.reject(new Error('x'))");
         let argument = function_handle("return 1");
         let result = thaw_tjs_call_handle_value_graph_result(f, argument);
-        assert!(!result.error.is_null());
+        assert!(result.error.is_null());
+        let wire = unsafe { CStr::from_ptr(result.value) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(wire.contains(r#""nodes":[{"hdo":"#), "{wire}");
     }
 }
 

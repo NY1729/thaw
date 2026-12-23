@@ -1304,9 +1304,9 @@ impl<'ctx> HirCompiler<'ctx> {
             slot
         };
         let settle = if assimilates {
-            "thaw_promise_adopt"
+            self.module.get_function("thaw_promise_adopt").unwrap()
         } else {
-            "thaw_promise_resolve"
+            self.promise_resolve_function(resolved)
         };
         if reject {
             // The reject closure's argument is declared HirType::Str. Record
@@ -1343,7 +1343,7 @@ impl<'ctx> HirCompiler<'ctx> {
         } else {
             self.builder
                 .build_call(
-                    self.module.get_function(settle).unwrap(),
+                    settle,
                     &[promise.into(), payload.into()],
                     "settle_promise",
                 )
@@ -1356,6 +1356,172 @@ impl<'ctx> HirCompiler<'ctx> {
         self.builder.build_return(None).map_err(|e| e.to_string())?;
         self.builder.position_at_end(return_block);
         Ok(function)
+    }
+
+    /// What fulfils a native promise with a `resolved` value in a payload cell (`(promise, cell)`).
+    /// An `any`/`JsValue` may hold a thaw-js Promise or thenable, which the promise follows instead.
+    /// Those helpers get their bodies in `emit_dynamic_resolve_bodies`, once it is known whether the
+    /// program uses thaw-js.
+    pub(super) fn promise_resolve_function(&self, resolved: &HirType) -> FunctionValue<'ctx> {
+        let name = match resolved {
+            HirType::Json => DYNAMIC_RESOLVE_JSON,
+            HirType::JsValue => DYNAMIC_RESOLVE_JS_VALUE,
+            _ => "thaw_promise_resolve",
+        };
+        self.module.get_function(name).unwrap_or_else(|| {
+            let pointer = self.context.ptr_type(AddressSpace::default());
+            let signature = self
+                .context
+                .void_type()
+                .fn_type(&[pointer.into(), pointer.into()], false);
+            self.module
+                .add_function(name, signature, Some(Linkage::Internal))
+        })
+    }
+
+    pub(super) fn emit_dynamic_resolve_bodies(&mut self) -> Result<(), String> {
+        for (name, resolved) in [
+            (DYNAMIC_RESOLVE_JSON, HirType::Json),
+            (DYNAMIC_RESOLVE_JS_VALUE, HirType::JsValue),
+        ] {
+            let Some(function) = self.module.get_function(name) else {
+                continue;
+            };
+            isolated_codegen_scope!(self, {
+                self.emit_dynamic_resolve_body(function, &resolved)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn emit_dynamic_resolve_body(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        resolved: &HirType,
+    ) -> Result<(), String> {
+        let promise = function.get_nth_param(0).unwrap().into_pointer_value();
+        let cell = function.get_nth_param(1).unwrap().into_pointer_value();
+        let entry = self.context.append_basic_block(function, "entry");
+        let plain = self.context.append_basic_block(function, "resolve_plain");
+        self.builder.position_at_end(entry);
+        if self.uses_thaw_js {
+            let value = self
+                .builder
+                .build_load(self.basic_type(resolved)?, cell, "resolved_value")
+                .map_err(|error| error.to_string())?;
+            let handle = if *resolved == HirType::Json {
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_json_borrowed_handle_id").unwrap(),
+                        &[value.into()],
+                        "resolved_handle",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_borrowed_handle_id returned no value")?
+                    .into_int_value()
+            } else {
+                value.into_int_value()
+            };
+            let held = self.context.append_basic_block(function, "resolve_held");
+            let follow = self.context.append_basic_block(function, "resolve_follow");
+            let unused = self.context.append_basic_block(function, "resolve_unfollowed");
+            let has_handle = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::NE,
+                    handle,
+                    handle.get_type().const_zero(),
+                    "resolved_has_handle",
+                )
+                .map_err(|error| error.to_string())?;
+            self.builder
+                .build_conditional_branch(has_handle, held, plain)
+                .map_err(|error| error.to_string())?;
+
+            self.builder.position_at_end(held);
+            let adopted = self
+                .builder
+                .build_call(self.module.get_function("thaw_promise_new").unwrap(), &[], "adopted")
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("thaw_promise_new returned no value")?
+                .into_pointer_value();
+            // the watch holds its own reference until it settles
+            self.builder
+                .build_call(
+                    self.module.get_function("thaw_promise_retain").unwrap(),
+                    &[adopted.into()],
+                    "adopted_watch_retain",
+                )
+                .map_err(|error| error.to_string())?;
+            let settler = self.compile_thaw_js_pending_settler(resolved, true)?;
+            self.builder.position_at_end(held);
+            let watched = self
+                .builder
+                .build_call(
+                    self.module.get_function("thaw_tjs_watch_thenable").unwrap(),
+                    &[handle.into(), adopted.into(), settler.into()],
+                    "watch_thenable",
+                )
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("thaw_tjs_watch_thenable returned no value")?
+                .into_int_value();
+            let is_thenable = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::NE,
+                    watched,
+                    watched.get_type().const_zero(),
+                    "resolved_is_thenable",
+                )
+                .map_err(|error| error.to_string())?;
+            self.builder
+                .build_conditional_branch(is_thenable, follow, unused)
+                .map_err(|error| error.to_string())?;
+
+            self.builder.position_at_end(follow);
+            self.builder
+                .build_call(
+                    self.module.get_function("thaw_promise_adopt").unwrap(),
+                    &[promise.into(), adopted.into()],
+                    "adopt_dynamic",
+                )
+                .map_err(|error| error.to_string())?;
+            self.builder.build_return(None).map_err(|error| error.to_string())?;
+
+            self.builder.position_at_end(unused);
+            for release in ["release_unused_watch", "release_unused"] {
+                self.builder
+                    .build_call(
+                        self.module.get_function("thaw_promise_destroy").unwrap(),
+                        &[adopted.into()],
+                        release,
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            self.builder
+                .build_unconditional_branch(plain)
+                .map_err(|error| error.to_string())?;
+        } else {
+            self.builder
+                .build_unconditional_branch(plain)
+                .map_err(|error| error.to_string())?;
+        }
+        self.builder.position_at_end(plain);
+        self.builder
+            .build_call(
+                self.module.get_function("thaw_promise_resolve").unwrap(),
+                &[promise.into(), cell.into()],
+                "resolve_dynamic_plain",
+            )
+            .map_err(|error| error.to_string())?;
+        self.builder.build_return(None).map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     fn compile_mixed_promise_settlement(
@@ -1443,7 +1609,7 @@ impl<'ctx> HirCompiler<'ctx> {
         };
         self.builder
             .build_call(
-                self.module.get_function("thaw_promise_resolve").unwrap(),
+                self.promise_resolve_function(resolved),
                 &[promise.into(), payload.into()],
                 "settle_resolve_value",
             )
@@ -1963,7 +2129,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 .map_err(|error| error.to_string())?;
             self.builder
                 .build_call(
-                    self.module.get_function("thaw_promise_resolve").unwrap(),
+                    self.promise_resolve_function(output),
                     &[promise.into(), output_slot.into()],
                     "resolve_chain",
                 )

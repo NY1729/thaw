@@ -553,13 +553,13 @@ fn js_errors_use_thaw_try_catch_and_finally() {
             }
         }
     "#;
-    assert_eq!(
-        compile_and_run(source, "js_result_abi"),
-        // The old "`label` threw:" / "`label`'s promise rejected:" prefixes were Thaw-only
-        // decorations; a caught error prints its bare message (Node prints a stack trace
-        // here, which a native binary has no equivalent of, so only the message remains).
-        "Error: kaboom\ncleanup\nError: nope\nError: bad then\n"
-    );
+    // A caught error prints its bare message (Node prints a stack trace here, which a native
+    // binary has no equivalent of). `later()` returns its rejected promise, so as in Node the
+    // `try` around the call does not catch it and it ends the program as unhandled.
+    let (stdout, stderr, code) = compile_and_run_failing(source, "js_result_abi");
+    assert_eq!(stdout, "Error: kaboom\ncleanup\nError: bad then\n");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("nope"), "{stderr}");
 }
 
 #[test]
