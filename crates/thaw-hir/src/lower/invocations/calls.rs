@@ -3813,6 +3813,45 @@ impl<'a> FnLowerer<'a> {
                         ];
                         return self.lower_call(&routed);
                     }
+                    // `server.listen(callback)`: Node's port-less form (an ephemeral port); the typed
+                    // `listen` takes a port first, so route it as `listen(0, callback)`.
+                    if requested_property == "listen"
+                        && call.args.len() == 1
+                        && call.args[0].spread.is_none()
+                        && matches!(&object_ty, HirType::Object(fields)
+                            if fields.iter().any(|(name, _)| name == "__thaw_listenWithCallback"))
+                        && match call.args[0].expr.as_ref() {
+                            Expr::Arrow(_) | Expr::Fn(_) => true,
+                            Expr::Ident(ident) => {
+                                let resolved = self.resolve_binding(ident.sym.as_ref());
+                                self.signatures.contains_key(&resolved)
+                                    || matches!(
+                                        self.scope.get(&resolved),
+                                        Some(HirType::Function(..) | HirType::CallableFunction(..))
+                                    )
+                            }
+                            // The conformance shim's `common.mustCall(fn)` wrapper returns a function.
+                            Expr::Call(inner) => matches!(&inner.callee, Callee::Expr(callee) if matches!(
+                                callee.as_ref(),
+                                Expr::Member(MemberExpr { prop: MemberProp::Ident(name), .. }) if name.sym.starts_with("mustCall")
+                            )),
+                            _ => false,
+                        }
+                    {
+                        let mut routed = call.clone();
+                        routed.args.insert(
+                            0,
+                            swc_ecma_ast::ExprOrSpread {
+                                spread: None,
+                                expr: Box::new(Expr::Lit(Lit::Num(swc_ecma_ast::Number {
+                                    span: call.span,
+                                    value: 0.0,
+                                    raw: None,
+                                }))),
+                            },
+                        );
+                        return self.lower_call(&routed);
+                    }
                     let resolved_property = match (requested_property, call.args.len()) {
                         ("listen", 2) => "__thaw_listenWithCallback",
                         ("listen", 3) => "__thaw_listenWithHostCallback",
