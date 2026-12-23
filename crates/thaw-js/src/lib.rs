@@ -145,6 +145,8 @@ mod web_event_target;
 mod web_fetch;
 #[path = "web/headers.rs"]
 mod web_headers;
+#[path = "web/http_native.rs"]
+mod web_http_native;
 #[path = "web/messaging.rs"]
 mod web_messaging;
 #[path = "web/napi_proxy.rs"]
