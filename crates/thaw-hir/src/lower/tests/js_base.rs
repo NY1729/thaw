@@ -127,6 +127,26 @@ fn js_base_this_field_reads_are_guarded_until_super_returns() {
 }
 
 #[test]
+fn js_base_heritage_values_are_evaluated_into_a_module_constant() {
+    // A realm global, a variable holding a class and any other expression are all base values.
+    for heritage in ["DOMException", "Base", "pick()"] {
+        let program = lower(&format!(
+            r#"const Base: any = DOMException;
+            function pick(): any {{ return DOMException; }}
+            class T extends {heritage} {{}}
+            function main(): void {{ new T(); }}"#
+        ));
+        assert_eq!(
+            js_base_layout(&program, "T")[0].0,
+            "__thaw_class_identity_\u{1e}T\u{1f}value::__thaw_class_base_T",
+            "{heritage}"
+        );
+        let init = js_base_dump(&program, &class_initializer_symbol("T"));
+        assert!(init.contains("__thaw_construct_derived") && init.contains("__thaw_class_base_T"), "{init}");
+    }
+}
+
+#[test]
 fn js_base_instanceof_an_imported_ancestor_asks_the_realm() {
     let base = js_base_ctor("stream::Transform");
     // an imported class keeps its ambient name on the right of `instanceof`
