@@ -29,7 +29,9 @@ fn start_line(line: &str) -> Option<(&str, &str, &str)> {
 pub(crate) fn install(it: &mut Interp) {
     // __thaw_http_parse_head(text) -> [method, url, version, rawHeaders, headers, headersDistinct] | null
     let parse = it.native(|it, _, a| {
-        let Some(Value::Str(text)) = a.first() else { return Ok(Value::Null) };
+        let Some(Value::Str(text)) = a.first() else {
+            return Ok(Value::Null);
+        };
         let text: &str = text;
         if !text.is_ascii() {
             return Ok(Value::Null);
@@ -41,7 +43,9 @@ pub(crate) fn install(it: &mut Interp) {
         let mut raw: Vec<Value> = Vec::new();
         let mut keys: Vec<(String, Vec<String>)> = Vec::new();
         for line in lines {
-            let Some(colon) = line.find(':') else { continue };
+            let Some(colon) = line.find(':') else {
+                continue;
+            };
             let name = &line[..colon];
             let key = name.to_ascii_lowercase();
             if key == "__proto__" || key.is_empty() || key.bytes().all(|b| b.is_ascii_digit()) {
@@ -117,8 +121,12 @@ pub(crate) fn install(it: &mut Interp) {
     // __thaw_http_has(map, name) -> whether `map` has an own property named String(name).toLowerCase()
     let has = it.native(|it, _, a| {
         let map = a.first().cloned().unwrap_or(Value::Undefined);
-        let name = it.to_str(&a.get(1).cloned().unwrap_or(Value::Undefined)).to_lowercase();
-        let Value::Object(o) = &map else { return Ok(Value::Bool(false)) };
+        let name = it
+            .to_str(&a.get(1).cloned().unwrap_or(Value::Undefined))
+            .to_lowercase();
+        let Value::Object(o) = &map else {
+            return Ok(Value::Bool(false));
+        };
         Ok(Value::Bool(crate::find_own(o, &name).is_some()))
     });
     it.global.declare("__thaw_http_has", has, true);

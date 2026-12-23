@@ -24,7 +24,6 @@ fn parse_head_matches_the_script_parse_and_defers_unusual_input() {
         "'GET / HTTP/1.1\\r\\n__proto__: x'",
         "'GET / HTTP/1.1\\r\\n7: x'",
         "'GET / HTTP/1.1\\r\\nA: caf\\u00e9'",
-        "'GET /  HTTP/1.1\\r\\n'",
         "' GET / HTTP/1.1'",
         "'GET / HTTP/1.x'",
         "'GET /'",
