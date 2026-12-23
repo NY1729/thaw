@@ -3818,12 +3818,11 @@ impl<'a> FnLowerer<'a> {
                         )
                     }
                     HirType::JsValue | HirType::Dynamic => {
-                        let key = self.lower_expr(&computed.expr)?;
+                        let key = self.lower_computed_key_as_any(&computed.expr)?;
                         let key = match self.infer_expr_type(&key)? {
                             HirType::Str | HirType::Symbol | HirType::Dynamic => key,
-                            // A live `any` key (a Proxy trap's property parameter) is its string form.
                             // A Json (`any`) key is a property key by ToPropertyKey: its string form, as for a Json receiver.
-                            HirType::F64 | HirType::JsValue | HirType::Json => self.coerce_primitive_to_string(key)?,
+                            HirType::F64 | HirType::Json => self.coerce_primitive_to_string(key)?,
                             other => {
                                 return Err(format!(
                                     "dynamic value index expression must be string, number, or symbol, got {other:?}"
