@@ -529,7 +529,7 @@ fn return_from_finally_overrides_an_earlier_return() {
 #[test]
 fn js_errors_use_thaw_try_catch_and_finally() {
     let source = r#"
-        function main(): void {
+        async function main(): Promise<void> {
             loadScript(
                 "function boom() { throw new Error('kaboom'); } function later() { return Promise.reject(new Error('nope')); } function badThen() { return Object.create(null, { then: { get() { throw new Error('bad then'); } } }); }"
             );
@@ -548,6 +548,8 @@ fn js_errors_use_thaw_try_catch_and_finally() {
             }
             try {
                 const ignored = callDynamic("badThen", JSON.parse("[]"));
+                console.log("not read at the call");
+                const awaited = await callDynamic("badThen", JSON.parse("[]"));
             } catch (error) {
                 console.log(error);
             }
@@ -555,9 +557,10 @@ fn js_errors_use_thaw_try_catch_and_finally() {
     "#;
     // A caught error prints its bare message (Node prints a stack trace here, which a native
     // binary has no equivalent of). `later()` returns its rejected promise, so as in Node the
-    // `try` around the call does not catch it and it ends the program as unhandled.
+    // `try` around the call does not catch it and it ends the program as unhandled. A `then`
+    // getter runs at the `await`, not at the call.
     let (stdout, stderr, code) = compile_and_run_failing(source, "js_result_abi");
-    assert_eq!(stdout, "Error: kaboom\ncleanup\nError: bad then\n");
+    assert_eq!(stdout, "Error: kaboom\ncleanup\nnot read at the call\nError: bad then\n");
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("nope"), "{stderr}");
 }
