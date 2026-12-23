@@ -304,7 +304,8 @@ fn promise_all_requires_homogeneous_promises() {
     )
     .unwrap();
     let error = lower_module(&module).unwrap_err();
-    assert!(error.contains("Promise.all element 1 resolves to void"));
+    // The `void` element fulfils with `undefined` (an `any` slot), which does not fit `number[]`.
+    assert!(error.contains("expected Array(F64)"), "{error}");
 }
 
 #[test]

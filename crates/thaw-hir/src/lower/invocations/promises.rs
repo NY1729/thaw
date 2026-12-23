@@ -55,6 +55,20 @@ impl<'a> FnLowerer<'a> {
         {
             return self.lower_call(&Self::promise_resolve_call(expr.span(), expr));
         }
+        // A `void` promise fulfils with `undefined`, which is an ordinary element of the joined result.
+        // (`Promise.reject` never fulfils; the combinators give it no element type of its own.)
+        let resolves_void = match self.infer_expr_type(&value)? {
+            HirType::Promise(inner) => *inner == HirType::Void,
+            returned => is_async_call && returned == HirType::Void,
+        };
+        if resolves_void && !is_untyped_promise_reject(expr) {
+            // `any` holding `undefined`: what top-level type inference gives a `void` result.
+            let undefined = self.coerce_to_declared(&HirType::Json, HirExpr::Lit(HirLit::Undefined))?;
+            let callback = HirExpr::Lambda(Vec::new(), Vec::new(), HirType::Json, Box::new(undefined));
+            return Ok(HirExpr::PromiseThen(
+                Box::new(value), Box::new(callback), HirType::Void, HirType::Json, false, false,
+            ));
+        }
         Ok(value)
     }
 
