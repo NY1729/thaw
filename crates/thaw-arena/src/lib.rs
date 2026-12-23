@@ -11,7 +11,7 @@
 
 use std::alloc::Layout;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bumpalo::Bump;
 mod stats;
@@ -775,12 +775,22 @@ thread_local! {
     static EXTERNAL_RELEASE_HOOKS: RefCell<Vec<ExternalReleaseHook>> = const { RefCell::new(Vec::new()) };
     /// External records their owner is done with (`base -> free`), freed once no traced pointer leads into them.
     static RETIRED_EXTERNAL: RefCell<BTreeMap<usize, fn(usize)>> = const { RefCell::new(BTreeMap::new()) };
+    /// External records whose words are roots while their owner holds them.
+    static ROOTED_EXTERNAL: RefCell<BTreeSet<usize>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// `register_external_allocation` for a record the program writes arena pointers into (`res.statusMessage = text`),
+/// which the arena does not otherwise see: its words are roots until it is retired or unregistered.
+pub fn register_rooted_external_allocation(base: usize, length: usize) {
+    register_external_allocation(base, length);
+    ROOTED_EXTERNAL.with(|rooted| rooted.borrow_mut().insert(base));
 }
 
 /// Hands the lifetime of the registered external record at `base` to the collector: `free(base)` runs after the
 /// first tracing reset that finds no pointer into the record. Its words are traced while it is still referenced.
 /// `free` must unregister the record. Only call this when resets run (`reclaim_armed`).
 pub fn retire_external_allocation(base: usize, free: fn(usize)) {
+    ROOTED_EXTERNAL.with(|rooted| rooted.borrow_mut().remove(&base));
     RETIRED_EXTERNAL.with(|retired| retired.borrow_mut().insert(base, free));
 }
 
@@ -798,8 +808,7 @@ fn retired_spans() -> Vec<(usize, usize)> {
     })
 }
 
-/// Pushes every word of the external record at `base`: the program stores arena pointers into these records
-/// (`res.statusMessage = text`), which the arena does not otherwise see.
+/// Pushes every word of the external record at `base`.
 fn push_record_words(base: usize, length: usize, pending: &mut Vec<usize>) {
     for offset in (0..length.saturating_sub(std::mem::size_of::<usize>() - 1))
         .step_by(std::mem::size_of::<usize>())
@@ -808,14 +817,13 @@ fn push_record_words(base: usize, length: usize, pending: &mut Vec<usize>) {
     }
 }
 
-/// The records their owner still holds are roots; retired ones are traced only once reached.
-fn push_owned_record_words(pending: &mut Vec<usize>) {
-    RETIRED_EXTERNAL.with(|retired| {
-        let retired = retired.borrow();
+fn push_rooted_record_words(pending: &mut Vec<usize>) {
+    ROOTED_EXTERNAL.with(|rooted| {
         EXTERNAL_ALLOCATIONS.with(|spans| {
-            for (&base, &length) in spans.borrow().iter() {
-                if !retired.contains_key(&base) {
-                    push_record_words(base, length, pending);
+            let spans = spans.borrow();
+            for base in rooted.borrow().iter() {
+                if let Some(&length) = spans.get(base) {
+                    push_record_words(*base, length, pending);
                 }
             }
         })
@@ -860,6 +868,7 @@ pub fn unregister_external_allocation(base: usize) {
         return;
     };
     let _ = RETIRED_EXTERNAL.try_with(|retired| retired.borrow_mut().remove(&base));
+    let _ = ROOTED_EXTERNAL.try_with(|rooted| rooted.borrow_mut().remove(&base));
     let hooks = EXTERNAL_RELEASE_HOOKS
         .try_with(|hooks| hooks.borrow().clone())
         .unwrap_or_default();
@@ -1851,7 +1860,7 @@ fn reset_inner() {
         // example, a Json binding Box plus its root token). Visit the slot
         // address as an owner node as well as visiting its current contents.
         pending.extend(roots.iter().copied());
-        push_owned_record_words(&mut pending);
+        push_rooted_record_words(&mut pending);
         // A conditional pin (`weaken_pin`) is a root only for the part of its count that is not conditional; the
         // conditional part is added below once its owner proved live.
         let weak_pins = WEAK_PINS.with(|weak| weak.borrow().clone());
@@ -2597,9 +2606,12 @@ mod tests {
             let value = thaw_arena_alloc(32, 8) as usize;
             let record = Box::new([value]);
             let base = record.as_ptr() as usize;
-            register_external_allocation(base, 8);
+            register_rooted_external_allocation(base, 8);
             thaw_arena_reset();
-            assert!(contains_allocation(value), "an owned record is a root");
+            assert!(
+                contains_allocation(value),
+                "a rooted record keeps what it holds"
+            );
 
             let slot = Box::new(base);
             unsafe { thaw_arena_register_root(&*slot) };

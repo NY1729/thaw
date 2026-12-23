@@ -1291,7 +1291,7 @@ impl RequestContext {
         // The box has a stable address now -- wire every self pointer.
         let context_ptr: *mut RequestContext = &mut *context;
         // The request/response records inside are live-object owners although the arena did not allocate them.
-        thaw_arena::register_external_allocation(
+        thaw_arena::register_rooted_external_allocation(
             context_ptr as usize,
             std::mem::size_of::<RequestContext>(),
         );
