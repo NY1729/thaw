@@ -165,6 +165,23 @@ fn net_unix_domain_sockets_connect_listen_and_fail_like_node() {
 }
 
 #[test]
+fn http_client_timeouts_agent_validation_and_free_events_match_node() {
+    let dir = temp_registry("builtin_http_timeout_agent");
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/http_timeout_agent.js")).unwrap();
+    fs::write(dir.join("index.js"), source).unwrap();
+    let empty_node_modules = temp_registry("builtin_http_timeout_agent_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(
+        result,
+        r#"[["ERR_INVALID_ARG_TYPE:TypeError:The \"maxTotalSockets\" argument must be of type number. Received type string ('test')","no throw","ERR_OUT_OF_RANGE:RangeError:The value of \"maxTotalSockets\" is out of range. It must be >= 1. Received NaN","object","ERR_INVALID_ARG_TYPE:TypeError:The \"options.agent\" property must be one of Agent-like Object, undefined, or false. Received type boolean (true)","ERR_INVALID_ARG_TYPE:TypeError:The \"options.agent\" property must be one of Agent-like Object, undefined, or false. Received type string ('agent')"],["now:42","later:23"],[2000,1000],["TimeoutOverflowWarning"],[true,true]]"#
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
+#[test]
 fn http_messages_follow_stream_destroy_close_and_agent_lifecycle_like_node() {
     let dir = temp_registry("builtin_http_message_lifecycle");
     let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/http_message_lifecycle.js")).unwrap();
