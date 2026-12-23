@@ -516,7 +516,7 @@ fn generate_registry_shims_pass(
             && name.starts_with("node:")
             && thaw_js_routed.contains(name)
             && !values.iter().any(|value| value.name == "default")
-            && thaw_js_default_import_locals(name, mention_source)
+            && thaw_js_import_locals(name, mention_source, "default")
                 .iter()
                 .any(|local| thaw_js_binding_needs_handle(&functions, mention_source, local, true))
         {
