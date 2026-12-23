@@ -1,0 +1,5 @@
+{
+  "name": "new on function values, Object and default-imported builtin classes",
+  "expect": "matched",
+  "source": "import EE from 'events';\nimport events from 'events';\nimport { EventEmitter as Emitter } from 'events';\n\nfunction main(): void {\n  events.captureRejections = true;\n  console.log(events.captureRejections, events.defaultMaxListeners, typeof events);\n  const emitter = new EE();\n  emitter.on('x', (value: number) => console.log('got', value));\n  emitter.emit('x', 1);\n  console.log(emitter instanceof EE, new Emitter() instanceof Emitter);\n  const Alias = EE;\n  console.log(new Alias() instanceof EE, Alias === EE);\n  function MyClass() {}\n  MyClass.prototype.lastModified = 10;\n  const made: any = new MyClass();\n  console.log(made.lastModified, made instanceof MyClass);\n  const empty: any = new Object();\n  empty.a = 1;\n  const boxed: any = new Object(BigInt(42));\n  console.log(empty.a, typeof boxed, String(boxed));\n}\n"
+}
