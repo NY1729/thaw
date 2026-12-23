@@ -1387,7 +1387,8 @@ unsafe fn error_text_with_props(error: *const c_char, with_id: bool) -> *const c
     let mut out = bytes[..bag_start.unwrap_or(bytes.len())].to_vec();
     out.push(ERROR_PROPS_MARKER as u8);
     out.extend_from_slice(serde_json::Value::Object(bag).to_string().as_bytes());
-    thaw_arena::owned_string(out)
+    // Arena-managed: callers copy the text or keep it as a native string; none frees it.
+    thaw_arena::arena_string(&out)
 }
 
 thread_local! {
@@ -2631,6 +2632,8 @@ mod error_extras_tests {
             assert!(set(error, "stack", "\"Error: boom\\n    at x\""));
             let baked = unsafe { thaw_error_with_props(error) };
             assert_ne!(baked, error);
+            // No caller frees the baked copy, so the arena has to own it.
+            assert_ne!(thaw_arena::thaw_arena_contains_allocation(baked.cast()), 0);
             let baked = text(baked);
             let (_, bag) = baked.split_once(ERROR_PROPS_MARKER).unwrap();
             assert_eq!(bag, r#"{"code":"E_X","stack":"Error: boom\n    at x"}"#);
