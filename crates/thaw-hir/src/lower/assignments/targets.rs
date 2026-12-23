@@ -8,6 +8,16 @@ impl<'a> FnLowerer<'a> {
         self.lower_expr(expr)
     }
 
+    /// A computed property key, with a live JavaScript value taken as `any`: converting that view to a
+    /// string keeps a symbol's identity, while `String(handle)` would turn it into "Symbol(..)".
+    pub(in crate::lower) fn lower_computed_key_as_any(&mut self, expr: &Expr) -> Result<HirExpr, String> {
+        let key = self.lower_expr(expr)?;
+        if self.infer_expr_type(&key)? == HirType::JsValue {
+            return self.coerce_to_declared(&HirType::Json, key);
+        }
+        Ok(key)
+    }
+
     /// The store (`INDEX_STORE_FIELD`) of a class instance with an index signature, as a dictionary target.
     fn index_store_target(
         &mut self,
@@ -83,7 +93,7 @@ impl<'a> FnLowerer<'a> {
                 Ok(Target::Dictionary(object, Box::new(key), *element.clone()))
             }
             HirType::Json => {
-                let key = self.lower_expr(&computed.expr)?;
+                let key = self.lower_computed_key_as_any(&computed.expr)?;
                 match self.infer_expr_type(&key)? {
                     // A symbol is stored under its private string token, like a
                     // dictionary key.
@@ -114,10 +124,10 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             HirType::JsValue | HirType::Dynamic => {
-                let key = self.lower_expr(&computed.expr)?;
+                let key = self.lower_computed_key_as_any(&computed.expr)?;
                 let key = match self.infer_expr_type(&key)? {
                     HirType::Str | HirType::Symbol | HirType::Dynamic => key,
-                    HirType::F64 => self.coerce_primitive_to_string(key)?,
+                    HirType::F64 | HirType::Json => self.coerce_primitive_to_string(key)?,
                     other => {
                         return Err(format!(
                             "dynamic assignment key must be string, number, or symbol, got {other:?}"
