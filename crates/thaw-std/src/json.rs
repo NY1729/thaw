@@ -5019,7 +5019,8 @@ pub unsafe extern "C" fn thaw_cstring_adopt(value: *mut c_char) -> *const c_char
     if value.is_null() {
         return value;
     }
-    let copy = thaw_arena::arena_string(unsafe { thaw_arena::NativeStr::from_ptr(value) }.to_bytes());
+    let copy =
+        thaw_arena::arena_string(unsafe { thaw_arena::NativeStr::from_ptr(value) }.to_bytes());
     if copy.is_null() {
         return value;
     }
