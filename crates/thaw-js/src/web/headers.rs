@@ -120,6 +120,12 @@ pub(crate) fn install(it: &mut Interp) {
         Ok(Value::Undefined)
     });
     it.global.declare("__thaw_hdr_freeze", freeze, true);
+    let frozen = it.native(|_, _, a| {
+        Ok(Value::Bool(
+            data(&arg(a, 0)).is_some_and(|o| with(&o, |d| d.immutable.get())),
+        ))
+    });
+    it.global.declare("__thaw_hdr_frozen", frozen, true);
     let entries = it.native(|it, _, a| {
         let o = receiver(it, &arg(a, 0))?;
         let pairs = normalized(&o)

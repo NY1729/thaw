@@ -1,6 +1,6 @@
 const encodeUtf8 = s => new TextEncoder().encode(s);
 const withPrototype = fn => Object.defineProperty(fn, 'prototype', { value: Object.defineProperty({}, 'constructor', { value: fn, writable: true, configurable: true }), writable: true });
-  const thawImmutableResponseHeaders = { add(value) { __thaw_hdr_freeze(value); } };
+  const thawImmutableResponseHeaders = { add(value) { __thaw_hdr_freeze(value); }, has(value) { return __thaw_hdr_frozen(value); } };
   if (typeof globalThis.Headers !== 'function') {
     const headerIteratorStates = new WeakMap();
     const headerApply = Reflect.apply;
