@@ -11022,6 +11022,7 @@ mod live_result_lease_tests {
             Kind::WeakToken(_) => "WeakToken",
             Kind::WeakTarget(_) => "WeakTarget",
             Kind::ArgMap(_) => "ArgMap",
+            Kind::Headers(_) => "Headers",
         }
     }
 

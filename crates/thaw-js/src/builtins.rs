@@ -371,6 +371,7 @@ pub(crate) fn install_util_brand(it: &mut Interp) {
             | Kind::RawJson(_)
             | Kind::WeakToken(_)
             | Kind::WeakTarget(_)
+            | Kind::Headers(_)
             | Kind::Proxy(_)
             | Kind::ArgMap(_)
             | Kind::Symbol { .. } => None,

@@ -7,6 +7,7 @@ use crate::Interp;
 const SOURCE: &str = include_str!("fetch.js");
 
 pub(crate) fn install(interp: &mut Interp) {
+    crate::web_headers::install(interp);
     if let Err(why) = interp.run_builtin(&format!("(function () {{\n{SOURCE}\n}})();")) {
         let why = match why {
             crate::Ctl::Throw(v) => interp.to_str(&v).to_string(),

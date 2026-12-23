@@ -1,38 +1,15 @@
 const encodeUtf8 = s => new TextEncoder().encode(s);
 const withPrototype = fn => Object.defineProperty(fn, 'prototype', { value: Object.defineProperty({}, 'constructor', { value: fn, writable: true, configurable: true }), writable: true });
-  const thawImmutableResponseHeaders = new WeakSet();
+  const thawImmutableResponseHeaders = { add(value) { __thaw_hdr_freeze(value); }, has(value) { return __thaw_hdr_frozen(value); } };
   if (typeof globalThis.Headers !== 'function') {
-    const headerLists = new WeakMap();
     const headerIteratorStates = new WeakMap();
     const headerApply = Reflect.apply;
-    const headerName = value => {
-      const name = String(value).toLowerCase();
-      if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name)) throw new TypeError(`invalid header name: ${value}`);
-      return name;
-    };
-    const headerValue = value => {
-      const text = String(value);
-      if (/[\0\r\n]/.test(text) || /[^\u0000-\u00ff]/.test(text)) throw new TypeError(`invalid header value: ${text}`);
-      return text.replace(/^[\t ]+|[\t ]+$/g, '');
-    };
-    const headersList = value => { const list = headerLists.get(value); if (!list) throw new TypeError('invalid Headers receiver'); return list; };
-    const writableHeaders = value => { if (thawImmutableResponseHeaders.has(value)) throw new TypeError('Headers are immutable'); };
-    const normalizedHeaderEntries = value => {
-      const grouped = new Map();
-      for (const [name, item] of headersList(value)) { const values = grouped.get(name) || []; values.push(item); grouped.set(name, values); }
-      const entries = [];
-      for (const name of Array.from(grouped.keys()).sort()) {
-        const values = grouped.get(name);
-        if (name === 'set-cookie') for (const item of values) entries.push([name, item]);
-        else entries.push([name, values.join(', ')]);
-      }
-      return entries;
-    };
+    const headersList = value => { if (!__thaw_hdr_is(value)) throw new TypeError('invalid Headers receiver'); };
     const headerIteratorPrototype = {
       next() {
         const state = headerIteratorStates.get(this);
         if (!state) throw new TypeError('invalid Headers iterator receiver');
-        const pairs = normalizedHeaderEntries(state.target);
+        const pairs = __thaw_hdr_entries(state.target);
         if (state.index >= pairs.length) return { value: undefined, done: true };
         const [name, value] = pairs[state.index++];
         return { value: state.kind === 'key' ? name : state.kind === 'value' ? value : [name, value], done: false };
@@ -48,9 +25,9 @@ const withPrototype = fn => Object.defineProperty(fn, 'prototype', { value: Obje
     };
     class Headers {
       constructor(init = undefined) {
-        headerLists.set(this, []);
+        __thaw_hdr_new(this);
         if (init === undefined) return;
-        if (headerLists.has(init)) { for (const [name, value] of headersList(init)) this.append(name, value); return; }
+        if (__thaw_hdr_is(init)) { __thaw_hdr_copy(this, init); return; }
         if (init !== null && typeof init[Symbol.iterator] === 'function') {
           for (const entry of init) { const pair = Array.from(entry); if (pair.length !== 2) throw new TypeError('header pair must contain exactly two items'); this.append(pair[0], pair[1]); }
           return;
@@ -58,26 +35,28 @@ const withPrototype = fn => Object.defineProperty(fn, 'prototype', { value: Obje
         if (init === null || (typeof init !== 'object' && typeof init !== 'function')) throw new TypeError('Headers init must be an object');
         for (const name of Object.keys(init)) this.append(name, init[name]);
       }
-      append(name, value) { const list = headersList(this), normalized = headerName(name), text = headerValue(value); writableHeaders(this); list.push([normalized, text]); }
-      delete(name) { const normalized = headerName(name), list = headersList(this); writableHeaders(this); headerLists.set(this, list.filter(entry => entry[0] !== normalized)); }
-      get(name) { const normalized = headerName(name), values = headersList(this).filter(entry => entry[0] === normalized).map(entry => entry[1]); return values.length ? values.join(', ') : null; }
-      has(name) { const normalized = headerName(name); return headersList(this).some(entry => entry[0] === normalized); }
-      set(name, value) { const normalized = headerName(name), text = headerValue(value), list = headersList(this).filter(entry => entry[0] !== normalized); writableHeaders(this); list.push([normalized, text]); headerLists.set(this, list); }
-      getSetCookie() { return headersList(this).filter(entry => entry[0] === 'set-cookie').map(entry => entry[1]); }
+      append() {}
+      delete() {}
+      get() {}
+      has() {}
+      set() {}
+      getSetCookie() {}
       keys() { return headerIterator(this, 'key'); }
       values() { return headerIterator(this, 'value'); }
       entries() { return headerIterator(this, 'entry'); }
       forEach(callback, thisArg = undefined) {
         headersList(this);
         if (typeof callback !== 'function') throw new TypeError('callback must be a function');
-        let index = 0, pairs = normalizedHeaderEntries(this);
+        let index = 0, pairs = __thaw_hdr_entries(this);
         while (index < pairs.length) {
           const [name, value] = pairs[index++];
           headerApply(callback, thisArg, [value, name, this]);
-          pairs = normalizedHeaderEntries(this);
+          pairs = __thaw_hdr_entries(this);
         }
       }
     }
+    // the six data methods are natives over the native list (`web/headers.rs`); the class keeps their slots and order
+    for (const name of ['append', 'delete', 'get', 'has', 'set', 'getSetCookie']) Object.defineProperty(Headers.prototype, name, { value: __thaw_hdr_methods[name], writable: true, enumerable: true, configurable: true });
     Object.defineProperty(Headers.prototype, Symbol.toStringTag, { value: 'Headers', configurable: true });
     // Node: Headers.prototype[Symbol.iterator] is the entries function itself
     Object.defineProperty(Headers.prototype, Symbol.iterator, { value: Headers.prototype.entries, writable: true, configurable: true });
