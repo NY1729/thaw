@@ -143,6 +143,8 @@ mod web_dom_exception;
 mod web_event_target;
 #[path = "web/fetch.rs"]
 mod web_fetch;
+#[path = "web/headers.rs"]
+mod web_headers;
 #[path = "web/messaging.rs"]
 mod web_messaging;
 #[path = "web/napi_proxy.rs"]
@@ -909,6 +911,8 @@ enum Kind {
     Wrapper(Value),
     /// `JSON.rawJSON(text)`: serializes as `text` verbatim.
     RawJson(Rc<str>),
+    /// The entries of one `Headers` (`web/headers.rs`).
+    Headers(Box<web_headers::HeadersData>),
     /// Identity of one WeakMap/WeakSet (`weak.rs`).
     WeakToken(Rc<weak::WkTok>),
     /// A WeakRef's target (`weak.rs`).
@@ -3409,6 +3413,7 @@ impl Interp {
                     | Kind::RawJson(_)
                     | Kind::WeakToken(_)
                     | Kind::WeakTarget(_)
+                    | Kind::Headers(_)
                     | Kind::ArgMap(_)
                     | Kind::Symbol { .. } => K::Plain,
                     Kind::Promise(_) => K::Prom,

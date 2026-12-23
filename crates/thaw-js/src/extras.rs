@@ -455,6 +455,7 @@ pub(crate) const EXTRAS: &str = r#"
   // WeakMap / WeakSet / WeakRef: entries live in the key (`weak.rs`), so they die with it.
   // `__store` stays an empty Map/Set only as the brand `util.types` reads.
   var wkNew = __thaw_wk_new, wkGet = __thaw_wk_get, wkHas = __thaw_wk_has, wkSet = __thaw_wk_set, wkDel = __thaw_wk_del;
+  var wkFast = __thaw_wk_fast;
   var wrNew = __thaw_wr_new, wrDeref = __thaw_wr_deref;
   function isObject(v) { return (typeof v === 'object' && v !== null) || typeof v === 'function'; }
   var brandOf = __thaw_brand;
@@ -485,8 +486,8 @@ pub(crate) const EXTRAS: &str = r#"
     def(C, 'name', name);
     def(P, 'constructor', C);
     if (isMap) {
-      def(P, 'set', function set(k, v) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); wkSet(this.__wk, k, v); return this; });
-      def(P, 'get', function get(k) { need(this); return wkGet(this.__wk, k); });
+      def(P, 'set', wkFast('wm_set', function set(k, v) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); wkSet(this.__wk, k, v); return this; }));
+      def(P, 'get', wkFast('wm_get', function get(k) { need(this); return wkGet(this.__wk, k); }));
       var up = {
         getOrInsert(k, v) {
           if (!weakBrand(this, 'WeakMap') || !canBeHeldWeakly(k)) throw new TypeError(weakBrand(this, 'WeakMap') ? bad : 'Method WeakMap.prototype.getOrInsert called on incompatible receiver');
@@ -507,10 +508,10 @@ pub(crate) const EXTRAS: &str = r#"
       def(P, 'getOrInsert', up.getOrInsert);
       def(P, 'getOrInsertComputed', up.getOrInsertComputed);
     } else {
-      def(P, 'add', function add(k) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); wkSet(this.__wk, k, true); return this; });
+      def(P, 'add', wkFast('ws_add', function add(k) { need(this); if (!canBeHeldWeakly(k)) throw new TypeError(bad); wkSet(this.__wk, k, true); return this; }));
     }
-    def(P, 'has', function has(k) { need(this); return wkHas(this.__wk, k); });
-    def(P, 'delete', function (k) { need(this); return wkDel(this.__wk, k); });
+    def(P, 'has', wkFast(isMap ? 'wm_has' : 'ws_has', function has(k) { need(this); return wkHas(this.__wk, k); }));
+    def(P, 'delete', wkFast(isMap ? 'wm_del' : 'ws_del', function (k) { need(this); return wkDel(this.__wk, k); }));
     def(P, Symbol.toStringTag, name);
     return C;
   }

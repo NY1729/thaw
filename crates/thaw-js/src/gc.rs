@@ -121,6 +121,7 @@ pub(crate) fn obj_edges(o: &ObjData, f: &mut dyn FnMut(Edge)) -> bool {
         | Kind::ArrayBuffer(_)
         | Kind::RawJson(_)
         | Kind::WeakToken(_)
+        | Kind::Headers(_)
         | Kind::WeakTarget(_) => {}
         Kind::Array(items) => {
             for v in items {
