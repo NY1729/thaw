@@ -7371,7 +7371,7 @@ pub(crate) fn native_error_target(it: &Interp, o: &Obj, key: &str) -> Option<u64
         return None;
     };
     let id = n as u64;
-    (n >= 1.0 && it.native_errors.contains_key(&id) && !thaw_arena::was_reclaimed(id as usize))
+    (n >= 1.0 && it.native_errors.contains_key(&id) && !thaw_arena::is_dead(id as usize))
         .then_some(id)
 }
 
