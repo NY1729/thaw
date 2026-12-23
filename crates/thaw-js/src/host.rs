@@ -7558,9 +7558,10 @@ fn thrown_native_error_text(
         if sym.is_null() {
             return None;
         }
-        let text = std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_void) -> *const c_char>(
-            sym,
-        )(packet.object as *const c_void);
+        let text = std::mem::transmute::<
+            *mut c_void,
+            unsafe extern "C" fn(*const c_void) -> *const c_char,
+        >(sym)(packet.object as *const c_void);
         (!text.is_null()).then(|| owned_text_lossy(text))
     }
     #[cfg(not(unix))]
