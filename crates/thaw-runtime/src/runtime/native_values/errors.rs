@@ -2625,6 +2625,7 @@ mod error_extras_tests {
     #[test]
     fn with_props_bakes_props_and_overrides_into_the_property_bag() {
         isolated(|| {
+            thaw_arena::thaw_arena_enable_tracing();
             let error = frame("Error", "boom");
             // Nothing to add: the text itself comes back.
             assert_eq!(unsafe { thaw_error_with_props(error) }, error);
