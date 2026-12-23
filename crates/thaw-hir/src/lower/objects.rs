@@ -1577,6 +1577,10 @@ impl<'a> FnLowerer<'a> {
             self.alias_native_arrays = nested;
             return converted;
         }
+        // A promise field of an `any` literal is a real JavaScript promise.
+        if any_literal && matches!(self.infer_expr_type_inner(&value), Ok(HirType::Promise(_))) {
+            return self.coerce_to_declared(&HirType::Json, value);
+        }
         Ok(value)
     }
 
