@@ -1151,8 +1151,10 @@ impl<'a> FnLowerer<'a> {
                         || (matches!(pattern, Pat::Array(_))
                             && elements.iter().all(|element| matches!(element, HirType::Tuple(_) | HirType::Array(_))))
             );
-            let destructurable_dictionary =
-                matches!((&pattern, &ty), (Pat::Object(_), HirType::Dictionary(_) | HirType::Json));
+            let destructurable_dictionary = matches!(
+                (&pattern, &ty),
+                (Pat::Object(_), HirType::Dictionary(_) | HirType::Json | HirType::JsValue)
+            );
             if !matches!(ty, HirType::Object(_) | HirType::Tuple(_) | HirType::Array(_))
                 && !destructurable_union
                 && !destructurable_dictionary
@@ -2365,6 +2367,16 @@ impl<'a> FnLowerer<'a> {
                         value,
                         element,
                         statements,
+                    );
+                }
+                if ty == &HirType::JsValue {
+                    let view = self.coerce_to_declared(&HirType::Json, value)?;
+                    let name = format!("__thaw_destructure_live_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(name.clone(), HirType::Json);
+                    statements.push(HirStmt::Let(name.clone(), HirType::Json, view));
+                    return self.lower_dictionary_object_assignment_pattern(
+                        pattern, HirExpr::Var(name), &HirType::Json, statements,
                     );
                 }
                 if ty == &HirType::Json {

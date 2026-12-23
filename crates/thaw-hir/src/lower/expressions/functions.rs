@@ -1154,22 +1154,8 @@ impl<'a> FnLowerer<'a> {
         if arrow.is_generator {
             let mut contextual = arrow.clone();
             for (parameter, ty) in contextual.params.iter_mut().zip(parameter_types) {
-                let annotation = match parameter {
-                    Pat::Ident(binding) => &mut binding.type_ann,
-                    Pat::Rest(rest) => &mut rest.type_ann,
-                    Pat::Object(object) => &mut object.type_ann,
-                    Pat::Array(array) => &mut array.type_ann,
-                    Pat::Assign(assignment) => match assignment.left.as_mut() {
-                        Pat::Ident(binding) => &mut binding.type_ann,
-                        _ => {
-                            return Err(
-                                "contextual generator defaults require an identifier binding"
-                                    .into(),
-                            )
-                        }
-                    },
-                    _ => return Err("unsupported contextual generator parameter pattern".into()),
-                };
+                let annotation = parameter_annotation_mut(parameter)
+                    .ok_or("unsupported contextual generator parameter pattern")?;
                 if annotation.as_ref().is_none_or(|annotation| {
                     lower_ts_type(&annotation.type_ann, self.interfaces, self.generic_interfaces)
                         .is_ok_and(|annotated| object_width_subset(&annotated, ty))
@@ -1207,14 +1193,8 @@ impl<'a> FnLowerer<'a> {
             }
             let mut contextual = arrow.clone();
             for (parameter, ty) in contextual.params.iter_mut().zip(parameter_types) {
-                let annotation = match parameter {
-                    Pat::Ident(binding) => &mut binding.type_ann,
-                    Pat::Rest(rest) => &mut rest.type_ann,
-                    _ => return Err(
-                        "contextual async arrows currently require identifier or rest parameters"
-                            .into(),
-                    ),
-                };
+                let annotation = parameter_annotation_mut(parameter)
+                    .ok_or("unsupported contextual async arrow parameter pattern")?;
                 if annotation.as_ref().is_none_or(|annotation| {
                     matches!(
                         annotation.type_ann.as_ref(),
@@ -2098,6 +2078,19 @@ fn parameter_has_explicit_type_annotation(pattern: &Pat) -> bool {
         Pat::Array(array) => array.type_ann.is_some(),
         Pat::Assign(assignment) => parameter_has_explicit_type_annotation(&assignment.left),
         _ => false,
+    }
+}
+
+/// Where a parameter pattern carries its type annotation: the binding itself, or the left side of
+/// its default.
+fn parameter_annotation_mut(pattern: &mut Pat) -> Option<&mut Option<Box<swc_ecma_ast::TsTypeAnn>>> {
+    match pattern {
+        Pat::Ident(binding) => Some(&mut binding.type_ann),
+        Pat::Rest(rest) => Some(&mut rest.type_ann),
+        Pat::Object(object) => Some(&mut object.type_ann),
+        Pat::Array(array) => Some(&mut array.type_ann),
+        Pat::Assign(assignment) => parameter_annotation_mut(&mut assignment.left),
+        _ => None,
     }
 }
 
