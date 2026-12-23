@@ -7144,7 +7144,7 @@ pub(crate) fn tagged_error(it: &mut Interp, tagged: &str) -> Ctl {
 
 /// The thrown value of a callback's error result. With a native packet it is a carrier: the Error takes the
 /// packet's native identity as its id hint, names the packet in a hidden `\0pkt`, and the interpreter retains
-/// the packet until `thaw_tjs_release_all_handles`, so the native side still resolves it by token.
+/// the packet while the Error lives, so the native side still resolves it by token.
 fn packet_error(
     it: &mut Interp,
     packet: Option<Rc<thaw_arena::exception::ExceptionPacket>>,
@@ -7157,8 +7157,7 @@ fn packet_error(
     match error_object(it, tagged, hint) {
         Ok(err) => {
             if let (Some(packet), Value::Object(o)) = (packet, &err) {
-                crate::put_hidden(o, PACKET_KEY, Value::Number(packet.id as f64));
-                it.native_packets.insert(packet.id, packet);
+                retain_packet(it, o, packet);
             }
             Ctl::Throw(err)
         }
@@ -7175,9 +7174,41 @@ pub(crate) fn retain_restored_packet(
     original: &Value,
 ) {
     if let (Some(packet), Value::Object(o)) = (packet, original) {
-        crate::put_hidden(o, PACKET_KEY, Value::Number(packet.id as f64));
-        it.native_packets.insert(packet.id, packet);
+        retain_packet(it, o, packet);
     }
+}
+
+fn retain_packet(it: &mut Interp, o: &Obj, packet: Rc<thaw_arena::exception::ExceptionPacket>) {
+    purge_native_errors(it);
+    crate::put_hidden(o, PACKET_KEY, Value::Number(packet.id as f64));
+    it.native_packets
+        .insert(packet.id, (Rc::downgrade(o), packet));
+}
+
+/// Releases what thrown native Errors left behind, each time the two tables double. A packet pins the native
+/// Error, so it goes once nothing but `native_errors` holds its carrier; the arena then reclaims the native
+/// Error unless compiled code still refers to it, and only a reclaimed one leaves `native_errors` (a live one
+/// keeps its thaw-js Error: identity and the properties JavaScript added).
+fn purge_native_errors(it: &mut Interp) {
+    if it.native_errors.len() + it.native_packets.len() < it.native_purge_at {
+        return;
+    }
+    let errors = &it.native_errors;
+    it.native_packets.retain(|_, (carrier, packet)| {
+        let Some(carrier) = carrier.upgrade() else {
+            return false;
+        };
+        let cached = matches!(
+            errors.get(&(packet.native_error_identity as u64)),
+            Some((_, _, Value::Object(o), _)) if Rc::ptr_eq(o, &carrier)
+        );
+        // `carrier` itself is one of the counted references
+        Rc::strong_count(&carrier) > 1 + usize::from(cached)
+    });
+    it.native_errors.retain(|id, (.., allocation)| {
+        *allocation == thaw_arena::allocation_identity(*id as usize)
+    });
+    it.native_purge_at = ((it.native_errors.len() + it.native_packets.len()) * 2).max(64);
 }
 
 /// Reserved bag key of a native Error's identity (`thaw_error_json_text`); kept as a hidden property.
@@ -7227,8 +7258,12 @@ fn error_object(it: &mut Interp, tagged: &str, id_hint: Option<u64>) -> Result<V
     let cached = native_id.and_then(|id| {
         it.native_errors
             .get(&id)
-            .filter(|(n, m, _)| n.as_str() == name && m.as_str() == message)
-            .map(|(_, _, err)| err.clone())
+            .filter(|(n, m, _, allocation)| {
+                n.as_str() == name
+                    && m.as_str() == message
+                    && *allocation == thaw_arena::allocation_identity(id as usize)
+            })
+            .map(|(_, _, err, _)| err.clone())
     });
     let err = match cached {
         Some(err) => err,
@@ -7242,13 +7277,17 @@ fn error_object(it: &mut Interp, tagged: &str, id_hint: Option<u64>) -> Result<V
             let err = it.construct(&ctor, &[Value::str(message)])?;
             if let (Some(id), Value::Object(o)) = (native_id, &err) {
                 crate::put_hidden(o, NATIVE_ID_KEY, Value::Number(id as f64));
-                // entries of reclaimed native Errors go, checked at each doubling
-                if it.native_errors.len() >= 64 && it.native_errors.len().is_power_of_two() {
-                    it.native_errors
-                        .retain(|id, _| !thaw_arena::was_reclaimed(*id as usize));
-                }
-                it.native_errors
-                    .insert(id, (name.to_string(), message.to_string(), err.clone()));
+                purge_native_errors(it);
+                let allocation = thaw_arena::allocation_identity(id as usize);
+                it.native_errors.insert(
+                    id,
+                    (
+                        name.to_string(),
+                        message.to_string(),
+                        err.clone(),
+                        allocation,
+                    ),
+                );
             }
             // the native `\u{2}<cause>` segment (up to the code marker) is `.cause`: a tagged text is an Error
             if let (Value::Object(o), Some(cause)) = (&err, suffix_segment(suffix, '\u{2}')) {
