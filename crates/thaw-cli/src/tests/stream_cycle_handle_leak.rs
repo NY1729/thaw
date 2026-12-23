@@ -161,9 +161,21 @@ fn local_js_base_class_per_evaluation_does_not_leak() {
 // ---- evaluation classes of a capturing local JS-base class: what is dropped is collected, what is held stays usable
 const LOCAL_CLASS_HEAD: &str = "import { Transform } from 'node:stream';\nfunction make(s: string): any {\n  class L extends Transform {\n    _transform(c: any, e: any, cb: any) { this.push(String(c) + s); cb(); }\n  }\n  return L;\n}\nfunction makeInstance(s: string): any {\n  class L extends Transform {\n    _transform(c: any, e: any, cb: any) { this.push(String(c) + s); cb(); }\n  }\n  return new L();\n}\nlet bad = 0;\nconst kept: any[] = [];\n";
 
+/// The number after `name` (`handles=`, `rss_kb=`, ..) in a memory trace line.
+fn trace_field(line: &str, name: &str) -> usize {
+    let start = line.find(name).unwrap() + name.len();
+    line[start..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+}
+
 /// Runs `body` after the head and returns the last memory trace line's (handles, RSS in KB); the program must print
 /// `ok 0 <kept>`.
 fn local_class_run(body: &str, expected_kept: usize) -> (usize, usize) {
+    let line = local_class_trace(body, expected_kept);
+    (trace_field(&line, "handles="), trace_field(&line, "rss_kb="))
+}
+
+/// `local_class_run`, returning the whole trace line.
+fn local_class_trace(body: &str, expected_kept: usize) -> String {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("thaw-cli-local_class_run-{}-{unique}", std::process::id()));
@@ -177,12 +189,8 @@ fn local_class_run(body: &str, expected_kept: usize) -> (usize, usize) {
     assert!(stdout.contains(&format!("ok 0 {expected_kept}")), "stdout {stdout:?}");
     let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
     let line = stderr.lines().rev().find(|line| line.contains("mem-trace")).expect("a memory trace line").to_string();
-    let field = |name: &str| -> usize {
-        let start = line.find(name).unwrap() + name.len();
-        line[start..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
-    };
     let _ = std::fs::remove_dir_all(dir);
-    (field("handles="), field("rss_kb="))
+    line
 }
 
 const LOCAL_CLASS_DROPPED: &str = "for (let i = 0; i < 2000; i++) { const A = make('x' + i); const t = new A(); if (!(t instanceof A)) bad++; }";
@@ -208,16 +216,19 @@ fn local_js_base_class_dropped_with_instances_kept_stays_usable() {
     assert!(rss <= baseline + 10 * 1024, "RSS {rss} KB against {baseline} KB for kept shared-class instances");
 }
 
-// The classes are kept but the instances are dropped: every class still builds instances of its own identity.
+// The classes are kept but the instances are dropped: every class still builds instances of its own identity, and
+// building twice as many instances per class leaves no more live JavaScript objects.
 #[test]
 fn local_js_base_class_kept_with_instances_dropped_stays_usable() {
-    let (_, rss) = local_class_run(
-        "for (let i = 0; i < 2000; i++) { const A = make('x' + i); kept.push(A); const t = new A(); if (!(t instanceof A)) bad++; }\nconst first = new kept[0](), last = new kept[1999](); if (!(last instanceof kept[1999]) || last instanceof kept[0] || !(first instanceof kept[0])) bad++;",
-        2000,
-    );
-    let (_, baseline) = local_class_run(LOCAL_CLASS_DROPPED, 0);
-    // 2000 kept classes cost about 11 MB (5.5 KB each)
-    assert!(rss <= baseline + 14 * 1024, "RSS {rss} KB against {baseline} KB for dropped classes");
+    let live_objects = |per_class: usize| {
+        let body = format!(
+            "for (let i = 0; i < 2000; i++) {{ const A = make('x' + i); kept.push(A); for (let j = 0; j < {per_class}; j++) {{ const t = new A(); if (!(t instanceof A)) bad++; }} }}\nconst first = new kept[0](), last = new kept[1999](); if (!(last instanceof kept[1999]) || last instanceof kept[0] || !(first instanceof kept[0])) bad++;"
+        );
+        trace_field(&local_class_trace(&body, 2000), "obj live=")
+    };
+    let (five, ten) = (live_objects(5), live_objects(10));
+    // 10000 more instances; a retained one is at least 7 objects
+    assert!(ten < five + 10_000, "{ten} live objects with 10 instances per class against {five} with 5");
 }
 
 #[test]
