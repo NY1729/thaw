@@ -503,6 +503,8 @@ fn net_pending_bytes(handle: u32) -> u32 {
         writers
             .borrow()
             .get(&handle)
+            // a failed writer thread has exited: nothing more will drain
+            .filter(|writer| writer.failure.lock().is_ok_and(|slot| slot.is_none()))
             .map(|writer| {
                 writer
                     .pending

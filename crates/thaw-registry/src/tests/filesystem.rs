@@ -935,6 +935,29 @@ fn fs_creation_apis_honor_requested_modes() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+/// A `null` or missing mode is not a default for `chmod`/`fchmod`: Node throws and leaves the file alone.
+#[cfg(unix)]
+#[test]
+fn fs_chmod_without_a_mode_throws_like_node() {
+    let dir = temp_registry("builtin_fs_chmod_no_mode");
+    fs::write(
+        dir.join("index.js"),
+        "var fs = require('node:fs'); module.exports = function (path) { fs.writeFileSync(path, 'x', { mode: 0o600 }); var fd = fs.openSync(path, 'r'), out = []; [null, undefined].forEach(function (mode) { [function () { fs.chmodSync(path, mode); }, function () { fs.fchmodSync(fd, mode); }].forEach(function (call) { try { call(); out.push('no error'); } catch (error) { out.push(error.code); } }); }); fs.closeSync(fd); out.push(fs.statSync(path).mode & 0o777); return out; };",
+    )
+    .unwrap();
+    let empty_node_modules = temp_registry("builtin_fs_chmod_no_mode_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let target = dir.join("target").to_string_lossy().into_owned();
+    let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Str(target)]);
+    assert_eq!(
+        result,
+        r#"["ERR_INVALID_ARG_TYPE","ERR_INVALID_ARG_TYPE","ERR_INVALID_ARG_TYPE","ERR_INVALID_ARG_TYPE",384]"#
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
 #[cfg(unix)]
 #[test]
 fn fs_truncate_and_file_handle_sync_methods_work() {

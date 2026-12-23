@@ -112,6 +112,19 @@ fn net_server_lifecycle_listen_errors_and_socket_addresses_match_node() {
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
 
+/// `'finish'` waits until the written bytes have reached the kernel, so `bufferSize` is 0 there, as in Node.
+#[test]
+fn net_socket_finish_waits_for_buffered_bytes() {
+    let dir = temp_registry("builtin_net_finish_drain");
+    fs::write(dir.join("index.js"), "var net = require('node:net'); module.exports = async function () { var server = net.createServer(function (c) { c.resume(); c.on('end', function () { server.close(); }); }); await new Promise(function (r) { server.listen(0, '127.0.0.1', r); }); var out = []; var client = net.connect(server.address().port, '127.0.0.1'); var finished = new Promise(function (r) { client.on('finish', function () { out.push(client.bufferSize); r(); }); }); client.write('x'.repeat(8000)); client.write('y'.repeat(8000)); client.end(); await finished; return out; };").unwrap();
+    let empty_node_modules = temp_registry("builtin_net_finish_drain_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    assert_eq!(run_js(&bundle), "[0]");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
 #[test]
 fn net_handle_is_a_tcp_handle_object_like_node() {
     let dir = temp_registry("builtin_net_handle_object");
