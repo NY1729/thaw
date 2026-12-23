@@ -224,6 +224,9 @@ struct FnLowerer<'a> {
     /// redirected (unaffected, not a regression -- that combination
     /// never worked before this either).
     proxy_target_live_handles: HashMap<Symbol, (Symbol, HirType)>,
+    /// Locals bound by a nested `function` declaration: unlike an arrow of the same type, each has a
+    /// `.prototype`.
+    declared_function_locals: HashSet<Symbol>,
 }
 
 #[derive(Clone)]

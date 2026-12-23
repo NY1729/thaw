@@ -155,6 +155,12 @@ impl FnLowerer<'_> {
     /// `F.prototype` of a `function` (a declaration, or an expression using `this`): the wrapper has none, so
     /// the first read defines Node's `{ constructor: F }`. Arrows and async functions keep `undefined`.
     // ponytail: only reads written `F.prototype`; a constructor handed to JS before any such read has none.
+    fn note_declared_function(&mut self, function: &swc_ecma_ast::Function, local: &str) {
+        if !function.is_async && !function.is_generator {
+            self.declared_function_locals.insert(local.to_string());
+        }
+    }
+
     fn lower_function_prototype_read(
         &mut self,
         object: &Expr,
@@ -165,7 +171,10 @@ impl FnLowerer<'_> {
         let declared = !self.scope.contains_key(&self.resolve_binding(name))
             && self.signatures.get(name).is_some_and(|signature| !signature.is_extern && !signature.is_async)
             && !self.signatures.contains_key(&class_constructor_symbol(name));
-        if !declared && !matches!(object_type, HirType::FunctionWithThis(..)) {
+        if !declared
+            && !matches!(object_type, HirType::FunctionWithThis(..))
+            && !self.declared_function_locals.contains(&self.resolve_binding(name))
+        {
             return Ok(None);
         }
         let read = capture_snippet_expr(&format!(

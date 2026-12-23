@@ -6636,7 +6636,8 @@ impl<'a> FnLowerer<'a> {
                         return Ok(HirExpr::ArrayLit(vec![target]));
                     }
                     let class_binding = self.resolve_binding(class.sym.as_ref());
-                    if DYNAMIC_NEW_CTORS.contains(&class.sym.as_ref())
+                    // `new Object(value)` boxes a primitive / returns an object as-is: the realm's job.
+                    if (DYNAMIC_NEW_CTORS.contains(&class.sym.as_ref()) || class.sym == *"Object")
                         && !self.scope.contains_key(&class_binding)
                         && !self.signatures.contains_key(&class_binding)
                     {
@@ -6745,8 +6746,12 @@ impl<'a> FnLowerer<'a> {
                                         | HirType::Dynamic
                                         | HirType::Json
                                         | HirType::CallableFunction(..)
+                                        | HirType::FunctionWithThis(..)
                                 )
                             })
+                            // A plain `Function` type does not tell an arrow (not a constructor in
+                            // Node) from a `function`: only the latter is constructed.
+                            || self.declared_function_locals.contains(&name)
                     }
                     _ => true,
                 };
@@ -6758,7 +6763,7 @@ impl<'a> FnLowerer<'a> {
                     let callee_type = self.infer_expr_type(&callee)?;
                     // `new (fn as any)()`: a plain function value is also a
                     // realm constructor once marshalled to a live handle.
-                    let (callee, callee_type) = if matches!(callee_type, HirType::Function(..) | HirType::CallableFunction(..)) {
+                    let (callee, callee_type) = if is_function_value_type(&callee_type) {
                         (self.coerce_to_declared(&HirType::JsValue, callee)?, HirType::JsValue)
                     } else {
                         (callee, callee_type)

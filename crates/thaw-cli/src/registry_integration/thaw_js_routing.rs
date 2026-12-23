@@ -262,7 +262,8 @@ fn thaw_js_import_locals(pkg_name: &str, user_source: &str, export: &str) -> Vec
 /// `export =` value, so those uses count.
 fn thaw_js_value_export_needs_handle(pkg: &ResolvedPackage, user_source: &str, name: &str) -> bool {
     if pkg.classes.iter().any(|class| class.name == name) {
-        return thaw_js_class_needs_handle(pkg, user_source, name);
+        return thaw_js_class_needs_handle(pkg, user_source, name)
+            || thaw_js_class_alias_needs_handle(pkg, user_source, name);
     }
     // (a builtin's other value exports -- `path.posix`, `path.win32` -- are objects of their own
     // whose members differ from the module's functions, so `posix.join(..)` needs the value)
@@ -380,6 +381,45 @@ fn thaw_js_identifier_uses<'a>(user_source: &'a str, name: &str) -> Vec<(&'a str
         }
     }
     uses
+}
+
+/// The local names other than `name` that the program imports the class `name` under: named-import aliases
+/// and, when it is the package's `export =` / default export, default imports (`import EE from 'node:events'`).
+fn thaw_js_class_aliases(pkg: &ResolvedPackage, user_source: &str, name: &str) -> Vec<String> {
+    let mut aliases = thaw_js_import_locals(&pkg.name, user_source, name);
+    if pkg.commonjs_export_name.as_deref() == Some(name) {
+        aliases.extend(thaw_js_import_locals(&pkg.name, user_source, "default"));
+    }
+    aliases.retain(|alias| alias != name);
+    aliases
+}
+
+/// Whether an alias of the class `name` needs the live class value: it is used as a value (`instanceof`
+/// included, which only knows a class by its own name) or one of its properties is assigned. `new`, member
+/// reads and calls through the alias are served without it.
+fn thaw_js_class_alias_needs_handle(pkg: &ResolvedPackage, user_source: &str, name: &str) -> bool {
+    if !pkg.classes.iter().any(|class| class.name == name) {
+        return false;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let ends_with_keyword = |before: &str, keyword: &str| {
+        before.strip_suffix(keyword).is_some_and(|rest| !rest.ends_with(|c: char| is_word(c)))
+    };
+    let aliases = thaw_js_class_aliases(pkg, user_source, name);
+    aliases.iter().flat_map(|alias| thaw_js_identifier_uses(user_source, alias)).any(|(before, after)| {
+        let before = before.trim_end();
+        if let Some(member) = after.strip_prefix('.') {
+            let tail = member.trim_start_matches(is_word).trim_start();
+            return tail.starts_with('=') && !tail.starts_with("==") && !tail.starts_with("=>");
+        }
+        // `{ X as alias }` / `{ alias }` in an import is a binding, not a use
+        let import_specifier = (before.ends_with('{') || before.ends_with(" as"))
+            && before.rfind("import").is_some_and(|i| !before[i..].contains(';'));
+        !(import_specifier
+            || before.ends_with([':', '<', '|', '&', '.'])
+            || ["new", "extends", "implements", "keyof"].iter().any(|keyword| ends_with_keyword(before, keyword))
+            || after.trim_start().starts_with('('))
+    })
 }
 
 /// Whether the program uses the class `name` as a bare value (`thaw_js_value_export_needs_handle`): a read of a

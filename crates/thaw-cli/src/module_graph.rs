@@ -3223,7 +3223,11 @@ pub(crate) fn bundle_with_named_source_transform(
                         )
                     })?;
                     names.insert(local.clone(), target.clone());
-                    if !modules[index].dependencies.contains_key(specifier) {
+                    // An alias of a live class value (`import EE from 'events'`) names no class, so
+                    // `instanceof` reads the value itself.
+                    if !modules[index].dependencies.contains_key(specifier)
+                        && !(target.starts_with("__thaw_value_") && local != requested)
+                    {
                         external_bindings.insert(local.clone());
                     }
                     // A named export that is *also* a namespace merged
