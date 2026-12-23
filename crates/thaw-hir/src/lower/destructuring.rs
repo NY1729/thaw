@@ -518,6 +518,16 @@ impl<'a> FnLowerer<'a> {
                         element,
                         statements, immutable);
                 }
+                // A live object is destructured through its `any` view, which reads its properties.
+                if ty == &HirType::JsValue {
+                    let view = self.coerce_to_declared(&HirType::Json, value)?;
+                    let name = format!("__thaw_destructure_live_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(name.clone(), HirType::Json);
+                    statements.push(HirStmt::Let(name.clone(), HirType::Json, view));
+                    return self.lower_dictionary_object_binding_pattern(
+                        pattern, HirExpr::Var(name), &HirType::Json, statements, immutable);
+                }
                 if ty == &HirType::Json {
                     // A `Json`-typed (`any`) object has no compile-time-
                     // known field set, same as `Dictionary(Json)` --

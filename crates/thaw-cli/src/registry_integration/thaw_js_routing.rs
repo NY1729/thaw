@@ -208,9 +208,9 @@ fn force_worker_builtin_bundles(
     }
 }
 
-/// The local names the program binds to the default export of the package `pkg_name`: `import p from`,
-/// `import { default as p } from`, `import p = require(..)`. Unparseable source binds none.
-fn thaw_js_default_import_locals(pkg_name: &str, user_source: &str) -> Vec<String> {
+/// The local names the program binds to the export `export` of the package `pkg_name`: `import { x as p }`
+/// and, for `default`, `import p from` and `import p = require(..)`. Unparseable source binds none.
+fn thaw_js_import_locals(pkg_name: &str, user_source: &str, export: &str) -> Vec<String> {
     use thaw_parser::ast::{ImportSpecifier, ModuleDecl, ModuleExportName, ModuleItem, TsModuleRef};
     let Ok((module, _)) = thaw_parser::parse_typescript_with_source_map_named(
         user_source,
@@ -229,11 +229,11 @@ fn thaw_js_default_import_locals(pkg_name: &str, user_source: &str) -> Vec<Strin
             {
                 for specifier in &import.specifiers {
                     match specifier {
-                        ImportSpecifier::Default(default) => {
+                        ImportSpecifier::Default(default) if export == "default" => {
                             locals.push(default.local.sym.to_string());
                         }
                         ImportSpecifier::Named(named)
-                            if matches!(&named.imported, Some(ModuleExportName::Ident(name)) if &*name.sym == "default") =>
+                            if matches!(&named.imported, Some(ModuleExportName::Ident(name)) if &*name.sym == export) =>
                         {
                             locals.push(named.local.sym.to_string());
                         }
@@ -243,7 +243,7 @@ fn thaw_js_default_import_locals(pkg_name: &str, user_source: &str) -> Vec<Strin
             }
             ModuleItem::ModuleDecl(ModuleDecl::TsImportEquals(decl)) => {
                 if let TsModuleRef::TsExternalModuleRef(external) = &decl.module_ref {
-                    if external.expr.value.as_str().is_some_and(same_module) {
+                    if export == "default" && external.expr.value.as_str().is_some_and(same_module) {
                         locals.push(decl.id.sym.to_string());
                     }
                 }
@@ -274,9 +274,14 @@ fn thaw_js_value_export_needs_handle(pkg: &ResolvedPackage, user_source: &str, n
     // under the program's own local name (`import pc from 'picocolors'`), so those uses count.
     let default_export = name == "default" || pkg.commonjs_export_name.as_deref() == Some(name);
     (default_export
-        && thaw_js_default_import_locals(&pkg.name, user_source)
+        && thaw_js_import_locals(&pkg.name, user_source, "default")
             .iter()
             .any(|local| thaw_js_binding_needs_handle(&pkg.functions, user_source, local, true)))
+        // `import { promises as fsp }`: the uses are under the alias
+        || (!default_export
+            && thaw_js_import_locals(&pkg.name, user_source, name)
+                .iter()
+                .any(|local| thaw_js_binding_needs_handle(&pkg.functions, user_source, local, false)))
         // A builtin's namespace used as a value is served as its own namespace object (`NAMESPACE_VALUE`).
         || (name == thaw_js::host::NAMESPACE_VALUE && !thaw_js_bare_namespace_locals(pkg, user_source).is_empty())
 }
