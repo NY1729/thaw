@@ -2849,7 +2849,7 @@ impl<'a> FnLowerer<'a> {
                     .filter_map(|index| self.public_overload_argument_type(public, index))
                     .collect::<Vec<_>>()
             });
-            let (mut arguments, bindings) = if let Some(public_params) = &public_params {
+            let (mut arguments, mut bindings) = if let Some(public_params) = &public_params {
                 self.lower_native_spread_values_with_overload_expected(
                     &call.args,
                     "function-value invocation",
@@ -2879,16 +2879,12 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             // JS evaluates and ignores surplus arguments.
-            // ponytail: surplus args are evaluated before the kept ones, so a
-            // side-effecting surplus arg reorders against side-effecting kept args.
-            let dropped_extras = if rest.is_none() && arguments.len() > params.len() {
-                arguments.split_off(params.len())
-            } else {
-                Vec::new()
-            };
+            if rest.is_none() {
+                self.drop_surplus_arguments(&mut arguments, params.len(), &mut bindings)?;
+            }
             if arguments.len() < params.len()
                 && (arguments.len()..params.len())
-                    .any(|index| !is_optional_parameter(&optional, index))
+                    .any(|index| !may_omit_argument(&optional, index, &params[index]))
             {
                 return Err(format!(
                     "function value expects at least {} argument(s), got {}",
@@ -2936,10 +2932,6 @@ impl<'a> FnLowerer<'a> {
             } else {
                 result
             };
-            let result = dropped_extras
-                .into_iter()
-                .rev()
-                .fold(result, |inner, extra| HirExpr::EvalThen(Box::new(extra), Box::new(inner)));
             return self.wrap_call_argument_bindings(result, &bindings);
         }
 
@@ -4080,7 +4072,7 @@ impl<'a> FnLowerer<'a> {
                         }
                         if args.len() < params.len()
                             && (args.len()..params.len())
-                                .any(|index| !is_optional_parameter(&optional, index))
+                                .any(|index| !may_omit_argument(&optional, index, &params[index]))
                         {
                             return Err(format!(
                                 "method `{}.{}` expects at least {} argument(s), got {}",
@@ -6105,7 +6097,7 @@ impl<'a> FnLowerer<'a> {
                                 _ => false,
                             }
                         });
-                    if !is_optional_parameter(optional, index) && !public_optional {
+                    if !may_omit_argument(optional, index, parameter) && !public_optional {
                         return Err(format!(
                             "function `{callee_name}` expects argument {}, but it was omitted",
                             index + 1
@@ -6214,6 +6206,14 @@ impl<'a> FnLowerer<'a> {
                         .iter()
                         .any(|optional| *optional)
             });
+            // Untyped JavaScript: a surplus argument to a user function is evaluated and ignored. A
+            // Node builtin's declaration stays strict, so a parameter it lacks is not silently lost.
+            if crate::lower::implicit_any()
+                && variadic.is_none()
+                && !signature.as_ref().is_some_and(|sig| sig.is_extern)
+            {
+                self.drop_surplus_arguments(&mut lowered_arguments, params.len(), &mut argument_bindings)?;
+            }
             let wrong_count = if let Some(signature) = generic_optional {
                 let required = signature
                     .generic_param_optional

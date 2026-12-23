@@ -8,6 +8,43 @@ struct NativeSpreadOptions {
 }
 
 impl<'a> FnLowerer<'a> {
+    /// JavaScript evaluates and then ignores arguments beyond the `keep` a callee declares. A surplus
+    /// argument that can have an effect forces every argument into `bindings`, in source order, so
+    /// effects still happen left to right and before the call.
+    pub(in crate::lower) fn drop_surplus_arguments(
+        &mut self,
+        arguments: &mut Vec<HirExpr>,
+        keep: usize,
+        bindings: &mut Vec<(Symbol, HirType, HirExpr)>,
+    ) -> Result<(), String> {
+        if arguments.len() <= keep {
+            return Ok(());
+        }
+        let inert = |value: &HirExpr| {
+            matches!(value, HirExpr::Lit(_) | HirExpr::Lambda(..) | HirExpr::NonArrowReceiverPack { .. })
+        };
+        if arguments[keep..].iter().any(|value| !inert(value) && !matches!(value, HirExpr::Var(_))) {
+            for argument in arguments.iter_mut() {
+                if inert(argument) {
+                    continue;
+                }
+                let mut value = std::mem::replace(argument, HirExpr::Lit(HirLit::Undefined));
+                let mut ty = self.infer_expr_type_inner(&value)?;
+                if ty == HirType::Void {
+                    value = HirExpr::EvalThen(Box::new(value), Box::new(HirExpr::Lit(HirLit::Undefined)));
+                    ty = HirType::Undefined;
+                }
+                let name = format!("__thaw_surplus_arg_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(name.clone(), ty.clone());
+                *argument = HirExpr::Var(name.clone());
+                bindings.push((name, ty, value));
+            }
+        }
+        arguments.truncate(keep);
+        Ok(())
+    }
+
     /// `f(...instance)` where the class declares `[Symbol.iterator]`: the instance is bound once and spread as
     /// `[...instance]` (which steps the iterator), so the call sees an ordinary array source. Other values pass through.
     fn collect_class_iterable_spread(&mut self, value: HirExpr) -> Result<HirExpr, String> {

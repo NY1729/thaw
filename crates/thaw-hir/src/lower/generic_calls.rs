@@ -1946,6 +1946,9 @@ impl<'a> FnLowerer<'a> {
                 value: Box::new(this_arg), declared: HirType::Object(fields.to_vec()),
             });
         }
+        if rest.is_none() && crate::lower::implicit_any() {
+            self.drop_surplus_arguments(&mut arguments, params.len(), &mut spread_bindings)?;
+        }
         if arguments.len() > params.len() && rest.is_none() {
             return Err(format!(
                 "optional function accepts {} argument(s), got {}",
@@ -1955,7 +1958,7 @@ impl<'a> FnLowerer<'a> {
         }
         if arguments.len() < params.len()
             && (arguments.len()..params.len())
-                .any(|index| !is_optional_parameter(&optional, index))
+                .any(|index| !may_omit_argument(&optional, index, &params[index]))
         {
             return Err(format!(
                 "optional function requires at least {} argument(s), got {}",
