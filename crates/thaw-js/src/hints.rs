@@ -62,6 +62,31 @@ impl HintSlot {
         }
     }
 
+    /// The binding this hint points at from `scope`, if it still holds, for a slot only one identifier uses (a
+    /// compiled free read, `Interp::read_free`). No intermediate scope may hold the name, and the target entry must
+    /// be the recorded key: names are unique within one `Vars`, so that entry is what the by-name walk would find.
+    #[inline]
+    fn probe(&self, scope: &Scope) -> Option<Value> {
+        let packed = self.packed.get();
+        if packed == 0 {
+            return None;
+        }
+        let mut cur = scope;
+        for _ in 0..(packed >> HINT_IDX_BITS) - 1 {
+            if cur.mask.get() & self.bit != 0 {
+                return None;
+            }
+            cur = cur.parent.as_deref()?;
+        }
+        if cur.with.is_some() {
+            return None;
+        }
+        let vars = cur.vars.try_borrow().ok()?;
+        let stored = self.name.try_borrow().ok()?;
+        let (key, binding) = vars.list.get((packed & HINT_IDX_MASK) as usize)?;
+        Rc::ptr_eq(key, stored.as_ref()?).then(|| binding.value.clone())
+    }
+
     /// The packed hint (0 = none); the unit tests read it.
     #[cfg(test)]
     pub(crate) fn get(&self) -> u32 {
@@ -422,6 +447,48 @@ impl Interp {
 }
 
 impl Interp {
+    /// A compiled free-name read through the site's own cache. Anything the cache cannot answer (a moved or deleted
+    /// binding, one behind `with`, in its temporal dead zone, or not in a scope at all) is `eval_ident`'s.
+    #[inline]
+    pub(crate) fn read_free(
+        &mut self,
+        scope: &Rc<Scope>,
+        ident: &a::Ident,
+        site: &HintSlot,
+    ) -> R<Value> {
+        match site.probe(scope) {
+            Some(v) if !matches!(v, Value::Hole) => {
+                if self.check_hints {
+                    let by_name = self.lookup(scope, &ident.sym);
+                    assert!(
+                        by_name.is_some_and(|w| strict_equals(&v, &w)
+                            || matches!((&v, &w), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())),
+                        "cached read of `{}` disagrees with the by-name lookup",
+                        &*ident.sym
+                    );
+                }
+                Ok(v)
+            }
+            _ => self.read_free_slow(scope, ident, site),
+        }
+    }
+
+    #[inline(never)]
+    fn read_free_slow(&mut self, scope: &Rc<Scope>, ident: &a::Ident, site: &HintSlot) -> R<Value> {
+        if !scope.in_with {
+            if let Some((v, Some((hops, idx, key)))) = self.lookup_at(scope, &ident.sym) {
+                if !matches!(v, Value::Hole) {
+                    if hops < 255 && idx <= HINT_IDX_MASK {
+                        site.packed.set(((hops + 1) << HINT_IDX_BITS) | idx);
+                        *site.name.borrow_mut() = Some(key);
+                    }
+                    return Ok(v);
+                }
+            }
+        }
+        self.eval_ident(ident, scope)
+    }
+
     /// Writes `value` to the binding the hint of `ident` points at, when the hint still holds (the checks of
     /// `hinted_read`) and the write is a plain one: a mutable binding outside its temporal dead zone, not a
     /// global of a realm that publishes its writes and not a refused accessor global. Gives the value back

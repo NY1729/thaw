@@ -551,6 +551,7 @@ impl<'a> FnLowerer<'a> {
         if lifted_bytes {
             receiver = self.coerce_to_declared(&HirType::Json, receiver)?;
         }
+        receiver = self.function_value_as_js_value(receiver)?;
         if let HirType::NonArrowReceiver(inner) = self.infer_expr_type(&receiver)? {
             receiver = HirExpr::NonArrowThis {
                 payload: Box::new(receiver),

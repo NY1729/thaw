@@ -2514,11 +2514,103 @@ pub fn normalize_default_parameter_closures(module: &Module) -> Module {
     module
 }
 
+thread_local! {
+    /// JS programs: `(function, parameter index)` typed by a default, in a function whose every call is visible.
+    static DEFAULT_TYPED_PARAMETERS: RefCell<HashSet<(String, usize)>> = RefCell::new(HashSet::new());
+}
+
+pub(crate) fn is_default_typed_parameter(function: &str, index: usize) -> bool {
+    DEFAULT_TYPED_PARAMETERS.with(|set| set.borrow().contains(&(function.to_string(), index)))
+}
+
+/// The pattern to lower for parameter `index` of `function`, whose signature type is `ty`: once a
+/// default-typed parameter has widened to `any`, the annotation taken from the default must not
+/// convert the value back in the body.
+pub(crate) fn widened_parameter_pattern<'a>(
+    function: &str,
+    index: usize,
+    ty: &HirType,
+    pattern: &'a Pat,
+) -> std::borrow::Cow<'a, Pat> {
+    let widened = matches!(ty, HirType::Json)
+        || matches!(ty, HirType::Optional(payload) if **payload == HirType::Json);
+    if !widened || !is_default_typed_parameter(function, index) {
+        return std::borrow::Cow::Borrowed(pattern);
+    }
+    let mut pattern = pattern.clone();
+    if let Pat::Assign(assign) = &mut pattern {
+        if let Pat::Ident(binding) = assign.left.as_mut() {
+            if let Some(annotation) = &mut binding.type_ann {
+                *annotation.type_ann = TsType::TsKeywordType(swc_ecma_ast::TsKeywordType {
+                    span: swc_common::DUMMY_SP,
+                    kind: TsKeywordTypeKind::TsAnyKeyword,
+                });
+            }
+        }
+    }
+    std::borrow::Cow::Owned(pattern)
+}
+
+/// Whether an argument of type `actual` leaves a parameter typed `declared` by its default as it is.
+pub(crate) fn argument_keeps_default_type(declared: &HirType, actual: &HirType) -> bool {
+    match (declared, actual) {
+        (_, HirType::Undefined) => true,
+        (HirType::Json, _) => true,
+        (HirType::Optional(declared), HirType::Optional(actual)) => argument_keeps_default_type(declared, actual),
+        (HirType::Optional(declared), actual) => argument_keeps_default_type(declared, actual),
+        (HirType::Str, HirType::StrLiteral(_)) => true,
+        (declared, actual) => declared == actual,
+    }
+}
+
+/// Top-level functions whose name appears only in its declaration and as the callee of direct calls, so
+/// inference sees every argument they can get. Anything else (used as a value, exported, spread into,
+/// a method, an arrow, a nested function) has call sites it cannot see.
+fn only_directly_called_functions(module: &Module) -> HashSet<String> {
+    #[derive(Default)]
+    struct Uses {
+        names: HashMap<String, usize>,
+        calls: HashMap<String, usize>,
+    }
+    impl Visit for Uses {
+        fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+            *self.names.entry(ident.sym.to_string()).or_default() += 1;
+        }
+        fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
+            if let swc_ecma_ast::Callee::Expr(callee) = &call.callee {
+                if let Expr::Ident(name) = callee.as_ref() {
+                    if call.args.iter().all(|arg| arg.spread.is_none()) {
+                        *self.calls.entry(name.sym.to_string()).or_default() += 1;
+                    }
+                }
+            }
+            call.visit_children_with(self);
+        }
+    }
+    let mut uses = Uses::default();
+    module.visit_with(&mut uses);
+    module
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Fn(function))) => Some(function.ident.sym.to_string()),
+            _ => None,
+        })
+        .filter(|name| uses.names.get(name) == Some(&(uses.calls.get(name).copied().unwrap_or(0) + 1)))
+        .collect()
+}
+
 /// A parameter with a default and no type annotation takes the default's
 /// static type, as TypeScript infers it: literals, arithmetic on number
 /// operands, string concatenation, and earlier keyword-typed parameters
 /// (`function f(a: number, b = a * 2)`). Anything else is left unannotated,
 /// so the existing annotation error still applies.
+///
+/// JavaScript (`implicit_any`) promises no such type. A top-level function declaration keeps it only where
+/// every call is visible, and a call passing another type widens it (see `is_default_typed_parameter`);
+/// with unseen callers it is `any`.
+/// ponytail: arrows, methods, constructors and nested functions still take the default's type: their
+/// callers cannot be listed, and `any` there costs ~250x per call. Revisit when `any` parameters are cheap.
 pub fn annotate_untyped_default_parameters(module: &Module) -> Module {
     use swc_ecma_ast::*;
     fn keyword_annotation(kind: TsKeywordTypeKind) -> Box<TsTypeAnn> {
@@ -2576,15 +2668,23 @@ pub fn annotate_untyped_default_parameters(module: &Module) -> Module {
             _ => None,
         }
     }
-    fn annotate_params<'a>(params: impl Iterator<Item = &'a mut Pat>) {
+    // `owner`: in JavaScript, a top-level function and whether all its calls are visible.
+    fn annotate_params<'a>(params: impl Iterator<Item = &'a mut Pat>, owner: Option<(&str, bool)>) {
         let mut earlier: HashMap<String, TsKeywordTypeKind> = HashMap::new();
-        for pat in params {
+        for (index, pat) in params.enumerate() {
             let binding = match pat {
                 Pat::Ident(binding) => binding,
                 Pat::Assign(assign) => match assign.left.as_mut() {
                     Pat::Ident(binding) => {
                         if binding.type_ann.is_none() {
-                            if let Some(kind) = expr_type(&assign.right, &earlier, &HashMap::new()) {
+                            if let Some(mut kind) = expr_type(&assign.right, &earlier, &HashMap::new()) {
+                                match owner {
+                                    Some((name, true)) => DEFAULT_TYPED_PARAMETERS.with(|set| {
+                                        set.borrow_mut().insert((name.to_string(), index));
+                                    }),
+                                    Some((_, false)) => kind = TsKeywordTypeKind::TsAnyKeyword,
+                                    None => {}
+                                }
                                 binding.type_ann = Some(keyword_annotation(kind));
                             }
                         }
@@ -2603,11 +2703,11 @@ pub fn annotate_untyped_default_parameters(module: &Module) -> Module {
     impl swc_ecma_visit::VisitMut for Annotator {
         fn visit_mut_function(&mut self, function: &mut swc_ecma_ast::Function) {
             function.visit_mut_children_with(self);
-            annotate_params(function.params.iter_mut().map(|param| &mut param.pat));
+            annotate_params(function.params.iter_mut().map(|param| &mut param.pat), None);
         }
         fn visit_mut_arrow_expr(&mut self, arrow: &mut ArrowExpr) {
             arrow.visit_mut_children_with(self);
-            annotate_params(arrow.params.iter_mut());
+            annotate_params(arrow.params.iter_mut(), None);
         }
         fn visit_mut_class(&mut self, class: &mut Class) {
             class.visit_mut_children_with(self);
@@ -2709,10 +2809,21 @@ pub fn annotate_untyped_default_parameters(module: &Module) -> Module {
             annotate_params(constructor.params.iter_mut().filter_map(|param| match param {
                 ParamOrTsParamProp::Param(param) => Some(&mut param.pat),
                 ParamOrTsParamProp::TsParamProp(_) => None,
-            }));
+            }), None);
         }
     }
     let mut module = module.clone();
+    DEFAULT_TYPED_PARAMETERS.with(|set| set.borrow_mut().clear());
+    if crate::lower::implicit_any() {
+        // First, so the general pass below finds these already annotated.
+        let visible = only_directly_called_functions(&module);
+        for item in &mut module.body {
+            let ModuleItem::Stmt(Stmt::Decl(Decl::Fn(declaration))) = item else { continue };
+            let name = declaration.ident.sym.to_string();
+            let owner = Some((name.as_str(), visible.contains(&name)));
+            annotate_params(declaration.function.params.iter_mut().map(|param| &mut param.pat), owner);
+        }
+    }
     module.visit_mut_with(&mut Annotator);
     module
 }

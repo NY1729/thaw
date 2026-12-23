@@ -1013,8 +1013,15 @@ fn lower_fn_decl(
     let runtime_params = &params[usize::from(func.this_param.is_some())..];
     lowerer.remember_source_return(func.span);
     let promise_rejection_callback = name.ends_with(PROMISE_REJECTION_CALLBACK_SUFFIX);
-    for (index, (source, param)) in func.params.iter().zip(runtime_params).enumerate() {
-        lowerer.remember_source_parameter(&param.name, &source.pat);
+    let patterns: Vec<_> = func
+        .params
+        .iter()
+        .zip(runtime_params)
+        .enumerate()
+        .map(|(index, (source, param))| widened_parameter_pattern(&name, index, &param.ty, &source.pat))
+        .collect();
+    for (index, (pattern, param)) in patterns.iter().zip(runtime_params).enumerate() {
+        lowerer.remember_source_parameter(&param.name, pattern);
         lowerer.mark_array_parameter(&param.name, &param.ty);
         lowerer.mark_declared_nullable_parameter(&param.name, &param.ty);
         lowerer.immutable_bindings.remove(&param.name);
@@ -1027,7 +1034,7 @@ fn lower_fn_decl(
         if promise_rejection_callback && index == 0 {
             lowerer.promise_catch_bindings.insert(param.name.clone());
         }
-        register_parameter_discriminants(&mut lowerer, &param.name, &source.pat, generic_interfaces);
+        register_parameter_discriminants(&mut lowerer, &param.name, pattern, generic_interfaces);
     }
     let mut body = Vec::new();
     if promise_rejection_callback {
@@ -1035,10 +1042,10 @@ fn lower_fn_decl(
             body.extend(lowerer.snapshot_promise_rejection(&binding.name));
         }
     }
-    for (source, param) in func.params.iter().zip(runtime_params) {
-        if !matches!(source.pat, Pat::Ident(_) | Pat::Rest(_)) {
+    for (pattern, param) in patterns.iter().zip(runtime_params) {
+        if !matches!(pattern.as_ref(), Pat::Ident(_) | Pat::Rest(_)) {
             lowerer.lower_binding_pattern(
-                &source.pat,
+                pattern,
                 HirExpr::Var(param.name.clone()),
                 &param.ty,
                 &mut body,

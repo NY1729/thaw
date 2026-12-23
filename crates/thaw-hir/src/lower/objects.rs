@@ -3530,6 +3530,12 @@ impl<'a> FnLowerer<'a> {
                 let obj_ty = self.infer_expr_type(&obj)?;
                 let (obj, obj_ty) =
                     self.unwrap_required_optional_member(obj, obj_ty, "computed property", self.receiver_requires_narrowing(&member.obj))?;
+                // `fn[key]`: a function value's properties live on its JS wrapper.
+                let (obj, obj_ty) = if is_function_value_type(&obj_ty) {
+                    (self.coerce_to_declared(&HirType::JsValue, obj)?, HirType::JsValue)
+                } else {
+                    (obj, obj_ty)
+                };
                 match obj_ty {
                     HirType::Array(element) => {
                         let mut index = self.lower_expr(&computed.expr)?;
@@ -3985,9 +3991,15 @@ impl<'a> FnLowerer<'a> {
                         obj_ty,
                         HirType::Function(_, _)
                             | HirType::CallableFunction(_, _, _, _)
+                            | HirType::FunctionWithThis(..)
                             | HirType::JsValue
                     )
                 {
+                    if obj_ty != HirType::JsValue {
+                        if let Some(read) = self.lower_function_prototype_read(&member.obj, &obj_ty)? {
+                            return Ok(read);
+                        }
+                    }
                     let object = if obj_ty == HirType::JsValue {
                         obj
                     } else {
@@ -4439,7 +4451,7 @@ impl<'a> FnLowerer<'a> {
                     }
                     // Any other static property of a function/class value (`EventEmitter.captureRejections`)
                     // has no compile-time shape: read it through the dynamic property path.
-                    HirType::Function(..) | HirType::CallableFunction(..) => {
+                    HirType::Function(..) | HirType::CallableFunction(..) | HirType::FunctionWithThis(..) => {
                         // An imported JS-realm class is read as its live class value by its `<pkg>::<Class>` key
                         // (recovered from the generated constructor dispatcher name): wrapping it as a native
                         // callback would lose its statics.

@@ -665,6 +665,9 @@ impl<'a> FnLowerer<'a> {
                                     {
                                         self.lower_member_target_from_receiver(member, object, object_type)?
                                     }
+                                    ty if is_function_value_type(ty) => {
+                                        self.lower_member_target_from_receiver(member, object, object_type)?
+                                    }
                                     _ => {
                                         return Err(format!(
                                             "cannot apply ++/-- to non-number field `.{}` on {object_type:?}",
@@ -734,6 +737,9 @@ impl<'a> FnLowerer<'a> {
                                 HirType::Union(_)
                                     if object_type == crate::caught_exception_carrier_type() =>
                                 {
+                                    self.lower_member_target_from_receiver(member, object, object_type)?
+                                }
+                                ty if is_function_value_type(ty) => {
                                     self.lower_member_target_from_receiver(member, object, object_type)?
                                 }
                                 _ => {
