@@ -120,6 +120,7 @@ impl<'ctx> HirCompiler<'ctx> {
     fn compile_json_as_bigint(&mut self, json: BasicValueEnum<'ctx>) -> Result<BasicValueEnum<'ctx>, String> {
         let decimal = self.bigint_call("thaw_json_as_bigint_decimal", &[json.into()])?;
         self.compile_check_json_host_error(json, None)?;
+        let decimal = self.adopt_owned_string(decimal.into())?;
         self.bigint_call("thaw_i64_from_string", &[decimal.into()])
     }
 }

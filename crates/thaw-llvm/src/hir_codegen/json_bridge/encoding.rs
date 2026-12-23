@@ -255,8 +255,9 @@ impl<'ctx> HirCompiler<'ctx> {
             .try_as_basic_value()
             .basic()
             .ok_or_else(|| format!("{symbol} returned no value"))?;
-        self.compile_check_json_host_error(value,
-            matches!(symbol, "thaw_json_as_string" | "thaw_json_as_string_value").then_some("thaw_cstring_destroy"))
+        let owned = matches!(symbol, "thaw_json_as_string" | "thaw_json_as_string_value");
+        let value = self.compile_check_json_host_error(value, owned.then_some("thaw_cstring_destroy"))?;
+        if owned { self.adopt_owned_string(value) } else { Ok(value) }
     }
 
     fn compile_json_as_bool_value(

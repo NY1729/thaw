@@ -673,8 +673,9 @@ impl<'ctx> HirCompiler<'ctx> {
             self.release_fresh_owned_json_operand(val)?;
         }
         self.owned_json_discard_frames.pop();
-        self.compile_check_json_host_error(value, (fn_name == "thaw_json_as_string")
-            .then_some("thaw_cstring_destroy"))
+        let owned = fn_name == "thaw_json_as_string";
+        let value = self.compile_check_json_host_error(value, owned.then_some("thaw_cstring_destroy"))?;
+        if owned { self.adopt_owned_string(value) } else { Ok(value) }
     }
 
     /// `Boolean(json)`. Separate from `compile_json_as`: `thaw_json_as_bool`

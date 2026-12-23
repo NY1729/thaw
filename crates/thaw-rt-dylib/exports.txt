@@ -122,6 +122,7 @@ thaw_closure_alias_resolve
 thaw_console_format
 thaw_console_typed_or
 thaw_console_write
+thaw_cstring_adopt
 thaw_cstring_destroy
 thaw_date_get_date
 thaw_date_get_date_for_full_year
