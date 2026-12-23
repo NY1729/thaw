@@ -527,6 +527,7 @@ fn thaw_js_link_args(
         "thaw_error_set_prop",
         "thaw_error_delete_prop",
         "thaw_json_borrowed_tracked_handle_id",
+        "thaw_json_borrowed_tracked_error_text",
         "thaw_function_label_for",
         "thaw_mock_clock_set",
         "thaw_mock_clock_clear",

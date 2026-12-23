@@ -319,6 +319,7 @@ thaw_json_as_typed
 thaw_json_bool_entries
 thaw_json_bool_values
 thaw_json_borrowed_handle_id
+thaw_json_borrowed_tracked_error_text
 thaw_json_borrowed_tracked_handle_id
 thaw_json_brand_handle_placeholder
 thaw_json_brand_wrapper

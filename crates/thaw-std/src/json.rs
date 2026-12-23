@@ -2535,7 +2535,7 @@ fn error_ref_bytes(bytes: &[u8]) -> Option<*const c_char> {
 
 /// The live framed Error at identity `id`, or `None` when it was reclaimed or is not a framed Error.
 fn error_ptr_from_id(id: usize) -> Option<*const c_char> {
-    if thaw_arena::was_reclaimed(id) {
+    if thaw_arena::is_dead(id) {
         return None;
     }
     let pointer = id as *const c_char;
@@ -2971,6 +2971,7 @@ pub extern "C" fn thaw_json_track_arena_owned_root(value: *mut Value) -> *mut Va
         return std::ptr::null_mut();
     }
     thaw_arena::register_reset_hook(reset_arena_owned_json_roots);
+    thaw_arena::register_trace_hook(trace_json_error_refs);
     let serial = NEXT_ARENA_OWNED_JSON_ROOT.with(|next| {
         let serial = next.get().checked_add(1);
         if let Some(serial) = serial {
@@ -2992,6 +2993,32 @@ pub extern "C" fn thaw_json_track_arena_owned_root(value: *mut Value) -> *mut Va
         thaw_arena::replace_reference(value as usize, 0, token as usize);
     }
     value
+}
+
+/// A live Json box keeps alive the Errors its strings refer to (see `error_id`).
+fn trace_json_error_refs(owner: usize, pending: &mut Vec<usize>) {
+    if !thaw_arena::error_ids_taken()
+        || !ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&owner))
+    {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    // SAFETY: a tracked root is a live Box, and nothing mutates Json values during a reset.
+    let mut work = vec![unsafe { &*(owner as *const Value) }];
+    while let Some(value) = work.pop() {
+        match value {
+            Value::String(text) if text.as_bytes().first() == Some(&1) => {
+                thaw_arena::push_error_ids(text.as_bytes(), pending);
+            }
+            Value::Array(items) if seen.insert(Rc::as_ptr(items) as usize) => {
+                work.extend(unsafe { &*items.get() });
+            }
+            Value::Object(fields) if seen.insert(Rc::as_ptr(fields) as usize) => {
+                work.extend(unsafe { &*fields.get() }.values());
+            }
+            _ => {}
+        }
+    }
 }
 
 fn register_json_binding_owner_reset() {
@@ -5050,6 +5077,25 @@ pub unsafe extern "C" fn thaw_json_borrowed_tracked_handle_id(value: *const Valu
     unsafe { thaw_json_borrowed_handle_id(value) }
 }
 
+/// The live framed text (props and identity) of the Error a tracked Box<Value> root holds as a string, or
+/// null. thaw-js asks for a compiled `throw` of an `any`, whose own result text is only the console form.
+///
+/// # Safety
+///
+/// As `thaw_json_borrowed_tracked_handle_id`.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_json_borrowed_tracked_error_text(
+    value: *const Value,
+) -> *const c_char {
+    if arena_owned_json_root_token(value).is_none() {
+        return std::ptr::null();
+    }
+    match unsafe { value.as_ref() }.and_then(error_ref) {
+        Some(error) => unsafe { thaw_error_json_text(error) },
+        None => std::ptr::null(),
+    }
+}
+
 /// Reads the internal dynamic-value handle marker without allocating a child JSON value.
 ///
 /// # Safety
@@ -5309,7 +5355,14 @@ fn write_graph_token(
         out.extend_from_slice(format!("{{\"r\":{index}}}").as_bytes());
     } else {
         out.extend_from_slice(b"{\"v\":");
-        write_json_value(value, out, None, 0);
+        // An Error held as a string is a copy made before later props (`e.code = ...`): send its live text.
+        match error_ref(value) {
+            Some(error) => {
+                let live = unsafe { CStr::from_ptr(thaw_error_json_text(error)) }.to_bytes();
+                write_json_string(live, out);
+            }
+            None => write_json_value(value, out, None, 0),
+        }
         out.push(b'}');
     }
 }
@@ -9661,6 +9714,9 @@ pub extern "C" fn thaw_json_as_string_value(value: *mut Value) -> *const c_char 
                     .flatten()
                     .and_then(|hex| usize::from_str_radix(&hex, 16).ok())
                     .filter(|&pointer| pointer != 0);
+                if owner.is_some() {
+                    thaw_arena::note_error_id();
+                }
                 let bag = match (properties, owner) {
                     (properties, None) => properties,
                     (None, Some(owner)) => Some(format!("{{\"\\u0000id\":{owner}}}")),
@@ -9675,10 +9731,7 @@ pub extern "C" fn thaw_json_as_string_value(value: *mut Value) -> *const c_char 
                 }
                 let copy = thaw_arena::owned_string(framed);
                 if let Some(owner) = owner {
-                    thaw_arena::register_reset_hook(reset_native_error_text_identity);
-                    NATIVE_ERROR_TEXT_IDENTITY.with(|table| {
-                        table.borrow_mut().insert(copy as usize, owner);
-                    });
+                    thaw_arena::register_native_error_alias(copy, owner);
                 }
                 return copy;
             }
@@ -9729,9 +9782,7 @@ pub extern "C" fn thaw_json_as_string(value: *mut Value) -> *const c_char {
             let copy = thaw_arena::owned_string(s.as_bytes());
             // The copy of an Error is that Error again (props, `===`).
             if let Some(id) = error_id(s.as_bytes()) {
-                thaw_arena::register_reset_hook(reset_native_error_text_identity);
-                NATIVE_ERROR_TEXT_IDENTITY
-                    .with(|table| table.borrow_mut().insert(copy as usize, id));
+                thaw_arena::register_native_error_alias(copy, id);
             } else {
                 note_plain_framed_string(copy);
             }
@@ -12571,7 +12622,7 @@ fn error_host_value_from_text(
     let arena_owned = thaw_arena::contains_allocation(value as usize)
         || thaw_arena::contains_allocation(canonical);
     let text = if canonical != 0
-        && !thaw_arena::was_reclaimed(canonical)
+        && !thaw_arena::is_dead(canonical)
         && unsafe { *(canonical as *const u8) } == 1
     {
         unsafe { thaw_error_json_text(canonical as *const c_char) }

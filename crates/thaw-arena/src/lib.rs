@@ -513,6 +513,65 @@ pub fn remove_allocation_reference(identity: AllocationId, owner: usize, child: 
     });
 }
 
+/// Marks what an owner keeps alive through memory the arena cannot scan: called once per address
+/// the mark reaches, pushing further addresses onto `pending`. It must not allocate from the arena.
+type TraceHook = fn(usize, &mut Vec<usize>);
+
+thread_local! {
+    static TRACE_HOOKS: RefCell<Vec<TraceHook>> = const { RefCell::new(Vec::new()) };
+    static ERROR_IDS_TAKEN: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn register_trace_hook(hook: TraceHook) {
+    TRACE_HOOKS.with(|hooks| {
+        let mut hooks = hooks.borrow_mut();
+        if !hooks.contains(&hook) {
+            hooks.push(hook);
+        }
+    });
+}
+
+/// Records that some text now refers to an Error by its address (a `"\0id"` bag entry).
+pub fn note_error_id() {
+    ERROR_IDS_TAKEN.set(true);
+}
+
+/// Whether any such text exists on this thread; tracers skip walking their data otherwise.
+pub fn error_ids_taken() -> bool {
+    ERROR_IDS_TAKEN.get()
+}
+
+/// Pushes the address of every Error that `bytes` refers to by a `"\0id"` bag entry, at any depth
+/// of JSON string escaping. Such a reference is decimal text, invisible to the word scan.
+pub fn push_error_ids(bytes: &[u8], pending: &mut Vec<usize>) {
+    const NEEDLE: &[u8] = b"u0000id";
+    let mut rest = bytes;
+    while let Some(at) = rest.windows(NEEDLE.len()).position(|w| w == NEEDLE) {
+        rest = &rest[at + NEEDLE.len()..];
+        let quote = rest
+            .iter()
+            .take_while(|&&b| b == b'\\' || b == b'"')
+            .count();
+        let Some(number) = rest[quote..].strip_prefix(b":") else {
+            continue;
+        };
+        let id = number
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .fold(0usize, |n, b| {
+                n.wrapping_mul(10).wrapping_add(usize::from(b - b'0'))
+            });
+        if id != 0 {
+            pending.push(id);
+        }
+    }
+}
+
+/// Whether `owner` still has side-table references: after a reset, whether the mark reached it.
+pub(crate) fn has_references(owner: usize) -> bool {
+    REFERENCES.with(|references| references.borrow().contains_key(&owner))
+}
+
 /// Registers a process-lifetime pointer slot in generated module storage.
 /// # Safety
 /// `slot` must stay readable until process exit and contain an initialized
@@ -558,6 +617,12 @@ pub fn was_reclaimed(pointer: usize) -> bool {
         let index = ranges.partition_point(|&(start, _)| start <= pointer);
         index != 0 && pointer < ranges[index - 1].1
     })
+}
+
+/// Whether `pointer` is dead: reclaimed by the last reset and not handed out again since. Outside a reset hook,
+/// `was_reclaimed` alone also matches a new allocation that reuses a reclaimed address.
+pub fn is_dead(pointer: usize) -> bool {
+    was_reclaimed(pointer) && !contains_allocation(pointer)
 }
 
 /// Calls `visit(start, end)` for every address range the last reset reclaimed (sorted, disjoint).
@@ -1806,6 +1871,7 @@ fn reset_inner() {
         let mut owners = AddrSet::default();
         let mut generations = HashSet::new();
         let mut activated: HashSet<usize> = HashSet::new();
+        let trace_hooks = TRACE_HOOKS.with(|hooks| hooks.borrow().clone());
         'mark: loop {
             while let Some(pointer) = pending.pop() {
                 // A retired external record lives while something points into it; what it points at lives with it.
@@ -1820,6 +1886,9 @@ fn reset_inner() {
                 }
                 let found = nearest(pointer);
                 if owners.insert(pointer) {
+                    for hook in &trace_hooks {
+                        hook(pointer, &mut pending);
+                    }
                     REFERENCES.with(|references| {
                         if let Some(children) = references.borrow().get(&pointer) {
                             pending.extend(children);
@@ -2267,6 +2336,16 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn error_ids_are_found_at_any_json_escaping_depth() {
+        let mut found = Vec::new();
+        push_error_ids(
+            br#"{"\u0000id":12,"a":"x\u0005{\"\\u0000id\":34}","u0000id":"n"}"#,
+            &mut found,
+        );
+        assert_eq!(found, [12, 34]);
     }
 
     #[test]
