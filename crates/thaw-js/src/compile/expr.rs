@@ -31,7 +31,8 @@ pub(crate) fn slot_read(k: u32) -> Ex {
 
 /// A free name: the same `eval_ident` the AST uses, against the closure's scope.
 fn free_read(id: a::Ident) -> Ex {
-    mk_ex(move |it, f| bx(it.eval_ident(&id, &f.scope)))
+    let site = crate::hints::HintSlot::new(crate::name_bit(&id.sym));
+    mk_ex(move |it, f| bx(it.read_free(&f.scope, &id, &site)))
 }
 
 fn frame_this() -> Ex {
