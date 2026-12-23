@@ -84,7 +84,9 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20function start() { if (done || started) return; started = true; try { if (signal) { if (signal.aborted) { stop(abortReason(signal)); return; } listenerRegistered = true; signal.addEventListener('abort', aborted, { once: true }); if (signal.aborted) { aborted(); return; } } if (done) return; id = globalThis.setInterval(function() { if (done) return; var result = { value: value, done: false }; if (waiters.length) waiters.shift().resolve(result); else values.push(result); }, delay); if (done) { var timer = id; id = null; globalThis.clearInterval(timer); return; } if (ref === false) id.unref(); } catch (error) { stop(error); } }\n\
              \x20\x20return { next: function() { if (done) return failed ? Promise.reject(failure) : Promise.resolve({ value: undefined, done: true }); if (values.length) return Promise.resolve(values.shift()); var next = new Promise(function(resolve, reject) { waiters.push({ resolve: resolve, reject: reject }); }); if (!started) start(); return next; }, return: function() { stop(); return Promise.resolve({ value: undefined, done: true }); }, [Symbol.asyncIterator]: function() { return this; } };\n\
              }\n\
-             var scheduler = { wait: function(delay, options) { return setTimeoutPromise(delay, undefined, options); }, yield: function() { return setImmediatePromise(); } };\n\
+             function Scheduler() { var error = new TypeError('Illegal constructor'); error.code = 'ERR_ILLEGAL_CONSTRUCTOR'; throw error; }\n\
+             Scheduler.prototype.wait = function(delay, options) { return setTimeoutPromise(delay, undefined, options); }; Scheduler.prototype.yield = function() { return setImmediatePromise(); };\n\
+             var scheduler = Object.create(Scheduler.prototype);\n\
              module.exports = { setTimeout: setTimeoutPromise, setImmediate: setImmediatePromise, setInterval: setIntervalPromise, scheduler: scheduler };\n\
              module.exports.default = module.exports; module.exports.__esModule = true;\n",
         ),
