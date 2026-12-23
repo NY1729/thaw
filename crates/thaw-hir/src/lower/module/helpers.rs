@@ -535,6 +535,12 @@ fn is_optional_parameter(mask: &HirOptionalMask, index: usize) -> bool {
     mask.contains(index)
 }
 
+/// Whether a call may leave parameter `index` out. JavaScript allows it for any parameter whose
+/// type can hold `undefined`; TypeScript only for one declared omittable.
+fn may_omit_argument(mask: &HirOptionalMask, index: usize, ty: &HirType) -> bool {
+    mask.contains(index) || (crate::lower::implicit_any() && omitted_parameter_value(ty).is_ok())
+}
+
 fn omitted_parameter_value(ty: &HirType) -> Result<HirExpr, String> {
     match ty {
         HirType::Json | HirType::Dynamic | HirType::JsValue | HirType::Undefined => {
