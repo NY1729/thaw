@@ -1587,6 +1587,26 @@ fn server_response_subclass_write_override_respects_has_body() {
     let _ = fs::remove_dir_all(empty_node_modules);
 }
 
+/// Empty chunks, and chunks of a body-less (HEAD) response, run their `write`
+/// callbacks in write order, before the `end` callback, like Node.
+#[test]
+fn server_response_write_callbacks_run_in_write_order() {
+    let dir = temp_registry("builtin_http_server_response_write_order");
+    fs::write(
+        dir.join("index.js"),
+        "var http = require('node:http'); var stream = require('node:stream'); function run(method) { return new Promise(function(resolve) { var done = []; var res = new http.ServerResponse({ method: method, httpVersionMajor: 1, httpVersionMinor: 1 }); res.assignSocket(new stream.Writable({ write: function(c, e, cb) { cb(); } })); ['a', 'b', '', Buffer.alloc(0), 'c'].forEach(function(chunk) { res.write(chunk, function() { done.push(String(chunk)); }); }); res.end(function() { resolve(done.join()); }); }); } module.exports = function() { return Promise.all([run('GET'), run('HEAD')]); };",
+    )
+    .unwrap();
+    let empty_node_modules =
+        temp_registry("builtin_http_server_response_write_order_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(result, r#"["a,b,,,c","a,b,,,c"]"#);
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(empty_node_modules);
+}
+
 #[test]
 fn http_server_supports_standard_timeout_configuration() {
 
