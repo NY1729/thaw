@@ -30,11 +30,8 @@ pub(crate) fn target(g: &mut Gen, name: &str, mode: Mode) -> CG<Bind> {
     match mode {
         Mode::Let | Mode::Const => {
             if g.is_scoped(name) {
-                // a captured `let`/`const` at the top of the body: declared in the call's scope, as the
-                // interpreter does when the declaration runs
-                if !g.at_fn_top() {
-                    return reject();
-                }
+                // a captured `let`/`const`: declared in the current scope (the call's, or the block's or
+                // iteration's own, see `stmt::block_scope`), as the interpreter does when the declaration runs
                 let name: Rc<str> = name.into();
                 let mutable = mode == Mode::Let;
                 return Ok(Box::new(move |it, f, v| {

@@ -166,9 +166,6 @@ pub(crate) enum FallbackReason {
     ReadBeforeDecl,
     // Staged: a later PR lifts each one (plan section 5).
     InnerFunction,
-    /// A captured name declared inside a nested block (`for (let ...)`, `{ let }`, `catch`). Blocker bit only
-    /// (lowest priority): it is never the verdict.
-    ScopedBlock,
     SelfBinding,
     Arguments,
     NewTarget,
@@ -224,7 +221,6 @@ impl FallbackReason {
         FallbackReason::SwitchLexical,
         FallbackReason::ReadBeforeDecl,
         FallbackReason::InnerFunction,
-        FallbackReason::ScopedBlock,
         FallbackReason::SelfBinding,
         FallbackReason::Arguments,
         FallbackReason::NewTarget,
@@ -256,7 +252,6 @@ impl FallbackReason {
     pub(crate) fn priority(self) -> u8 {
         match self {
             FallbackReason::ReadBeforeDecl => 3,
-            FallbackReason::ScopedBlock => 0,
             FallbackReason::With
             | FallbackReason::DirectEval
             | FallbackReason::FunctionCtor
@@ -294,7 +289,6 @@ impl FallbackReason {
             FallbackReason::SwitchLexical => "switch-lexical",
             FallbackReason::ReadBeforeDecl => "read-before-decl",
             FallbackReason::InnerFunction => "inner-function",
-            FallbackReason::ScopedBlock => "scoped-block",
             FallbackReason::SelfBinding => "self-binding",
             FallbackReason::Arguments => "arguments",
             FallbackReason::NewTarget => "new-target",
