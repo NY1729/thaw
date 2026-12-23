@@ -1,0 +1,5 @@
+{
+  "name": "class extends a value: realm global, class in a variable, heritage expression evaluated once",
+  "expect": "matched",
+  "source": "class MyError extends DOMException {\n  extra: string = 'bar';\n  constructor() { super('my message', 'NotFoundError'); }\n}\nconst Base: any = EventTarget;\nfunction pick(): any { console.log('heritage'); return EventTarget; }\nclass A extends Base {}\nclass B extends pick() {}\nfunction main(): void {\n  const e = new MyError();\n  console.log(e.name, e.message, e.extra, e.code, e instanceof MyError, e instanceof DOMException, e instanceof Error);\n  const a = new A();\n  console.log(a instanceof A, a instanceof EventTarget, typeof a.addEventListener);\n  console.log(new B() instanceof EventTarget, new B() instanceof B);\n}\n"
+}

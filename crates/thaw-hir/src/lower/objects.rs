@@ -5886,10 +5886,7 @@ impl<'a> FnLowerer<'a> {
             .to_string();
         let parent = chain.split('\u{1f}').nth(1).ok_or("class has no parent in its identity chain")?.to_string();
         let base = if parent.contains("::") || parent.starts_with("Intl.") {
-            HirExpr::Call(
-                Box::new(HirExpr::Var("getDynamicValue".into())),
-                vec![HirExpr::Lit(HirLit::Str(parent))],
-            )
+            self.coerce_to_declared_aliasing(&HirType::JsValue, js_base_value(&parent))?
         } else {
             HirExpr::Call(
                 Box::new(HirExpr::Var(crate::compiler_helpers::AOT_CLASS_HANDLE.into())),
