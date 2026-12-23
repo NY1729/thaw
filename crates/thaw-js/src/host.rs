@@ -10267,15 +10267,33 @@ pub extern "C" fn thaw_tjs_watch_promise(handle: i64, native: *mut c_void, settl
 /// result is a new handle id as decimal text. The input handle stays the caller's.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_watch_handle(handle: i64, native: *mut c_void, settle: SettleFn) {
+    watch_handle(handle, native, settle, false);
+}
+
+/// A compiled promise resolved with a dynamic value: like `thaw_tjs_watch_handle` for a Promise or thenable
+/// (returns 1, `then` is read once), and 0 with `native` untouched for any other value.
+#[no_mangle]
+pub extern "C" fn thaw_tjs_watch_thenable(
+    handle: i64,
+    native: *mut c_void,
+    settle: SettleFn,
+) -> u8 {
+    u8::from(watch_handle(handle, native, settle, true))
+}
+
+/// Returns whether `native` was (or will be) settled.
+fn watch_handle(handle: i64, native: *mut c_void, settle: SettleFn, only_thenable: bool) -> bool {
     // a native wait must be able to turn this realm while the awaiting frame is suspended
     ensure_js_job_hooks();
     let Some((package, value)) = (handle >= 0).then(|| slot(handle as u64)).flatten() else {
-        settle_native(
-            native,
-            settle,
-            Err("thaw-js: invalid JsValue handle".into()),
-        );
-        return;
+        if !only_thenable {
+            settle_native(
+                native,
+                settle,
+                Err("thaw-js: invalid JsValue handle".into()),
+            );
+        }
+        return !only_thenable;
     };
     // a thenable (an object with a callable `then`, a query builder) is adopted as `Promise.resolve` does
     let adopted = with_package(package, |p| {
@@ -10293,12 +10311,14 @@ pub extern "C" fn thaw_tjs_watch_handle(handle: i64, native: *mut c_void, settle
         ),
         Err(e) => {
             settle_native(native, settle, Err(e.to_string()));
-            return;
+            return true;
         }
     };
     if !is_promise {
-        settle_native(native, settle, Ok(store_handle(package, value).to_string()));
-        return;
+        if !only_thenable {
+            settle_native(native, settle, Ok(store_handle(package, value).to_string()));
+        }
+        return !only_thenable;
     }
     WATCHES.with(|w| {
         w.borrow_mut().push(Watch {
@@ -10309,6 +10329,7 @@ pub extern "C" fn thaw_tjs_watch_handle(handle: i64, native: *mut c_void, settle
             handle_result: true,
         })
     });
+    true
 }
 
 fn settle_native(native: *mut c_void, settle: SettleFn, result: Result<String, String>) {
@@ -11721,11 +11742,16 @@ mod handle_value_graph_await_tests {
     }
 
     #[test]
-    fn call_handle_value_graph_result_reports_a_rejected_promise_as_an_error() {
+    fn call_handle_value_graph_result_returns_a_rejected_promise() {
         let f = function_handle("return Promise.reject(new Error('x'))");
         let argument = function_handle("return 1");
         let result = thaw_tjs_call_handle_value_graph_result(f, argument);
-        assert!(!result.error.is_null());
+        assert!(result.error.is_null());
+        let wire = unsafe { CStr::from_ptr(result.value) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(wire.contains(r#""nodes":[{"hdo":"#), "{wire}");
     }
 }
 

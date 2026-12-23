@@ -1861,7 +1861,7 @@ impl<'ctx> HirCompiler<'ctx> {
             )
             .map_err(|error| error.to_string())?;
         let marker_insert = self.builder.get_insert_block().unwrap();
-        let settler = self.compile_thaw_js_pending_settler(awaited)?;
+        let settler = self.compile_thaw_js_pending_settler(awaited, false)?;
         self.builder.position_at_end(marker_insert);
         self.builder
             .build_call(
@@ -1962,7 +1962,7 @@ impl<'ctx> HirCompiler<'ctx> {
             )
             .map_err(|error| error.to_string())?;
         let insert = self.builder.get_insert_block().unwrap();
-        let settler = self.compile_thaw_js_pending_settler(&HirType::JsValue)?;
+        let settler = self.compile_thaw_js_pending_settler(&HirType::JsValue, false)?;
         self.builder.position_at_end(insert);
         self.builder
             .build_call(

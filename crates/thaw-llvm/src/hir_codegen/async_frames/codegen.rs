@@ -539,6 +539,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.resolve_async_completion(
                     completion,
                     self.async_completion_result(frame, plan)?,
+                    &plan.ret,
                     ramp,
                 )?;
                 return Ok(());
@@ -756,7 +757,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 }
                 return Err("value-returning frame-split async function does not return a value on all paths".to_string());
             }
-            self.resolve_async_completion(completion, frame, ramp)?;
+            self.resolve_async_completion(completion, frame, &plan.ret, ramp)?;
         }
         Ok(())
     }
@@ -765,11 +766,12 @@ impl<'ctx> HirCompiler<'ctx> {
         &self,
         completion: PointerValue<'ctx>,
         result: PointerValue<'ctx>,
+        ret: &HirType,
         ramp: bool,
     ) -> Result<(), String> {
         self.builder
             .build_call(
-                self.module.get_function("thaw_promise_resolve").unwrap(),
+                self.promise_resolve_function(ret),
                 &[completion.into(), result.into()],
                 "resolve_completion",
             )
@@ -1031,6 +1033,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     self.resolve_async_completion(
                         completion,
                         self.async_completion_result(frame, plan)?,
+                        &plan.ret,
                         function.get_type().get_return_type().is_some(),
                     )?;
                     self.builder.position_at_end(continue_block);

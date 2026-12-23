@@ -129,6 +129,9 @@ const PENDING_EXCEPTION_VALUE_TAG_SYMBOL: &str = "__thaw_pending_exception_value
 const PENDING_EXCEPTION_F64_SYMBOL: &str = "__thaw_pending_exception_f64";
 const PENDING_EXCEPTION_I64_SYMBOL: &str = "__thaw_pending_exception_i64";
 const PENDING_EXCEPTION_BOOL_SYMBOL: &str = "__thaw_pending_exception_bool";
+/// `thaw_promise_resolve` for a value that may be a thaw-js thenable (see `promise_resolve_function`).
+const DYNAMIC_RESOLVE_JSON: &str = "__thaw_resolve_dynamic_json";
+const DYNAMIC_RESOLVE_JS_VALUE: &str = "__thaw_resolve_dynamic_js_value";
 
 /// Byte size of an array's length header (a single `i64`) that precedes its
 /// elements in the arena-allocated buffer. See the module doc for the layout.
@@ -1157,6 +1160,8 @@ impl<'ctx> HirCompiler<'ctx> {
         }
         // Polls the C `main` did not keep (Lambda, library exports) are dead weight.
         self.prune_arena_polls(false);
+        // every use of thaw-js has been seen by now
+        self.emit_dynamic_resolve_bodies()?;
 
         // These four are declared weak so a pure-native program (no JS engine) links without the thaw-js
         // archive; once the program uses thaw-js, a weak reference would not pull their definitions out

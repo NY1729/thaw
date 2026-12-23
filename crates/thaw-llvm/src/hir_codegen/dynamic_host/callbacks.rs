@@ -2404,9 +2404,11 @@ impl<'ctx> HirCompiler<'ctx> {
     /// Settles a thaw-js pending `Promise<resolved>` from its JSON text (or an error text).
     /// `body(promise, json_text)` decodes and resolves; `settler(promise, json_text, err_text)`
     /// is the address handed to the host, and releases the watcher's retain on exit.
+    /// `from_handle`: the text is a handle id (`thaw_tjs_watch_thenable`), read into `resolved`.
     fn compile_thaw_js_pending_settler(
         &mut self,
         resolved: &HirType,
+        from_handle: bool,
     ) -> Result<PointerValue<'ctx>, String> {
         let n = self.next_lambda;
         self.next_lambda += 1;
@@ -2451,6 +2453,30 @@ impl<'ctx> HirCompiler<'ctx> {
                         .build_float_to_signed_int(id, self.context.i64_type(), "tjs_settle_handle")
                         .map_err(|error| error.to_string())?
                         .into()
+                } else if from_handle {
+                    let id = self.compile_json_value_to_native(json, &HirType::F64)?.into_float_value();
+                    let id = self.builder
+                        .build_float_to_signed_int(id, self.context.i64_type(), "tjs_settle_handle")
+                        .map_err(|error| error.to_string())?;
+                    let value = self.builder
+                        .build_call(
+                            self.module.get_function("thaw_json_from_borrowed_handle").unwrap(),
+                            &[id.into()],
+                            "tjs_settle_value",
+                        )
+                        .map_err(|error| error.to_string())?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or("thaw_json_from_borrowed_handle returned no value")?;
+                    // the Json holds its own reference
+                    self.builder
+                        .build_call(
+                            self.module.get_function("thaw_tjs_release_handle").unwrap(),
+                            &[id.into()],
+                            "tjs_settle_release_handle",
+                        )
+                        .map_err(|error| error.to_string())?;
+                    value
                 } else {
                     self.compile_typed_dynamic_result(json, resolved)?
                 };

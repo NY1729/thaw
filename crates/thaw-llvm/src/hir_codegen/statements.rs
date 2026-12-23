@@ -677,6 +677,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     self.resolve_async_completion(
                         completion,
                         result,
+                        &ret,
                         function.get_type().get_return_type().is_some(),
                     )?;
                     return Ok(true);

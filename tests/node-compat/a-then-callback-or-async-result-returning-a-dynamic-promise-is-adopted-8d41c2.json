@@ -1,0 +1,5 @@
+{
+  "name": "a then callback or async result returning a dynamic promise is adopted",
+  "expect": "matched",
+  "source": "import * as t from 'node:timers/promises'; const m: any = t; async function g(): Promise<any> { return m.setTimeout(1, 'fn'); } async function main(): Promise<void> { console.log(await Promise.resolve().then(() => m.setTimeout(1, 'then'))); const f = async () => m.setTimeout(1, 'arrow'); console.log(await f()); console.log(await g()); console.log(await new Promise<any>((r) => r(m.setTimeout(1, 'new')))); const n: any = await Promise.resolve().then(() => m.setTimeout(1, 41)); console.log(n + 1, typeof n); try { await Promise.resolve().then(() => m.setTimeout(-1, 'x', { signal: 1 })); } catch (e: any) { console.log('caught', e.code, e instanceof TypeError); } }"
+}
