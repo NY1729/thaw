@@ -6432,7 +6432,25 @@ impl<'a> FnLowerer<'a> {
                                     format!("argument {} of `{callee_name}` is invalid: {error}", i + 1)
                                 })?;
                         }
-                        let value = if promoted_typed_callback {
+                        // Untyped JS: a parameter typed by its default, passed something else. Record it so
+                        // the inference loop widens the parameter to `any`; converting here would change
+                        // the value (`null` to the default, `'z'` to `NaN`).
+                        let widens_default = match self.call_constraints {
+                            Some(constraints)
+                                if is_default_typed_parameter(&callee_name, i)
+                                    && !argument_keeps_default_type(declared, &actual) =>
+                            {
+                                constraints.borrow_mut().push(CallConstraint::Parameter(
+                                    callee_name.clone(),
+                                    i,
+                                    actual.clone(),
+                                    (call.span.lo.0, call.span.hi.0),
+                                ));
+                                true
+                            }
+                            _ => false,
+                        };
+                        let value = if promoted_typed_callback || widens_default {
                             Ok(value)
                         } else if jit_structural_class_object {
                             self.coerce_jit_structural_class_argument(value, declared)

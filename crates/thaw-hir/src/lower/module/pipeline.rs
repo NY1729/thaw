@@ -2738,7 +2738,9 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
         };
         for global in globals {
             let ty = global_types.get_mut(&global.name).unwrap();
-            if hir_type_contains_dynamic(ty) && *ty != global.ty {
+            // A callable whose return type is still unknown does not accept the converged one later.
+            let premature = matches!(global.ty, HirType::CallableFunction(..)) && hir_type_contains_dynamic(&global.ty);
+            if hir_type_contains_dynamic(ty) && *ty != global.ty && !premature {
                 *ty = global.ty;
                 changed = true;
             }
@@ -2835,6 +2837,8 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
                 }
             }
         }
+        // Default-typed parameters handed a value whose type has not converged.
+        let mut unresolved_defaults = Vec::new();
         for constraint in call_constraints.into_inner() {
             match constraint {
                 CallConstraint::Generic(callee, types) => {
@@ -2854,6 +2858,9 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
                 }
                 CallConstraint::Parameter(callee, index, actual, call_range) => {
                     if actual == HirType::Dynamic {
+                        if is_default_typed_parameter(&callee, index) {
+                            unresolved_defaults.push((callee, index));
+                        }
                         continue;
                     }
                     // A generator whose yield type has not converged yet (`numbers(3)` before `numbers` is
@@ -2904,6 +2911,16 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
                             index + 1, call_range.0, call_range.1,
                         ));
                     }
+                }
+            }
+        }
+        // Nothing else moves and a type is still unknown: it becomes `any` below, so the parameter does too.
+        if !changed {
+            for (callee, index) in unresolved_defaults {
+                let param = &mut signatures.get_mut(&callee).unwrap().params[index];
+                if *param != HirType::Json {
+                    *param = HirType::Json;
+                    changed = true;
                 }
             }
         }

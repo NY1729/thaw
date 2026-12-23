@@ -6211,6 +6211,37 @@ fn top_level_const_arrow_params_are_inferred_from_call_sites_in_js_programs() {
 }
 
 #[test]
+fn js_default_typed_parameters_widen_only_for_another_type_or_unseen_callers() {
+    let module = thaw_parser::parse_typescript(
+        r#"
+        function same(n = 1) { return n * 2; }
+        function text(s = "a") { return s; }
+        function other(n = 1) { return n; }
+        function held(n = 1) { return n; }
+        function main(): void {
+            console.log(same(), same(2), same(undefined), text("b"), other(null));
+            const h = held;
+        }
+        "#,
+    )
+    .expect("parse error");
+    crate::set_implicit_any(true);
+    let result = lower_module(&module);
+    crate::set_implicit_any(false);
+    let program = result.expect("lowers");
+    let param = |name: &str| program.functions.iter().find(|f| f.name == name).unwrap().params[0].ty.clone();
+    let is = |name: &str, ty: HirType| param(name) == ty || param(name) == HirType::Optional(Box::new(ty));
+    // uniformly typed and only called directly: the native type stays
+    assert!(is("same", HirType::F64), "{:?}", param("same"));
+    assert!(is("text", HirType::Str), "{:?}", param("text"));
+    assert!(is("other", HirType::Json), "{:?}", param("other"));
+    assert!(is("held", HirType::Json), "{:?}", param("held"));
+    // the body of the widened one applies the default without converting back to `number`
+    let other = program.functions.iter().find(|f| f.name == "other").unwrap();
+    assert!(!format!("{:?}", other.body).contains("JsonToNumber"), "{:?}", other.body);
+}
+
+#[test]
 fn truthy_narrowed_nullable_regex_match_member_reads_groups() {
     let program = lower(
         r#"function f(re: RegExp, s: string, ok: boolean): string {
