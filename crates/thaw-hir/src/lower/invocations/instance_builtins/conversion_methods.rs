@@ -1088,6 +1088,12 @@ impl<'a> FnLowerer<'a> {
                 (receiver, receiver_type) = self.lower_union_array_sequence(receiver, members)?;
             }
         }
+        // A function value's own properties are on its JS wrapper, which a Json view asks.
+        if is_function_value_type(&receiver_type) {
+            let wrapper = self.coerce_to_declared(&HirType::JsValue, receiver)?;
+            receiver = self.coerce_to_declared(&HirType::Json, wrapper)?;
+            receiver_type = HirType::Json;
+        }
         if matches!(receiver_type, HirType::Array(_)) {
             return Ok(HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_array_has_own".into())),
