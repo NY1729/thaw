@@ -401,6 +401,8 @@ pub fn strengthen_pins(owner: usize) {
 /// Enables invocation tracing before module initialization allocates values.
 #[no_mangle]
 pub extern "C" fn thaw_arena_enable_tracing() {
+    // a slab taken before tracing was on is not zeroed
+    drop_slab();
     TRACING.with(|tracing| tracing.set(true));
 }
 
@@ -1028,8 +1030,13 @@ pub extern "C" fn thaw_arena_set_memory_limit(max_bytes: usize, hook: extern "C"
 /// registered process-lifetime root on the same thread.
 #[no_mangle]
 pub extern "C" fn thaw_arena_alloc(size: usize, align: usize) -> *mut u8 {
+    let mut zeroed = false;
     let pointer = match slab_alloc(size, align) {
-        Some(pointer) => pointer,
+        Some(pointer) => {
+            // a tracing slab was zeroed when it was taken, and its memory is handed out once
+            zeroed = true;
+            pointer
+        }
         None => {
             let Ok(layout) = Layout::from_size_align(size, align) else {
                 return std::ptr::null_mut();
@@ -1067,7 +1074,9 @@ pub extern "C" fn thaw_arena_alloc(size: usize, align: usize) -> *mut u8 {
     stats::ALLOCS.with(|c| c.set(c.get() + 1));
     stats::BYTES_TOTAL.with(|c| c.set(c.get() + size as u64));
     if is_tracing() {
-        unsafe { pointer.write_bytes(0, size) };
+        if !zeroed {
+            unsafe { pointer.write_bytes(0, size) };
+        }
         // 0 marks "identity unavailable" once the serial counter is exhausted.
         let serial = NEXT_ALLOCATION_ID.with(|next| match next.get().checked_add(1) {
             Some(serial) => {
@@ -1117,6 +1126,10 @@ fn slab_alloc_refill(size: usize, align: usize) -> Option<*mut u8> {
     let slab = ARENA
         .with(|arena| arena.borrow_mut().try_alloc_layout(layout).ok())?
         .as_ptr() as usize;
+    if is_tracing() {
+        // traced allocations are scanned conservatively and must start zeroed: once per slab, not per allocation
+        unsafe { (slab as *mut u8).write_bytes(0, SLAB_BYTES) };
+    }
     SLAB_BASE.set(slab);
     let start = (slab + SLAB_BYTES - size) & !(align - 1);
     SLAB_CURSOR.set(start);
@@ -1343,22 +1356,33 @@ const MAX_FRESH_RUNS: usize = 32;
 
 fn split_runs(records: &[PendingAllocation]) -> Vec<FreshRun> {
     let mut runs: Vec<FreshRun> = Vec::new();
-    for (index, record) in records.iter().enumerate() {
-        let end = record.base + record.size;
-        match runs.last_mut() {
-            Some(run) if record.base < records[index - 1].base => {
-                run.end = index + 1;
-                run.lo = run.lo.min(record.base);
-                run.hi = run.hi.max(end);
-            }
-            _ => runs.push(FreshRun {
-                start: index,
-                end: index + 1,
-                lo: record.base,
-                hi: end,
-            }),
+    let Some(first) = records.first() else {
+        return runs;
+    };
+    // the open run lives in locals; a record whose base does not descend from the previous one closes it
+    let (mut start, mut lo, mut hi, mut previous) =
+        (0, first.base, first.base + first.size, first.base);
+    for (index, record) in records.iter().enumerate().skip(1) {
+        if record.base < previous {
+            lo = lo.min(record.base);
+            hi = hi.max(record.base + record.size);
+        } else {
+            runs.push(FreshRun {
+                start,
+                end: index,
+                lo,
+                hi,
+            });
+            (start, lo, hi) = (index, record.base, record.base + record.size);
         }
+        previous = record.base;
     }
+    runs.push(FreshRun {
+        start,
+        end: records.len(),
+        lo,
+        hi,
+    });
     runs
 }
 
@@ -1992,6 +2016,32 @@ mod external_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Traced allocations start zeroed even though a slab is zeroed once, not per allocation: across a reset (the
+    /// slab's memory is reused dirty) and when tracing is switched on after a slab was already taken.
+    #[test]
+    fn traced_slab_allocations_are_zeroed_after_reset_and_late_tracing() {
+        let dirty = |count: usize| {
+            for _ in 0..count {
+                let pointer = thaw_arena_alloc(24, 8);
+                unsafe { pointer.write_bytes(0xAB, 24) };
+            }
+        };
+        dirty(10);
+        thaw_arena_enable_tracing();
+        let check = |count: usize| {
+            for _ in 0..count {
+                let pointer = thaw_arena_alloc(24, 8);
+                assert!(unsafe { std::slice::from_raw_parts(pointer, 24) }
+                    .iter()
+                    .all(|byte| *byte == 0));
+                unsafe { pointer.write_bytes(0xCD, 24) };
+            }
+        };
+        check(2000);
+        thaw_arena_reset();
+        check(2000);
+    }
+
     /// Small allocations come from slabs: across slab refills they must stay aligned and disjoint, and a reset must
     /// not keep handing out pieces of the discarded slab.
     #[test]

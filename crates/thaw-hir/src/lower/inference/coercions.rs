@@ -1679,7 +1679,7 @@ impl<'a> FnLowerer<'a> {
             && (matches!(
                 inferred,
                 HirType::Array(_) | HirType::Tuple(_) | HirType::Object(_) | HirType::Dictionary(_)
-                    | HirType::F64 | HirType::Bool
+                    | HirType::F64 | HirType::Bool | HirType::Undefined | HirType::Null
             ) || matches!(&inferred, HirType::Optional(inner)
                 if matches!(inner.as_ref(), HirType::F64 | HirType::Bool | HirType::Str)))
         {
