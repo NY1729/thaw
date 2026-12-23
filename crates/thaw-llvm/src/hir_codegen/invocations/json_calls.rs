@@ -90,15 +90,16 @@ impl<'ctx> HirCompiler<'ctx> {
                     args,
                     "JSON.stringify",
                 )?;
-                return self.compile_check_json_stringify_error(result);
+                return self.compile_json_text_result(result);
             }
             "__thaw_json_stringify_plain" => {
                 // no host or cycle error is possible for a plain tree
-                return self.compile_single_arg_call(
+                let result = self.compile_single_arg_call(
                     "thaw_json_stringify_plain",
                     args,
                     "JSON.stringify plain",
-                );
+                )?;
+                return self.adopt_owned_string(result);
             }
             "__thaw_json_encode" => {
                 let result = self.compile_single_arg_call(
@@ -106,7 +107,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     args,
                     "JSON encode",
                 )?;
-                return self.compile_check_json_stringify_error(result);
+                return self.compile_json_text_result(result);
             }
             "__thaw_json_typeof" => {
                 let value = self.compile_single_arg_call("thaw_json_typeof", args, "JSON typeof")?;
@@ -114,7 +115,8 @@ impl<'ctx> HirCompiler<'ctx> {
             }
             "__thaw_json_object_tag" => {
                 let value = self.compile_single_arg_call("thaw_json_object_tag", args, "JSON object tag")?;
-                return self.compile_check_json_host_error(value, None);
+                let value = self.compile_check_json_host_error(value, None)?;
+                return self.adopt_owned_string(value);
             }
             "__thaw_json_as_bigint_i64" => {
                 let [json] = args else {
@@ -143,8 +145,9 @@ impl<'ctx> HirCompiler<'ctx> {
                     "thaw_json_receiver_number", args, "JSON number");
             }
             "__thaw_json_error_to_string" => {
-                return self.compile_single_arg_call(
-                    "thaw_json_error_to_string", args, "caught JSON toString");
+                let result = self.compile_single_arg_call(
+                    "thaw_json_error_to_string", args, "caught JSON toString")?;
+                return self.adopt_owned_string(result);
             }
             "__thaw_json_error_stack" => {
                 return self.compile_single_arg_call(
@@ -637,7 +640,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     .try_as_basic_value()
                     .basic()
                     .ok_or_else(|| String::from("JSON.stringify returned no value"))?;
-                return self.compile_check_json_stringify_error(result);
+                return self.compile_json_text_result(result);
             }
             "__thaw_json_stringify_string_space" => {
                 let [value, space] = args else {
@@ -658,7 +661,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     .try_as_basic_value()
                     .basic()
                     .ok_or_else(|| String::from("JSON.stringify returned no value"))?;
-                return self.compile_check_json_stringify_error(result);
+                return self.compile_json_text_result(result);
             }
             "__thaw_json_stringify_keys" => {
                 let [value, keys] = args else {
@@ -679,7 +682,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     .try_as_basic_value()
                     .basic()
                     .ok_or_else(|| String::from("JSON.stringify returned no value"))?;
-                return self.compile_check_json_stringify_error(result);
+                return self.compile_json_text_result(result);
             }
             "__thaw_json_stringify_keys_number_space"
             | "__thaw_json_stringify_keys_string_space" => {
@@ -704,7 +707,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     .try_as_basic_value()
                     .basic()
                     .ok_or_else(|| String::from("JSON.stringify returned no value"))?;
-                return self.compile_check_json_stringify_error(result);
+                return self.compile_json_text_result(result);
             }
             "__thaw_json_array_join" => {
                 let [value, separator] = args else {
@@ -712,7 +715,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 };
                 let value = self.compile_expr(value)?;
                 let separator = self.compile_expr(separator)?;
-                return self
+                let result = self
                     .builder
                     .build_call(
                         self.module.get_function("thaw_json_array_join").unwrap(),
@@ -722,7 +725,8 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map_err(|error| error.to_string())?
                     .try_as_basic_value()
                     .basic()
-                    .ok_or_else(|| "thaw_json_array_join returned no value".to_string());
+                    .ok_or_else(|| "thaw_json_array_join returned no value".to_string())?;
+                return self.adopt_owned_string(result);
             }
             "__thaw_json_is_plain" => {
                 let [value] = args else {
@@ -1375,6 +1379,33 @@ impl<'ctx> HirCompiler<'ctx> {
             _ => {}
         }
         unreachable!("JSON call name was checked before dispatch")
+    }
+
+    /// Turns an owned string a runtime call returned into an arena string that generated code may
+    /// keep (null stays null).
+    pub(super) fn adopt_owned_string(
+        &mut self,
+        owned: BasicValueEnum<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        self.builder
+            .build_call(
+                self.module.get_function("thaw_cstring_adopt").unwrap(),
+                &[owned.into()],
+                "adopted_string",
+            )
+            .map_err(|error| error.to_string())?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "thaw_cstring_adopt returned no value".to_string())
+    }
+
+    /// The text of a user-visible `JSON.stringify`.
+    fn compile_json_text_result(
+        &mut self,
+        result: BasicValueEnum<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let text = self.compile_check_json_stringify_error(result)?;
+        self.adopt_owned_string(text)
     }
 
     fn compile_check_json_stringify_error(

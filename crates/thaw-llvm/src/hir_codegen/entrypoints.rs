@@ -557,6 +557,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .basic()
             .ok_or("thaw_json_stringify did not return a value")?;
         let text = self.compile_check_json_stringify_error(text)?;
+        let text = self.adopt_owned_string(text)?;
         self.builder
             .build_return(Some(&text))
             .map_err(|error| error.to_string())?;

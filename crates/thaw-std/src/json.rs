@@ -5008,6 +5008,32 @@ pub unsafe extern "C" fn thaw_json_destroy(value: *mut Value) {
     }
 }
 
+/// Moves an owned string that generated code keeps as a language value into the arena, like every
+/// other native string: nothing frees it otherwise. Temporaries use `thaw_cstring_destroy` instead.
+///
+/// # Safety
+///
+/// As for `thaw_cstring_destroy`; `value` is consumed.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_cstring_adopt(value: *mut c_char) -> *const c_char {
+    if value.is_null() {
+        return value;
+    }
+    let copy =
+        thaw_arena::arena_string(unsafe { thaw_arena::NativeStr::from_ptr(value) }.to_bytes());
+    if copy.is_null() {
+        return value;
+    }
+    if let Some(identity) = thaw_arena::native_error_alias(value as usize) {
+        thaw_arena::register_native_error_alias(copy, identity);
+    }
+    if PLAIN_FRAMED_STRINGS.with(|set| set.borrow().contains(&(value as usize))) {
+        note_plain_framed_string(copy);
+    }
+    unsafe { thaw_arena::destroy_string(value) };
+    copy
+}
+
 /// # Safety
 ///
 /// `value` must be null or an owned pointer returned by `CString::into_raw`
