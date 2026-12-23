@@ -8552,7 +8552,8 @@ pub(crate) fn frame_error(
         }
     }
     // The copy of a live native Error names it, so compiled code gets that Error back (its props, `===`).
-    if let Some(id) = native_error_target(it, object, "") {
+    // Not when the bag has hidden notes of its own (`\0emit`, ...): the native Error does not have them.
+    if let Some(id) = native_error_target(it, object, "").filter(|_| !bag.contains("\"\\u0000")) {
         let entry = format!("\"\\u0000id\":{id}");
         bag = match bag.strip_prefix('{') {
             Some(rest) => format!("{{{entry},{rest}"),
