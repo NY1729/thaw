@@ -7242,6 +7242,11 @@ fn error_object(it: &mut Interp, tagged: &str, id_hint: Option<u64>) -> Result<V
             let err = it.construct(&ctor, &[Value::str(message)])?;
             if let (Some(id), Value::Object(o)) = (native_id, &err) {
                 crate::put_hidden(o, NATIVE_ID_KEY, Value::Number(id as f64));
+                // entries of reclaimed native Errors go, checked at each doubling
+                if it.native_errors.len() >= 64 && it.native_errors.len().is_power_of_two() {
+                    it.native_errors
+                        .retain(|id, _| !thaw_arena::was_reclaimed(*id as usize));
+                }
                 it.native_errors
                     .insert(id, (name.to_string(), message.to_string(), err.clone()));
             }
@@ -7536,6 +7541,33 @@ unsafe fn owned_text_lossy(pointer: *const c_char) -> String {
     String::from_utf8_lossy(thaw_arena::NativeStr::from_ptr(pointer).to_bytes()).into_owned()
 }
 
+/// A compiled throw of an `any` holding a native Error: its packet names the Json box, and the result text is
+/// only what the console would print. The framed text of the live Error (props and identity) instead.
+fn thrown_native_error_text(
+    packet: Option<&thaw_arena::exception::ExceptionPacket>,
+) -> Option<String> {
+    let packet = packet?;
+    if packet.tag != 7 || packet.object == 0 || packet.native != 0 || packet.aggregate != 0 {
+        return None;
+    }
+    // SAFETY: the symbol, when present, is thaw-std's `thaw_json_borrowed_tracked_error_text`, which reads
+    // only a tracked Json root and returns null or a NUL-terminated arena string.
+    #[cfg(unix)]
+    unsafe {
+        let sym = crate::host_symbol(c"thaw_json_borrowed_tracked_error_text");
+        if sym.is_null() {
+            return None;
+        }
+        let text = std::mem::transmute::<
+            *mut c_void,
+            unsafe extern "C" fn(*const c_void) -> *const c_char,
+        >(sym)(packet.object as *const c_void);
+        (!text.is_null()).then(|| owned_text_lossy(text))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
 /// Unwrap a callback result string: a thrown error (arena packet or `\u{2}` framing) becomes a JS throw.
 pub(crate) fn take_callback_result(
     it: &mut Interp,
@@ -7560,6 +7592,7 @@ pub(crate) fn take_callback_result(
         return Err(Ctl::Throw(reason));
     }
     if packet.is_some() || out.starts_with('\u{2}') {
+        let out = thrown_native_error_text(packet.as_deref()).unwrap_or(out);
         return Err(packet_error(it, packet, &out));
     }
     Ok((!out.is_empty()).then_some(out))
@@ -8304,6 +8337,7 @@ fn call_compiled(it: &mut Interp, id: usize, this: &Value, args: &[Value]) -> R<
         return Err(Ctl::Throw(reason));
     }
     if packet.is_some() || out.starts_with('\u{2}') {
+        let out = thrown_native_error_text(packet.as_deref()).unwrap_or(out);
         return Err(packet_error(it, packet, &out));
     }
     if out.is_empty() {
@@ -8510,13 +8544,26 @@ pub(crate) fn frame_error(
     // The retired-engine bridge's property bag: strings, numbers, booleans, null and objects of the error (own and
     // inherited enumerable), serialized with the realm's JSON.stringify so nested objects (axios `response`) survive.
     let g = Value::Object(it.global_object.clone());
+    let mut bag = String::new();
     if let Ok(helper) = it.get(&g, "__thaw_error_properties_json") {
         if let Ok(Value::Str(json)) = it.call(&helper, &g, std::slice::from_ref(v)) {
-            if !json.is_empty() && &*json != "{}" {
-                framed.push('\u{5}');
-                framed.push_str(&json);
+            if &*json != "{}" {
+                bag = json.to_string();
             }
         }
+    }
+    // The copy of a live native Error names it, so compiled code gets that Error back (its props, `===`).
+    // Not when the bag has hidden notes of its own (`\0emit`, ...): the native Error does not have them.
+    if let Some(id) = native_error_target(it, object, "").filter(|_| !bag.contains("\"\\u0000")) {
+        let entry = format!("\"\\u0000id\":{id}");
+        bag = match bag.strip_prefix('{') {
+            Some(rest) => format!("{{{entry},{rest}"),
+            None => format!("{{{entry}}}"),
+        };
+    }
+    if !bag.is_empty() {
+        framed.push('\u{5}');
+        framed.push_str(&bag);
     }
     // `name: message` as the built-in `Error.prototype.toString` writes it: the thrown object's own
     // `toString` is user code a host error report must not run
