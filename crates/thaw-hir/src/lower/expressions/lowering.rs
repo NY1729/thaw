@@ -2827,7 +2827,11 @@ impl<'a> FnLowerer<'a> {
                     // Built-in Error objects and subclasses share a physical
                     // prefix, but subtype ancestry lives in the allocation
                     // identity table. A tagged-looking string is not proof.
-                    if extends_error_family && matches!(value_type, HirType::Object(_)) {
+                    // (A JS-base instance inherits `Error` through its realm base, which the table does not know.)
+                    if extends_error_family
+                        && matches!(value_type, HirType::Object(_))
+                        && !(has_js_base(&value_type) && is_error_family_name(class.sym.as_ref()))
+                    {
                         let name = format!("__thaw_instanceof_error_{}", self.next_binding);
                         self.next_binding += 1;
                         self.scope.insert(name.clone(), value_type.clone());
@@ -2923,7 +2927,10 @@ impl<'a> FnLowerer<'a> {
                                 }));
                             if !answer {
                                 // an ancestor of the base (`Readable` for a `Transform` subclass): the realm knows the chain
-                                let value = self.coerce_to_declared(&HirType::JsValue, value)?;
+                                let value = HirExpr::Call(
+                                    Box::new(HirExpr::Var(crate::compiler_helpers::AOT_BASE_HANDLE.into())),
+                                    vec![value],
+                                );
                                 return self.dynamic_value_check_by_name(class.sym.as_ref(), value);
                             }
                             let name = format!("__thaw_instanceof_object_{}", self.next_binding);

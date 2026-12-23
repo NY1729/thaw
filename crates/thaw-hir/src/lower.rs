@@ -167,6 +167,10 @@ pub(crate) fn js_class_value_key(simple: &str) -> Option<String> {
 /// class's generated constructor: `__thaw_class_ctor_<hex of "$new$pkg::Class">` (a JS-realm class
 /// reached through its dispatcher) or a typed `$new$` symbol with optional `$overload`/`$arity` suffixes.
 pub(crate) fn imported_class_key(name: &str) -> Option<String> {
+    // A hoisted `extends <value>` expression: the key names the global holding the base class.
+    if name.starts_with(CLASS_BASE_GLOBAL_PREFIX) {
+        return Some(format!("{VALUE_BASE_KEY_PREFIX}{name}"));
+    }
     let bare = name
         .strip_prefix("__thawmod")
         .and_then(|rest| rest.split_once('_'))

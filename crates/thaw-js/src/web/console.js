@@ -71,6 +71,7 @@ function errorHandler(self) {
 }
 
 function Console(options) {
+  if (!new.target) return new Console(...arguments);
   let stdout = options;
   let stderr = arguments[1];
   let ignoreErrors = arguments[2];

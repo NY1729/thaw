@@ -49,6 +49,82 @@
 /// Hidden field holding `new.target` (the most derived AOT class's JS-visible function).
 const NEW_TARGET_FIELD: &str = "__thaw_new_target";
 
+/// The module constant holding the value of class `C`'s heritage expression (`__thaw_class_base_C`).
+const CLASS_BASE_GLOBAL_PREFIX: &str = "__thaw_class_base_";
+/// `value::<global>`: the base key of a class whose base is that constant's value, not a `<pkg>::<Class>` export.
+const VALUE_BASE_KEY_PREFIX: &str = "value::";
+
+/// The base constructor handle named by a JS-base key.
+fn js_base_value(key: &str) -> HirExpr {
+    match key.strip_prefix(VALUE_BASE_KEY_PREFIX) {
+        Some(global) => HirExpr::Var(global.to_string()),
+        None => HirExpr::Call(
+            Box::new(HirExpr::Var("getDynamicValue".into())),
+            vec![HirExpr::Lit(HirLit::Str(key.to_string()))],
+        ),
+    }
+}
+
+/// `class C extends <value>` (a variable holding a class, `DOMException`, any other expression) becomes
+/// `const __thaw_class_base_C = <value>; class C extends __thaw_class_base_C`, so the heritage is evaluated
+/// once, where the class is defined, and the class is an ordinary JS-base class.
+// ponytail: module-level classes only; a class inside a function keeps the unsupported-base diagnostic.
+fn hoist_class_base_values(module: &mut Module) {
+    let mut classes = HashSet::new();
+    let mut values = HashSet::new();
+    for item in &module.body {
+        match item {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Class(class))) => {
+                classes.insert(class.ident.sym.to_string());
+            }
+            ModuleItem::Stmt(Stmt::Decl(Decl::Var(declaration))) => {
+                values.extend(declaration.decls.iter().filter_map(|declarator| match &declarator.name {
+                    Pat::Ident(binding) => Some(binding.id.sym.to_string()),
+                    _ => None,
+                }));
+            }
+            _ => {}
+        }
+    }
+    let mut body = Vec::with_capacity(module.body.len());
+    for mut item in std::mem::take(&mut module.body) {
+        if let ModuleItem::Stmt(Stmt::Decl(Decl::Class(declaration))) = &mut item {
+            if let Some(base) = &mut declaration.class.super_class {
+                let value_base = match base.as_ref() {
+                    Expr::Ident(ident) => {
+                        let name = ident.sym.as_ref();
+                        !classes.contains(name)
+                            && imported_class_key(name).is_none()
+                            && (values.contains(name) || DYNAMIC_OPAQUE_CTORS.contains(&name))
+                    }
+                    Expr::Member(_) | Expr::Call(_) | Expr::Paren(_) => true,
+                    _ => false,
+                };
+                if value_base {
+                    let global = format!("{CLASS_BASE_GLOBAL_PREFIX}{}", declaration.ident.sym);
+                    let ident = swc_ecma_ast::Ident::new_no_ctxt(global.as_str().into(), swc_common::DUMMY_SP);
+                    let init = std::mem::replace(base, Box::new(Expr::Ident(ident.clone())));
+                    declaration.class.super_type_params = None;
+                    body.push(ModuleItem::Stmt(Stmt::Decl(Decl::Var(Box::new(swc_ecma_ast::VarDecl {
+                        span: swc_common::DUMMY_SP,
+                        ctxt: Default::default(),
+                        kind: swc_ecma_ast::VarDeclKind::Const,
+                        declare: false,
+                        decls: vec![swc_ecma_ast::VarDeclarator {
+                            span: swc_common::DUMMY_SP,
+                            name: Pat::Ident(ident.into()),
+                            init: Some(init),
+                            definite: false,
+                        }],
+                    })))));
+                }
+            }
+        }
+        body.push(item);
+    }
+    module.body = body;
+}
+
 /// The `<pkg>::<Class>` key of the JS-realm class at the root of `ty`'s chain, when it has one.
 fn js_base_key(ty: &HirType) -> Option<String> {
     let HirType::Object(fields) = ty else { return None };
@@ -102,10 +178,7 @@ impl FnLowerer<'_> {
             this_type.clone(),
             NEW_TARGET_FIELD.to_string(),
         );
-        let base_constructor = HirExpr::Call(
-            Box::new(HirExpr::Var("getDynamicValue".into())),
-            vec![HirExpr::Lit(HirLit::Str(key.to_string()))],
-        );
+        let base_constructor = self.coerce_to_declared_aliasing(&HirType::JsValue, js_base_value(key))?;
         let value = HirExpr::Call(
             Box::new(HirExpr::Var(crate::compiler_helpers::CONSTRUCT_DERIVED.into())),
             vec![base_constructor, json_args, new_target, HirExpr::Var(this_name.clone())],
@@ -198,10 +271,7 @@ impl FnLowerer<'_> {
             type_args: None,
         });
         let result = self.lower_expr(&forwarded)?;
-        let base_constructor = HirExpr::Call(
-            Box::new(HirExpr::Var("getDynamicValue".into())),
-            vec![HirExpr::Lit(HirLit::Str(key))],
-        );
+        let base_constructor = self.coerce_to_declared_aliasing(&HirType::JsValue, js_base_value(&key))?;
         Ok(Some(self.wrap_call_argument_bindings(
             result,
             &[(proto, HirType::JsValue, base_constructor)],

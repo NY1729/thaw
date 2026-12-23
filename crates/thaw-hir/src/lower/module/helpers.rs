@@ -765,6 +765,10 @@ fn native_collection_base_type(
         .as_ref()
         .map(|params| params.params.as_slice())
         .unwrap_or_default();
+    // A JavaScript `extends Array` has no type argument to write: its elements are `any`.
+    if base_name == "Array" && params.is_empty() && crate::lower::implicit_any() {
+        return Ok(Some(HirType::Array(Box::new(HirType::Json))));
+    }
     if params.len() != arity {
         return Err(format!(
             "class `{class}` needs explicit type arguments: `extends {base_name}<{}>`",
