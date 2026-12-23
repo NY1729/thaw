@@ -189,7 +189,7 @@ const CASES: &[(&str, Option<FallbackReason>, &str)] = &[
     ),
     (
         "function f() { for (let i = 0; i < 2; i++) { var g = () => i } return g }",
-        Some(R::InnerFunction),
+        None,
         "g:slot i:scoped",
     ),
     // inner functions compile
@@ -206,7 +206,7 @@ const CASES: &[(&str, Option<FallbackReason>, &str)] = &[
     ),
     (
         "function f(a) { var g = () => a; { let a = 2; a } return g }",
-        Some(R::InnerFunction),
+        None,
         "a:scoped a:scoped g:slot",
     ),
     (
@@ -216,7 +216,7 @@ const CASES: &[(&str, Option<FallbackReason>, &str)] = &[
     ),
     (
         "function f() { { let k = 1; var g = () => k } return g }",
-        Some(R::InnerFunction),
+        None,
         "g:slot k:scoped",
     ),
     // inner functions compile

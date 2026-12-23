@@ -67,11 +67,6 @@ impl Gen {
         }
     }
 
-    /// Whether code is being generated at the top of the function body (no block scope open).
-    pub(crate) fn at_fn_top(&self) -> bool {
-        self.scopes.len() == 1
-    }
-
     /// Whether `name` is a scoped name (see `scoped`).
     pub(crate) fn is_scoped(&self, name: &str) -> bool {
         self.scoped.contains(name)

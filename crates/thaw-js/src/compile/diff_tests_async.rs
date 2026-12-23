@@ -87,3 +87,20 @@ fn sloppy_this_is_boxed_for_every_primitive_including_symbols() {
         1,
     );
 }
+
+#[test]
+fn captured_block_bindings_across_await() {
+    let src = r#"
+        async function f() {
+            var fs = [];
+            for (let i = 0; i < 3; i++) { await null; fs.push(() => i) }
+            for (const x of [3, 4]) { const y = await x; fs.push(async () => y + x) }
+            return Promise.all(fs.map(g => g()));
+        }
+        f().then(v => console.log('' + v));
+        f().then(v => console.log('' + v));
+    "#;
+    assert_eq!(same(src, 1), ["0,1,2,6,8", "0,1,2,6,8"]);
+    let (_, _, it) = run_mode(src, CompileMode::On);
+    assert_eq!(it.cstats.rejected(FallbackReason::InnerFunction), 0);
+}
