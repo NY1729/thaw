@@ -11,7 +11,7 @@ use super::gen::{self, reject, Gen, CG};
 use super::num::{self, Bl};
 use super::pat;
 use super::{bx, Ex, Flow, Frame, St, CR};
-use crate::{Ctl, Interp, Value};
+use crate::{Ctl, Interp, Scope, Value};
 
 fn mk_st<F>(f: F) -> St
 where
@@ -46,7 +46,55 @@ fn block(g: &mut Gen, stmts: &[a::Stmt]) -> CG<St> {
     g.push();
     let list = body(g, stmts);
     g.pop();
-    Ok(seq(list?))
+    Ok(block_scope(captured_lexicals(g, stmts), seq(list?)))
+}
+
+/// The `let`/`const` names a statement list declares that an inner closure references.
+fn captured_lexicals(g: &Gen, stmts: &[a::Stmt]) -> Vec<Rc<str>> {
+    let mut names = crate::lexical_names(stmts);
+    names.retain(|n| g.is_scoped(n));
+    names
+}
+
+/// The captured names a binding pattern declares.
+fn captured_in(g: &Gen, p: &a::Pat) -> Vec<Rc<str>> {
+    let mut names = Vec::new();
+    super::analyze::pat_names(p, &mut names);
+    names
+        .into_iter()
+        .filter(|n| g.is_scoped(n))
+        .map(Into::into)
+        .collect()
+}
+
+/// Opens a child of the frame's scope with `names` in their temporal dead zone, as `Interp::declare_tdz` does;
+/// returns the scope to restore.
+fn enter_scope(f: &mut Frame, names: &[Rc<str>]) -> Rc<Scope> {
+    let s = Scope::new(Some(f.scope.clone()));
+    for n in names {
+        s.declare_rc(n.clone(), Value::Hole, true);
+    }
+    std::mem::replace(&mut f.scope, s)
+}
+
+/// `inner` in a scope of its own when it declares a captured name: a fresh one on every run, so closures made in
+/// different runs (loop iterations) keep different bindings.
+fn block_scope(names: Vec<Rc<str>>, inner: St) -> St {
+    if names.is_empty() {
+        return inner;
+    }
+    mk_st(move |it, f| {
+        let outer = enter_scope(f, &names);
+        let r = inner(it, f);
+        f.scope = outer;
+        r
+    })
+}
+
+/// CreatePerIterationEnvironment: the loop scope is replaced by a copy under the same parent.
+fn next_iteration(f: &mut Frame) {
+    let parent = f.scope.parent.clone().expect("a loop scope has a parent");
+    f.scope = f.scope.copy_of(parent);
 }
 
 pub(crate) fn compile(g: &mut Gen, s: &a::Stmt) -> CG<St> {
@@ -227,9 +275,17 @@ fn do_while_stmt(g: &mut Gen, w: &a::DoWhileStmt) -> CG<St> {
 fn for_stmt(g: &mut Gen, fs: &a::ForStmt) -> CG<St> {
     // the head's `let`/`const` live in their own block scope, as the interpreter's `cur` scope does
     g.push();
-    let r = for_parts(g, fs);
+    let names = match &fs.init {
+        Some(a::VarDeclOrExpr::VarDecl(v)) if !matches!(v.kind, a::VarDeclKind::Var) => v
+            .decls
+            .iter()
+            .flat_map(|d| captured_in(g, &d.name))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let r = for_parts(g, fs, !names.is_empty());
     g.pop();
-    r
+    Ok(block_scope(names, r?))
 }
 
 /// The right operand of a fusable loop test: a Number literal or a frame slot.
@@ -311,7 +367,8 @@ fn fuse_header(g: &Gen, fs: &a::ForStmt) -> Option<Header> {
     })
 }
 
-fn for_parts(g: &mut Gen, fs: &a::ForStmt) -> CG<St> {
+/// `per_iter`: a closure captures a head binding, so every iteration gets its own copy of the loop scope.
+fn for_parts(g: &mut Gen, fs: &a::ForStmt, per_iter: bool) -> CG<St> {
     let init: Option<St> = match &fs.init {
         Some(a::VarDeclOrExpr::VarDecl(v)) => Some(var_decl(g, v)?),
         Some(a::VarDeclOrExpr::Expr(e)) => {
@@ -331,7 +388,7 @@ fn for_parts(g: &mut Gen, fs: &a::ForStmt) -> CG<St> {
         Some(e) => Some(num::discard(g, e)?),
         None => None,
     };
-    let hdr = fuse_header(g, fs);
+    let hdr = if per_iter { None } else { fuse_header(g, fs) };
     let body = loop_body(g, &fs.body)?;
     let (test, update) = match (hdr, test, update) {
         (Some(h), Some(t), Some(u)) => return Ok(fused_for(init, h, t, u, body)),
@@ -340,6 +397,10 @@ fn for_parts(g: &mut Gen, fs: &a::ForStmt) -> CG<St> {
     Ok(mk_st(move |it, f| {
         if let Some(i) = &init {
             i(it, f)?;
+        }
+        // closures made in the initializer keep the initial bindings
+        if per_iter {
+            next_iteration(f);
         }
         loop {
             bx(it.check_deadline())?;
@@ -350,6 +411,9 @@ fn for_parts(g: &mut Gen, fs: &a::ForStmt) -> CG<St> {
             }
             if let Some(out) = after_body(body(it, f)?) {
                 return Ok(out);
+            }
+            if per_iter {
+                next_iteration(f);
             }
             if let Some(u) = &update {
                 u(it, f)?;
@@ -515,7 +579,8 @@ fn try_stmt(g: &mut Gen, t: &a::TryStmt) -> CG<St> {
 
 type Handler = Box<dyn Fn(&mut Interp, &mut Frame, Value) -> CR<Flow>>;
 
-/// `catch (p) { body }`: the parameter and the body's names share one block scope.
+/// `catch (p) { body }`: the parameter and the body's names share one block scope (slot-wise); captured ones get
+/// the interpreter's parameter scope, with the body's own lexicals in a child of it.
 fn catch_clause(g: &mut Gen, h: &a::CatchClause) -> CG<Handler> {
     g.push();
     let r = (|| {
@@ -524,22 +589,61 @@ fn catch_clause(g: &mut Gen, h: &a::CatchClause) -> CG<Handler> {
             None => None,
         };
         let body = seq(body(g, &h.body.stmts)?);
+        let body = block_scope(captured_lexicals(g, &h.body.stmts), body);
+        let names = h
+            .param
+            .as_ref()
+            .map_or_else(Vec::new, |p| captured_in(g, p));
         Ok(Box::new(move |it: &mut Interp, f: &mut Frame, v: Value| {
-            if let Some(b) = &bind {
-                b(it, f, v)?;
-            }
-            body(it, f)
+            bind_and_run(&names, bind.as_ref(), &body, it, f, v)
         }) as Handler)
     })();
     g.pop();
     r
 }
 
+/// Binds one value and runs the body, in a fresh scope when a closure captures one of the bound `names`.
+fn bind_and_run(
+    names: &[Rc<str>],
+    bind: Option<&pat::Bind>,
+    body: &St,
+    it: &mut Interp,
+    f: &mut Frame,
+    v: Value,
+) -> CR<Flow> {
+    let outer = (!names.is_empty()).then(|| enter_scope(f, names));
+    let r = match bind.map_or(Ok(()), |b| b(it, f, v)) {
+        Ok(()) => body(it, f),
+        Err(e) => Err(e),
+    };
+    if let Some(outer) = outer {
+        f.scope = outer;
+    }
+    r
+}
+
 /// `for (head of right) body` / `for (head in right) body`. The head's `let`/`const` live in a scope of their
-/// own that starts after `right`; the interpreter's per-iteration scope is unobservable (captures are refused).
+/// own that starts after `right` (where a captured one is in its TDZ), and are fresh in every iteration.
 fn for_each(g: &mut Gen, head: &a::ForHead, right: &a::Expr, body: &a::Stmt, of: bool) -> CG<St> {
-    let right = expr::compile(g, right)?;
+    let mut right = expr::compile(g, right)?;
     g.push();
+    let names = match head {
+        a::ForHead::VarDecl(v) if !matches!(v.kind, a::VarDeclKind::Var) => v
+            .decls
+            .iter()
+            .flat_map(|d| captured_in(g, &d.name))
+            .collect(),
+        _ => Vec::<Rc<str>>::new(),
+    };
+    if !names.is_empty() {
+        let (inner, names) = (right, names.clone());
+        right = Box::new(move |it, f| {
+            let outer = enter_scope(f, &names);
+            let r = inner(it, f);
+            f.scope = outer;
+            r
+        });
+    }
     let r = (|| {
         let bind: pat::Bind = match head {
             a::ForHead::VarDecl(v) => match v.decls.as_slice() {
@@ -565,16 +669,16 @@ fn for_each(g: &mut Gen, head: &a::ForHead, right: &a::Expr, body: &a::Stmt, of:
         };
         let body = loop_body(g, body)?;
         Ok(if of {
-            for_of_loop(right, bind, body)
+            for_of_loop(right, names, bind, body)
         } else {
-            for_in_loop(right, bind, body)
+            for_in_loop(right, names, bind, body)
         })
     })();
     g.pop();
     r
 }
 
-fn for_in_loop(right: Ex, bind: pat::Bind, body: St) -> St {
+fn for_in_loop(right: Ex, names: Vec<Rc<str>>, bind: pat::Bind, body: St) -> St {
     mk_st(move |it, f| {
         let target = right(it, f)?;
         let keys = bx(it.for_in_keys(&target))?;
@@ -583,8 +687,8 @@ fn for_in_loop(right: Ex, bind: pat::Bind, body: St) -> St {
             if !bx(it.for_in_still_present(&target, &key))? {
                 continue;
             }
-            bind(it, f, Value::Str(key.into()))?;
-            if let Some(out) = after_body(body(it, f)?) {
+            let v = Value::Str(key.into());
+            if let Some(out) = after_body(bind_and_run(&names, Some(&bind), &body, it, f, v)?) {
                 return Ok(out);
             }
         }
@@ -592,15 +696,15 @@ fn for_in_loop(right: Ex, bind: pat::Bind, body: St) -> St {
     })
 }
 
-fn for_of_loop(right: Ex, bind: pat::Bind, body: St) -> St {
+fn for_of_loop(right: Ex, names: Vec<Rc<str>>, bind: pat::Bind, body: St) -> St {
     mk_st(move |it, f| {
         let iterable = right(it, f)?;
         // arrays, strings and the built-in collections (live for Array/Set/Map), nothing to close
         if let Some(mut items) = it.iter_items_live(&iterable) {
             while let Some(item) = items.next(it) {
                 bx(it.check_deadline())?;
-                bind(it, f, item)?;
-                if let Some(out) = after_body(body(it, f)?) {
+                let flow = bind_and_run(&names, Some(&bind), &body, it, f, item)?;
+                if let Some(out) = after_body(flow) {
                     return Ok(out);
                 }
             }
@@ -620,10 +724,7 @@ fn for_of_loop(right: Ex, bind: pat::Bind, body: St) -> St {
                 return Ok(Flow::Next);
             }
             let item = bx(it.get(&result, "value"))?;
-            let outcome = match bind(it, f, item) {
-                Ok(()) => body(it, f).map(after_body),
-                Err(e) => Err(e),
-            };
+            let outcome = bind_and_run(&names, Some(&bind), &body, it, f, item).map(after_body);
             match outcome {
                 Ok(None) => {}
                 Ok(Some(out)) => {

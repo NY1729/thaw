@@ -1,7 +1,7 @@
 //! PR A of the inner-function plan (TJ157): analysis bookkeeping only. Name levels, `needs_scope` and the
-//! `ScopedBlock` blocker bit are checked here; the verdicts stay pinned by analyze_tests.rs.
+//! verdict of a captured block binding are checked here; the other verdicts stay pinned by analyze_tests.rs.
 
-use super::{analyze, CompileMode, FallbackReason as R, Interp};
+use super::{analyze, CompileMode, Interp};
 use crate::{FuncDef, Kind, Value};
 use std::rc::Rc;
 
@@ -63,24 +63,12 @@ fn needs_scope_follows_captures_strictness_and_this() {
 }
 
 #[test]
-fn scoped_block_is_a_blocker_bit_never_the_verdict() {
+fn captured_block_binding_compiles() {
     let src =
         "function f() { var fs = []; for (let i = 0; i < 2; i++) { fs.push(() => i) } return fs }";
-    let plan = analyze(&def_of(src));
-    assert_eq!(plan.verdict(), Err(R::InnerFunction));
-    assert_eq!(plan.all_reasons(), vec![R::InnerFunction, R::ScopedBlock]);
-
+    assert_eq!(analyze(&def_of(src)).verdict(), Ok(()));
     let mut it = Interp::with_compile_mode(CompileMode::On);
     it.compile_after = 1;
     it.run(&format!("{src}\nf(); f();")).unwrap();
-    let s = &it.cstats;
-    assert_eq!(s.rejected(R::InnerFunction), 1);
-    assert_eq!(s.rejected(R::ScopedBlock), 0);
-    assert_eq!(s.any_functions(R::ScopedBlock), 1);
-    assert_eq!(s.sole_functions(R::ScopedBlock), 0);
-    assert_eq!(s.compiled(), 0);
-    // the new counters stay out of the report while they are zero
-    let text = s.report();
-    assert!(text.contains("scoped-block"), "{text}");
-    assert!(!text.contains("thaw-js compile scopes"), "{text}");
+    assert!(it.cstats.compiled() >= 1);
 }
