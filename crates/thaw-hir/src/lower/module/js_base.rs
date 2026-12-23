@@ -144,6 +144,39 @@ fn has_js_base(ty: &HirType) -> bool {
 }
 
 impl FnLowerer<'_> {
+    /// A function value as its JS wrapper, anything else unchanged.
+    fn function_value_as_js_value(&mut self, value: HirExpr) -> Result<HirExpr, String> {
+        if is_function_value_type(&self.infer_expr_type(&value)?) {
+            return self.coerce_to_declared(&HirType::JsValue, value);
+        }
+        Ok(value)
+    }
+
+    /// `F.prototype` of a `function` (a declaration, or an expression using `this`): the wrapper has none, so
+    /// the first read defines Node's `{ constructor: F }`. Arrows and async functions keep `undefined`.
+    // ponytail: only reads written `F.prototype`; a constructor handed to JS before any such read has none.
+    fn lower_function_prototype_read(
+        &mut self,
+        object: &Expr,
+        object_type: &HirType,
+    ) -> Result<Option<HirExpr>, String> {
+        let Expr::Ident(ident) = object else { return Ok(None) };
+        let name = ident.sym.as_ref();
+        let declared = !self.scope.contains_key(&self.resolve_binding(name))
+            && self.signatures.get(name).is_some_and(|signature| !signature.is_extern && !signature.is_async)
+            && !self.signatures.contains_key(&class_constructor_symbol(name));
+        if !declared && !matches!(object_type, HirType::FunctionWithThis(..)) {
+            return Ok(None);
+        }
+        let read = capture_snippet_expr(&format!(
+            "((f: any) => {{ const realm: any = Object; if (!realm.hasOwn(f, 'prototype')) {{ \
+             const prototype: any = realm.create(realm.prototype, {{ constructor: {{ value: f, writable: true, \
+             configurable: true }} }}); realm.defineProperty(f, 'prototype', {{ value: prototype, writable: true }}); \
+             }} return f.prototype; }})({name})"
+        ));
+        self.lower_expr(&read).map(Some)
+    }
+
     /// The wire arguments of a dynamic construction as one `Json` array (spread arguments splice).
     fn dynamic_construct_json_args(
         &mut self,

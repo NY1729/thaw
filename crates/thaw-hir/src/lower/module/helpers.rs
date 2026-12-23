@@ -715,6 +715,11 @@ fn native_base_type(ty: &HirType) -> Option<&HirType> {
         .map(|(_, ty)| ty)
 }
 
+/// A function value with a fixed signature: it has no native property storage.
+fn is_function_value_type(ty: &HirType) -> bool {
+    matches!(ty, HirType::Function(..) | HirType::CallableFunction(..) | HirType::FunctionWithThis(..))
+}
+
 /// `Map`/`Set`/`Array`: the builtin a class extending one of them inherits its
 /// `Symbol.toStringTag` (`[object Map]`) from.
 fn native_base_tag(ty: &HirType) -> Option<&'static str> {

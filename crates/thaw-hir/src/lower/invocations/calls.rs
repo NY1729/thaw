@@ -3683,7 +3683,11 @@ impl<'a> FnLowerer<'a> {
                     let realm_fetch = (!self.scope.contains_key("fetch"))
                         .then(|| Self::realm_fetch_call(&member.obj))
                         .flatten();
-                    if realm_fetch.is_some() || receiver_is_dynamic {
+                    // `f.then(..)` on a function value calls its own property, not a Promise method.
+                    let function_receiver = self
+                        .peek_type_without_lowering(&member.obj)
+                        .is_some_and(|ty| is_function_value_type(&ty));
+                    if realm_fetch.is_some() || receiver_is_dynamic || function_receiver {
                         let receiver = realm_fetch.unwrap_or_else(|| member.obj.as_ref().clone());
                         return self.lower_dynamic_value_method_call(
                             &receiver,
@@ -4316,7 +4320,26 @@ impl<'a> FnLowerer<'a> {
                     }
                     _ => return Err("unsupported member call property".into()),
                 };
-                format!("{}.{}", obj.sym, prop.sym)
+                let name = format!("{}.{}", obj.sym, prop.sym);
+                // `f.add(..)` where `add` is a property stored on the function value `f`.
+                if !self.signatures.contains_key(&name)
+                    && !matches!(prop.sym.as_ref(), "call" | "apply" | "bind" | "toString")
+                    && (self
+                        .peek_type_without_lowering(&member.obj)
+                        .is_some_and(|ty| is_function_value_type(&ty))
+                        // a declared function (not a class, not an ambient one)
+                        || (!self.scope.contains_key(obj.sym.as_ref())
+                            && self.signatures.get(obj.sym.as_ref()).is_some_and(|signature| !signature.is_extern)
+                            && !self.signatures.contains_key(&class_constructor_symbol(obj.sym.as_ref()))))
+                {
+                    return self.lower_dynamic_value_method_call(
+                        &member.obj,
+                        prop.sym.as_ref(),
+                        &call.args,
+                        expected_return_hint.as_ref(),
+                    );
+                }
+                name
             }
             _ => return Err(
                 "unsupported call target (only plain identifiers and supported console methods are supported)"
