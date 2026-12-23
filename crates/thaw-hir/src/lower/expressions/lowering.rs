@@ -3177,6 +3177,7 @@ impl<'a> FnLowerer<'a> {
                 let value = match bin.op {
                     BinaryOp::In => {
                         rhs = self.index_store_json_view(rhs)?;
+                        rhs = self.function_value_as_js_value(rhs)?;
                         let mut right_type = self.infer_expr_type(&rhs)?;
                         if let HirType::Union(members) = &right_type {
                             if members
@@ -3910,6 +3911,7 @@ impl<'a> FnLowerer<'a> {
                         return Err("native `delete` requires a JSON or dictionary property".into());
                     };
                     let object = self.lower_expr(&member.obj)?;
+                    let object = self.function_value_as_js_value(object)?;
                     let object_type = self.infer_expr_type(&object)?;
                     if matches!(object_type, HirType::JsValue | HirType::Dynamic) {
                         let key = match &member.prop {

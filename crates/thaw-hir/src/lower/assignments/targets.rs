@@ -41,6 +41,10 @@ impl<'a> FnLowerer<'a> {
         object_type: HirType,
         computed: &ComputedPropName,
     ) -> Result<Target, String> {
+        if is_function_value_type(&object_type) {
+            let object = self.coerce_to_declared(&HirType::JsValue, object)?;
+            return self.lower_computed_target_from_receiver(object, HirType::JsValue, computed);
+        }
         if let Some(base @ HirType::Array(_)) = native_base_type(&object_type).cloned() {
             let object = HirExpr::PropAccess(
                 Box::new(object),
@@ -155,6 +159,11 @@ impl<'a> FnLowerer<'a> {
             if layout != object_type {
                 return self.lower_member_target_from_receiver(member, object, layout);
             }
+        }
+        // `fn.count = 0`: a function value's properties live on its JS wrapper (one per function).
+        if is_function_value_type(&object_type) {
+            let object = self.coerce_to_declared(&HirType::JsValue, object)?;
+            return self.lower_member_target_from_receiver(member, object, HirType::JsValue);
         }
         // `stack[i] = v` / `stack.length = n` on a class extending `Array`
         // write through to the wrapped array.

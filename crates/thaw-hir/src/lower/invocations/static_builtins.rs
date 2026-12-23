@@ -1554,6 +1554,7 @@ impl<'a> FnLowerer<'a> {
                             );
                         };
                         let target = self.index_store_json_view(target.clone())?;
+                        let target = self.function_value_as_js_value(target)?;
                         let target = &target;
                         // A `Json`/`any` receiver may hold a live native-owner wrapper;
                         // route it through the same dynamic call so the wrapper's own
@@ -2016,16 +2017,20 @@ impl<'a> FnLowerer<'a> {
                         let [target, key, descriptor] = call.args.as_slice() else {
                 return Err("`Object.defineProperty` expects exactly three arguments".into());
                         };
-                        if self.peek_type_without_lowering(&target.expr) == Some(HirType::JsValue) {
+                        if self
+                            .peek_type_without_lowering(&target.expr)
+                            .is_some_and(|ty| ty == HirType::JsValue || is_function_value_type(&ty))
+                        {
                             let label = format!("{}.defineProperty", object.sym);
                 let (arguments, bindings) = self.lower_native_spread_values(&call.args, &label)?;
                             let json_arguments = arguments
                                 .iter()
                                 .map(|argument| {
-                                    if self.infer_expr_type(argument)? == HirType::JsValue {
-                                        Ok(argument.clone())
+                                    let argument = self.function_value_as_js_value(argument.clone())?;
+                                    if self.infer_expr_type(&argument)? == HirType::JsValue {
+                                        Ok(argument)
                                     } else {
-                                        self.coerce_to_declared(&HirType::Json, argument.clone())
+                                        self.coerce_to_declared(&HirType::Json, argument)
                                     }
                                 })
                                 .collect::<Result<Vec<_>, String>>()?;
@@ -5240,7 +5245,8 @@ impl<'a> FnLowerer<'a> {
                         let [value] = arguments.as_slice() else {
                             return Err(format!("`{label}` expects exactly one argument"));
                         };
-                        let mut value = self.index_store_json_view(value.clone())?;
+                        let value = self.index_store_json_view(value.clone())?;
+                        let mut value = self.function_value_as_js_value(value)?;
                         let mut ty = self.infer_expr_type(&value)?;
                         if Self::array_subclass_own_fields(&ty).is_some() {
                             let name = format!("__thaw_subclass_object_{}", self.next_binding);
@@ -5497,7 +5503,8 @@ impl<'a> FnLowerer<'a> {
                         let [value] = arguments.as_slice() else {
                             return Err("`Object.values` expects exactly one argument".into());
                         };
-                        let mut value = self.index_store_json_view(value.clone())?;
+                        let value = self.index_store_json_view(value.clone())?;
+                        let mut value = self.function_value_as_js_value(value)?;
                         let mut ty = self.infer_expr_type(&value)?;
                         if let HirType::Union(members) = &ty {
                 if members
@@ -5623,7 +5630,8 @@ impl<'a> FnLowerer<'a> {
                         let [value] = arguments.as_slice() else {
                             return Err("`Object.entries` expects exactly one argument".into());
                         };
-                        let mut value = self.index_store_json_view(value.clone())?;
+                        let value = self.index_store_json_view(value.clone())?;
+                        let mut value = self.function_value_as_js_value(value)?;
                         let mut ty = self.infer_expr_type(&value)?;
                         if let HirType::Union(members) = &ty {
                 if members
@@ -6033,6 +6041,9 @@ impl<'a> FnLowerer<'a> {
                         }
                         for source in arguments.iter_mut().skip(1) {
                             *source = self.index_store_json_view(source.clone())?;
+                        }
+                        for argument in arguments.iter_mut() {
+                            *argument = self.function_value_as_js_value(argument.clone())?;
                         }
                         let Some((target, sources)) = arguments.split_first() else {
                             return Err("`Object.assign` expects at least one argument".into());
