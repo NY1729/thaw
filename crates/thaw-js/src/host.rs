@@ -3173,7 +3173,15 @@ pub extern "C" fn thaw_tjs_call_graph_result(
                 f = it.get(&this, part).map_err(|c| classify(it, c))?;
             }
             let result = it.call(&f, &this, &args).map_err(|c| classify(it, c))?;
-            let result = adopt_thenable(it, result)?;
+            // Node runs no `then` getter or trap at a plain call: an accessor (or Proxy) `then` stays on the
+            // live handle and is read by `await`; only a data `then` is adopted here.
+            let data_then = matches!(&result, Value::Object(o)
+                if matches!(crate::find_in_chain(o, "then"), Some(Slot::Data(_))));
+            let result = if data_then {
+                adopt_thenable(it, result)?
+            } else {
+                result
+            };
             let result = awaited_held(it, result)?;
             let mut out = WireOut {
                 owner,
