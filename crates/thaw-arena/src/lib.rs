@@ -11,7 +11,7 @@
 
 use std::alloc::Layout;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bumpalo::Bump;
 mod stats;
@@ -773,6 +773,73 @@ thread_local! {
     /// did not allocate them. They are never reclaimed by a reset; the owner unregisters them when it frees them.
     static EXTERNAL_ALLOCATIONS: RefCell<BTreeMap<usize, usize>> = const { RefCell::new(BTreeMap::new()) };
     static EXTERNAL_RELEASE_HOOKS: RefCell<Vec<ExternalReleaseHook>> = const { RefCell::new(Vec::new()) };
+    /// External records their owner is done with (`base -> free`), freed once no traced pointer leads into them.
+    static RETIRED_EXTERNAL: RefCell<BTreeMap<usize, fn(usize)>> = const { RefCell::new(BTreeMap::new()) };
+    /// External records whose words are roots while their owner holds them.
+    static ROOTED_EXTERNAL: RefCell<BTreeSet<usize>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// `register_external_allocation` for a record the program writes arena pointers into (`res.statusMessage = text`),
+/// which the arena does not otherwise see: its words are roots until it is retired or unregistered.
+pub fn register_rooted_external_allocation(base: usize, length: usize) {
+    register_external_allocation(base, length);
+    ROOTED_EXTERNAL.with(|rooted| rooted.borrow_mut().insert(base));
+}
+
+/// Hands the lifetime of the registered external record at `base` to the collector: `free(base)` runs after the
+/// first tracing reset that finds no pointer into the record. Its words are traced while it is still referenced.
+/// `free` must unregister the record. Only call this when resets run (`reclaim_armed`).
+pub fn retire_external_allocation(base: usize, free: fn(usize)) {
+    ROOTED_EXTERNAL.with(|rooted| rooted.borrow_mut().remove(&base));
+    RETIRED_EXTERNAL.with(|retired| retired.borrow_mut().insert(base, free));
+}
+
+/// `(base, length)` of every retired record, by ascending base.
+fn retired_spans() -> Vec<(usize, usize)> {
+    RETIRED_EXTERNAL.with(|retired| {
+        EXTERNAL_ALLOCATIONS.with(|spans| {
+            let spans = spans.borrow();
+            retired
+                .borrow()
+                .keys()
+                .filter_map(|base| spans.get(base).map(|&length| (*base, length)))
+                .collect()
+        })
+    })
+}
+
+/// Pushes every word of the external record at `base`.
+fn push_record_words(base: usize, length: usize, pending: &mut Vec<usize>) {
+    for offset in (0..length.saturating_sub(std::mem::size_of::<usize>() - 1))
+        .step_by(std::mem::size_of::<usize>())
+    {
+        pending.push(unsafe { ((base + offset) as *const usize).read_unaligned() });
+    }
+}
+
+fn push_rooted_record_words(pending: &mut Vec<usize>) {
+    ROOTED_EXTERNAL.with(|rooted| {
+        EXTERNAL_ALLOCATIONS.with(|spans| {
+            let spans = spans.borrow();
+            for base in rooted.borrow().iter() {
+                if let Some(&length) = spans.get(base) {
+                    push_record_words(*base, length, pending);
+                }
+            }
+        })
+    })
+}
+
+/// Frees the retired records among `spans` that the last mark did not reach.
+fn free_unreached_records(spans: &[(usize, usize)], reached: &AddrSet) {
+    for &(base, _) in spans {
+        if reached.contains(&base) {
+            continue;
+        }
+        if let Some(free) = RETIRED_EXTERNAL.with(|retired| retired.borrow_mut().remove(&base)) {
+            free(base);
+        }
+    }
 }
 
 fn external_contains(pointer: usize) -> bool {
@@ -800,6 +867,8 @@ pub fn unregister_external_allocation(base: usize) {
     else {
         return;
     };
+    let _ = RETIRED_EXTERNAL.try_with(|retired| retired.borrow_mut().remove(&base));
+    let _ = ROOTED_EXTERNAL.try_with(|rooted| rooted.borrow_mut().remove(&base));
     let hooks = EXTERNAL_RELEASE_HOOKS
         .try_with(|hooks| hooks.borrow().clone())
         .unwrap_or_default();
@@ -1730,6 +1799,12 @@ fn reset_inner() {
         run_reset_hooks(false);
         return;
     }
+    let retired = retired_spans();
+    let (retired_lo, retired_hi) = match (retired.first(), retired.last()) {
+        (Some(&(lo, _)), Some(&(base, length))) => (lo, base + length - 1),
+        _ => (usize::MAX, 0),
+    };
+    let mut reached_records = AddrSet::default();
     ALLOCATIONS.with(|allocations| {
         let mut allocations = allocations.borrow_mut();
         // Allocations since the last settle are sorted once and consulted in place; only the
@@ -1785,6 +1860,7 @@ fn reset_inner() {
         // example, a Json binding Box plus its root token). Visit the slot
         // address as an owner node as well as visiting its current contents.
         pending.extend(roots.iter().copied());
+        push_rooted_record_words(&mut pending);
         // A conditional pin (`weaken_pin`) is a root only for the part of its count that is not conditional; the
         // conditional part is added below once its owner proved live.
         let weak_pins = WEAK_PINS.with(|weak| weak.borrow().clone());
@@ -1807,6 +1883,16 @@ fn reset_inner() {
         let trace_hooks = TRACE_HOOKS.with(|hooks| hooks.borrow().clone());
         'mark: loop {
             while let Some(pointer) = pending.pop() {
+                // A retired external record lives while something points into it; what it points at lives with it.
+                if pointer >= retired_lo && pointer <= retired_hi {
+                    let after = retired.partition_point(|&(base, _)| base <= pointer);
+                    if let Some(&(base, length)) = after.checked_sub(1).map(|i| &retired[i]) {
+                        if pointer - base < length && reached_records.insert(base) {
+                            pending.push(base);
+                            push_record_words(base, length, &mut pending);
+                        }
+                    }
+                }
                 let found = nearest(pointer);
                 if owners.insert(pointer) {
                     for hook in &trace_hooks {
@@ -1850,6 +1936,7 @@ fn reset_inner() {
                     let word = unsafe { ((start + offset) as *const usize).read_unaligned() };
                     if (word >= arena_lo && word <= arena_hi)
                         || (word >= refs_lo && word <= refs_hi)
+                        || (word >= retired_lo && word <= retired_hi)
                     {
                         pending.push(word);
                     }
@@ -1970,6 +2057,7 @@ fn reset_inner() {
         }
     });
     strings::reset_lengths(true);
+    free_unreached_records(&retired, &reached_records);
     let hooks = stats::stats_enabled().then(std::time::Instant::now);
     run_metadata_reset_hooks(true);
     run_reset_hooks(true);
@@ -2502,6 +2590,43 @@ mod tests {
             assert_eq!((a as *const u64).read(), 0x1122_3344_5566_7788);
             assert_eq!((b as *const u64).read(), 0x99);
         }
+    }
+
+    #[test]
+    fn external_records_root_their_words_and_retired_ones_live_while_referenced() {
+        thread_local! {
+            static FREED: Cell<usize> = const { Cell::new(0) };
+        }
+        fn free(base: usize) {
+            unregister_external_allocation(base);
+            FREED.set(base);
+        }
+        std::thread::spawn(|| {
+            thaw_arena_enable_tracing();
+            let value = thaw_arena_alloc(32, 8) as usize;
+            let record = Box::new([value]);
+            let base = record.as_ptr() as usize;
+            register_rooted_external_allocation(base, 8);
+            thaw_arena_reset();
+            assert!(
+                contains_allocation(value),
+                "a rooted record keeps what it holds"
+            );
+
+            let slot = Box::new(base);
+            unsafe { thaw_arena_register_root(&*slot) };
+            retire_external_allocation(base, free);
+            thaw_arena_reset();
+            assert_eq!(FREED.get(), 0, "a referenced retired record stays");
+            assert!(contains_allocation(value), "and so does what it holds");
+
+            unsafe { thaw_arena_unregister_root(&*slot) };
+            thaw_arena_reset();
+            assert_eq!(FREED.get(), base);
+            assert!(!contains_allocation(value));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

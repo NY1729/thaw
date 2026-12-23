@@ -1291,7 +1291,7 @@ impl RequestContext {
         // The box has a stable address now -- wire every self pointer.
         let context_ptr: *mut RequestContext = &mut *context;
         // The request/response records inside are live-object owners although the arena did not allocate them.
-        thaw_arena::register_external_allocation(
+        thaw_arena::register_rooted_external_allocation(
             context_ptr as usize,
             std::mem::size_of::<RequestContext>(),
         );
@@ -3349,10 +3349,34 @@ enum CallbackOutcome {
     Pending(*mut RequestContext),
 }
 
-/// A handler may keep using `res` after the response ended (`setImmediate(() => res.write(..))`): the record stays valid
-/// for the next 256 finished requests instead of being freed with the call, and `write`/`end` are no-ops by then.
-// ponytail: a bounded ring, not generation handles; a `res` kept past 256 later requests still dangles.
-fn retire_finished_context(context: Box<RequestContext>) {
+/// The server is done with a request, but the program may still hold its `req`/`res` (`res.end()` returns it, a
+/// closure or timer captures it) and `write`/`end` are no-ops by then. With arena reclamation on, the collector
+/// frees the record once nothing points into it.
+// ponytail: without reclamation (no event-loop resets) a bounded ring; a `res` kept past 256 later requests dangles.
+fn retire_finished_context(mut context: Box<RequestContext>) {
+    context.connection = std::ptr::null_mut();
+    context.abandoned = true;
+    if thaw_arena::reclaim_armed() {
+        // Listener roots would pin closures that capture this very `req`/`res`; none can be called any more.
+        context.request_data_listeners = Vec::new();
+        context.request_end_listeners = Vec::new();
+        context.request_error_listeners = Vec::new();
+        context.request_once_callbacks = Vec::new();
+        context.response_listeners = Vec::new();
+        context.request_close_listeners = Vec::new();
+        context.request_aborted_listeners = Vec::new();
+        thaw_arena::note_external_bytes(std::mem::size_of::<RequestContext>());
+        // `req.socket` can be held on its own.
+        if let Some(socket) = context.socket_object.take() {
+            thaw_arena::retire_external_allocation(Box::into_raw(socket) as usize, |base| {
+                drop(unsafe { Box::from_raw(base as *mut SocketObject) })
+            });
+        }
+        thaw_arena::retire_external_allocation(Box::into_raw(context) as usize, |base| {
+            drop(unsafe { Box::from_raw(base as *mut RequestContext) })
+        });
+        return;
+    }
     thread_local! {
         static RECENT: RefCell<std::collections::VecDeque<Box<RequestContext>>> = const { RefCell::new(std::collections::VecDeque::new()) };
     }
@@ -5369,7 +5393,7 @@ fn free_response_context(connection: &mut ConnectionState) {
         if unsafe { (*context).delivery_depth } == 0 {
             // Queued `finish`/`close` listeners still read `res.*` through this context.
             deliver_pending_response_events();
-            unsafe { drop(Box::from_raw(context)) };
+            retire_finished_context(unsafe { Box::from_raw(context) });
         } else {
             PENDING_CONTEXT_FREE.with(|list| list.borrow_mut().push(context));
         }
