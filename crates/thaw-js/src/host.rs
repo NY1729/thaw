@@ -1660,15 +1660,7 @@ impl Package {
                 // an awaited async export: the caller suspends on the pending marker, the host only drains jobs
                 if pending_ok {
                     // a rejection stays a (rejected) promise here: the native side settles its promise with it
-                    match settled_now(it, r.clone()) {
-                        Err(HostError::Thrown(_))
-                            if it.is_promise(&r)
-                                && matches!(it.promise_state(&r), Some(Err(_))) =>
-                        {
-                            r
-                        }
-                        other => other?,
-                    }
+                    settled_now(it, r)?
                 } else {
                     awaited(it, r)?
                 }
@@ -2527,7 +2519,8 @@ fn class_call(
         let result = if flags & 8 != 0 && await_promise && !want_handle {
             // the frame suspends on the marker's native link: the host only drains jobs, it does not run the loop
             let kept = settled_now(it, result)?;
-            if it.is_promise(&kept) && it.promise_state(&kept).is_none() {
+            // pending or rejected: the native promise settles with it
+            if it.is_promise(&kept) {
                 return Ok(pending_marker_json(store_handle(package_handle, kept)));
             }
             kept
@@ -6523,30 +6516,25 @@ fn awaited_held(it: &mut Interp, v: Value) -> Result<Value, HostError> {
         _ => true,
     };
     let out = settled_now(it, v)?;
-    if !was_handled && it.is_promise(&out) && it.promise_state(&out).is_none() {
-        // still pending and nobody observed it: a later rejection is reported as unhandled, like Node
-        if let Value::Object(o) = &out {
-            if let Kind::Promise(d) = &mut *o.kind.borrow_mut() {
-                d.handled = false;
-            }
-        }
+    if !was_handled && it.is_promise(&out) {
+        // nobody observed it yet: a rejection nobody handles is reported as unhandled, like Node
+        it.watch_rejection(&out);
     }
     Ok(out)
 }
 
-/// The value of `v` if its jobs settle it now; a Promise still pending is returned as it is, without driving
-/// timers, sockets or other realms (the caller suspends on it instead).
+/// The value of `v` if its jobs fulfil it now; a Promise still pending, or rejected, is returned as it is (the call
+/// returns it, as in Node, and the caller suspends on it), without driving timers, sockets or other realms.
 fn settled_now(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     if !it.is_promise(&v) {
         return Ok(v);
     }
     it.mark_handled(&v);
     it.run_jobs().map_err(|c| classify(it, c))?;
-    match it.promise_state(&v) {
-        Some(Ok(v)) => Ok(v),
-        Some(Err(e)) => Err(classify(it, Ctl::Throw(e))),
-        None => Ok(v),
-    }
+    Ok(match it.promise_state(&v) {
+        Some(Ok(fulfilled)) => fulfilled,
+        _ => v,
+    })
 }
 
 fn handle_marker_json(id: i64) -> String {

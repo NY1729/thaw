@@ -1,0 +1,5 @@
+{
+  "name": "a dynamic builtin call returning a rejected promise does not throw at the call",
+  "expect": "matched",
+  "source": "import fs from 'node:fs'; import { setTimeout as sleep } from 'node:timers/promises'; process.on('unhandledRejection', (e: any) => console.log('unhandled', e.code)); async function main(): Promise<void> { const p = fs.promises.open(false as any, 'r'); console.log('returned'); try { await p; } catch (e: any) { console.log('await', e.code); } const q = fs.promises.open(false as any, 'r'); console.log(fs.existsSync('/nope')); q.catch((e: any) => console.log('catch', e.code)); const r = fs.promises.stat('/nope'); r.then(() => {}, (e: any) => console.log('then', e.code)); await sleep(5); fs.promises.stat('/nope'); await sleep(5); console.log('end'); }"
+}
