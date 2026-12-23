@@ -1260,6 +1260,10 @@ fn generate_registry_shims_pass(
                 if thaw_js_package
                     && alias_path.is_none()
                     && !thaw_js_mentions(mention_source, &class.name)
+                    // `new EE()` through an import alias needs the constructor too
+                    && !thaw_js_class_aliases(pkg, mention_source, &class.name)
+                        .iter()
+                        .any(|alias| observed_constructor_arities.contains_key(alias))
                 {
                     continue;
                 }
@@ -2058,7 +2062,8 @@ fn generate_registry_shims_pass(
                 .iter()
                 .filter(|class| {
                     !pkg.type_only_value_names.contains(&class.name)
-                        && observed_bare_member_objects.contains(&class.name)
+                        && (observed_bare_member_objects.contains(&class.name)
+                            || thaw_js_package && thaw_js_class_alias_needs_handle(pkg, mention_source, &class.name))
                         && bare_value_class_names.insert(class.name.clone())
                 })
                 .map(|class| thaw_bridge::DtsValue {

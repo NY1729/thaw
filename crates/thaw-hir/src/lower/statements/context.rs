@@ -164,6 +164,7 @@ impl<'a> FnLowerer<'a> {
             generator_yields: None,
             generator_finalizers: HashMap::new(),
             proxy_target_live_handles: HashMap::new(),
+            declared_function_locals: HashSet::new(),
         }
     }
 

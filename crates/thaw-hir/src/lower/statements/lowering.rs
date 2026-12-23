@@ -1852,7 +1852,18 @@ impl<'a> FnLowerer<'a> {
                 Ok(vec![HirStmt::Expr(value)])
             }
             Stmt::Block(block) => self.lower_scoped_stmts(&block.stmts),
-            Stmt::Decl(Decl::Var(var_decl)) => self.lower_var_decl(var_decl),
+            Stmt::Decl(Decl::Var(var_decl)) => {
+                let lowered = self.lower_var_decl(var_decl)?;
+                for declarator in &var_decl.decls {
+                    if let (Pat::Ident(binding), Some(Expr::Fn(function))) =
+                        (&declarator.name, declarator.init.as_deref())
+                    {
+                        let local = self.resolve_binding(binding.id.sym.as_ref());
+                        self.note_declared_function(&function.function, &local);
+                    }
+                }
+                Ok(lowered)
+            }
             Stmt::Decl(Decl::Using(using_decl)) => self.lower_using_decl(using_decl),
             // A nested `function name(...) {...}` declaration. Top-level ones
             // are hoisted into the module's function table; an inner one is
@@ -1868,6 +1879,7 @@ impl<'a> FnLowerer<'a> {
                 if let Some((hir_name, ty, value)) =
                     self.lower_recursive_function_expression(&name, &expression, None, false)?
                 {
+                    self.note_declared_function(&fn_decl.function, &hir_name);
                     return Ok(vec![HirStmt::Let(hir_name, ty, value)]);
                 }
                 // A declared function is a stored value like `const f = (x: any) => ..`.
@@ -1877,6 +1889,7 @@ impl<'a> FnLowerer<'a> {
                 let value = value?;
                 let ty = self.infer_expr_type(&value)?;
                 let hir_name = self.bind_local(&name, ty.clone());
+                self.note_declared_function(&fn_decl.function, &hir_name);
                 Ok(vec![HirStmt::Let(hir_name, ty, value)])
             }
 
