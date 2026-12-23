@@ -1,5 +1,5 @@
 //! Differential tests of compiled functions with inner closures (plan TJ157, PR B: function expressions and
-//! arrows whose captured names are parameters or `var`s). Each program runs under `off` (the reference), `on`
+//! arrows whose captured names are parameters, `var`s, block lexicals or `catch` parameters). Each program runs under `off` (the reference), `on`
 //! and `check`; output and ok-ness must match, and the `on` run must compile the function under test, so a
 //! program cannot pass by staying on the AST. Refused shapes stay on the AST and must say why.
 
@@ -281,27 +281,99 @@ fn refused(src: &str, reason: FallbackReason) {
     );
 }
 
+/// `src` defines `f` (with no output of its own): `f` is run three times and must compile and agree with `off`.
+fn block_case(f: &str, want: &str) {
+    let src = format!("{f}\nfor (var r = 0; r < 3; r++) console.log('' + f());");
+    assert_eq!(same(&src, 1), strs(&[want, want, want]), "{f}");
+    let it = interp(&[&src], CompileMode::On);
+    assert_eq!(it.cstats.rejected(FallbackReason::InnerFunction), 0, "{f}");
+}
+
 #[test]
-fn refused_captured_for_let_stays_on_ast() {
-    refused(
-        "function f() { var fs = []; for (let i = 0; i < 2; i++) { fs.push(function () { return i }) } return fs.length } console.log('' + f());",
-        FallbackReason::InnerFunction,
+fn captured_for_let_is_fresh_per_iteration() {
+    block_case(
+        "function f() { var fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); return fs.map(g => g()) }",
+        "0,1,2",
+    );
+    // the body's write lands in this iteration's binding, and the next one copies it before the update
+    block_case(
+        "function f() { var fs = []; for (let i = 0; i < 6; i++) { fs.push(() => i); i++ } return fs.map(g => g()) }",
+        "1,3,5",
+    );
+    // a closure made in the initializer keeps the initial binding; `continue` still copies
+    block_case(
+        "function f() { var fs = [], first; for (let i = 0, g = () => i; i < 4; i++) { first = g; if (i === 1) continue; fs.push(() => i) } return [first(), ...fs.map(h => h())] }",
+        "0,0,2,3",
+    );
+    // only one head name captured: the loop header is not fused over a stale slot
+    block_case(
+        "function f() { var out = []; for (let i = 0, o = []; i < 3; i++) { o.push(i); out.push(() => o.length) } return out.map(g => g()) }",
+        "3,3,3",
     );
 }
 
 #[test]
-fn refused_captured_block_let_stays_on_ast() {
-    refused(
-        "function f() { var g; { let k = 1; g = function () { return k } } return g() } console.log('' + f());",
-        FallbackReason::InnerFunction,
+fn captured_block_lexicals() {
+    block_case(
+        "function f() { var g; { let k = 1; g = function () { return k } } return g() }",
+        "1",
+    );
+    block_case(
+        "function f() { var fs = [], i = 0; while (i < 3) { const x = i++; fs.push(() => x) } return fs.map(g => g()) }",
+        "0,1,2",
+    );
+    block_case(
+        "function f() { var x = 'o', fs = []; if (true) { let x = 'i'; fs.push(() => x) } fs.push(() => x); return [...fs.map(g => g()), x] }",
+        "i,o,o",
+    );
+    // the temporal dead zone of a captured block binding
+    block_case(
+        "function f() { var g; try { { g = () => k; g(); let k = 1 } } catch (err) { return err.name } }",
+        "ReferenceError",
+    );
+    // a `const` stays read-only through the closure
+    block_case(
+        "function f() { try { { const k = 1; (() => { k = 2 })() } } catch (err) { return err.name } }",
+        "TypeError",
+    );
+    // the scope is restored after `break`, a `throw` and a `finally`
+    block_case(
+        "function f() { var k = 'o', fs = []; for (;;) { let k = 'i'; fs.push(() => k); break } try { { let k = 't'; fs.push(() => k); throw 1 } } catch (e) { fs.push(() => k) } finally { let k = 'n'; fs.push(() => k) } return [k, ...fs.map(g => g())] }",
+        "o,i,t,o,n",
     );
 }
 
 #[test]
-fn refused_captured_catch_param_stays_on_ast() {
-    refused(
-        "function f() { try { throw 1 } catch (e) { return function () { return e } } } console.log('' + f()());",
-        FallbackReason::InnerFunction,
+fn captured_for_of_and_for_in_heads() {
+    block_case(
+        "function f() { var fs = []; for (const x of [1, 2]) fs.push(() => x); for (let k in { a: 1, b: 2 }) fs.push(() => k); return fs.map(g => g()) }",
+        "1,2,a,b",
+    );
+    block_case(
+        "function f() { var fs = []; for (const [a, b = () => a] of [[1], [2]]) fs.push(b); return fs.map(g => g()) }",
+        "1,2",
+    );
+    // a user iterable, left early
+    block_case(
+        "function f() { var closed = 0, fs = []; var it = { [Symbol.iterator]() { return { n: 0, next() { return { value: this.n++, done: false } }, return() { closed++; return {} } } } }; for (const x of it) { fs.push(() => x); if (x === 2) break } return [closed, ...fs.map(g => g())] }",
+        "1,0,1,2",
+    );
+    // the head's names are in their TDZ while the right-hand side runs
+    block_case(
+        "function f() { try { for (const x of [() => x].map(g => g())) return 'no' } catch (err) { return err.name } }",
+        "ReferenceError",
+    );
+}
+
+#[test]
+fn captured_catch_bindings() {
+    block_case(
+        "function f() { try { throw 1 } catch (e) { return (function () { return e })() } }",
+        "1",
+    );
+    block_case(
+        "function f() { var x = 'o'; try { throw {} } catch ({ a = () => x }) { let x = 'body'; return [a(), (() => x)()] } }",
+        "o,body",
     );
 }
 
@@ -314,18 +386,26 @@ fn inner_method_compiles() {
 }
 
 #[test]
-fn refused_inner_generator_stays_on_ast() {
-    refused(
-        "function f() { var g = function* () { yield 1 }; var i = g(); var v = i.next().value; i.next(); return v } console.log('' + f());",
-        FallbackReason::InnerFunction,
+fn inner_generator_compiles() {
+    block_case(
+        "function f() { var g = function* () { yield 1 }; var i = g(); var v = i.next().value; i.next(); return v }",
+        "1",
     );
 }
 
 #[test]
-fn refused_inner_async_stays_on_ast() {
-    refused(
-        "function f() { var g = async function () { return 1 }; return typeof g } console.log('' + f());",
-        FallbackReason::InnerFunction,
+fn inner_async_compiles() {
+    block_case(
+        "function f() { var n = 0, g = async function () { await null; n++ }, h = async () => { await g() }; h(); return typeof g + n }",
+        "function0",
+    );
+}
+
+#[test]
+fn inner_async_and_generator_declarations_compile() {
+    block_case(
+        "function f() { var n = 1; async function a() { await null; n++ } function* g() { yield n } a(); return typeof a + g().next().value }",
+        "function1",
     );
 }
 

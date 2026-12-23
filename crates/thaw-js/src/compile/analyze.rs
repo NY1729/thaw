@@ -60,14 +60,19 @@ impl NameClass {
 }
 
 impl NamePlan {
-    /// Whether a captured name of this kind compiles: function-level names, and the `let`/`const` at the top of
-    /// the body, which the interpreter declares in the call's own scope too. Anything deeper needs a scope per
-    /// block.
+    /// Whether a captured name of this kind compiles: function-level names, `let`/`const` (the body top's are
+    /// declared in the call's scope, deeper ones in a scope per block or iteration) and `catch` parameters.
     pub(crate) fn scoped_ok(&self) -> bool {
         matches!(
             self.kind,
-            DeclKind::Param | DeclKind::Var | DeclKind::SelfName | DeclKind::FnDecl
-        ) || (self.level == 1 && matches!(self.kind, DeclKind::Let | DeclKind::Const))
+            DeclKind::Param
+                | DeclKind::Var
+                | DeclKind::SelfName
+                | DeclKind::FnDecl
+                | DeclKind::Catch
+                | DeclKind::Let
+                | DeclKind::Const
+        )
     }
 }
 
@@ -522,9 +527,9 @@ impl Visit for Walk {
         if self.fn_depth == 0 {
             self.inner_fns += 1;
         }
-        // only a plain function expression is accepted; declarations, methods, accessors (`ok_fn` unset),
-        // async and generator functions stay refused
-        if !std::mem::take(&mut self.ok_fn) || f.is_async || f.is_generator {
+        // only function expressions and body-level declarations are accepted (async and generator ones too: they
+        // are created by the interpreter's own path); methods and accessors (`ok_fn` unset) stay refused
+        if !std::mem::take(&mut self.ok_fn) {
             self.block(FallbackReason::InnerFunction);
         }
         self.impure = true;
@@ -548,9 +553,6 @@ impl Visit for Walk {
     fn visit_arrow_expr(&mut self, n: &a::ArrowExpr) {
         if self.fn_depth == 0 {
             self.inner_fns += 1;
-        }
-        if n.is_async || n.is_generator {
-            self.block(FallbackReason::InnerFunction);
         }
         self.impure = true;
         self.fn_depth += 1;
@@ -637,13 +639,16 @@ impl Visit for Walk {
     }
 
     fn visit_yield_expr(&mut self, n: &a::YieldExpr) {
-        self.block(FallbackReason::Generator);
+        // a nested generator's `yield` is its own
+        if self.fn_depth == 0 {
+            self.block(FallbackReason::Generator);
+        }
         n.visit_children_with(self);
     }
 
     fn visit_await_expr(&mut self, n: &a::AwaitExpr) {
-        // an await of a nested function is that function's (it is blocked as an inner function anyway)
-        if !self.async_fn || self.fn_depth > 0 {
+        // an await of a nested function is that function's
+        if !self.async_fn && self.fn_depth == 0 {
             self.block(FallbackReason::Async);
         }
         // the suspension runs the event loop: user code
@@ -1024,15 +1029,7 @@ pub(crate) fn analyze(def: &FuncDef) -> FnPlan {
             }
         })
         .collect();
-    // A captured name declared in a nested block needs per-iteration or per-block scopes (not modelled yet).
-    // It is a blocker bit only: it never becomes the verdict, so no function changes compiled/not-compiled.
-    if names
-        .iter()
-        .any(|n| n.level >= 2 && n.class == NameClass::Scoped)
-    {
-        blockers |= FallbackReason::ScopedBlock.bit();
-    }
-    // Any captured name `scoped_ok` refuses (block-level, catch, class) keeps the function on the AST.
+    // Any captured name `scoped_ok` refuses (block function, class) keeps the function on the AST.
     if names
         .iter()
         .any(|n| n.class == NameClass::Scoped && !n.scoped_ok())
