@@ -68,7 +68,7 @@ enum MLoc {
 
 pub(crate) fn prop_key(g: &mut Gen, p: &a::MemberProp) -> CG<PropKey> {
     match p {
-        a::MemberProp::Ident(i) => Ok(PropKey::Name(Rc::from(i.sym.as_ref()))),
+        a::MemberProp::Ident(i) => Ok(PropKey::Name(g.name(&i.sym))),
         a::MemberProp::Computed(c) => Ok(match num::operand(g, &c.expr)? {
             Side::N(n) => PropKey::Num(n),
             side => PropKey::Computed(num::side_ex(side)),
@@ -168,10 +168,22 @@ pub(crate) fn read(g: &mut Gen, m: &a::MemberExpr) -> CG<Ex> {
     if let PropKey::Name(name) = &key {
         let name = name.clone();
         let hint = crate::propic::Hint::default();
-        return Ok(mk_ex(move |it, f| {
-            let o = obj(it, f)?;
-            bx(it.get_named(&o, &name, &hint))
-        }));
+        // A local or `this` receiver is borrowed from the frame, not cloned: a read cannot write this frame's
+        // slots (captured variables live in scopes), which the borrow of `f` also enforces.
+        let slot = match &*m.obj {
+            a::Expr::Ident(i) => g.resolve(&i.sym).map(|l| l.slot as usize),
+            _ => None,
+        };
+        return Ok(match slot {
+            Some(k) => mk_ex(move |it, f| bx(it.get_named(&f.slots[k], &name, &hint))),
+            None if matches!(&*m.obj, a::Expr::This(_)) && !g.arrow => {
+                mk_ex(move |it, f| bx(it.get_named(&f.this, &name, &hint)))
+            }
+            None => mk_ex(move |it, f| {
+                let o = obj(it, f)?;
+                bx(it.get_named(&o, &name, &hint))
+            }),
+        });
     }
     Ok(mk_ex(move |it, f| {
         let o = obj(it, f)?;
@@ -310,10 +322,10 @@ pub(crate) fn array(g: &mut Gen, arr: &a::ArrayLit) -> CG<Ex> {
 
 fn prop_name(g: &mut Gen, k: &a::PropName) -> CG<PropKey> {
     Ok(match k {
-        a::PropName::Ident(i) => PropKey::Name(Rc::from(i.sym.as_ref())),
-        a::PropName::Str(s) => PropKey::Name(Rc::from(crate::builtins::wtf8_to_str(&s.value))),
-        a::PropName::Num(n) => PropKey::Name(Rc::from(crate::number_to_string(n.value).as_str())),
-        a::PropName::BigInt(b) => PropKey::Name(Rc::from(b.value.to_string().as_str())),
+        a::PropName::Ident(i) => PropKey::Name(g.name(&i.sym)),
+        a::PropName::Str(s) => PropKey::Name(g.name(&crate::builtins::wtf8_to_str(&s.value))),
+        a::PropName::Num(n) => PropKey::Name(g.name(&crate::number_to_string(n.value))),
+        a::PropName::BigInt(b) => PropKey::Name(g.name(&b.value.to_string())),
         a::PropName::Computed(c) => PropKey::Computed(expr::compile(g, &c.expr)?),
     })
 }
@@ -352,7 +364,7 @@ pub(crate) fn object(g: &mut Gen, o: &a::ObjectLit) -> CG<Ex> {
                 crate::is_anonymous_fn_def(&kv.value),
             ),
             a::Prop::Shorthand(i) => Field::Prop(
-                PropKey::Name(Rc::from(i.sym.as_ref())),
+                PropKey::Name(g.name(&i.sym)),
                 expr::compile(g, &a::Expr::Ident(i.clone()))?,
                 false,
             ),

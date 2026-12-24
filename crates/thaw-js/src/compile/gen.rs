@@ -29,7 +29,11 @@ pub(crate) struct Local {
 
 /// Compile-time environment. `scopes[0]` is the function level (parameters and hoisted `var`s); each block
 /// pushes a level for its own `let`/`const`.
-pub(crate) struct Gen {
+/// `Interp::intern` as handed to the compiler.
+type Intern<'a> = &'a mut dyn FnMut(&str) -> Rc<str>;
+
+pub(crate) struct Gen<'a> {
+    intern: Intern<'a>,
     scopes: Vec<Vec<Local>>,
     next_slot: u32,
     pub(crate) arrow: bool,
@@ -50,9 +54,10 @@ pub(crate) struct Gen {
     pub(crate) elem_built: u64,
 }
 
-impl Gen {
-    fn new(arrow: bool, scoped: HashSet<String>) -> Gen {
+impl<'a> Gen<'a> {
+    fn new(arrow: bool, scoped: HashSet<String>, intern: Intern<'a>) -> Gen<'a> {
         Gen {
+            intern,
             scopes: vec![Vec::new()],
             next_slot: 0,
             arrow,
@@ -65,6 +70,12 @@ impl Gen {
             #[cfg(test)]
             elem_built: 0,
         }
+    }
+
+    /// The interpreter's shared `Rc<str>` of a name. Property names use it too: equal names are then one
+    /// allocation, so a property hit is a pointer compare.
+    pub(crate) fn name(&mut self, name: &str) -> Rc<str> {
+        (self.intern)(name)
     }
 
     /// Whether `name` is a scoped name (see `scoped`).
@@ -145,7 +156,7 @@ pub(crate) fn compile(
         .filter(|n| n.class == NameClass::Scoped)
         .map(|n| n.name.clone())
         .collect();
-    let mut g = Gen::new(def.arrow, scoped);
+    let mut g = Gen::new(def.arrow, scoped, intern);
     g.strict = def.strict;
     // the self name: the prologue stores the callee here, before the parameters; a `var` of the same name reuses it
     let self_slot = plan
@@ -158,7 +169,7 @@ pub(crate) fn compile(
         .names
         .iter()
         .find(|n| n.kind == DeclKind::SelfName && n.class == NameClass::Scoped)
-        .map(|n| intern(&n.name));
+        .map(|n| g.name(&n.name));
     let mut param_slots = Vec::with_capacity(def.params.len());
     let mut scoped_params = Vec::new();
     let mut scoped_vars = Vec::new();
@@ -170,7 +181,7 @@ pub(crate) fn compile(
                 && n.level == 1
                 && matches!(n.kind, DeclKind::Let | DeclKind::Const)
         })
-        .map(|n| intern(&n.name))
+        .map(|n| g.name(&n.name))
         .collect();
     let mut param_binds = Vec::new();
     for (i, p) in def.params.iter().enumerate() {
@@ -182,7 +193,7 @@ pub(crate) fn compile(
                 analyze::pat_names(p, &mut names);
                 for n in &names {
                     if g.is_scoped(n) {
-                        scoped_vars.push(intern(n));
+                        scoped_vars.push(g.name(n));
                     } else {
                         g.declare_fn(n, true);
                     }
@@ -197,7 +208,7 @@ pub(crate) fn compile(
             }
         };
         if g.is_scoped(&b.id.sym) {
-            scoped_params.push((i, intern(&b.id.sym)));
+            scoped_params.push((i, g.name(&b.id.sym)));
             param_slots.push(None);
         } else {
             param_slots.push(Some(g.declare_fn(&b.id.sym, true)));
@@ -205,7 +216,7 @@ pub(crate) fn compile(
     }
     for name in &def.hoisted {
         if g.is_scoped(name) {
-            scoped_vars.push(intern(name));
+            scoped_vars.push(g.name(name));
         } else {
             g.declare_fn(name, true);
         }
@@ -216,7 +227,7 @@ pub(crate) fn compile(
             for s in stmts.iter() {
                 if let a::Stmt::Decl(a::Decl::Fn(f)) = s {
                     if g.is_scoped(&f.ident.sym) {
-                        scoped_vars.push(intern(&f.ident.sym));
+                        scoped_vars.push(g.name(&f.ident.sym));
                     } else {
                         g.declare_fn(&f.ident.sym, true);
                     }
