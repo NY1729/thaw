@@ -70,6 +70,50 @@ function main(): void {
     assert_eq!(stdout, "socket before tick true\nsocket true\ntimeout before end\nstatus 200\n");
 }
 
+/// The agent pool follows Node's: one socket serves the queued requests (a destroyed one reports 'socket hang up'
+/// and hands it on), and a parked socket that receives unsolicited data is destroyed.
+#[test]
+fn node_http_agent_pool_reuses_and_guards_free_sockets() {
+    let (stdout, stderr, code) = run_http_bytes_program(
+        "http-agent-pool",
+        r#"import * as http from 'node:http';
+import * as net from 'node:net';
+function main(): void {
+  const peers: any[] = [];
+  const srv = net.createServer((c: any) => {
+    peers.push(c);
+    c.on('data', () => c.write('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n'));
+  });
+  srv.listen(0, '127.0.0.1', () => {
+    const port = (srv.address() as any).port;
+    const agent: any = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const name = agent.getName({ port, host: '127.0.0.1' });
+    const get = (label: string): any => http.get({ port, host: '127.0.0.1', agent }, (res: any) => {
+      res.resume();
+      res.on('end', () => console.log(label, 'end'));
+    });
+    get('first');
+    const gone = get('gone');
+    gone.on('error', (e: any) => console.log('gone', e.code));
+    gone.destroy();
+    const last = get('last');
+    last.on('close', () => setImmediate(() => {
+      console.log('parked', agent.freeSockets[name].length, peers.length);
+      peers[0].write('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
+      setTimeout(() => {
+        console.log('poisoned socket dropped', !agent.freeSockets[name], agent.totalSocketCount);
+        peers[0].end();
+        srv.close();
+      }, 50);
+    }));
+  });
+}
+"#,
+    );
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert_eq!(stdout, "first end\ngone ECONNRESET\nlast end\nparked 1 1\npoisoned socket dropped true 0\n");
+}
+
 /// An exception thrown inside a request handler is uncaught: stderr names it, the process exits 1 (it used to be
 /// swallowed and the server kept the process alive forever), through a typed handler and an `any` wrapper alike.
 #[test]
