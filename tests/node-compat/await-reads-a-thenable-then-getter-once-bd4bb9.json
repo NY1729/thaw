@@ -1,0 +1,5 @@
+{
+  "name": "await reads a thenable then getter once",
+  "expect": "matched",
+  "source": "let reads = 0;\nconst t = { get then() { reads++; return (r: (v: number) => void) => r(7); } };\nconst mk = (): any => ({ get then() { reads++; return (r: (v: number) => void) => r(8); } });\nasync function main(): Promise<void> {\n  console.log(await t, reads);\n  reads = 0;\n  async function f() { return t; }\n  console.log(await f(), reads);\n  reads = 0;\n  console.log(await Promise.resolve(t), reads);\n  reads = 0;\n  const u: any = t;\n  console.log(await u, reads);\n  reads = 0;\n  console.log(await mk(), reads);\n  reads = 0;\n  async function g(): Promise<any> { return mk(); }\n  console.log(await g(), reads);\n  const plain: any = { then: 1, a: 2 };\n  const same: any = await plain;\n  console.log(same.a, same.then, await (null as any));\n}\n"
+}

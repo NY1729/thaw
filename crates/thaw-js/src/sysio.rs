@@ -592,10 +592,11 @@ const DYNAMIC_HELPERS: &str = r#"
     if (typeof v === 'object') { var n = v.constructor && v.constructor.name; return ' Received an instance of ' + (n || 'Object'); }
     return ' Received type ' + typeof v + ' (' + (typeof v === 'string' ? "'" + v.slice(0, 25) + "'" : String(v)) + ')';
   });
-  put('__thaw_defer_thenable', function (value) {
+  put('__thaw_defer_thenable', function (value, known) {
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
-    var then;
-    try { then = value.then; } catch (error) { return Promise.reject(error); }
+    var then = known;
+    // native `await` passes the `then` it already read, so a getter runs once
+    if (arguments.length < 2) try { then = value.then; } catch (error) { return Promise.reject(error); }
     if (typeof then !== 'function') return value;
     return new Promise(function (resolve, reject) {
       Promise.resolve().then(function () {

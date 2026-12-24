@@ -754,19 +754,20 @@ impl Interp {
                 Err(e) => return Err(e),
             };
             if then.is_callable() {
-                self.rt.micro.borrow_mut().push_back((
-                    self.rt.actx.clone(),
-                    Job::Thenable {
-                        promise: p.clone(),
-                        thenable: v,
-                        then,
-                    },
-                ));
+                self.queue_thenable(p, v, then);
                 return Ok(());
             }
         }
         self.settle(p, PState::Fulfilled(v));
         Ok(())
+    }
+
+    /// The job that settles `p` from a thenable whose `then` has already been read.
+    pub(crate) fn queue_thenable(&mut self, p: &Obj, thenable: Value, then: Value) {
+        self.rt.micro.borrow_mut().push_back((
+            self.rt.actx.clone(),
+            Job::Thenable { promise: p.clone(), thenable, then },
+        ));
     }
 
     /// `resolve` / `reject` function pair sharing one "already resolved" flag.
