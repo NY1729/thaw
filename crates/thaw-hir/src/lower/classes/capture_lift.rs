@@ -693,7 +693,9 @@ impl CaptureLifter {
         // the `__thaw_` suffix is what class name display strips (as for `Box__thaw_f64`): `constructor.name` is `Made`
         let lifted_name = format!("{original}__thaw_lifted{id}");
         let token = format!("__thaw_tok_{id}");
-        let token_method = format!("__thaw_tokof_{id}");
+        // `_read`: the module reads constructors, so instances link their evaluation's prototype when constructed
+        // (`lower_class_constructor`); only the prefix means anything to the engine
+        let token_method = format!("__thaw_tokof_{id}{}", if self.identity { "_read" } else { "" });
         // hidden constructor arguments: base chain first, then own captures, then own token
         let mut arguments = base_arguments;
         for name in &own {
