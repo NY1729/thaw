@@ -961,7 +961,15 @@ impl<'ctx> HirCompiler<'ctx> {
     /// A receiver that is itself a fresh call/property-read result (`c.req.param()`'s `c.req`) is a +1 temporary
     /// nobody else owns: drop it once the call has used it.
     fn release_fresh_receiver(&mut self, expr: &HirExpr, handle: BasicValueEnum<'ctx>) -> Result<(), String> {
-        let fresh = jsvalue_expr_is_fresh(expr)
+        // A callback registration is a +1 too. An open argument scope of this function already releases it
+        // (`track_fresh_event_key_handle`); without one, nothing else would.
+        let registration = matches!(expr, HirExpr::Call(callee, _) if matches!(callee.as_ref(), HirExpr::Var(n) if n.starts_with("registerNativeCallback")))
+            && {
+                let function = self.current_function().get_name().to_string_lossy().into_owned();
+                !self.fresh_event_key_argument_scopes.iter().any(|scope| scope.function_name == function)
+            };
+        let fresh = registration
+            || jsvalue_expr_is_fresh(expr)
             || matches!(expr, HirExpr::Call(callee, _) if matches!(callee.as_ref(), HirExpr::Var(n) if n == "getDynamicProperty"));
         if fresh && handle.is_int_value() {
             self.builder
