@@ -1371,29 +1371,10 @@ impl<'a> FnLowerer<'a> {
                                 });
                                 Some(routed)
                             }
-                            // `res.write(x)` with an `any` chunk: Node rejects anything but a string or a byte view.
-                            ("write", 1, Some(HirType::Json | HirType::JsValue))
-                                if !first_is_bytes
-                                    && !matches!(call.args[0].expr.as_ref(), Expr::Call(inner)
-                                        if matches!(&inner.callee, Callee::Expr(callee) if matches!(callee.as_ref(), Expr::Paren(_)))) =>
-                            {
-                                let snippet = "const __thaw_chunk_check = (c: any): any => { if (c === null) { const e: any = new TypeError('May not write null values to stream'); e.code = 'ERR_STREAM_NULL_VALUES'; throw e; } if (typeof c !== 'string' && (typeof c !== 'object' || typeof c.byteLength !== 'number')) { const r: any = c === undefined ? 'undefined' : typeof c === 'object' ? 'an instance of ' + (c.constructor ? c.constructor.name : 'Object') : typeof c === 'function' ? 'function ' + c.name : 'type ' + typeof c + ' (' + String(c) + ')'; const e: any = new TypeError('The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ' + r); e.code = 'ERR_INVALID_ARG_TYPE'; throw e; } return c; };";
-                                let check = thaw_parser::parse_typescript(snippet).ok().and_then(|module| match module.body.first() {
-                                    Some(ModuleItem::Stmt(Stmt::Decl(Decl::Var(declaration)))) => declaration.decls.first().and_then(|d| d.init.clone()),
-                                    _ => None,
-                                });
-                                check.map(|check| {
-                                    let mut routed = call.clone();
-                                    let argument = routed.args[0].expr.clone();
-                                    *routed.args[0].expr = Expr::Call(CallExpr {
-                                        span: swc_common::DUMMY_SP,
-                                        ctxt: swc_common::SyntaxContext::empty(),
-                                        callee: Callee::Expr(Box::new(Expr::Paren(swc_ecma_ast::ParenExpr { span: swc_common::DUMMY_SP, expr: check }))),
-                                        args: vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: argument }],
-                                        type_args: None,
-                                    });
-                                    routed
-                                })
+                            // `res.write(x)` / `res.end(x)` with an `any` chunk: a byte view goes out byte for byte (a string
+                            // conversion would corrupt it), and `write` rejects anything else as Node does.
+                            ("write" | "end", 1, Some(HirType::Json | HirType::JsValue)) if !first_is_bytes => {
+                                any_chunk_dispatch(call, method_name)
                             }
                             ("end", 1, _) if first_is_bytes => Some(rename("__thaw_endBytes")),
                             ("write", 1, _) if first_is_bytes => Some(rename("__thaw_writeBytes")),
@@ -8120,5 +8101,38 @@ fn legacy_buffer_warning_expr() -> swc_ecma_ast::Expr {
         op: BinaryOp::LogicalOr,
         left: Box::new(flag()),
         right: Box::new(Expr::Seq(SeqExpr { span: DUMMY_SP, exprs: vec![Box::new(mark), Box::new(emit)] })),
+    })
+}
+
+/// Rewrites `res.write(x)` / `res.end(x)` (`x: any`) to a runtime choice between the byte and string entry points.
+fn any_chunk_dispatch(call: &CallExpr, method_name: &str) -> Option<CallExpr> {
+    use swc_ecma_visit::{VisitMut, VisitMutWith};
+    struct Receiver(Expr);
+    impl VisitMut for Receiver {
+        fn visit_mut_expr(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Ident(name) if name.sym == *"__thaw_r") {
+                *expr = self.0.clone();
+            } else {
+                expr.visit_mut_children_with(self);
+            }
+        }
+    }
+    let snippet = if method_name == "write" {
+        "const __thaw_chunk = (c: any) => { if (c === null) { const e: any = new TypeError('May not write null values to stream'); e.code = 'ERR_STREAM_NULL_VALUES'; throw e; } if (typeof c !== 'string' && (typeof c !== 'object' || typeof c.byteLength !== 'number')) { const r: any = c === undefined ? 'undefined' : typeof c === 'object' ? 'an instance of ' + (c.constructor ? c.constructor.name : 'Object') : typeof c === 'function' ? 'function ' + c.name : 'type ' + typeof c + ' (' + String(c) + ')'; const e: any = new TypeError('The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ' + r); e.code = 'ERR_INVALID_ARG_TYPE'; throw e; } return typeof c === 'string' ? __thaw_r.write(String(c)) : __thaw_r.__thaw_writeBytes(c); };"
+    } else {
+        "const __thaw_chunk = (c: any) => c !== null && typeof c === 'object' && typeof c.byteLength === 'number' ? __thaw_r.__thaw_endBytes(c) : __thaw_r.end(String(c ?? ''));"
+    };
+    let module = thaw_parser::parse_typescript(snippet).ok()?;
+    let Some(ModuleItem::Stmt(Stmt::Decl(Decl::Var(declaration)))) = module.body.first() else { return None };
+    let mut arrow = declaration.decls.first()?.init.clone()?;
+    let Callee::Expr(callee) = &call.callee else { return None };
+    let Expr::Member(member) = callee.as_ref() else { return None };
+    arrow.visit_mut_with(&mut Receiver((*member.obj).clone()));
+    Some(CallExpr {
+        span: swc_common::DUMMY_SP,
+        ctxt: swc_common::SyntaxContext::empty(),
+        callee: Callee::Expr(Box::new(Expr::Paren(swc_ecma_ast::ParenExpr { span: swc_common::DUMMY_SP, expr: arrow }))),
+        args: call.args.clone(),
+        type_args: None,
     })
 }

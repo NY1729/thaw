@@ -3175,9 +3175,9 @@ module.exports = async function() {
     var socket = new EventEmitter(), response, errors = 0;
     socket.write = function() { return true; }; socket.destroy = function() { this.emit('close'); };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } }, function(value) {
-      response = value; response.on('error', function(error) { if (error.message === 'Parse Error: Invalid chunk size') errors++; });
+      response = value; response.on('error', function(error) { if (error.message === 'Parse Error: Invalid character in chunk size') errors++; });
     });
-    request.on('error', function(error) { if (error.message === 'Parse Error: Invalid chunk size') errors++; });
+    request.on('error', function(error) { if (error.message === 'Parse Error: Invalid character in chunk size') errors++; });
     request.end(); socket.emit('connect');
     socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n' + token + '\r\nx\r\n0\r\n\r\n'));
     await new Promise(function(resolve) { setTimeout(resolve, 0); });
@@ -3189,6 +3189,36 @@ module.exports = async function() {
     let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
     assert_eq!(result, "[true,true,true]");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
+
+/// Codes and `bytesParsed` are what Node 22 (llhttp) reports for the same bytes (for bytes trailing a complete
+/// response, the last case, `bytesParsed` counts from the leftover instead).
+#[test]
+fn http_client_reports_llhttp_parse_errors() {
+    let dir = temp_registry("builtin_http_client_parse_errors");
+    fs::write(dir.join("index.js"), r#"var http = require('node:http'), EventEmitter = require('node:events');
+module.exports = async function() {
+  var results = [], ok = 'HTTP/1.1 200 OK\r\n';
+  for (var payload of ['bad http', ok + 'Foo: Bar\rContent-Length: 1\r\n\r\n', ok + 'Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n', ok + 'Content-Length: 1\r\nContent-Length: 2\r\n\r\n', ok + 'Bad Header: x\r\n\r\n', ok + 'A: ' + 'a'.repeat(17000), ok + 'Content-Length: 0\r\n\r\nhi world']) {
+    var socket = new EventEmitter(), seen = 'none';
+    socket.write = function() { return true; }; socket.destroy = function() { this.emit('close'); };
+    var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } }, function(response) { response.resume(); });
+    request.on('error', function(error) { seen = error.code + ' ' + error.bytesParsed; });
+    request.end(); socket.emit('connect'); socket.emit('data', Buffer.from(payload));
+    await new Promise(function(resolve) { setTimeout(resolve, 0); });
+    results.push(seen);
+  }
+  return results;
+};"#).unwrap();
+    let empty_node_modules = temp_registry("builtin_http_client_parse_errors_modules");
+    let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js(&bundle);
+    assert_eq!(
+        result,
+        r#"["HPE_INVALID_CONSTANT 0","HPE_LF_EXPECTED 26","HPE_INVALID_TRANSFER_ENCODING 54","HPE_UNEXPECTED_CONTENT_LENGTH 52","HPE_INVALID_HEADER_TOKEN 20","HPE_HEADER_OVERFLOW 17020","HPE_INVALID_CONSTANT 0"]"#
+    );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
