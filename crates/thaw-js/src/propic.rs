@@ -46,6 +46,7 @@ fn plain_like(k: &Kind, key: &str) -> bool {
     }
 }
 
+#[inline(always)]
 fn probe(o: &ObjData, key: &str, cell: &Cell<u32>) -> Probe {
     if o.args_mapped.get() || o.lazy_proto.get() {
         return Probe::Bail;
@@ -89,6 +90,7 @@ fn probe(o: &ObjData, key: &str, cell: &Cell<u32>) -> Probe {
 
 /// The value of `key` along the prototype chain when every object on the way is an ordinary data holder; `None`
 /// sends the read to `Interp::get` (accessors, proxies, exotic kinds, large objects).
+#[inline]
 fn fast(o: &Obj, key: &str, hint: &Hint) -> Option<Value> {
     match probe(o, key, &hint.own) {
         Probe::Hit(v) => return Some(v),
