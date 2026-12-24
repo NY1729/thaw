@@ -345,6 +345,15 @@ struct CaptureUseRewriter<'a> {
     /// (set when the module reads constructors or prototypes).
     value_name: Option<&'a str>,
     value_names: &'a HashMap<String, String>,
+    /// Each `new` links the instance to its evaluation's prototype (see `link_evaluation_text`).
+    link: bool,
+}
+
+/// `made` (a `new` of `lifted`), viewed as `any` once. The evaluation's prototype is held only by the constructor
+/// value and by instances' records, and a record is made by the first view: without one here, a collection before
+/// the program's first view drops the prototype and `.constructor` of the instance is lost.
+fn link_evaluation_text(lifted: &str, made: &str) -> String {
+    format!("((__thaw_made: {lifted}): {lifted} => {{ const __thaw_view: any = __thaw_made; return __thaw_made; }})({made})")
 }
 
 impl VisitMut for CaptureUseRewriter<'_> {
@@ -375,6 +384,13 @@ impl VisitMut for CaptureUseRewriter<'_> {
                 arguments.append(new.args.as_mut().expect("arguments present"));
                 new.args = Some(arguments);
                 *new.callee = capture_snippet_expr(self.new);
+                if self.link {
+                    let mut linked = capture_snippet_expr(&link_evaluation_text(self.new, "0"));
+                    if let Expr::Call(call) = &mut linked {
+                        call.args[0].expr = Box::new(std::mem::replace(expression, Expr::Invalid(swc_ecma_ast::Invalid { span: swc_common::DUMMY_SP })));
+                    }
+                    *expression = linked;
+                }
             }
             Expr::Bin(binary)
                 if binary.op == BinaryOp::InstanceOf
@@ -1077,7 +1093,11 @@ impl VisitMut for CaptureLifter {
         let mut forwarded = info.arguments.clone();
         forwarded.extend(parameter_names);
         let forwarded = forwarded.join(", ").replace(&info.token, "__thaw_ctor_token");
-        let function = format!("function (): {lifted_name} {{ return new {lifted_name}({forwarded}); }}");
+        let mut made = format!("new {lifted_name}({forwarded})");
+        if self.identity {
+            made = link_evaluation_text(&lifted_name, &made);
+        }
+        let function = format!("function (): {lifted_name} {{ return {made}; }}");
         let body = if self.identity {
             format!("(globalThis as any).__thaw_register_eval_ctor(__thaw_ctor_token, \"{name}\", \"{lifted_name}\", {function})")
         } else {
@@ -1160,7 +1180,7 @@ impl VisitMut for CaptureLifter {
                     || matches!(member, ClassMember::StaticBlock(_))) && info.statics.is_empty())
                 && info.original_params.iter().all(|parameter| matches!(parameter, ParamOrTsParamProp::Param(param) if forwarded_param_name(&param.pat).is_some()))
             {
-                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info, &self.value_names, base_value.as_deref(), js_base_arg.as_deref()))
+                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info, &self.value_names, base_value.as_deref(), js_base_arg.as_deref(), self.identity))
             } else {
                 None
             };
@@ -1179,6 +1199,7 @@ impl VisitMut for CaptureLifter {
                 token_method: &info.token_method,
                 value_name: constructor_statement.as_ref().map(|_| constructor_value.as_str()),
                 value_names: &value_names,
+                link: self.identity && constructor_statement.is_some(),
             };
             if let Some(statement) = constructor_statement {
                 statements.insert(index + 1, statement);
@@ -1210,6 +1231,7 @@ fn eval_constructor_statement(
     value_names: &HashMap<String, String>,
     base_value: Option<&str>,
     js_base: Option<&str>,
+    link: bool,
 ) -> Stmt {
     // the class's own name stands for this very constructor value
     let mut forwarded: Vec<String> = info
@@ -1224,10 +1246,13 @@ fn eval_constructor_statement(
             }
         }
     }
+    let mut made = format!("new {lifted_name}({})", forwarded.join(", "));
+    if link {
+        made = link_evaluation_text(lifted_name, &made);
+    }
     let mut statement = capture_snippet_stmt(&format!(
-        "const {value}: any = (globalThis as any).__thaw_register_eval_ctor({}, \"{original}\", \"{lifted_name}\", function (): {lifted_name} {{ return new {lifted_name}({}); }}, {}, {});",
+        "const {value}: any = (globalThis as any).__thaw_register_eval_ctor({}, \"{original}\", \"{lifted_name}\", function (): {lifted_name} {{ return {made}; }}, {}, {});",
         info.token,
-        forwarded.join(", "),
         base_value.unwrap_or("undefined"),
         js_base.unwrap_or("undefined"),
     ));

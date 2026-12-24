@@ -33,6 +33,37 @@ function main(): void {
     assert_eq!(compile_and_run(source, "class_registry_release"), "0 0 0 0\n");
 }
 
+// Nothing but the native objects holds the instances: no getter ever crosses into JavaScript, so no reference left
+// there can keep an evaluation's prototype alive until the first view.
+#[test]
+fn evaluation_prototypes_last_until_the_first_view_of_a_natively_held_instance() {
+    let source = r##"
+function make(tag: string): () => any {
+  class Item { label: string = tag; hello(): string { return 'hi ' + this.label; } }
+  const t = new Item();
+  return () => { const a: any = t; return a; };
+}
+class Cell { get: () => any; constructor(get: () => any) { this.get = get; } }
+function main(): void {
+  const cells: Cell[] = [];
+  for (let i = 0; i < 30; i++) cells.push(new Cell(make('e' + i)));
+  let badName = 0, badDistinct = 0, badLabel = 0;
+  for (let i = 0; i < 30; i++) {
+    const b = cells[i].get();
+    const d = cells[(i + 1) % 30].get();
+    if (b.constructor.name !== 'Item') badName++;
+    if (b.constructor === d.constructor) badDistinct++;
+    if (b.label !== 'e' + i || b.hello() !== 'hi e' + i) badLabel++;
+  }
+  console.log(badName, badDistinct, badLabel);
+}
+"##;
+    assert_eq!(
+        compile_and_run_with_env(source, "class_registry_first_view", &[("THAW_JS_GC_STRESS", "1")]),
+        "0 0 0\n"
+    );
+}
+
 #[test]
 fn evaluation_prototypes_survive_gc_stress() {
     let source = r##"
