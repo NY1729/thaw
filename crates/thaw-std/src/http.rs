@@ -815,6 +815,8 @@ struct RequestListener {
     arg: usize,
     /// Keeps the arena allocation behind `arg` (an Error frame) alive until the callback runs.
     _arg_root: Option<thaw_arena::ArenaRoot>,
+    /// Keeps the Json box `arg` itself alive: it is arena-owned once resets are armed.
+    _json_root: Option<thaw_arena::ArenaRoot>,
     /// With `error`: the listener takes a Json object instead of the native error record.
     json: bool,
 }
@@ -826,6 +828,8 @@ impl RequestListener {
             arg,
             _arg_root: thaw_arena::contains_allocation(root)
                 .then(|| thaw_arena::ArenaRoot::new(root)),
+            // Not an arena allocation itself (`contains_allocation` is false), but pinning it keeps its token.
+            _json_root: (arg != 0).then(|| thaw_arena::ArenaRoot::new(arg)),
             ..Self::new(callback)
         }
     }
@@ -841,6 +845,7 @@ impl RequestListener {
             json_arg: false,
             arg: 0,
             _arg_root: None,
+            _json_root: None,
             json: false,
         }
     }
@@ -2969,7 +2974,7 @@ unsafe extern "C" fn response_end_with_callback(
                 type Callback = unsafe extern "C" fn(*const c_void, *const c_void);
                 let code = *(callback as *const *const c_void);
                 let callback_fn: Callback = std::mem::transmute(code);
-                let _root = thaw_arena::ArenaRoot::new(frame);
+                let _roots = [frame, error as usize].map(thaw_arena::ArenaRoot::new);
                 callback_fn(callback, error.cast_const().cast());
                 thaw_runtime_callback_exception_check();
             }

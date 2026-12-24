@@ -45,7 +45,8 @@ server.listen(0, () => {
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
     build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
-    let result = Command::new("timeout").arg("20").arg(&output).output().unwrap();
+    // Arena stress: the error values handed to queued callbacks must survive the reset between turns.
+    let result = Command::new("timeout").arg("60").arg(&output).env("THAW_ARENA_STRESS", "1").output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     // Expected output produced by Node 22 running the same program.
     assert_eq!(
