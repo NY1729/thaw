@@ -1,0 +1,5 @@
+{
+  "name": "a function request listener passed to createServer reads the server as this",
+  "expect": "matched",
+  "source": "import http from 'node:http';\nasync function main(): Promise<void> {\n  await new Promise<void>((done) => {\n    const server = http.createServer(function (request, response) {\n      console.log(this === server, typeof this.close);\n      response.end('ok');\n      this.close();\n    });\n    server.listen(0, () => {\n      const address: any = server.address();\n      http.get({ port: address.port }, (res: any) => {\n        let data = '';\n        res.on('data', (chunk: any) => { data += chunk; });\n        res.on('end', () => { console.log(data); done(); });\n      });\n    });\n  });\n}\n"
+}
