@@ -623,7 +623,7 @@ fn http_client_truncated_eof_keeps_cleanup_after_listener_reentry() {
     let dir = temp_registry("builtin_http_truncated_reentry");
     fs::write(
         dir.join("index.js"),
-        r#"var http = require('node:http'), EventEmitter = require('node:events'); module.exports = function() {
+        r#"var http = require('node:http'), EventEmitter = require('node:events'); module.exports = async function() {
           var socket = new EventEmitter(), events = [], marker = new Error('listener marker'), caught = false;
           socket.write = function() { return true; }; socket.end = function() { return this; };
           socket.destroy = function() { this.emit('close'); return this; };
@@ -637,10 +637,14 @@ fn http_client_truncated_eof_keeps_cleanup_after_listener_reentry() {
           });
           request.on('error', function(error) { events.push('request-error:' + error.code); });
           request.on('close', function() { events.push('request-close'); });
-          request.end(); socket.emit('connect');
-          socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc'));
-          try { socket.emit('end'); } catch (error) { caught = error === marker; }
-          return Promise.resolve().then(function() { return [caught, events]; });
+          request.end();
+          // socket events arrive as their own tasks, after the socket was assigned on the next tick
+          return new Promise(function(resolve) { setTimeout(function() {
+            socket.emit('connect');
+            socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc'));
+            try { socket.emit('end'); } catch (error) { caught = error === marker; }
+            Promise.resolve().then(function() { resolve([caught, events]); });
+          }, 0); });
         };"#,
     )
     .unwrap();
@@ -660,7 +664,7 @@ fn http_client_parse_failure_keeps_first_notification_exception_when_destroy_thr
     let dir = temp_registry("builtin_http_parse_failure_cleanup");
     fs::write(
         dir.join("index.js"),
-        r#"var http = require('node:http'), EventEmitter = require('node:events'); module.exports = function() {
+        r#"var http = require('node:http'), EventEmitter = require('node:events'); module.exports = async function() {
           var socket = new EventEmitter(), events = [], notification = new Error('notification marker'), destruction = new Error('destroy marker'), caught = false;
           socket.write = function() { return true; }; socket.end = function() { return this; };
           socket.on('close', function() { events.push('socket-close'); throw destruction; });
@@ -668,7 +672,7 @@ fn http_client_parse_failure_keeps_first_notification_exception_when_destroy_thr
           var request = http.request({ hostname: 'example.test', port: 80, agent: false, _transport: { createConnection: function() { return socket; } } });
           request.on('error', function() { events.push('request-error'); throw notification; });
           request.on('close', function() { events.push('request-close:' + arguments.length); });
-          request.end(); socket.emit('connect');
+          request.end(); await new Promise(function(resolve) { setTimeout(resolve, 0); }); socket.emit('connect');
           try { socket.emit('data', Buffer.from('invalid response\r\n\r\n')); } catch (error) { caught = error === notification; }
           return Promise.resolve().then(function() { return [caught, events]; });
         };"#,
@@ -1220,7 +1224,7 @@ fn http_agents_and_header_validators_share_across_https() {
     let dir = temp_registry("builtin_http_agents");
     fs::write(
             dir.join("index.js"),
-            "var http = require('node:http'), https = require('node:https'); module.exports = function () { var agent = new http.Agent({ keepAlive: true, maxSockets: 7, maxTotalSockets: 9 }); var secureAgent = new https.Agent({ keepAliveMsecs: 250 }); var request = http.request({ host: 'example.com', port: 8080, agent: agent }); var secureRequest = https.request({ host: 'example.com', agent: false }); request.setHeader('X-Valid', ['one', 'two']); var errors = []; try { http.validateHeaderName('bad name'); } catch (error) { errors.push(error.code); } try { https.validateHeaderValue('X-Test', 'bad\\nvalue'); } catch (error) { errors.push(error.code); } try { request.setHeader('X-Missing', undefined); } catch (error) { errors.push(error.code); } http.setMaxIdleHTTPParsers(10); return [agent instanceof http.Agent, secureAgent instanceof https.Agent, secureAgent instanceof http.Agent, request.agent === agent, secureRequest.agent, request.getHeader('x-valid'), agent.getName({ host: 'example.com', port: 8080, family: 4 }), agent.keepAlive, agent.maxSockets, agent.maxTotalSockets, agent.totalSocketCount, secureAgent.protocol, secureAgent.defaultPort, secureAgent.keepAliveMsecs, http.globalAgent instanceof http.Agent, https.globalAgent instanceof https.Agent, errors]; };",
+            "var http = require('node:http'), https = require('node:https'); module.exports = function () { var agent = new http.Agent({ keepAlive: true, maxSockets: 7, maxTotalSockets: 9 }); var secureAgent = new https.Agent({ keepAliveMsecs: 250 }); var request = http.request({ host: 'example.com', port: 8080, agent: agent }); var secureRequest = https.request({ host: 'example.com', agent: false }); request.setHeader('X-Valid', ['one', 'two']); var errors = []; try { http.validateHeaderName('bad name'); } catch (error) { errors.push(error.code); } try { https.validateHeaderValue('X-Test', 'bad\\nvalue'); } catch (error) { errors.push(error.code); } try { request.setHeader('X-Missing', undefined); } catch (error) { errors.push(error.code); } http.setMaxIdleHTTPParsers(10); return [agent instanceof http.Agent, secureAgent instanceof https.Agent, secureAgent instanceof http.Agent, request.agent === agent, secureRequest.agent instanceof https.Agent, request.getHeader('x-valid'), agent.getName({ host: 'example.com', port: 8080, family: 4 }), agent.keepAlive, agent.maxSockets, agent.maxTotalSockets, agent.totalSocketCount, secureAgent.protocol, secureAgent.defaultPort, secureAgent.keepAliveMsecs, http.globalAgent instanceof http.Agent, https.globalAgent instanceof https.Agent, errors]; };",
         )
         .unwrap();
     let empty_node_modules = temp_registry("builtin_http_agents_node_modules");
@@ -1230,7 +1234,7 @@ fn http_agents_and_header_validators_share_across_https() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[true,true,true,true,null,["one","two"],"example.com:8080::4",true,7,9,1,"https:",443,250,true,true,["ERR_INVALID_HTTP_TOKEN","ERR_INVALID_CHAR","ERR_HTTP_INVALID_HEADER_VALUE"]]"#
+        r#"[true,true,true,true,true,["one","two"],"example.com:8080::4",true,7,9,1,"https:",443,250,true,true,["ERR_INVALID_HTTP_TOKEN","ERR_INVALID_CHAR","ERR_HTTP_INVALID_HEADER_VALUE"]]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -2744,7 +2748,7 @@ module.exports = async function() {
       response.on('end', function() { ends++; });
     });
     request.on('error', function() { errors++; });
-    request.end(); socket.emit('connect');
+    request.end(); await new Promise(function(resolve) { setTimeout(resolve, 0); }); socket.emit('connect');
     var head = 'HTTP/1.1 205 Reset Content\r\n' + (mode === 'length' ? 'Content-Length: 0\r\n' : mode === 'chunked' ? 'Transfer-Encoding: chunked\r\n' : '') + '\r\n';
     socket.emit('data', Buffer.from(head));
     var before = response.complete;
@@ -2781,10 +2785,12 @@ module.exports = async function() {
   }
   async function socketReentry(createReentry) {
     var creates = 0, writes = 0, ends = 0, destroys = 0, errors = 0, closes = 0, finishes = 0, callbacks = 0, request, socket = new EventEmitter();
-    socket.write = function() { writes++; }; socket.end = function() { ends++; }; socket.destroy = function() { destroys++; return this; };
+    socket.write = function() { writes++; }; socket.end = function() { ends++; }; socket.destroy = function() { destroys++; this.emit('close'); return this; };
     var transport = { createConnection: function() { creates++; return socket; } }, options = { agent: false, _transport: transport };
     // the socket is created inside the constructor, so a destroy during creation needs the callback form
-    if (createReentry) options.createConnection = function(ignored, done) { queueMicrotask(function() { request.destroy(marker); done(null, transport.createConnection()); }); };
+    // (which Node only reads without an agent)
+    if (createReentry) delete options.agent;
+    if (createReentry) options.createConnection =function(ignored, done) { queueMicrotask(function() { request.destroy(marker); done(null, transport.createConnection()); }); };
     request = http.request('http://localhost/', options);
     request.on('error', function(error) { if (error === marker) errors++; }); request.on('close', function() { closes++; }); request.on('finish', function() { finishes++; });
     if (!createReentry) request.on('socket', function(value) { request.destroy(marker); value.emit('connect'); value.emit('connect'); });
@@ -2809,7 +2815,7 @@ module.exports = async function() {
     var failure = new Error('transport failure'), socket = new EventEmitter(), errors = 0, closes = 0, destroys = 0;
     socket.destroy = function() { destroys++; return this; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } });
-    request.on('error', function(error) { if (error === failure) errors++; }); request.on('close', function() { closes++; }); request.end(); socket.emit('error', failure); await Promise.resolve(); return [errors, closes, destroys];
+    request.on('error', function(error) { if (error === failure) errors++; }); request.on('close', function() { closes++; }); request.end(); await tick(); socket.emit('error', failure); await Promise.resolve(); return [errors, closes, destroys];
   }
   async function destroyThrows() {
     var reason = new Error('first reason'), thrown = new Error('destroy throws'), socket = new EventEmitter(), errors = 0, closes = 0, destroys = 0, caught = false;
@@ -2836,7 +2842,8 @@ module.exports = async function() {
     var socket = new EventEmitter(), creates = 0, writes = 0, ends = 0, destroys = 0, finishes = 0, callbacks = 0, errors = 0, closes = 0, marker = new Error('encrypted cancel');
     socket.encrypted = true; socket.write = function() { writes++; }; socket.end = function() { ends++; }; socket.destroy = function() { destroys++; return this; };
     var secure = http.__createSecureModule({ createConnection: function() { throw new Error('unexpected TLS fallback'); } });
-    var request = secure.request({ hostname: 'localhost', protocol: 'https:', agent: { createConnection: function() { creates++; return socket; } } });
+    var agent = new secure.Agent(); agent.createConnection = function() { creates++; return socket; };
+    var request = secure.request({ hostname: 'localhost', protocol: 'https:', agent: agent });
     request.on('error', function(error) { if (error === marker) errors++; }); request.on('close', function() { closes++; }); request.on('finish', function() { finishes++; });
     request.end('never-send', function() { callbacks++; }); await tick(); socket.emit('connect'); request.destroy(marker); await tick(); return [creates, writes, ends, destroys, finishes, callbacks, errors, closes];
   }
@@ -2851,7 +2858,7 @@ module.exports = async function() {
     var socket = new EventEmitter(), events = [];
     socket.write = function() {}; socket.destroy = function() { return this; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } }, function(response) { response.on('data', function(value) { events.push('data:' + value); }); response.on('end', function() { events.push('end'); }); });
-    request.on('close', function() { events.push('close'); }); request.end(); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc')); socket.emit('end'); await new Promise(function(resolve) { setTimeout(resolve, 0); }); return events;
+    request.on('close', function() { events.push('close'); }); request.end(); await new Promise(function(resolve) { setTimeout(resolve, 0); }); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc')); socket.emit('end'); await new Promise(function(resolve) { setTimeout(resolve, 0); }); return events;
   }
   async function upgradeOwnership() {
     var socket = new EventEmitter(), upgrades = 0, destroys = 0;
@@ -2865,8 +2872,10 @@ module.exports = async function() {
     var creates = 0, options = { hostname: 'localhost', agent: false, _transport: { createConnection: function() { creates++; return fake(); } } };
     // destroy() without a reason reports 'socket hang up', as in Node
     var direct = new http.ClientRequest(options); direct.on('error', function() {}); direct.destroy(); direct.end('x');
-    var secure = https.request({ hostname: 'localhost', protocol: 'https:', agent: { createConnection: function() { creates++; return fake(); } } }); secure.on('error', function() {}); secure.destroy(); secure.end('x');
-    var agentCalls = 0, custom = http.request({ hostname: 'localhost', agent: { createConnection: function() { agentCalls++; return fake(); } } }); custom.on('error', function() {}); custom.destroy(); custom.end('x');
+    var secureAgent = new https.Agent(); secureAgent.createConnection = function() { creates++; return fake(); };
+    var secure = https.request({ hostname: 'localhost', protocol: 'https:', agent: secureAgent }); secure.on('error', function() {}); secure.destroy(); secure.end('x');
+    var customAgent = new http.Agent(); var agentCalls = 0; customAgent.createConnection = function() { agentCalls++; return fake(); };
+    var custom = http.request({ hostname: 'localhost', agent: customAgent }); custom.on('error', function() {}); custom.destroy(); custom.end('x');
     return [creates, agentCalls];
   }
   return [await beforeEnd('plain'), await beforeEnd('error'), await beforeEnd('abort'), await socketReentry(false), await socketReentry(true), await writeFailure(), await callbackFailure(), await transportError(), await destroyThrows(), await responseCancel(), await nestedCancelException(), await encryptedCancel(), await upgradedDestroyError(), await successfulEof(), await upgradeOwnership(), callSites()];
@@ -3045,7 +3054,7 @@ module.exports = async function() {
   });
   request.on('error', function(error) { errors.push(error.code || error.message); });
   request.on('close', function() { closes++; });
-  request.end(); socket.emit('connect');
+  request.end(); await new Promise(function(resolve) { setTimeout(resolve, 0); }); socket.emit('connect');
   var packet = Buffer.concat([Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nc000\r\n'), Buffer.alloc(49152, 120), Buffer.from('\r\n0\r\n\r\n')]);
   socket.emit('data', packet); socket.emit('end'); socket.emit('close');
   var before = [response._bodyBytes, gated, total, response.aborted];
@@ -3183,7 +3192,7 @@ module.exports = async function() {
       response = value; response.on('error', function(error) { if (error.message === 'Parse Error: Invalid character in chunk size') errors++; });
     });
     request.on('error', function(error) { if (error.message === 'Parse Error: Invalid character in chunk size') errors++; });
-    request.end(); socket.emit('connect');
+    request.end(); await new Promise(function(resolve) { setTimeout(resolve, 0); }); socket.emit('connect');
     socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n' + token + '\r\nx\r\n0\r\n\r\n'));
     await new Promise(function(resolve) { setTimeout(resolve, 0); });
     results.push(!!response && response.aborted && !response.complete && errors === 2);
@@ -3211,7 +3220,7 @@ module.exports = async function() {
     socket.write = function() { return true; }; socket.destroy = function() { this.emit('close'); };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } }, function(response) { response.resume(); });
     request.on('error', function(error) { seen = error.code + ' ' + error.bytesParsed; });
-    request.end(); socket.emit('connect'); socket.emit('data', Buffer.from(payload));
+    request.end(); await new Promise(function(resolve) { setTimeout(resolve, 0); }); socket.emit('connect'); socket.emit('data', Buffer.from(payload));
     await new Promise(function(resolve) { setTimeout(resolve, 0); });
     results.push(seen);
   }
