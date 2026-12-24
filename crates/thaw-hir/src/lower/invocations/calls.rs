@@ -5092,6 +5092,34 @@ impl<'a> FnLowerer<'a> {
             return self.lower_call(&routed);
         }
 
+        // `createServer(function () { this.close() })`: Node adds the listener with `server.on('request', ..)`,
+        // which is what gives it `this`; the native constructor would call it without one.
+        if callee_name == "createServer"
+            && call.args.len() == 1
+            && self.signatures.get(&callee_name).is_some_and(|signature| {
+                matches!(signature.params.as_slice(), [HirType::Function(params, _) | HirType::CallableFunction(params, ..)] if params.len() == 2)
+            })
+        {
+            let mut bare = call.clone();
+            bare.args.clear();
+            let mut listening = call.clone();
+            listening.callee = Callee::Expr(Box::new(Expr::Member(MemberExpr {
+                span: call.span,
+                obj: Box::new(Expr::Call(bare)),
+                prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("on".into(), call.span)),
+            })));
+            listening.args.insert(
+                0,
+                swc_ecma_ast::ExprOrSpread {
+                    spread: None,
+                    expr: Box::new(Expr::Lit(swc_ecma_ast::Lit::Str("request".into()))),
+                },
+            );
+            if bind_listener_receiver(&listening, "__thaw_server").is_some() {
+                return self.lower_call(&listening);
+            }
+        }
+
         // `http.createServer(listener, ignored)`: Node treats a function first argument as the listener and ignores
         // the rest (`typeof options === 'function'`), while the native signature takes the listener alone.
         // ponytail: the ignored argument is dropped unevaluated; only side-effect-free forms are dropped.
