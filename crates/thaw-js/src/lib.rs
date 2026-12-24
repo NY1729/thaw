@@ -2103,6 +2103,10 @@ pub(crate) fn strict_equals(x: &Value, y: &Value) -> bool {
     }
 }
 
+/// A cached native Error: `(name, message, thaw-js Error, identity of the native allocation)`. The
+/// identity tells the Error apart from a later one allocated at the same address.
+pub(crate) type NativeError = (String, String, Value, Option<thaw_arena::AllocationId>);
+
 pub struct Interp {
     global: Rc<Scope>,
     object_proto: Obj,
@@ -2237,14 +2241,17 @@ pub struct Interp {
     /// the last JS reference goes (host.rs `callback_value`). Dead entries are purged as the map grows.
     pub(crate) callback_weak: HashMap<usize, Weak<ObjData>>,
     pub(crate) callback_weak_purge_at: usize,
-    /// One thaw-js Error per native Error id: `(name, message, error)`, so a native Error that crosses
-    /// twice is the same object (`error_object`).
-    pub(crate) native_errors: HashMap<u64, (String, String, Value)>,
+    /// One thaw-js Error per native Error id, so a native Error that crosses twice is the same object
+    /// (`error_object`). Entries of reclaimed native Errors go in `purge_native_errors`.
+    pub(crate) native_errors: HashMap<u64, NativeError>,
     /// Set while a crossing applies its bag to a cached native Error: those writes are not echoed back.
     pub(crate) native_sync_off: bool,
     /// Native exception packets a thrown carrier names (`\0pkt`, host.rs `packet_error`), by packet id. The
-    /// arena keeps packets weakly, so this keeps a carrier's packet resolvable until release_all.
-    pub(crate) native_packets: HashMap<u64, Rc<thaw_arena::exception::ExceptionPacket>>,
+    /// arena keeps packets weakly, so this keeps a carrier's packet resolvable while the carrier lives.
+    pub(crate) native_packets:
+        HashMap<u64, (Weak<ObjData>, Rc<thaw_arena::exception::ExceptionPacket>)>,
+    /// Combined size of `native_errors` and `native_packets` at which they are next purged.
+    pub(crate) native_purge_at: usize,
     /// The intrinsic `Symbol` constructor, captured at realm setup (collections.rs `install_collections`), so Rust
     /// never looks `Symbol` up in the global scope. The well-known symbols and the `Symbol.for` registry are
     /// per thread (symbol_table.rs); only a vm realm has its own registry here.
@@ -2421,6 +2428,7 @@ impl Interp {
             native_errors: HashMap::new(),
             native_sync_off: false,
             native_packets: HashMap::new(),
+            native_purge_at: 64,
             symbol_ctor: None,
             symbol_registry: None,
             symbols_made: Vec::new(),
