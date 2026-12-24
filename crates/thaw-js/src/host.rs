@@ -5823,7 +5823,7 @@ pub extern "C" fn thaw_tjs_get_global(name: *const c_char) -> i64 {
             }
             // A global whose literal name holds a `.` (a package name) wins over the nested walk.
             if let Some(value) = it
-                .lookup(&it.global.clone(), &name)
+                .lookup(&it.global.clone(), name)
                 .filter(|v| !matches!(v, Value::Undefined))
             {
                 return Ok(value);

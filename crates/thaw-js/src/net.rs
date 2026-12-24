@@ -950,17 +950,25 @@ fn net_adopt_fd(fd: i32) -> String {
     use std::os::fd::FromRawFd;
     // SAFETY: the caller hands over ownership of a connected TCP socket fd.
     let stream = unsafe { TcpStream::from_raw_fd(fd) };
-    let Ok(peer) = stream.peer_addr() else {
-        return "err:not connected".to_string();
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let (stream, host, port): (NetStream, String, u16) = match stream.peer_addr() {
+        Ok(peer) => (stream.into(), peer.ip().to_string(), peer.port()),
+        // a unix socket has no IP peer: the fd is a `UnixStream`
+        Err(_) => {
+            let stream = std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(stream));
+            if stream.peer_addr().is_err() {
+                return "err:not connected".to_string();
+            }
+            (NetStream::Unix(stream), String::new(), 0)
+        }
     };
     NET_STREAMS.with(|streams| {
         let mut streams = streams.borrow_mut();
         let stream_handle = streams.0;
         streams.0 = streams.0.wrapping_add(1).max(1);
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        streams.1.insert(stream_handle, stream.into());
-        format!("ok:{stream_handle}:{}:{}", peer.ip(), peer.port())
+        streams.1.insert(stream_handle, stream);
+        format!("ok:{stream_handle}:{host}:{port}")
     })
 }
 
