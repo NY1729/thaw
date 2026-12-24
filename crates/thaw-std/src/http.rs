@@ -3368,9 +3368,7 @@ fn retire_finished_context(mut context: Box<RequestContext>) {
         thaw_arena::note_external_bytes(std::mem::size_of::<RequestContext>());
         // `req.socket` can be held on its own.
         if let Some(socket) = context.socket_object.take() {
-            thaw_arena::retire_external_allocation(Box::into_raw(socket) as usize, |base| {
-                drop(unsafe { Box::from_raw(base as *mut SocketObject) })
-            });
+            retire_socket_object(Box::into_raw(socket));
         }
         thaw_arena::retire_external_allocation(Box::into_raw(context) as usize, |base| {
             drop(unsafe { Box::from_raw(base as *mut RequestContext) })
@@ -3887,9 +3885,8 @@ thread_local! {
     static CONNECTION_SOCKETS: RefCell<std::collections::HashMap<usize, usize>> = RefCell::new(std::collections::HashMap::new());
 }
 
-/// The one socket record of `connection`, created with its first request. The object is leaked (a few hundred bytes
-/// per connection) because requests, responses and user code may hold it after the connection is gone.
-// ponytail: leaked per connection; free it with the last context that references it if this ever matters.
+/// The one socket record of `connection`, created with its first request. Requests, responses and user code may
+/// hold it after the connection is gone, so it is then handed to the collector (kept while arena reclaim is off).
 fn shared_socket_record(
     connection: *mut ConnectionState,
     peer: Option<std::net::SocketAddr>,
@@ -3904,7 +3901,7 @@ fn shared_socket_record(
     unsafe { std::ptr::addr_of!((*(object as *const SocketObject)).record) }
 }
 
-/// The connection ended: its socket object stays (it is leaked) but no longer points at the connection.
+/// The connection ended: its socket object no longer points at it, and goes once nothing points at the object.
 fn release_connection_socket(connection: usize) {
     let object = CONNECTION_SOCKETS
         .try_with(|table| table.borrow_mut().remove(&connection))
@@ -3912,7 +3909,18 @@ fn release_connection_socket(connection: usize) {
         .flatten();
     if let Some(object) = object {
         unsafe { (*(object as *mut SocketObject)).conn = 0 };
+        if thaw_arena::reclaim_armed() {
+            retire_socket_object(object as *mut SocketObject);
+        }
     }
+}
+
+/// Frees a `Box`ed socket object after the first reset that finds no pointer into it.
+fn retire_socket_object(socket: *mut SocketObject) {
+    thaw_arena::note_external_bytes(std::mem::size_of::<SocketObject>());
+    thaw_arena::retire_external_allocation(socket as usize, |base| {
+        drop(unsafe { Box::from_raw(base as *mut SocketObject) })
+    });
 }
 
 impl Drop for SocketObject {
@@ -6613,6 +6621,29 @@ mod tests {
         assert!(!callback.is_null());
         unsafe { callback.write(NativeClosure::new(code, context)) };
         callback.cast()
+    }
+
+    // One socket object per connection: a server answering one request per connection must not keep them all.
+    #[test]
+    fn closed_connection_socket_is_freed_once_nothing_points_at_it() {
+        std::thread::spawn(|| {
+            thaw_arena::thaw_arena_enable_tracing();
+            thaw_arena::arm_reclaim();
+            let pointer = std::ptr::dangling_mut::<ConnectionState>();
+            let connection = pointer as usize;
+            let record = shared_socket_record(pointer, None) as usize;
+            thaw_arena::thaw_arena_reset();
+            assert!(thaw_arena::contains_allocation(record), "open connection");
+            let held = thaw_arena::ArenaRoot::new(record);
+            release_connection_socket(connection);
+            thaw_arena::thaw_arena_reset();
+            assert!(thaw_arena::contains_allocation(record), "still held");
+            drop(held);
+            thaw_arena::thaw_arena_reset();
+            assert!(!thaw_arena::contains_allocation(record));
+        })
+        .join()
+        .unwrap();
     }
 
     // `leak` hands out arena-owned Json boxes once resets are armed: the one `undefined` every socket record shares
