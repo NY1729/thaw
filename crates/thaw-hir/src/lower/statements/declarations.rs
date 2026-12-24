@@ -1781,6 +1781,27 @@ impl<'a> FnLowerer<'a> {
             } else {
                 value
             };
+            // `const { port } = server.address()`: an object pattern reads the record behind `| null`, and throws
+            // the `TypeError` JavaScript would when there is none. An unnarrowed binding keeps its diagnostic.
+            let (value, ty) = match (&decl.name, &ty, &decl.init) {
+                (
+                    Pat::Object(pattern),
+                    HirType::Optional(payload) | HirType::Nullable(payload) | HirType::Nullish(payload),
+                    Some(init),
+                ) if matches!(payload.as_ref(), HirType::Object(_)) => {
+                    let property = match pattern.props.first() {
+                        Some(swc_ecma_ast::ObjectPatProp::Assign(first)) => first.key.sym.to_string(),
+                        Some(swc_ecma_ast::ObjectPatProp::KeyValue(swc_ecma_ast::KeyValuePatProp {
+                            key: PropName::Ident(key),
+                            ..
+                        })) => key.sym.to_string(),
+                        _ => String::new(),
+                    };
+                    let strict = self.receiver_requires_narrowing(init);
+                    self.unwrap_required_optional_member(value, ty.clone(), &property, strict)?
+                }
+                _ => (value, ty),
+            };
             let destructurable_union = matches!(
                 &ty,
                 HirType::Union(elements)

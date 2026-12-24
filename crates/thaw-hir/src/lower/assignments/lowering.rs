@@ -794,6 +794,19 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_assign(&mut self, assign: &swc_ecma_ast::AssignExpr) -> Result<HirExpr, String> {
         if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {
+            // `server.maxRequestsPerSocket = null`: Node's `number | null` server limits, where `null` means no
+            // limit, which the native server record's number field spells `0`.
+            if assign.op == AssignOp::Assign
+                && matches!(assign.right.as_ref(), Expr::Lit(Lit::Null(_)))
+                && matches!(&member.prop, MemberProp::Ident(property)
+                    if matches!(property.sym.as_ref(), "maxRequestsPerSocket" | "maxHeadersCount"))
+                && matches!(self.infer_member_receiver_type(&member.obj), Some(HirType::Object(fields))
+                    if fields.iter().any(|(name, _)| name == "__thaw_setNumberOption"))
+            {
+                let mut unlimited = assign.clone();
+                *unlimited.right = Expr::Lit(Lit::Num(swc_ecma_ast::Number { span: assign.span, value: 0.0, raw: None }));
+                return self.lower_assign(&unlimited);
+            }
             if let Some(declared) = self.index_store_dynamic_member(member) {
                 // The value is evaluated once into a temporary; only declared fields it fits take part.
                 let mut assign = assign.clone();
