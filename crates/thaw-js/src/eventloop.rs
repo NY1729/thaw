@@ -1702,6 +1702,12 @@ impl Interp {
         });
     }
 
+    /// A timer is due or an immediate is queued, ref'd or not.
+    pub(crate) fn has_due_callbacks(&self) -> bool {
+        let now = clock_ms();
+        !self.rt.immediates.is_empty() || self.rt.timers.iter().any(|t| t.expiry <= now)
+    }
+
     fn run_timers(&mut self) -> R<()> {
         loop {
             let now = self.rt.now;
@@ -2085,7 +2091,7 @@ impl Interp {
         self.report_held_rejections()?;
         crate::worker::set_winding(self, false);
         let mut first = true;
-        while self.loop_alive() {
+        while self.loop_alive() || std::mem::take(&mut self.unrefed_turn) {
             self.rt.unhandled.append(&mut self.rt.held_rejections);
             crate::napi_weak::drain();
             if crate::gc_registry::due() {
