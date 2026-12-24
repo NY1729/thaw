@@ -1876,6 +1876,7 @@ fn release_callback(id: usize) {
         if let Ok(mut funcs) = CALLBACK_FUNCS.lock() {
             funcs.remove(&id);
         }
+        unindex_callback(id, c);
         c.adapter = 0;
         c.context = 0;
         c.identity = 0;
@@ -1905,6 +1906,70 @@ static CALLBACK_FUNCS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>
 unsafe impl Send for CompiledCallback {}
 
 static CALLBACKS: std::sync::Mutex<Vec<CompiledCallback>> = std::sync::Mutex::new(Vec::new());
+
+/// What a registration must agree on to share a live slot, and which closure it names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CallbackKey {
+    closure: ClosureKey,
+    thread: std::thread::ThreadId,
+    params: usize,
+    graph: bool,
+    finish: usize,
+    has_rest: bool,
+    mask: u64,
+    method: bool,
+}
+
+/// Identity decides when both the slot and the registration have one, else adapter and context do; so a slot
+/// is listed by its identity (if any) and by its pointers, the latter telling whether it has an identity.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ClosureKey {
+    Identity(usize),
+    Pointers(usize, usize, bool),
+}
+
+/// The live slots of `CALLBACKS` by key; locked only while `CALLBACKS` is.
+static CALLBACK_INDEX: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<CallbackKey, std::collections::BTreeSet<usize>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+impl CompiledCallback {
+    fn key(&self, closure: ClosureKey) -> CallbackKey {
+        CallbackKey {
+            closure,
+            thread: self.thread,
+            params: self.params,
+            graph: self.graph,
+            finish: self.finish,
+            has_rest: self.has_rest,
+            mask: self.mask,
+            method: self.method,
+        }
+    }
+
+    fn index_keys(&self) -> impl Iterator<Item = CallbackKey> + '_ {
+        let identified = self.identity != 0;
+        [
+            Some(ClosureKey::Pointers(self.adapter, self.context, identified)),
+            identified.then_some(ClosureKey::Identity(self.identity)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|closure| self.key(closure))
+    }
+}
+
+fn unindex_callback(id: usize, callback: &CompiledCallback) {
+    let mut index = CALLBACK_INDEX.lock().unwrap();
+    for key in callback.index_keys() {
+        if let Some(ids) = index.get_mut(&key) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                index.remove(&key);
+            }
+        }
+    }
+}
 
 thread_local! {
     /// Values compiled code holds by handle (class instances): `(package handle, value)`; id = index + 1.
@@ -6886,25 +6951,6 @@ fn register_callback(
 ) -> i64 {
     let mut callbacks = CALLBACKS.lock().unwrap();
     let (adapter, context) = (adapter as usize, context as usize);
-    if let Some(id) = callbacks.iter().position(|c| {
-        // Same thread only: a closure address recurs across worker threads (a finished worker's arena is reused), and
-        // a slot shared across threads would call another thread's closure, or one its owner already released.
-        c.live
-            && c.thread == std::thread::current().id()
-            && (if identity != 0 && c.identity != 0 {
-                c.identity == identity
-            } else {
-                c.adapter == adapter && c.context == context
-            })
-            && c.params == params
-            && c.graph == graph
-            && c.finish == finish
-            && c.has_rest == has_rest
-            && c.mask == mask
-            && c.method == method
-    }) {
-        return id as i64;
-    }
     let entry = CompiledCallback {
         adapter,
         context,
@@ -6916,17 +6962,51 @@ fn register_callback(
         mask,
         method,
         owner: None,
-        _root: Some(thaw_arena::ArenaRoot::new(context)),
+        _root: None,
         releasable: graph,
         live: true,
+        // Same thread only: a closure address recurs across worker threads (a finished worker's arena is reused), and
+        // a slot shared across threads would call another thread's closure, or one its owner already released.
         thread: std::thread::current().id(),
     };
-    if let Some(id) = CALLBACK_FREE.lock().unwrap().pop() {
-        callbacks[id] = entry;
+    // the closures a slot may name to be this one: see `ClosureKey`
+    let matches = if identity != 0 {
+        [
+            ClosureKey::Identity(identity),
+            ClosureKey::Pointers(adapter, context, false),
+        ]
+    } else {
+        [
+            ClosureKey::Pointers(adapter, context, false),
+            ClosureKey::Pointers(adapter, context, true),
+        ]
+    };
+    let mut index = CALLBACK_INDEX.lock().unwrap();
+    let existing = matches
+        .into_iter()
+        .filter_map(|closure| index.get(&entry.key(closure))?.first().copied())
+        .min();
+    if let Some(id) = existing {
         return id as i64;
     }
-    callbacks.push(entry);
-    callbacks.len() as i64 - 1
+    let entry = CompiledCallback {
+        _root: Some(thaw_arena::ArenaRoot::new(context)),
+        ..entry
+    };
+    let id = CALLBACK_FREE
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap_or(callbacks.len());
+    for key in entry.index_keys() {
+        index.entry(key).or_default().insert(id);
+    }
+    if id == callbacks.len() {
+        callbacks.push(entry);
+    } else {
+        callbacks[id] = entry;
+    }
+    id as i64
 }
 
 /// Register a compiled graph-wire callback (the counterpart of retired-engine's
@@ -10654,6 +10734,48 @@ pub extern "C" fn thaw_tjs_call_typed_result(
         LAST_THROWN.with(|t| t.borrow_mut().take());
         out
     })())
+}
+
+#[cfg(test)]
+mod callback_lookup_tests {
+    use super::*;
+
+    // never called: the addresses only name closures
+    fn register(adapter: usize, context: usize, identity: usize, params: usize) -> i64 {
+        register_callback(
+            adapter as *const c_void,
+            context as *const c_void,
+            identity,
+            params,
+            false,
+            0,
+            false,
+            0,
+            false,
+        )
+    }
+
+    #[test]
+    fn a_slot_is_shared_by_identity_else_by_pointers_until_released() {
+        let base = 0x7a11_0000;
+        let named = register(base, base + 8, base + 1, 1);
+        // the same identity through another adapter and context
+        assert_eq!(register(base + 16, base + 24, base + 1, 1), named);
+        // no identity on one side: the pointers decide
+        assert_eq!(register(base, base + 8, 0, 1), named);
+        // two identities, or two shapes, never share
+        let other = register(base, base + 8, base + 2, 1);
+        assert_ne!(other, named);
+        assert_ne!(register(base, base + 8, base + 1, 2), named);
+        // several pointer matches: the lowest slot, as a scan of the table found it
+        assert_eq!(register(base, base + 8, 0, 1), named.min(other));
+        let unnamed = register(base + 32, base + 40, 0, 1);
+        assert_eq!(register(base + 32, base + 40, base + 3, 1), unnamed);
+        release_callback(unnamed as usize);
+        let again = register(base + 48, base + 56, 0, 1);
+        // the released slot may be reused, but its old closure is no longer found there
+        assert_ne!(register(base + 32, base + 40, 0, 1), again);
+    }
 }
 
 #[cfg(test)]
