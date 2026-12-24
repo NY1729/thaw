@@ -1,0 +1,5 @@
+{
+  "name": "a local class in a generic function may use the type parameter",
+  "expect": "matched",
+  "source": "function captured<T>(v: T): void {\n  class C { get(): T { return v; } }\n  const c = new C();\n  console.log(c.get(), c.constructor.name, c.constructor === C);\n}\nfunction through<T>(v: T): T {\n  class C { get() { return v; } }\n  return new C().get();\n}\nfunction stored<T>(v: T): void {\n  class Box { x: T; constructor(x: T) { this.x = x; } }\n  console.log(new Box(v).x);\n}\nfunction main(): void {\n  captured(1);\n  captured(\"s\");\n  console.log(through(2), through(\"t\"));\n  stored(3);\n  stored(\"u\");\n}\n"
+}
