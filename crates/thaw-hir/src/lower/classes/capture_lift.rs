@@ -1482,6 +1482,7 @@ fn lift_capturing_classes(module: &Module) -> Result<Module, String> {
             "class __ThawCell_{element} {{ v: {element}; constructor(v: {element}) {{ this.v = v; }} }}"
         ))));
     }
+    erase_enclosing_type_parameters(module, &mut lifter.lifted);
     body.append(&mut lifter.lifted);
     body.append(&mut result.body);
     result.body = body;

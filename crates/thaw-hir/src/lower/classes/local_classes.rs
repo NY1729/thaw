@@ -318,9 +318,68 @@ fn lift_local_classes(module: &Module) -> Module {
         return result;
     }
     let mut body = lifter.lifted;
+    erase_enclosing_type_parameters(module, &mut body);
     body.append(&mut result.body);
     result.body = body;
     result
+}
+
+/// A class lifted out of a generic function cannot see the function's type parameters: its references to them
+/// become `any`. A name the module also declares as a type, or the class declares itself, is left alone.
+fn erase_enclosing_type_parameters(module: &Module, lifted: &mut [ModuleItem]) {
+    #[derive(Default)]
+    struct Names {
+        parameters: HashSet<String>,
+        declared: HashSet<String>,
+    }
+    impl Visit for Names {
+        fn visit_ts_type_param(&mut self, parameter: &swc_ecma_ast::TsTypeParam) {
+            self.parameters.insert(parameter.name.sym.to_string());
+        }
+        fn visit_ts_interface_decl(&mut self, declaration: &swc_ecma_ast::TsInterfaceDecl) {
+            self.declared.insert(declaration.id.sym.to_string());
+            declaration.visit_children_with(self);
+        }
+        fn visit_ts_type_alias_decl(&mut self, declaration: &swc_ecma_ast::TsTypeAliasDecl) {
+            self.declared.insert(declaration.id.sym.to_string());
+            declaration.visit_children_with(self);
+        }
+        fn visit_class_decl(&mut self, declaration: &ClassDecl) {
+            self.declared.insert(declaration.ident.sym.to_string());
+            declaration.visit_children_with(self);
+        }
+        fn visit_ts_enum_decl(&mut self, declaration: &swc_ecma_ast::TsEnumDecl) {
+            self.declared.insert(declaration.id.sym.to_string());
+        }
+        fn visit_import_decl(&mut self, import: &swc_ecma_ast::ImportDecl) {
+            self.declared.extend(import.specifiers.iter().map(|specifier| specifier.local().sym.to_string()));
+        }
+    }
+    struct Erase(HashSet<String>);
+    impl VisitMut for Erase {
+        fn visit_mut_ts_type(&mut self, ty: &mut swc_ecma_ast::TsType) {
+            ty.visit_mut_children_with(self);
+            if let swc_ecma_ast::TsType::TsTypeRef(reference) = ty {
+                if matches!(&reference.type_name, swc_ecma_ast::TsEntityName::Ident(name) if self.0.contains(name.sym.as_ref())) {
+                    *ty = swc_ecma_ast::TsType::TsKeywordType(swc_ecma_ast::TsKeywordType {
+                        span: reference.span,
+                        kind: swc_ecma_ast::TsKeywordTypeKind::TsAnyKeyword,
+                    });
+                }
+            }
+        }
+    }
+    let mut names = Names::default();
+    module.visit_with(&mut names);
+    if names.parameters.is_empty() {
+        return;
+    }
+    for item in lifted {
+        let mut own = Names::default();
+        item.visit_with(&mut own);
+        let erased = names.parameters.difference(&names.declared).filter(|name| !own.parameters.contains(*name)).cloned().collect();
+        item.visit_mut_with(&mut Erase(erased));
+    }
 }
 
 struct LocalTypeLifter {
