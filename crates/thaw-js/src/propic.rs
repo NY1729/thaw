@@ -23,6 +23,8 @@ pub(crate) struct Hint {
 
 enum Probe {
     Hit(Value),
+    /// An accessor's getter, still to be called with the receiver.
+    Getter(Value),
     Miss,
     Bail,
 }
@@ -84,31 +86,36 @@ fn probe(o: &ObjData, key: &str, cell: &Cell<u32>) -> Probe {
     };
     match &props[i].slot {
         Slot::Data(v) => Probe::Hit(v.clone()),
-        _ => Probe::Bail,
+        Slot::Accessor { get: Some(g), .. } => Probe::Getter((**g).clone()),
+        Slot::Accessor { .. } => Probe::Hit(Value::Undefined),
+        Slot::LazyProto { .. } => Probe::Bail,
     }
 }
 
-/// The value of `key` along the prototype chain when every object on the way is an ordinary data holder; `None`
-/// sends the read to `Interp::get` (accessors, proxies, exotic kinds, large objects).
+/// `key` along the prototype chain: its value or getter, when every object on the way is an ordinary holder.
+/// `Bail` sends the read to `Interp::get` (proxies, exotic kinds); `Miss` is never returned.
 #[inline]
-fn fast(o: &Obj, key: &str, hint: &Hint) -> Option<Value> {
+fn fast(o: &Obj, key: &str, hint: &Hint) -> Probe {
     match probe(o, key, &hint.own) {
-        Probe::Hit(v) => return Some(v),
-        Probe::Bail => return None,
         Probe::Miss => {}
+        found => return found,
     }
-    let mut cur: Obj = o.proto.try_borrow().ok()?.clone()?;
+    let Some(mut cur) = o.proto.try_borrow().ok().and_then(|p| p.clone()) else {
+        return Probe::Bail;
+    };
     loop {
         match probe(&cur, key, &hint.proto) {
-            Probe::Hit(v) => return Some(v),
-            Probe::Bail => return None,
             Probe::Miss => {}
+            found => return found,
         }
-        let next = match cur.proto.try_borrow().ok()?.clone() {
-            Some(n) => n,
-            None => return Some(Value::Undefined),
+        let next = match cur.proto.try_borrow() {
+            Ok(p) => p.clone(),
+            Err(_) => return Probe::Bail,
         };
-        cur = next;
+        match next {
+            Some(n) => cur = n,
+            None => return Probe::Hit(Value::Undefined),
+        }
     }
 }
 
@@ -227,21 +234,22 @@ impl Interp {
                     }
                 }
                 if hint.bails.get() < BAIL_LIMIT {
-                    if let Some(v) = fast(o, key, hint) {
-                        return Ok(v);
+                    match fast(o, key, hint) {
+                        Probe::Hit(v) => return Ok(v),
+                        Probe::Getter(g) => return self.call_direct_owned(&g, target, &mut []),
+                        _ => hint.bails.set(hint.bails.get() + 1),
                     }
-                    hint.bails.set(hint.bails.get() + 1);
                 }
             }
             Value::Str(s) if key == "length" => return Ok(Value::Number(s.len16() as f64)),
             // a method of a primitive: the lookup starts at its prototype
             Value::Str(_) => {
-                if let Some(v) = fast(&self.string_proto, key, hint) {
+                if let Probe::Hit(v) = fast(&self.string_proto, key, hint) {
                     return Ok(v);
                 }
             }
             Value::Number(_) => {
-                if let Some(v) = fast(&self.number_proto, key, hint) {
+                if let Probe::Hit(v) = fast(&self.number_proto, key, hint) {
                     return Ok(v);
                 }
             }
