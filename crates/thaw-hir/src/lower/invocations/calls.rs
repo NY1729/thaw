@@ -3829,6 +3829,39 @@ impl<'a> FnLowerer<'a> {
                         );
                         return self.lower_call(&routed);
                     }
+                    // `server.listen(path, callback)`: a string (or `any`) may be a unix socket path, which the number
+                    // port of the typed `listen` cannot carry; the native side tells a numeric string from a path.
+                    if requested_property == "listen"
+                        && call.args.len() == 2
+                        && call.args.iter().all(|argument| argument.spread.is_none())
+                        && matches!(&object_ty, HirType::Object(fields)
+                            if fields.iter().any(|(name, _)| name == "__thaw_listenPathWithCallback"))
+                        && matches!(
+                            self.peek_type_without_lowering(&call.args[0].expr),
+                            Some(HirType::Str | HirType::StrLiteral(_) | HirType::Json | HirType::JsValue)
+                        )
+                    {
+                        let mut routed = call.clone();
+                        if let Callee::Expr(callee) = &mut routed.callee {
+                            if let Expr::Member(member) = callee.as_mut() {
+                                member.prop = MemberProp::Ident(swc_ecma_ast::IdentName::new(
+                                    "__thaw_listenPathWithCallback".into(),
+                                    call.span,
+                                ));
+                            }
+                        }
+                        *routed.args[0].expr = Expr::Call(CallExpr {
+                            span: swc_common::DUMMY_SP,
+                            ctxt: swc_common::SyntaxContext::empty(),
+                            callee: Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                                "String".into(),
+                                swc_common::DUMMY_SP,
+                            )))),
+                            args: vec![call.args[0].clone()],
+                            type_args: None,
+                        });
+                        return self.lower_call(&routed);
+                    }
                     let resolved_property = match (requested_property, call.args.len()) {
                         ("listen", 2) => "__thaw_listenWithCallback",
                         ("listen", 3) => "__thaw_listenWithHostCallback",

@@ -3550,10 +3550,57 @@ fn run_server_many(port: f64, state: &ServerState, count: usize) -> String {
     last_target
 }
 
+/// A server's listening socket. An accepted unix connection is carried as a `TcpStream` (same fd and the same
+/// read/write/shutdown calls); only the address queries fail on it, and every caller treats those as optional.
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixListener, String),
+}
+
+impl Listener {
+    fn accept(&self) -> std::io::Result<TcpStream> {
+        match self {
+            Listener::Tcp(listener) => Ok(listener.accept()?.0),
+            #[cfg(unix)]
+            Listener::Unix(listener, _) => {
+                Ok(std::os::fd::OwnedFd::from(listener.accept()?.0).into())
+            }
+        }
+    }
+
+    // ponytail: Node's `address()` of a unix server is the path string; the typed record here answers `null`.
+    fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            Listener::Tcp(listener) => listener.local_addr().ok(),
+            #[cfg(unix)]
+            Listener::Unix(..) => None,
+        }
+    }
+
+    fn fd(&self) -> i32 {
+        match self {
+            Listener::Tcp(listener) => sock_fd(listener),
+            #[cfg(unix)]
+            Listener::Unix(listener, _) => sock_fd(listener),
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // Node removes the socket file when the server closes.
+        #[cfg(unix)]
+        if let Listener::Unix(_, path) = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 struct ServerState {
     callback: usize,
     closed: AtomicBool,
-    listener: Mutex<Option<TcpListener>>,
+    listener: Mutex<Option<Listener>>,
     watcher: AtomicU64,
     connections: AtomicUsize,
     listening_listeners: Mutex<Vec<EventListener>>,
@@ -4313,10 +4360,10 @@ extern "C" fn server_listener_ready(context: *mut u8, _events: i16) {
     }
     let accepted = {
         let listener = state.listener.lock().unwrap();
-        listener.as_ref().map(TcpListener::accept)
+        listener.as_ref().map(Listener::accept)
     };
     match accepted {
-        Some(Ok((stream, _))) => register_connection(stream, state),
+        Some(Ok(stream)) => register_connection(stream, state),
         Some(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
         Some(Err(_)) | None => state.closed.store(true, Ordering::Release),
     }
@@ -4751,8 +4798,6 @@ enum Reject {
     HeaderTooLarge,
     /// An HTTP/1.1 request without `Host`.
     MissingHost,
-    /// `CONNECT` without a `connect` listener: Node closes the socket without a response.
-    CloseSilently,
 }
 
 const KNOWN_METHODS: &[&str] = &[
@@ -4807,7 +4852,6 @@ fn scan_head(buffer: &[u8], require_host: bool) -> Result<Option<usize>, Reject>
     let mut te_chunked_last = false;
     let mut has_host = false;
     let mut http11 = false;
-    let mut connect = false;
     loop {
         let Some(newline) = buffer[start..].iter().position(|&byte| byte == b'\n') else {
             return if buffer.len() > MAX_REQUEST_HEAD {
@@ -4842,7 +4886,6 @@ fn scan_head(buffer: &[u8], require_host: bool) -> Result<Option<usize>, Reject>
                 return Err(Reject::BadRequest);
             }
             http11 = version == b"HTTP/1.1";
-            connect = method == "CONNECT";
             continue;
         }
         if line.is_empty() {
@@ -4851,9 +4894,6 @@ fn scan_head(buffer: &[u8], require_host: bool) -> Result<Option<usize>, Reject>
             }
             if http11 && require_host && !has_host {
                 return Err(Reject::MissingHost);
-            }
-            if connect {
-                return Err(Reject::CloseSilently);
             }
             return Ok(Some(start));
         }
@@ -4900,7 +4940,6 @@ fn scan_head(buffer: &[u8], require_host: bool) -> Result<Option<usize>, Reject>
 /// The bytes Node writes for a refused request head.
 fn rejection_bytes(reject: &Reject) -> Vec<u8> {
     match reject {
-        Reject::CloseSilently => Vec::new(),
         Reject::BadRequest => b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".to_vec(),
         Reject::HeaderTooLarge => {
             b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n".to_vec()
@@ -5550,6 +5589,7 @@ struct Server {
     max_headers_count: f64,
     max_requests_per_socket: f64,
     keep_alive_timeout_buffer: f64,
+    listen_path_with_callback: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -5575,7 +5615,7 @@ unsafe extern "C" fn server_address(environment: *const c_void) -> NativeNullabl
         .lock()
         .unwrap()
         .as_ref()
-        .and_then(|l| l.local_addr().ok())
+        .and_then(Listener::local_addr)
     else {
         return NativeNullableAddress {
             present: 0,
@@ -5648,13 +5688,66 @@ unsafe fn listen_on(environment: *const c_void, host: &str, port: f64) -> *const
         );
         return server_record(state);
     }
+    start_listening(state, Listener::Tcp(listener), port)
+}
+
+/// `server.listen(path)`: a numeric string is a port (and `listen(undefined)` any free port), as in Node; anything
+/// else is a unix socket path.
+unsafe extern "C" fn server_listen_path_with_callback(
+    environment: *const c_void,
+    path: *const c_char,
+    callback: *const c_void,
+) -> *const c_void {
+    let closure = &*(environment as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    add_event_listener(&state.listening_listeners, callback, true);
+    let path = string_from_ptr(path);
+    if let Ok(port) = path.parse::<f64>() {
+        return server_listen(environment, port);
+    }
+    if path.is_empty() || path == "undefined" || path == "null" {
+        return server_listen(environment, 0.0);
+    }
+    listen_on_path(state, path)
+}
+
+#[cfg(unix)]
+unsafe fn listen_on_path(state: &ServerState, path: String) -> *const c_void {
+    let bound = std::os::unix::net::UnixListener::bind(&path)
+        .and_then(|listener| listener.set_nonblocking(true).map(|()| listener));
+    match bound {
+        Ok(listener) => start_listening(state, Listener::Unix(listener, path), -1.0),
+        Err(error) => {
+            let (message, code) = if error.kind() == std::io::ErrorKind::AddrInUse {
+                (
+                    format!("listen EADDRINUSE: address already in use {path}"),
+                    "EADDRINUSE".to_string(),
+                )
+            } else {
+                let message = format!("listen failed: {error}");
+                (message.clone(), message)
+            };
+            fail_server_listen(state, message, code, -1.0);
+            server_record(state)
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn listen_on_path(state: &ServerState, path: String) -> *const c_void {
+    let message = format!("listen on a pipe path is not supported: {path}");
+    fail_server_listen(state, message.clone(), message, -1.0);
+    server_record(state)
+}
+
+unsafe fn start_listening(state: &ServerState, listener: Listener, port: f64) -> *const c_void {
     state.closed.store(false, Ordering::Release);
+    let fd = listener.fd();
     *state.listener.lock().unwrap() = Some(listener);
     let old_watcher = state.watcher.swap(0, Ordering::AcqRel);
     if old_watcher != 0 {
         thaw_runtime_unwatch_fd(old_watcher);
     }
-    let fd = sock_fd(state.listener.lock().unwrap().as_ref().unwrap());
     let watcher = thaw_runtime_watch_fd(
         fd,
         THAW_FD_READABLE,
@@ -6174,6 +6267,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     let off = extra(server_remove_listener as *const c_void);
     let prepend_listener = extra(server_on as *const c_void);
     let prepend_once_listener = extra(server_once as *const c_void);
+    let listen_path_with_callback = extra(server_listen_path_with_callback as *const c_void);
     let server = Box::into_raw(Box::new(Server {
         listen,
         listen_with_callback,
@@ -6211,6 +6305,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         max_headers_count: 0.0,
         max_requests_per_socket: 0.0,
         keep_alive_timeout_buffer: 1000.0,
+        listen_path_with_callback,
     }));
     unsafe { (*state).record.store(server as usize, Ordering::Release) };
     // The server record is never freed (it lives as long as the program), but its address must count as an owner.
@@ -6246,6 +6341,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         off as *mut NativeClosure,
         prepend_listener as *mut NativeClosure,
         prepend_once_listener as *mut NativeClosure,
+        listen_path_with_callback as *mut NativeClosure,
     ] {
         thaw_arena::replace_reference(closure as usize, 0, state_address);
     }
@@ -6398,7 +6494,8 @@ fn try_handover_upgrade(connection_ptr: *mut ConnectionState) -> Option<bool> {
         },
         None => !listeners.is_empty(),
     };
-    if !accepted {
+    // A CONNECT is never an ordinary request: without a listener its socket is destroyed, like an accepted upgrade.
+    if !accepted && !connect {
         return None;
     }
     if listeners.is_empty() {
