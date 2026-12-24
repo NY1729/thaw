@@ -281,3 +281,34 @@ fn pr4_member_call_stays_on_the_ast() {
         0,
     );
 }
+
+/// A named read borrows a local or `this` receiver from the frame and compares interned names: the object changing
+/// shape, the receiver variable being reassigned, and names that come from strings behave as on the AST.
+#[test]
+fn named_reads_through_a_borrowed_receiver() {
+    same(
+        r#"
+        function rd(o) { return o.a + ':' + o.b }
+        const o = { a: 1, b: 2 }, p = Object.create(o);
+        console.log(rd(o), rd(p), rd({ 'a': 3, ['b']: 4 }), rd({ b: 5, a: 6 }));
+        delete o.a; console.log(rd(o), rd(p));
+        o.a = 7; console.log(rd(p), Object.keys(o).join());
+        Object.defineProperty(o, 'a', { get() { return 'g' + (this === p) }, configurable: true });
+        console.log(rd(o), rd(p));
+        Object.setPrototypeOf(p, { a: 8 }); console.log(rd(p));
+        console.log(rd(new Proxy({}, { get(t, k) { return 'P' + String(k) } })));
+        function chain(n) { let x = { v: n, next: null }; x = { v: n + 1, next: x }; while (x.next) x = x.next; return x.v }
+        console.log(chain(1), chain(2));
+        class C {
+            constructor() { this.self = this; this.n = 9 }
+            m() { return this.n + this.self.n }
+        }
+        const c = new C(); console.log(c.m(), c.m());
+        function swap(o) { const s = o.a + (o = { a: 'new' }).a; return s + o.a }
+        console.log(swap({ a: 'old' }), swap({ a: 'old' }));
+        function early() { try { return late.a } catch (e) { return e.name } let late = { a: 1 } }
+        console.log(early(), early());
+        "#,
+        1,
+    );
+}
