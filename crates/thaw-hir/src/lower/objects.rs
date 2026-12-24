@@ -1835,6 +1835,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             for (name, value) in additions {
+                let value = self.void_as_undefined(value)?;
                 // Keep `Bytes` (instead of the erased `number[]`) so `console.log({ b })` can
                 // still tell a `Buffer` field apart (see `console_object_with_buffers`).
                 let ty = match self.infer_expr_type_inner(&value) {
@@ -1980,6 +1981,17 @@ impl<'a> FnLowerer<'a> {
             }
         }
         self.wrap_call_argument_bindings(HirExpr::ObjectLit(fields), &bindings)
+    }
+
+    /// A `void` call used as a value (`{ a: f() }`, `[f()]`): run it, the slot holds `undefined`.
+    pub(in crate::lower) fn void_as_undefined(&mut self, value: HirExpr) -> Result<HirExpr, String> {
+        Ok(match self.infer_expr_type_inner(&value) {
+            Ok(HirType::Void) => HirExpr::EvalThen(
+                Box::new(value),
+                Box::new(HirExpr::Lit(HirLit::Undefined)),
+            ),
+            _ => value,
+        })
     }
 
     pub(in crate::lower) fn unreachable_value(ty: &HirType) -> Result<HirExpr, String> {

@@ -432,9 +432,10 @@ impl<'a> FnLowerer<'a> {
         rhs: HirExpr,
         is_and: bool,
     ) -> Result<HirExpr, String> {
-        let mut lhs = lhs;
+        // `cond && voidCall()`: the call's value is `undefined`.
+        let mut lhs = self.void_as_undefined(lhs)?;
         let mut lhs_type = self.infer_expr_type(&lhs)?;
-        let mut rhs = rhs;
+        let mut rhs = self.void_as_undefined(rhs)?;
         let mut rhs_type = self.infer_expr_type(&rhs)?;
         // A `Map`/`Set` is always truthy: `m || other` is `m` (never evaluating `other`),
         // `m && other` is `other`.

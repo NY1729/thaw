@@ -2131,7 +2131,12 @@ impl<'ctx> HirCompiler<'ctx> {
                     .any(|statement| self.stmt_awaits_frame_source(statement, &frame_functions)),
                 expression => self.expr_awaits_frame_source(expression, &frame_functions),
             };
-            if suspends {
+            // A `Promise<void>` block that can run off its end needs the coroutine too: only it
+            // supplies the settled promise (its `await` may sit inside a helper closure).
+            let runs_off_end = **resolved == HirType::Void
+                && matches!(body, HirExpr::Block(statements)
+                    if !matches!(statements.last(), Some(HirStmt::Return(_) | HirStmt::Throw(_))));
+            if suspends || runs_off_end {
                 return self.compile_async_lambda(captures, params, resolved, body);
             }
         }
@@ -2285,6 +2290,12 @@ impl<'ctx> HirCompiler<'ctx> {
                         } else if ends_with_exhaustive_switch(stmts, ret) {
                             self.builder
                                 .build_unreachable()
+                                .map_err(|error| error.to_string())?;
+                        } else if let Some(undefined) = fallthrough_undefined(ret) {
+                            let value = self.compile_owned_return_value(&undefined)?;
+                            self.emit_stack_promise_cleanup()?;
+                            self.builder
+                                .build_return(Some(&value))
                                 .map_err(|error| error.to_string())?;
                         } else {
                             return Err(format!(

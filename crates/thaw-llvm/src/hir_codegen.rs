@@ -2777,6 +2777,12 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.builder
                     .build_unreachable()
                     .map_err(|e| e.to_string())?;
+            } else if let Some(undefined) = fallthrough_undefined(&func.ret) {
+                let value = self.compile_owned_return_value(&undefined)?;
+                self.emit_stack_promise_cleanup()?;
+                self.builder
+                    .build_return(Some(&value))
+                    .map_err(|e| e.to_string())?;
             } else {
                 return Err(format!(
                     "function `{}` does not return a value on all paths",
@@ -2786,6 +2792,20 @@ impl<'ctx> HirCompiler<'ctx> {
         }
 
         Ok(())
+    }
+}
+
+/// What a body that runs off its end returns when its declared result can hold `undefined` (a
+/// callback contextually typed `(..) => any` with no `return`).
+fn fallthrough_undefined(ret: &HirType) -> Option<HirExpr> {
+    match ret {
+        HirType::Json => Some(HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_json_undefined".to_string())),
+            Vec::new(),
+        )),
+        HirType::Optional(payload) => Some(HirExpr::OptionalNone(payload.as_ref().clone())),
+        HirType::Undefined => Some(HirExpr::Lit(HirLit::Undefined)),
+        _ => None,
     }
 }
 
