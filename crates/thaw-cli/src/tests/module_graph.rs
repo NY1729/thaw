@@ -1,4 +1,39 @@
 #[test]
+fn a_referenced_handler_is_an_ordinary_function_and_an_unreferenced_one_the_lambda_entry() {
+    let dir = std::env::temp_dir().join(format!("thaw referenced handler {}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    let lambda = |source: &str| {
+        std::fs::write(&entry, source).unwrap();
+        let module = module_graph::bundle(
+            &entry,
+            source,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let program = thaw_hir::lower_module(&module).unwrap();
+        program.functions.iter().any(|function| function.name == "handler")
+    };
+    let declared = "function handler(event: string): string { return event; }\n";
+    for ordinary in ["console.log(handler('a'));", "const all = [handler];", "const o = { handler };"] {
+        assert!(!lambda(&format!("{declared}{ordinary}")), "{ordinary}");
+    }
+    for entry_point in [
+        "",
+        "export default handler;",
+        "function on(handler: number): number { return handler; }",
+        "const run = () => { const handler = 1; return handler; };",
+    ] {
+        assert!(lambda(&format!("{declared}{entry_point}")), "{entry_point}");
+    }
+    assert!(lambda("function handler(event: string): string { return event === '' ? event : handler(''); }"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn preserves_local_function_overloads_while_renaming_modules() {
     let dir = std::env::temp_dir().join(format!("thaw overload module {}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

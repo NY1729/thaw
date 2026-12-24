@@ -2407,6 +2407,86 @@ fn top_level_calls_main(module: &Module) -> bool {
     finder.0
 }
 
+/// Whether the module's own code calls or passes around its top-level `handler`: it is then an
+/// ordinary function of a program, not a Lambda entry point. `export default handler` and
+/// `exports.handler = handler` publish the entry point, and a function binding its own `handler`
+/// (a parameter or local) is skipped.
+fn references_handler(module: &Module) -> bool {
+    struct Binds(bool);
+    impl Visit for Binds {
+        fn visit_binding_ident(&mut self, binding: &thaw_parser::ast::BindingIdent) {
+            self.0 |= binding.id.sym.as_ref() == "handler";
+        }
+        fn visit_fn_decl(&mut self, function: &thaw_parser::ast::FnDecl) {
+            self.0 |= function.ident.sym.as_ref() == "handler";
+            function.visit_children_with(self);
+        }
+    }
+    fn binds<N: VisitWith<Binds>>(node: &N) -> bool {
+        let mut binds = Binds(false);
+        node.visit_with(&mut binds);
+        binds.0
+    }
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_expr(&mut self, expr: &Expr) {
+            self.0 |= matches!(expr, Expr::Ident(id) if id.sym.as_ref() == "handler");
+            expr.visit_children_with(self);
+        }
+        fn visit_prop(&mut self, prop: &thaw_parser::ast::Prop) {
+            self.0 |= matches!(prop, thaw_parser::ast::Prop::Shorthand(id) if id.sym.as_ref() == "handler");
+            prop.visit_children_with(self);
+        }
+        fn visit_fn_decl(&mut self, function: &thaw_parser::ast::FnDecl) {
+            // `handler` calling itself does not make it ordinary.
+            if function.ident.sym.as_ref() != "handler" {
+                function.visit_children_with(self);
+            }
+        }
+        fn visit_function(&mut self, function: &thaw_parser::ast::Function) {
+            if !binds(function) {
+                function.visit_children_with(self);
+            }
+        }
+        fn visit_arrow_expr(&mut self, arrow: &thaw_parser::ast::ArrowExpr) {
+            if !binds(arrow) {
+                arrow.visit_children_with(self);
+            }
+        }
+        fn visit_export_default_expr(&mut self, export: &thaw_parser::ast::ExportDefaultExpr) {
+            if !matches!(export.expr.as_ref(), Expr::Ident(_)) {
+                export.visit_children_with(self);
+            }
+        }
+        fn visit_assign_expr(&mut self, assign: &thaw_parser::ast::AssignExpr) {
+            let mut target = assign
+                .left
+                .as_simple()
+                .and_then(|left| left.as_member())
+                .map(|member| member.obj.as_ref());
+            while let Some(Expr::Member(member)) = target {
+                target = Some(member.obj.as_ref());
+            }
+            if !matches!(target, Some(Expr::Ident(id)) if matches!(id.sym.as_ref(), "exports" | "module"))
+            {
+                assign.visit_children_with(self);
+            }
+        }
+    }
+    let mut finder = Finder(false);
+    module.visit_with(&mut finder);
+    finder.0
+}
+
+/// The entry module's `main` / `handler` keeps its name, which makes it the program's entry point.
+fn is_entry_point_name(module: &Module, name: &str) -> bool {
+    match name {
+        "main" => !top_level_calls_main(module),
+        "handler" => !references_handler(module),
+        _ => false,
+    }
+}
+
 fn declared_names(module: &Module) -> Vec<String> {
     module
         .body
@@ -2881,10 +2961,7 @@ pub(crate) fn bundle_with_named_source_transform(
         let own = declared_names(&module.module)
             .into_iter()
             .map(|name| {
-                let symbol = if index == entry_index
-                    && matches!(name.as_str(), "main" | "handler")
-                    && !(name == "main" && top_level_calls_main(&module.module))
-                {
+                let symbol = if index == entry_index && is_entry_point_name(&module.module, &name) {
                     name.clone()
                 } else {
                     format!("__thawmod{index}_{name}")
@@ -3024,10 +3101,7 @@ pub(crate) fn bundle_with_named_source_transform(
         let mut external_bindings: HashSet<String> = HashSet::new();
         let import_meta_url = file_url(&modules[index].path);
         for name in declared_names(&modules[index].module) {
-            let replacement = if is_entry
-                && matches!(name.as_str(), "main" | "handler")
-                && !(name == "main" && top_level_calls_main(&modules[index].module))
-            {
+            let replacement = if is_entry && is_entry_point_name(&modules[index].module, &name) {
                 name.clone()
             } else {
                 // Do not contain HIR's reserved `__thaw_` specialization
