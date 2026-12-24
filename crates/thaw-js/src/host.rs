@@ -9820,8 +9820,13 @@ pub extern "C" fn thaw_tjs_run_event_loop() -> i32 {
         for handle in 0..count {
             let ran = with_package(handle, |p| {
                 // work that native continuations queue after the idle pass still runs (exit is emitted once)
+                // a live native server keeps the process alive, so unref'd timers fire too
+                p.interp.unrefed_turn = false;
                 if !p.interp.work_pending() {
-                    return Ok(0);
+                    if !(servers_live && p.interp.has_due_callbacks()) {
+                        return Ok(0);
+                    }
+                    p.interp.unrefed_turn = true;
                 }
                 ran_any = true;
                 // native continuations (compiled async code) run inside the loop, so a worker that keeps the loop

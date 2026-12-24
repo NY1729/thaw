@@ -2235,6 +2235,9 @@ pub struct Interp {
     pub(crate) slice_end: Option<std::time::Instant>,
     /// Set by `loop_inner` when it returned because the slice ended, not because the loop went idle.
     pub(crate) yielded: bool,
+    /// One `loop_inner` turn for due unref'd timers/immediates: something outside this realm (a native `http.Server`)
+    /// keeps the process alive, and Node runs them then.
+    pub(crate) unrefed_turn: bool,
     /// Function values made for compiled callbacks, by callback id (host.rs `callback_value`): stable identity.
     pub(crate) callback_values: HashMap<usize, Value>,
     /// Functions of releasable callbacks, held weakly: the function's lease frees the callback slot when
@@ -2422,6 +2425,7 @@ impl Interp {
             turn_hook: None,
             slice_end: None,
             yielded: false,
+            unrefed_turn: false,
             callback_values: HashMap::new(),
             callback_weak: HashMap::new(),
             callback_weak_purge_at: 1024,
