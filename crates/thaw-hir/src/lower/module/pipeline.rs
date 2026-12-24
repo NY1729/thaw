@@ -460,6 +460,7 @@ fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
         normalized
     };
     let normalized = normalize_implicit_returns(&normalized);
+    collect_used_as_array(&normalized);
     let normalized = infer_collection_type_args(&normalized);
     let normalized = normalize_any_async_call_aliases(&normalized);
     let normalized = normalize_listener_function_references(&normalized);
