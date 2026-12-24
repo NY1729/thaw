@@ -584,10 +584,27 @@ fn lower_class_constructor(
             },
         )));
     }
-    constructor_body.push(HirStmt::Return(Some(HirExpr::Call(
+    let initialize = HirExpr::Call(
         Box::new(HirExpr::Var(initializer_symbol.clone())),
         initialize_args,
-    ))));
+    );
+    // An evaluation's prototype is held only by its constructor value and by instances' records, and a record is
+    // made by the first `any` view. View the finished instance once: otherwise a collection before the program's
+    // first view drops the prototype, and `.constructor` with it. Not in the initializer `super()` shares.
+    let links_evaluation = declaration.class.body.iter().any(|member| {
+        matches!(member, ClassMember::Method(method) if matches!(&method.key, PropName::Ident(key)
+            if key.sym.starts_with("__thaw_tokof_") && key.sym.ends_with("_read")))
+    });
+    if links_evaluation && !has_js_base(&instance_type) {
+        let made = "__thaw_made".to_string();
+        lowerer.scope.insert(made.clone(), instance_type.clone());
+        let view = lowerer.coerce_to_declared(&HirType::Json, HirExpr::Var(made.clone()))?;
+        constructor_body.push(HirStmt::Let(made.clone(), instance_type.clone(), initialize));
+        constructor_body.push(HirStmt::Let("__thaw_view".to_string(), HirType::Json, view));
+        constructor_body.push(HirStmt::Return(Some(HirExpr::Var(made))));
+    } else {
+        constructor_body.push(HirStmt::Return(Some(initialize)));
+    }
     let constructor = HirFunction {
         name: constructor_symbol.clone(),
         params: abi_params.clone(),

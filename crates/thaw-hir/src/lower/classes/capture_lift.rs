@@ -345,15 +345,6 @@ struct CaptureUseRewriter<'a> {
     /// (set when the module reads constructors or prototypes).
     value_name: Option<&'a str>,
     value_names: &'a HashMap<String, String>,
-    /// Each `new` links the instance to its evaluation's prototype (see `link_evaluation_text`).
-    link: bool,
-}
-
-/// `made` (a `new` of `lifted`), viewed as `any` once. The evaluation's prototype is held only by the constructor
-/// value and by instances' records, and a record is made by the first view: without one here, a collection before
-/// the program's first view drops the prototype and `.constructor` of the instance is lost.
-fn link_evaluation_text(lifted: &str, made: &str) -> String {
-    format!("((__thaw_made: {lifted}): {lifted} => {{ const __thaw_view: any = __thaw_made; return __thaw_made; }})({made})")
 }
 
 impl VisitMut for CaptureUseRewriter<'_> {
@@ -384,13 +375,6 @@ impl VisitMut for CaptureUseRewriter<'_> {
                 arguments.append(new.args.as_mut().expect("arguments present"));
                 new.args = Some(arguments);
                 *new.callee = capture_snippet_expr(self.new);
-                if self.link {
-                    let mut linked = capture_snippet_expr(&link_evaluation_text(self.new, "0"));
-                    if let Expr::Call(call) = &mut linked {
-                        *call.args[0].expr = std::mem::replace(expression, Expr::Invalid(swc_ecma_ast::Invalid { span: swc_common::DUMMY_SP }));
-                    }
-                    *expression = linked;
-                }
             }
             Expr::Bin(binary)
                 if binary.op == BinaryOp::InstanceOf
@@ -534,8 +518,6 @@ struct LiftedCaptureClass {
     token_method: String,
     /// Static members moved out of the lifted class: they are state of one evaluation, set on its constructor value.
     statics: Vec<ClassMember>,
-    /// The module reads constructors: instances are linked at construction (`link_evaluation_text`).
-    identity: bool,
 }
 
 struct CaptureLifter {
@@ -711,7 +693,9 @@ impl CaptureLifter {
         // the `__thaw_` suffix is what class name display strips (as for `Box__thaw_f64`): `constructor.name` is `Made`
         let lifted_name = format!("{original}__thaw_lifted{id}");
         let token = format!("__thaw_tok_{id}");
-        let token_method = format!("__thaw_tokof_{id}");
+        // `_read`: the module reads constructors, so instances link their evaluation's prototype when constructed
+        // (`lower_class_constructor`); only the prefix means anything to the engine
+        let token_method = format!("__thaw_tokof_{id}{}", if self.identity { "_read" } else { "" });
         // hidden constructor arguments: base chain first, then own captures, then own token
         let mut arguments = base_arguments;
         for name in &own {
@@ -946,7 +930,7 @@ impl CaptureLifter {
             class_declaration,
             token_statement,
             lifted_name,
-            LiftedCaptureClass { original_params, arguments, token, token_method, statics, identity: self.identity },
+            LiftedCaptureClass { original_params, arguments, token, token_method, statics },
         ))
     }
 }
@@ -1095,11 +1079,7 @@ impl VisitMut for CaptureLifter {
         let mut forwarded = info.arguments.clone();
         forwarded.extend(parameter_names);
         let forwarded = forwarded.join(", ").replace(&info.token, "__thaw_ctor_token");
-        let mut made = format!("new {lifted_name}({forwarded})");
-        if self.identity {
-            made = link_evaluation_text(&lifted_name, &made);
-        }
-        let function = format!("function (): {lifted_name} {{ return {made}; }}");
+        let function = format!("function (): {lifted_name} {{ return new {lifted_name}({forwarded}); }}");
         let body = if self.identity {
             format!("(globalThis as any).__thaw_register_eval_ctor(__thaw_ctor_token, \"{name}\", \"{lifted_name}\", {function})")
         } else {
@@ -1201,7 +1181,6 @@ impl VisitMut for CaptureLifter {
                 token_method: &info.token_method,
                 value_name: constructor_statement.as_ref().map(|_| constructor_value.as_str()),
                 value_names: &value_names,
-                link: self.identity && constructor_statement.is_some(),
             };
             if let Some(statement) = constructor_statement {
                 statements.insert(index + 1, statement);
@@ -1247,13 +1226,10 @@ fn eval_constructor_statement(
             }
         }
     }
-    let mut made = format!("new {lifted_name}({})", forwarded.join(", "));
-    if info.identity {
-        made = link_evaluation_text(lifted_name, &made);
-    }
     let mut statement = capture_snippet_stmt(&format!(
-        "const {value}: any = (globalThis as any).__thaw_register_eval_ctor({}, \"{original}\", \"{lifted_name}\", function (): {lifted_name} {{ return {made}; }}, {}, {});",
+        "const {value}: any = (globalThis as any).__thaw_register_eval_ctor({}, \"{original}\", \"{lifted_name}\", function (): {lifted_name} {{ return new {lifted_name}({}); }}, {}, {});",
         info.token,
+        forwarded.join(", "),
         base_value.unwrap_or("undefined"),
         js_base.unwrap_or("undefined"),
     ));
