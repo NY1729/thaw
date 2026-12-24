@@ -387,7 +387,7 @@ impl VisitMut for CaptureUseRewriter<'_> {
                 if self.link {
                     let mut linked = capture_snippet_expr(&link_evaluation_text(self.new, "0"));
                     if let Expr::Call(call) = &mut linked {
-                        call.args[0].expr = Box::new(std::mem::replace(expression, Expr::Invalid(swc_ecma_ast::Invalid { span: swc_common::DUMMY_SP })));
+                        *call.args[0].expr = std::mem::replace(expression, Expr::Invalid(swc_ecma_ast::Invalid { span: swc_common::DUMMY_SP }));
                     }
                     *expression = linked;
                 }
@@ -534,6 +534,8 @@ struct LiftedCaptureClass {
     token_method: String,
     /// Static members moved out of the lifted class: they are state of one evaluation, set on its constructor value.
     statics: Vec<ClassMember>,
+    /// The module reads constructors: instances are linked at construction (`link_evaluation_text`).
+    identity: bool,
 }
 
 struct CaptureLifter {
@@ -944,7 +946,7 @@ impl CaptureLifter {
             class_declaration,
             token_statement,
             lifted_name,
-            LiftedCaptureClass { original_params, arguments, token, token_method, statics },
+            LiftedCaptureClass { original_params, arguments, token, token_method, statics, identity: self.identity },
         ))
     }
 }
@@ -1180,7 +1182,7 @@ impl VisitMut for CaptureLifter {
                     || matches!(member, ClassMember::StaticBlock(_))) && info.statics.is_empty())
                 && info.original_params.iter().all(|parameter| matches!(parameter, ParamOrTsParamProp::Param(param) if forwarded_param_name(&param.pat).is_some()))
             {
-                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info, &self.value_names, base_value.as_deref(), js_base_arg.as_deref(), self.identity))
+                Some(eval_constructor_statement(&constructor_value, &original, &lifted_name, &info, &self.value_names, base_value.as_deref(), js_base_arg.as_deref()))
             } else {
                 None
             };
@@ -1231,7 +1233,6 @@ fn eval_constructor_statement(
     value_names: &HashMap<String, String>,
     base_value: Option<&str>,
     js_base: Option<&str>,
-    link: bool,
 ) -> Stmt {
     // the class's own name stands for this very constructor value
     let mut forwarded: Vec<String> = info
@@ -1247,7 +1248,7 @@ fn eval_constructor_statement(
         }
     }
     let mut made = format!("new {lifted_name}({})", forwarded.join(", "));
-    if link {
+    if info.identity {
         made = link_evaluation_text(lifted_name, &made);
     }
     let mut statement = capture_snippet_stmt(&format!(
