@@ -70,3 +70,27 @@ function main(): void {{
         assert!(stderr.contains("boom") || stderr.contains("not a function"), "{name}: {stderr}");
     }
 }
+
+/// An `any`-typed Buffer given to `res.write` / `res.end` must go out byte for byte, not as its UTF-8-lossy string
+/// (which also outgrew `Content-Length`).
+#[test]
+fn node_http_any_typed_buffer_chunks_are_not_stringified() {
+    let (stdout, stderr, code) = run_http_bytes_program(
+        "http-response-any-bytes",
+        r#"import * as http from 'node:http';
+function load(): any { return Buffer.from([200, 1, 255]); }
+function main(): void {
+  const srv = http.createServer((req: any, res: any) => { res.write(load()); res.end(load()); });
+  srv.listen(0, '127.0.0.1', () => {
+    http.get({ port: (srv.address() as any).port, host: '127.0.0.1' }, (r: any) => {
+      const parts: any[] = [];
+      r.on('data', (c: any) => parts.push(c));
+      r.on('end', () => { console.log(Buffer.concat(parts).toString('hex')); srv.close(); });
+    });
+  });
+}
+"#,
+    );
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert_eq!(stdout, "c801ffc801ff\n");
+}
