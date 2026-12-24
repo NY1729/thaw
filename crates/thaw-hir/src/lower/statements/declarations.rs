@@ -902,6 +902,13 @@ impl<'a> FnLowerer<'a> {
                     )
                 )) { Some(HirType::Json) } else { annotated };
                 let annotated = annotated.or_else(|| implicit_any_initializer_type(var_decl.kind, init));
+                let annotated = annotated.or_else(|| {
+                    if !implicit_any() || !matches!(init, Expr::Array(_)) {
+                        return None;
+                    }
+                    let inferred = self.trial_initializer_type(init, &name);
+                    mixed_literal_array_type(&name, init, inferred)
+                });
                 // JS entries: `const h = {a: 1}; h.b = 2;` grows the literal, so it is a dictionary-like `any` from the start.
                 let annotated = annotated.or_else(|| {
                     let Expr::Object(literal) = init else { return None };
