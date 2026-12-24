@@ -94,3 +94,40 @@ function main(): void {
     assert_eq!(code, Some(0), "stderr: {stderr}");
     assert_eq!(stdout, "c801ffc801ff\n");
 }
+
+/// The native server: a unix socket path, `listen(callback)` on an `any`-held server, and `CONNECT` with only
+/// `node:http` imported.
+#[cfg(unix)]
+#[test]
+fn node_http_listens_on_a_socket_path_and_answers_connect() {
+    let socket = std::env::temp_dir().join(format!("thaw-cli-http-{}.sock", std::process::id()));
+    let source = r#"import * as http from 'node:http';
+function main(): void {
+  const path: string = 'SOCKET';
+  const server = http.createServer((req: any, res: any) => { res.end('unix ' + req.url); });
+  server.on('connect', (req: any, socket: any, head: any) => { socket.end('HTTP/1.1 200 OK\r\n\r\nTunnel'); });
+  server.listen(path, () => {
+    http.get({ socketPath: path, path: '/x' }, (res: any) => {
+      res.on('data', (d: any) => console.log(String(d)));
+      res.on('end', () => {
+        const request: any = http.request({ socketPath: path, method: 'CONNECT', path: 'example.com:443' });
+        request.on('connect', (response: any, socket: any, head: any) => {
+          console.log(response.statusCode, String(head));
+          socket.destroy();
+          server.close();
+          let other: any;
+          other = http.createServer((req: any, res: any) => {});
+          other.listen(() => { console.log('listening'); other.close(); });
+        });
+        request.end();
+      });
+    });
+  });
+}
+"#
+    .replace("SOCKET", socket.to_str().unwrap());
+    let (stdout, stderr, code) = run_http_bytes_program("http-socket-path-connect", &source);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert_eq!(stdout, "unix /x\n200 Tunnel\nlistening\n");
+    assert!(!socket.exists(), "close() removes the socket file");
+}

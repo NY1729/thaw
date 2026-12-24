@@ -4150,11 +4150,27 @@ fn native_server_overload(
     it: &mut Interp,
     this: &Value,
     name: &str,
-    args: &[Value],
+    args: &mut Vec<Value>,
 ) -> Option<Value> {
+    // `listen(callback)` has no port: the typed methods take one first, 0 being "any free port".
+    if name == "listen" && args.len() == 1 && args[0].is_callable() {
+        let field = it.get(this, "__thaw_listenWithCallback").ok()?;
+        return field.is_callable().then(|| {
+            args.insert(0, Value::Number(0.0));
+            field
+        });
+    }
     let is_function = |index: usize| matches!(args.get(index), Some(v) if v.is_callable());
     let target = match name {
         "listen" if args.len() >= 3 && is_function(2) => "__thaw_listenWithHostCallback",
+        // a non-numeric string is a unix socket path
+        "listen"
+            if args.len() == 2
+                && is_function(1)
+                && matches!(&args[0], Value::Str(path) if path.parse::<f64>().is_err()) =>
+        {
+            "__thaw_listenPathWithCallback"
+        }
         "listen" if args.len() == 2 && is_function(1) => "__thaw_listenWithCallback",
         "close" if args.len() == 1 && is_function(0) => "__thaw_closeWithCallback",
         "setTimeout" if args.len() == 2 && is_function(1) => "__thaw_setTimeoutWithCallback",
@@ -4194,9 +4210,9 @@ pub extern "C" fn thaw_tjs_call_selected_method_graph_result(
             .ok_or("invalid JavaScript method")?;
         on_handle(receiver, |p, owner, this| {
             let it = &mut p.interp;
-            let args = it.array_items(&args);
-            let method =
-                native_server_overload(it, &this, &name, &args).unwrap_or_else(|| method.clone());
+            let mut args = it.array_items(&args);
+            let method = native_server_overload(it, &this, &name, &mut args)
+                .unwrap_or_else(|| method.clone());
             if !method.is_callable() {
                 // Node names the property (`obj.name is not a function`); the receiver's own name is not known here.
                 return Err(not_callable(it, format!("{name} is not a function")));
@@ -4851,8 +4867,8 @@ pub extern "C" fn thaw_tjs_call_method_graph_result(
             let it = &mut p.interp;
             let name = dynamic_property_key(it, &name)?;
             let method = it.get(&this, &name).map_err(|c| classify(it, c))?;
-            let args = it.array_items(&args);
-            let method = native_server_overload(it, &this, &name, &args).unwrap_or(method);
+            let mut args = it.array_items(&args);
+            let method = native_server_overload(it, &this, &name, &mut args).unwrap_or(method);
             if !method.is_callable() {
                 // Node names the property (`obj.name is not a function`); the receiver's own name is not known here.
                 return Err(not_callable(it, format!("{name} is not a function")));
@@ -5756,9 +5772,9 @@ pub extern "C" fn thaw_tjs_call_selected_method_handle_graph_args_result(
             .ok_or("invalid JavaScript method")?;
         on_handle(receiver, |p, owner, this| {
             let it = &mut p.interp;
-            let args = it.array_items(&args);
-            let method =
-                native_server_overload(it, &this, &name, &args).unwrap_or_else(|| method.clone());
+            let mut args = it.array_items(&args);
+            let method = native_server_overload(it, &this, &name, &mut args)
+                .unwrap_or_else(|| method.clone());
             if !method.is_callable() {
                 // Node names the property (`obj.name is not a function`); the receiver's own name is not known here.
                 return Err(not_callable(it, format!("{name} is not a function")));
@@ -5786,11 +5802,18 @@ pub extern "C" fn thaw_tjs_get_global(name: *const c_char) -> i64 {
         eprintln!("thaw-js get_global({name})");
     }
     let found = (|| -> Result<Option<(usize, Value)>, HostError> {
+        let mut name = name.as_str();
         if let Some((package, path)) = name.split_once("::") {
-            let Some((handle, path)) = resolve_export(package, path) else {
-                return Ok(None);
-            };
-            return with_package(handle, |p| p.exports_member(&path)).map(|v| Some((handle, v)));
+            match resolve_export(package, path) {
+                Some((handle, path)) => {
+                    return with_package(handle, |p| p.exports_member(&path))
+                        .map(|v| Some((handle, v)));
+                }
+                // An adapter of an unimported builtin (`node:net::__thaw_adopt_socket` when only `node:http`
+                // is imported): the module loaded as its dependency has set it as a global.
+                None if path.starts_with("__thaw_") => name = path,
+                None => return Ok(None),
+            }
         }
         let handle = default_realm();
         with_package(handle, |p| {
@@ -6213,8 +6236,8 @@ pub extern "C" fn thaw_tjs_call_method_handle_graph_args_result(
             let it = &mut p.interp;
             let name = dynamic_property_key(it, &name)?;
             let method = it.get(&this, &name).map_err(|c| classify(it, c))?;
-            let args = it.array_items(&args);
-            let method = native_server_overload(it, &this, &name, &args).unwrap_or(method);
+            let mut args = it.array_items(&args);
+            let method = native_server_overload(it, &this, &name, &mut args).unwrap_or(method);
             if !method.is_callable() {
                 // Node names the property (`obj.name is not a function`); the receiver's own name is not known here.
                 return Err(not_callable(it, format!("{name} is not a function")));

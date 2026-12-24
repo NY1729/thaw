@@ -4254,10 +4254,38 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
             let span = call.span;
             let placeholder = Box::new(Expr::Lit(Lit::Null(Null { span })));
             let callback = std::mem::replace(&mut call.args[1].expr, placeholder);
-            match wrap(*callback.clone(), span) {
+            // `common.mustCall(fn)` is evaluated once, at registration: bind it, then adapt the name.
+            let computed = matches!(callback.as_ref(), Expr::Call(_));
+            let target = if computed { Expr::Ident(ident("__thaw_cb", span)) } else { *callback.clone() };
+            match wrap(target, span) {
                 Some(wrapped) => {
                     call.args[1].expr = wrapped;
                     prop.sym = "__thaw_onUpgrade".into();
+                    if computed {
+                        let binder = Expr::Arrow(ArrowExpr {
+                            span,
+                            ctxt: Default::default(),
+                            params: vec![Pat::Ident(BindingIdent {
+                                id: ident("__thaw_cb", span),
+                                type_ann: Some(Box::new(TsTypeAnn {
+                                    span,
+                                    type_ann: Box::new(TsType::TsKeywordType(TsKeywordType { span, kind: TsKeywordTypeKind::TsAnyKeyword })),
+                                })),
+                            })],
+                            body: Box::new(ArrowFunctionBody::Expr(Box::new(Expr::Call(call.clone())))),
+                            is_async: false,
+                            is_generator: false,
+                            type_params: None,
+                            return_type: None,
+                        });
+                        *call = CallExpr {
+                            span,
+                            ctxt: Default::default(),
+                            callee: Callee::Expr(Box::new(Expr::Paren(ParenExpr { span, expr: Box::new(binder) }))),
+                            args: vec![ExprOrSpread { spread: None, expr: callback }],
+                            type_args: None,
+                        };
+                    }
                 }
                 None => call.args[1].expr = callback,
             }
