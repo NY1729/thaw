@@ -913,6 +913,8 @@ struct RequestContext {
     request_set_encoding: NativeClosure,
     /// Set by `request.pause()`: the body is held back until `resume()`.
     paused: bool,
+    /// `response.flushHeaders()` before the handler returned: the head goes out when the context is parked.
+    flush_requested: bool,
     request_emitter: [NativeClosure; 4],
     request_on_error: NativeClosure,
     request_on_error_json: NativeClosure,
@@ -1113,6 +1115,7 @@ impl RequestContext {
             ),
             request_pause: NativeClosure::new(request_pause as *const c_void, std::ptr::null_mut()),
             paused: false,
+            flush_requested: false,
             request_on_error_json: NativeClosure::new(
                 request_on_error_json as *const c_void,
                 std::ptr::null_mut(),
@@ -1522,7 +1525,7 @@ unsafe fn block_until_body_complete(context: &mut RequestContext) {
                 let _ = socket.set_read_timeout(None);
                 let _ = socket.set_nonblocking(true);
                 connection.request.extend_from_slice(&chunk[..length]);
-                sync_request_body_buffer(connection, context);
+                sync_request_body_buffer(connection, Some(&mut *context));
                 refresh_body_deadline(connection);
             }
             Err(_) => {
@@ -1875,7 +1878,11 @@ fn deliver_request_body_events(context: &mut RequestContext) {
 /// streaming behavior for the overwhelmingly common "whole small body
 /// arrived in the same read as the head" case), and at that point
 /// nothing could possibly be registered to listen yet.
-fn sync_request_body_buffer(connection: &mut ConnectionState, context: &mut RequestContext) {
+/// `context` is `None` while the unread body of an already answered request is dumped.
+fn sync_request_body_buffer(
+    connection: &mut ConnectionState,
+    mut context: Option<&mut RequestContext>,
+) {
     if connection.body_complete {
         return;
     }
@@ -1901,8 +1908,11 @@ fn sync_request_body_buffer(connection: &mut ConnectionState, context: &mut Requ
                 // -- both correctly force a close here).
                 None => {
                     // llhttp errors the request: no `data`/`end` listener ever fires for it.
-                    context.abandoned = true;
-                    if connection.response.is_empty() && !context.headers_sent {
+                    let headers_sent = context.as_mut().is_none_or(|context| {
+                        context.abandoned = true;
+                        context.headers_sent
+                    });
+                    if connection.response.is_empty() && !headers_sent {
                         if let Some(stream) = connection.stream.as_mut() {
                             let _ = stream.write_all(&rejection_bytes(&Reject::BadRequest));
                         }
@@ -1918,9 +1928,20 @@ fn sync_request_body_buffer(connection: &mut ConnectionState, context: &mut Requ
         connection.body_complete = true;
         connection.consumed = head_end + new_offset;
     }
-    if !new_bytes.is_empty() {
+    if let Some(context) = context {
         context._raw_body.extend_from_slice(&new_bytes);
     }
+}
+
+/// The response is on the wire but the request body is not all in: it is read (and discarded, or handed to the
+/// listeners the handler left) before the connection is reused, as Node does.
+fn is_dumping_request(connection: &ConnectionState) -> bool {
+    !connection.body_complete
+        && connection.head_end != 0
+        && !connection.awaiting_handler
+        && (!connection.streaming || connection.response_ended)
+        && !connection.response.is_empty()
+        && connection.written == connection.response.len()
 }
 
 /// Fires `context`'s registered `on("data", ...)` listeners with
@@ -2848,6 +2869,7 @@ unsafe extern "C" fn response_flush_headers(environment: *const c_void) -> bool 
     let context = request_context(environment);
     context.response.headers_sent = 1;
     frame_as_stream_unless_sized(context);
+    context.flush_requested = !context_is_bodyless(context);
     if stream_should_engage(context) && !context.headers_sent && !context.state.ended {
         stream_write(context, &[]);
     }
@@ -3141,7 +3163,7 @@ fn park_pending_context(
 ) -> bool {
     connection.response_ctx = context;
     let context = unsafe { &mut *context };
-    if context.state.body.is_empty() {
+    if context.state.body.is_empty() && !context.flush_requested {
         connection.awaiting_handler = true;
         return false;
     }
@@ -3164,7 +3186,8 @@ fn park_pending_context(
         unframed_body(connection.http10, &context.state.headers),
     );
     let body = std::mem::take(&mut context.state.body);
-    if unframed_body(connection.http10, &context.state.headers) {
+    // An empty chunk would be the terminator.
+    if unframed_body(connection.http10, &context.state.headers) || body.is_empty() {
         head.extend(body);
     } else {
         head.extend(frame_chunk(&body));
@@ -3410,7 +3433,7 @@ fn run_server_callback(
     // for that.
     if !connection.is_null() {
         let connection = unsafe { &mut *connection };
-        sync_request_body_buffer(connection, &mut context);
+        sync_request_body_buffer(connection, Some(&mut context));
         refresh_body_deadline(connection);
     }
     unsafe {
@@ -4457,7 +4480,9 @@ enum ParkedBodyFeed {
 fn feed_parked_request_body(connection_ptr: *mut ConnectionState) -> ParkedBodyFeed {
     let (context, body_complete) = {
         let connection = unsafe { &mut *connection_ptr };
-        if connection.response_ctx.is_null() || connection.body_complete {
+        if (connection.response_ctx.is_null() && !is_dumping_request(connection))
+            || connection.body_complete
+        {
             return ParkedBodyFeed::Nothing;
         }
         let mut chunk = [0_u8; 4096];
@@ -4495,8 +4520,9 @@ fn feed_parked_request_body(connection_ptr: *mut ConnectionState) -> ParkedBodyF
         // `response_ctx` (only `finish_connection` does, and that already
         // returned early above).
         let context = connection.response_ctx;
-        sync_request_body_buffer(connection, unsafe { &mut *context });
-        if connection.peer_read_closed && !connection.body_complete {
+        sync_request_body_buffer(connection, unsafe { context.as_mut() });
+        // A malformed chunk in a dumped body drops the socket with nobody parked to notice.
+        if connection.client_gone || (connection.peer_read_closed && !connection.body_complete) {
             finish_connection(connection);
             return ParkedBodyFeed::ConnectionClosed;
         }
@@ -4504,7 +4530,9 @@ fn feed_parked_request_body(connection_ptr: *mut ConnectionState) -> ParkedBodyF
         (context, connection.body_complete)
     };
     // No mutable ConnectionState or RequestContext borrow spans user code.
-    deliver_request_body_listeners(body_complete, context);
+    if !context.is_null() {
+        deliver_request_body_listeners(body_complete, context);
+    }
     if unsafe { (*connection_ptr).retired } {
         ParkedBodyFeed::ConnectionClosed
     } else {
@@ -4545,6 +4573,7 @@ extern "C" fn connection_ready(context: *mut u8, _events: i16) {
         let parked = unsafe {
             (*connection_ptr).awaiting_handler
                 || ((*connection_ptr).streaming && !(*connection_ptr).response_ended)
+                || is_dumping_request(&*connection_ptr)
         };
         if parked {
             match feed_parked_request_body(connection_ptr) {
@@ -5350,15 +5379,20 @@ fn write_response(connection: &mut ConnectionState) -> FlushResult {
         rewatch_connection(connection, THAW_FD_READABLE);
         return FlushResult::Pending;
     }
-    // A response that finished before its own request's body did can't
-    // safely reuse the connection: the unread remainder is still sitting
-    // in the stream (or still arriving), and reading it as the start of
-    // the *next* request would desync every request after this one. Real
-    // Node drains it first; this is a deliberately simpler, honest
-    // fallback (force close instead) rather than a silent-discard-while-
-    // still-streaming code path.
+    // A response that finished before its own request's body did: closing now would reset the connection under a
+    // client still sending, and the remainder is not the next request. Read it off first (`connection_ready` comes
+    // back here once the body is in).
     if connection.keep_alive && !connection.body_complete {
-        connection.keep_alive = false;
+        if connection.peer_read_closed {
+            finish_connection(connection);
+            return FlushResult::Closed;
+        }
+        refresh_body_deadline(connection);
+        return if rewatch_connection(connection, THAW_FD_READABLE) {
+            FlushResult::Pending
+        } else {
+            FlushResult::Closed
+        };
     }
     if connection.keep_alive {
         // Reuse the connection instead of closing it: drain the request
