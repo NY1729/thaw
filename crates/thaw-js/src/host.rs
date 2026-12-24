@@ -6594,8 +6594,8 @@ fn adopt_thenable(it: &mut Interp, v: Value) -> Result<Value, HostError> {
         return Ok(v);
     }
     let promise = it.new_promise();
-    it.resolve_promise(&promise, v)
-        .map_err(|c| classify(it, c))?;
+    // not `resolve_promise`: it would read the `then` getter a second time
+    it.queue_thenable(&promise, v, then);
     Ok(Value::Object(promise))
 }
 

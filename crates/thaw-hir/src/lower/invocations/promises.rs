@@ -612,9 +612,8 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// `await x` where `x` is `Json`/`any`: a value with a callable `then`
-    /// (a user-written thenable) is assimilated through JS engine's own
-    /// `Promise.resolve` -- same settle-at-the-boundary path as
-    /// `try_dynamic_promise_combinator`; any other value is returned as is.
+    /// (a user-written thenable) is adopted by `__thaw_defer_thenable`, as
+    /// `Promise.resolve` does; any other value is returned as is.
     fn lower_await_json_thenable(&mut self, value: HirExpr) -> Result<HirExpr, String> {
         let name = format!("__thaw_await_json_{}", self.next_binding);
         self.next_binding += 1;
@@ -641,23 +640,36 @@ impl<'a> FnLowerer<'a> {
             left: Box::new(ident()),
             right: Box::new(Expr::Lit(Lit::Null(swc_ecma_ast::Null { span: swc_common::DUMMY_SP }))),
         });
-        let has_then = strictly(typeof_of(then_member), str_lit("function"));
-        let and = |left: Expr, right: Expr| Expr::Bin(swc_ecma_ast::BinExpr {
-            span: swc_common::DUMMY_SP, op: swc_ecma_ast::BinaryOp::LogicalAnd,
-            left: Box::new(left), right: Box::new(right),
-        });
-        let test = self.lower_expr(&and(and(is_object, not_null), has_then))?;
+        // `then` is read once (a getter is observable) and that same function is the one called
+        let then_name = format!("__thaw_await_then_{}", self.next_binding);
+        self.next_binding += 1;
+        let then_value = self.lower_expr(&Expr::Cond(swc_ecma_ast::CondExpr {
+            span: swc_common::DUMMY_SP,
+            test: Box::new(Expr::Bin(swc_ecma_ast::BinExpr {
+                span: swc_common::DUMMY_SP, op: swc_ecma_ast::BinaryOp::LogicalAnd,
+                left: Box::new(is_object), right: Box::new(not_null),
+            })),
+            cons: Box::new(then_member),
+            alt: Box::new(Expr::Lit(Lit::Null(swc_ecma_ast::Null { span: swc_common::DUMMY_SP }))),
+        }))?;
+        let then_value = self.coerce_to_declared(&HirType::Json, then_value)?;
+        self.scope.insert(then_name.clone(), HirType::Json);
+        let then_ident = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(then_name.as_str().into(), swc_common::DUMMY_SP));
+        let test = self.lower_expr(&strictly(typeof_of(then_ident), str_lit("function")))?;
         let argument = self.coerce_to_declared(&HirType::Json, HirExpr::Var(name.clone()))?;
-        let args = self.coerce_to_declared(&HirType::Json, HirExpr::ArrayLit(vec![argument]))?;
-        // `Promise.resolve(thenable)` as a handle, then a real suspension on it (S2), read back as Json
+        let args = self.coerce_to_declared(
+            &HirType::Json,
+            HirExpr::ArrayLit(vec![argument, HirExpr::Var(then_name.clone())]),
+        )?;
+        // the adopting promise as a handle, then a real suspension on it (S2), read back as Json
         let handle = HirExpr::Call(
-            Box::new(HirExpr::Var("callDynamicMethodHandle".to_string())),
+            Box::new(HirExpr::Var("callDynamicMethodHandleRaw".to_string())),
             vec![
                 HirExpr::Call(
                     Box::new(HirExpr::Var("getDynamicValue".to_string())),
-                    vec![HirExpr::Lit(HirLit::Str(crate::compiler_helpers::GLOBAL_PROMISE.into()))],
+                    vec![HirExpr::Lit(HirLit::Str(crate::compiler_helpers::GLOBAL_THIS.into()))],
                 ),
-                HirExpr::Lit(HirLit::Str("resolve".to_string())),
+                HirExpr::Lit(HirLit::Str(crate::compiler_helpers::DEFER_THENABLE.to_string())),
                 args,
             ],
         );
@@ -677,6 +689,7 @@ impl<'a> FnLowerer<'a> {
             Box::new(HirExpr::Await(Box::new(HirExpr::Var(name.clone())))),
             HirType::Json,
         );
+        let result = self.wrap_call_argument_bindings(result, &[(then_name, HirType::Json, then_value)])?;
         self.wrap_call_argument_bindings(result, &[(name, HirType::Json, value)])
     }
 
