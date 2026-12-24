@@ -43,6 +43,8 @@ thread_local! {
     static NATIVE_TIMERS: Cell<bool> = const { Cell::new(false) };
     static SHARED_ENV_PROGRAM: Cell<bool> = const { Cell::new(false) };
     static IMPLICIT_ANY: Cell<bool> = const { Cell::new(false) };
+    /// Names the module being lowered iterates or calls an array method on (JS entries only).
+    static USED_AS_ARRAY: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
 }
 
 /// JavaScript programs have no annotations: a parameter, class field or call-site conflict that

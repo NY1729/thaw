@@ -490,7 +490,7 @@ fn lower_global_decls(
                 (HirType::Function(params, ret), HirType::Function(inferred_params, _))
                     if **ret == HirType::Dynamic && params == inferred_params);
             let ty = if expected == HirType::Dynamic || resolved_function {
-                inferred
+                mixed_literal_array_type(&name, init_expr, Some(inferred.clone())).unwrap_or(inferred)
             } else {
                 expected
             };

@@ -659,6 +659,13 @@ impl<'a> FnLowerer<'a> {
                         .args
                         .get(1)
                         .map(|argument| {
+                            // JS entries: a `[]` seed says nothing about what is accumulated: `any[]`.
+                            if implicit_any()
+                                && matches!(argument.expr.as_ref(), Expr::Array(seed) if seed.elems.is_empty())
+                            {
+                                let any_array = HirType::Array(Box::new(HirType::Json));
+                                return Ok((HirExpr::ArrayLit(Vec::new()), any_array));
+                            }
                             let value = self.lower_expr(&argument.expr)?;
                             let ty = self.infer_expr_type(&value)?;
                             Ok::<_, String>((value, ty))

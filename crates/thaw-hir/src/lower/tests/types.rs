@@ -6432,3 +6432,25 @@ fn a_const_captured_by_a_wrapped_callback_in_its_own_initializer_lowers() {
     );
     assert!(program.functions.iter().any(|function| function.name == "main"));
 }
+
+#[test]
+fn js_mixed_literals_used_as_arrays_and_empty_reduce_seeds_are_any_arrays() {
+    let module = thaw_parser::parse_typescript(
+        r#"
+        const sizes = [1, "a"];
+        function main(): void {
+            const parameters = [true, 0, 2];
+            parameters.pop();
+            for (const size of sizes) console.log(size);
+            console.log(["a"].reduce((all, e) => all.concat(e), []));
+        }
+        "#,
+    )
+    .expect("parse error");
+    crate::set_implicit_any(true);
+    let result = lower_module(&module);
+    crate::set_implicit_any(false);
+    result.expect("lowers as any arrays");
+    // Typed TypeScript keeps the tuple, which has no `.pop()`.
+    assert!(lower_module(&module).is_err());
+}
