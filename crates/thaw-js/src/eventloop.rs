@@ -2911,7 +2911,8 @@ impl Interp {
         put_hidden(&p, "hrtime", hrtime);
         let memory_usage = self.native(|it, _, _| {
             let o = it.plain();
-            for k in ["rss", "heapTotal", "heapUsed", "external", "arrayBuffers"] {
+            put(&o, "rss", Value::Number(process_rss_bytes() as f64));
+            for k in ["heapTotal", "heapUsed", "external", "arrayBuffers"] {
                 put(&o, k, Value::Number(0.0));
             }
             Ok(Value::Object(o))
@@ -3779,9 +3780,9 @@ mod process_state_tests {
     fn process_ids_umask_and_rss_are_numbers() {
         assert_eq!(
             main_output(
-                "console.log(typeof process.getuid(), typeof process.geteuid(), typeof process.getgid(), typeof process.getegid(), typeof process.umask(), typeof process.memoryUsage.rss())"
+                "console.log(typeof process.getuid(), typeof process.geteuid(), typeof process.getgid(), typeof process.getegid(), typeof process.umask(), typeof process.memoryUsage.rss(), process.memoryUsage().rss > 1048576)"
             ),
-            "number number number number number number"
+            "number number number number number number true"
         );
     }
 
