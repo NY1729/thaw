@@ -766,7 +766,11 @@ impl Interp {
     pub(crate) fn queue_thenable(&mut self, p: &Obj, thenable: Value, then: Value) {
         self.rt.micro.borrow_mut().push_back((
             self.rt.actx.clone(),
-            Job::Thenable { promise: p.clone(), thenable, then },
+            Job::Thenable {
+                promise: p.clone(),
+                thenable,
+                then,
+            },
         ));
     }
 
