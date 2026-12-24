@@ -1270,12 +1270,46 @@ impl<'a> FnLowerer<'a> {
                         // receiver makes the chunk dynamic, so its peeked type is `JsValue`/`Json`.
                         let first_is_bytes = first_type == Some(HirType::Bytes)
                             || call.args.first().is_some_and(|argument| self.is_bytes_expression(&argument.expr));
-                        // `res.end(undefined)` / `res.end(null)` / `res.end(void 0)` is `res.end()`; an optional chunk is `chunk ?? ''`.
                         let empty_chunk = || Box::new(Expr::Lit(swc_ecma_ast::Lit::Str(swc_ecma_ast::Str {
                             span: swc_common::DUMMY_SP,
                             value: "".into(),
                             raw: None,
                         })));
+                        // `write(text, 'hex' | 'base64' | ..)` sends the decoded bytes: `write(Buffer.from(text, encoding))`, and a
+                        // callback goes on an empty write behind them. (`end(text, 'hex')` has its own native entry.)
+                        let decodes = matches!(call.args.get(1).map(|a| a.expr.as_ref()), Some(Expr::Lit(swc_ecma_ast::Lit::Str(encoding)))
+                            if !(encoding.value == *"utf8" || encoding.value == *"utf-8" || (method_name == "end" && encoding.value == *"hex")));
+                        if decodes
+                            && !first_is_bytes
+                            && (call.args.len() == 2 || (method_name == "write" && call.args.len() == 3))
+                        {
+                            let from = Expr::Call(CallExpr {
+                                span: swc_common::DUMMY_SP,
+                                ctxt: swc_common::SyntaxContext::empty(),
+                                callee: Callee::Expr(Box::new(Expr::Member(MemberExpr {
+                                    span: swc_common::DUMMY_SP,
+                                    obj: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("Buffer".into(), swc_common::DUMMY_SP))),
+                                    prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("from".into(), swc_common::DUMMY_SP)),
+                                }))),
+                                args: call.args[..2].to_vec(),
+                                type_args: None,
+                            });
+                            let mut routed = call.clone();
+                            routed.args = vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(from) }];
+                            if call.args.len() == 2 {
+                                return self.lower_call(&routed);
+                            }
+                            let mut after = call.clone();
+                            after.args = vec![
+                                swc_ecma_ast::ExprOrSpread { spread: None, expr: empty_chunk() },
+                                call.args[2].clone(),
+                            ];
+                            return self.lower_expr(&Expr::Seq(swc_ecma_ast::SeqExpr {
+                                span: swc_common::DUMMY_SP,
+                                exprs: vec![Box::new(Expr::Call(routed)), Box::new(Expr::Call(after))],
+                            }));
+                        }
+                        // `res.end(undefined)` / `res.end(null)` / `res.end(void 0)` is `res.end()`; an optional chunk is `chunk ?? ''`.
                         let chunk_is_nothing = method_name == "end"
                             && call.args.len() == 1
                             && {
@@ -3889,6 +3923,21 @@ impl<'a> FnLowerer<'a> {
                                 if fields.iter().any(|(name, _)| name == "__thaw_onError")) =>
                         {
                             "__thaw_onError"
+                        }
+                        ("on", 2)
+                            if matches!(
+                                call.args.first().map(|arg| arg.expr.as_ref()),
+                                Some(Expr::Lit(Lit::Str(event))) if event.value == *"connection"
+                            ) && matches!(&object_ty, HirType::Object(fields)
+                                if fields.iter().any(|(name, _)| name == "__thaw_onConnection")) =>
+                        {
+                            "__thaw_onConnection"
+                        }
+                        ("end", 0)
+                            if matches!(&object_ty, HirType::Object(fields)
+                                if fields.iter().any(|(name, _)| name == "__thaw_endNow")) =>
+                        {
+                            "__thaw_endNow"
                         }
                         _ => requested_property,
                     };

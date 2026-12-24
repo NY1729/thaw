@@ -2945,6 +2945,36 @@ unsafe extern "C" fn response_end_with_callback(
 ) -> bool {
     if !callback.is_null() {
         let context = request_context(environment);
+        // Node: on an ended response a bare callback is told so at once; a further chunk is a write after end.
+        if context.state.ended {
+            let after_end = !string_from_ptr(chunk).is_empty();
+            let (code, message) = if after_end {
+                ("ERR_STREAM_WRITE_AFTER_END", "write after end")
+            } else {
+                (
+                    "ERR_STREAM_ALREADY_FINISHED",
+                    "Cannot call end after a stream was finished",
+                )
+            };
+            let (error, frame) = crate::http_glue::coded_error_json("Error", code, message);
+            if after_end {
+                PENDING_RESPONSE_EVENTS.with(|queue| {
+                    queue.borrow_mut().push(RequestListener::with_json_arg(
+                        callback as usize,
+                        error as usize,
+                        frame,
+                    ))
+                });
+            } else {
+                type Callback = unsafe extern "C" fn(*const c_void, *const c_void);
+                let code = *(callback as *const *const c_void);
+                let callback_fn: Callback = std::mem::transmute(code);
+                let _root = thaw_arena::ArenaRoot::new(frame);
+                callback_fn(callback, error.cast_const().cast());
+                thaw_runtime_callback_exception_check();
+            }
+            return true;
+        }
         context.response_listeners.push(ResponseListener {
             event: ResponseEvent::Finish,
             listener: RequestListener::with_json_arg(callback as usize, 0, 0),
@@ -3870,6 +3900,9 @@ struct NativeSocket {
     remote_port: f64,
     /// A Json pointer, always `undefined`: Node leaves `socket.encrypted` unset on a plain TCP socket.
     encrypted: *const c_void,
+    write: *const NativeClosure,
+    end: *const NativeClosure,
+    end_now: *const NativeClosure,
 }
 
 struct SocketObject {
@@ -3877,6 +3910,9 @@ struct SocketObject {
     set_timeout: NativeClosure,
     set_timeout_with_callback: NativeClosure,
     destroy: NativeClosure,
+    write: NativeClosure,
+    end: NativeClosure,
+    end_now: NativeClosure,
     conn: usize,
     _address: CString,
     _family: CString,
@@ -3955,7 +3991,13 @@ impl SocketObject {
                 encrypted: crate::http_glue::shared_undefined_json()
                     .cast_const()
                     .cast(),
+                write: std::ptr::null(),
+                end: std::ptr::null(),
+                end_now: std::ptr::null(),
             },
+            write: NativeClosure::new(socket_write as *const c_void, std::ptr::null_mut()),
+            end: NativeClosure::new(socket_end as *const c_void, std::ptr::null_mut()),
+            end_now: NativeClosure::new(socket_end_now as *const c_void, std::ptr::null_mut()),
             set_timeout: NativeClosure::new(
                 socket_set_timeout as *const c_void,
                 std::ptr::null_mut(),
@@ -3976,6 +4018,12 @@ impl SocketObject {
         object.record.set_timeout = &object.set_timeout;
         object.record.set_timeout_with_callback = &object.set_timeout_with_callback;
         object.record.destroy = &object.destroy;
+        object.write.context = context.cast();
+        object.end.context = context.cast();
+        object.end_now.context = context.cast();
+        object.record.write = &object.write;
+        object.record.end = &object.end;
+        object.record.end_now = &object.end_now;
         thaw_arena::register_external_allocation(
             &*object as *const SocketObject as usize,
             std::mem::size_of::<SocketObject>(),
@@ -4045,6 +4093,51 @@ unsafe extern "C" fn socket_destroy(environment: *const c_void) -> *const c_void
         mark_client_gone(connection);
     }
     socket_record(object)
+}
+
+/// `socket.write(chunk)`: raw bytes on the connection, beside the HTTP framing. What the peer cannot take yet is
+/// queued like a streamed response (and then `false`, as Node's backpressure answer).
+unsafe extern "C" fn socket_write(environment: *const c_void, chunk: *const c_char) -> bool {
+    let (_, Some(connection)) = socket_connection(environment) else {
+        return false;
+    };
+    let mut bytes = string_from_ptr(chunk).into_bytes();
+    if connection.response.is_empty() {
+        if let Some(stream) = connection.stream.as_mut() {
+            while !bytes.is_empty() {
+                match stream.write(&bytes) {
+                    Ok(0) | Err(_) => break,
+                    Ok(length) => {
+                        bytes.drain(..length);
+                    }
+                }
+            }
+        }
+        if bytes.is_empty() {
+            return true;
+        }
+    }
+    connection.streaming = true;
+    connection.awaiting_handler = false;
+    queue_and_flush(connection, bytes);
+    false
+}
+
+/// `socket.end(chunk)`: whatever is queued, then `chunk`, then the connection closes.
+unsafe extern "C" fn socket_end(environment: *const c_void, chunk: *const c_char) -> *const c_void {
+    let (object, connection) = socket_connection(environment);
+    if let Some(connection) = connection {
+        connection.keep_alive = false;
+        connection.streaming = true;
+        connection.response_ended = true;
+        connection.awaiting_handler = false;
+        queue_and_flush(connection, string_from_ptr(chunk).into_bytes());
+    }
+    socket_record(object)
+}
+
+unsafe extern "C" fn socket_end_now(environment: *const c_void) -> *const c_void {
+    socket_end(environment, c"".as_ptr())
 }
 
 /// Node answers a stalled request head/body (headersTimeout/requestTimeout) with a 408 before closing;
@@ -4273,10 +4366,16 @@ fn emit_event(listeners: &Mutex<Vec<EventListener>>) {
     for listener in callbacks {
         let callback = listener.callback as *const c_void;
         unsafe {
-            type Callback = unsafe extern "C" fn(*const c_void);
+            // `close(callback)` declares an `error` parameter: `undefined` here. Zero-argument listeners ignore it.
+            type Callback = unsafe extern "C" fn(*const c_void, *const c_void);
             let code = *(callback as *const *const c_void);
             let callback_fn: Callback = std::mem::transmute(code);
-            callback_fn(callback);
+            callback_fn(
+                callback,
+                crate::http_glue::shared_undefined_json()
+                    .cast_const()
+                    .cast(),
+            );
             thaw_runtime_callback_exception_check();
         }
     }
@@ -4422,7 +4521,20 @@ fn register_connection(stream: TcpStream, server: &ServerState) {
     ACTIVE_CONNECTIONS.fetch_add(1, Ordering::AcqRel);
     server.connections.fetch_add(1, Ordering::AcqRel);
     // Node raises 'connection' once per accepted socket, before any request is read.
-    unsafe { emit_generic_event(server as *const ServerState as usize, "connection") };
+    let peer = unsafe {
+        (*connection)
+            .stream
+            .as_ref()
+            .and_then(|s| s.peer_addr().ok())
+    };
+    let socket = shared_socket_record(connection, peer);
+    unsafe {
+        emit_generic_event(
+            server as *const ServerState as usize,
+            "connection",
+            socket.cast(),
+        )
+    };
 }
 
 /// What `feed_parked_request_body` did. Deliberately not a plain `bool`:
@@ -5246,6 +5358,13 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
         return false;
     }
     let connection = unsafe { &mut *connection_ptr };
+    if connection.streaming && !connection.client_gone {
+        // The handler wrote to `request.socket` itself: those bytes are the answer, nothing is rendered over them.
+        if let CallbackOutcome::Pending(context) = outcome {
+            connection.response_ctx = context;
+        }
+        return true;
+    }
     if connection.client_gone {
         // `body()`/`bodyHex()`/`bodyBytes()` can detect EOF or timeout
         // during a synchronous callback. Their close only shuts the socket;
@@ -5590,6 +5709,8 @@ struct Server {
     max_requests_per_socket: f64,
     keep_alive_timeout_buffer: f64,
     listen_path_with_callback: *const NativeClosure,
+    /// `on('connection', socket => ...)`: the same `server_on`, typed with the socket parameter.
+    on_connection: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -6027,7 +6148,23 @@ unsafe extern "C" fn server_close_with_callback(
 ) -> *const c_void {
     let closure = &*(environment as *const NativeClosure);
     let state = &*(closure.context as *const ServerState);
-    add_event_listener(&state.close_listeners, callback, true);
+    let running = !state.closed.load(Ordering::Acquire) && state.listener.lock().unwrap().is_some();
+    if running {
+        add_event_listener(&state.close_listeners, callback, true);
+    } else if !callback.is_null() {
+        let (error, frame) = crate::http_glue::coded_error_json(
+            "Error",
+            "ERR_SERVER_NOT_RUNNING",
+            "Server is not running.",
+        );
+        PENDING_RESPONSE_EVENTS.with(|queue| {
+            queue.borrow_mut().push(RequestListener::with_json_arg(
+                callback as usize,
+                error as usize,
+                frame,
+            ))
+        });
+    }
     close_server_state(state);
     server_record(state)
 }
@@ -6082,11 +6219,16 @@ unsafe extern "C" fn server_once(
 /// `server.emit(event)`: runs the listeners registered for `event` without arguments; true when there were any.
 unsafe extern "C" fn server_emit(environment: *const c_void, event: *const c_char) -> bool {
     let closure = &*(environment as *const NativeClosure);
-    emit_generic_event(closure.context as usize, &string_from_ptr(event))
+    emit_generic_event(
+        closure.context as usize,
+        &string_from_ptr(event),
+        std::ptr::null(),
+    )
 }
 
 /// Runs the generic listeners `owner` (a `ServerState` address) registered for `event`; true when there were any.
-unsafe fn emit_generic_event(owner: usize, event: &str) -> bool {
+/// `argument` is the socket record of a `connection` event; zero-argument listeners ignore it.
+unsafe fn emit_generic_event(owner: usize, event: &str, argument: *const c_void) -> bool {
     let callbacks: Vec<usize> = match SERVER_EVENTS.lock() {
         Ok(mut table) => {
             let found: Vec<usize> = table
@@ -6104,11 +6246,11 @@ unsafe fn emit_generic_event(owner: usize, event: &str) -> bool {
         .map(|callback| thaw_arena::ArenaRoot::new(*callback))
         .collect();
     for callback in &callbacks {
-        type Callback = unsafe extern "C" fn(*const c_void);
+        type Callback = unsafe extern "C" fn(*const c_void, *const c_void);
         let callback = *callback as *const c_void;
         let code = *(callback as *const *const c_void);
         let callback_fn: Callback = std::mem::transmute(code);
-        callback_fn(callback);
+        callback_fn(callback, argument);
         thaw_runtime_callback_exception_check();
     }
     drop(roots);
@@ -6268,6 +6410,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     let prepend_listener = extra(server_on as *const c_void);
     let prepend_once_listener = extra(server_once as *const c_void);
     let listen_path_with_callback = extra(server_listen_path_with_callback as *const c_void);
+    let on_connection = extra(server_on as *const c_void);
     let server = Box::into_raw(Box::new(Server {
         listen,
         listen_with_callback,
@@ -6306,6 +6449,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         max_requests_per_socket: 0.0,
         keep_alive_timeout_buffer: 1000.0,
         listen_path_with_callback,
+        on_connection,
     }));
     unsafe { (*state).record.store(server as usize, Ordering::Release) };
     // The server record is never freed (it lives as long as the program), but its address must count as an owner.
@@ -6342,6 +6486,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         prepend_listener as *mut NativeClosure,
         prepend_once_listener as *mut NativeClosure,
         listen_path_with_callback as *mut NativeClosure,
+        on_connection as *mut NativeClosure,
     ] {
         thaw_arena::replace_reference(closure as usize, 0, state_address);
     }

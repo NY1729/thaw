@@ -4186,6 +4186,13 @@ fn native_server_overload(
         {
             "__thaw_onError"
         }
+        "on" if args.len() == 2
+            && matches!(&args[0], Value::Str(_))
+            && it.to_str(&args[0]).to_string() == "connection" =>
+        {
+            "__thaw_onConnection"
+        }
+        "end" if args.is_empty() => "__thaw_endNow",
         _ => return None,
     };
     let field = it.get(this, target).ok()?;
