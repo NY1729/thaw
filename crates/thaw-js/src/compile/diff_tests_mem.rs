@@ -312,3 +312,40 @@ fn named_reads_through_a_borrowed_receiver() {
         1,
     );
 }
+
+/// A named read site calls a getter itself: the receiver, redefinitions at the same position, accessors without a
+/// getter, throwing and recursive getters and proxies up the chain behave as on the AST.
+#[test]
+fn getters_read_through_a_site() {
+    same(
+        r#"
+        function rd(o) { return o.x }
+        class A { constructor(n) { this.n = n } get x() { return this.n * 2 } static get x() { return 'static' } }
+        class B extends A { get x() { return super.x + 1 } }
+        const a = new A(1), b = new B(2);
+        for (let i = 0; i < 8; i++) console.log(rd(a), rd(b), rd(A), rd(B));
+        const own = { v: 1, x: 'data' };
+        console.log(rd(own), rd(own));
+        Object.defineProperty(own, 'x', { get() { return 'got' + this.v }, configurable: true });
+        console.log(rd(own), rd(own), rd(Object.create(own, { v: { value: 3 } })));
+        Object.defineProperty(own, 'x', { get: undefined, set() {}, configurable: true });
+        console.log(String(rd(own)), String(rd(Object.create(own))));
+        Object.defineProperty(own, 'x', { value: 'back', configurable: true });
+        console.log(rd(own));
+        delete own.x; console.log(String(rd(own)));
+        Object.defineProperty(A.prototype, 'x', { get() { return 'new' + this.n }, configurable: true });
+        console.log(rd(a), rd(b));
+        const grow = { get x() { delete this.x; this.x = 'replaced'; return 'first' } };
+        console.log(rd(grow), rd(grow));
+        const bad = { get x() { throw new RangeError('boom') } };
+        for (let i = 0; i < 3; i++) try { rd(bad) } catch (e) { console.log(e.name, e.message) }
+        const deep = { get x() { return rd(this) } };
+        try { rd(deep) } catch (e) { console.log(e.name) }
+        const viaProxy = Object.create(new Proxy({}, { get(t, k, r) { return String(k) + (r === viaProxy) } }));
+        console.log(rd(viaProxy), rd(viaProxy));
+        Object.defineProperty(Object.prototype, 'x', { get() { return typeof this }, configurable: true });
+        console.log(rd({}), rd('s'), rd(1), rd(true));
+        "#,
+        1,
+    );
+}
