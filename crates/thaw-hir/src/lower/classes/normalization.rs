@@ -1,3 +1,57 @@
+/// Gives an anonymous class expression the name ECMAScript's NamedEvaluation gives it (`const C = class {}`,
+/// `C = class {}`, `{ C: class {} }`, `(C = class {}) => ..`), before any pass hoists or lifts it to module level.
+/// A body that mentions that name keeps reading the outer binding, so it is left anonymous.
+fn name_anonymous_class_expressions(module: &Module) -> Module {
+    fn name(expression: &mut Expr, binding: &swc_ecma_ast::Ident) {
+        match expression {
+            Expr::Paren(paren) => name(&mut paren.expr, binding),
+            Expr::Class(class) if class.ident.is_none() => {
+                let mut usage = BoundAndMentioned::default();
+                class.class.visit_with(&mut usage);
+                if !usage.mentioned.contains(binding.sym.as_ref()) {
+                    class.ident = Some(binding.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    struct Namer;
+    impl VisitMut for Namer {
+        fn visit_mut_var_declarator(&mut self, declarator: &mut swc_ecma_ast::VarDeclarator) {
+            declarator.visit_mut_children_with(self);
+            if let (Pat::Ident(binding), Some(init)) = (&declarator.name, declarator.init.as_mut()) {
+                name(init, &binding.id);
+            }
+        }
+        fn visit_mut_assign_expr(&mut self, assignment: &mut swc_ecma_ast::AssignExpr) {
+            assignment.visit_mut_children_with(self);
+            use swc_ecma_ast::AssignOp::{AndAssign, Assign, NullishAssign, OrAssign};
+            if matches!(assignment.op, Assign | AndAssign | OrAssign | NullishAssign) {
+                if let swc_ecma_ast::AssignTarget::Simple(SimpleAssignTarget::Ident(binding)) = &assignment.left {
+                    name(&mut assignment.right, &binding.id);
+                }
+            }
+        }
+        fn visit_mut_assign_pat(&mut self, pattern: &mut swc_ecma_ast::AssignPat) {
+            pattern.visit_mut_children_with(self);
+            if let Pat::Ident(binding) = pattern.left.as_ref() {
+                name(&mut pattern.right, &binding.id);
+            }
+        }
+        fn visit_mut_key_value_prop(&mut self, property: &mut swc_ecma_ast::KeyValueProp) {
+            property.visit_mut_children_with(self);
+            if let PropName::Ident(key) = &property.key {
+                if key.sym != *"__proto__" {
+                    name(&mut property.value, &swc_ecma_ast::Ident::new_no_ctxt(key.sym.clone(), key.span));
+                }
+            }
+        }
+    }
+    let mut result = module.clone();
+    result.visit_mut_with(&mut Namer);
+    result
+}
+
 fn normalize_top_level_class_expressions(module: &Module) -> Result<Module, String> {
     let mut body = Vec::new();
     for item in &module.body {
@@ -96,10 +150,11 @@ fn hoist_class_expressions(module: &Module) -> Module {
         fn visit_mut_expr(&mut self, expression: &mut Expr) {
             expression.visit_mut_children_with(self);
             let Expr::Class(class_expr) = expression else { return };
-            let synthetic = format!("__thaw_class_expr_{}", self.next);
+            let original = class_expr.ident.as_ref().map_or("", |ident| ident.sym.as_ref()).to_string();
+            // runtime class-name display cuts at `__thaw_`, so the prefix is what `constructor.name` reports
+            let synthetic = format!("{original}__thaw_class_expr_{}", self.next);
             self.next += 1;
             let mut class = class_expr.class.as_ref().clone();
-            let original = class_expr.ident.as_ref().map_or("", |ident| ident.sym.as_ref()).to_string();
             if !original.is_empty() {
                 class.visit_mut_with(&mut ClassSelfReferenceRenamer {
                     from: &original,

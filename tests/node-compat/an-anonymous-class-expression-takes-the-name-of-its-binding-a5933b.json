@@ -1,0 +1,5 @@
+{
+  "name": "an anonymous class expression takes the name of its binding",
+  "expect": "matched",
+  "source": "const T = class {};\nfunction main(): void {\n  const x = 5;\n  const C = class { get() { return x; } };\n  console.log(new C().constructor.name, C.name, new C().get());\n  const D = class Named { get() { return x; } };\n  console.log(new D().constructor.name, D.name);\n  let E: any;\n  E = class { get() { return x; } };\n  console.log(new E().constructor.name, E.name);\n  const F = class {};\n  console.log(new F().constructor.name, F.name);\n  const o = { G: class { get() { return x; } }, H: class {} };\n  console.log(o.G.name, new o.H().constructor.name);\n  console.log(new T().constructor.name, T.name);\n}\n"
+}

@@ -429,6 +429,7 @@ fn normalize_module_for_lowering(module: &Module) -> Result<Module, String> {
     let normalized = normalize_top_level_destructuring(&merged)?;
     let normalized = intl_class_bases(&normalized);
     let normalized = native_number_formats(&normalized);
+    let normalized = name_anonymous_class_expressions(&normalized);
     let normalized = force_capture_of_escaping_local_classes(&normalized);
     let normalized = specialize_class_mixins(&normalized)?;
     let normalized = lift_local_classes(&normalized);
