@@ -6454,3 +6454,24 @@ fn js_mixed_literals_used_as_arrays_and_empty_reduce_seeds_are_any_arrays() {
     // Typed TypeScript keeps the tuple, which has no `.pop()`.
     assert!(lower_module(&module).is_err());
 }
+
+#[test]
+fn an_any_use_of_a_native_record_method_result_keeps_the_record_native() {
+    let program = lower(
+        r#"
+        interface Box { get: () => number; size: number; }
+        declare function make(): Box;
+        function main(): void {
+            const box = make();
+            const value: any = box.get();
+            console.log(value, box.size);
+        }
+        "#,
+    );
+    let main = program.functions.iter().find(|function| function.name == "main").unwrap();
+    let binding = main.body.iter().find_map(|statement| match statement {
+        HirStmt::Let(name, ty, _) if name.starts_with("box") => Some(ty.clone()),
+        _ => None,
+    });
+    assert!(matches!(binding, Some(HirType::Object(_))), "{binding:?}");
+}
