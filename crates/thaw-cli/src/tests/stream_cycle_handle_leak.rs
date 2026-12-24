@@ -222,7 +222,7 @@ fn local_js_base_class_dropped_with_instances_kept_stays_usable() {
 fn local_js_base_class_kept_with_instances_dropped_stays_usable() {
     let live_objects = |per_class: usize| {
         let body = format!(
-            "for (let i = 0; i < 2000; i++) {{ const A = make('x' + i); kept.push(A); for (let j = 0; j < {per_class}; j++) {{ const t = new A(); if (!(t instanceof A)) bad++; }} }}\nconst first = new kept[0](), last = new kept[1999](); if (!(last instanceof kept[1999]) || last instanceof kept[0] || !(first instanceof kept[0])) bad++;"
+            "for (let i = 0; i < 2000; i++) {{ const A = make('x' + i); kept.push(A); for (let j = 0; j < {per_class}; j++) {{ const t = new A(); if (!(t instanceof A)) bad++; }} }}\nconst first = new kept[0](), last = new kept[1999](); if (!(last instanceof kept[1999]) || last instanceof kept[0] || !(first instanceof kept[0])) bad++;\n// a full collection while the classes are still held: what it keeps is retained, not merely not yet collected\nsetTimeout(() => (globalThis as any).__thaw_gc(), 50);"
         );
         trace_field(&local_class_trace(&body, 2000), "obj live=")
     };
