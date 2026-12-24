@@ -1230,7 +1230,7 @@ fn http_agents_and_header_validators_share_across_https() {
     let result = run_js(&bundle);
     assert_eq!(
         result,
-        r#"[true,true,true,true,null,["one","two"],"example.com:8080::4",true,7,9,0,"https:",443,250,true,true,["ERR_INVALID_HTTP_TOKEN","ERR_INVALID_CHAR","ERR_HTTP_INVALID_HEADER_VALUE"]]"#
+        r#"[true,true,true,true,null,["one","two"],"example.com:8080::4",true,7,9,1,"https:",443,250,true,true,["ERR_INVALID_HTTP_TOKEN","ERR_INVALID_CHAR","ERR_HTTP_INVALID_HEADER_VALUE"]]"#
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
@@ -2773,17 +2773,19 @@ module.exports = async function() {
   function tick() { return new Promise(function(resolve) { setTimeout(resolve, 0); }); }
   async function beforeEnd(mode) {
     var creates = 0, errors = 0, closes = 0, aborts = 0, callbacks = 0, request;
-    request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { creates++; return new EventEmitter(); } } });
+    request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { creates++; var socket = new EventEmitter(); socket.destroy = function() { this.emit('close'); return this; }; return socket; } } });
     request.on('error', function(error) { if (error === marker) errors++; }); request.on('close', function() { closes++; }); request.on('abort', function() { aborts++; });
     if (mode === 'abort') request.abort(); else request.destroy(mode === 'error' ? marker : undefined);
-    request.end('never-send', function() { callbacks++; }); request.destroy(new Error('later')); await Promise.resolve();
+    request.end('never-send', function() { callbacks++; }); request.destroy(new Error('later')); await tick();
     return [creates, errors, closes, aborts, callbacks, request.destroyed];
   }
   async function socketReentry(createReentry) {
     var creates = 0, writes = 0, ends = 0, destroys = 0, errors = 0, closes = 0, finishes = 0, callbacks = 0, request, socket = new EventEmitter();
     socket.write = function() { writes++; }; socket.end = function() { ends++; }; socket.destroy = function() { destroys++; return this; };
-    var transport = { createConnection: function() { creates++; if (createReentry) request.destroy(marker); return socket; } };
-    request = http.request('http://localhost/', { agent: false, _transport: transport });
+    var transport = { createConnection: function() { creates++; return socket; } }, options = { agent: false, _transport: transport };
+    // the socket is created inside the constructor, so a destroy during creation needs the callback form
+    if (createReentry) options.createConnection = function(ignored, done) { queueMicrotask(function() { request.destroy(marker); done(null, transport.createConnection()); }); };
+    request = http.request('http://localhost/', options);
     request.on('error', function(error) { if (error === marker) errors++; }); request.on('close', function() { closes++; }); request.on('finish', function() { finishes++; });
     if (!createReentry) request.on('socket', function(value) { request.destroy(marker); value.emit('connect'); value.emit('connect'); });
     request.end('never-send', function() { callbacks++; }); await tick();
@@ -2793,14 +2795,14 @@ module.exports = async function() {
     var failure = new Error('write failure'), notification = new Error('error listener'), socket = new EventEmitter(), errors = 0, closes = 0, destroys = 0, caught = false;
     socket.write = function() { throw failure; }; socket.destroy = function() { destroys++; return this; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } });
-    request.on('error', function(error) { if (error === failure) errors++; throw notification; }); request.on('close', function() { closes++; }); request.end();
+    request.on('error', function(error) { if (error === failure) errors++; throw notification; }); request.on('close', function() { closes++; }); request.end(); await tick();
     try { socket.emit('connect'); } catch (error) { caught = error === notification; } await Promise.resolve(); return [caught, errors, closes, destroys];
   }
   async function callbackFailure() {
     var failure = new Error('callback failure'), socket = new EventEmitter(), closes = 0, destroys = 0, finishes = 0, caught = false;
     socket.write = function(data, done) { if (typeof done === 'function') done(); }; socket.destroy = function() { destroys++; return this; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } });
-    request.on('close', function() { closes++; }); request.on('finish', function() { finishes++; }); request.end(function() { throw failure; });
+    request.on('close', function() { closes++; }); request.on('finish', function() { finishes++; }); request.end(function() { throw failure; }); await tick();
     try { socket.emit('connect'); } catch (error) { caught = error === failure; } await Promise.resolve(); return [caught, closes, destroys, finishes];
   }
   async function transportError() {
@@ -2820,13 +2822,13 @@ module.exports = async function() {
     var socket = new EventEmitter(), events = [], timeout, marker = new Error('response cancel');
     socket.write = function() {}; socket.destroy = function() { events.push('destroy'); return this; }; socket.setTimeout = function(ms, callback) { timeout = callback; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } }, function(response) { response.on('data', function() { events.push('data'); }); response.on('end', function() { events.push('end'); }); response.on('aborted', function() { events.push('aborted'); }); response.on('error', function() { events.push('response-error'); }); request.destroy(marker); });
-    request.on('error', function(error) { events.push(error === marker ? 'request-error' : 'other-error'); }); request.on('close', function() { events.push('close'); }); request.on('timeout', function() { events.push('timeout'); }); request.end(); request.setTimeout(1); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nbody!')); socket.emit('data', Buffer.from('late')); socket.emit('end'); if (timeout) timeout(); await new Promise(function(resolve) { setTimeout(resolve, 0); }); return events;
+    request.on('error', function(error) { events.push(error === marker ? 'request-error' : 'other-error'); }); request.on('close', function() { events.push('close'); }); request.on('timeout', function() { events.push('timeout'); }); request.end(); request.setTimeout(1); await tick(); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nbody!')); socket.emit('data', Buffer.from('late')); socket.emit('end'); if (timeout) timeout(); await new Promise(function(resolve) { setTimeout(resolve, 0); }); return events;
   }
   async function nestedCancelException() {
     var socket = new EventEmitter(), marker = new Error('abort notification'), requestErrors = 0, aborted = 0, responseErrors = 0, closes = 0, destroys = 0, caught = false;
     socket.write = function() {}; socket.destroy = function() { destroys++; return this; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } }, function(response) { response.on('aborted', function() { aborted++; throw marker; }); response.on('error', function() { responseErrors++; }); request.destroy(new Error('cancel reason')); });
-    request.on('error', function() { requestErrors++; }); request.on('close', function() { closes++; }); request.end(); socket.emit('connect');
+    request.on('error', function() { requestErrors++; }); request.on('close', function() { closes++; }); request.end(); await tick(); socket.emit('connect');
     try { socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx')); } catch (error) { caught = error === marker; }
     await new Promise(function(resolve) { setTimeout(resolve, 0); }); return [caught, aborted, responseErrors, requestErrors, closes, destroys];
   }
@@ -2835,15 +2837,15 @@ module.exports = async function() {
     socket.encrypted = true; socket.write = function() { writes++; }; socket.end = function() { ends++; }; socket.destroy = function() { destroys++; return this; };
     var secure = http.__createSecureModule({ createConnection: function() { throw new Error('unexpected TLS fallback'); } });
     var request = secure.request({ hostname: 'localhost', protocol: 'https:', agent: { createConnection: function() { creates++; return socket; } } });
-    request.on('socket', function() { request.destroy(marker); }); request.on('error', function(error) { if (error === marker) errors++; }); request.on('close', function() { closes++; }); request.on('finish', function() { finishes++; });
-    request.end('never-send', function() { callbacks++; }); socket.emit('connect'); await tick(); return [creates, writes, ends, destroys, finishes, callbacks, errors, closes];
+    request.on('error', function(error) { if (error === marker) errors++; }); request.on('close', function() { closes++; }); request.on('finish', function() { finishes++; });
+    request.end('never-send', function() { callbacks++; }); await tick(); socket.emit('connect'); request.destroy(marker); await tick(); return [creates, writes, ends, destroys, finishes, callbacks, errors, closes];
   }
   async function upgradedDestroyError() {
     var socket = new EventEmitter(), marker = new Error('upgrade cancel'), errors = 0, closes = 0, destroys = 0;
     socket.write = function() {}; socket.destroy = function(error) { destroys++; if (error) this.emit('error', error); this.emit('close'); return this; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } });
     request.on('upgrade', function() { request.destroy(marker); }); request.on('error', function(error) { if (error === marker) errors++; }); request.on('close', function() { closes++; });
-    request.end(); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: test\r\n\r\n')); await Promise.resolve(); return [errors, closes, destroys];
+    request.end(); await tick(); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: test\r\n\r\n')); await Promise.resolve(); return [errors, closes, destroys];
   }
   async function successfulEof() {
     var socket = new EventEmitter(), events = [];
@@ -2855,13 +2857,16 @@ module.exports = async function() {
     var socket = new EventEmitter(), upgrades = 0, destroys = 0;
     socket.write = function() {}; socket.destroy = function() { destroys++; return this; };
     var request = http.request('http://localhost/', { agent: false, _transport: { createConnection: function() { return socket; } } });
-    request.on('upgrade', function() { upgrades++; }); request.end(); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: test\r\n\r\n')); var before = destroys; request.destroy(); return [upgrades, before, destroys];
+    request.on('upgrade', function() { upgrades++; }); request.end(); await tick(); socket.emit('connect'); socket.emit('data', Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: test\r\n\r\n')); var before = destroys; request.destroy(); return [upgrades, before, destroys];
   }
   function callSites() {
-    var creates = 0, options = { hostname: 'localhost', agent: false, _transport: { createConnection: function() { creates++; return new EventEmitter(); } } };
-    var direct = new http.ClientRequest(options); direct.destroy(); direct.end('x');
-    var secure = https.request({ hostname: 'localhost', protocol: 'https:', agent: false, _transport: options._transport }); secure.destroy(); secure.end('x');
-    var agentCalls = 0, custom = http.request({ hostname: 'localhost', agent: { createConnection: function() { agentCalls++; return new EventEmitter(); } } }); custom.destroy(); custom.end('x');
+    // Node takes the socket at construction, so a request destroyed before end() has still created one
+    function fake() { var socket = new EventEmitter(); socket.destroy = function() { return this; }; return socket; }
+    var creates = 0, options = { hostname: 'localhost', agent: false, _transport: { createConnection: function() { creates++; return fake(); } } };
+    // destroy() without a reason reports 'socket hang up', as in Node
+    var direct = new http.ClientRequest(options); direct.on('error', function() {}); direct.destroy(); direct.end('x');
+    var secure = https.request({ hostname: 'localhost', protocol: 'https:', agent: { createConnection: function() { creates++; return fake(); } } }); secure.on('error', function() {}); secure.destroy(); secure.end('x');
+    var agentCalls = 0, custom = http.request({ hostname: 'localhost', agent: { createConnection: function() { agentCalls++; return fake(); } } }); custom.on('error', function() {}); custom.destroy(); custom.end('x');
     return [creates, agentCalls];
   }
   return [await beforeEnd('plain'), await beforeEnd('error'), await beforeEnd('abort'), await socketReentry(false), await socketReentry(true), await writeFailure(), await callbackFailure(), await transportError(), await destroyThrows(), await responseCancel(), await nestedCancelException(), await encryptedCancel(), await upgradedDestroyError(), await successfulEof(), await upgradeOwnership(), callSites()];
@@ -2869,7 +2874,7 @@ module.exports = async function() {
     let empty_node_modules = temp_registry("builtin_http_destroy_before_send_modules");
     let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, r#"[[0,0,1,0,0,true],[0,1,1,0,0,true],[0,0,1,1,0,true],[1,0,0,1,1,1,0,0],[1,0,0,1,1,1,0,0],[true,1,1,1],[true,1,1,1],[1,1,1],[true,1,1,1],["aborted","destroy","destroy","request-error","close","response-error"],[false,1,1,1,1,2],[1,0,1,1,0,0,1,1],[1,1,1],["data:abc","end","close"],[1,0,0],[0,0]]"#);
+    assert_eq!(result, r#"[[1,0,1,0,0,true],[1,1,1,0,0,true],[1,0,1,1,0,true],[1,0,0,1,1,1,0,0],[1,0,0,1,1,1,0,0],[true,1,1,1],[true,1,1,1],[1,1,1],[true,1,1,1],["aborted","destroy","destroy","request-error","close","response-error"],[false,1,1,1,1,2],[1,0,1,1,0,0,1,1],[1,1,1],["data:abc","end","close"],[1,0,0],[2,1]]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }

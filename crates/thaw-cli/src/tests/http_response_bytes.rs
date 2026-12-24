@@ -40,6 +40,36 @@ function main(): void {
     assert_eq!(stdout, "c801ff\n");
 }
 
+/// `http.request` takes its socket at construction, not at `end()`: `req.socket` is assigned on the next tick, the
+/// socket timeout runs before `end()`, and a request aborted before the socket is assigned closes without an error.
+#[test]
+fn node_http_client_connects_at_construction() {
+    let (stdout, stderr, code) = run_http_bytes_program(
+        "http-client-connect-early",
+        r#"import * as http from 'node:http';
+function main(): void {
+  const srv = http.createServer((req: any, res: any) => { res.end('ok'); });
+  srv.listen(0, '127.0.0.1', () => {
+    const port = (srv.address() as any).port;
+    const gone: any = http.request({ port, host: '127.0.0.1' });
+    gone.on('error', (e: any) => console.log('unexpected', e.code));
+    gone.abort();
+    gone.on('close', () => {
+      const req: any = http.request({ port, host: '127.0.0.1' });
+      console.log('socket before tick', req.socket === null);
+      req.on('socket', (s: any) => console.log('socket', s.connecting));
+      req.setTimeout(20);
+      req.on('timeout', () => { console.log('timeout before end'); req.end(); });
+      req.on('response', (res: any) => { console.log('status', res.statusCode); res.resume(); srv.close(); });
+    });
+  });
+}
+"#,
+    );
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert_eq!(stdout, "socket before tick true\nsocket true\ntimeout before end\nstatus 200\n");
+}
+
 /// An exception thrown inside a request handler is uncaught: stderr names it, the process exits 1 (it used to be
 /// swallowed and the server kept the process alive forever), through a typed handler and an `any` wrapper alike.
 #[test]
