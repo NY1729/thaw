@@ -1,0 +1,5 @@
+{
+  "name": "an any use of a native server method result keeps on request listeners on the server",
+  "expect": "matched",
+  "source": "import http from 'node:http';\nasync function main(): Promise<void> {\n  await new Promise<void>((done) => {\n    const server = http.createServer();\n    server.on('request', (request, response) => {\n      console.log('listener');\n      response.end('ok');\n      server.close();\n    });\n    server.listen(0, () => {\n      const address: any = server.address();\n      http.get({ port: address.port }, (res: any) => {\n        let data = '';\n        res.on('data', (chunk: any) => { data += chunk; });\n        res.on('end', () => { console.log(data); done(); });\n      });\n    });\n  });\n}\n"
+}

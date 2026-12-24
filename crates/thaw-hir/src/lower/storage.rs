@@ -1285,8 +1285,10 @@ impl Visit for StorageGraph {
                 self.expose(member.obj.span());
             }
         }
-        // A sink read produces the value; it must not make its receiver dynamic.
-        if !self.uninit_sinks.contains(&storage_key(member.span)) {
+        // A sink read produces the value; it must not make its receiver dynamic. Nor must an `any` use of a
+        // native record's member (`const a: any = server.address()`): a `Json` copy of the record would take
+        // the later `server.on(..)` calls in its place.
+        if !self.uninit_sinks.contains(&storage_key(member.span)) && !self.rooted_in_native_binding(&member.obj) {
             self.link(member.span, member.obj.span());
         }
         member.visit_children_with(self);
@@ -1585,7 +1587,10 @@ impl Visit for StorageGraph {
                             self.expose(span);
                         }
                         if !self.is_fresh_static_builtin(member) {
-                            self.link(span, member.obj.span());
+                            // A native record's method result is a value of its own (see `visit_member_expr`).
+                            if !self.rooted_in_native_binding(&member.obj) {
+                                self.link(span, member.obj.span());
+                            }
                             // `Array.from(src, mapper)`: the mapper is called, not stored in the result, so an
                             // `any`-annotated mapper parameter must not make the `{ length }` source dynamic.
                             let array_from = matches!((member.obj.as_ref(), &member.prop),
