@@ -1,0 +1,5 @@
+{
+  "name": "a void call used as a value is undefined, also from an async callback that runs off its end",
+  "expect": "matched",
+  "source": "import { once } from 'node:events';\nfunction log(x: string): void {\n  console.log(x);\n}\nasync function main(): Promise<void> {\n  const o = { a: log('field') };\n  console.log(o);\n  const items = [log('element')];\n  console.log(items);\n  Math.random() < 2 && log('operand');\n  const outer = async () => {\n    const inner = async (s: any) => {\n      try {\n        await once(s, 'close');\n      } catch (err: any) {\n        console.log(err.name);\n      }\n    };\n    await inner(1);\n    console.log('done');\n  };\n  await outer();\n}\n"
+}

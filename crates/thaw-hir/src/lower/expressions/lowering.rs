@@ -4939,7 +4939,10 @@ impl<'a> FnLowerer<'a> {
                         .iter()
                         .map(|element| match element {
                             None => Ok(HirExpr::Lit(HirLit::ArrayHole)),
-                            Some(element) => self.lower_expr(&element.expr),
+                            Some(element) => {
+                                let value = self.lower_expr(&element.expr)?;
+                                self.void_as_undefined(value)
+                            }
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     if has_dynamic_storage(expr.span()) {
@@ -5182,6 +5185,7 @@ impl<'a> FnLowerer<'a> {
                             spread_element.as_ref().clone(),
                         ));
                     } else {
+                        let value = self.void_as_undefined(value)?;
                         let actual = self.infer_expr_type(&value)?;
                         segments.push(ArrayLitSegment::Value(value, actual));
                     }
