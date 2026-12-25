@@ -150,6 +150,39 @@ impl<'ctx> HirCompiler<'ctx> {
         if release_after_call {
             self.release_fresh_event_key_handles(owned_handles)?;
         }
+        self.compile_throw_dynamic_call_error(
+            backend_symbol,
+            error,
+            args_json_str.into_pointer_value(),
+            args_json_val.into_pointer_value(),
+        )?;
+
+        let parsed = if backend_symbol.ends_with("_graph_result") {
+            self.compile_decode_js_graph(result_json_str.into())?
+        } else {
+            let parse_fn = self.module.get_function("thaw_json_parse").unwrap();
+            let parsed = self.builder.build_call(parse_fn, &[result_json_str.into()], "call_dynamic_result")
+                .map_err(|error| error.to_string())?.try_as_basic_value().basic()
+                .ok_or_else(|| "thaw_json_parse did not return a value".to_string())?;
+            self.builder.build_call(self.module.get_function("thaw_cstring_destroy").unwrap(),
+                &[result_json_str.into()], "destroy_call_dynamic_result_string")
+                .map_err(|error| error.to_string())?;
+            parsed
+        };
+
+        self.mark_fresh_owned_json_result(parsed)?;
+        Ok(parsed)
+    }
+
+    /// The failure half of a dynamic call: raises `error` (null when the call succeeded) as the pending
+    /// exception. The argument string and Json (null if the call built none) are destroyed either way.
+    pub(super) fn compile_throw_dynamic_call_error(
+        &mut self,
+        backend_symbol: &str,
+        error: PointerValue<'ctx>,
+        args_json_str: PointerValue<'ctx>,
+        args_json_val: PointerValue<'ctx>,
+    ) -> Result<(), String> {
         // A typed thaw-js call that threw a JS object hands that exact object over (identity, own properties,
         // later mutation), as the thaw-js lane's exact call does; the framed text below stays the fallback.
         if backend_symbol == "thaw_tjs_call_typed_result" {
@@ -183,8 +216,8 @@ impl<'ctx> HirCompiler<'ctx> {
             self.builder.position_at_end(original);
             for (symbol, value, name) in [
                 ("thaw_cstring_destroy", error, "destroy_original_exception_text"),
-                ("thaw_cstring_destroy", args_json_str.into_pointer_value(), "destroy_original_exception_args_string"),
-                ("thaw_json_destroy", args_json_val.into_pointer_value(), "destroy_original_exception_args"),
+                ("thaw_cstring_destroy", args_json_str, "destroy_original_exception_args_string"),
+                ("thaw_json_destroy", args_json_val, "destroy_original_exception_args"),
             ] {
                 self.builder
                     .build_call(self.module.get_function(symbol).unwrap(), &[value.into()], name)
@@ -221,23 +254,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|e| e.to_string())?;
         self.clear_pending_native_text()?;
         self.mark_pending_native_text(error)?;
-        self.branch_on_pending_exception()?;
-
-        let parsed = if backend_symbol.ends_with("_graph_result") {
-            self.compile_decode_js_graph(result_json_str.into())?
-        } else {
-            let parse_fn = self.module.get_function("thaw_json_parse").unwrap();
-            let parsed = self.builder.build_call(parse_fn, &[result_json_str.into()], "call_dynamic_result")
-                .map_err(|error| error.to_string())?.try_as_basic_value().basic()
-                .ok_or_else(|| "thaw_json_parse did not return a value".to_string())?;
-            self.builder.build_call(self.module.get_function("thaw_cstring_destroy").unwrap(),
-                &[result_json_str.into()], "destroy_call_dynamic_result_string")
-                .map_err(|error| error.to_string())?;
-            parsed
-        };
-
-        self.mark_fresh_owned_json_result(parsed)?;
-        Ok(parsed)
+        self.branch_on_pending_exception()
     }
 
     fn compile_json_as_value(

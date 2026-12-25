@@ -66,6 +66,8 @@ jobs:
         run: tools/macos-smoke/run.sh target/release/thaw
       - name: Shared-library, typed-array and arena tests (includes the AOT-lowered scalar JIT program)
         run: cargo test --release -p thaw-cli --bin thaw -- native_typed_array native_float lib_ arena --test-threads=1
+      - name: NEON kernels against their scalar references
+        run: cargo test --release -p thaw-arena -p thaw-runtime -- simd_
       - name: Summarize errors
         if: always()
         run: |
