@@ -51,10 +51,22 @@ function emit(self, stream, text) {
     stream.write(text);
     return;
   }
+  // Node's `kWriteToConsole`: a failing sink must not break the program, whether `write` throws or a stream
+  // reports the error later through its callback and 'error' event
+  // the process's own stdio is left alone: a write callback there would queue a job after every log
+  const listening = stream !== globalThis.process?.stdout && stream !== globalThis.process?.stderr &&
+    typeof stream.listenerCount === 'function' && typeof stream.once === 'function';
+  const onError = (err) => {
+    if (err && listening && stream.listenerCount('error') === 0) stream.once('error', () => {});
+  };
   try {
-    stream.write(text);
+    if (listening && stream.listenerCount('error') === 0) stream.once('error', onError);
+    if (listening) stream.write(text, onError);
+    else stream.write(text);
   } catch (_) {
-    // ignoreErrors: a failing sink must not break the program
+    // ignoreErrors
+  } finally {
+    if (listening) stream.removeListener('error', onError);
   }
 }
 
