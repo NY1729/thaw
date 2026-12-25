@@ -1,0 +1,5 @@
+{
+  "name": "variadic builtin wrappers take every argument count Node takes",
+  "expect": "matched",
+  "source": "import zlib from 'zlib';\nimport fs from 'node:fs';\nimport { pipeline, Readable, PassThrough, Writable } from 'node:stream';\nfunction main(): void {\n  fs.writeFileSync('p-mode.txt', 'x');\n  fs.chmodSync('p-mode.txt', '600');\n  console.log(fs.statSync('p-mode.txt').mode & 0o777);\n  fs.unlinkSync('p-mode.txt');\n  zlib.zstdCompress('hello', (error: any, packed: any) => {\n    zlib.zstdDecompress(packed, (error2: any, plain: any) => {\n      console.log(error === null, error2 === null, plain.toString());\n      const sink = new Writable({ write(chunk: any, encoding: string, callback: () => void) { console.log(chunk.toString()); callback(); } });\n      pipeline(Readable.from(['z']), new PassThrough(), new PassThrough(), new PassThrough(), new PassThrough(), new PassThrough(), sink, (failure: any) => { console.log('seven', !failure); });\n    });\n  });\n}"
+}
