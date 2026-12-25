@@ -1286,6 +1286,7 @@ fn build_with_native_mode_routed(
     let mut program = thaw_hir::lower_module(&module)?;
     phase_mark("hir-lower");
     thaw_hir::release_jsvalue_locals(&mut program);
+    thaw_hir::elide_proven_class_asserts(&mut program);
     for (symbol, metadata) in read_ffi_metadata(ffi_metadata)? {
         let param_count = program
             .extern_functions
