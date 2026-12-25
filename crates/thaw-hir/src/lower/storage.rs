@@ -18,6 +18,8 @@ struct StoragePlan {
     observed_members: HashSet<(u32, u32)>,
     /// Names declared as `new Array(...)` / `Array(...)` (arrays that may have holes).
     holey_arrays: HashSet<String>,
+    /// Names some `x = ..` reassigns anywhere in the module.
+    reassigned_names: HashSet<String>,
     /// Property names read in an observing position, and whether the module
     /// prints or serialises whole objects at all (`console.*`, `JSON.*`,
     /// `Object.*`); constructor-less classes with a bare `x: T;` only widen
@@ -183,6 +185,7 @@ impl StoragePlan {
             js_function_value_slots,
             js_function_sources,
             jit_calls,
+            reassigned_names: HashSet::new(),
         })
     }
 
@@ -1725,7 +1728,10 @@ impl StorageScope {
     }
 
     fn enter(module: &Module) -> Result<Self, String> {
-        let plan = StoragePlan::analyze(module)?;
+        let mut plan = StoragePlan::analyze(module)?;
+        let mut assigned = CaptureAssigned::default();
+        module.visit_with(&mut assigned);
+        plan.reassigned_names = assigned.names;
         Ok(Self(ACTIVE_STORAGE_PLAN.with(|active| active.replace(plan))))
     }
 }

@@ -1,0 +1,5 @@
+{
+  "name": "a reassigned local declared as the base class is not pinned to its first subclass",
+  "expect": "matched",
+  "source": "class A { x: number; constructor(x: number) { this.x = x; } get2(): number { return this.x * 2; } who(): string { return 'A' + this.x; } get tag(): string { return 'a'; } }\nclass B extends A { y: number; constructor(x: number) { super(x); this.y = 1; } who(): string { return 'B' + this.y; } get tag(): string { return 'b'; } }\ninterface Named { who(): string }\nfunction show(a: A): void { console.log(a.who()); }\nfunction main(): void {\n  let c: A = new B(1);\n  console.log(c.who(), c.tag, c instanceof B);\n  show(c);\n  if (c instanceof B) console.log(c.y);\n  for (let i = 0; i < 2; i++) { console.log(c.get2(), c.who(), c.tag); c = new A(3); }\n  let d: A = new B(5);\n  console.log(d.who()); if (d instanceof B) console.log(d.y);\n  d = new B(7);\n  console.log(d.who());\n  let n: Named = new B(2);\n  console.log(n.who());\n  const k: A = new B(4);\n  console.log(k.who(), k.tag);\n}"
+}
