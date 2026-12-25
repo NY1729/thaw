@@ -1,0 +1,5 @@
+{
+  "name": "Timeout refresh, _repeat, _onTimeout, _destroyed and truncated delays",
+  "expect": "matched",
+  "source": "const order: number[] = [];\nsetTimeout(() => { order.push(1); }, 1);\nsetTimeout(() => { order.push(2); }, 1.8);\nsetTimeout(() => { order.push(3); }, 1.1);\nsetTimeout(() => { order.push(4); console.log(order.join()); }, 1);\nlet fired = 0;\nconst again: any = setTimeout(() => { fired++; console.log(\"refreshed\", fired, again._destroyed); if (fired === 1) again.refresh(); }, 1);\nlet ticks = 0;\nconst turned: any = setTimeout(() => { ticks++; console.log(\"tick\", ticks); if (ticks === 3) clearInterval(turned); else turned._repeat = 1; }, 1);\nconst nulled: any = setInterval(() => { console.log(\"nulled once\"); nulled._onTimeout = null; }, 1);\nconst stopped: any = setInterval(() => { console.log(\"stopped once\"); stopped._idleTimeout = -1; }, 1);\nconst cleared: any = setTimeout(() => {}, 1);\nclearTimeout(cleared);\nconst immediate: any = setImmediate(() => {});\nprocess.on(\"exit\", () => { console.log(cleared._destroyed, immediate._destroyed, again._destroyed, turned._destroyed, nulled._destroyed, stopped._destroyed); });\n"
+}

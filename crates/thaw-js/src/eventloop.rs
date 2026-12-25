@@ -91,8 +91,6 @@ struct Timer {
     expiry: f64,
     seq: u64,
     delay: f64,
-    repeat: bool,
-    cb: Value,
     args: Vec<Value>,
     obj: Obj,
     refd: bool,
@@ -1469,6 +1467,8 @@ impl Interp {
         if !(1.0..=TIMEOUT_MAX).contains(&delay) {
             delay = 1.0;
         }
+        // Node's `insert` truncates: 1.1, 1.8 and 1 are the same list, run in creation order
+        delay = delay.trunc();
         if self.rt.seq.is_multiple_of(256) && std::env::var_os("THAW_JS_TIMER_TRACE").is_some() {
             eprintln!(
                 "timer-trace seq={} timers={} immediates={} cleared={}",
@@ -1482,8 +1482,8 @@ impl Interp {
         let id = next_timer_id();
         let obj = new_obj(self.rt.timeout_proto.clone(), Kind::Plain);
         put_hidden(&obj, "@@tid", Value::Number(id as f64));
-        // Node's own properties, shape only: the Rust-side `Timer` stays authoritative for
-        // firing (reassigning `_onTimeout` does not change what runs).
+        // Node's own properties. The Rust-side `Timer` is authoritative for scheduling; firing
+        // reads `_onTimeout`, `_repeat` and `_idleTimeout` back.
         let args_value = if args.len() > 2 {
             self.array(args[2..].to_vec())
         } else {
@@ -1516,8 +1516,6 @@ impl Interp {
             expiry: clock_ms() + delay - if self.rt.first_turn { 2.0 } else { 0.0 },
             seq: self.rt.seq,
             delay,
-            repeat,
-            cb,
             args: args.get(2..).unwrap_or(&[]).to_vec(),
             obj: obj.clone(),
             refd: true,
@@ -1630,13 +1628,20 @@ impl Interp {
 
     /// Remove timer/immediate `id` from this realm's tables and destroy its async resource; false if absent.
     fn remove_timer_local(&mut self, id: u64) -> bool {
-        let dead = match self.rt.timers.iter().position(|t| t.id == id) {
-            Some(i) => self.rt.timers.remove(i).async_id,
+        let (obj, dead) = match self.rt.timers.iter().position(|t| t.id == id) {
+            Some(i) => {
+                let t = self.rt.timers.remove(i);
+                (t.obj, t.async_id)
+            }
             None => match self.rt.immediates.iter().position(|t| t.id == id) {
-                Some(i) => self.rt.immediates.remove(i).async_id,
+                Some(i) => {
+                    let t = self.rt.immediates.remove(i);
+                    (t.obj, t.async_id)
+                }
                 None => return false,
             },
         };
+        put(&obj, "_destroyed", Value::Bool(true));
         self.hook_destroy(dead);
         true
     }
@@ -1730,42 +1735,54 @@ impl Interp {
                 })
                 .map(|(i, _)| i);
             let Some(i) = next else { return Ok(()) };
-            let (id, cb, args, obj, repeat, delay, frame, async_id) = {
+            let (id, args, obj, frame, async_id) = {
                 let t = &mut self.rt.timers[i];
-                let r = (
+                t.expiry = f64::INFINITY; // parked while its callback runs (`refresh` un-parks it)
+                (
                     t.id,
-                    t.cb.clone(),
                     t.args.clone(),
                     t.obj.clone(),
-                    t.repeat,
-                    t.delay,
                     t.frame.clone(),
                     t.async_id,
-                );
-                if t.repeat {
-                    t.expiry = f64::INFINITY; // parked while its callback runs
-                } else {
-                    self.rt.timers.remove(i);
-                }
-                r
+                )
             };
-            // a repeat restarts from the clock read before its callback runs (as Node does)
-            let start = if repeat { clock_ms() } else { 0.0 };
-            self.hook_emit("before", async_id)?;
-            let r = self.in_frame(frame, |it| it.call(&cb, &Value::Object(obj), &args));
-            self.hook_emit("after", async_id)?;
-            if !repeat {
-                self.hook_destroy(async_id);
+            let this = Value::Object(obj.clone());
+            // Node calls whatever `_onTimeout` holds now, and drops a timer whose callback was nulled
+            let cb = self.get(&this, "_onTimeout")?;
+            if !cb.is_callable() {
+                self.remove_timer_local(id);
+                self.run_jobs()?;
+                continue;
             }
+            // a repeat restarts from the clock read before its callback runs (as Node does)
+            let start = clock_ms();
+            self.hook_emit("before", async_id)?;
+            let r = self.in_frame(frame, |it| it.call(&cb, &this, &args));
+            self.hook_emit("after", async_id)?;
             if let Err(e) = r {
                 self.uncaught(e)?;
             }
-            if repeat {
-                self.rt.seq += 1;
-                let seq = self.rt.seq;
-                if let Some(t) = self.rt.timers.iter_mut().find(|t| t.id == id) {
+            // `_repeat` and `_idleTimeout` are read after the callback: it may turn a timeout into an interval or stop one
+            let repeat = self.get(&this, "_repeat")?;
+            let repeat = repeat.truthy()
+                && !matches!(self.get(&this, "_idleTimeout")?, Value::Number(n) if n == -1.0);
+            let interval = if repeat {
+                let v = self.get(&this, "_repeat")?;
+                Some(self.num(&v).trunc().max(1.0))
+            } else {
+                None
+            };
+            self.rt.seq += 1;
+            let seq = self.rt.seq;
+            // gone from the table: the callback cleared it
+            if let Some(t) = self.rt.timers.iter_mut().find(|t| t.id == id) {
+                if let Some(delay) = interval {
+                    t.delay = delay;
                     t.expiry = start + delay;
                     t.seq = seq;
+                } else if !t.expiry.is_finite() {
+                    // not refreshed by its own callback
+                    self.remove_timer_local(id);
                 }
             }
             self.run_jobs()?;
@@ -1866,6 +1883,7 @@ impl Interp {
         let batch = std::mem::take(&mut self.rt.immediates);
         for im in batch {
             // a clearImmediate from an earlier callback of this batch removes later ones (their destroy is emitted here)
+            put(&im.obj, "_destroyed", Value::Bool(true));
             if self.rt.cleared.contains(&im.id) {
                 self.hook_destroy(im.async_id);
                 continue;
@@ -1992,7 +2010,11 @@ impl Interp {
         if crate::host::native_callback_failed() {
             return false;
         }
-        self.rt.timers.iter().any(|t| t.refd)
+        // a parked (firing) timer does not keep a nested loop inside its own callback alive
+        self.rt
+            .timers
+            .iter()
+            .any(|t| t.refd && t.expiry.is_finite())
             || self.rt.io_watches.iter().any(|w| w.refd)
             || self.rt.immediates.iter().any(|i| i.refd)
             || crate::child::active()
