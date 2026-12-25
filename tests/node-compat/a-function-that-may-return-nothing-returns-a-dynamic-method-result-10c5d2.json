@@ -1,0 +1,5 @@
+{
+  "name": "a function that may return nothing returns a dynamic method result",
+  "expect": "matched",
+  "source": "import s from 'stream';\nconst r = new s.Readable();\nlet pushes = 0;\nfunction push() { if (pushes++) return; return r.push(null); }\nr._read = push;\nr.on('end', () => console.log('end', pushes > 0));\nfunction main(): void { r.resume(); }"
+}

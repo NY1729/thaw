@@ -519,6 +519,13 @@ impl<'a> FnLowerer<'a> {
             ("toString", _) => "__thaw_call_selected_dynamic_method",
             (_, Some(HirType::Dynamic)) => "__thaw_call_selected_dynamic_method_raw",
             (_, Some(HirType::JsValue)) => crate::compiler_helpers::CALL_SELECTED_DYNAMIC_METHOD_HANDLE,
+            // A union with a live-value member (`function f() { if (x) return; return v.m(); }`) holds the handle;
+            // a decoded `Json` result is no member of it.
+            (_, Some(HirType::Union(members)))
+                if members.contains(&HirType::JsValue) && !members.contains(&HirType::Json) =>
+            {
+                crate::compiler_helpers::CALL_SELECTED_DYNAMIC_METHOD_HANDLE
+            }
             _ => "__thaw_call_selected_dynamic_method",
         };
         // The receiver must always come back as a genuine handle here,
