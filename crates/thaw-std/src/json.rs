@@ -6260,6 +6260,16 @@ fn flat_graph_wire_decodes_as_the_general_decoder_does() {
         assert_eq!(text_of(&flat), text_of(&general));
         unsafe { thaw_json_destroy(graph) };
     }
+    // a registered flat wire's grant is consumed, as by the general decoder
+    let registered = thaw_arena::owned_string(wire("{\"v\":1}"));
+    assert!(unsafe { thaw_arena::register_owned_graph_wire(registered) });
+    let decoded = thaw_json_graph_decode(registered);
+    assert_eq!(thaw_json_take_graph_error(), 0);
+    assert!(!unsafe { thaw_arena::take_owned_graph_wire(registered) });
+    unsafe {
+        thaw_json_destroy(decoded);
+        thaw_arena::destroy_string(registered);
+    }
     // anything else takes the general decoder
     for items in [
         "{\"v\":\"}\"}",
@@ -6282,12 +6292,15 @@ pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
         GRAPH_ERROR.with(|error| error.set(true));
         return leak(Value::Null);
     }
-    // SAFETY: `source` is a NUL-terminated wire. A flat wire has no lease, so there is no grant to take.
-    if let Some(value) = decode_flat_graph_wire(unsafe { CStr::from_ptr(source) }.to_bytes()) {
-        return leak(value);
-    }
     let grant = unsafe { thaw_arena::take_owned_graph_wire_snapshot(source) };
     let bytes_match = grant.as_ref().is_some_and(|(_, bytes_match)| *bytes_match);
+    // A mutated grant goes the general way, which rejects it and retires the producer's leases.
+    if grant.is_none() || bytes_match {
+        // SAFETY: `source` is a NUL-terminated wire. A flat wire has no lease to retire.
+        if let Some(value) = decode_flat_graph_wire(unsafe { CStr::from_ptr(source) }.to_bytes()) {
+            return leak(value);
+        }
+    }
     let graph = match grant.as_ref() {
         Some((bytes, _)) => parse_graph_grant_snapshot(bytes),
         None => thaw_json_parse(source),

@@ -7916,9 +7916,8 @@ fn call_compiled_graph(
         let text = unsafe { std::ffi::CStr::from_ptr(wire) }.to_string_lossy();
         eprintln!("thaw-js callback wire: {text}");
     }
-    // Only a wire that carries leases needs the producer's grant.
     // SAFETY: `wire` is a fresh arena-owned string.
-    let granted = !leases.is_empty() && unsafe { thaw_arena::register_owned_graph_wire(wire) };
+    let granted = unsafe { thaw_arena::register_owned_graph_wire(wire) };
     // SAFETY: `adapter` is a generated `(context, wire) -> result` function and `context` its environment.
     let adapter: Adapter = unsafe { std::mem::transmute(adapter) };
     let result =
