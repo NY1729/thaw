@@ -305,15 +305,26 @@ pub fn iife_body_plan(body: &HirExpr) -> Option<IifePlan> {
         let HirStmt::If(test, then, otherwise) = guard else {
             return None;
         };
-        if !otherwise.is_empty() {
-            return None;
-        }
-        let exit = match then.as_slice() {
+        // `if (c) {} else return x;` (the shape of a lowered `Map.get`) is `if (!c) return x;`.
+        let (test, exit) = match (then.as_slice(), otherwise.as_slice()) {
+            (exit, []) => (test.clone(), exit),
+            ([], exit) => (
+                HirExpr::Conditional(
+                    Box::new(test.clone()),
+                    Box::new(HirExpr::Lit(HirLit::Bool(false))),
+                    Box::new(HirExpr::Lit(HirLit::Bool(true))),
+                    HirType::Bool,
+                ),
+                exit,
+            ),
+            _ => return None,
+        };
+        let exit = match exit {
             [HirStmt::Return(Some(early))] => IifeExit::Return(early.clone()),
             [HirStmt::Throw(thrown)] => IifeExit::Throw(thrown.clone()),
             _ => return None,
         };
-        plan.guards.push((test.clone(), exit));
+        plan.guards.push((test, exit));
     }
     Some(plan)
 }
@@ -324,9 +335,10 @@ pub fn iife_body_plan(body: &HirExpr) -> Option<IifePlan> {
 /// early-exit guards), `await`, nested block or nested closure whose meaning would change when
 /// the body is not its own function. Anything unrecognised stays a closure.
 pub fn is_inlinable_iife(callee: &HirExpr, args: &[HirExpr]) -> bool {
-    let HirExpr::Lambda(_, params, ret, body) = callee else {
+    let HirExpr::Lambda(captures, params, ret, body) = callee else {
         return false;
     };
+    let compiler_name = |name: &str| name.starts_with("__thaw") && name != "__thaw_this";
     let has_promise = |ty: &HirType| match ty {
         HirType::Promise(_) => true,
         HirType::Union(members) => members
@@ -338,11 +350,12 @@ pub fn is_inlinable_iife(callee: &HirExpr, args: &[HirExpr]) -> bool {
         && *ret != HirType::Void
         && !has_promise(ret)
         // Only compiler-generated argument bindings (`__thaw_*` parameters); a lambda the user
-        // wrote keeps its closure.
-        && !params.is_empty()
-        && params.iter().all(|param| {
-            param.name.starts_with("__thaw") && param.name != "__thaw_this" && !has_promise(&param.ty)
-        })
+        // wrote keeps its closure. A parameterless one qualifies when it only captures compiler
+        // bindings and carries no user-function mark (the `Map.get` probe closes over its bound
+        // receiver and key); with no arguments, its capture snapshot equals the in-place reads.
+        && (!params.is_empty()
+            || (captures.iter().all(|capture| compiler_name(&capture.name)) && !has_user_fn_mark(body)))
+        && params.iter().all(|param| compiler_name(&param.name) && !has_promise(&param.ty))
         && iife_body_plan(body).is_some_and(|plan| {
             is_plain_value_expr(&plan.value)
                 && plan.guards.iter().all(|(test, exit)| {
@@ -354,6 +367,19 @@ pub fn is_inlinable_iife(callee: &HirExpr, args: &[HirExpr]) -> bool {
                         }
                 })
         })
+}
+
+/// Whether `body` starts with the `USER_FN_MARK` of a source-written function (see `mark_lambda`).
+fn has_user_fn_mark(body: &HirExpr) -> bool {
+    let mark = match body {
+        HirExpr::Block(statements) => match statements.first() {
+            Some(HirStmt::Expr(mark)) => mark,
+            _ => return false,
+        },
+        HirExpr::EvalThen(mark, _) => mark,
+        _ => return false,
+    };
+    matches!(mark, HirExpr::Lit(HirLit::Str(text)) if text.starts_with(crate::USER_FN_MARK))
 }
 
 fn is_plain_value_expr(expr: &HirExpr) -> bool {

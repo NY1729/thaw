@@ -4465,6 +4465,25 @@ fn object_literal_with_getter_keeps_the_closure_path() {
 }
 
 #[test]
+fn typed_map_get_probe_chain_is_inlined_not_closures() {
+    for (key, value) in [("number", "1"), ("string", "\"k\"")] {
+        let value = first_let_initializer(&format!(
+            "function main(): void {{ const m: Map<{key}, number> = new Map(); const p = m.get({value}); console.log(p); }}"
+        ));
+        assert!(matches!(&value, HirExpr::Call(callee, _) if matches!(callee.as_ref(), HirExpr::Lambda(..))), "{value:?}");
+        assert!(binding_chain_is_inlined(&value), "{key}: {value:?}");
+    }
+}
+
+#[test]
+fn zero_argument_source_arrow_called_at_once_keeps_the_closure_path() {
+    let value = first_let_initializer(
+        "function main(): void { let n = 1; const p = (() => n + 1)(); console.log(p); }",
+    );
+    assert!(!binding_chain_is_inlined(&value), "{value:?}");
+}
+
+#[test]
 fn from_entries_accepts_a_json_entry_source_and_a_bool_union_member_reads_undefined() {
     lower(
         "function main(entries: any, m: string[] | boolean): void {\n\

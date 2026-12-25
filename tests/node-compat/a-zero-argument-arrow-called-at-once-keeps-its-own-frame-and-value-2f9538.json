@@ -1,0 +1,5 @@
+{
+  "name": "a zero argument arrow called at once keeps its own frame and value",
+  "expect": "matched",
+  "source": "function main(): void {\n  let n = 1;\n  const v = (() => n + 1)();\n  const w = (() => { n++; return n * 2; })();\n  console.log(v, w, n);\n  try {\n    (() => { throw new Error(\"boom\"); })();\n  } catch (e) {\n    console.log((e as Error).message);\n  }\n}\n"
+}
