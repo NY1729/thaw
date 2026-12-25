@@ -7938,7 +7938,26 @@ fn call_compiled_graph(
     }
 }
 
+/// The graph wire of a lone number, boolean or `null`: it needs no realm and no graph.
+fn primitive_wire_value(wire: &str) -> Option<Value> {
+    let token = wire
+        .strip_prefix("{\"root\":{\"v\":")?
+        .strip_suffix("},\"nodes\":[],\"leases\":[],\"napiLeases\":[]}")?;
+    Some(match token {
+        "null" => Value::Null,
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        number if number.starts_with(|c: char| c == '-' || c.is_ascii_digit()) => {
+            Value::Number(number.parse().ok()?)
+        }
+        _ => return None,
+    })
+}
+
 fn decode_callback_wire(it: &mut Interp, text: &str) -> R<Value> {
+    if let Some(value) = primitive_wire_value(text) {
+        return Ok(value);
+    }
     match decode_wire(text) {
         Ok((_, v)) => Ok(v),
         Err(e) => throw_type_error(it, &e),
