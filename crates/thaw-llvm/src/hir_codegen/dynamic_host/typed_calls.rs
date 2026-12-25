@@ -1991,6 +1991,220 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(promise.into())
     }
 
+    /// A typed call whose arguments are numbers, booleans and strings and whose result is a number, a
+    /// boolean or nothing: the arguments cross as `{tag, bits}` pairs (`thaw_tjs_call_primitive_result`),
+    /// with no Json on either side. A result of another kind comes back as JSON text and takes the
+    /// ordinary typed decode.
+    fn compile_primitive_thaw_js_call(
+        &mut self,
+        signature: &DynamicSignature,
+        args: &[HirExpr],
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let i64_type = self.context.i64_type();
+        let ptr_type = self.context.ptr_type(AddressSpace::default());
+        let mut values = Vec::with_capacity(args.len());
+        for (arg, ty) in args.iter().zip(&signature.params) {
+            self.thaw_js_call_arguments = true;
+            let value = self.compile_expr(arg);
+            self.thaw_js_call_arguments = false;
+            values.push((value?, ty));
+        }
+        // In the entry block, so a call in a loop does not grow the stack.
+        let entry = self.current_function().get_first_basic_block().ok_or("function has no entry block")?;
+        let allocas = self.context.create_builder();
+        match entry.get_first_instruction() {
+            Some(first) => allocas.position_before(&first),
+            None => allocas.position_at_end(entry),
+        }
+        let slots = i64_type.array_type(2 * values.len().max(1) as u32);
+        let slots = allocas.build_alloca(slots, "tjs_primitive_args").map_err(|e| e.to_string())?;
+        let out = allocas
+            .build_alloca(self.context.f64_type(), "tjs_primitive_result")
+            .map_err(|e| e.to_string())?;
+        // Json built for string arguments that do not cross as they are; destroyed after the call.
+        let mut framed = Vec::new();
+        for (index, (value, ty)) in values.into_iter().enumerate() {
+            let (tag, bits) = match ty {
+                HirType::F64 => (i64_type.const_zero(), self.builder
+                    .build_bit_cast(value, i64_type, "tjs_number_bits")
+                    .map_err(|e| e.to_string())?
+                    .into_int_value()),
+                HirType::Bool => (i64_type.const_int(1, false), self.builder
+                    .build_int_z_extend(value.into_int_value(), i64_type, "tjs_bool_bits")
+                    .map_err(|e| e.to_string())?),
+                _ => {
+                    let (tag, bits, json) = self.compile_primitive_thaw_js_string(value.into_pointer_value())?;
+                    framed.push(json);
+                    (tag, bits)
+                }
+            };
+            for (offset, word) in [(0, tag), (1, bits)] {
+                let slot = unsafe {
+                    self.builder.build_in_bounds_gep(
+                        i64_type,
+                        slots,
+                        &[i64_type.const_int((2 * index + offset) as u64, false)],
+                        "tjs_primitive_slot",
+                    )
+                }
+                .map_err(|e| e.to_string())?;
+                self.builder.build_store(slot, word).map_err(|e| e.to_string())?;
+            }
+        }
+        let name = self
+            .intern_string(&signature.symbol, "thaw_js_symbol")
+            .map_err(|e| e.to_string())?;
+        let want = match signature.ret {
+            HirType::F64 => 0,
+            HirType::Bool => 1,
+            HirType::Void => 2,
+            // a string result always comes back as JSON text
+            _ => 3,
+        };
+        let call = self.module.get_function("thaw_tjs_call_primitive_result").unwrap();
+        let result = self
+            .builder
+            .build_call(
+                call,
+                &[
+                    name.as_pointer_value().into(),
+                    slots.into(),
+                    i64_type.const_int(args.len() as u64, false).into(),
+                    i64_type.const_int(want, false).into(),
+                    out.into(),
+                ],
+                "tjs_primitive_call",
+            )
+            .map_err(|e| e.to_string())?
+            .try_as_basic_value()
+            .basic()
+            .ok_or("thaw_tjs_call_primitive_result returned no value")?
+            .into_struct_value();
+        for json in framed {
+            self.builder
+                .build_call(self.module.get_function("thaw_json_destroy").unwrap(),
+                    &[json.into()], "destroy_tjs_framed_argument")
+                .map_err(|e| e.to_string())?;
+        }
+        let text = self.builder
+            .build_extract_value(result, 0, "tjs_primitive_text")
+            .map_err(|e| e.to_string())?
+            .into_pointer_value();
+        let error = self.builder
+            .build_extract_value(result, 1, "tjs_primitive_error")
+            .map_err(|e| e.to_string())?
+            .into_pointer_value();
+        self.compile_throw_dynamic_call_error(
+            "thaw_tjs_call_typed_result",
+            error,
+            ptr_type.const_null(),
+            ptr_type.const_null(),
+        )?;
+        if signature.ret == HirType::Void {
+            return Ok(self.context.f64_type().const_zero().into());
+        }
+        if signature.ret == HirType::Str {
+            return self.compile_primitive_thaw_js_text_result(text, &signature.ret);
+        }
+        let function = self.current_function();
+        let decode = self.context.append_basic_block(function, "tjs_primitive_decode");
+        let direct = self.context.append_basic_block(function, "tjs_primitive_direct");
+        let done = self.context.append_basic_block(function, "tjs_primitive_done");
+        let has_text = self.builder
+            .build_is_not_null(text, "tjs_primitive_has_text")
+            .map_err(|e| e.to_string())?;
+        self.builder
+            .build_conditional_branch(has_text, decode, direct)
+            .map_err(|e| e.to_string())?;
+
+        self.builder.position_at_end(direct);
+        let number = self.builder
+            .build_load(self.context.f64_type(), out, "tjs_primitive_number")
+            .map_err(|e| e.to_string())?;
+        let fast: BasicValueEnum<'ctx> = if signature.ret == HirType::Bool {
+            self.builder
+                .build_float_compare(
+                    inkwell::FloatPredicate::ONE,
+                    number.into_float_value(),
+                    self.context.f64_type().const_zero(),
+                    "tjs_primitive_bool",
+                )
+                .map_err(|e| e.to_string())?
+                .into()
+        } else {
+            number
+        };
+        self.builder.build_unconditional_branch(done).map_err(|e| e.to_string())?;
+
+        self.builder.position_at_end(decode);
+        let decoded = self.compile_primitive_thaw_js_text_result(text, &signature.ret)?;
+        let decoded_end = self.builder.get_insert_block().ok_or("no insertion block")?;
+        self.builder.build_unconditional_branch(done).map_err(|e| e.to_string())?;
+
+        self.builder.position_at_end(done);
+        let phi = self.builder
+            .build_phi(fast.get_type(), "tjs_primitive_value")
+            .map_err(|e| e.to_string())?;
+        phi.add_incoming(&[(&fast, direct), (&decoded, decoded_end)]);
+        Ok(phi.as_basic_value())
+    }
+
+    /// The `{tag, bits}` of a string argument: its pointer (tag 2), or, for a framed Error's text, the
+    /// wire text of the Json the typed call would have pushed (tag 3). Also returns that Json (else null).
+    fn compile_primitive_thaw_js_string(
+        &mut self,
+        value: PointerValue<'ctx>,
+    ) -> Result<(IntValue<'ctx>, IntValue<'ctx>, PointerValue<'ctx>), String> {
+        let call = |compiler: &Self, symbol: &str, argument: PointerValue<'ctx>| {
+            compiler.builder
+                .build_call(compiler.module.get_function(symbol).unwrap(), &[argument.into()], symbol)
+                .map_err(|e| e.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .map(BasicValueEnum::into_pointer_value)
+                .ok_or_else(|| format!("{symbol} returned no value"))
+        };
+        let json = call(self, "thaw_json_tjs_framed_argument", value)?;
+        self.compile_check_json_host_error(json.into(), Some("thaw_json_destroy"))?;
+        let text = call(self, "thaw_json_tjs_argument_text", json)?;
+        let plain = self.builder
+            .build_is_null(text, "tjs_string_is_plain")
+            .map_err(|e| e.to_string())?;
+        let i64_type = self.context.i64_type();
+        let tag = self.builder
+            .build_select(plain, i64_type.const_int(2, false), i64_type.const_int(3, false), "tjs_string_tag")
+            .map_err(|e| e.to_string())?
+            .into_int_value();
+        let chosen = self.builder
+            .build_select(plain, value, text, "tjs_string_pointer")
+            .map_err(|e| e.to_string())?
+            .into_pointer_value();
+        let bits = self.builder
+            .build_ptr_to_int(chosen, i64_type, "tjs_string_bits")
+            .map_err(|e| e.to_string())?;
+        Ok((tag, bits, json))
+    }
+
+    /// Decodes (and frees) the JSON text of a primitive call's result, as the typed call does.
+    fn compile_primitive_thaw_js_text_result(
+        &mut self,
+        text: PointerValue<'ctx>,
+        ty: &HirType,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let json = self.builder
+            .build_call(self.module.get_function("thaw_json_parse").unwrap(), &[text.into()], "tjs_primitive_json")
+            .map_err(|e| e.to_string())?
+            .try_as_basic_value()
+            .basic()
+            .ok_or("thaw_json_parse did not return a value")?;
+        self.builder
+            .build_call(self.module.get_function("thaw_cstring_destroy").unwrap(),
+                &[text.into()], "destroy_tjs_primitive_text")
+            .map_err(|e| e.to_string())?;
+        self.mark_fresh_owned_json_result(json)?;
+        self.compile_typed_dynamic_result(json, ty)
+    }
+
     fn compile_typed_thaw_js_call_scoped(
         &mut self,
         signature: &DynamicSignature,
@@ -2025,6 +2239,13 @@ impl<'ctx> HirCompiler<'ctx> {
                 signature.symbol
             ))?;
             return Ok(self.basic_type(&signature.ret)?.const_zero());
+        }
+        let primitive = |ty: &HirType| matches!(ty, HirType::F64 | HirType::Bool | HirType::Str);
+        if args.len() == signature.params.len()
+            && signature.params.iter().all(primitive)
+            && (primitive(&signature.ret) || signature.ret == HirType::Void)
+        {
+            return self.compile_primitive_thaw_js_call(signature, args);
         }
         let array = self
             .builder
