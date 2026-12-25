@@ -13975,6 +13975,23 @@ fn the_lazy_key_index_of_a_large_object_survives_delete_add_and_reorder() {
 }
 
 #[test]
+fn a_warmed_up_property_site_sees_every_later_change_of_the_slot() {
+    // one read site and one write site, hit first, then the slot changes under them
+    assert_eq!(
+        one("function r(o) { return o.b; } function w(o, v) { o.b = v; return o.b; } var o = { a: 1, b: 2 }; var out = []; \
+             for (var i = 0; i < 5; i++) out = [r(o), w(o, 3)]; \
+             delete o.a; out.push(r(o), w(o, 4)); \
+             delete o.b; out.push(r(o), w(o, 5)); \
+             Object.defineProperty(o, 'b', { writable: false }); out.push(w(o, 6)); \
+             Object.defineProperty(o, 'b', { get: function () { return 'got'; }, configurable: true }); out.push(r(o), w(o, 7)); \
+             var f = { b: 8 }; w(f, 8); Object.freeze(f); out.push(w(f, 9)); \
+             var p = Object.create({ b: 'inherited' }); out.push(r(p), w(p, 'own'), r(p)); \
+             console.log(out.join())"),
+        "3,3,3,4,,5,5,got,got,8,inherited,own,own"
+    );
+}
+
+#[test]
 fn shared_property_names_keep_every_key_semantic() {
     assert_eq!(
         one("var s = Symbol('k'); var o = { a: 1, [s]: 2, ['c' + 1]: 3, __proto__: { inh: 1 }, '__proto__x': 4 }; \

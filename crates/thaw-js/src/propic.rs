@@ -35,6 +35,31 @@ fn key_eq(have: &str, want: &str) -> bool {
         && (have.as_ptr() == want.as_ptr() || have.as_bytes() == want.as_bytes())
 }
 
+/// The site's hinted slot holds this very name (the same allocation: see `Interp::intern`).
+#[inline(always)]
+fn same_name(have: &str, want: &str) -> bool {
+    have.as_ptr() == want.as_ptr() && have.len() == want.len()
+}
+
+/// The common read, flat: an ordinary object's own data property at the hinted index. `None` takes `probe`.
+#[inline(always)]
+fn hit(o: &ObjData, key: &str, cell: &Cell<u32>) -> Option<Value> {
+    if o.args_mapped.get() || o.lazy_proto.get() {
+        return None;
+    }
+    if !matches!(o.kind.try_borrow().as_deref(), Ok(Kind::Plain)) {
+        return None;
+    }
+    let props = o.raw_props.v.try_borrow().ok()?;
+    match props.get(cell.get() as usize) {
+        Some(p) if same_name(&p.key, key) => match &p.slot {
+            Slot::Data(v) => Some(v.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Kinds whose own data properties are exactly `raw_props` for an identifier-like key (no exotic `[[Get]]`).
 #[inline]
 fn plain_like(k: &Kind, key: &str) -> bool {
@@ -127,6 +152,14 @@ fn set_fast(o: &Obj, key: &Rc<str>, value: Value, hint: &Hint) -> Result<Option<
         || !matches!(o.kind.try_borrow().as_deref(), Ok(Kind::Plain))
     {
         return Err(value);
+    }
+    // the common write, flat: an own writable data property at the hinted index, under one borrow
+    if let Ok(mut props) = o.raw_props.v.try_borrow_mut() {
+        if let Some(p) = props.get_mut(hint.own.get() as usize) {
+            if p.writable && same_name(&p.key, key) && matches!(p.slot, Slot::Data(_)) {
+                return Ok(Some(std::mem::replace(&mut p.slot, Slot::Data(value))));
+            }
+        }
     }
     let (mut at, len) = {
         let Ok(props) = o.raw_props.v.try_borrow() else {
@@ -228,6 +261,9 @@ impl Interp {
     pub(crate) fn get_named(&mut self, target: &Value, key: &str, hint: &Hint) -> R<Value> {
         match target {
             Value::Object(o) => {
+                if let Some(v) = hit(o, key, &hint.own) {
+                    return Ok(v);
+                }
                 if key == "length" {
                     if let Ok(Kind::Array(items)) = o.kind.try_borrow().as_deref() {
                         return Ok(Value::Number(crate::array_length(o, items.len())));
