@@ -7,7 +7,7 @@ pub mod parser;
 
 pub use ast::{Expr, Function, Prototype, TopLevel};
 pub use codegen::Compiler;
-pub use hir_codegen::HirCompiler;
+pub use hir_codegen::{target_cpu, HirCompiler};
 
 #[cfg(test)]
 mod tests {

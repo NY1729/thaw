@@ -79,8 +79,8 @@ fn write_object_cached(
             env!("THAW_COMPILER_ID"),
             env!("THAW_RUNTIME_FINGERPRINT"),
         ));
-        hasher.update(inkwell::targets::TargetMachine::get_host_cpu_name().to_bytes());
-        hasher.update(inkwell::targets::TargetMachine::get_host_cpu_features().to_bytes());
+        // baseline and `THAW_TARGET_CPU=native` objects must never mix
+        hasher.update(format!("{:?}", thaw_llvm::target_cpu()));
         format!("{:x}.o", hasher.finalize())
     });
     if let (Some(dir), Some(key)) = (&dir, &key) {

@@ -250,7 +250,9 @@ fn lib_build(
     }
 
     let triple = inkwell::targets::TargetMachine::get_default_triple().to_string();
-    let key = lib_store_key(&info.bundle_sha, &sha256_hex(info.dts.as_bytes()), &info.version, runtime_fingerprint(), &rt_hash, variant, &triple);
+    // the CPU is part of the key: a `THAW_TARGET_CPU=native` library is never reused by a baseline build
+    let target = format!("{triple}\n{:?}", thaw_llvm::target_cpu()?);
+    let key = lib_store_key(&info.bundle_sha, &sha256_hex(info.dts.as_bytes()), &info.version, runtime_fingerprint(), &rt_hash, variant, &target);
     let final_dir = store.join("store").join(&key);
     let soname = if cfg!(windows) {
         format!("thaw_pkg_{ident}.dll")
