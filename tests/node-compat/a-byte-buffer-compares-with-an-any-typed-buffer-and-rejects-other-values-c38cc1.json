@@ -1,0 +1,5 @@
+{
+  "name": "a byte buffer compares with an any-typed buffer and rejects other values",
+  "expect": "matched",
+  "source": "function same(value: any): void { try { console.log(Buffer.from('ab').equals(value), Buffer.compare(value, Buffer.from('ab')), Buffer.from('ab').compare(value)); } catch (e: any) { console.log(e.code); } }\nsame(Buffer.from('ab'));\nsame(Buffer.from('b'));\nsame('ab');"
+}
