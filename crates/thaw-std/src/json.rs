@@ -6209,12 +6209,82 @@ pub extern "C" fn thaw_json_discard_graph_wire(source: *const c_char) {
     HOST_ERROR.with(|slot| *slot.borrow_mut() = original_host_error);
 }
 
+/// The graph wire of a flat array of numbers, booleans, `null` and `undefined` (a callback's arguments),
+/// decoded in one scan. `None` for any other wire, which takes the general decoder.
+fn decode_flat_graph_wire(wire: &[u8]) -> Option<Value> {
+    let mut rest = std::str::from_utf8(wire)
+        .ok()?
+        .strip_prefix("{\"root\":{\"r\":0},\"nodes\":[{\"a\":[")?
+        .strip_suffix("]}],\"leases\":[],\"napiLeases\":[]}")?;
+    let mut items = Vec::new();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{\"u\":1}") {
+            items.push(napi_undefined_value());
+            rest = after;
+        } else {
+            let (token, after) = rest.strip_prefix("{\"v\":")?.split_once('}')?;
+            items.push(match token {
+                "null" => Value::Null,
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                number => Value::Number(serde_json::from_str(number).ok()?),
+            });
+            rest = after;
+        }
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?;
+        }
+    }
+    Some(Value::shared_array(items))
+}
+
+#[cfg(test)]
+#[test]
+fn flat_graph_wire_decodes_as_the_general_decoder_does() {
+    let wire = |items: &str| {
+        format!("{{\"root\":{{\"r\":0}},\"nodes\":[{{\"a\":[{items}]}}],\"leases\":[],\"napiLeases\":[]}}")
+    };
+    for items in [
+        "",
+        "{\"u\":1},{\"v\":0},{\"v\":-2.5},{\"v\":1e+300},{\"v\":true},{\"v\":false},{\"v\":null}",
+    ] {
+        let wire = wire(items);
+        let flat = decode_flat_graph_wire(wire.as_bytes()).expect("a flat wire");
+        let text = CString::new(wire).unwrap();
+        let graph = thaw_json_parse(text.as_ptr());
+        let general = decode_graph_value(unsafe { &*graph }).unwrap();
+        let text_of = |value: &Value| {
+            let text = thaw_json_stringify(value as *const Value as *mut Value);
+            unsafe { CStr::from_ptr(text) }.to_bytes().to_vec()
+        };
+        assert_eq!(text_of(&flat), text_of(&general));
+        unsafe { thaw_json_destroy(graph) };
+    }
+    // anything else takes the general decoder
+    for items in [
+        "{\"v\":\"}\"}",
+        "{\"nf\":\"NaN\"}",
+        "{\"u\":1,\"fn\":\"f\"}",
+        "{\"r\":0}",
+        "{\"hdl\":1}",
+    ] {
+        assert!(
+            decode_flat_graph_wire(wire(items).as_bytes()).is_none(),
+            "{items}"
+        );
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
     GRAPH_ERROR.with(|error| error.set(false));
     if source.is_null() {
         GRAPH_ERROR.with(|error| error.set(true));
         return leak(Value::Null);
+    }
+    // SAFETY: `source` is a NUL-terminated wire. A flat wire has no lease, so there is no grant to take.
+    if let Some(value) = decode_flat_graph_wire(unsafe { CStr::from_ptr(source) }.to_bytes()) {
+        return leak(value);
     }
     let grant = unsafe { thaw_arena::take_owned_graph_wire_snapshot(source) };
     let bytes_match = grant.as_ref().is_some_and(|(_, bytes_match)| *bytes_match);
