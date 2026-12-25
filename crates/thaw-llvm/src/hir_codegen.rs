@@ -3085,14 +3085,13 @@ impl<'ctx> HirCompiler<'ctx> {
         let triple = TargetMachine::get_default_triple();
         let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
 
-        let cpu = TargetMachine::get_host_cpu_name();
-        let features = TargetMachine::get_host_cpu_features();
+        let (cpu, features) = target_cpu()?;
 
         let target_machine = target
             .create_target_machine(
                 &triple,
-                cpu.to_str().unwrap(),
-                features.to_str().unwrap(),
+                &cpu,
+                &features,
                 self.codegen_opt,
                 if self.pic {
                     RelocMode::PIC
@@ -3153,6 +3152,114 @@ impl<'ctx> HirCompiler<'ctx> {
         target_machine
             .write_to_file(&self.module, FileType::Object, path)
             .map_err(|e| e.to_string())
+    }
+}
+
+/// CPU name and feature string that generated code targets. The default is a portable baseline, so a
+/// binary built on a new machine also runs on an older host (e.g. Lambda); `THAW_TARGET_CPU=native`
+/// opts into the build machine's CPU. Anything keying a cache of generated code must include both.
+pub fn target_cpu() -> Result<(String, String), String> {
+    target_cpu_for(std::env::var("THAW_TARGET_CPU").ok().as_deref())
+}
+
+fn target_cpu_for(choice: Option<&str>) -> Result<(String, String), String> {
+    match choice {
+        None | Some("" | "baseline") => {
+            let cpu = if cfg!(target_arch = "x86_64") {
+                // Not v2: enabling SSE4.1 made recursive calls (fib) ~30% slower.
+                "x86-64"
+            } else if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
+                "apple-m1"
+            } else {
+                "generic"
+            };
+            Ok((cpu.to_string(), String::new()))
+        }
+        Some("native") => Ok((
+            TargetMachine::get_host_cpu_name()
+                .to_string_lossy()
+                .into_owned(),
+            TargetMachine::get_host_cpu_features()
+                .to_string_lossy()
+                .into_owned(),
+        )),
+        Some(other) => Err(format!(
+            "THAW_TARGET_CPU must be baseline or native, not `{other}`"
+        )),
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod target_cpu_tests {
+    use super::*;
+
+    fn assembly(cpu: &str, features: &str) -> String {
+        const IR: &str = "
+declare double @llvm.fma.f64(double, double, double)
+declare i64 @llvm.ctpop.i64(i64)
+declare double @llvm.floor.f64(double)
+define double @down(double %a) {
+  %r = call double @llvm.floor.f64(double %a)
+  ret double %r
+}
+define double @fused(double %a, double %b, double %c) {
+  %r = call double @llvm.fma.f64(double %a, double %b, double %c)
+  ret double %r
+}
+define void @wide(ptr %p) {
+  %a = load <4 x double>, ptr %p
+  %r = fadd <4 x double> %a, %a
+  store <4 x double> %r, ptr %p
+  ret void
+}
+define i64 @bits(i64 %x) {
+  %r = call i64 @llvm.ctpop.i64(i64 %x)
+  ret i64 %r
+}
+";
+        Target::initialize_native(&InitializationConfig::default()).unwrap();
+        let context = Context::create();
+        let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+            IR.as_bytes(),
+            "ir",
+        );
+        let module = context.create_module_from_ir(buffer).unwrap();
+        let triple = TargetMachine::get_default_triple();
+        let machine = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                cpu,
+                features,
+                OptimizationLevel::Default,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        let asm = machine
+            .write_to_memory_buffer(&module, FileType::Assembly)
+            .unwrap();
+        String::from_utf8_lossy(asm.as_slice()).into_owned()
+    }
+
+    #[test]
+    fn default_target_emits_nothing_newer_than_x86_64() {
+        let (cpu, features) = target_cpu_for(None).unwrap();
+        let baseline = assembly(&cpu, &features);
+        // v2 (popcnt, SSE4.1 rounding) and v3 (FMA, AVX)
+        let newer = ["popcnt", "roundsd", "vfmadd", "%ymm"];
+        for instruction in newer {
+            assert!(
+                !baseline.contains(instruction),
+                "{instruction}:\n{baseline}"
+            );
+        }
+        // The same IR does use them one level up, so the check above is not vacuous.
+        let v3 = assembly("x86-64-v3", "");
+        for instruction in newer {
+            assert!(v3.contains(instruction), "{instruction}:\n{v3}");
+        }
+        assert!(target_cpu_for(Some("x86-64-v9")).is_err());
     }
 }
 

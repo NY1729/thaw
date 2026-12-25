@@ -985,10 +985,12 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(result.as_basic_value())
     }
 
-    /// JS `%`. Integral operands below 2^53 in magnitude with a non-zero
-    /// divisor take an integer `srem` (the result keeps the dividend's sign,
-    /// including -0 via copysign); everything else (NaN, Infinity, fractions,
-    /// zero divisor, large values) falls back to `frem` (libm fmod).
+    /// JS `%`. Integral operands below 2^63 in magnitude with a non-zero
+    /// divisor take an integer `srem` (exact, as the remainder of two doubles is
+    /// a double; the result keeps the dividend's sign, including -0 via
+    /// copysign); everything else (NaN, Infinity, fractions, zero divisor,
+    /// larger values) falls back to `frem` (libm fmod, which is a slow software
+    /// routine in a baseline x86-64 program).
     fn compile_js_rem(
         &mut self,
         lhs: FloatValue<'ctx>,
@@ -997,7 +999,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let err = |e: inkwell::builder::BuilderError| e.to_string();
         let float = self.context.f64_type();
         let i64_type = self.context.i64_type();
-        let limit = float.const_float(9_007_199_254_740_992.0);
+        let limit = float.const_float(9_223_372_036_854_775_808.0);
         let fabs = self.module.get_function("llvm.fabs.f64").unwrap();
         let abs_of = |this: &mut Self, v: FloatValue<'ctx>| -> Result<FloatValue<'ctx>, String> {
             Ok(this
@@ -1069,33 +1071,40 @@ impl<'ctx> HirCompiler<'ctx> {
 
     // ECMAScript ToUint32's bit pattern is also ToInt32's bit pattern.
     fn compile_to_uint32(&mut self, value: FloatValue<'ctx>) -> Result<IntValue<'ctx>, String> {
+        // |value| < 2^63 (the common case): `fptosi` truncates toward zero and keeping the low 32 bits
+        // is the modulo 2^32, so no libm `trunc`/`fmod` call. NaN, Infinity and larger magnitudes
+        // (all integers) are reduced first.
+        let err = |error: inkwell::builder::BuilderError| error.to_string();
         let float = self.context.f64_type();
-        let zero = float.const_zero();
-        let finite_low = self.builder.build_float_compare(
-            FloatPredicate::OGT, value, float.const_float(f64::NEG_INFINITY), "bit_finite_low",
-        ).map_err(|error| error.to_string())?;
-        let finite_high = self.builder.build_float_compare(
-            FloatPredicate::OLT, value, float.const_float(f64::INFINITY), "bit_finite_high",
-        ).map_err(|error| error.to_string())?;
-        let finite = self.builder.build_and(finite_low, finite_high, "bit_finite")
-            .map_err(|error| error.to_string())?;
-        let safe = self.builder.build_select(finite, value, zero, "bit_finite_value")
-            .map_err(|error| error.to_string())?.into_float_value();
-        let truncated = self.builder.build_call(
-            self.module.get_function("llvm.trunc.f64").unwrap(), &[safe.into()], "bit_truncated",
-        ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
-            .ok_or("llvm.trunc returned no value")?.into_float_value();
-        let modulus = float.const_float(4_294_967_296.0);
-        let remainder = self.builder.build_float_rem(truncated, modulus, "bit_remainder")
-            .map_err(|error| error.to_string())?;
-        let negative = self.builder.build_float_compare(
-            FloatPredicate::OLT, remainder, zero, "bit_negative",
-        ).map_err(|error| error.to_string())?;
-        let wrapped = self.builder.build_float_add(remainder, modulus, "bit_wrapped")
-            .map_err(|error| error.to_string())?;
-        let normalized = self.builder.build_select(negative, wrapped, remainder, "bit_normalized")
-            .map_err(|error| error.to_string())?.into_float_value();
-        self.builder.build_float_to_unsigned_int(normalized, self.context.i32_type(), "bit_uint32")
-            .map_err(|error| error.to_string())
+        let fabs = self.module.get_function("llvm.fabs.f64").unwrap();
+        let magnitude = self.builder.build_call(fabs, &[value.into()], "bit_abs")
+            .map_err(err)?.try_as_basic_value().basic()
+            .ok_or("llvm.fabs returned no value")?.into_float_value();
+        let small = self.builder.build_float_compare(
+            FloatPredicate::OLT, magnitude, float.const_float(9_223_372_036_854_775_808.0), "bit_small",
+        ).map_err(err)?;
+        let entry = self.builder.get_insert_block().unwrap();
+        let function = self.current_function();
+        let slow_block = self.context.append_basic_block(function, "bit_slow");
+        let done_block = self.context.append_basic_block(function, "bit_done");
+        self.builder.build_conditional_branch(small, done_block, slow_block).map_err(err)?;
+
+        self.builder.position_at_end(slow_block);
+        let finite = self.builder.build_float_compare(
+            FloatPredicate::OLT, magnitude, float.const_float(f64::INFINITY), "bit_finite",
+        ).map_err(err)?;
+        let safe = self.builder.build_select(finite, value, float.const_zero(), "bit_finite_value")
+            .map_err(err)?.into_float_value();
+        let reduced = self.builder.build_float_rem(safe, float.const_float(4_294_967_296.0), "bit_remainder")
+            .map_err(err)?;
+        self.builder.build_unconditional_branch(done_block).map_err(err)?;
+
+        self.builder.position_at_end(done_block);
+        let operand = self.builder.build_phi(float, "bit_operand").map_err(err)?;
+        operand.add_incoming(&[(&value, entry), (&reduced, slow_block)]);
+        let wide = self.builder.build_float_to_signed_int(
+            operand.as_basic_value().into_float_value(), self.context.i64_type(), "bit_int64",
+        ).map_err(err)?;
+        self.builder.build_int_truncate(wide, self.context.i32_type(), "bit_uint32").map_err(err)
     }
 }

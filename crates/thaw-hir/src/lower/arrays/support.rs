@@ -880,13 +880,16 @@ impl<'a> FnLowerer<'a> {
                         assign(mid_i, HirExpr::BinOp(
                             BinOp::Add,
                             Box::new(variable(left)),
-                            Box::new(HirExpr::Call(
-                                Box::new(HirExpr::Var("__thaw_math_floor".into())),
-                                vec![HirExpr::BinOp(
+                            // `| 0` floors this small non-negative half without a libm `floor`
+                            // call, which baseline x86-64 (no SSE4.1) would otherwise emit.
+                            Box::new(HirExpr::BinOp(
+                                BinOp::BitOr,
+                                Box::new(HirExpr::BinOp(
                                     BinOp::Div,
                                     Box::new(HirExpr::BinOp(BinOp::Sub, Box::new(variable(right)), Box::new(variable(left)))),
                                     Box::new(number(2.0)),
-                                )],
+                                )),
+                                Box::new(number(0.0)),
                             )),
                         )),
                         assign(order, probe),

@@ -2,6 +2,60 @@ use super::*;
 use thaw_hir::HirOptionalMask;
 
 #[test]
+fn to_int32_matches_node_at_the_edges() {
+    let output = compile_and_run(
+        r#"
+        function main(): void {
+            const values: number[] = [NaN, Infinity, -Infinity, 0, -0, 0.5, -0.5, 1.9, -1.9,
+                2147483647, 2147483648, -2147483649, 4294967295, 4294967296, 4294967297.5,
+                -4294967297.5, 9007199254740992, 9223372036854774784, 9223372036854775808,
+                9223372036854777856, -9223372036854774784, -9223372036854775808,
+                -9223372036854777856, 1e20, -1e20, 1e300];
+            for (const v of values) console.log(v | 0, v >>> 0, 1 / (v | 0));
+        }
+        "#,
+        "to_int32_matches_node_at_the_edges",
+    );
+    // Node 22 output for the same program
+    let expected = "0 0 Infinity\n".repeat(7)
+        + "1 1 1\n-1 4294967295 -1\n\
+           2147483647 2147483647 4.656612875245797e-10\n\
+           -2147483648 2147483648 -4.656612873077393e-10\n\
+           2147483647 2147483647 4.656612875245797e-10\n\
+           -1 4294967295 -1\n0 0 Infinity\n1 1 1\n-1 4294967295 -1\n0 0 Infinity\n\
+           -1024 4294966272 -0.0009765625\n0 0 Infinity\n2048 2048 0.00048828125\n\
+           1024 1024 0.0009765625\n0 0 Infinity\n-2048 4294965248 -0.00048828125\n\
+           1661992960 1661992960 6.016872658714511e-10\n\
+           -1661992960 2632974336 -6.016872658714511e-10\n0 0 Infinity\n";
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn remainder_of_large_and_special_values_matches_node() {
+    let output = compile_and_run(
+        r#"
+        function main(): void {
+            const lhs: number[] = [1702500000000000000, 9007199254740994, 9223372036854774784,
+                -9223372036854774784, 9223372036854774784, 9223372036854775808,
+                -9223372036854775808, 1e19, 7, -10, -0, 5.5, 5, 5, 5, Infinity];
+            const rhs: number[] = [2147483648, 3, 7, 7, -1, 3, -1, 3, 9223372036854774784, 5, 5, 2,
+                Infinity, 0, NaN, 2];
+            for (let i = 0; i < lhs.length; i++) console.log(lhs[i] % rhs[i], 1 / (lhs[i] % rhs[i]));
+        }
+        "#,
+        "remainder_of_large_and_special_values_matches_node",
+    );
+    // Node 22 output for the same program
+    assert_eq!(
+        output,
+        "1377452032 7.259780934426035e-10\n1 1\n6 0.16666666666666666\n\
+         -6 -0.16666666666666666\n0 Infinity\n2 0.5\n-0 -Infinity\n1 1\n\
+         7 0.14285714285714285\n-0 -Infinity\n-0 -Infinity\n1.5 0.6666666666666666\n\
+         5 0.2\nNaN NaN\nNaN NaN\nNaN NaN\n"
+    );
+}
+
+#[test]
 fn overloaded_callable_uses_its_physical_layout() {
     let physical = HirType::CallableFunction(
         vec![HirType::F64],
