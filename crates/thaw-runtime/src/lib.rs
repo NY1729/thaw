@@ -26,6 +26,7 @@ use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
 use std::net::{SocketAddr, TcpStream};
 use std::os::raw::c_char;
+mod simd_case;
 mod sys;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;

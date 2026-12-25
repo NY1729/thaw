@@ -52,7 +52,14 @@ unsafe fn wtf8_bytes<'a>(value: *const c_char) -> &'a [u8] {
 /// # Safety
 /// `value` must be non-null and reference a NUL-terminated WTF-8 string.
 unsafe fn wtf8_case_map(value: *const c_char, upper: bool, language: &icu_locale_core::LanguageIdentifier) -> *const c_char {
-    let units = wtf8_decode_utf16(unsafe { wtf8_bytes(value) });
+    let bytes = unsafe { wtf8_bytes(value) };
+    // ASCII text under the root mapping (not a locale's, e.g. Turkish `i`) only flips its letters
+    if *language == icu_locale_core::LanguageIdentifier::UNKNOWN {
+        if let Some(mapped) = crate::simd_case::ascii_case(bytes, upper) {
+            return arena_wtf8(&mapped).map_or(std::ptr::null(), |value| value.cast());
+        }
+    }
+    let units = wtf8_decode_utf16(bytes);
     let mapper = icu_casemap::CaseMapperBorrowed::new();
     let out = thaw_arena::utf16_map_segments(&units, |segment, output| {
         let mapped = if upper {
