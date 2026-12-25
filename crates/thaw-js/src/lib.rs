@@ -5708,12 +5708,13 @@ impl Interp {
         Ok(())
     }
 
-    /// The shared `Rc<str>` for a declared name (see `Interp::names`).
+    /// The shared `Rc<str>` for a declared name (see `Interp::names`). The allocation is `intern_key`'s, so a
+    /// compiled site's property name and the key stored in an object are the same pointer (`propic::key_eq`).
     fn intern(&mut self, name: &str) -> Rc<str> {
         if let Some(n) = self.names.get(name) {
             return n.clone();
         }
-        let n: Rc<str> = name.into();
+        let n = intern_key(name);
         self.names.insert(n.clone());
         n
     }
