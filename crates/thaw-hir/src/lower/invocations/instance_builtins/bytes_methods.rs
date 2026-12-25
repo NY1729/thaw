@@ -2216,10 +2216,12 @@ impl<'a> FnLowerer<'a> {
                 return Ok(self.unwrap_required_optional_member(value, ty, "compare", false)?.0);
             }
         }
-        if ty != HirType::JsValue {
-            return Ok(value);
-        }
-        let read = HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![value]);
+        // An `any` value (`await fs.readFile(..)`) is checked the same way at run time.
+        let read = match ty {
+            HirType::JsValue => HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![value]),
+            HirType::Json => value,
+            _ => return Ok(value),
+        };
         let json_name = format!("__thaw_live_bytes_{}", self.next_binding);
         self.next_binding += 1;
         self.scope.insert(json_name.clone(), HirType::Json);
