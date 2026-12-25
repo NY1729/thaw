@@ -2021,20 +2021,24 @@ impl<'ctx> HirCompiler<'ctx> {
         let out = allocas
             .build_alloca(self.context.f64_type(), "tjs_primitive_result")
             .map_err(|e| e.to_string())?;
+        // Json built for string arguments that do not cross as they are; destroyed after the call.
+        let mut framed = Vec::new();
         for (index, (value, ty)) in values.into_iter().enumerate() {
             let (tag, bits) = match ty {
-                HirType::F64 => (0, self.builder
+                HirType::F64 => (i64_type.const_zero(), self.builder
                     .build_bit_cast(value, i64_type, "tjs_number_bits")
                     .map_err(|e| e.to_string())?
                     .into_int_value()),
-                HirType::Bool => (1, self.builder
+                HirType::Bool => (i64_type.const_int(1, false), self.builder
                     .build_int_z_extend(value.into_int_value(), i64_type, "tjs_bool_bits")
                     .map_err(|e| e.to_string())?),
-                _ => (2, self.builder
-                    .build_ptr_to_int(value.into_pointer_value(), i64_type, "tjs_string_bits")
-                    .map_err(|e| e.to_string())?),
+                _ => {
+                    let (tag, bits, json) = self.compile_primitive_thaw_js_string(value.into_pointer_value())?;
+                    framed.push(json);
+                    (tag, bits)
+                }
             };
-            for (offset, word) in [(0, i64_type.const_int(tag, false)), (1, bits)] {
+            for (offset, word) in [(0, tag), (1, bits)] {
                 let slot = unsafe {
                     self.builder.build_in_bounds_gep(
                         i64_type,
@@ -2076,6 +2080,12 @@ impl<'ctx> HirCompiler<'ctx> {
             .basic()
             .ok_or("thaw_tjs_call_primitive_result returned no value")?
             .into_struct_value();
+        for json in framed {
+            self.builder
+                .build_call(self.module.get_function("thaw_json_destroy").unwrap(),
+                    &[json.into()], "destroy_tjs_framed_argument")
+                .map_err(|e| e.to_string())?;
+        }
         let text = self.builder
             .build_extract_value(result, 0, "tjs_primitive_text")
             .map_err(|e| e.to_string())?
@@ -2137,6 +2147,42 @@ impl<'ctx> HirCompiler<'ctx> {
             .map_err(|e| e.to_string())?;
         phi.add_incoming(&[(&fast, direct), (&decoded, decoded_end)]);
         Ok(phi.as_basic_value())
+    }
+
+    /// The `{tag, bits}` of a string argument: its pointer (tag 2), or, for a framed Error's text, the
+    /// wire text of the Json the typed call would have pushed (tag 3). Also returns that Json (else null).
+    fn compile_primitive_thaw_js_string(
+        &mut self,
+        value: PointerValue<'ctx>,
+    ) -> Result<(IntValue<'ctx>, IntValue<'ctx>, PointerValue<'ctx>), String> {
+        let call = |compiler: &Self, symbol: &str, argument: PointerValue<'ctx>| {
+            compiler.builder
+                .build_call(compiler.module.get_function(symbol).unwrap(), &[argument.into()], symbol)
+                .map_err(|e| e.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .map(BasicValueEnum::into_pointer_value)
+                .ok_or_else(|| format!("{symbol} returned no value"))
+        };
+        let json = call(self, "thaw_json_tjs_framed_argument", value)?;
+        self.compile_check_json_host_error(json.into(), Some("thaw_json_destroy"))?;
+        let text = call(self, "thaw_json_tjs_argument_text", json)?;
+        let plain = self.builder
+            .build_is_null(text, "tjs_string_is_plain")
+            .map_err(|e| e.to_string())?;
+        let i64_type = self.context.i64_type();
+        let tag = self.builder
+            .build_select(plain, i64_type.const_int(2, false), i64_type.const_int(3, false), "tjs_string_tag")
+            .map_err(|e| e.to_string())?
+            .into_int_value();
+        let chosen = self.builder
+            .build_select(plain, value, text, "tjs_string_pointer")
+            .map_err(|e| e.to_string())?
+            .into_pointer_value();
+        let bits = self.builder
+            .build_ptr_to_int(chosen, i64_type, "tjs_string_bits")
+            .map_err(|e| e.to_string())?;
+        Ok((tag, bits, json))
     }
 
     /// Decodes (and frees) the JSON text of a primitive call's result, as the typed call does.

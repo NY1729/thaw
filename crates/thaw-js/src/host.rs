@@ -10787,18 +10787,25 @@ fn typed_call<T>(
 }
 
 /// One argument of [`thaw_tjs_call_primitive_result`]: `tag` 0 is a number (`bits` holds the f64), 1 a
-/// boolean, 2 a compiled string (`bits` is its pointer).
+/// boolean, 2 a compiled string (`bits` is its pointer), 3 the JSON wire text of one argument (owned by
+/// the call, see `thaw_json_tjs_framed_argument`).
 #[repr(C)]
 pub struct PrimitiveArg {
     tag: u64,
     bits: u64,
 }
 
-/// SAFETY: a tag 2 `bits` is a live compiled string.
+/// SAFETY: a tag 2 or 3 `bits` is a live compiled string; a tag 3 string is destroyed here.
 unsafe fn primitive_argument(arg: &PrimitiveArg) -> Result<Native, String> {
     Ok(match arg.tag {
         0 => Native::Number(f64::from_bits(arg.bits)),
         1 => Native::Bool(arg.bits != 0),
+        3 => {
+            let text = arg.bits as usize as *mut c_char;
+            let value = Native::from_json(&owned_text_lossy(text)).map_err(|e| e.to_string());
+            thaw_arena::destroy_string(text);
+            value?
+        }
         _ => {
             let bytes =
                 thaw_arena::NativeStr::from_ptr(arg.bits as usize as *const c_char).to_bytes();
