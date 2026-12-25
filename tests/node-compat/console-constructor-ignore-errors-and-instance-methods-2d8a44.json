@@ -1,0 +1,5 @@
+{
+  "name": "new Console with ignoreErrors and its instance methods",
+  "expect": "matched",
+  "source": "import { Console } from \"node:console\";\nconst sink = { write: (text: string) => { console.log(\"sink\", JSON.stringify(text)); }, once: () => {}, removeListener: () => {} };\nconst c = new Console(sink, sink, false);\nc.log(\"log\", 1);\nc.group(\"group\");\nc.debug(\"nested\");\nc.groupEnd();\nc.count();\nc.count(\"a\");\nc.countReset();\nc.count();\nc.assert(false, \"assertion\");\nc.table([1, 2]);\nc.dir({ a: 1 });\nconst broken = { write: (_: string) => { throw new Error(\"broken sink\"); }, once: () => {}, removeListener: () => {} };\nnew Console(broken, broken, true).log(\"ignored\");\ntry { new Console(broken, broken, false).log(\"x\"); } catch (error: any) { console.log(error.message); }\nfunction main(): void {}\n"
+}
