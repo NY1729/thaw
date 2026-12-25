@@ -7092,6 +7092,27 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        // JavaScript: calling a name that nothing declares throws when it runs, as in Node. TypeScript and
+        // real globals thaw lacks stay build errors. The arguments are not evaluated (the callee is read first).
+        if implicit_any()
+            && signature.is_none()
+            && local_function.is_none()
+            && matches!(callee_expr.as_ref(), Expr::Ident(name) if platform_globals::is_undeclared(&name.sym))
+            && self
+                .infer_expr_type(&HirExpr::Call(Box::new(HirExpr::Var(callee_name.clone())), Vec::new()))
+                .is_err_and(|error| error.starts_with("call to unknown function"))
+        {
+            return Ok(HirExpr::ThrowValue(
+                Box::new(HirExpr::Lit(HirLit::Str(format!(
+                    "\u{1}ReferenceError\u{1}{callee_name} is not defined"
+                )))),
+                Box::new(HirExpr::Call(
+                    Box::new(HirExpr::Var(crate::compiler_helpers::JSON_UNDEFINED.into())),
+                    Vec::new(),
+                )),
+            ));
+        }
+
         let lowered_name = self.specialize_generic_native_call(
             &callee_name,
             call,
