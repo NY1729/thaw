@@ -413,7 +413,15 @@ impl<'ctx> HirCompiler<'ctx> {
             _ => self.compile_expr(value),
         };
         self.compiling_js_dynamic_arguments = compiling_dynamic_arguments;
-        let value = value?.into_pointer_value();
+        self.retain_json_as_handle(value?.into_pointer_value())
+    }
+
+    /// A new live handle for the value a `Json` holds (the value is borrowed).
+    pub(in crate::hir_codegen) fn retain_json_as_handle(
+        &mut self,
+        value: PointerValue<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        self.js_mark_handles_used();
         let json = self
             .builder
             .build_call(

@@ -1,0 +1,5 @@
+{
+  "name": "a plain value in an any slot passed as a live value is not undefined",
+  "expect": "matched",
+  "source": "function g(buf) { console.log('in', buf); const same = new Function('b', 'return b'); console.log(same(buf)); }\nfunction main(): void {\n  const bufs = ['asdf', 'q'].map((b) => Buffer.from(b));\n  bufs.forEach((b) => { g(b); });\n}\n"
+}
