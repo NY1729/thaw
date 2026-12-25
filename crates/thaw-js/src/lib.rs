@@ -554,7 +554,7 @@ pub(crate) fn account(o: &ObjData) {
 }
 
 /// Objects with fewer properties than this are searched linearly.
-const INDEX_MIN: usize = 10;
+const INDEX_MIN: usize = 24;
 
 impl ObjData {
     /// True for an exotic array: its sparse cell was ever set (`set_exotic_len` / `set_sparse_elem`).
@@ -730,18 +730,19 @@ impl ObjData {
             return props.iter().position(|p| &*p.key == key);
         }
         let mut idx = self.raw_props.index.borrow_mut();
-        let tomb = tomb();
-        let map = idx.get_or_insert_with(|| {
-            Box::new(
-                props
+        let index = idx.get_or_insert_with(|| {
+            let tomb = tomb();
+            Box::new(KeyIndex {
+                map: props
                     .iter()
                     .enumerate()
                     .filter(|(_, p)| !Rc::ptr_eq(&p.key, &tomb))
                     .map(|(i, p)| (p.key.clone(), i))
                     .collect(),
-            )
+                tombstones: false,
+            })
         });
-        map.get(key).copied()
+        index.map.get(key).copied()
     }
 
     /// Remove own property `key`, if present.
@@ -778,8 +779,9 @@ impl ObjData {
         );
         drop(props);
         drop(dead);
-        if let Some(map) = self.raw_props.index.borrow_mut().as_mut() {
-            map.remove(key);
+        if let Some(index) = self.raw_props.index.borrow_mut().as_mut() {
+            index.map.remove(key);
+            index.tombstones = true;
         }
         true
     }
@@ -796,7 +798,11 @@ fn tomb() -> Rc<str> {
 }
 
 /// Property key -> position in the property vector.
-type KeyIndex = FxMap<Rc<str>, usize>;
+struct KeyIndex {
+    map: FxMap<Rc<str>, usize>,
+    /// A delete left a tombstone in the vector (here, not in `PropVec`, so `ObjData` keeps its size).
+    tombstones: bool,
+}
 
 /// An object's own properties plus their key index. `delete` on a large object leaves a tombstone (see `compact`);
 /// every `borrow*` compacts first, so readers never see one.
@@ -815,21 +821,22 @@ impl PropVec {
         }
     }
 
-    /// Tombstones exist exactly when a live index holds fewer keys than the vector has slots (a delete only
-    /// tombstones while the index is built, and dropping the index always follows a compaction).
+    /// Only a delete on an indexed object leaves tombstones, so the test inlined into every access is one flag.
+    #[inline(always)]
     fn compact(&self) {
-        // no index (every object under `INDEX_MIN` properties): nothing is tombstoned, skip the second borrow
-        let stale = match self.index.try_borrow() {
-            Ok(i) if i.is_none() => return,
-            Ok(i) => match self.v.try_borrow() {
-                Ok(v) => i.as_ref().is_some_and(|m| m.len() != v.len()),
-                Err(_) => false,
-            },
-            Err(_) => false,
+        if matches!(self.index.try_borrow().as_deref(), Ok(Some(i)) if i.tombstones) {
+            self.compact_slow();
+        }
+    }
+
+    /// Stays pending while the vector is borrowed; the next access retries.
+    fn compact_slow(&self) {
+        let Ok(mut v) = self.v.try_borrow_mut() else {
+            return;
         };
-        if stale && TOMB.try_with(|_| ()).is_ok() {
+        if TOMB.try_with(|_| ()).is_ok() {
             let t = tomb();
-            self.v.borrow_mut().retain(|p| !Rc::ptr_eq(&p.key, &t));
+            v.retain(|p| !Rc::ptr_eq(&p.key, &t));
             *self.index.borrow_mut() = None;
         }
     }
@@ -9368,8 +9375,8 @@ pub(crate) fn push_prop(o: &ObjData, props: &mut Vec<Prop>, p: Prop) {
     let cap = props.capacity();
     props.push(p);
     grow_slots(o, std::mem::size_of::<Prop>(), cap, props.capacity());
-    if let Some(map) = o.raw_props.index.borrow_mut().as_mut() {
-        map.insert(key, props.len() - 1);
+    if let Some(index) = o.raw_props.index.borrow_mut().as_mut() {
+        index.map.insert(key, props.len() - 1);
     }
 }
 

@@ -10409,8 +10409,8 @@ fn lazy_prototype_key_order_is_unchanged_by_materialisation() {
     );
     // more than INDEX_MIN properties: the hash index must still find the placeholder
     assert_eq!(
-        one("function m(){}; for (var i=0;i<12;i++) m['k'+i]=i; console.log(JSON.stringify(Object.getOwnPropertyNames(m)).length, JSON.stringify(Object.getOwnPropertyNames(m).slice(0,4)), Object.getOwnPropertyNames(m).indexOf('prototype')); m.prototype; console.log(JSON.stringify(Object.getOwnPropertyNames(m).slice(0,4)), Object.getOwnPropertyNames(m).indexOf('prototype'), Object.getOwnPropertyNames(m).length);"),
-        r#"112 ["length","name","arguments","caller"] 4|["length","name","arguments","caller"] 4 17"#
+        one("function m(){}; for (var i=0;i<30;i++) m['k'+i]=i; console.log(JSON.stringify(Object.getOwnPropertyNames(m)).length, JSON.stringify(Object.getOwnPropertyNames(m).slice(0,4)), Object.getOwnPropertyNames(m).indexOf('prototype')); m.prototype; console.log(JSON.stringify(Object.getOwnPropertyNames(m).slice(0,4)), Object.getOwnPropertyNames(m).indexOf('prototype'), Object.getOwnPropertyNames(m).length);"),
+        r#"220 ["length","name","arguments","caller"] 4|["length","name","arguments","caller"] 4 35"#
     );
     // a later non-enumerable key stays after the prototype, as before
     assert_eq!(
