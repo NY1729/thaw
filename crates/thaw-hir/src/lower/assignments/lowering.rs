@@ -794,6 +794,12 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_assign(&mut self, assign: &swc_ecma_ast::AssignExpr) -> Result<HirExpr, String> {
         if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {
+            if let Some(member) = self.inherited_member_cast(member) {
+                return self.lower_assign(&swc_ecma_ast::AssignExpr {
+                    left: AssignTarget::Simple(SimpleAssignTarget::Member(member)),
+                    ..assign.clone()
+                });
+            }
             // `server.maxRequestsPerSocket = null`: Node's `number | null` server limits, where `null` means no
             // limit, which the native server record's number field spells `0`.
             if assign.op == AssignOp::Assign

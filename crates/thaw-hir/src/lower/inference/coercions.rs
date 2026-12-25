@@ -213,6 +213,76 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// `(value as Sub).member` where `value`'s class already has `member`: the cast adds nothing, so
+    /// the access goes to `value` as it is and works on whatever instance it holds, as in Node. Only a
+    /// member the subclass adds (or retypes) needs the checked downcast.
+    fn inherited_member_cast(&mut self, member: &MemberExpr) -> Option<MemberExpr> {
+        let mut object = member.obj.as_ref();
+        while let Expr::Paren(paren) = object {
+            object = &paren.expr;
+        }
+        let Expr::TsAs(assertion) = object else { return None };
+        let TsType::TsTypeRef(reference) = assertion.type_ann.as_ref() else { return None };
+        let swc_ecma_ast::TsEntityName::Ident(class) = &reference.type_name else { return None };
+        let MemberProp::Ident(property) = &member.prop else { return None };
+        let chain = |ty: &HirType| match ty {
+            HirType::Object(fields) => fields.first().and_then(|(marker, _)| {
+                marker.strip_prefix("__thaw_class_identity_\u{1e}").map(|chain| {
+                    chain.split('\u{1f}').map(str::to_string).collect::<Vec<_>>()
+                })
+            }),
+            _ => None,
+        };
+        let target_chain = chain(self.interfaces.get(class.sym.as_ref())?)?;
+        let source = self.asserted_source_type(&assertion.expr)?;
+        let source_chain = chain(&source)?;
+        let added = target_chain.iter().position(|name| Some(name) == source_chain.first())?;
+        let property = property.sym.as_ref();
+        let method = |class: &String| self.signatures.get(&class_method_symbol(class, property));
+        let accessor = |class: &String| {
+            self.signatures.contains_key(&class_getter_symbol(class, property, false))
+                || self.signatures.contains_key(&class_setter_symbol(class, property, false))
+        };
+        let inherited = source_chain.iter().find_map(method);
+        let has_field = matches!(&source, HirType::Object(fields) if fields.iter().any(|(name, _)| name == property));
+        if added == 0 || !(has_field || inherited.is_some() || source_chain.iter().any(accessor)) {
+            return None;
+        }
+        // An override with its own signature (a narrower return type) still needs the subclass's view.
+        if let Some(inherited) = inherited {
+            let retyped = target_chain[..added].iter().filter_map(method).any(|own| {
+                own.ret != inherited.ret || own.params.get(1..) != inherited.params.get(1..)
+            });
+            if retyped {
+                return None;
+            }
+        }
+        // `list[0] as Sub` reads the element as possibly absent; `!` keeps the receiver unwrapped.
+        let index_read = matches!(assertion.expr.as_ref(), Expr::Member(read) if matches!(read.prop, MemberProp::Computed(_)));
+        let obj = if index_read {
+            Box::new(Expr::TsNonNull(swc_ecma_ast::TsNonNullExpr { span: assertion.span, expr: assertion.expr.clone() }))
+        } else {
+            assertion.expr.clone()
+        };
+        Some(MemberExpr { obj, ..member.clone() })
+    }
+
+    /// The static type of a class cast's operand. An index read (`list[0]`, or a local initialised
+    /// from one) may be typed as possibly absent; the class instance type is its payload.
+    fn asserted_source_type(&mut self, operand: &Expr) -> Option<HirType> {
+        let mut source = match self.peek_type_without_lowering(operand) {
+            Some(source) => source,
+            // (discarded: the ordinary path lowers the operand again)
+            None => self.lower_expr(operand).ok().and_then(|value| self.infer_expr_type(&value).ok())?,
+        };
+        if let HirType::Optional(payload) = &source {
+            if class_name_from_type(payload).is_some() {
+                source = payload.as_ref().clone();
+            }
+        }
+        Some(source)
+    }
+
     /// `value as C` where `value` is interface-typed, or typed as a base class of the native class
     /// `C`: the instance behind the value, checked against `C`'s identity.
     fn lower_interface_view_class_cast(
@@ -225,15 +295,9 @@ impl<'a> FnLowerer<'a> {
         if class_name_from_type(&target) != Some(class.sym.as_ref()) {
             return Ok(None);
         }
-        let Some(mut source) = self.peek_type_without_lowering(&assertion.expr) else {
+        let Some(source) = self.asserted_source_type(&assertion.expr) else {
             return Ok(None);
         };
-        // An index read (`list[0]`, or a local initialised from one) may be typed as possibly absent.
-        if let HirType::Optional(payload) = &source {
-            if class_name_from_type(payload).is_some() {
-                source = payload.as_ref().clone();
-            }
-        }
         let HirType::Object(fields) = &source else { return Ok(None) };
         let Some((marker, _)) = fields.first() else { return Ok(None) };
         if let Some(chain) = marker.strip_prefix("__thaw_class_identity_\u{1e}") {

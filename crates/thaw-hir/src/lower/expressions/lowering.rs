@@ -5354,6 +5354,9 @@ impl<'a> FnLowerer<'a> {
             Expr::Object(obj_lit) => self.lower_object_lit(obj_lit, None),
 
             Expr::Member(member) => {
+                if let Some(member) = self.inherited_member_cast(member) {
+                    return self.lower_expr(&Expr::Member(member));
+                }
                 // `console.log` as a value: forward one argument to the method.
                 if let Some(method) = self.console_method_value(member) {
                     return self.lower_expr(&Expr::Arrow(console_forwarder(&method, 1, true)));
