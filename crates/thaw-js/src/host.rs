@@ -8812,6 +8812,12 @@ pub fn to_value(it: &mut Interp, n: &Native) -> Value {
         Native::Null => Value::Null,
         Native::Bool(b) => Value::Bool(*b),
         Native::Number(x) => Value::Number(*x),
+        // A compiled Symbol in an `any` argument is its wire text; decoded as in `graph_token`, so a typed
+        // call and a graph call name the same Symbol.
+        Native::Str(s) if is_symbol_wire_text(s) => match dynamic_property_key(it, s) {
+            Ok(key) => it.key_value(&key),
+            Err(_) => Value::str(s),
+        },
         Native::Str(s) => framed_error(it, s).unwrap_or_else(|| Value::str(s)),
         Native::Array(items) => {
             let v = items

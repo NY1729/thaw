@@ -1,0 +1,5 @@
+{
+  "name": "a symbol event name matches across declared and undeclared emitter methods",
+  "expect": "matched",
+  "source": "import EventEmitter from 'events';\nfunction main(): void {\n  const ee = new EventEmitter();\n  const foo = Symbol('foo');\n  const listener = () => console.log('called');\n  ee.on(foo, listener);\n  console.log(ee.listeners(foo).length, ee.listenerCount(foo), ee.eventNames().map((n) => typeof n));\n  ee.emit(foo);\n  ee.removeListener(foo, listener);\n  console.log(ee.listeners(foo).length);\n}\n"
+}
