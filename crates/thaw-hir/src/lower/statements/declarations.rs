@@ -1513,12 +1513,10 @@ impl<'a> FnLowerer<'a> {
                 // would dispatch methods on a pointer that is not a class instance.
                 // A `Map`/`Set` subclass bound to its collection type was projected to the
                 // wrapped collection: the binding holds the native collection itself.
-                // A reassigned binding may later hold the base (or a sibling): it keeps the declared
-                // class, whose methods dispatch on the instance's own class anyway.
-                // ponytail: matched by name across the module; a shadowing twin only loses `(x as B).field`.
-                let reassigned = class_name_from_type(&storage_type).is_some()
-                    && ACTIVE_STORAGE_PLAN.with(|active| active.borrow().reassigned_names.contains(&name));
-                if !method_view_made && !reassigned && class_name_from_type(&actual_type).is_some() && actual_type != storage_type
+                // A class-typed `let` keeps its declared class: it may later hold the base or a sibling.
+                // Methods dispatch on the instance anyway, and `x as Sub` is a checked downcast.
+                if !method_view_made && class_name_from_type(&actual_type).is_some() && actual_type != storage_type
+                    && (var_decl.kind == VarDeclKind::Const || class_name_from_type(&storage_type).is_none())
                     && native_base_type(&actual_type) != Some(&storage_type)
                     && !matches!(storage_type, HirType::Dynamic | HirType::Json | HirType::JsValue) {
                     self.native_class_aliases

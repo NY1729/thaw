@@ -213,8 +213,8 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    /// `value as C` where `value` is interface-typed and `C` a native class: the instance behind
-    /// the value, checked against `C`'s identity.
+    /// `value as C` where `value` is interface-typed, or typed as a base class of the native class
+    /// `C`: the instance behind the value, checked against `C`'s identity.
     fn lower_interface_view_class_cast(
         &mut self,
         assertion: &swc_ecma_ast::TsAsExpr,
@@ -225,14 +225,32 @@ impl<'a> FnLowerer<'a> {
         if class_name_from_type(&target) != Some(class.sym.as_ref()) {
             return Ok(None);
         }
-        let Some(source) = self.peek_type_without_lowering(&assertion.expr) else {
+        let Some(mut source) = self.peek_type_without_lowering(&assertion.expr) else {
             return Ok(None);
         };
-        let HirType::Object(fields) = &source else { return Ok(None) };
-        if fields.is_empty() || fields.iter().any(|(name, _)| name.starts_with("__thaw_class_identity_\u{1e}")) {
-            return Ok(None);
+        // An index read (`list[0]`, or a local initialised from one) may be typed as possibly absent.
+        if let HirType::Optional(payload) = &source {
+            if class_name_from_type(payload).is_some() {
+                source = payload.as_ref().clone();
+            }
         }
-        let value = self.lower_expr(&assertion.expr)?;
+        let HirType::Object(fields) = &source else { return Ok(None) };
+        let Some((marker, _)) = fields.first() else { return Ok(None) };
+        if let Some(chain) = marker.strip_prefix("__thaw_class_identity_\u{1e}") {
+            // Only a downcast needs the other layout: `source`'s class is a proper ancestor of `C`.
+            let source_class = chain.split('\u{1f}').next().unwrap_or_default();
+            let downcast = source_class != class.sym.as_ref()
+                && matches!(&target, HirType::Object(target_fields) if target_fields.first().is_some_and(|(marker, _)|
+                    marker.strip_prefix("__thaw_class_identity_\u{1e}")
+                        .is_some_and(|chain| chain.split('\u{1f}').any(|name| name == source_class))));
+            if !downcast {
+                return Ok(None);
+            }
+        }
+        let mut value = self.lower_expr(&assertion.expr)?;
+        if matches!(self.infer_expr_type(&value)?, HirType::Optional(_)) {
+            value = self.coerce_to_declared(&source, value)?;
+        }
         let unwrapped = self.view_unwrap(value, &source)?;
         let checked = HirExpr::Call(
             Box::new(HirExpr::Var("__thaw_assert_class_identity".into())),
