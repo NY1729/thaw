@@ -425,48 +425,25 @@ impl<'ctx> HirCompiler<'ctx> {
                 self.compile_json_value_to_native(json, ty)
             }
             HirType::Union(elements) => self.compile_json_to_union_result(json, elements),
-            // The `{"__thaw_js_handle_id__": id}` placeholder `JsValueAsJson`
-            // builds (`const rs: any = new ReadStream(...)`) gives its handle
-            // back; any other value (a string, a Buffer in an `any` slot) has
-            // no handle yet and is retained as a new one.
-            HirType::JsValue => {
-                let id = self
-                    .builder
-                    .build_call(
-                        self.module.get_function("thaw_json_handle_id").unwrap(),
-                        &[json.into()],
-                        "json_as_js_value",
-                    )
-                    .map_err(|error| error.to_string())?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or("thaw_json_handle_id did not return a value")?
-                    .into_int_value();
-                let function = self.current_function();
-                let plain = self.context.append_basic_block(function, "json_plain_value");
-                let done = self.context.append_basic_block(function, "json_handle_ready");
-                let held = self.builder.get_insert_block().unwrap();
-                let missing = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, id, id.get_type().const_zero(), "json_no_handle")
-                    .map_err(|error| error.to_string())?;
-                self.builder
-                    .build_conditional_branch(missing, plain, done)
-                    .map_err(|error| error.to_string())?;
-                self.builder.position_at_end(plain);
-                let retained = self.retain_json_as_handle(json.into_pointer_value())?;
-                let retained_block = self.builder.get_insert_block().unwrap();
-                self.builder
-                    .build_unconditional_branch(done)
-                    .map_err(|error| error.to_string())?;
-                self.builder.position_at_end(done);
-                let phi = self
-                    .builder
-                    .build_phi(id.get_type(), "json_handle")
-                    .map_err(|error| error.to_string())?;
-                phi.add_incoming(&[(&id, held), (&retained, retained_block)]);
-                Ok(phi.as_basic_value())
-            }
+            // A `Json`-typed value that is genuinely the
+            // `{"__thaw_js_handle_id__": id}` placeholder `JsValueAsJson`
+            // builds for a live handle coerced into a `Json`-declared
+            // slot (real trigger: `const rs: any = new ReadStream(...)`)
+            // recovers that handle here -- the same native reader
+            // `compile_json_value_to_native`'s own `HirType::JsValue` arm
+            // already uses for a `JsValue`-typed native-callback argument,
+            // just reachable from `JsonAsNative`'s own dispatch too now.
+            HirType::JsValue => self
+                .builder
+                .build_call(
+                    self.module.get_function("thaw_json_handle_id").unwrap(),
+                    &[json.into()],
+                    "json_as_js_value",
+                )
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "thaw_json_handle_id did not return a value".into()),
             other => Err(format!(
                 "JSON-backed dictionary value cannot be restored as {other:?}"
             )),

@@ -2895,7 +2895,12 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
                         // `Json` is an explicit host-marshalling boundary, not
                         // an inference placeholder. The call lowering wraps a
                         // live value (including native callbacks) for it.
-                    } else if *param == HirType::Json && actual == HirType::JsValue {
+                    } else if *param == HirType::Json
+                        && actual == HirType::JsValue
+                        && !crate::lower::implicit_any()
+                    {
+                        // Untyped code stays `any` here: a `JsValue` parameter would have no
+                        // value for the plain `Json` callers (a Buffer or string is no handle).
                         *param = HirType::JsValue;
                         changed = true;
                     } else if crate::lower::implicit_any() && *param == HirType::Json {
