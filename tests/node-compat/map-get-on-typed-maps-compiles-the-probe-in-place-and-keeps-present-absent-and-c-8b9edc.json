@@ -1,0 +1,5 @@
+{
+  "name": "map get on typed maps compiles the probe in place and keeps present absent and coerced results",
+  "expect": "matched",
+  "source": "function main(): void {\n  const m: Map<number, number> = new Map();\n  for (let i = 0; i < 5; i++) m.set(i, i * 10);\n  m.set(-0, 7);\n  m.set(NaN, 9);\n  let s: number = 0;\n  for (let i = 0; i < 8; i++) s += m.get(i) as number;\n  console.log(s, m.get(0), m.get(-0), m.get(NaN), m.get(99), m.get(3) ?? -1, m.get(42) ?? -1);\n  const w: Map<string, string> = new Map([[\"a\", \"x\"], [\"b\", \"\"]]);\n  const keys: string[] = [\"a\", \"b\", \"c\"];\n  for (const k of keys) console.log(k, w.get(k), w.get(k) === undefined, (w.get(k) ?? \"dflt\").length);\n  class P { n: number; constructor(n: number) { this.n = n; } }\n  const o: Map<string, P> = new Map();\n  o.set(\"p\", new P(4));\n  const got = o.get(\"p\");\n  console.log(got ? got.n : -1, o.get(\"q\") === undefined);\n  let calls = 0;\n  const key = (k: number): number => { calls++; return k; };\n  console.log(m.get(key(2)), m.get(key(77)), calls);\n}\n"
+}

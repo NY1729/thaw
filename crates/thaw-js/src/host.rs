@@ -10728,23 +10728,11 @@ pub extern "C" fn thaw_tjs_call_typed_result(
         if trace_wire() {
             eprintln!("thaw-js call: {symbol} {args}");
         }
-        LAST_THROWN.with(|t| t.borrow_mut().take());
-        LAST_THROWN_HANDLE.with(|h| h.set(0));
-        // `<package>::<export>` names a package export; a bare name is a global of the default realm
-        // (a function a `loadScript` defined), read through the empty-named root.
-        let (handle, export) = match symbol.split_once("::") {
-            Some((package, export)) => {
-                // the outermost entry of this typed call; the `with_package` inside is nested and not counted
-                let _profile = crate::profile::enter(|| crate::profile::typed_key(package, export));
-                resolve_export(package, export).ok_or_else(|| not_loaded(package))?
-            }
-            None => (default_realm(), format!("\u{0}\u{0}{symbol}")),
+        let args = || match Native::from_json(&args).map_err(|e| e.to_string())? {
+            Native::Array(args) => Ok(args),
+            _ => Err("arguments must be a JSON array".to_string()),
         };
-        let Native::Array(args) = Native::from_json(&args).map_err(|e| e.to_string())? else {
-            return Err("arguments must be a JSON array".into());
-        };
-        let out = with_package(handle, |p| {
-            let r = p.call_or_get_value(&export, Some(&args), true, want_pending)?;
+        typed_call(symbol, args, want_pending, |p, handle, r| {
             // A rejected promise is handed over as pending too: the rejection reaches the native promise through its
             // settler (a handler on it, `.then(_, onRejected)` / `.catch`, runs) instead of throwing at the call.
             if want_pending
@@ -10773,21 +10761,149 @@ pub extern "C" fn thaw_tjs_call_typed_result(
             }
             from_result_value(&mut p.interp, &r).map(|n| n.to_result_json())
         })
-        .map_err(|e| {
-            if let (HostError::Thrown(_), Some(thrown)) =
-                (&e, LAST_THROWN.with(|t| t.borrow_mut().take()))
-            {
-                let id = store_handle(handle, thrown);
-                LAST_THROWN_HANDLE.with(|h| h.set(id));
-                if let Some(message) = LAST_MESSAGE.with(|m| m.borrow_mut().take()) {
-                    MESSAGE_SNAPSHOTS.with(|m| m.borrow_mut().insert(id as u64, message));
+    })())
+}
+
+/// The call half of a typed call: resolves `symbol`, calls it with `args` and hands the result to `finish`
+/// inside the realm. A thrown JS object is kept for `thaw_tjs_take_thrown_handle`.
+fn typed_call<T>(
+    symbol: &str,
+    args: impl FnOnce() -> Result<Vec<Native>, String>,
+    want_pending: bool,
+    finish: impl FnOnce(&mut Package, usize, Value) -> Result<T, HostError>,
+) -> Result<T, String> {
+    LAST_THROWN.with(|t| t.borrow_mut().take());
+    LAST_THROWN_HANDLE.with(|h| h.set(0));
+    // `<package>::<export>` names a package export; a bare name is a global of the default realm
+    // (a function a `loadScript` defined), read through the empty-named root.
+    let (handle, export) = match symbol.split_once("::") {
+        Some((package, export)) => {
+            // the outermost entry of this typed call; the `with_package` inside is nested and not counted
+            let _profile = crate::profile::enter(|| crate::profile::typed_key(package, export));
+            resolve_export(package, export).ok_or_else(|| not_loaded(package))?
+        }
+        None => (default_realm(), format!("\u{0}\u{0}{symbol}")),
+    };
+    let args = args()?;
+    let out = with_package(handle, |p| {
+        let r = p.call_or_get_value(&export, Some(&args), true, want_pending)?;
+        finish(p, handle, r)
+    })
+    .map_err(|e| {
+        if let (HostError::Thrown(_), Some(thrown)) =
+            (&e, LAST_THROWN.with(|t| t.borrow_mut().take()))
+        {
+            let id = store_handle(handle, thrown);
+            LAST_THROWN_HANDLE.with(|h| h.set(id));
+            if let Some(message) = LAST_MESSAGE.with(|m| m.borrow_mut().take()) {
+                MESSAGE_SNAPSHOTS.with(|m| m.borrow_mut().insert(id as u64, message));
+            }
+        }
+        e.to_string()
+    });
+    LAST_THROWN.with(|t| t.borrow_mut().take());
+    out
+}
+
+/// One argument of [`thaw_tjs_call_primitive_result`]: `tag` 0 is a number (`bits` holds the f64), 1 a
+/// boolean, 2 a compiled string (`bits` is its pointer), 3 the JSON wire text of one argument (owned by
+/// the call, see `thaw_json_tjs_framed_argument`).
+#[repr(C)]
+pub struct PrimitiveArg {
+    tag: u64,
+    bits: u64,
+}
+
+/// SAFETY: a tag 2 or 3 `bits` is a live compiled string; a tag 3 string is destroyed here.
+unsafe fn primitive_argument(arg: &PrimitiveArg) -> Result<Native, String> {
+    Ok(match arg.tag {
+        0 => Native::Number(f64::from_bits(arg.bits)),
+        1 => Native::Bool(arg.bits != 0),
+        3 => {
+            let text = arg.bits as usize as *mut c_char;
+            let value = Native::from_json(&owned_text_lossy(text)).map_err(|e| e.to_string());
+            thaw_arena::destroy_string(text);
+            value?
+        }
+        _ => {
+            let bytes =
+                thaw_arena::NativeStr::from_ptr(arg.bits as usize as *const c_char).to_bytes();
+            match std::str::from_utf8(bytes) {
+                Ok(text) => Native::Str(text.to_string()),
+                // lone surrogates: the engine's stored form is what parsing their escapes gives
+                Err(_) => {
+                    let mut json = String::from("\"");
+                    for unit in thaw_arena::wtf8_decode_utf16(bytes) {
+                        json.push_str(&format!("\\u{unit:04x}"));
+                    }
+                    json.push('"');
+                    Native::from_json(&json).map_err(|e| e.to_string())?
                 }
             }
-            e.to_string()
-        });
-        LAST_THROWN.with(|t| t.borrow_mut().take());
-        out
-    })())
+        }
+    })
+}
+
+/// [`thaw_tjs_call_typed_result`] without Json for primitive arguments and a number (`want` 0), boolean (1)
+/// or ignored (2) result. A result of the wanted kind is written to `out` and `value` is null; any other
+/// result comes back in `value` as the JSON text the typed call would have produced.
+///
+/// # Safety
+/// `args` points to `count` [`PrimitiveArg`]s and `out` to a writable f64.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_tjs_call_primitive_result(
+    symbol: *const c_char,
+    args: *const PrimitiveArg,
+    count: usize,
+    want: u64,
+    out: *mut f64,
+) -> ThawResult {
+    let result = (|| {
+        let symbol = cstr(symbol).ok_or_else(|| "invalid call text".to_string())?;
+        let args = std::slice::from_raw_parts(args, count);
+        if trace_wire() {
+            eprintln!("thaw-js primitive call: {symbol} ({count} arguments)");
+        }
+        typed_call(
+            &symbol,
+            || {
+                args.iter()
+                    .map(|a| unsafe { primitive_argument(a) })
+                    .collect()
+            },
+            false,
+            |p, handle, r| {
+                let fast = match (want, &r) {
+                    (0, Value::Number(n)) => Some(*n),
+                    (1, Value::Bool(b)) => Some(f64::from(u8::from(*b))),
+                    (2, _) => Some(0.0),
+                    _ => None,
+                };
+                if let Some(n) = fast {
+                    *out = n;
+                    return Ok(None);
+                }
+                if is_live_value(&p.interp, &r) {
+                    return Ok(Some(handle_marker_json(store_handle(handle, r))));
+                }
+                if let Some(id) = live_handle_of(&r) {
+                    thaw_tjs_retain_handle(id as i64);
+                    return Ok(Some(handle_marker_json(id as i64)));
+                }
+                from_result_value(&mut p.interp, &r).map(|n| Some(n.to_result_json()))
+            },
+        )
+    })();
+    match result {
+        Ok(text) => ThawResult {
+            value: text.map_or(ptr::null_mut(), thaw_arena::owned_string),
+            error: ptr::null_mut(),
+        },
+        Err(e) => ThawResult {
+            value: ptr::null_mut(),
+            error: error_string(e),
+        },
+    }
 }
 
 #[cfg(test)]

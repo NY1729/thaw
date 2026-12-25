@@ -31,6 +31,7 @@ pub use string_cache::{lookup as cached_string, set_oracle as set_string_cache_o
 pub use strings::*;
 pub mod error_wire;
 pub mod exception;
+pub mod simd_find;
 pub mod stack_guard;
 pub use stack_guard::with_thread_stack_guard;
 

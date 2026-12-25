@@ -560,10 +560,7 @@ pub fn utf16_replace(value: &[u16], search: &[u16], replacement: &[u16], all: bo
         let found = if search.is_empty() {
             Some(cursor)
         } else {
-            value[cursor..]
-                .windows(search.len())
-                .position(|part| part == search)
-                .map(|offset| cursor + offset)
+            crate::simd_find::find(&value[cursor..], search).map(|offset| cursor + offset)
         };
         let Some(start) = found else { break };
         let end = start + search.len();

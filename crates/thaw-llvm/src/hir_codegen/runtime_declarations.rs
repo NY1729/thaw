@@ -3088,6 +3088,13 @@ impl<'ctx> HirCompiler<'ctx> {
             i8_ptr.fn_type(&[i8_ptr.into()], false),
             Some(Linkage::External),
         );
+        for name in ["thaw_json_tjs_framed_argument", "thaw_json_tjs_argument_text"] {
+            self.module.add_function(
+                name,
+                i8_ptr.fn_type(&[i8_ptr.into()], false),
+                Some(Linkage::External),
+            );
+        }
         self.module.add_function(
             "thaw_json_null",
             i8_ptr.fn_type(&[], false),
@@ -4213,6 +4220,20 @@ impl<'ctx> HirCompiler<'ctx> {
         self.module.add_function(
             "thaw_tjs_call_typed_result",
             js_call_result_type,
+            Some(Linkage::External),
+        );
+        self.module.add_function(
+            "thaw_tjs_call_primitive_result",
+            js_call_result_type.get_return_type().unwrap().fn_type(
+                &[
+                    i8_ptr.into(),
+                    i8_ptr.into(),
+                    self.context.i64_type().into(),
+                    self.context.i64_type().into(),
+                    i8_ptr.into(),
+                ],
+                false,
+            ),
             Some(Linkage::External),
         );
         self.module.add_function(

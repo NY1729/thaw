@@ -28,6 +28,10 @@ pub use release_locals::{
     release_jsvalue_locals,
 };
 
+#[path = "hir/class_provenance.rs"]
+mod class_provenance;
+pub use class_provenance::elide_proven_class_asserts;
+
 #[path = "hir/closure_analysis.rs"]
 mod closure_analysis;
 pub use closure_analysis::*;

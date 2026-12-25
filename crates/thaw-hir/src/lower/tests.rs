@@ -83,6 +83,7 @@ include!("tests/thaw_js_live_args.rs");
 include!("tests/thaw_js_live_owner_args.rs");
 
 include!("tests/dynamic_callee_chain.rs");
+include!("tests/class_provenance.rs");
 
 #[test]
 fn shared_array_buffer_posted_to_a_worker_stays_native() {

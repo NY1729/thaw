@@ -6471,6 +6471,27 @@ pub extern "C" fn thaw_json_stringify_tjs(value: *mut Value) -> *const c_char {
     text
 }
 
+/// A `string` argument of a primitive thaw-js call that is not a plain string on the wire (null, or the
+/// text of a framed Error): the Json the typed call would have pushed. Null for any other string, which
+/// crosses as its pointer.
+#[no_mangle]
+pub extern "C" fn thaw_json_tjs_framed_argument(value: *const c_char) -> *mut Value {
+    if !value.is_null() && !matches!(unsafe { *value } as u8, 1 | 0x1e) {
+        return std::ptr::null_mut();
+    }
+    thaw_json_receiver_string(value)
+}
+
+/// The wire text of a [`thaw_json_tjs_framed_argument`] result; null for none.
+#[no_mangle]
+pub extern "C" fn thaw_json_tjs_argument_text(value: *mut Value) -> *const c_char {
+    if value.is_null() {
+        std::ptr::null()
+    } else {
+        thaw_json_stringify_tjs(value)
+    }
+}
+
 /// Real `JSON.stringify(x)` returns the actual JS value `undefined`
 /// (not a string) when `x` itself -- the top-level argument, not a
 /// nested field/element -- is `undefined`; `typeof JSON.stringify(x)
