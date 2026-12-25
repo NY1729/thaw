@@ -27,15 +27,9 @@ pub unsafe extern "C" fn thaw_string_split(
     } else {
         let mut parts = Vec::new();
         let mut start = 0;
-        let mut index = 0;
-        while index + separator.len() <= value.len() {
-            if value[index..index + separator.len()] == separator[..] {
-                parts.push(wtf8_encode_utf16(&value[start..index]));
-                index += separator.len();
-                start = index;
-            } else {
-                index += 1;
-            }
+        while let Some(offset) = thaw_arena::simd_find::find(&value[start..], &separator) {
+            parts.push(wtf8_encode_utf16(&value[start..start + offset]));
+            start += offset + separator.len();
         }
         parts.push(wtf8_encode_utf16(&value[start..]));
         parts

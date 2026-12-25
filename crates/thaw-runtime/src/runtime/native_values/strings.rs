@@ -799,15 +799,9 @@ pub unsafe extern "C" fn thaw_string_index_of(
     index_of_units(&value, &search, position)
 }
 
-fn index_of_units<T: PartialEq>(value: &[T], search: &[T], position: f64) -> f64 {
+fn index_of_units<T: thaw_arena::simd_find::Unit>(value: &[T], search: &[T], position: f64) -> f64 {
     let start = clamped_string_position(position, value.len());
-    if search.is_empty() {
-        return start as f64;
-    }
-    value[start..]
-        .windows(search.len())
-        .position(|window| window == search)
-        .map_or(-1.0, |index| (start + index) as f64)
+    thaw_arena::simd_find::find(&value[start..], search).map_or(-1.0, |index| (start + index) as f64)
 }
 
 fn last_index_of_units<T: PartialEq>(value: &[T], search: &[T], position: f64) -> f64 {
