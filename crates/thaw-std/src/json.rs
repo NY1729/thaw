@@ -4481,13 +4481,18 @@ fn valid_json_number(bytes: &[u8]) -> bool {
     index == bytes.len()
 }
 
+/// Charges the arena's reset trigger for the Json tree decoded from `text`.
+fn note_parsed_bytes(text: &[u8]) {
+    if thaw_arena::reclaim_armed() {
+        // ponytail: ~8x text size approximates the Rc tree; replace with a real size walk if it matters
+        thaw_arena::note_external_bytes(text.len().saturating_mul(8));
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_parse(text: *const c_char) -> *mut Value {
     let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
-    if thaw_arena::reclaim_armed() {
-        // ponytail: ~8x text size approximates the Rc tree; replace with a real size walk if it matters
-        thaw_arena::note_external_bytes(bytes.len().saturating_mul(8));
-    }
+    note_parsed_bytes(bytes);
     let value = JsonParser::new(bytes).parse();
     PARSE_ERROR.with(|error| error.set(value.is_none()));
     let value = value.unwrap_or(Value::Null);
@@ -6297,7 +6302,11 @@ pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
     // A mutated grant goes the general way, which rejects it and retires the producer's leases.
     if grant.is_none() || bytes_match {
         // SAFETY: `source` is a NUL-terminated wire. A flat wire has no lease to retire.
-        if let Some(value) = decode_flat_graph_wire(unsafe { CStr::from_ptr(source) }.to_bytes()) {
+        let bytes = unsafe { CStr::from_ptr(source) }.to_bytes();
+        if let Some(value) = decode_flat_graph_wire(bytes) {
+            // The same reset pressure a parse of the wire adds (see `thaw_json_parse`): without it the arena
+            // resets less often and the dead boxes of past callbacks wait for it.
+            note_parsed_bytes(bytes);
             return leak(value);
         }
     }
