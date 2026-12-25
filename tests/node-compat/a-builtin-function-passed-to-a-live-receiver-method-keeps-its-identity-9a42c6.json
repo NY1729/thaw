@@ -1,0 +1,5 @@
+{
+  "name": "a builtin function passed to a live receiver method keeps its identity",
+  "expect": "matched",
+  "source": "import events from 'events';\nimport assert from 'assert';\nfunction main(): void {\n  const EventEmitter = events.EventEmitter;\n  const e = new EventEmitter();\n  e.on('foo', assert.fail);\n  console.log(e._events.foo.name);\n  assert.strictEqual(e._events.foo, assert.fail);\n  assert.strictEqual(e.listeners('foo')[0], assert.fail);\n  console.log('ok');\n}\n"
+}
