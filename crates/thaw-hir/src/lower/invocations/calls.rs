@@ -769,7 +769,17 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_call(&mut self, call: &CallExpr) -> Result<HirExpr, String> {
-        // `__thaw_worker_encode(any): string` / `__thaw_worker_decode(string): any`: the message codec of native workers
+        if let Callee::Expr(callee) = &call.callee {
+            if let Expr::Member(member) = callee.as_ref() {
+                if let Some(member) = self.inherited_member_cast(member) {
+                    return self.lower_call(&CallExpr {
+                        callee: Callee::Expr(Box::new(Expr::Member(member))),
+                        ..call.clone()
+                    });
+                }
+            }
+        }
+        //`__thaw_worker_encode(any): string` / `__thaw_worker_decode(string): any`: the message codec of native workers
         // (declared in their prelude so inference knows the signature, lowered here instead of as an FFI call).
         if let Callee::Expr(callee) = &call.callee {
             if let Expr::Ident(name) = callee.as_ref() {
