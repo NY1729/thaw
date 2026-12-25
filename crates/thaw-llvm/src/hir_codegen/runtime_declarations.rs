@@ -4216,6 +4216,20 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         self.module.add_function(
+            "thaw_tjs_call_primitive_result",
+            js_call_result_type.get_return_type().unwrap().fn_type(
+                &[
+                    i8_ptr.into(),
+                    i8_ptr.into(),
+                    self.context.i64_type().into(),
+                    self.context.i64_type().into(),
+                    i8_ptr.into(),
+                ],
+                false,
+            ),
+            Some(Linkage::External),
+        );
+        self.module.add_function(
             "thaw_tjs_take_thrown_handle",
             self.context.i64_type().fn_type(&[], false),
             Some(Linkage::External),
