@@ -196,3 +196,22 @@ fn native_date_forms_keep_their_lowering() {
     );
     assert!(!native.contains("Str(\"Date\")"), "native Date form read through the realm: {native}");
 }
+
+#[test]
+fn javascript_call_of_an_undeclared_name_throws_at_run_time() {
+    let lower = |source: &str, javascript: bool| {
+        let module = thaw_parser::parse_typescript(source).expect("parse error");
+        crate::set_implicit_any(javascript);
+        let program = lower_module(&module);
+        crate::set_implicit_any(false);
+        program.map(|program| format!("{program:?}"))
+    };
+    let undeclared = "function main() { nothing(); }";
+    let program = lower(undeclared, true).expect("a ReferenceError at run time");
+    assert!(program.contains("nothing is not defined"), "{program}");
+    assert!(lower(undeclared, false).is_err(), "TypeScript keeps the build error");
+    // A real Node global thaw lacks, and a name the program itself binds, stay build errors.
+    for source in ["function main() { Iterator(); }", "function main() { if (1) { const late = 1; } late(); }"] {
+        assert!(lower(source, true).is_err(), "{source}");
+    }
+}

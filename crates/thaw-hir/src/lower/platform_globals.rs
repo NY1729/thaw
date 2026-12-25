@@ -32,6 +32,85 @@ pub fn platform_global(name: &str) -> Option<GlobalKind> {
         .find_map(|&(global, kind)| (global == name).then_some(kind))
 }
 
+/// Every global of Node 22, supported or not. A name here that thaw cannot call stays a build error.
+const NODE_GLOBALS_JSON: &str = include_str!("../../../../tools/parity/node_globals.json");
+
+use std::{cell::RefCell, collections::HashSet};
+use swc_ecma_visit::{Visit, VisitWith};
+
+thread_local! {
+    /// Names the module being lowered binds or assigns anywhere, `globalThis.x = ..` included.
+    static DECLARED_NAMES: RefCell<HashSet<String>> = RefCell::default();
+}
+
+pub fn collect_declared_names(module: &swc_ecma_ast::Module) {
+    let mut names = DeclaredNames::default();
+    module.visit_with(&mut names);
+    DECLARED_NAMES.with(|declared| *declared.borrow_mut() = names.0);
+}
+
+/// Whether `name` exists neither in the program nor in Node, so calling it is a `ReferenceError`.
+pub fn is_undeclared(name: &str) -> bool {
+    platform_global(name).is_none()
+        && !NODE_GLOBALS_JSON.contains(&format!("[\"{name}\","))
+        // CommonJS wrapper names (their own diagnostic) and compiler-internal intrinsics.
+        && !matches!(name, "require" | "module" | "exports" | "__dirname" | "__filename")
+        && !name.starts_with("__thaw")
+        && !DECLARED_NAMES.with(|declared| declared.borrow().contains(name))
+}
+
+#[derive(Default)]
+struct DeclaredNames(HashSet<String>);
+
+impl DeclaredNames {
+    fn add(&mut self, ident: &swc_ecma_ast::Ident) {
+        self.0.insert(ident.sym.to_string());
+    }
+}
+
+impl Visit for DeclaredNames {
+    // Also an assignment to a bare name (an implicit global).
+    fn visit_binding_ident(&mut self, binding: &swc_ecma_ast::BindingIdent) {
+        self.add(&binding.id);
+    }
+    fn visit_fn_decl(&mut self, function: &swc_ecma_ast::FnDecl) {
+        self.add(&function.ident);
+        function.visit_children_with(self);
+    }
+    fn visit_fn_expr(&mut self, function: &swc_ecma_ast::FnExpr) {
+        function.ident.iter().for_each(|ident| self.add(ident));
+        function.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, class: &swc_ecma_ast::ClassDecl) {
+        self.add(&class.ident);
+        class.visit_children_with(self);
+    }
+    fn visit_class_expr(&mut self, class: &swc_ecma_ast::ClassExpr) {
+        class.ident.iter().for_each(|ident| self.add(ident));
+        class.visit_children_with(self);
+    }
+    fn visit_import_named_specifier(&mut self, import: &swc_ecma_ast::ImportNamedSpecifier) {
+        self.add(&import.local);
+    }
+    fn visit_import_default_specifier(&mut self, import: &swc_ecma_ast::ImportDefaultSpecifier) {
+        self.add(&import.local);
+    }
+    fn visit_import_star_as_specifier(&mut self, import: &swc_ecma_ast::ImportStarAsSpecifier) {
+        self.add(&import.local);
+    }
+    fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+        // `globalThis.helper = ..` (or any read of it): `helper()` may then be real.
+        if let (swc_ecma_ast::Expr::Ident(object), swc_ecma_ast::MemberProp::Ident(property)) =
+            (member.obj.as_ref(), &member.prop)
+        {
+            if matches!(object.sym.as_ref(), "globalThis" | "global") {
+                self.0.insert(property.sym.to_string());
+            }
+        }
+        member.visit_children_with(self);
+    }
+}
+
 /// Interface / alias names with no runtime value (`RequestInit`, `BodyInit`),
 /// plus the ECMAScript buffer and typed-array type names. Only consulted for
 /// TypeScript annotations (`is_opaque_global_type`).

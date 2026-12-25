@@ -1258,6 +1258,9 @@ fn generic_receiver_pattern_from_annotation(
 
 fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
     let _storage_scope = StorageScope::enter(module)?;
+    if implicit_any() {
+        platform_globals::collect_declared_names(module);
+    }
     let (mut interfaces, generic_interfaces) = resolve_interfaces(module)?;
     let specialized = specialize_generic_classes(module, &interfaces, &generic_interfaces)
         .map_err(|error| {
