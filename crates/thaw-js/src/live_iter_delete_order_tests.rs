@@ -39,8 +39,8 @@ out.push(Object.keys(o).join());out.push(JSON.stringify(o));
 const p={};for(let i=0;i<40;i++)p['a'+i]=i;for(let i=0;i<40;i++){if(i%2)delete p['a'+i];}
 out.push(Object.keys(p).length,'a2' in p,'a3' in p,p.a4,p.a3,Object.entries(p).slice(0,3).join('|'));
 for(let i=0;i<40;i++)delete p['a'+i];out.push(Object.keys(p).length);p.z=1;out.push(Object.keys(p).join());
-const f=Object.freeze({a:1});out.push(delete f.a);const nc={};for(let i=0;i<20;i++)nc['x'+i]=i;Object.defineProperty(nc,'x7',{configurable:false});out.push(delete nc.x7,delete nc.x8,Object.keys(nc).length);
+const f=Object.freeze({a:1});out.push(delete f.a);const nc={};for(let i=0;i<30;i++)nc['x'+i]=i;Object.defineProperty(nc,'x7',{configurable:false});out.push(delete nc.x7,delete nc.x8,Object.keys(nc).length);
 out.join('|');"####),
-        r####"2,5,k1,k2,k5,k7,k8,k10,k11,k13,k14,k16,k17,k19,k20,k22,k23,k25,k26,k28,k29,k0,k3|{"2":2,"5":1,"k1":1,"k2":2,"k5":5,"k7":7,"k8":8,"k10":10,"k11":11,"k13":13,"k14":14,"k16":16,"k17":17,"k19":19,"k20":20,"k22":22,"k23":23,"k25":25,"k26":26,"k28":28,"k29":29,"k0":1,"k3":2}|20|true|false|4||a0,0|a2,2|a4,4|0|z|false|false|true|19"####
+        r####"2,5,k1,k2,k5,k7,k8,k10,k11,k13,k14,k16,k17,k19,k20,k22,k23,k25,k26,k28,k29,k0,k3|{"2":2,"5":1,"k1":1,"k2":2,"k5":5,"k7":7,"k8":8,"k10":10,"k11":11,"k13":13,"k14":14,"k16":16,"k17":17,"k19":19,"k20":20,"k22":22,"k23":23,"k25":25,"k26":26,"k28":28,"k29":29,"k0":1,"k3":2}|20|true|false|4||a0,0|a2,2|a4,4|0|z|false|false|true|29"####
     );
 }
