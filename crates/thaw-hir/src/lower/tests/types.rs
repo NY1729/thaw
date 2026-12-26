@@ -6211,6 +6211,22 @@ fn top_level_const_arrow_params_are_inferred_from_call_sites_in_js_programs() {
 }
 
 #[test]
+fn js_parameters_fed_both_live_and_plain_values_stay_any() {
+    // A `JsValue` parameter would convert every plain `any` caller into a new live handle that nothing releases.
+    let module = thaw_parser::parse_typescript(
+        "function take(v) {} function main(): void { const plain: any = JSON.parse('1'); take(plain); \
+         const live: JsValue = retainDynamicJson({}); take(live); }",
+    )
+    .expect("parse error");
+    crate::set_implicit_any(true);
+    let result = lower_module(&module);
+    crate::set_implicit_any(false);
+    let program = result.expect("lowers");
+    let take = program.functions.iter().find(|f| f.name == "take").expect("take is a function");
+    assert_eq!(take.params[0].ty, HirType::Json);
+}
+
+#[test]
 fn js_default_typed_parameters_widen_only_for_another_type_or_unseen_callers() {
     let module = thaw_parser::parse_typescript(
         r#"

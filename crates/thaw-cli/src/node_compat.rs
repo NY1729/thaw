@@ -256,11 +256,16 @@ fn run_node_compat_case(
     // run mirrors the module kind Thaw derives from the same source.
     // Strict mode is kept for the CommonJS run: ES modules (what every case used to run
     // as) are strict, and Thaw follows strict semantics.
+    // `"javascript": true` builds the source as `main.js` (untyped-JS inference): a script that calls
+    // its own entry, so the reference run adds nothing after it.
+    let javascript = case["javascript"].as_bool() == Some(true);
+    let thaw_name = if javascript { "main.js" } else { "main.ts" };
     let (node_name, node_head, node_tail) =
-        if module_graph::entry_is_commonjs(&case_dir.join("main.ts"), source)? {
-            ("main.cts", "'use strict';\n", "main();")
-        } else {
-            ("main.mts", "", "await main();")
+        match (module_graph::entry_is_commonjs(&case_dir.join(thaw_name), source)?, javascript) {
+            (true, false) => ("main.cts", "'use strict';\n", "main();"),
+            (false, false) => ("main.mts", "", "await main();"),
+            (true, true) => ("main.cjs", "'use strict';\n", ""),
+            (false, true) => ("main.mjs", "", ""),
         };
     let node_source = case_dir.join(node_name);
     std::fs::write(&node_source, format!("{node_head}{source}\n{node_tail}\n"))
@@ -301,7 +306,7 @@ fn run_node_compat_case(
         })));
     }
 
-    let thaw_source = case_dir.join("main.ts");
+    let thaw_source = case_dir.join(thaw_name);
     let output = case_dir.join("app");
     std::fs::write(&thaw_source, source).map_err(|error| error.to_string())?;
     let shared_rt = std::env::var("THAW_SHARED_RT").as_deref() == Ok("1");
