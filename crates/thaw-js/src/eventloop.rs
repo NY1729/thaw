@@ -1039,6 +1039,12 @@ impl Interp {
         self.rt.micro.id
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_noop_tick(&mut self) {
+        let tick = self.native(|_, _, _| Ok(Value::Undefined));
+        self.rt.ticks.push_back((None, tick, Vec::new()));
+    }
+
     pub(crate) fn has_ticks(&self) -> bool {
         !self.rt.ticks.is_empty()
     }
