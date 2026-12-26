@@ -1687,6 +1687,10 @@ impl<'ctx> HirCompiler<'ctx> {
             HirType::Null => value = self.compile_json_null()?,
             _ => {}
         }
+        // `JSON.stringify` omits a Symbol-valued property.
+        if matches!(field_type, HirType::Symbol) && self.encoding_stringify_errors {
+            return Ok(());
+        }
         let dynamic_string = matches!(field_type, HirType::Str) && self.compiling_js_dynamic_arguments;
         let owned = owned
             || dynamic_string
@@ -1708,6 +1712,8 @@ impl<'ctx> HirCompiler<'ctx> {
                     value = self.compile_live_symbol_json_placeholder(value.into_pointer_value(), ledger)?;
                     "thaw_json_object_set_json"
                 }
+                // Its wire text, which thaw-js decodes back to the same Symbol.
+                HirType::Symbol => "thaw_json_object_set_string",
                 HirType::Bool => {
                     value = self
                         .builder
@@ -2565,6 +2571,10 @@ impl<'ctx> HirCompiler<'ctx> {
             }
             _ => {}
         }
+        // `JSON.stringify([symbol])` is `[null]`.
+        if matches!(element_type, HirType::Symbol) && self.encoding_stringify_errors {
+            return self.compile_json_array_push_native_with_undefined(json, value, &HirType::Null, false);
+        }
         let dynamic_string = matches!(element_type, HirType::Str) && self.compiling_js_dynamic_arguments;
         let generated_owned = dynamic_string || matches!(element_type,
             HirType::Null | HirType::Undefined | HirType::Void | HirType::I64 | HirType::BigInt
@@ -2585,6 +2595,8 @@ impl<'ctx> HirCompiler<'ctx> {
                 value = self.compile_live_symbol_json_placeholder(value.into_pointer_value(), ledger)?;
                 "thaw_json_array_push_json"
             }
+            // Its wire text, which thaw-js decodes back to the same Symbol.
+            HirType::Symbol => "thaw_json_array_push_string",
             HirType::Bool => {
                 value = self
                     .builder

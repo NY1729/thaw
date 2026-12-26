@@ -2145,6 +2145,15 @@ impl<'a> FnLowerer<'a> {
         if matches!(rhs_type, HirType::Dictionary(_)) && matches!(lhs_type, HirType::Undefined | HirType::Null) {
             return self.lower_strict_equality(lhs, HirExpr::TypedClosure(HirType::Json, Box::new(rhs)));
         }
+        // `got[1] === assert.fail`: against a dynamic value a builtin compares as the real function.
+        if matches!(lhs_type, HirType::Json | HirType::JsValue) && builtin_wrapper_reference(&rhs).is_some() {
+            let rhs = self.coerce_to_declared(&lhs_type, rhs)?;
+            return self.lower_strict_equality(lhs, rhs);
+        }
+        if matches!(rhs_type, HirType::Json | HirType::JsValue) && builtin_wrapper_reference(&lhs).is_some() {
+            let lhs = self.coerce_to_declared(&rhs_type, lhs)?;
+            return self.lower_strict_equality(lhs, rhs);
+        }
         // A Symbol against `any` compares as its wire text (how `any` holds a Symbol).
         if lhs_type == HirType::Symbol && rhs_type == HirType::Json {
             let lhs = self.coerce_to_declared(&HirType::Json, lhs)?;
