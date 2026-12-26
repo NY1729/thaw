@@ -3712,7 +3712,17 @@ impl<'a> FnLowerer<'a> {
                     let function_receiver = self
                         .peek_type_without_lowering(&member.obj)
                         .is_some_and(|ty| is_function_value_type(&ty));
-                    if realm_fetch.is_some() || receiver_is_dynamic || function_receiver {
+                    // An `any` receiver (declared `any`, or a call result peek cannot type) holds a live Promise or
+                    // thenable, never a native `Promise<T>`: its own `then` is called, as in Node.
+                    let any_receiver = match receiver_type {
+                        Some(HirType::Json) => true,
+                        None => self
+                            .lower_expr(&member.obj)
+                            .and_then(|value| self.infer_expr_type(&value))
+                            .is_ok_and(|ty| matches!(ty, HirType::Json | HirType::JsValue)),
+                        _ => false,
+                    };
+                    if realm_fetch.is_some() || receiver_is_dynamic || any_receiver || function_receiver {
                         let receiver = realm_fetch.unwrap_or_else(|| member.obj.as_ref().clone());
                         return self.lower_dynamic_value_method_call(
                             &receiver,

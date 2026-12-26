@@ -1,0 +1,5 @@
+{
+  "name": "then and catch on an any typed promise or thenable call its own method",
+  "expect": "matched",
+  "source": "import fs from 'node:fs'; const R: any = new Function('return Promise.reject(new TypeError(\"no\"))'); const o: any = { then: (f: any) => f(1) }; async function main(): Promise<void> { o.then((v: any) => console.log('own', v)); const s: any = fs.promises.stat('.'); console.log(typeof s.then); console.log((await s).isDirectory()); R().catch((e: any) => console.log(e.message)); const q = R(); try { await q; } catch (e: any) { console.log('caught', e.message); } }"
+}

@@ -3247,7 +3247,7 @@ pub extern "C" fn thaw_tjs_call_graph_result(
             } else {
                 result
             };
-            let result = awaited_held(it, result)?;
+            let result = awaited_data(it, result)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
@@ -4889,7 +4889,7 @@ pub extern "C" fn thaw_tjs_call_method_graph_result(
             let result = it
                 .call(&method, &this, &args)
                 .map_err(|c| classify(it, c))?;
-            let result = awaited_held(it, result)?;
+            let result = awaited_data(it, result)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
@@ -5949,7 +5949,7 @@ fn call_handle_graph(handle: u64, args_json: *const c_char, with_this: bool) -> 
                 Value::Undefined
             };
             let result = it.call(&f, &this, &args).map_err(|c| classify(it, c))?;
-            let result = awaited_held(it, result)?;
+            let result = awaited_data(it, result)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
@@ -6029,7 +6029,7 @@ pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_graph_result(
             let called = it
                 .call(&f, &Value::Undefined, &args)
                 .map_err(|c| classify(it, c))?;
-            let result = awaited_held(it, called)?;
+            let result = awaited_data(it, called)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
@@ -6076,7 +6076,7 @@ pub extern "C" fn thaw_tjs_call_handle_value_graph_result(
             let result = it
                 .call(&f, &Value::Undefined, &[argument])
                 .map_err(|c| classify(it, c))?;
-            let result = awaited_held(it, result)?;
+            let result = awaited_data(it, result)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
@@ -6614,19 +6614,30 @@ pub(crate) fn awaited(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     }
 }
 
-/// `awaited` for a call whose result is kept as a handle: a Promise that its jobs do not settle is kept as it is
-/// (Node returns it pending) and the host does not run the loop for it; the caller suspends on the handle.
+/// The result of a call that hands back the live value (a `JsValue` or `any` call): a Promise is returned as it is, settled or not (as in
+/// Node, `p.then` and `console.log(p)` see a Promise); the caller suspends on the handle and the host runs no jobs.
 fn awaited_held(it: &mut Interp, v: Value) -> Result<Value, HostError> {
-    let was_handled = match &v {
-        Value::Object(o) => match &*o.kind.borrow() {
-            Kind::Promise(d) => d.handled,
-            _ => true,
-        },
-        _ => true,
+    let unhandled = match &v {
+        Value::Object(o) => matches!(&*o.kind.borrow(), Kind::Promise(d) if !d.handled),
+        _ => false,
+    };
+    if unhandled {
+        // the compiled code may never look at it: a rejection nobody handles is reported as unhandled, like Node
+        it.mark_handled(&v);
+        it.watch_rejection(&v);
+    }
+    Ok(v)
+}
+
+/// The result of a call whose result is read as data (`callDynamic`, `callDynamicValue`, ...): a Promise its jobs
+/// fulfil is unwrapped; one still pending is kept, and the caller suspends on it.
+fn awaited_data(it: &mut Interp, v: Value) -> Result<Value, HostError> {
+    let unhandled = match &v {
+        Value::Object(o) => matches!(&*o.kind.borrow(), Kind::Promise(d) if !d.handled),
+        _ => false,
     };
     let out = settled_now(it, v)?;
-    if !was_handled && it.is_promise(&out) {
-        // nobody observed it yet: a rejection nobody handles is reported as unhandled, like Node
+    if unhandled && it.is_promise(&out) {
         it.watch_rejection(&out);
     }
     Ok(out)
@@ -6670,6 +6681,9 @@ fn is_function_value(v: &Value) -> bool {
 /// function or class as Node prints it, and an object's `Symbol.for('nodejs.util.inspect.custom')`
 /// result when it is a string. A failing getter or custom inspector falls back to `String(v)`.
 fn console_text(it: &mut Interp, v: &Value) -> String {
+    if it.is_promise(v) {
+        return it.inspect(v, false);
+    }
     if let Value::Object(o) = v {
         if it.tagged_plain(o).is_some() {
             return it.inspect(v, false);
@@ -10560,15 +10574,18 @@ fn watch_handle(handle: i64, native: *mut c_void, settle: SettleFn, only_thenabl
         }
         return !only_thenable;
     }
-    WATCHES.with(|w| {
-        w.borrow_mut().push(Watch {
-            package,
-            promise: value,
-            native,
-            settle,
-            handle_result: true,
-        })
-    });
+    let watch = Watch {
+        package,
+        promise: value,
+        native,
+        settle,
+        handle_result: true,
+    };
+    // already settled: `await` resumes on the next native tick, as in Node, not after the native microtasks drain
+    match watch_outcome(&watch) {
+        Ok(Some(result)) => settle_native(native, settle, result),
+        _ => WATCHES.with(|w| w.borrow_mut().push(watch)),
+    }
     true
 }
 
@@ -10663,29 +10680,34 @@ fn pump_watches() -> usize {
     0
 }
 
+/// The result a watch settles its native promise with; `None` while the watched Promise is pending.
+fn watch_outcome(w: &Watch) -> Result<Option<Result<String, String>>, HostError> {
+    with_package(w.package, |p| {
+        let Some(state) = p.interp.promise_state(&w.promise) else {
+            return Ok(None);
+        };
+        Ok(Some(match state {
+            Ok(v) if w.handle_result => Ok(store_handle(w.package, v).to_string()),
+            Ok(v) => from_value(&mut p.interp, &v, 0)
+                .map(|n| n.to_json_keeping_undefined())
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(match frame_error(&mut p.interp, &e).ok().flatten() {
+                Some((_, framed, _)) => framed,
+                None => from_value(&mut p.interp, &e, 0)
+                    .map(|n| n.to_json())
+                    .unwrap_or_default(),
+            }),
+        }))
+    })
+}
+
 /// Settle every watched Promise that left Pending; returns how many settled.
 fn settle_watches() -> usize {
     let watches = WATCHES.with(|w| std::mem::take(&mut *w.borrow_mut()));
     let mut waiting = Vec::new();
     let mut settled = Vec::new();
     for w in watches {
-        let state = with_package(w.package, |p| {
-            let Some(state) = p.interp.promise_state(&w.promise) else {
-                return Ok(None);
-            };
-            Ok(Some(match state {
-                Ok(v) if w.handle_result => Ok(store_handle(w.package, v).to_string()),
-                Ok(v) => from_value(&mut p.interp, &v, 0)
-                    .map(|n| n.to_json_keeping_undefined())
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(match frame_error(&mut p.interp, &e).ok().flatten() {
-                    Some((_, framed, _)) => framed,
-                    None => from_value(&mut p.interp, &e, 0)
-                        .map(|n| n.to_json())
-                        .unwrap_or_default(),
-                }),
-            }))
-        });
+        let state = watch_outcome(&w);
         match state {
             Ok(None) => waiting.push(w),
             Ok(Some(result)) => settled.push((w, result)),
@@ -11225,9 +11247,11 @@ mod live_result_lease_tests {
         // a Promise nothing can settle is kept as it is (Node returns it pending), not thrown as "never settled"
         let kept = awaited_held(&mut it, pending.clone()).ok().unwrap();
         assert!(it.is_promise(&kept) && it.promise_state(&kept).is_none());
-        // a settled one is unwrapped as before
+        // a settled one stays a Promise too: `.then` and `console.log` see what Node does
         let done = object(&mut it, "Promise.resolve(7)");
         let value = awaited_held(&mut it, done).ok().unwrap();
+        assert!(it.is_promise(&value));
+        let value = awaited(&mut it, value).ok().unwrap();
         assert_eq!(it.to_str(&value).to_string(), "7");
         // the strict path still reports a Promise that never settles
         assert!(awaited(&mut it, pending).is_err());
