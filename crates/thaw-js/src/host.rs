@@ -6608,22 +6608,19 @@ pub(crate) fn awaited(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     }
 }
 
-/// `awaited` for a call whose result is kept as a handle: a Promise that its jobs do not settle is kept as it is
-/// (Node returns it pending) and the host does not run the loop for it; the caller suspends on the handle.
+/// `awaited` for a call whose result is kept as a handle: a Promise is returned as it is, settled or not (as in
+/// Node, `p.then` and `console.log(p)` see a Promise); the caller suspends on the handle and the host runs no jobs.
 fn awaited_held(it: &mut Interp, v: Value) -> Result<Value, HostError> {
-    let was_handled = match &v {
-        Value::Object(o) => match &*o.kind.borrow() {
-            Kind::Promise(d) => d.handled,
-            _ => true,
-        },
-        _ => true,
+    let unhandled = match &v {
+        Value::Object(o) => matches!(&*o.kind.borrow(), Kind::Promise(d) if !d.handled),
+        _ => false,
     };
-    let out = settled_now(it, v)?;
-    if !was_handled && it.is_promise(&out) {
-        // nobody observed it yet: a rejection nobody handles is reported as unhandled, like Node
-        it.watch_rejection(&out);
+    if unhandled {
+        // the compiled code may never look at it: a rejection nobody handles is reported as unhandled, like Node
+        it.mark_handled(&v);
+        it.watch_rejection(&v);
     }
-    Ok(out)
+    Ok(v)
 }
 
 /// The value of `v` if its jobs fulfil it now; a Promise still pending, or rejected, is returned as it is (the call
@@ -6664,6 +6661,9 @@ fn is_function_value(v: &Value) -> bool {
 /// function or class as Node prints it, and an object's `Symbol.for('nodejs.util.inspect.custom')`
 /// result when it is a string. A failing getter or custom inspector falls back to `String(v)`.
 fn console_text(it: &mut Interp, v: &Value) -> String {
+    if it.is_promise(v) {
+        return it.inspect(v, false);
+    }
     if let Value::Object(o) = v {
         if it.tagged_plain(o).is_some() {
             return it.inspect(v, false);
@@ -11219,9 +11219,11 @@ mod live_result_lease_tests {
         // a Promise nothing can settle is kept as it is (Node returns it pending), not thrown as "never settled"
         let kept = awaited_held(&mut it, pending.clone()).ok().unwrap();
         assert!(it.is_promise(&kept) && it.promise_state(&kept).is_none());
-        // a settled one is unwrapped as before
+        // a settled one stays a Promise too: `.then` and `console.log` see what Node does
         let done = object(&mut it, "Promise.resolve(7)");
         let value = awaited_held(&mut it, done).ok().unwrap();
+        assert!(it.is_promise(&value));
+        let value = awaited(&mut it, value).ok().unwrap();
         assert_eq!(it.to_str(&value).to_string(), "7");
         // the strict path still reports a Promise that never settles
         assert!(awaited(&mut it, pending).is_err());
@@ -12006,8 +12008,8 @@ mod class_symbol_thenable_tests {
         );
     }
 
-    /// A function called by name (`callDynamic`) whose result is a thenable is assimilated like a Promise
-    /// (the first `resolve` wins), not handed back as an object.
+    /// A function called by name (`callDynamic`) whose result is a thenable is assimilated into a Promise
+    /// (the first `resolve` wins), which comes back live so `.then` and `await` both work on it.
     #[test]
     fn named_call_adopts_a_thenable_result() {
         let script = CString::new(
@@ -12019,11 +12021,20 @@ mod class_symbol_thenable_tests {
         let wire = CString::new(r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap();
         let result = thaw_tjs_call_graph_result(name.as_ptr(), wire.as_ptr());
         assert!(result.error.is_null());
-        let text = unsafe { CStr::from_ptr(result.value) }
+        let wire = unsafe { CStr::from_ptr(result.value) }
             .to_str()
             .unwrap()
             .to_owned();
-        assert!(text.contains("84"), "{text}");
+        let id = wire
+            .split(r#"{"hdo":"#)
+            .nth(1)
+            .and_then(|tail| tail.split('}').next())
+            .and_then(|id| id.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("a live Promise: {wire}"));
+        let settled = thaw_tjs_resolve_handle_handle_result(id);
+        assert!(settled.error.is_null());
+        let text = unsafe { CStr::from_ptr(thaw_tjs_handle_to_string(settled.value)) };
+        assert_eq!(text.to_str(), Ok("84"));
     }
 
     #[test]
@@ -12121,7 +12132,7 @@ mod handle_value_graph_await_tests {
     }
 
     #[test]
-    fn call_handle_value_graph_result_awaits_a_returned_promise() {
+    fn call_handle_value_graph_result_keeps_a_returned_promise_live() {
         let f = function_handle("return Promise.resolve(5)");
         let argument = function_handle("return 1");
         let result = thaw_tjs_call_handle_value_graph_result(f, argument);
@@ -12130,7 +12141,16 @@ mod handle_value_graph_await_tests {
             .to_str()
             .unwrap()
             .to_owned();
-        assert!(wire.contains(r#""root":{"v":5}"#), "{wire}");
+        let id = wire
+            .split(r#"{"hdo":"#)
+            .nth(1)
+            .and_then(|tail| tail.split('}').next())
+            .and_then(|id| id.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("a live Promise: {wire}"));
+        let settled = thaw_tjs_resolve_handle_handle_result(id);
+        assert!(settled.error.is_null());
+        let text = unsafe { CStr::from_ptr(thaw_tjs_handle_to_string(settled.value)) };
+        assert_eq!(text.to_str(), Ok("5"));
     }
 
     #[test]

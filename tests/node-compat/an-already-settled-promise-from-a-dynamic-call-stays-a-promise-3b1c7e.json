@@ -1,0 +1,5 @@
+{
+  "name": "an already settled promise from a dynamic call stays a promise",
+  "expect": "matched",
+  "source": "import * as u from 'node:util'; const m: any = u; const P: any = new Function('return Promise.resolve(3)'); async function main(): Promise<void> { console.log(await P()); const p = m.promisify((cb: any) => cb(null, 5))(); console.log(p); p.then((v: any) => console.log('then', v)); const q = P(); console.log(q, q instanceof Promise); P().then((v: any) => console.log('then2', v)).finally(() => console.log('fin')); console.log('sync'); }"
+}
