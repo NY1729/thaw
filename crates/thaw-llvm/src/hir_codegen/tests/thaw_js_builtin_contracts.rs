@@ -46,21 +46,30 @@ fn thaw_js_callback_types_include_rest_parameter_callables() {
 fn routed_class_method_takes_a_rest_callback_and_registers_a_closure_identity() {
     let new = hex("$new$k::Emitter$arity0");
     let on = hex("$method$k::Emitter$on$overload0$arity2");
-    let source = format!(
-        "declare function __thaw_typed_tjs_{new}(): JsValue;
-         declare function __thaw_typed_tjs_{on}(receiver: JsValue, event: Json, listener: (...args: Json[]) => void): JsValue;
-         function main(): void {{
-           const emitter = __thaw_typed_tjs_{new}();
-           __thaw_typed_tjs_{on}(emitter, \"x\", (...args: Json[]): void => {{ console.log(args.length); }});
-         }}"
-    );
-    let (uses_thaw_js, ir) = compile_routed(&source, "thaw_js_class_rest_callback");
-    assert!(uses_thaw_js, "{ir}");
-    assert!(ir.contains("@thaw_tjs_class_call("), "{ir}");
-    assert!(ir.contains("__thaw_tjs_cb__"), "{ir}");
-    // the same closure registered for `on` and `off` is one callback
-    assert!(ir.contains("@thaw_tjs_callback_identity("), "{ir}");
-    assert!(ir.contains("call i64 @thaw_tjs_register_callback("), "{ir}");
+    let routed = |closure: &str| {
+        let source = format!(
+            "declare function __thaw_typed_tjs_{new}(): JsValue;
+             declare function __thaw_typed_tjs_{on}(receiver: JsValue, event: Json, listener: (...args: Json[]) => void): JsValue;
+             function main(): void {{
+               const emitter = __thaw_typed_tjs_{new}();
+               __thaw_typed_tjs_{on}(emitter, \"x\", {closure});
+             }}"
+        );
+        let (uses_thaw_js, ir) = compile_routed(&source, "thaw_js_class_rest_callback");
+        assert!(uses_thaw_js, "{ir}");
+        assert!(ir.contains("@thaw_tjs_class_call("), "{ir}");
+        // the same closure registered for `on` and `off` is one callback
+        assert!(ir.contains("call void @thaw_tjs_callback_identity("), "{ir}");
+        ir
+    };
+    // an `any` rest may be handed a function: live arguments
+    let live = routed("(...args: Json[]): void => { console.log(args.length); }");
+    assert!(live.contains("@thaw_tjs_register_native_callback_graph("), "{live}");
+    assert!(live.contains("__thaw_tjs_handle__"), "{live}");
+    // a typed parameter keeps the JSON-text route
+    let text = routed("(x: number): void => { console.log(x); }");
+    assert!(text.contains("__thaw_tjs_cb__"), "{text}");
+    assert!(text.contains("call i64 @thaw_tjs_register_callback("), "{text}");
 }
 
 #[test]
