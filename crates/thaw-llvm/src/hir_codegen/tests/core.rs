@@ -2576,6 +2576,31 @@ fn js_data_calls_do_not_run_queued_ticks() {
     );
 }
 
+/// The engine's jobs and compiled continuations share one microtask queue: jobs queued before an `await`
+/// run before it resumes, and a `nextTick` queued by a job waits until the whole queue is empty (the
+/// output is Node 22's).
+#[test]
+fn js_and_native_jobs_share_one_microtask_queue() {
+    let source = r#"
+        function main(): void {
+            loadScript(
+                "globalThis.queueAll = function () { Promise.resolve({ then(r) { console.log('then'); r(1); } }); Promise.resolve().then(() => { process.nextTick(() => console.log('tick')); console.log('micro'); }); };"
+            );
+            run();
+        }
+        async function run(): Promise<void> {
+            callDynamic("queueAll", JSON.parse("[]"));
+            await null;
+            console.log('native');
+            Promise.resolve().then(() => console.log('later'));
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "js_shared_queue"),
+        "then\nmicro\nnative\nlater\ntick\n"
+    );
+}
+
 #[test]
 fn js_dynamic_property_first_boundary_preserves_exact_getter_throws() {
     let source = r#"
