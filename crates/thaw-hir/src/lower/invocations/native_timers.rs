@@ -99,6 +99,26 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// `((f) => () => { f(); })(callback)`.
+    fn discard_result(&mut self, callback: HirExpr) -> Result<HirExpr, String> {
+        let original = self.infer_expr_type(&callback)?;
+        let name = format!("__thaw_timer_callback_{}", self.next_binding);
+        self.next_binding += 1;
+        let parameter = HirParam { name: name.clone(), ty: original };
+        let body = HirExpr::Block(vec![
+            HirStmt::Expr(HirExpr::Call(Box::new(HirExpr::Var(name)), Vec::new())),
+            HirStmt::Return(None),
+        ]);
+        let wrapper = HirExpr::Lambda(vec![parameter.clone()], Vec::new(), HirType::Void, Box::new(body));
+        let binder = HirExpr::Lambda(
+            Vec::new(),
+            vec![parameter],
+            HirType::Function(Vec::new(), Box::new(HirType::Void)),
+            Box::new(HirExpr::Block(vec![HirStmt::Return(Some(wrapper))])),
+        );
+        Ok(HirExpr::Call(Box::new(binder), vec![callback]))
+    }
+
     fn lower_native_timer_set(&mut self, call: &CallExpr) -> Result<HirExpr, String> {
         let kind = self
             .native_timer_set_kind(&Expr::Call(call.clone()))
@@ -110,16 +130,18 @@ impl<'a> FnLowerer<'a> {
         let returns_timer_value = |ret: &HirType| matches!(ret, HirType::Void | HirType::F64 | HirType::Bool | HirType::Undefined);
         // The timer calls its callback with no arguments, so an all-optional callable (a Promise
         // resolve function) is adapted to the plain zero-argument ABI.
-        let callback = match self.infer_expr_type(&callback)? {
-            HirType::Function(params, ret) if params.is_empty() && returns_timer_value(&ret) => callback,
+        let (callback, ret) = match self.infer_expr_type(&callback)? {
+            HirType::Function(params, ret) if params.is_empty() => (callback, ret),
             HirType::CallableFunction(params, _, None, ret)
-                if params.iter().all(|ty| matches!(ty, HirType::Optional(_)))
-                    && returns_timer_value(&ret) =>
+                if params.iter().all(|ty| matches!(ty, HirType::Optional(_))) =>
             {
-                self.normalize_promise_callback(callback, &[])?
+                (self.normalize_promise_callback(callback, &[])?, ret)
             }
             other => return Err(format!("native timer callback has type {other:?}")),
         };
+        // The timer ignores what its callback returns, but the timer ABI is a void call: any
+        // result that is not a plain register value is dropped by a wrapper.
+        let callback = if returns_timer_value(&ret) { callback } else { self.discard_result(callback)? };
         let delay = match call.args.get(1) {
             Some(argument) => {
                 let delay = self.lower_expr_with_expected_type(&argument.expr, Some(&HirType::F64))?;

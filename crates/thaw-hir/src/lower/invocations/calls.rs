@@ -6685,6 +6685,8 @@ impl<'a> FnLowerer<'a> {
                 | "console.groupCollapsed"
                 | "console.dirxml"
         ) {
+            // An element read (`a[0]`) becomes a bounds-checked read first, then is tagged like any
+            // other computed value below.
             args = args.into_iter().map(|arg| match arg {
                 HirExpr::TypedIndex(array, index, element)
                     if matches!(self.infer_expr_type(&array), Ok(HirType::Array(_))) => {
@@ -6695,6 +6697,9 @@ impl<'a> FnLowerer<'a> {
                             *index,
                         )
                     }
+                other => Ok(other),
+            }).collect::<Result<Vec<_>, String>>()?;
+            args = args.into_iter().map(|arg| match arg {
                 // `Bytes` is erased to `Array(F64)` after lowering; tag it so the console
                 // prints `<Buffer ..>` like Node instead of a number array.
                 other if matches!(self.infer_expr_type_inner(&other), Ok(HirType::Bytes)) => Ok(
@@ -6727,13 +6732,18 @@ impl<'a> FnLowerer<'a> {
                     || (matches!(&other, HirExpr::Var(_))
                         && self.infer_expr_type_inner(&other).is_ok_and(|ty| type_contains_bytes(&ty))))
                     && !matches!(&other, HirExpr::Call(callee, _) if matches!(callee.as_ref(), HirExpr::Var(name) if name.starts_with("__thaw_console_")))
-                    && matches!(self.infer_expr_type_inner(&other), Ok(HirType::Array(_) | HirType::Object(_) | HirType::Tuple(_) | HirType::Map(..) | HirType::Set(_) | HirType::Dictionary(_) | HirType::Promise(_))) => {
+                    && self.infer_expr_type_inner(&other).is_ok_and(|ty| match ty {
+                        HirType::Array(_) | HirType::Object(_) | HirType::Tuple(_) | HirType::Map(..) | HirType::Set(_) | HirType::Dictionary(_) | HirType::Promise(_) => true,
+                        // `Buffer | undefined` (`a.at(0)`, `a.find(..)`, an element read).
+                        HirType::Optional(_) | HirType::Nullable(_) | HirType::Nullish(_) | HirType::Union(_) => type_contains_bytes(&ty),
+                        _ => false,
+                    }) => {
                     let ty = self.infer_expr_type_inner(&other)?;
                     Ok(HirExpr::Call(Box::new(HirExpr::Var("__thaw_console_typed".into())),
                         vec![HirExpr::TypedClosure(ty, Box::new(other))]))
                 }
                 other => Ok(other),
-            }).collect::<Result<Vec<_>, _>>()?;
+            }).collect::<Result<Vec<_>, String>>()?;
         }
 
         match callee_name.as_str() {

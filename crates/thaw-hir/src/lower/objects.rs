@@ -31,6 +31,9 @@ fn expected_object_fields(expected: &HirType) -> Option<&[(Symbol, HirType)]> {
     }
 }
 
+/// A member expression rewritten to read its receiver from a binding, and that binding.
+type BoundMember = (MemberExpr, (Symbol, HirType, HirExpr));
+
 impl<'a> FnLowerer<'a> {
     pub(super) fn object_method_receiver_fields(ty: &HirType) -> Option<&[(Symbol, HirType)]> {
         let HirType::NonArrowReceiver(inner) = ty else { return None };
@@ -2931,6 +2934,107 @@ impl<'a> FnLowerer<'a> {
         })
     }
 
+    /// Getter read on a receiver that is not a plain binding (`a[0].x`, `o.c.x`, `a.find(f)?.x`).
+    /// Getter dispatch names its receiver, so the value is evaluated once into a temporary.
+    fn read_class_getter(
+        &mut self,
+        receiver: &HirExpr,
+        ty: &HirType,
+        property: &str,
+    ) -> Result<Option<HirExpr>, String> {
+        let Some(owner) = self.class_instance_accessor_owner(ty, property) else { return Ok(None) };
+        let symbol = class_getter_symbol(&owner, property, false);
+        if self.signatures.get(&symbol).is_none_or(|signature| signature.accessor_owner.as_deref() != Some(owner.as_str())) {
+            return Ok(None);
+        }
+        let name = format!("__thaw_getter_receiver_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), ty.clone());
+        let value = self.call_class_instance_getter(&owner, property, HirExpr::Var(name.clone()));
+        self.wrap_call_argument_bindings(value, &[(name, ty.clone(), receiver.clone())]).map(Some)
+    }
+
+    /// Write counterpart of [`Self::read_class_getter`]: `a[i++].x += 1` becomes a write through a
+    /// temporary that holds the receiver, which the setter dispatch then handles like any binding.
+    fn bind_accessor_receiver(
+        &mut self,
+        member: &MemberExpr,
+    ) -> Result<Option<BoundMember>, String> {
+        if matches!(peel_type_wrappers(&member.obj), Expr::Ident(_) | Expr::This(_)) {
+            return Ok(None);
+        }
+        let Some(property) = member_property_name(&member.prop) else { return Ok(None) };
+        let getter = class_getter_symbol("", &property, false).split_off("__thaw_class_".len());
+        let setter = class_setter_symbol("", &property, false).split_off("__thaw_class_".len());
+        if !self.signatures.keys().any(|symbol| symbol.ends_with(&getter) || symbol.ends_with(&setter)) {
+            return Ok(None);
+        }
+        let receiver = self.lower_member_receiver(&member.obj)?;
+        let receiver_type = self.infer_expr_type(&receiver)?;
+        let (receiver, receiver_type) = self.unwrap_required_optional_member(
+            receiver,
+            receiver_type,
+            &property,
+            self.receiver_requires_narrowing(&member.obj),
+        )?;
+        if self.class_instance_accessor_owner(&receiver_type, &property).is_none() {
+            return Ok(None);
+        }
+        let name = format!("__thaw_accessor_write_receiver_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), receiver_type.clone());
+        let mut rebound = member.clone();
+        *rebound.obj = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(name.as_str().into(), member.span));
+        Ok(Some((rebound, (name, receiver_type, receiver))))
+    }
+
+    /// `c.x += r` on an instance accessor is `c.x = c.x + r` (`c.x || (c.x = r)` for the
+    /// short-circuiting forms). `member.obj` is a binding, so naming it twice evaluates nothing twice.
+    fn expand_accessor_compound_assign(
+        &mut self,
+        member: &MemberExpr,
+        assign: &swc_ecma_ast::AssignExpr,
+    ) -> Result<Option<Expr>, String> {
+        let Some(operator) = assign.op.to_update() else { return Ok(None) };
+        if !matches!(peel_type_wrappers(&member.obj), Expr::Ident(_) | Expr::This(_)) {
+            return Ok(None);
+        }
+        let Some(property) = member_property_name(&member.prop) else { return Ok(None) };
+        let binding = match peel_type_wrappers(&member.obj) {
+            Expr::Ident(receiver) => self.resolve_binding(receiver.sym.as_ref()),
+            _ => self.resolve_binding("this"),
+        };
+        if !self.scope.contains_key(&binding) {
+            return Ok(None);
+        }
+        let receiver = self.lower_member_receiver(&member.obj)?;
+        let receiver_type = self.infer_expr_type(&receiver)?;
+        let (_, receiver_type) = self.unwrap_required_optional_member(
+            receiver,
+            receiver_type,
+            &property,
+            self.receiver_requires_narrowing(&member.obj),
+        )?;
+        if self.class_instance_accessor_owner(&receiver_type, &property).is_none() {
+            return Ok(None);
+        }
+        let read = Box::new(Expr::Member(member.clone()));
+        let mut write = assign.clone();
+        write.op = swc_ecma_ast::AssignOp::Assign;
+        let logical = matches!(
+            operator,
+            swc_ecma_ast::BinaryOp::LogicalAnd | swc_ecma_ast::BinaryOp::LogicalOr | swc_ecma_ast::BinaryOp::NullishCoalescing
+        );
+        Ok(Some(if logical {
+            let right = Box::new(Expr::Paren(swc_ecma_ast::ParenExpr { span: assign.span, expr: Box::new(Expr::Assign(write)) }));
+            Expr::Bin(swc_ecma_ast::BinExpr { span: assign.span, op: operator, left: read, right })
+        } else {
+            let right = Box::new(Expr::Paren(swc_ecma_ast::ParenExpr { span: assign.span, expr: assign.right.clone() }));
+            write.right = Box::new(Expr::Bin(swc_ecma_ast::BinExpr { span: assign.span, op: operator, left: read, right }));
+            Expr::Assign(write)
+        }))
+    }
+
     fn assert_class_accessor_receiver(&self, receiver: HirExpr, owner: &str) -> HirExpr {
         HirExpr::Call(
             Box::new(HirExpr::Var("__thaw_assert_class_identity".into())),
@@ -3542,6 +3646,11 @@ impl<'a> FnLowerer<'a> {
                 let obj_ty = self.infer_expr_type(&obj)?;
                 let (obj, obj_ty) =
                     self.unwrap_required_optional_member(obj, obj_ty, "computed property", self.receiver_requires_narrowing(&member.obj))?;
+                if let Expr::Lit(Lit::Str(name)) = computed.expr.as_ref() {
+                    if let Some(read) = self.read_class_getter(&obj, &obj_ty, &name.value.to_string_lossy())? {
+                        return Ok(read);
+                    }
+                }
                 // `fn[key]`: a function value's properties live on its JS wrapper.
                 let (obj, obj_ty) = if is_function_value_type(&obj_ty) {
                     (self.coerce_to_declared(&HirType::JsValue, obj)?, HirType::JsValue)
@@ -3956,6 +4065,9 @@ impl<'a> FnLowerer<'a> {
                 };
                 let (obj, obj_ty) =
                     self.unwrap_required_optional_member(obj, obj_ty, prop.sym.as_ref(), self.receiver_requires_narrowing(&member.obj))?;
+                if let Some(read) = self.read_class_getter(&obj, &obj_ty, prop.sym.as_ref())? {
+                    return Ok(read);
+                }
                 // An unwrapped optional buffer (`arr[i]` of a `Buffer[]`) reads its properties as an array.
                 let obj_ty = match obj_ty {
                     HirType::Bytes => HirType::Array(Box::new(HirType::F64)),
@@ -4618,7 +4730,16 @@ impl<'a> FnLowerer<'a> {
             2 => HirExpr::NullishValue(Box::new(bound.clone()), payload.as_ref().clone()),
             _ => unreachable!(),
         };
+        let getter = match member_property_name(&member.prop) {
+            Some(property) => self.read_class_getter(&unwrapped, &payload, &property)?,
+            None => None,
+        };
         let (access, field_type) = match payload.as_ref() {
+            _ if getter.is_some() => {
+                let access = getter.expect("checked above");
+                let ty = self.infer_expr_type_inner(&access)?;
+                (access, ty)
+            }
             HirType::Object(fields) => {
                 let field = match &member.prop {
                     MemberProp::Ident(field) => field.sym.to_string(),

@@ -1,0 +1,5 @@
+{
+  "name": "a timer callback may return a value",
+  "expect": "matched",
+  "source": "async function later(): Promise<number> { console.log(\"later\"); return 1; }\nfunction named(): string { console.log(\"named\"); return \"x\"; }\nclass C { n = 0; bump(): number { return ++this.n; } }\nfunction main(): void {\n  const c = new C();\n  setTimeout(named, 1);\n  setTimeout(later, 2);\n  setTimeout(() => c.bump(), 3);\n  setTimeout(() => Promise.resolve(3), 4);\n  setImmediate(() => c);\n  setTimeout(() => console.log(c.n), 20);\n}\n"
+}

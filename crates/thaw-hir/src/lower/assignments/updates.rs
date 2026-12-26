@@ -295,6 +295,14 @@ impl<'a> FnLowerer<'a> {
                 });
             }
         }
+        if let Expr::Member(member) = update.arg.as_ref() {
+            if let Some((rebound, binding)) = self.bind_accessor_receiver(member)? {
+                let mut rewritten = update.clone();
+                *rewritten.arg = Expr::Member(rebound);
+                let result = self.lower_update(&rewritten)?;
+                return self.wrap_call_argument_bindings(result, &[binding]);
+            }
+        }
         if self.unbound_this_context {
             if let Expr::Member(member) = update.arg.as_ref() {
                 if matches!(member.obj.as_ref(), Expr::This(_)) {

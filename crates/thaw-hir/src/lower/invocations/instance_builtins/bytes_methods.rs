@@ -2206,6 +2206,29 @@ impl<'a> FnLowerer<'a> {
         Ok(HirExpr::Call(Box::new(HirExpr::Var("callDynamicValue".into())), vec![function, argument]))
     }
 
+    /// Whether an `any` value can be read as a byte view: a native view, or a Buffer / Uint8Array that thaw-js
+    /// holds (an element of an `any[]`, which lives there). Only for readers: the latter may decode to a copy.
+    fn json_reads_as_bytes(json: HirExpr) -> HirExpr {
+        let call = |name: &str| HirExpr::Call(Box::new(HirExpr::Var(name.into())), vec![json.clone()]);
+        let is_uint8 = HirExpr::BinOp(
+            BinOp::EqEqEq,
+            Box::new(call("__thaw_json_object_tag")),
+            Box::new(HirExpr::Lit(HirLit::Str("[object Uint8Array]".into()))),
+        );
+        let held = HirExpr::Conditional(
+            Box::new(call("__thaw_json_is_buffer")),
+            Box::new(is_uint8),
+            Box::new(HirExpr::Lit(HirLit::Bool(false))),
+            HirType::Bool,
+        );
+        HirExpr::Conditional(
+            Box::new(call("__thaw_json_is_bytes")),
+            Box::new(HirExpr::Lit(HirLit::Bool(true))),
+            Box::new(held),
+            HirType::Bool,
+        )
+    }
+
     /// A live typed array / ArrayBuffer argument (a thaw-js value) read once as a byte view over the engine's store.
     /// Anything else a live value holds (an object that merely inherits from `Buffer`) is Node's `ERR_INVALID_ARG_TYPE`.
     fn live_bytes_argument(&mut self, value: HirExpr, name: &str) -> Result<HirExpr, String> {
@@ -2237,7 +2260,7 @@ impl<'a> FnLowerer<'a> {
         let HirExpr::ThrowValue(message, _) = thrown else { unreachable!("bytes_error_throw builds a ThrowValue") };
         let empty = HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_alloc".into())), vec![HirExpr::Lit(HirLit::F64(0.0))]);
         let guarded = HirExpr::Conditional(
-            Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_is_bytes".into())), vec![json])),
+            Box::new(Self::json_reads_as_bytes(json)),
             Box::new(bytes),
             Box::new(HirExpr::ThrowValue(message, Box::new(empty))),
             HirType::Bytes,
