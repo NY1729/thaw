@@ -570,10 +570,45 @@ fn typed_dynamic_rest_declaration(
             "    if ({rest_name}.length === {rest_count}) {{ {call} }}\n"
         ));
     }
-    let smallest = *arities.first().expect("arities always has at least one entry");
-    let arguments = render_arguments(smallest).join(", ");
-    let call = call_and_return(format!("{base_symbol}__arity_{smallest}({arguments})"));
-    declarations.push_str(&format!("    {call}\n}}\n"));
+    // A wrapper kept as a value (`const j = path.join`) is called with counts no call site showed: those
+    // reach the real function with all the arguments. A native addon has no such lookup by name.
+    let conversion = match ret_ty {
+        thaw_hir::HirType::F64 => Some(("callDynamicValue", "Number")),
+        thaw_hir::HirType::Str => Some(("callDynamicValue", "String")),
+        thaw_hir::HirType::Bool => Some(("callDynamicValue", "Boolean")),
+        thaw_hir::HirType::Json | thaw_hir::HirType::Void => Some(("callDynamicValue", "")),
+        thaw_hir::HirType::JsValue
+        | thaw_hir::HirType::Function(..)
+        | thaw_hir::HirType::CallableFunction(..) => Some(("callDynamicValueHandle", "")),
+        _ => None,
+    };
+    if let Some((invoke, convert)) = conversion.filter(|_| !napi) {
+        let symbol = String::from_utf8(
+            (0..encoded.find("__").unwrap_or(encoded.len()))
+                .step_by(2)
+                .map(|index| u8::from_str_radix(&encoded[index..index + 2], 16).ok())
+                .collect::<Option<Vec<_>>>()?,
+        )
+        .ok()?;
+        let call = call_and_return(format!(
+            "{convert}({invoke}(getDynamicValue({symbol:?}), __thaw_all))"
+        ));
+        // the fixed arguments are collected under `Json[]` and concatenated: a literal mixing them with the spread
+        // takes its element type from the first one
+        let all = if fixed_params.is_empty() {
+            format!("[...{rest_name}]")
+        } else {
+            let fixed = fixed_params.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+            declarations.push_str(&format!("    const __thaw_head: Json[] = [{fixed}];\n"));
+            format!("__thaw_head.concat({rest_name})")
+        };
+        declarations.push_str(&format!("    const __thaw_all: Json = {all};\n    {call}\n}}\n"));
+    } else {
+        let smallest = *arities.first().expect("arities always has at least one entry");
+        let arguments = render_arguments(smallest).join(", ");
+        let call = call_and_return(format!("{base_symbol}__arity_{smallest}({arguments})"));
+        declarations.push_str(&format!("    {call}\n}}\n"));
+    }
 
     typed_dynamic_callable_adapter(
         encoded,

@@ -1,0 +1,5 @@
+{
+  "name": "Buffer compare and write on an any receiver",
+  "expect": "matched",
+  "source": "function run(v: any) {\n  console.log(v.compare(Buffer.from(\"abd\")), v.compare(v), v.compare(Buffer.from(\"abb\")), v.compare(Buffer.from(\"xabc\"), 1), v.equals(v));\n  console.log(v.write(\"z\", 0), v.toString(), v.writeUInt8(66, 1), v.toString(), v.readUInt8(0));\n  try { v.compare(\"x\"); } catch (e: any) { console.log(e.code); }\n}\nfunction main() {\n  run(Buffer.from(\"abc\"));\n  const list: any[] = [Buffer.from(\"abc\")];\n  run(list[0]);\n  const o: any = { compare(a: number) { return a + 1; } };\n  console.log(o.compare(1));\n}\n"
+}

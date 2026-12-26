@@ -1,0 +1,5 @@
+{
+  "name": "a rest any listener receives functions and keeps its identity",
+  "expect": "matched",
+  "source": "import EventEmitter from 'events';\nfunction main(): void {\n  const e = new EventEmitter();\n  const l = (...args: any[]) => { console.log(args.length, typeof args[0], typeof args[1]); };\n  e.on('x', l);\n  e.emit('x', () => 1, 2);\n  console.log(e.listeners('x')[0] === l, e.listenerCount('x', l));\n  e.removeListener('x', l);\n  console.log(e.listenerCount('x'));\n  e.on('y', (...args) => { console.log(args.length); args[0](); });\n  e.emit('y', () => console.log('called'));\n  e.once('z', (...a: any[]) => { console.log(a.length, typeof a[0]); });\n  e.emit('z', function named() {});\n}\n"
+}

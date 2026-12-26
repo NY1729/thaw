@@ -3080,16 +3080,22 @@ impl<'ctx> HirCompiler<'ctx> {
     }
 
     /// A listener declared with a rest signature (`(...args: any[]) => void`) whose own closure takes a
-    /// bare `Json` or `JsValue` parameter (an `any` the closure uses as a live value) must see live arguments, so it takes the graph route by its own type. The
-    /// rest-to-fixed adapter HIR wraps such a closure in is peeled: the user closure is registered.
+    /// bare `Json` or `JsValue` parameter or rest element (an `any` the closure uses as a live value, a function
+    /// included) must see live arguments, so it takes the graph route by its own type, as does one with no parameters. The rest-to-fixed adapter HIR
+    /// wraps such a closure in is peeled: the user closure is registered, so it stays one JS function.
     fn live_json_listener<'a>(&self, arg: &'a HirExpr, declared: &HirType) -> Option<&'a HirExpr> {
         let rest_declared = matches!(declared, HirType::CallableFunction(_, _, Some(_), _))
             || matches!(declared, HirType::Optional(inner) if matches!(inner.as_ref(), HirType::CallableFunction(_, _, Some(_), _)));
         let takes_live_json = |closure: &HirExpr| {
-            matches!(
-                self.expr_hir_type(closure),
-                Some(HirType::Function(params, _)) if params.iter().any(|param| matches!(param, HirType::Json | HirType::JsValue))
-            )
+            let live = |param: &HirType| matches!(param, HirType::Json | HirType::JsValue);
+            match self.expr_hir_type(closure) {
+                // no parameters: the arguments are unread, and the JSON-text rest route would still convert them
+                Some(HirType::Function(params, _)) => params.is_empty() || params.iter().any(live),
+                Some(HirType::CallableFunction(params, _, rest, _)) => {
+                    params.iter().any(live) || rest.is_some_and(|element| live(&element))
+                }
+                _ => false,
+            }
         };
         if !rest_declared {
             return None;

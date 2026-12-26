@@ -1,0 +1,5 @@
+{
+  "name": "Buffer search takes an encoding and a negative offset",
+  "expect": "matched",
+  "source": "function main() {\n  const v: any = Buffer.from(\"hello\");\n  console.log(v.indexOf(new Uint8Array([108])), v.lastIndexOf(\"6c\", \"hex\"), v.indexOf(\"l\", 3), v.lastIndexOf(\"l\", -3), v.indexOf(new Uint8Array([111]), 1));\n  const enc = \"he\" + \"x\";\n  console.log(v.indexOf(\"6c\", 0, enc), v.lastIndexOf(\"6c\", 4, enc));\n  stat();\n}\nfunction stat() {\n  const b = Buffer.from(\"hello\");\n  console.log(b.indexOf(\"6c\", \"hex\"), b.lastIndexOf(\"6c\", \"hex\"), b.includes(\"6f\", \"hex\"), b.indexOf(\"bG8=\", \"base64\"), b.indexOf(\"l\", \"utf8\"), b.indexOf(\"l\", -2), b.indexOf(\"h\", -99), b.lastIndexOf(\"l\", -99), b.lastIndexOf(108, -2));\n}\n"
+}

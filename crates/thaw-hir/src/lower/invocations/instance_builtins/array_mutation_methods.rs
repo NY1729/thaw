@@ -1834,14 +1834,22 @@ impl<'a> FnLowerer<'a> {
                             .collect::<Vec<_>>();
                         self.next_binding += 1;
                         let [json, needle, index, length] = [&names[0], &names[1], &names[2], &names[3]];
-                        let needle_type = self.infer_expr_type(&arguments[0])?;
-                        for (name, ty) in [(json, HirType::Json), (needle, needle_type.clone()), (index, HirType::F64), (length, HirType::F64)] {
+                        // Every branch below reads the arguments from these bindings, so each is evaluated once.
+                        let mut argument_bindings = Vec::new();
+                        for (position, argument) in arguments.iter().enumerate() {
+                            let name = if position == 0 { needle.clone() } else { format!("{needle}_{position}") };
+                            // `_inner` keeps a `Buffer` needle typed as bytes, not as a number array.
+                            let ty = self.infer_expr_type_inner(argument)?;
+                            self.scope.insert(name.clone(), ty.clone());
+                            argument_bindings.push((name, ty, argument.clone()));
+                        }
+                        for (name, ty) in [(json, HirType::Json), (index, HirType::F64), (length, HirType::F64)] {
                             self.scope.insert(name.clone(), ty);
                         }
                         let var = |name: &String| HirExpr::Var(name.clone());
                         let number = |value: f64| HirExpr::Lit(HirLit::F64(value));
-                        let from = match arguments.get(1) {
-                            Some(argument) => Some(self.coerce_primitive_to_number(argument.clone())?),
+                        let from = match argument_bindings.get(1) {
+                            Some((name, ..)) => Some(self.coerce_primitive_to_number(var(name))?),
                             None => None,
                         };
                         let string_result = {
@@ -1903,16 +1911,29 @@ impl<'a> FnLowerer<'a> {
                             Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_typeof".into())), vec![var(json)])),
                             Box::new(HirExpr::Lit(HirLit::Str("string".into()))));
                         let result = HirExpr::Conditional(
-                            Box::new(is_string), Box::new(string_result), Box::new(array_result), result_type);
-                        // A Buffer-shaped receiver searches its bytes (`indexOf('\r\n\r\n')` is a subsequence search).
-                        let result = if matches!(method.as_str(), "indexOf" | "lastIndexOf") {
-                            self.buffer_aware_select(json, &method, &call.args, call.span, false, result)?
+                            Box::new(is_string), Box::new(string_result), Box::new(array_result), result_type.clone());
+                        // A byte view (native, or a Buffer thaw-js holds, such as an element of an `any[]`)
+                        // searches its bytes (`indexOf('\r\n\r\n')` is a subsequence search). Read natively, so
+                        // that a search on an `any` string does not pull in the JS engine.
+                        let result = if matches!(method.as_str(), "indexOf" | "lastIndexOf" | "includes") {
+                            let bytes = self.coerce_to_declared(&HirType::Bytes, var(json))?;
+                            let needles = argument_bindings.iter().map(|(name, ..)| var(name)).collect();
+                            match self.lower_native_bytes_search(bytes, &method, needles, Vec::new()) {
+                                Ok(search) => HirExpr::Conditional(
+                                    Box::new(Self::json_reads_as_bytes(var(json))),
+                                    Box::new(search),
+                                    Box::new(result),
+                                    result_type,
+                                ),
+                                // A needle no byte search takes leaves the walk.
+                                Err(_) => result,
+                            }
                         } else {
                             result
                         };
                         let mut bindings = vec![(json.clone(), HirType::Json, receiver)];
                         bindings.extend(spread_bindings);
-                        bindings.push((needle.clone(), needle_type, arguments[0].clone()));
+                        bindings.extend(argument_bindings);
                         return self.wrap_call_argument_bindings(result, &bindings);
                     }
                     if receiver_type == HirType::Str {
