@@ -1,0 +1,5 @@
+{
+  "name": "a builtin in an array or compared with a dynamic value is the real function",
+  "expect": "matched",
+  "source": "import events from 'events';\nimport assert from 'assert';\nfunction main(): void {\n  const e = new events.EventEmitter();\n  const seen: any[] = [];\n  e.on('newListener', (name, listener) => { seen.push(listener); });\n  const hello = () => {};\n  e.on('hello', hello);\n  e.once('foo', assert.fail);\n  console.log(seen[1] === assert.fail, [assert.fail][0].name);\n  assert.deepStrictEqual(seen, [hello, assert.fail]);\n  console.log('ok');\n}\n"
+}

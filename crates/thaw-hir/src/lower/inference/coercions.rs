@@ -1310,6 +1310,17 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn coerce_to_declared_expanded(&mut self, declared: &HirType, value: HirExpr) -> Result<HirExpr, String> {
+        // A `node:*` builtin named as a value (`[assert.fail]`) is boxed into a dynamic slot as the real function,
+        // the same one `e.on('x', assert.fail)` passes, not as the typed wrapper around it.
+        if matches!(declared, HirType::Json | HirType::JsValue) {
+            if let Some(symbol) = builtin_wrapper_reference(&value) {
+                let real = HirExpr::Call(
+                    Box::new(HirExpr::Var("getDynamicValue".into())),
+                    vec![HirExpr::Lit(HirLit::Str(symbol))],
+                );
+                return if *declared == HirType::JsValue { Ok(real) } else { self.coerce_to_declared(declared, real) };
+            }
+        }
         if matches!(declared, HirType::Json | HirType::JsValue) {
             let actual = self.infer_expr_type(&value)?;
             if matches!(actual, HirType::Promise(_)) {

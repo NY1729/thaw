@@ -1,0 +1,5 @@
+{
+  "name": "a symbol inside a collection passed to the engine is the same symbol",
+  "expect": "matched",
+  "source": "import EventEmitter from 'events';\nimport assert from 'assert';\nfunction main(): void {\n  const s = Symbol('s');\n  const e = new EventEmitter();\n  e.on('foo', () => {});\n  e.on(s, () => {});\n  assert.deepStrictEqual(e.eventNames(), ['foo', s]);\n  console.log(['foo', s], { k: s });\n  console.log(JSON.stringify([s]), JSON.stringify({ k: s }));\n}\n"
+}

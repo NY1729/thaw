@@ -1,0 +1,5 @@
+{
+  "name": "an untyped rest callback passed to an any slot collects its arguments",
+  "expect": "matched",
+  "source": "import EventEmitter from 'events';\nfunction wrap(fn?: any): any {\n  return function (this: any, ...a: any[]) { return Reflect.apply(fn, this, a); };\n}\nfunction main(): void {\n  const w: any = wrap;\n  const none = w((...params) => { console.log(params); });\n  none();\n  none(1, 'b');\n  const e = new EventEmitter();\n  e.once('foo', w((...params) => { console.log(params.length, params); }));\n  e.emit('foo');\n  const pass = w((...params) => { console.log(params.length, typeof params[0]); });\n  pass(() => 1, 2);\n}\n"
+}

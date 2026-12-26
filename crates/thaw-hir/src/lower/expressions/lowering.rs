@@ -4929,6 +4929,20 @@ impl<'a> FnLowerer<'a> {
             Expr::Fn(function) => self.lower_function_expression(function, None),
 
             Expr::Array(array_lit) => {
+                // `[hello, assert.fail]`: an array naming a builtin holds `any` elements, so the builtin in it
+                // is the real function (see `builtin_wrapper_reference`), not a typed wrapper.
+                if array_lit.elems.iter().flatten().any(|element| {
+                    element.spread.is_none()
+                        && matches!(element.expr.as_ref(), Expr::Ident(name)
+                            if name.sym.starts_with("__thaw_typed_wrapper_tjs_")
+                                && !self.scope.contains_key(&self.resolve_binding(name.sym.as_ref()))
+                                && dynamic_or_wrapper_symbol(name.sym.as_ref())
+                                    .is_some_and(|(_, symbol)| symbol.starts_with("node:")))
+                }) {
+                    if let Some(lowered) = self.lower_any_live_array(array_lit)? {
+                        return Ok(lowered);
+                    }
+                }
                 if array_lit.elems.iter().all(|element| {
                     element
                         .as_ref()
