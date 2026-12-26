@@ -1925,6 +1925,8 @@ struct CallbackKey {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ClosureKey {
     Identity(usize),
+    /// An identity whatever the signature: how the JSON-text and graph routes of one closure find each other.
+    AnyRoute(usize),
     Pointers(usize, usize, bool),
 }
 
@@ -1935,14 +1937,15 @@ static CALLBACK_INDEX: std::sync::LazyLock<
 
 impl CompiledCallback {
     fn key(&self, closure: ClosureKey) -> CallbackKey {
+        let signed = !matches!(closure, ClosureKey::AnyRoute(_));
         CallbackKey {
             closure,
             thread: self.thread,
-            params: self.params,
-            graph: self.graph,
-            finish: self.finish,
-            has_rest: self.has_rest,
-            mask: self.mask,
+            params: if signed { self.params } else { 0 },
+            graph: signed && self.graph,
+            finish: if signed { self.finish } else { 0 },
+            has_rest: signed && self.has_rest,
+            mask: if signed { self.mask } else { 0 },
             method: self.method,
         }
     }
@@ -1952,6 +1955,7 @@ impl CompiledCallback {
         [
             Some(ClosureKey::Pointers(self.adapter, self.context, identified)),
             identified.then_some(ClosureKey::Identity(self.identity)),
+            identified.then_some(ClosureKey::AnyRoute(self.identity)),
         ]
         .into_iter()
         .flatten()
@@ -7035,8 +7039,31 @@ fn register_callback(
     let existing = matches
         .into_iter()
         .filter_map(|closure| index.get(&entry.key(closure))?.first().copied())
-        .min();
+        .min()
+        // One closure crossing by the other wire route is still one JS function (`===`, `off(listener)`).
+        .or_else(|| {
+            let ids = index.get(&entry.key(ClosureKey::AnyRoute(identity)))?;
+            ids.iter().copied().find(|&id| callbacks[id].graph != graph)
+        });
     if let Some(id) = existing {
+        // A later graph registration (live arguments) takes over a JSON-text slot: same id, same JS function.
+        if graph && !callbacks[id].graph {
+            let old = &mut callbacks[id];
+            for key in old.index_keys() {
+                if let Some(ids) = index.get_mut(&key) {
+                    ids.remove(&id);
+                }
+            }
+            let releasable = old.releasable;
+            *old = CompiledCallback {
+                releasable,
+                _root: Some(thaw_arena::ArenaRoot::new(context)),
+                ..entry
+            };
+            for key in old.index_keys() {
+                index.entry(key).or_default().insert(id);
+            }
+        }
         return id as i64;
     }
     let entry = CompiledCallback {
@@ -10979,6 +11006,18 @@ mod callback_lookup_tests {
         let again = register(base + 48, base + 56, 0, 1);
         // the released slot may be reused, but its old closure is no longer found there
         assert_ne!(register(base + 32, base + 40, 0, 1), again);
+    }
+
+    #[test]
+    fn a_graph_registration_takes_over_the_json_text_slot_of_its_identity() {
+        let base = 0x7a22_0000;
+        let text = register(base, base + 8, base + 1, 1);
+        let (adapter, context) = ((base + 16) as *const c_void, (base + 24) as *const c_void);
+        let graph = register_callback(adapter, context, base + 1, 2, true, 0, false, 1, false);
+        assert_eq!(graph, text);
+        assert!(CALLBACKS.lock().unwrap()[text as usize].graph);
+        // and the JSON-text route keeps finding it
+        assert_eq!(register(base, base + 8, base + 1, 1), text);
     }
 }
 
