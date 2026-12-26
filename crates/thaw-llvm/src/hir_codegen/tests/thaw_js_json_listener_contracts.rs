@@ -33,12 +33,16 @@ fn rest_declared_listener_with_a_json_closure_takes_the_graph_route() {
 }
 
 #[test]
-fn rest_declared_listener_with_a_rest_closure_keeps_the_text_route() {
-    let ir = listener_ir(
-        "(...args: Json[]) => void",
+fn rest_declared_listener_with_an_any_rest_or_no_parameter_closure_takes_the_graph_route() {
+    for closure in [
         "(...args: Json[]): void => { console.log(args.length); }",
-    );
-    assert!(ir.contains("call i64 @thaw_tjs_register_callback("), "{ir}");
+        "(): void => { console.log(1); }",
+    ] {
+        let ir = listener_ir("(...args: Json[]) => void", closure);
+        let calls = |name: &str| ir.lines().any(|line| line.contains("call ") && line.contains(name));
+        assert!(calls("@thaw_tjs_register_native_callback_graph("), "{ir}");
+        assert!(!calls("@thaw_tjs_register_callback("), "{ir}");
+    }
 }
 
 #[test]

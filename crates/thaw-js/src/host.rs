@@ -1722,6 +1722,17 @@ impl Package {
     }
 }
 
+/// The argument list of a call from compiled code. A native array held as `Json` arrives as a live view (a Proxy),
+/// whose elements are only reachable through `[[Get]]`.
+fn call_args(it: &mut Interp, args: &Value) -> Result<Vec<Value>, HostError> {
+    match args {
+        Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Proxy(_)) => {
+            crate::reflect::list_from(it, args).map_err(|c| classify(it, c))
+        }
+        _ => Ok(it.array_items(args)),
+    }
+}
+
 pub(crate) fn classify(it: &mut Interp, c: Ctl) -> HostError {
     // the framed form belongs to the error classified last: a later throw of anything else (a string whose text
     // equals that error's display) must not pick it up
@@ -3230,7 +3241,7 @@ pub extern "C" fn thaw_tjs_call_graph_result(
         let (owner, args) = decode_wire(&args_json)?;
         with_package(owner, |p| {
             let it = &mut p.interp;
-            let args = it.array_items(&args);
+            let args = call_args(it, &args)?;
             let mut parts = name.split('.');
             let first = parts.next().unwrap_or("");
             let mut this = Value::Undefined;
@@ -4227,7 +4238,7 @@ pub extern "C" fn thaw_tjs_call_selected_method_graph_result(
             .ok_or("invalid JavaScript method")?;
         on_handle(receiver, |p, owner, this| {
             let it = &mut p.interp;
-            let mut args = it.array_items(&args);
+            let mut args = call_args(it, &args)?;
             let method = native_server_overload(it, &this, &name, &mut args)
                 .unwrap_or_else(|| method.clone());
             if !method.is_callable() {
@@ -4884,7 +4895,7 @@ pub extern "C" fn thaw_tjs_call_method_graph_result(
             let it = &mut p.interp;
             let name = dynamic_property_key(it, &name)?;
             let method = it.get(&this, &name).map_err(|c| classify(it, c))?;
-            let mut args = it.array_items(&args);
+            let mut args = call_args(it, &args)?;
             let method = native_server_overload(it, &this, &name, &mut args).unwrap_or(method);
             if !method.is_callable() {
                 // Node names the property (`obj.name is not a function`); the receiver's own name is not known here.
@@ -5789,7 +5800,7 @@ pub extern "C" fn thaw_tjs_call_selected_method_handle_graph_args_result(
             .ok_or("invalid JavaScript method")?;
         on_handle(receiver, |p, owner, this| {
             let it = &mut p.interp;
-            let mut args = it.array_items(&args);
+            let mut args = call_args(it, &args)?;
             let method = native_server_overload(it, &this, &name, &mut args)
                 .unwrap_or_else(|| method.clone());
             if !method.is_callable() {
@@ -5881,7 +5892,7 @@ pub extern "C" fn thaw_tjs_construct_handle_graph_args_result(
         let (_, args) = decode_wire_for(&args_json, handle)?;
         on_handle(handle, |p, owner, ctor| {
             let it = &mut p.interp;
-            let args = it.array_items(&args);
+            let args = call_args(it, &args)?;
             let value = it.construct(&ctor, &args).map_err(|c| classify(it, c))?;
             Ok(store_handle(owner, value))
         })
@@ -5901,7 +5912,7 @@ pub extern "C" fn thaw_tjs_call_handle_handle_graph_args_result(
         on_handle(handle, |p, owner, f| {
             let it = &mut p.interp;
             check_handle_callable(it, &f)?;
-            let args = it.array_items(&args);
+            let args = call_args(it, &args)?;
             let value = it
                 .call(&f, &Value::Undefined, &args)
                 .map_err(|c| classify(it, c))?;
@@ -5941,7 +5952,7 @@ fn call_handle_graph(handle: u64, args_json: *const c_char, with_this: bool) -> 
         on_handle(handle, |p, owner, f| {
             let it = &mut p.interp;
             check_handle_callable(it, &f)?;
-            let mut args = it.array_items(&args);
+            let mut args = call_args(it, &args)?;
             let this = if with_this {
                 if args.is_empty() {
                     return Err(HostError::Bundle(
@@ -6028,7 +6039,7 @@ pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_graph_result(
         on_handle(handle, |p, owner, f| {
             let it = &mut p.interp;
             check_handle_callable(it, &f)?;
-            let mut args = it.array_items(&args);
+            let mut args = call_args(it, &args)?;
             args.extend(values);
             let called = it
                 .call(&f, &Value::Undefined, &args)
@@ -6133,7 +6144,7 @@ unsafe fn exact_call(handle: u64, args_json: *const c_char, handles: *const u8) 
         on_handle(handle, |p, owner, f| {
             let it = &mut p.interp;
             check_handle_callable(it, &f)?;
-            let mut args = it.array_items(&args);
+            let mut args = call_args(it, &args)?;
             args.extend(values);
             let called = it.call(&f, &Value::Undefined, &args);
             Ok(match called {
@@ -6198,7 +6209,7 @@ unsafe fn call_mixed_handle(
         on_handle(handle, |p, owner, f| {
             let it = &mut p.interp;
             check_handle_callable(it, &f)?;
-            let mut args = it.array_items(&args);
+            let mut args = call_args(it, &args)?;
             args.extend(values);
             let value = it
                 .call(&f, &Value::Undefined, &args)
@@ -6253,7 +6264,7 @@ pub extern "C" fn thaw_tjs_call_method_handle_graph_args_result(
             let it = &mut p.interp;
             let name = dynamic_property_key(it, &name)?;
             let method = it.get(&this, &name).map_err(|c| classify(it, c))?;
-            let mut args = it.array_items(&args);
+            let mut args = call_args(it, &args)?;
             let method = native_server_overload(it, &this, &name, &mut args).unwrap_or(method);
             if !method.is_callable() {
                 // Node names the property (`obj.name is not a function`); the receiver's own name is not known here.

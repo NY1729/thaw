@@ -1,0 +1,5 @@
+{
+  "name": "a variadic builtin kept in a const or object field takes every argument",
+  "expect": "matched",
+  "source": "import path from 'path';\nimport util from 'util';\nfunction main(): void {\n  console.log(path.join('x', 'y', 'z'));\n  const j = path.join;\n  console.log(j('a', 'b'), j(), j('a', 'b', 'c', 'd'));\n  const o = { resolve: path.resolve, format: util.format };\n  console.log(o.resolve('/x', 'y'));\n  console.log(o.format('%s %d', 'a', 2), o.format('a', 'b', 'c'));\n}\n"
+}
