@@ -1,0 +1,5 @@
+{
+  "name": "order: an awaited dynamic call runs between native then jobs",
+  "expect": "matched",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nasync function main(): Promise<void> {\n  Promise.resolve().then(() => console.log('t1')).then(() => console.log('t2')).then(() => console.log('t3')).then(() => console.log('t4'));\n  await R();\n  console.log('after await');\n}\n"
+}

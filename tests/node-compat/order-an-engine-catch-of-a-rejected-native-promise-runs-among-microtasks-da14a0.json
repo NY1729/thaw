@@ -1,0 +1,5 @@
+{
+  "name": "order: an engine catch of a rejected native promise runs among microtasks",
+  "expect": "unsupported",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nconst C: any = new Function('cb', 'cb(); Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nconst S: any = new Function('Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nfunction chain(): void { Promise.resolve().then(() => console.log('n1')).then(() => console.log('n2')).then(() => console.log('n3')); }\nasync function bad(): Promise<number> { throw new Error('native'); }\nasync function main(): Promise<void> {\n  const A: any = new Function('p', 'return Promise.resolve().then(function(){}).then(function(){ return p.catch(function(e){ console.log(\"js caught\", e.message) }) })');\n  A(bad());\n  chain();\n}\n"
+}

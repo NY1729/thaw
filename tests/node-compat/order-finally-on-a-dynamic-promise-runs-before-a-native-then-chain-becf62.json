@@ -1,0 +1,5 @@
+{
+  "name": "order: finally on a dynamic promise runs before a native then chain",
+  "expect": "matched",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nasync function main(): Promise<void> {\n  R().finally(() => console.log('fin'));\n  Promise.resolve().then(() => console.log('n1')).then(() => console.log('n2')).then(() => console.log('n3'));\n}\n"
+}

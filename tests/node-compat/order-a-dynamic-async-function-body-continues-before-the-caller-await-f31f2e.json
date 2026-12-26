@@ -1,0 +1,5 @@
+{
+  "name": "order: a dynamic async function body continues before the caller await",
+  "expect": "matched",
+  "source": "const A: any = new Function('return (async () => { await 0; console.log(\"inner\"); return 1; })()');\nconst R: any = new Function('return Promise.resolve(1)');\nasync function main(): Promise<void> {\n  A();\n  await null;\n  console.log('after');\n}\n"
+}

@@ -1,0 +1,5 @@
+{
+  "name": "order: nextTick inside a native then waits for both microtask chains",
+  "expect": "unsupported",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nconst C: any = new Function('cb', 'cb(); Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nconst S: any = new Function('Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nfunction chain(): void { Promise.resolve().then(() => console.log('n1')).then(() => console.log('n2')).then(() => console.log('n3')); }\nasync function main(): Promise<void> {\n  Promise.resolve().then(() => { process.nextTick(() => console.log('tick')); console.log('n1'); }).then(() => console.log('n2')).then(() => console.log('n3'));\n  S();\n}\n"
+}

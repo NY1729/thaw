@@ -1,0 +1,5 @@
+{
+  "name": "order: a queued tick does not run inside a dynamic call in an ES module entry",
+  "expect": "matched",
+  "source": "import 'node:process';\nconst R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nconst C: any = new Function('cb', 'cb(); Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nconst S: any = new Function('Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nfunction chain(): void { Promise.resolve().then(() => console.log('n1')).then(() => console.log('n2')).then(() => console.log('n3')); }\nasync function main(): Promise<void> { process.nextTick(() => console.log('tick')); R(); console.log('after call'); }\n"
+}

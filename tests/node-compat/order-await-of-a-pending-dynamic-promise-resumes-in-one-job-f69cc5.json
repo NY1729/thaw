@@ -1,0 +1,5 @@
+{
+  "name": "order: await of a pending dynamic promise resumes in one job",
+  "expect": "unsupported",
+  "source": "const A: any = new Function('return (async () => { await 0; console.log(\"inner\"); return 1; })()');\nconst R: any = new Function('return Promise.resolve(1)');\nasync function main(): Promise<void> {\n  Promise.resolve().then(() => console.log('t1')).then(() => console.log('t2')).then(() => console.log('t3')).then(() => console.log('t4'));\n  const v = await A();\n  console.log('after', v);\n}\n"
+}
