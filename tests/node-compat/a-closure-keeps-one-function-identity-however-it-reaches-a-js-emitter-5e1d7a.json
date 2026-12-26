@@ -1,0 +1,5 @@
+{
+  "name": "a closure keeps one function identity however it reaches a JS emitter",
+  "expect": "matched",
+  "source": "import EventEmitter from 'events';\nimport assert from 'assert';\nfunction main(): void {\n  const e = new EventEmitter();\n  const h = () => {};\n  const x: any = h;\n  e.on('a', h);\n  e.on('b', x);\n  assert.strictEqual(e.listeners('a')[0], h);\n  assert.deepStrictEqual(e.listeners('a'), [h]);\n  console.log(e.listeners('a')[0] === h, e.listeners('a')[0] === x, e.listeners('b')[0] === h);\n  e.removeListener('a', x);\n  console.log(e.listenerCount('a'));\n}\n"
+}
