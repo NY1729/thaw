@@ -1273,11 +1273,13 @@ impl<'a> FnLowerer<'a> {
 
 /// Buffer methods that a Buffer-shaped `any` receiver runs on a typed copy (`Some(true)` for
 /// the mutators, whose bytes are written back); `None` for every other name.
-fn buffer_method_mutates(name: &str) -> Option<bool> {
+pub(in crate::lower) fn buffer_method_mutates(name: &str) -> Option<bool> {
     match name {
         "fill" | "set" | "copy" | "reverse" | "sort" | "copyWithin" | "swap16" | "swap32" | "swap64" => Some(true),
         // `ArrayBuffer.prototype` methods on an `ArrayBuffer` held in `any`.
         "slice" | "transfer" | "transferToFixedLength" => Some(false),
+        // A native view has no live handle to call `compare` on.
+        "compare" => Some(false),
         "resize" => Some(true),
         _ if name.starts_with("write") => Some(true),
         // `DataView.prototype.get*` / `set*` on a `DataView` held in `any`.

@@ -4317,10 +4317,9 @@ impl<'a> FnLowerer<'a> {
                         None => (member.clone(), Vec::new()),
                     };
                     let member = &member;
-                    // A `DataView` held in `any` runs its accessors natively on the view.
-                    if Self::dataview_accessor(prop.sym.as_ref()).is_some()
-                        || matches!(prop.sym.as_ref(), "transfer" | "transferToFixedLength" | "resize")
-                    {
+                    // A native byte view held in `any` has no live handle: its methods (`compare`, `write*`,
+                    // `DataView` accessors, `ArrayBuffer` transfer / resize) run natively on the view.
+                    if buffer_method_mutates(prop.sym.as_ref()).is_some() {
                         if let Ok(lowered) = self.lower_json_dynamic_method_call(member, prop.sym.as_ref(), call) {
                             return self.wrap_call_argument_bindings(lowered, &bindings);
                         }
