@@ -1,0 +1,5 @@
+{
+  "name": "order: awaiting a dynamic promise made before native then jobs",
+  "expect": "matched",
+  "source": "const A: any = new Function('return (async () => { await 0; console.log(\"inner\"); return 1; })()');\nconst R: any = new Function('return Promise.resolve(1)');\nasync function main(): Promise<void> {\n  const p = R();\n  console.log('got');\n  Promise.resolve().then(() => console.log('t1')).then(() => console.log('t2'));\n  console.log(await p);\n}\n"
+}

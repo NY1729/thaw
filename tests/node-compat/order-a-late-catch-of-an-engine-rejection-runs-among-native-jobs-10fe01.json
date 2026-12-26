@@ -1,0 +1,5 @@
+{
+  "name": "order: a late catch of an engine rejection runs among native jobs",
+  "expect": "unsupported",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nconst C: any = new Function('cb', 'cb(); Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nconst S: any = new Function('Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nfunction chain(): void { Promise.resolve().then(() => console.log('n1')).then(() => console.log('n2')).then(() => console.log('n3')); }\nasync function main(): Promise<void> {\n  const p = J();\n  await null; await null;\n  chain();\n  p.catch((e: any) => console.log('caught', e.message));\n}\n"
+}

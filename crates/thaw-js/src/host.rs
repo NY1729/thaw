@@ -6633,8 +6633,8 @@ fn awaited_held(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     Ok(v)
 }
 
-/// The result of a call whose result is read as data (`callDynamic`, `callDynamicValue`, ...): a Promise its jobs
-/// fulfil is unwrapped; one still pending is kept, and the caller suspends on it.
+/// The result of a call whose result is read as data (`callDynamic`, `callDynamicValue`, ...): a Promise its
+/// jobs fulfil is unwrapped; one still pending is kept, and the caller suspends on it.
 fn awaited_data(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     let unhandled = match &v {
         Value::Object(o) => matches!(&*o.kind.borrow(), Kind::Promise(d) if !d.handled),
@@ -6647,14 +6647,20 @@ fn awaited_data(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     Ok(out)
 }
 
-/// The value of `v` if its jobs fulfil it now; a Promise still pending, or rejected, is returned as it is (the call
+/// The value of `v` if its jobs fulfil it now. `nextTick` callbacks and rejection reports run here only when
+/// microtasks alone leave it pending; a Promise still pending, or rejected, is returned as it is (the call
 /// returns it, as in Node, and the caller suspends on it), without driving timers, sockets or other realms.
 fn settled_now(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     if !it.is_promise(&v) {
         return Ok(v);
     }
     it.mark_handled(&v);
-    it.run_jobs().map_err(|c| classify(it, c))?;
+    // ponytail: still an early drain. Dropping it needs D2 (data-typed reads) and a watch that encodes live
+    // results like the direct return does (an `open()` resolved by these jobs must stay a FileHandle).
+    it.run_micro_jobs().map_err(|c| classify(it, c))?;
+    if it.promise_state(&v).is_none() {
+        it.run_jobs().map_err(|c| classify(it, c))?;
+    }
     Ok(match it.promise_state(&v) {
         Some(Ok(fulfilled)) => fulfilled,
         _ => v,

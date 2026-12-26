@@ -1,0 +1,5 @@
+{
+  "name": "order: a resolved engine promise await interleaves with a native async function",
+  "expect": "matched",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nasync function other(): Promise<void> { await null; console.log('o1'); await null; console.log('o2'); await null; console.log('o3'); }\nasync function main(): Promise<void> {\n  const p = R();\n  other();\n  const v = await R();\n  console.log('awaited', v);\n}\n"
+}

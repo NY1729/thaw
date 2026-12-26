@@ -2550,6 +2550,32 @@ fn compiles_js_fallback_path() {
     );
 }
 
+/// A call that reads a returned Promise as data must not run queued `nextTick` callbacks while the
+/// compiled caller is still on the stack.
+#[test]
+fn js_data_calls_do_not_run_queued_ticks() {
+    let source = r#"
+        function main(): void {
+            loadScript(
+                "globalThis.tickThenOne = function () { process.nextTick(function () { console.log('tick'); }); return Promise.resolve(1); }; globalThis.tickBox = { f: tickThenOne }; globalThis.tickMixed = function (first) { return tickThenOne(); };"
+            );
+            console.log(Number(callDynamic("tickThenOne", JSON.parse("[]"))));
+            const f: JsValue = getDynamicValue("tickThenOne");
+            console.log(Number(callDynamicValue(f, JSON.parse("[]"))));
+            const mixed: JsValue = getDynamicValue("tickMixed");
+            console.log(Number(callDynamicValueWithValue(mixed, f)));
+            console.log(Number(callDynamicValueMixed(mixed, JSON.parse("[]"), [f])));
+            const box: JsValue = getDynamicValue("tickBox");
+            console.log(Number(callDynamicMethod(box, "f", JSON.parse("[]"))));
+            console.log("sync end");
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "js_data_call_ticks"),
+        "1\n1\n1\n1\n1\nsync end\ntick\ntick\ntick\ntick\ntick\n"
+    );
+}
+
 #[test]
 fn js_dynamic_property_first_boundary_preserves_exact_getter_throws() {
     let source = r#"

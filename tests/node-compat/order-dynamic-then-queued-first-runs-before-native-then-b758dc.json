@@ -1,0 +1,5 @@
+{
+  "name": "order: dynamic then queued first runs before native then",
+  "expect": "matched",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nasync function main(): Promise<void> {\n  R().then((v: any) => console.log('engine', v));\n  Promise.resolve(2).then((v) => console.log('native', v));\n  console.log('sync');\n}\n"
+}

@@ -1,0 +1,5 @@
+{
+  "name": "order: then on a dynamic promise runs before a later await of another",
+  "expect": "matched",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nasync function main(): Promise<void> {\n  R().then((v: any) => console.log('then2', v)).finally(() => console.log('fin'));\n  console.log('sync', await R());\n}\n"
+}
