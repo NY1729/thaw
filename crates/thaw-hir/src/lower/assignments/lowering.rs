@@ -2430,19 +2430,13 @@ impl<'a> FnLowerer<'a> {
                     match property {
                         ObjectPatProp::Assign(property) => {
                             let key = property.key.id.sym.to_string();
-                            let missing = !fields.iter().any(|(name, _)| name == &key);
-                            let field_type = if missing && property.value.is_some() {
-                                HirType::Undefined
-                            } else {
-                                Self::fixed_object_property_read_type(fields, &key)?
-                            };
+                            let read = self.destructured_property_read(&value, ty, fields, &key)?;
                             used.insert(key.clone());
-                            let mut field_value = if missing && property.value.is_some() {
-                                HirExpr::Lit(HirLit::Undefined)
-                            } else {
-                                self.lower_fixed_object_property_read(value.clone(), fields, &key)?
+                            let (mut field_value, mut binding_type) = match read {
+                                Some(read) => read,
+                                None if property.value.is_some() => (HirExpr::Lit(HirLit::Undefined), HirType::Undefined),
+                                None => return Err(format!("object has no field `{key}`")),
                             };
-                            let mut binding_type = field_type.clone();
                             if let Some(default) = &property.value {
                                 let default = self.lower_expr(default)?;
                                 field_value = self.lower_undefined_default(field_value, default)?;
@@ -2459,18 +2453,14 @@ impl<'a> FnLowerer<'a> {
                             let key = self
                                 .static_object_property_name(&property.key)
                                 .ok_or_else(|| "unsupported object destructuring key".to_string())?;
-                            let missing_default = !fields.iter().any(|(name, _)| name == &key)
-                                && matches!(property.value.as_ref(), Pat::Assign(_));
-                            let field_type = if missing_default {
-                                HirType::Undefined
-                            } else {
-                                Self::fixed_object_property_read_type(fields, &key)?
-                            };
+                            let read = self.destructured_property_read(&value, ty, fields, &key)?;
                             used.insert(key.clone());
-                            let field_value = if missing_default {
-                                HirExpr::Lit(HirLit::Undefined)
-                            } else {
-                                self.lower_fixed_object_property_read(value.clone(), fields, &key)?
+                            let (field_value, field_type) = match read {
+                                Some(read) => read,
+                                None if matches!(property.value.as_ref(), Pat::Assign(_)) => {
+                                    (HirExpr::Lit(HirLit::Undefined), HirType::Undefined)
+                                }
+                                None => return Err(format!("object has no field `{key}`")),
                             };
                             self.lower_assignment_pattern(
                                 &property.value,
