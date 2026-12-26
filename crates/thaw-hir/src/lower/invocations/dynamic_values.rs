@@ -661,6 +661,10 @@ impl<'a> FnLowerer<'a> {
             .iter()
             .filter(|_| !spread_arguments)
             .map(|argument| {
+                // An ambient JS engine export passed by name keeps its real JS identity (`e.on('x', assert.fail)`).
+                if let Some(value) = self.ambient_js_export_argument(&argument.expr, false) {
+                    return self.coerce_to_declared(&HirType::Json, value);
+                }
                 let value = match argument.expr.as_ref() {
                     // Preserve a fixed native object until the Json coercion
                     // can mark its acquired live projection as owned. Forcing
