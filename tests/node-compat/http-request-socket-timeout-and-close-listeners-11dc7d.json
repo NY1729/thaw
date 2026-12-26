@@ -1,0 +1,5 @@
+{
+  "name": "http request socket timeout and close listeners",
+  "expect": "matched",
+  "source": "import * as http from 'node:http';\nimport * as net from 'node:net';\nfunction main(): void {\n  const server = http.createServer((req: any, res: any) => {\n    const socket = req.socket;\n    socket.on('timeout', () => { console.log('socket timeout'); });\n    socket.on('close', () => { console.log('socket close'); server.close(); });\n  });\n  server.setTimeout(200, (socket: any) => { console.log('server timeout'); socket.destroy(); });\n  server.listen(0, () => {\n    const a = server.address();\n    const port = a ? a.port : 0;\n    const c = net.connect(port, '127.0.0.1', () => { c.write('GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'); });\n    c.on('data', () => {});\n  });\n}\n"
+}

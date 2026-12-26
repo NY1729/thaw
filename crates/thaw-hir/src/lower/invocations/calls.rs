@@ -3943,6 +3943,15 @@ impl<'a> FnLowerer<'a> {
                         {
                             "__thaw_onConnection"
                         }
+                        ("on", 2)
+                            if matches!(
+                                call.args.first().map(|arg| arg.expr.as_ref()),
+                                Some(Expr::Lit(Lit::Str(event))) if event.value == *"clientError"
+                            ) && matches!(&object_ty, HirType::Object(fields)
+                                if fields.iter().any(|(name, _)| name == "__thaw_onClientError")) =>
+                        {
+                            "__thaw_onClientError"
+                        }
                         ("end", 0)
                             if matches!(&object_ty, HirType::Object(fields)
                                 if fields.iter().any(|(name, _)| name == "__thaw_endNow")) =>
