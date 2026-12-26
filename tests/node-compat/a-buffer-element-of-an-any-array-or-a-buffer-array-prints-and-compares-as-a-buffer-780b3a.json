@@ -1,0 +1,5 @@
+{
+  "name": "a buffer element of an any array or a buffer array prints and compares as a buffer",
+  "expect": "matched",
+  "source": "function show(x: Buffer): void { console.log(x, x.length, x.equals(Buffer.from(\"hi\"))); }\nfunction main(): void {\n  const n: any[] = [Buffer.from(\"hi\"), 1];\n  const b = Buffer.from(\"hi\");\n  const g = n[0];\n  console.log(n, b.equals(g), b.equals(n[0]), b.compare(g), Buffer.compare(g, b), g.equals(b));\n  const t = [b];\n  const u: Buffer[] = [b];\n  console.log(t[0], u[0], u.at(0), u.find(x => true), u.pop());\n  const a: any[] = [Buffer.from(\"hi\")];\n  console.log(a[0] as Buffer);\n  const c = a[0] as Buffer;\n  console.log(c, c.equals(Buffer.from(\"hi\")), c.length, c[0]);\n  const d: Buffer = a[0];\n  console.log(d, d.equals(c));\n  show(a[0]);\n  const e = a as Buffer[];\n  console.log(e[0], e);\n  for (const x of a as Buffer[]) console.log(x);\n  console.log(a.map((x: Buffer) => x), a.find((x: any) => true), a.at(0));\n  const [p] = a;\n  console.log(p, p.equals(c));\n}\n"
+}

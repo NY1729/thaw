@@ -880,6 +880,17 @@ impl<'a> FnLowerer<'a> {
                 return self.wrap_call_argument_bindings(result, &[binding]);
             }
         }
+        if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {
+            if let Some((rebound, binding)) = self.bind_accessor_receiver(member)? {
+                let mut rewritten = assign.clone();
+                rewritten.left = AssignTarget::Simple(SimpleAssignTarget::Member(rebound));
+                let result = self.lower_assign(&rewritten)?;
+                return self.wrap_call_argument_bindings(result, &[binding]);
+            }
+            if let Some(expanded) = self.expand_accessor_compound_assign(member, assign)? {
+                return self.lower_expr(&expanded);
+            }
+        }
         // `Error.stackTraceLimit = n` sets the native limit `stack` generation reads.
         if assign.op == AssignOp::Assign {
             if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &assign.left {

@@ -132,6 +132,19 @@ fn native_timer_accepts_a_promise_resolve_callback_with_an_optional_parameter() 
 }
 
 #[test]
+fn native_timer_keeps_a_callback_that_returns_a_value() {
+    let hir = lower_with_native_timers(
+        r#"function named(): string { return "x"; }
+        function main(): void {
+            setTimeout(named, 1);
+            setInterval(() => [1], 1);
+        }"#,
+    )
+    .expect("native timer lowering");
+    assert_eq!(hir.matches("__thaw_timer_set").count(), 2, "{hir}");
+}
+
+#[test]
 fn native_timer_still_refuses_a_callback_with_a_required_parameter() {
     let error = lower_with_native_timers(
         r#"function show(x: string): void {
