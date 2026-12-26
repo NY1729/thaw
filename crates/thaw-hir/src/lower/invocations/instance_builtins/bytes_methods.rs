@@ -2590,6 +2590,11 @@ impl<'a> FnLowerer<'a> {
         mut spread_bindings: Vec<(Symbol, HirType, HirExpr)>,
     ) -> Result<HirExpr, String> {
         let receiver = self.bind_native_bytes_receiver(receiver, &mut spread_bindings);
+        let mut arguments = arguments;
+        // `indexOf(value, encoding)`: a string in the `byteOffset` position is the encoding.
+        if arguments.len() == 2 && matches!(self.infer_expr_type(&arguments[1])?, HirType::Str | HirType::StrLiteral(_)) {
+            arguments.insert(1, HirExpr::Lit(HirLit::Undefined));
+        }
         let needle = arguments[0].clone();
         let needle_type = self.infer_expr_type(&needle)?;
         // The optional `encoding` (third argument) of a string needle; `undefined` means utf8.
