@@ -6029,3 +6029,42 @@ mod worker_tests {
         );
     }
 }
+
+thread_local! {
+    static SHARED_QUEUE_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+extern "C" fn log_js_job(queue: u64) {
+    SHARED_QUEUE_LOG.with(|log| log.borrow_mut().push(format!("js{queue}")));
+}
+
+extern "C" fn no_exception_text(_: u64) -> *const c_char {
+    std::ptr::null()
+}
+
+/// The engine's jobs run in enqueue order with native work, and a cancelled entry (the engine ran that job
+/// itself) skips the oldest one of its queue only.
+#[test]
+fn shared_microtask_queue_runs_js_jobs_in_enqueue_order() {
+    std::thread::spawn(|| {
+        // SAFETY: no hook table is passed.
+        unsafe {
+            thaw_runtime_set_js_job_hooks(log_js_job, std::ptr::null_mut(), no_exception_text)
+        };
+        for queue in [1, 2, 1, 3] {
+            thaw_runtime_queue_js_job(queue);
+        }
+        thaw_runtime_cancel_js_job(1);
+        thaw_runtime_microtask_checkpoint();
+        assert_eq!(
+            SHARED_QUEUE_LOG.with(|log| log.borrow().clone()),
+            ["js2", "js1", "js3"]
+        );
+        // a queue of cancelled entries only is empty: no job, and nothing waits on it
+        thaw_runtime_queue_js_job(4);
+        thaw_runtime_cancel_js_job(4);
+        assert_eq!(thaw_runtime_async_work_pending(), 0);
+    })
+    .join()
+    .unwrap();
+}

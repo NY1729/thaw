@@ -2022,10 +2022,12 @@ fn napi_export_args() -> [&'static str; 2] {
     ]
 }
 
-fn js_callback_export_args() -> [&'static str; 6] {
+fn js_callback_export_args() -> [&'static str; 8] {
     [
         "-Wl,--export-dynamic-symbol=thaw_runtime_poll_one",
         "-Wl,--export-dynamic-symbol=thaw_runtime_set_js_job_hooks",
+        "-Wl,--export-dynamic-symbol=thaw_runtime_queue_js_job",
+        "-Wl,--export-dynamic-symbol=thaw_runtime_cancel_js_job",
         "-Wl,--export-dynamic-symbol=thaw_runtime_set_js_turn_hook",
         "-Wl,--export-dynamic-symbol=thaw_runtime_microtask_checkpoint",
         "-Wl,--export-dynamic-symbol=thaw_promise_state",
@@ -2235,6 +2237,8 @@ fn legacy_engine_callbacks_export_only_their_runtime_poll_symbols() {
         [
             "-Wl,--export-dynamic-symbol=thaw_runtime_poll_one",
             "-Wl,--export-dynamic-symbol=thaw_runtime_set_js_job_hooks",
+            "-Wl,--export-dynamic-symbol=thaw_runtime_queue_js_job",
+            "-Wl,--export-dynamic-symbol=thaw_runtime_cancel_js_job",
             "-Wl,--export-dynamic-symbol=thaw_runtime_set_js_turn_hook",
             "-Wl,--export-dynamic-symbol=thaw_runtime_microtask_checkpoint",
             "-Wl,--export-dynamic-symbol=thaw_promise_state",

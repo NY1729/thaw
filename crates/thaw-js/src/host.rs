@@ -8312,66 +8312,63 @@ pub(crate) fn drain_native_continuations(it: &mut Interp) -> bool {
     ran || awaited || (http & 2) != 0
 }
 
-/// Process-wide barrier ids (unique across threads and realms; 0 is "no barrier").
-static JOB_BARRIER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 thread_local! {
-    /// Whether this thread handed the job barrier hooks to the compiled runtime (its registry is per thread).
+    /// Whether this thread handed the job hooks to the compiled runtime (its registry is per thread).
     static JOB_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    /// The runtime's `thaw_runtime_queue_js_job` / `thaw_runtime_cancel_js_job` (none without a runtime).
+    static JOB_ENTRIES: Cell<Option<(extern "C" fn(u64), extern "C" fn(u64))>> = const { Cell::new(None) };
 }
 
-/// Calls `f` on every realm of this thread: packages in their slots, and packages running now (taken out
-/// of their slot, reached through `RUNNING`). Only for work that runs no JavaScript (PACKAGES stays borrowed).
-fn for_each_interp(f: &mut dyn FnMut(&mut Interp)) {
-    PACKAGES.with(|ps| {
-        if let Ok(mut ps) = ps.try_borrow_mut() {
-            for package in ps.iter_mut().flatten() {
-                f(&mut package.interp);
-            }
-        }
-    });
-    let running: Vec<*mut Package> = RUNNING.with(|r| r.borrow().values().copied().collect());
-    for ptr in running {
-        // SAFETY: a running package's pointer is a live stack local of its enclosing `with_package`.
-        f(unsafe { &mut (*ptr).interp });
+/// A job was queued on the job queue `queue`: give it its place in the runtime's microtask queue.
+pub(crate) fn js_job_queued(queue: u64) {
+    ensure_js_job_hooks();
+    if let Some((push, _)) = JOB_ENTRIES.with(Cell::get) {
+        push(queue);
     }
 }
 
-/// `thaw_runtime_set_js_job_hooks` queue hook: a barrier id behind every realm's pending jobs, 0 if none pending.
-pub(crate) extern "C" fn queue_js_job_barrier() -> u64 {
-    let mut pending = false;
-    for_each_interp(&mut |it| pending |= it.has_job_work());
-    if !pending {
-        return 0;
+/// thaw-js took the head job of `queue` itself: its entry in the runtime's queue is void.
+pub(crate) fn js_job_taken(queue: u64) {
+    if let Some((_, cancel)) = JOB_ENTRIES.with(Cell::get) {
+        cancel(queue);
     }
-    let id = JOB_BARRIER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    for_each_interp(&mut |it| {
-        if it.has_job_work() {
-            it.push_job_barrier(id);
-        }
-    });
-    id
 }
 
-/// `thaw_runtime_set_js_job_hooks` drain hook: runs every realm's jobs queued before barrier `id`.
-/// ponytail: a fatal error from a drained job is dropped here (the hook returns nothing); the normal loop reports the rest.
-pub(crate) extern "C" fn drain_js_job_barrier(id: u64) {
-    if id == 0 {
+/// The loaded package that owns the job queue `queue`.
+fn package_of_queue(queue: u64) -> Option<usize> {
+    let loaded = PACKAGES.with(|ps| {
+        ps.try_borrow().ok().and_then(|ps| {
+            ps.iter()
+                .position(|p| p.as_ref().is_some_and(|p| p.interp.job_queue_id() == queue))
+        })
+    });
+    loaded.or_else(|| {
+        RUNNING.with(|r| {
+            r.borrow().iter().find_map(|(handle, ptr)| {
+                // SAFETY: a running package's pointer is a live stack local of its `with_package` frame.
+                (unsafe { &(**ptr).interp }.job_queue_id() == queue).then_some(*handle)
+            })
+        })
+    })
+}
+
+/// `thaw_runtime_set_js_job_hooks` run hook: the runtime reached the entry of `queue`'s head job. A queue
+/// with no package (a vm context, a freed realm) is drained by its owner instead.
+pub(crate) extern "C" fn run_queued_js_job(queue: u64) {
+    let Some(handle) = package_of_queue(queue) else {
         return;
-    }
-    let count = PACKAGES.with(|ps| ps.borrow().len());
+    };
+    // entering a package makes it the default realm: the job runs between two program calls, so put it back
     let last = LAST_PACKAGE.with(Cell::get);
-    for handle in 0..count {
-        let _ = with_package(handle, |p| {
-            p.interp
-                .drain_to_job_barrier(id)
-                .map_err(|c| classify(&mut p.interp, c))
-        });
-    }
+    let _ = with_package(handle, |p| {
+        let result = p.interp.run_queued_job();
+        end_on_fatal(&mut p.interp, result);
+        Ok(())
+    });
     LAST_PACKAGE.with(|l| l.set(last));
 }
 
-/// Hands the job barrier hooks to the compiled runtime once per thread (looked up by symbol; no runtime, no hooks).
+/// Hands the job hooks to the compiled runtime once per thread (looked up by symbol; no runtime, no hooks).
 fn ensure_js_job_hooks() {
     if JOB_HOOKS_REGISTERED.with(Cell::get) {
         return;
@@ -8405,21 +8402,26 @@ fn register_js_job_hooks() {
         if sym.is_null() {
             return;
         }
+        let push = crate::host_symbol(c"thaw_runtime_queue_js_job");
+        let cancel = crate::host_symbol(c"thaw_runtime_cancel_js_job");
+        if push.is_null() || cancel.is_null() {
+            return;
+        }
         let hooks = RUNTIME_HOOKS.with(|h| h.as_ptr());
         std::mem::transmute::<
             *mut c_void,
             extern "C" fn(
-                extern "C" fn() -> u64,
                 extern "C" fn(u64),
                 *mut RuntimeHooks,
                 extern "C" fn(u64) -> *const c_char,
             ),
-        >(sym)(
-            queue_js_job_barrier,
-            drain_js_job_barrier,
-            hooks,
-            thaw_tjs_exception_report_text,
-        );
+        >(sym)(run_queued_js_job, hooks, thaw_tjs_exception_report_text);
+        JOB_ENTRIES.with(|entries| {
+            entries.set(Some((
+                std::mem::transmute::<*mut c_void, extern "C" fn(u64)>(push),
+                std::mem::transmute::<*mut c_void, extern "C" fn(u64)>(cancel),
+            )))
+        });
         let turn = crate::host_symbol(c"thaw_runtime_set_js_turn_hook");
         if !turn.is_null() {
             std::mem::transmute::<*mut c_void, extern "C" fn(extern "C" fn() -> u8)>(turn)(
@@ -9873,22 +9875,27 @@ fn drive_realms_once(me: *const Interp, force: bool) -> bool {
         }
         any_work |= !idle;
         let _ = with_package(handle, |p| {
-            match p.interp.drive_once() {
-                Ok(()) => {}
-                Err(Ctl::Exit(c)) => {
-                    p.interp.set_exit_code(Some(c as f64));
-                    terminate_process(&mut p.interp, c);
-                }
-                Err(e) => {
-                    // an uncaught error in a callback ends the program, as in the terminal loop
-                    let _ = p.interp.report_nested_fatal(e);
-                    terminate_process(&mut p.interp, 1);
-                }
-            }
+            let result = p.interp.drive_once();
+            end_on_fatal(&mut p.interp, result);
             Ok(())
         });
     }
     any_work
+}
+
+/// An error out of a realm driven from inside native code ends the program, as in the terminal loop.
+fn end_on_fatal(it: &mut Interp, result: R<()>) {
+    match result {
+        Ok(()) => {}
+        Err(Ctl::Exit(c)) => {
+            it.set_exit_code(Some(c as f64));
+            terminate_process(it, c);
+        }
+        Err(e) => {
+            let _ = it.report_nested_fatal(e);
+            terminate_process(it, 1);
+        }
+    }
 }
 
 /// Terminal event loop for a routed build that holds no retired-engine context: runs every loaded
