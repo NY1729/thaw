@@ -280,6 +280,24 @@ impl<'a> FnLowerer<'a> {
         source
     }
 
+    /// `value.key` and its type for an object pattern: a field, else a class getter. `None` when the
+    /// object has neither.
+    fn destructured_property_read(
+        &mut self,
+        value: &HirExpr,
+        ty: &HirType,
+        fields: &[(Symbol, HirType)],
+        key: &str,
+    ) -> Result<Option<(HirExpr, HirType)>, String> {
+        if let Ok(field_type) = Self::fixed_object_property_read_type(fields, key) {
+            let read = self.lower_fixed_object_property_read(value.clone(), fields, key)?;
+            return Ok(Some((read, field_type)));
+        }
+        let Some(read) = self.read_class_getter(value, ty, key)? else { return Ok(None) };
+        let read_type = self.infer_expr_type(&read)?;
+        Ok(Some((read, read_type)))
+    }
+
     fn lower_binding_pattern(
         &mut self, pattern: &Pat, value: HirExpr, ty: &HirType,
         statements: &mut Vec<HirStmt>,
@@ -558,10 +576,9 @@ impl<'a> FnLowerer<'a> {
                     match property {
                         ObjectPatProp::Assign(property) => {
                             let key = property.key.id.sym.to_string();
-                            let field_type =
-                                Self::fixed_object_property_read_type(fields, &key).ok();
+                            let read = self.destructured_property_read(&value, ty, fields, &key)?;
                             used.insert(key.clone());
-                            if field_type.is_none() {
+                            if read.is_none() {
                                 let default = property
                                     .value
                                     .as_ref()
@@ -575,9 +592,7 @@ impl<'a> FnLowerer<'a> {
                                     statements, immutable)?;
                                 continue;
                             }
-                            let field_type = field_type.expect("missing field handled above");
-                            let mut field_value = self
-                                .lower_fixed_object_property_read(value.clone(), fields, &key)?;
+                            let (mut field_value, field_type) = read.expect("missing field handled above");
                             let mut binding_type = field_type.clone();
                             if let Some(default) = &property.value {
                                 let default = self.lower_field_default(default, &field_type)?;
@@ -594,10 +609,9 @@ impl<'a> FnLowerer<'a> {
                             let key = self
                                 .static_object_property_name(&property.key)
                                 .ok_or_else(|| "unsupported object destructuring key".to_string())?;
-                            let field_type =
-                                Self::fixed_object_property_read_type(fields, &key).ok();
+                            let read = self.destructured_property_read(&value, ty, fields, &key)?;
                             used.insert(key.clone());
-                            if field_type.is_none() {
+                            if read.is_none() {
                                 let Pat::Assign(default) = property.value.as_ref() else {
                                     return Err(format!("object has no field `{key}`"));
                                 };
@@ -610,9 +624,7 @@ impl<'a> FnLowerer<'a> {
                                     statements, immutable)?;
                                 continue;
                             }
-                            let field_type = field_type.expect("missing field handled above");
-                            let field_value = self
-                                .lower_fixed_object_property_read(value.clone(), fields, &key)?;
+                            let (field_value, field_type) = read.expect("missing field handled above");
                             self.lower_binding_pattern_impl(
                                 &property.value,
                                 field_value,

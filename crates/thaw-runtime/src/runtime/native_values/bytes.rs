@@ -1315,6 +1315,11 @@ pub unsafe extern "C" fn thaw_bytes_index_of(
 ) -> f64 {
     let hay = unsafe { view_bytes(haystack) }.unwrap_or_default();
     let nee = unsafe { view_bytes(needle) }.unwrap_or_default();
+    // A negative offset counts from the end; before the start, a backward search finds nothing.
+    let from = if from < 0.0 { from + hay.len() as f64 } else { from };
+    if from < 0.0 && last != 0.0 && !nee.is_empty() {
+        return -1.0;
+    }
     let clamp_from = |hi: usize| -> usize {
         if from.is_nan() || from <= 0.0 {
             0

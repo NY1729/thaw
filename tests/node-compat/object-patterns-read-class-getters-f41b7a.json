@@ -1,0 +1,5 @@
+{
+  "name": "object patterns read class getters",
+  "expect": "matched",
+  "source": "class C { n = 1; get x() { return this.n + 1; } get y() { return \"y\" + this.n; } z = 3; }\nfunction main() {\n  const c = new C();\n  const { x } = c;\n  console.log(x);\n  const { x: a = 5, y, z } = c;\n  console.log(a, y, z);\n  let q = 0; ({ x: q } = c); console.log(q);\n  const { x: e, ...rest } = c;\n  console.log(e, JSON.stringify(rest));\n  const list = [new C()];\n  const [{ x: f }] = list; console.log(f);\n  const { x: g } = list[0]; console.log(g);\n  const o = { get w() { return 7; }, v: 1 };\n  const { w, v } = o; console.log(w, v);\n  function h({ x, y }: C) { console.log(x, y); }\n  h(c);\n  for (const { x: k } of list) console.log(k);\n  const d: any = c; const { x: m } = d; console.log(m);\n}\n"
+}
