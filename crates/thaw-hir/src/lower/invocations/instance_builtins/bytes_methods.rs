@@ -2612,6 +2612,34 @@ impl<'a> FnLowerer<'a> {
             }
             None => HirExpr::Lit(HirLit::Str("utf8".to_string())),
         };
+        // An `any` needle is a string, a number or a byte view, known only at run time.
+        if needle_type == HirType::Json {
+            let kind = |name: &str| HirExpr::BinOp(
+                BinOp::EqEqEq,
+                Box::new(HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_typeof".into())), vec![needle.clone()])),
+                Box::new(HirExpr::Lit(HirLit::Str(name.into()))),
+            );
+            let (is_string, is_number) = (kind("string"), kind("number"));
+            let text = self.coerce_primitive_to_string(needle.clone())?;
+            let number = self.coerce_primitive_to_number(needle.clone())?;
+            let view = self.live_bytes_argument(needle.clone(), "value")?;
+            let mut search = |needle: HirExpr| {
+                let mut arguments = arguments.clone();
+                arguments[0] = needle;
+                self.lower_native_bytes_search(receiver.clone(), method, arguments, Vec::new())
+            };
+            let (text, number, view) = (search(text)?, search(number)?, search(view)?);
+            let result_type = if method == "includes" { HirType::Bool } else { HirType::F64 };
+            let other = HirExpr::Conditional(Box::new(is_number), Box::new(number), Box::new(view), result_type.clone());
+            let result = HirExpr::Conditional(Box::new(is_string), Box::new(text), Box::new(other), result_type);
+            return self.wrap_call_argument_bindings(result, &spread_bindings);
+        }
+        // A typed array thaw-js holds (`new Uint8Array([1])`) is read once as its bytes.
+        let (needle, needle_type) = if needle_type == HirType::JsValue {
+            (self.live_bytes_argument(needle, "value")?, HirType::Array(Box::new(HirType::F64)))
+        } else {
+            (needle, needle_type)
+        };
         let needle_bytes = match &needle_type {
             HirType::Str => HirExpr::Call(
                 Box::new(HirExpr::Var("__thaw_bytes_from_string".to_string())),

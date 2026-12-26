@@ -1836,17 +1836,11 @@ impl<'a> FnLowerer<'a> {
                         let [json, needle, index, length] = [&names[0], &names[1], &names[2], &names[3]];
                         // Every branch below reads the arguments from these bindings, so each is evaluated once.
                         let mut argument_bindings = Vec::new();
-                        let mut bound_args = Vec::new();
                         for (position, argument) in arguments.iter().enumerate() {
                             let name = if position == 0 { needle.clone() } else { format!("{needle}_{position}") };
                             // `_inner` keeps a `Buffer` needle typed as bytes, not as a number array.
                             let ty = self.infer_expr_type_inner(argument)?;
                             self.scope.insert(name.clone(), ty.clone());
-                            // A literal stays itself (the Buffer search reads a literal encoding): nothing to re-evaluate.
-                            let source = call.args.get(position).filter(|source| call.args.iter().all(|arg| arg.spread.is_none())
-                                && source.spread.is_none() && matches!(source.expr.as_ref(), Expr::Lit(_)));
-                            bound_args.push(source.cloned().unwrap_or_else(|| swc_ecma_ast::ExprOrSpread { spread: None,
-                                expr: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(name.clone().into(), call.span))) }));
                             argument_bindings.push((name, ty, argument.clone()));
                         }
                         for (name, ty) in [(json, HirType::Json), (index, HirType::F64), (length, HirType::F64)] {
@@ -1918,39 +1912,25 @@ impl<'a> FnLowerer<'a> {
                             Box::new(HirExpr::Lit(HirLit::Str("string".into()))));
                         let result = HirExpr::Conditional(
                             Box::new(is_string), Box::new(string_result), Box::new(array_result), result_type.clone());
-                        // A Buffer-shaped receiver searches its bytes (`indexOf('\r\n\r\n')` is a subsequence search).
-                        let walk = result.clone();
-                        let result = if matches!(method.as_str(), "indexOf" | "lastIndexOf") {
-                            self.buffer_aware_select(json, &method, &bound_args, call.span, false, result)?
+                        // A byte view (native, or a Buffer thaw-js holds, such as an element of an `any[]`)
+                        // searches its bytes (`indexOf('\r\n\r\n')` is a subsequence search). Read natively, so
+                        // that a search on an `any` string does not pull in the JS engine.
+                        let result = if matches!(method.as_str(), "indexOf" | "lastIndexOf" | "includes") {
+                            let bytes = self.coerce_to_declared(&HirType::Bytes, var(json))?;
+                            let needles = argument_bindings.iter().map(|(name, ..)| var(name)).collect();
+                            match self.lower_native_bytes_search(bytes, &method, needles, Vec::new()) {
+                                Ok(search) => HirExpr::Conditional(
+                                    Box::new(Self::json_reads_as_bytes(var(json))),
+                                    Box::new(search),
+                                    Box::new(result),
+                                    result_type,
+                                ),
+                                // A needle no byte search takes leaves the walk.
+                                Err(_) => result,
+                            }
                         } else {
                             result
                         };
-                        // No native search for these arguments (a needle thaw-js holds, a computed
-                        // encoding): a native view calls its method too, never the element walk.
-                        let unsearched_view = result == walk;
-                        // A value thaw-js holds that is not an array (a Buffer or typed array read out of an
-                        // `any[]`, an object with its own method) has no elements to walk here: call its method.
-                        let live = self.lower_dynamic_call_on_json_binding(json, &method, &bound_args, call.span)?;
-                        let live = self.coerce_to_declared(&result_type, live)?;
-                        let held = Self::strict_if(
-                            Self::strict_has_handle(Self::strict_json_handle(var(json))),
-                            Self::strict_if(
-                                HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_is_array".into())), vec![var(json)]),
-                                HirExpr::Lit(HirLit::Bool(false)),
-                                HirExpr::Lit(HirLit::Bool(true)),
-                            ),
-                            HirExpr::Lit(HirLit::Bool(false)),
-                        );
-                        let held = if unsearched_view {
-                            Self::strict_if(
-                                HirExpr::Call(Box::new(HirExpr::Var("__thaw_json_is_buffer".into())), vec![var(json)]),
-                                HirExpr::Lit(HirLit::Bool(true)),
-                                held,
-                            )
-                        } else {
-                            held
-                        };
-                        let result = HirExpr::Conditional(Box::new(held), Box::new(live), Box::new(result), result_type);
                         let mut bindings = vec![(json.clone(), HirType::Json, receiver)];
                         bindings.extend(spread_bindings);
                         bindings.extend(argument_bindings);
