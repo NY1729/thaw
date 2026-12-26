@@ -530,7 +530,7 @@ fn commonjs_package_exports_are_callable() {
     ));
 }
 
-pub(crate) const MINI: &str = r#"module.exports = (function(require){
+const MINI: &str = r#"module.exports = (function(require){
 var __thaw_bundle_factories = {
 "p/index.js": function(module, exports, require, requireAsync, __filename, __dirname, __thaw_require) {
   var h = require('./h');

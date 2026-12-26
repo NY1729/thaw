@@ -1039,16 +1039,6 @@ impl Interp {
         self.rt.micro.id
     }
 
-    #[cfg(test)]
-    pub(crate) fn queue_noop_tick(&mut self) {
-        let tick = self.native(|_, _, _| Ok(Value::Undefined));
-        self.rt.ticks.push_back((None, tick, Vec::new()));
-    }
-
-    pub(crate) fn has_ticks(&self) -> bool {
-        !self.rt.ticks.is_empty()
-    }
-
     /// Runs the head job: the runtime reached this realm's entry in the shared microtask queue.
     pub(crate) fn run_queued_job(&mut self) -> R<()> {
         let job = self.rt.micro.borrow_mut().pop_front();
@@ -2027,8 +2017,8 @@ impl Interp {
 
     fn report_held_rejections(&mut self) -> R<()> {
         self.rt.unhandled.append(&mut self.rt.held_rejections);
-        // the loop may start with the microtask queue still busy (an async main resolved mid-queue): its ticks
-        // wait until the queue is empty, which the runtime's checkpoint does
+        // the loop may start with the microtask queue still busy (an async main resolved mid-queue): drain it
+        // first, so its ticks wait until it is empty
         crate::host::native_checkpoint();
         self.run_jobs()
     }

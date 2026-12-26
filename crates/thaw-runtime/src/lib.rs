@@ -942,25 +942,21 @@ pub extern "C" fn thaw_runtime_adopt_ready() {
 }
 
 thread_local! {
-    /// thaw-js's job hooks for this thread (see `thaw_runtime_set_js_job_hooks`): run the head job of a
-    /// queue, and run the `nextTick` callbacks once the microtask queue is empty.
-    static JS_JOB_HOOKS: Cell<Option<(extern "C" fn(u64), extern "C" fn() -> u8)>> =
-        const { Cell::new(None) };
+    /// thaw-js's job hook for this thread (see `thaw_runtime_set_js_job_hooks`): run the head job of a queue.
+    static JS_JOB_HOOK: Cell<Option<extern "C" fn(u64)>> = const { Cell::new(None) };
 }
 
-/// Registers thaw-js's job hooks for this thread: `run` runs the head job of the queue a
-/// `thaw_runtime_queue_js_job` entry named; `ticks` is called when the queue is empty and answers non-zero
-/// if it ran or queued anything.
+/// Registers thaw-js's job hook for this thread: `run` runs the head job of the queue a
+/// `thaw_runtime_queue_js_job` entry named. (`nextTick` callbacks stay with thaw-js's loop drivers.)
 /// # Safety
 /// `hooks` must be null or point to writable `RuntimeHooks` storage.
 #[no_mangle]
 pub unsafe extern "C" fn thaw_runtime_set_js_job_hooks(
     run: extern "C" fn(u64),
-    ticks: extern "C" fn() -> u8,
     hooks: *mut RuntimeHooks,
     exception_text: JsExceptionTextFn,
 ) {
-    JS_JOB_HOOKS.with(|slot| slot.set(Some((run, ticks))));
+    JS_JOB_HOOK.with(|slot| slot.set(Some(run)));
     JS_EXCEPTION_TEXT.with(|slot| slot.set(Some(exception_text)));
     if !hooks.is_null() {
         // SAFETY: the engine passes a pointer to its own slot, valid for this call.
@@ -1009,13 +1005,6 @@ pub extern "C" fn thaw_runtime_set_server_poll_hook(hook: extern "C" fn() -> u8)
 
 extern "C" fn poll_registered_servers() -> u8 {
     SERVER_POLL_HOOK.with(Cell::get).map_or(0, |hook| hook())
-}
-
-/// Runs thaw-js's `nextTick` callbacks (the microtask queue is empty); whether any work appeared.
-fn run_js_ticks() -> bool {
-    JS_JOB_HOOKS
-        .with(Cell::get)
-        .is_some_and(|(_, ticks)| ticks() != 0)
 }
 
 fn promote_due_timers() {
@@ -1110,10 +1099,6 @@ pub extern "C" fn thaw_runtime_poll_one() -> u8 {
     drop_cancelled_js_jobs();
     let next = READY_CONTINUATIONS.with(|ready| ready.borrow_mut().pop_front());
     let Some(next) = next else {
-        // ticks run before unhandled rejections are reported, as in Node
-        if run_js_ticks() {
-            return 1;
-        }
         report_registered_unhandled_rejections();
         // A rejection listener can enqueue a continuation or another rejection.
         // Recheck after dispatch so an idle drain does not stop before that work.
@@ -1137,7 +1122,7 @@ pub extern "C" fn thaw_runtime_poll_one() -> u8 {
     };
     let continuation = match next {
         Ready::Js(queue) => {
-            if let Some((run, _)) = JS_JOB_HOOKS.with(Cell::get) {
+            if let Some(run) = JS_JOB_HOOK.with(Cell::get) {
                 count_poll(true);
                 run(queue);
             }
@@ -1273,9 +1258,6 @@ pub extern "C" fn thaw_runtime_microtask_checkpoint() {
         if ready_is_empty() {
             report_pending_rejection_handled();
             if ready_is_empty() {
-                if run_js_ticks() {
-                    continue;
-                }
                 return;
             }
         }

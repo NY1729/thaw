@@ -6038,34 +6038,18 @@ extern "C" fn log_js_job(queue: u64) {
     SHARED_QUEUE_LOG.with(|log| log.borrow_mut().push(format!("js{queue}")));
 }
 
-extern "C" fn log_ticks() -> u8 {
-    SHARED_QUEUE_LOG.with(|log| {
-        let mut log = log.borrow_mut();
-        let first = !log.iter().any(|entry| entry == "ticks");
-        if first {
-            log.push("ticks".into());
-        }
-        u8::from(first)
-    })
-}
-
 extern "C" fn no_exception_text(_: u64) -> *const c_char {
     std::ptr::null()
 }
 
-/// The engine's jobs run in enqueue order with native work, a cancelled entry (the engine ran that job
-/// itself) skips the oldest one of its queue only, and ticks wait for the empty queue.
+/// The engine's jobs run in enqueue order with native work, and a cancelled entry (the engine ran that job
+/// itself) skips the oldest one of its queue only.
 #[test]
-fn shared_microtask_queue_runs_js_jobs_in_enqueue_order_then_ticks() {
+fn shared_microtask_queue_runs_js_jobs_in_enqueue_order() {
     std::thread::spawn(|| {
         // SAFETY: no hook table is passed.
         unsafe {
-            thaw_runtime_set_js_job_hooks(
-                log_js_job,
-                log_ticks,
-                std::ptr::null_mut(),
-                no_exception_text,
-            )
+            thaw_runtime_set_js_job_hooks(log_js_job, std::ptr::null_mut(), no_exception_text)
         };
         for queue in [1, 2, 1, 3] {
             thaw_runtime_queue_js_job(queue);
@@ -6074,7 +6058,7 @@ fn shared_microtask_queue_runs_js_jobs_in_enqueue_order_then_ticks() {
         thaw_runtime_microtask_checkpoint();
         assert_eq!(
             SHARED_QUEUE_LOG.with(|log| log.borrow().clone()),
-            ["js2", "js1", "js3", "ticks"]
+            ["js2", "js1", "js3"]
         );
         // a queue of cancelled entries only is empty: no job, and nothing waits on it
         thaw_runtime_queue_js_job(4);

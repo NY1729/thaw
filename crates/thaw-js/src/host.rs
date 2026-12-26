@@ -8334,23 +8334,6 @@ pub(crate) fn js_job_taken(queue: u64) {
     }
 }
 
-/// Calls `f` on every realm of this thread: packages in their slots, and packages running now (taken out
-/// of their slot, reached through `RUNNING`). Only for work that runs no JavaScript (PACKAGES stays borrowed).
-fn for_each_interp(f: &mut dyn FnMut(&mut Interp)) {
-    PACKAGES.with(|ps| {
-        if let Ok(mut ps) = ps.try_borrow_mut() {
-            for package in ps.iter_mut().flatten() {
-                f(&mut package.interp);
-            }
-        }
-    });
-    let running: Vec<*mut Package> = RUNNING.with(|r| r.borrow().values().copied().collect());
-    for ptr in running {
-        // SAFETY: a running package's pointer is a live stack local of its enclosing `with_package`.
-        f(unsafe { &mut (*ptr).interp });
-    }
-}
-
 /// The loaded package that owns the job queue `queue`.
 fn package_of_queue(queue: u64) -> Option<usize> {
     let loaded = PACKAGES.with(|ps| {
@@ -8375,38 +8358,14 @@ pub(crate) extern "C" fn run_queued_js_job(queue: u64) {
     let Some(handle) = package_of_queue(queue) else {
         return;
     };
-    keeping_default_realm(|| {
-        let _ = with_package(handle, |p| {
-            let result = p.interp.run_queued_job();
-            end_on_fatal(&mut p.interp, result);
-            Ok(())
-        });
-    });
-}
-
-/// Entering a package makes it the default realm (`LAST_PACKAGE`). A job or tick run from the runtime's queue
-/// happens between two program calls, so it must not change which package the next call goes to.
-fn keeping_default_realm<T>(f: impl FnOnce() -> T) -> T {
+    // entering a package makes it the default realm: the job runs between two program calls, so put it back
     let last = LAST_PACKAGE.with(Cell::get);
-    let result = f();
+    let _ = with_package(handle, |p| {
+        let result = p.interp.run_queued_job();
+        end_on_fatal(&mut p.interp, result);
+        Ok(())
+    });
     LAST_PACKAGE.with(|l| l.set(last));
-    result
-}
-
-/// `thaw_runtime_set_js_job_hooks` tick hook: the microtask queue is empty. A settled watched Promise
-/// queues its native continuation first (an ES module body runs in a microtask); else ticks run.
-pub(crate) extern "C" fn run_js_ticks_when_idle() -> u8 {
-    keeping_default_realm(|| {
-        if settle_watches() > 0 {
-            return 1;
-        }
-        let mut ticks = false;
-        for_each_interp(&mut |it| ticks |= it.has_ticks());
-        if ticks {
-            thaw_tjs_drain_next_ticks();
-        }
-        u8::from(ticks)
-    })
 }
 
 /// Hands the job hooks to the compiled runtime once per thread (looked up by symbol; no runtime, no hooks).
@@ -8453,16 +8412,10 @@ fn register_js_job_hooks() {
             *mut c_void,
             extern "C" fn(
                 extern "C" fn(u64),
-                extern "C" fn() -> u8,
                 *mut RuntimeHooks,
                 extern "C" fn(u64) -> *const c_char,
             ),
-        >(sym)(
-            run_queued_js_job,
-            run_js_ticks_when_idle,
-            hooks,
-            thaw_tjs_exception_report_text,
-        );
+        >(sym)(run_queued_js_job, hooks, thaw_tjs_exception_report_text);
         JOB_ENTRIES.with(|entries| {
             entries.set(Some((
                 std::mem::transmute::<*mut c_void, extern "C" fn(u64)>(push),
@@ -13766,32 +13719,4 @@ var __thaw_bundle_entry_key = "p/index.js";
 /// A `Uint8Array`/`Buffer` value.
 fn is_typed_u8(v: &Value) -> bool {
     matches!(v, Value::Object(o) if matches!(&*o.kind.borrow(), Kind::Typed(t) if matches!(t.ty, crate::typed::Ty::U8)))
-}
-
-#[cfg(test)]
-mod idle_tick_tests {
-    use super::*;
-    use std::ffi::CString;
-
-    /// The runtime's tick hook enters every realm with ticks; the program's default realm (where its next call
-    /// is made) must come out unchanged.
-    #[test]
-    fn idle_ticks_keep_the_default_realm() {
-        let load = || {
-            let source = CString::new(crate::tests::MINI).unwrap();
-            usize::try_from(thaw_tjs_load(source.as_ptr())).unwrap()
-        };
-        let (first, second) = (load(), load());
-        LAST_PACKAGE.with(|l| l.set(first));
-        with_package(second, |p| {
-            p.interp.queue_noop_tick();
-            Ok(())
-        })
-        .unwrap();
-        LAST_PACKAGE.with(|l| l.set(first));
-        assert_eq!(run_js_ticks_when_idle(), 1);
-        assert_eq!(LAST_PACKAGE.with(Cell::get), first);
-        thaw_tjs_unload(i64::try_from(second).unwrap());
-        thaw_tjs_unload(i64::try_from(first).unwrap());
-    }
 }
