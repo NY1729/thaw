@@ -2037,8 +2037,12 @@ fn js_callback_export_args() -> [&'static str; 8] {
 
 /// The thaw-js loop's native-continuation drain (`drain_native_continuations`, host.rs) looks this symbol up via
 /// RTLD_DEFAULT; it is not in `thaw-js_callback_export_args` and must be exported from a thaw-js routed build.
-fn thaw_js_extra_export_args() -> [&'static str; 13] {
+fn thaw_js_extra_export_args() -> [&'static str; 16] {
     [
+        // the Promise bridges are reactions: thaw-js subscribes to a compiled Promise and settles in its slot
+        "-Wl,--export-dynamic-symbol=thaw_promise_subscribe",
+        "-Wl,--export-dynamic-symbol=thaw_runtime_run_in_slot",
+        "-Wl,--export-dynamic-symbol=thaw_runtime_async_work_pending",
         "-Wl,--export-dynamic-symbol=thaw_runtime_run_until_idle",
         // the thaw-js loop polls a compiled http server through RTLD_DEFAULT (host.rs poll_native_servers)
         "-Wl,--export-dynamic-symbol=thaw_http_poll_servers",
@@ -2252,6 +2256,9 @@ fn thaw_js_builds_export_the_native_continuation_drain() {
     assert_eq!(
         thaw_js_extra_export_args().to_vec(),
         vec![
+            "-Wl,--export-dynamic-symbol=thaw_promise_subscribe",
+            "-Wl,--export-dynamic-symbol=thaw_runtime_run_in_slot",
+            "-Wl,--export-dynamic-symbol=thaw_runtime_async_work_pending",
             "-Wl,--export-dynamic-symbol=thaw_runtime_run_until_idle",
             "-Wl,--export-dynamic-symbol=thaw_http_poll_servers",
             "-Wl,--export-dynamic-symbol=thaw_error_set_prop",

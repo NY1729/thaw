@@ -820,6 +820,23 @@ fn drop_cancelled_js_jobs() {
     }
 }
 
+/// Runs `run(context)` as the running microtask's own continuation: whatever it queues runs next, ahead of
+/// entries already queued. thaw-js bridges a Promise to the other side this way, so the await on it costs one
+/// job, as in Node.
+#[no_mangle]
+pub extern "C" fn thaw_runtime_run_in_slot(
+    run: extern "C" fn(*mut std::ffi::c_void),
+    context: *mut std::ffi::c_void,
+) {
+    let mark = READY_CONTINUATIONS.with(|ready| ready.borrow().len());
+    run(context);
+    READY_CONTINUATIONS.with(|ready| {
+        let mut ready = ready.borrow_mut();
+        let new = ready.len().saturating_sub(mark);
+        ready.rotate_right(new);
+    });
+}
+
 fn ready_is_empty() -> bool {
     drop_cancelled_js_jobs();
     READY_CONTINUATIONS.with(|ready| ready.borrow().is_empty())
@@ -1537,12 +1554,11 @@ pub unsafe extern "C" fn thaw_runtime_run_until_resolved(promise: *const ThawPro
         }
         // thaw-js work (a socket, a timer, a watched Promise) is turned here, not slept through
         let turned = JS_TURN_HOOK.with(Cell::get).map_or(0, |turn| turn());
-        if turned == 2 {
-            // a watched Promise settled: its continuation is queued
+        // the turn queued work (a watched Promise's reaction, say): run it before sleeping
+        if !ready_is_empty() {
             continue;
         }
-        // 1: a thaw-js realm has work; 3: only a watched Promise, which matters only while the wait sleeps on fds
-        let js_live = turned == 1 || (turned == 3 && has_fd_waits());
+        let js_live = turned != 0;
         if unsafe { thaw_promise_state(promise) } != 0 {
             continue;
         }
