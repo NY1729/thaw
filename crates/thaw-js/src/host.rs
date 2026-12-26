@@ -3247,7 +3247,7 @@ pub extern "C" fn thaw_tjs_call_graph_result(
             } else {
                 result
             };
-            let result = awaited_held(it, result)?;
+            let result = awaited_data(it, result)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
@@ -4883,7 +4883,7 @@ pub extern "C" fn thaw_tjs_call_method_graph_result(
             let result = it
                 .call(&method, &this, &args)
                 .map_err(|c| classify(it, c))?;
-            let result = awaited_held(it, result)?;
+            let result = awaited_data(it, result)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
@@ -5943,7 +5943,7 @@ fn call_handle_graph(handle: u64, args_json: *const c_char, with_this: bool) -> 
                 Value::Undefined
             };
             let result = it.call(&f, &this, &args).map_err(|c| classify(it, c))?;
-            let result = awaited_held(it, result)?;
+            let result = awaited_data(it, result)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
@@ -6023,7 +6023,7 @@ pub unsafe extern "C" fn thaw_tjs_call_handle_mixed_graph_result(
             let called = it
                 .call(&f, &Value::Undefined, &args)
                 .map_err(|c| classify(it, c))?;
-            let result = awaited_held(it, called)?;
+            let result = awaited_data(it, called)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
@@ -6070,7 +6070,7 @@ pub extern "C" fn thaw_tjs_call_handle_value_graph_result(
             let result = it
                 .call(&f, &Value::Undefined, &[argument])
                 .map_err(|c| classify(it, c))?;
-            let result = awaited_held(it, result)?;
+            let result = awaited_data(it, result)?;
             let mut out = WireOut {
                 owner,
                 plain: true,
@@ -6608,7 +6608,7 @@ pub(crate) fn awaited(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     }
 }
 
-/// `awaited` for a call whose result is kept as a handle: a Promise is returned as it is, settled or not (as in
+/// The result of a call that hands back the live value (a `JsValue` or `any` call): a Promise is returned as it is, settled or not (as in
 /// Node, `p.then` and `console.log(p)` see a Promise); the caller suspends on the handle and the host runs no jobs.
 fn awaited_held(it: &mut Interp, v: Value) -> Result<Value, HostError> {
     let unhandled = match &v {
@@ -6621,6 +6621,20 @@ fn awaited_held(it: &mut Interp, v: Value) -> Result<Value, HostError> {
         it.watch_rejection(&v);
     }
     Ok(v)
+}
+
+/// The result of a call whose result is read as data (`callDynamic`, `callDynamicValue`, ...): a Promise its jobs
+/// fulfil is unwrapped; one still pending is kept, and the caller suspends on it.
+fn awaited_data(it: &mut Interp, v: Value) -> Result<Value, HostError> {
+    let unhandled = match &v {
+        Value::Object(o) => matches!(&*o.kind.borrow(), Kind::Promise(d) if !d.handled),
+        _ => false,
+    };
+    let out = settled_now(it, v)?;
+    if unhandled && it.is_promise(&out) {
+        it.watch_rejection(&out);
+    }
+    Ok(out)
 }
 
 /// The value of `v` if its jobs fulfil it now; a Promise still pending, or rejected, is returned as it is (the call
@@ -10554,15 +10568,18 @@ fn watch_handle(handle: i64, native: *mut c_void, settle: SettleFn, only_thenabl
         }
         return !only_thenable;
     }
-    WATCHES.with(|w| {
-        w.borrow_mut().push(Watch {
-            package,
-            promise: value,
-            native,
-            settle,
-            handle_result: true,
-        })
-    });
+    let watch = Watch {
+        package,
+        promise: value,
+        native,
+        settle,
+        handle_result: true,
+    };
+    // already settled: `await` resumes on the next native tick, as in Node, not after the native microtasks drain
+    match watch_outcome(&watch) {
+        Ok(Some(result)) => settle_native(native, settle, result),
+        _ => WATCHES.with(|w| w.borrow_mut().push(watch)),
+    }
     true
 }
 
@@ -10657,29 +10674,34 @@ fn pump_watches() -> usize {
     0
 }
 
+/// The result a watch settles its native promise with; `None` while the watched Promise is pending.
+fn watch_outcome(w: &Watch) -> Result<Option<Result<String, String>>, HostError> {
+    with_package(w.package, |p| {
+        let Some(state) = p.interp.promise_state(&w.promise) else {
+            return Ok(None);
+        };
+        Ok(Some(match state {
+            Ok(v) if w.handle_result => Ok(store_handle(w.package, v).to_string()),
+            Ok(v) => from_value(&mut p.interp, &v, 0)
+                .map(|n| n.to_json_keeping_undefined())
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(match frame_error(&mut p.interp, &e).ok().flatten() {
+                Some((_, framed, _)) => framed,
+                None => from_value(&mut p.interp, &e, 0)
+                    .map(|n| n.to_json())
+                    .unwrap_or_default(),
+            }),
+        }))
+    })
+}
+
 /// Settle every watched Promise that left Pending; returns how many settled.
 fn settle_watches() -> usize {
     let watches = WATCHES.with(|w| std::mem::take(&mut *w.borrow_mut()));
     let mut waiting = Vec::new();
     let mut settled = Vec::new();
     for w in watches {
-        let state = with_package(w.package, |p| {
-            let Some(state) = p.interp.promise_state(&w.promise) else {
-                return Ok(None);
-            };
-            Ok(Some(match state {
-                Ok(v) if w.handle_result => Ok(store_handle(w.package, v).to_string()),
-                Ok(v) => from_value(&mut p.interp, &v, 0)
-                    .map(|n| n.to_json_keeping_undefined())
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(match frame_error(&mut p.interp, &e).ok().flatten() {
-                    Some((_, framed, _)) => framed,
-                    None => from_value(&mut p.interp, &e, 0)
-                        .map(|n| n.to_json())
-                        .unwrap_or_default(),
-                }),
-            }))
-        });
+        let state = watch_outcome(&w);
         match state {
             Ok(None) => waiting.push(w),
             Ok(Some(result)) => settled.push((w, result)),
@@ -12008,8 +12030,8 @@ mod class_symbol_thenable_tests {
         );
     }
 
-    /// A function called by name (`callDynamic`) whose result is a thenable is assimilated into a Promise
-    /// (the first `resolve` wins), which comes back live so `.then` and `await` both work on it.
+    /// A function called by name (`callDynamic`) whose result is a thenable is assimilated like a Promise
+    /// (the first `resolve` wins), not handed back as an object.
     #[test]
     fn named_call_adopts_a_thenable_result() {
         let script = CString::new(
@@ -12021,20 +12043,11 @@ mod class_symbol_thenable_tests {
         let wire = CString::new(r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap();
         let result = thaw_tjs_call_graph_result(name.as_ptr(), wire.as_ptr());
         assert!(result.error.is_null());
-        let wire = unsafe { CStr::from_ptr(result.value) }
+        let text = unsafe { CStr::from_ptr(result.value) }
             .to_str()
             .unwrap()
             .to_owned();
-        let id = wire
-            .split(r#"{"hdo":"#)
-            .nth(1)
-            .and_then(|tail| tail.split('}').next())
-            .and_then(|id| id.parse::<u64>().ok())
-            .unwrap_or_else(|| panic!("a live Promise: {wire}"));
-        let settled = thaw_tjs_resolve_handle_handle_result(id);
-        assert!(settled.error.is_null());
-        let text = unsafe { CStr::from_ptr(thaw_tjs_handle_to_string(settled.value)) };
-        assert_eq!(text.to_str(), Ok("84"));
+        assert!(text.contains("84"), "{text}");
     }
 
     #[test]
@@ -12132,7 +12145,7 @@ mod handle_value_graph_await_tests {
     }
 
     #[test]
-    fn call_handle_value_graph_result_keeps_a_returned_promise_live() {
+    fn call_handle_value_graph_result_awaits_a_returned_promise() {
         let f = function_handle("return Promise.resolve(5)");
         let argument = function_handle("return 1");
         let result = thaw_tjs_call_handle_value_graph_result(f, argument);
@@ -12141,16 +12154,7 @@ mod handle_value_graph_await_tests {
             .to_str()
             .unwrap()
             .to_owned();
-        let id = wire
-            .split(r#"{"hdo":"#)
-            .nth(1)
-            .and_then(|tail| tail.split('}').next())
-            .and_then(|id| id.parse::<u64>().ok())
-            .unwrap_or_else(|| panic!("a live Promise: {wire}"));
-        let settled = thaw_tjs_resolve_handle_handle_result(id);
-        assert!(settled.error.is_null());
-        let text = unsafe { CStr::from_ptr(thaw_tjs_handle_to_string(settled.value)) };
-        assert_eq!(text.to_str(), Ok("5"));
+        assert!(wire.contains(r#""root":{"v":5}"#), "{wire}");
     }
 
     #[test]

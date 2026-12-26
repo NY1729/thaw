@@ -1,0 +1,5 @@
+{
+  "name": "await of an already settled engine promise takes one tick",
+  "expect": "matched",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nasync function other(): Promise<void> { await null; console.log('o1'); await null; console.log('o2'); }\nasync function main(): Promise<void> {\n  Promise.resolve().then(() => console.log('t1')).then(() => console.log('t2')).then(() => console.log('t3')).then(() => console.log('t4'));\n  other();\n  await R();\n  console.log('after await');\n}\n"
+}
