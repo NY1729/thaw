@@ -1,0 +1,5 @@
+{
+  "name": "order: tick and timer after awaited dynamic calls",
+  "expect": "matched",
+  "source": "const A: any = new Function('return (async () => { await 0; console.log(\"inner\"); return 1; })()');\nconst R: any = new Function('return Promise.resolve(1)');\nasync function main(): Promise<void> {\n  const v = await A();\n  console.log('after', v);\n  setTimeout(() => console.log('timer'), 0);\n  process.nextTick(() => console.log('tick'));\n  console.log(await R());\n}\n"
+}

@@ -1,0 +1,5 @@
+{
+  "name": "order: engine then of a native async function runs among microtasks",
+  "expect": "unsupported",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nconst C: any = new Function('cb', 'cb(); Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nconst S: any = new Function('Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nfunction chain(): void { Promise.resolve().then(() => console.log('n1')).then(() => console.log('n2')).then(() => console.log('n3')); }\nasync function later(): Promise<number> { await null; return 1; }\nasync function main(): Promise<void> {\n  const A: any = new Function('f', 'return f().then(function(v){ console.log(\"js then\", v); })');\n  A(later);\n  Promise.resolve().then(() => console.log('t1')).then(() => console.log('t2')).then(() => console.log('t3')).then(() => console.log('t4')).then(() => console.log('t5'));\n}\n"
+}

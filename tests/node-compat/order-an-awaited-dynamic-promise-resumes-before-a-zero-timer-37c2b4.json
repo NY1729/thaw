@@ -1,0 +1,5 @@
+{
+  "name": "order: an awaited dynamic promise resumes before a zero timer",
+  "expect": "matched",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nasync function main(): Promise<void> {\n  const v = R();\n  setTimeout(() => console.log('timer'), 0);\n  console.log('got', await v);\n}\n"
+}

@@ -2352,6 +2352,13 @@ var __thaw_bundle_factories = { "pend/index.js": function(module, exports, requi
   exports.later2 = function () { return new Promise(function (_, j) { globalThis.fail = j; }); };
   exports.boom = function (v) { globalThis.fail(new Error(v)); };
   exports.now = function () { return Promise.resolve(1); };
+  var ran = "";
+  exports.ticking = function () {
+    process.nextTick(function () { ran += "tick;"; });
+    return Promise.resolve(1);
+  };
+  exports.ran = function () { return ran; };
+  exports.onTick = function () { return new Promise(function (r) { process.nextTick(r, 5); }); };
 }, };
 var __thaw_bundle_require_maps = { "pend/index.js": {}, };
 var __thaw_bundle_entry_key = "pend/index.js";
@@ -2400,6 +2407,11 @@ var __thaw_bundle_entry_key = "pend/index.js";
     );
     // an already-resolved promise is awaited as before: the marker never appears
     assert_eq!(typed_call("\u{4}pend::now", "[]"), Ok("1".into()));
+    // a queued tick does not run inside a call that unwraps a settled promise
+    assert_eq!(typed_call("\u{4}pend::ticking", "[]"), Ok("1".into()));
+    assert_eq!(typed_call("pend::ran", "[]"), Ok("\"\"".into()));
+    // a promise that only a tick fulfils is still unwrapped
+    assert_eq!(typed_call("\u{4}pend::onTick", "[]"), Ok("5".into()));
 }
 
 /// A nested await in one realm waits on a promise that only another realm's timer resolves (hono awaiting a body
@@ -3029,6 +3041,8 @@ var __thaw_bundle_factories = {
     get() { return this.v; }
     add(n) { this.v += n; return this; }
     peek(other) { return other.v; }
+    static later() { process.nextTick(function () { Box.ran = 'tick'; }); return Promise.resolve(1); }
+    static queued() { return Box.ran || ''; }
     static of(v) { return new Box(v); }
   }
   exports.Box = Box;
@@ -3059,6 +3073,37 @@ fn class_call(symbol: &str, args: &str, receiver: i64, handle: bool) -> Result<S
             Ok(value)
         }
     }
+}
+
+#[test]
+fn a_class_method_returning_a_settled_promise_runs_no_queued_tick() {
+    use std::ffi::{CStr, CString};
+    let (name, source) = (
+        CString::new("k").unwrap(),
+        CString::new(CLASS_BUNDLE).unwrap(),
+    );
+    assert_eq!(
+        crate::host::thaw_tjs_register(name.as_ptr(), source.as_ptr()),
+        1
+    );
+    let symbol = CString::new("$staticmethod$k::Box$later$overload0$arity0").unwrap();
+    let args = CString::new("[]").unwrap();
+    // flags: 8 (may answer with a pending marker) and 2 (await a Promise result)
+    let result = crate::host::thaw_tjs_class_call(symbol.as_ptr(), args.as_ptr(), 0, 8 | 2);
+    // SAFETY: a successful call returns a string freed exactly once.
+    let value = unsafe {
+        let value = CStr::from_ptr(result.value).to_str().unwrap().to_string();
+        crate::host::thaw_tjs_free(result.value);
+        value
+    };
+    assert_eq!(value, "1");
+    let queued = class_call(
+        "$staticmethod$k::Box$queued$overload0$arity0",
+        "[]",
+        0,
+        false,
+    );
+    assert_eq!(queued, Ok("\"\"".into()));
 }
 
 #[test]

@@ -1,0 +1,5 @@
+{
+  "name": "order: AsyncLocalStorage survives an engine await of a native promise",
+  "expect": "matched",
+  "source": "import { AsyncLocalStorage } from 'node:async_hooks';\nconst R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nconst C: any = new Function('cb', 'cb(); Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nconst S: any = new Function('Promise.resolve().then(function(){console.log(\"j1\")}).then(function(){console.log(\"j2\")}).then(function(){console.log(\"j3\")})');\nfunction chain(): void { Promise.resolve().then(() => console.log('n1')).then(() => console.log('n2')).then(() => console.log('n3')); }\nasync function main(): Promise<void> {\n  const s = new AsyncLocalStorage<number>();\n  const A: any = new Function('p', 'g', 'return (async () => { await p; console.log(\"js after native\", g()); })()');\n  await s.run(7, async () => { await A(Promise.resolve(1), () => s.getStore()); });\n}\n"
+}

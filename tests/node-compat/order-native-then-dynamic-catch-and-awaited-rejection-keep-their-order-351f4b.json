@@ -1,0 +1,5 @@
+{
+  "name": "order: native then dynamic catch and awaited rejection keep their order",
+  "expect": "unsupported",
+  "source": "const R: any = new Function('return Promise.resolve(1)');\nconst J: any = new Function('return Promise.reject(new Error(\"no\"))');\nasync function main(): Promise<void> {\n  const p: any = Promise.resolve(2);\n  p.then((v: any) => console.log('native', v));\n  J().catch((e: any) => console.log('engine', e.message));\n  try { await J(); } catch (e: any) { console.log('caught', e.message); }\n}\n"
+}
