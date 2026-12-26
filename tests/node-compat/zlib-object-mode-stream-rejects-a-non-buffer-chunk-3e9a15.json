@@ -1,0 +1,5 @@
+{
+  "name": "zlib objectMode stream rejects a non-buffer chunk",
+  "expect": "matched",
+  "source": "import { Gunzip, createGzip } from \"node:zlib\"; function main(): void { const gunzip = new Gunzip({ objectMode: true }); try { gunzip.write({}); console.log(\"no throw\"); } catch (e: any) { console.log(e.name, e.code); } const gzip = createGzip({ writableObjectMode: true }); try { gzip.write({ a: 1 }); console.log(\"no throw\"); } catch (e: any) { console.log(e.name, e.code); } }"
+}
