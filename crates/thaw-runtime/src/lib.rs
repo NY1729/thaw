@@ -250,10 +250,14 @@ struct ReadyContinuation {
     subscription: PromiseSubscription,
     result: *const u8,
     _result_root: thaw_arena::ArenaRoot,
-    /// retired-engine job barrier (0 = none): retired-engine jobs queued before this
-    /// continuation became ready must run before it resumes, as one FIFO
-    /// microtask queue does in JavaScript.
-    js_barrier: u64,
+}
+
+/// One entry of the thread's microtask queue, which compiled code and thaw-js share so their jobs run in
+/// enqueue order.
+enum Ready {
+    Native(ReadyContinuation),
+    /// Run the head job of the thaw-js job queue with this id (the job itself stays in thaw-js).
+    Js(u64),
 }
 
 /// Live promises in creation order with O(log n) insert/remove (destroy used to be a
@@ -297,8 +301,12 @@ thread_local! {
     /// Nesting of `thaw_runtime_poll_one`: callbacks run inside it, so a loop they start is never
     /// at a quiescent point.
     static POLL_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static READY_CONTINUATIONS: RefCell<VecDeque<ReadyContinuation>> =
+    static READY_CONTINUATIONS: RefCell<VecDeque<Ready>> =
         const { RefCell::new(VecDeque::new()) };
+    /// Per thaw-js queue id, the entries to skip: thaw-js ran those jobs itself (a drain inside a call).
+    static JS_JOB_SKIPS: RefCell<std::collections::HashMap<u64, usize>> =
+        RefCell::new(std::collections::HashMap::new());
+    static JS_JOB_SKIP_COUNT: Cell<usize> = const { Cell::new(0) };
     static TIMERS: RefCell<Vec<PromiseTimer>> = const { RefCell::new(Vec::new()) };
     static FD_WAITS: RefCell<Vec<PromiseFdWait>> = const { RefCell::new(Vec::new()) };
     static FD_WATCHERS: RefCell<Vec<FdWatcher>> = const { RefCell::new(Vec::new()) };
@@ -371,7 +379,8 @@ fn purge_pending_async_state() {
     // their temporary pins and make any later callback ignore arena payloads.
     cancel_pending_aggregate_states();
     uncount_pending_promise_all_states_for_invocation();
-    READY_CONTINUATIONS.with(|queue| queue.borrow_mut().clear());
+    // thaw-js's jobs live outside the arena and stay queued in their realm, so their entries stay too
+    READY_CONTINUATIONS.with(|queue| queue.borrow_mut().retain(|r| matches!(r, Ready::Js(_))));
     TIMERS.with(|timers| timers.borrow_mut().clear());
     NATIVE_TIMERS.with(|timers| timers.borrow_mut().clear());
     FD_WAITS.with(|waits| waits.borrow_mut().clear());
@@ -759,15 +768,61 @@ pub unsafe extern "C" fn thaw_promise_await_outer(promise: *const ThawPromise) {
 }
 
 fn enqueue_continuation(subscription: PromiseSubscription, result: *const u8) {
-    let js_barrier = js_queue_job_barrier();
     READY_CONTINUATIONS.with(|ready| {
-        ready.borrow_mut().push_back(ReadyContinuation {
-            subscription,
-            result,
-            _result_root: thaw_arena::ArenaRoot::new(result as usize),
-            js_barrier,
-        });
+        ready
+            .borrow_mut()
+            .push_back(Ready::Native(ReadyContinuation {
+                subscription,
+                result,
+                _result_root: thaw_arena::ArenaRoot::new(result as usize),
+            }));
     });
+}
+
+/// thaw-js queued a job on its queue `queue`: it runs when this entry is reached.
+#[no_mangle]
+pub extern "C" fn thaw_runtime_queue_js_job(queue: u64) {
+    READY_CONTINUATIONS.with(|ready| ready.borrow_mut().push_back(Ready::Js(queue)));
+}
+
+/// thaw-js ran the head job of `queue` itself: the oldest entry for it is void.
+#[no_mangle]
+pub extern "C" fn thaw_runtime_cancel_js_job(queue: u64) {
+    JS_JOB_SKIPS.with(|skips| *skips.borrow_mut().entry(queue).or_insert(0) += 1);
+    JS_JOB_SKIP_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+/// Drops void thaw-js entries from the front of the queue, so an empty-queue test sees only real work.
+fn drop_cancelled_js_jobs() {
+    while JS_JOB_SKIP_COUNT.with(Cell::get) != 0 {
+        let void = READY_CONTINUATIONS.with(|ready| {
+            let mut ready = ready.borrow_mut();
+            let Some(&Ready::Js(queue)) = ready.front() else {
+                return false;
+            };
+            JS_JOB_SKIPS.with(|skips| {
+                let mut skips = skips.borrow_mut();
+                let Some(skip) = skips.get_mut(&queue) else {
+                    return false;
+                };
+                *skip -= 1;
+                if *skip == 0 {
+                    skips.remove(&queue);
+                }
+                ready.pop_front();
+                true
+            })
+        });
+        if !void {
+            break;
+        }
+        JS_JOB_SKIP_COUNT.with(|count| count.set(count.get() - 1));
+    }
+}
+
+fn ready_is_empty() -> bool {
+    drop_cancelled_js_jobs();
+    READY_CONTINUATIONS.with(|ready| ready.borrow().is_empty())
 }
 
 /// A ready continuation moved off a coroutine thread by `thaw_runtime_park_ready`. Arena pins are
@@ -777,9 +832,13 @@ struct ParkedContinuation {
     frame: *mut u8,
     payload_roots: Vec<usize>,
     result: *const u8,
-    js_barrier: u64,
     hook_key: u64,
     hook_settles: bool,
+}
+
+enum Parked {
+    Native(ParkedContinuation),
+    Js(u64),
 }
 
 // SAFETY: the pointers are opaque. Hand-offs are strict: the parking thread is blocked until the
@@ -787,7 +846,7 @@ struct ParkedContinuation {
 unsafe impl Send for ParkedContinuation {}
 
 /// Continuations parked by coroutine threads for their host (process-wide, see `thaw_runtime_park_ready`).
-static PARKED_CONTINUATIONS: Mutex<VecDeque<ParkedContinuation>> = Mutex::new(VecDeque::new());
+static PARKED_CONTINUATIONS: Mutex<VecDeque<Parked>> = Mutex::new(VecDeque::new());
 
 /// Moves this thread's ready continuations into the process-wide parked queue. thaw-js calls it
 /// just before a coroutine hands control back to its host, which calls `thaw_runtime_adopt_ready`.
@@ -795,19 +854,29 @@ static PARKED_CONTINUATIONS: Mutex<VecDeque<ParkedContinuation>> = Mutex::new(Ve
 /// the host's `thaw_runtime_poll_one` never reads.
 #[no_mangle]
 pub extern "C" fn thaw_runtime_park_ready() {
-    let ready = READY_CONTINUATIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+    // void entries go away with their skip counts before the queue leaves this thread
+    let mut ready = VecDeque::new();
+    while !ready_is_empty() {
+        ready.extend(READY_CONTINUATIONS.with(|queue| queue.borrow_mut().pop_front()));
+    }
     if ready.is_empty() {
         return;
     }
     let mut parked = PARKED_CONTINUATIONS
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    for continuation in ready {
+    for entry in ready {
+        let continuation = match entry {
+            Ready::Js(queue) => {
+                parked.push_back(Parked::Js(queue));
+                continue;
+            }
+            Ready::Native(continuation) => continuation,
+        };
         let ReadyContinuation {
             subscription,
             result,
             _result_root: result_root,
-            js_barrier,
         } = continuation;
         let PromiseSubscription {
             resume,
@@ -817,7 +886,7 @@ pub extern "C" fn thaw_runtime_park_ready() {
             _frame_root: frame_root,
             _payload_roots: payload_roots,
         } = subscription;
-        parked.push_back(ParkedContinuation {
+        parked.push_back(Parked::Native(ParkedContinuation {
             resume,
             frame,
             payload_roots: payload_roots
@@ -825,10 +894,9 @@ pub extern "C" fn thaw_runtime_park_ready() {
                 .map(thaw_arena::ArenaRoot::pointer)
                 .collect(),
             result,
-            js_barrier,
             hook_key,
             hook_settles,
-        });
+        }));
         drop((frame_root, result_root, payload_roots));
     }
 }
@@ -845,8 +913,15 @@ pub extern "C" fn thaw_runtime_adopt_ready() {
     }
     READY_CONTINUATIONS.with(|queue| {
         let mut queue = queue.borrow_mut();
-        for continuation in parked.drain(..) {
-            queue.push_back(ReadyContinuation {
+        for entry in parked.drain(..) {
+            let continuation = match entry {
+                Parked::Js(id) => {
+                    queue.push_back(Ready::Js(id));
+                    continue;
+                }
+                Parked::Native(continuation) => continuation,
+            };
+            queue.push_back(Ready::Native(ReadyContinuation {
                 subscription: PromiseSubscription {
                     resume: continuation.resume,
                     frame: continuation.frame,
@@ -861,32 +936,31 @@ pub extern "C" fn thaw_runtime_adopt_ready() {
                 },
                 result: continuation.result,
                 _result_root: thaw_arena::ArenaRoot::new(continuation.result as usize),
-                js_barrier: continuation.js_barrier,
-            });
+            }));
         }
     });
 }
 
 thread_local! {
-    /// retired-engine job barrier hooks, registered by the retired engine on context
-    /// creation (see `thaw_runtime_set_js_job_hooks`).
-    static JS_JOB_HOOKS: Cell<Option<(extern "C" fn() -> u64, extern "C" fn(u64))>> =
+    /// thaw-js's job hooks for this thread (see `thaw_runtime_set_js_job_hooks`): run the head job of a
+    /// queue, and run the `nextTick` callbacks once the microtask queue is empty.
+    static JS_JOB_HOOKS: Cell<Option<(extern "C" fn(u64), extern "C" fn() -> u8)>> =
         const { Cell::new(None) };
 }
 
-/// Registers the retired-engine job barrier hooks for this thread: `queue` returns a
-/// barrier id for the jobs pending now (0 if none), `drain` runs jobs until
-/// that barrier ran. Called once by the retired engine when its context is created.
+/// Registers thaw-js's job hooks for this thread: `run` runs the head job of the queue a
+/// `thaw_runtime_queue_js_job` entry named; `ticks` is called when the queue is empty and answers non-zero
+/// if it ran or queued anything.
 /// # Safety
 /// `hooks` must be null or point to writable `RuntimeHooks` storage.
 #[no_mangle]
 pub unsafe extern "C" fn thaw_runtime_set_js_job_hooks(
-    queue: extern "C" fn() -> u64,
-    drain: extern "C" fn(u64),
+    run: extern "C" fn(u64),
+    ticks: extern "C" fn() -> u8,
     hooks: *mut RuntimeHooks,
     exception_text: JsExceptionTextFn,
 ) {
-    JS_JOB_HOOKS.with(|slot| slot.set(Some((queue, drain))));
+    JS_JOB_HOOKS.with(|slot| slot.set(Some((run, ticks))));
     JS_EXCEPTION_TEXT.with(|slot| slot.set(Some(exception_text)));
     if !hooks.is_null() {
         // SAFETY: the engine passes a pointer to its own slot, valid for this call.
@@ -937,19 +1011,11 @@ extern "C" fn poll_registered_servers() -> u8 {
     SERVER_POLL_HOOK.with(Cell::get).map_or(0, |hook| hook())
 }
 
-/// Queues a retired-engine job marker behind the jobs pending now (0 if none pending
-/// or no JavaScript engine registered).
-fn js_queue_job_barrier() -> u64 {
+/// Runs thaw-js's `nextTick` callbacks (the microtask queue is empty); whether any work appeared.
+fn run_js_ticks() -> bool {
     JS_JOB_HOOKS
-        .with(|hooks| hooks.get())
-        .map_or(0, |(queue, _)| queue())
-}
-
-/// Runs retired-engine jobs until the marker queued as `barrier` has run.
-fn js_drain_to_job_barrier(barrier: u64) {
-    if let Some((_, drain)) = JS_JOB_HOOKS.with(|hooks| hooks.get()) {
-        drain(barrier);
-    }
+        .with(Cell::get)
+        .is_some_and(|(_, ticks)| ticks() != 0)
 }
 
 fn promote_due_timers() {
@@ -1036,13 +1102,18 @@ pub extern "C" fn thaw_runtime_poll_one() -> u8 {
     count_poll(false);
     // Node emits `rejectionHandled` after the microtask queue drains, so the late
     // handler's own continuation runs first.
-    if READY_CONTINUATIONS.with(|ready| ready.borrow().is_empty()) {
+    if ready_is_empty() {
         report_pending_rejection_handled();
     }
     promote_due_timers();
     let io_events = poll_fd_waits(Some(Duration::ZERO));
+    drop_cancelled_js_jobs();
     let next = READY_CONTINUATIONS.with(|ready| ready.borrow_mut().pop_front());
-    let Some(continuation) = next else {
+    let Some(next) = next else {
+        // ticks run before unhandled rejections are reported, as in Node
+        if run_js_ticks() {
+            return 1;
+        }
         report_registered_unhandled_rejections();
         // A rejection listener can enqueue a continuation or another rejection.
         // Recheck after dispatch so an idle drain does not stop before that work.
@@ -1062,15 +1133,18 @@ pub extern "C" fn thaw_runtime_poll_one() -> u8 {
         {
             return 1;
         }
-        return u8::from(
-            io_events != 0
-                || READY_CONTINUATIONS.with(|ready| !ready.borrow().is_empty())
-                || reporting_work,
-        );
+        return u8::from(io_events != 0 || !ready_is_empty() || reporting_work);
     };
-    if continuation.js_barrier != 0 {
-        js_drain_to_job_barrier(continuation.js_barrier);
-    }
+    let continuation = match next {
+        Ready::Js(queue) => {
+            if let Some((run, _)) = JS_JOB_HOOKS.with(Cell::get) {
+                count_poll(true);
+                run(queue);
+            }
+            return 1;
+        }
+        Ready::Native(continuation) => continuation,
+    };
     let hook_key = continuation.subscription.hook_key;
     let settles = continuation.subscription.hook_settles;
     async_hook_emit(1, hook_key, 0);
@@ -1193,9 +1267,15 @@ pub extern "C" fn thaw_runtime_run_until_idle() -> usize {
 #[no_mangle]
 pub extern "C" fn thaw_runtime_microtask_checkpoint() {
     loop {
-        if READY_CONTINUATIONS.with(|ready| ready.borrow().is_empty()) {
+        if CALLBACK_FAILED.with(Cell::get) {
+            return;
+        }
+        if ready_is_empty() {
             report_pending_rejection_handled();
-            if READY_CONTINUATIONS.with(|ready| ready.borrow().is_empty()) {
+            if ready_is_empty() {
+                if run_js_ticks() {
+                    continue;
+                }
                 return;
             }
         }
@@ -1207,7 +1287,7 @@ pub extern "C" fn thaw_runtime_microtask_checkpoint() {
 #[no_mangle]
 pub extern "C" fn thaw_runtime_async_work_pending() -> u8 {
     u8::from(
-        READY_CONTINUATIONS.with(|ready| !ready.borrow().is_empty())
+        !ready_is_empty()
             || TIMERS.with(|timers| !timers.borrow().is_empty())
             || native_timers_keep_alive()
             || fd_waits_keep_alive(),
@@ -1312,7 +1392,7 @@ pub extern "C" fn thaw_runtime_shutdown_wait() {
     // Only native timers pending: sleep to the next one instead of polling every millisecond.
     let only_timers = native_timers_pending()
         && !fd_waits_keep_alive()
-        && READY_CONTINUATIONS.with(|ready| ready.borrow().is_empty())
+        && ready_is_empty()
         && TIMERS.with(|timers| timers.borrow().is_empty());
     let nap = if only_timers {
         next_native_timer_delay()

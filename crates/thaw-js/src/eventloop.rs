@@ -49,7 +49,38 @@ pub(crate) struct PromiseData {
 
 /// One realm's promise-job queue. A reaction keeps the queue of the realm that registered it (`Reaction::queue`),
 /// so its job runs on that realm, whichever realm settles the promise (vm contexts are separate Interps).
-type JobQueue = Rc<RefCell<VecDeque<(Option<Value>, Job)>>>;
+type JobQueue = Rc<Jobs>;
+
+/// One realm's promise jobs. Under a compiled runtime every job also has an entry, keyed by `id`, in the
+/// runtime's microtask queue, which orders it against native continuations and other realms' jobs.
+struct Jobs {
+    id: u64,
+    jobs: RefCell<VecDeque<(Option<Value>, Job)>>,
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Jobs {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            jobs: RefCell::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for Jobs {
+    type Target = RefCell<VecDeque<(Option<Value>, Job)>>;
+    fn deref(&self) -> &Self::Target {
+        &self.jobs
+    }
+}
+
+impl Jobs {
+    fn push(&self, entry: (Option<Value>, Job)) {
+        self.jobs.borrow_mut().push_back(entry);
+        crate::host::js_job_queued(self.id);
+    }
+}
 
 /// One `then` registration. Each field is the single `Rc` clone the promise owns (see `gc::obj_edges`).
 pub(crate) struct Reaction {
@@ -74,8 +105,6 @@ enum Job {
         then: Value,
     },
     Call(Value, Vec<Value>),
-    /// Native-continuation barrier (see `drain_to_job_barrier`): a no-op when run as a plain job.
-    Barrier(u64),
 }
 
 /// A one-shot readiness watch: `cb` runs once when `fd` is readable (or hung up / invalid), then the watch is gone.
@@ -138,8 +167,6 @@ pub(crate) struct Co {
 pub(crate) struct Rt {
     micro: JobQueue,
     ticks: VecDeque<(Option<Value>, Value, Vec<Value>)>,
-    /// Barrier ids this realm popped while draining another barrier (so that drain is already done).
-    barriers_seen: std::collections::HashSet<u64>,
     unhandled: Vec<Obj>,
     /// Promises a call handed to compiled code unobserved: checked at the next loop turn, not at the next drain,
     /// because compiled code attaches its handler between two host calls.
@@ -362,7 +389,7 @@ impl Interp {
             }
         }
         if emitted {
-            self.run_jobs()?;
+            self.checkpoint()?;
         }
         Ok(())
     }
@@ -712,7 +739,7 @@ impl Interp {
         }
         for r in reactions {
             // the job runs on the realm that registered the reaction, not on the one that settled it
-            r.queue.borrow_mut().push_back((
+            r.queue.push((
                 r.frame,
                 Job::React {
                     handler: if ok { r.on_ful } else { r.on_rej },
@@ -762,7 +789,7 @@ impl Interp {
 
     /// The job that settles `p` from a thenable whose `then` has already been read.
     pub(crate) fn queue_thenable(&mut self, p: &Obj, thenable: Value, then: Value) {
-        self.rt.micro.borrow_mut().push_back((
+        self.rt.micro.push((
             self.rt.actx.clone(),
             Job::Thenable {
                 promise: p.clone(),
@@ -826,7 +853,7 @@ impl Interp {
                 PState::Rejected(v) => (false, v.clone()),
             }
         };
-        self.rt.micro.borrow_mut().push_back((
+        self.rt.micro.push((
             self.rt.actx.clone(),
             Job::React {
                 handler: if ok { on_ful } else { on_rej },
@@ -932,7 +959,7 @@ impl Interp {
         let scope = match &job {
             Job::React { result, .. } => result.clone(),
             Job::Thenable { promise, .. } => Some(promise.clone()),
-            Job::Call(..) | Job::Barrier(_) => None,
+            Job::Call(..) => None,
         };
         let Some(p) = scope else {
             return self.run_job_inner(job);
@@ -987,7 +1014,6 @@ impl Interp {
                 Err(e) => self.uncaught(e),
                 Ok(_) => Ok(()),
             },
-            Job::Barrier(_) => Ok(()),
         }
     }
 
@@ -999,48 +1025,41 @@ impl Interp {
             || crate::vm::owned_jobs_pending(self.realm_id)
     }
 
-    /// The next queued promise job of this realm. The queue borrow ends here, before the job runs.
+    /// The next queued promise job of this realm, run here rather than from the runtime's queue. The queue
+    /// borrow ends here, before the job runs.
     fn pop_job(&self) -> Option<(Option<Value>, Job)> {
-        self.rt.micro.borrow_mut().pop_front()
+        let job = self.rt.micro.borrow_mut().pop_front();
+        if job.is_some() {
+            crate::host::js_job_taken(self.rt.micro.id);
+        }
+        job
     }
 
-    /// Queue the barrier marker `id` behind every job pending now.
-    pub(crate) fn push_job_barrier(&mut self, id: u64) {
-        self.rt
-            .micro
-            .borrow_mut()
-            .push_back((None, Job::Barrier(id)));
+    pub(crate) fn job_queue_id(&self) -> u64 {
+        self.rt.micro.id
     }
 
-    /// Run this realm's jobs in FIFO order up to the marker `id`, so every job queued before it runs and
-    /// none after it. Pending `nextTick` callbacks stay queued until the micro queue empties, as in Node.
-    /// A realm without that marker (it had no work when the barrier was queued) does nothing.
-    pub(crate) fn drain_to_job_barrier(&mut self, id: u64) -> R<()> {
-        if self.rt.barriers_seen.remove(&id) {
-            return Ok(());
+    pub(crate) fn has_ticks(&self) -> bool {
+        !self.rt.ticks.is_empty()
+    }
+
+    /// Runs the head job: the runtime reached this realm's entry in the shared microtask queue.
+    pub(crate) fn run_queued_job(&mut self) -> R<()> {
+        let job = self.rt.micro.borrow_mut().pop_front();
+        if let Some((frame, job)) = job {
+            self.in_frame(frame, |it| it.run_job(job))?;
+            reclaim_between_jobs();
         }
-        if !self
-            .rt
-            .micro
-            .borrow()
-            .iter()
-            .any(|(_, j)| matches!(j, Job::Barrier(b) if *b == id))
-        {
-            return Ok(());
-        }
-        loop {
-            let Some((fr, job)) = self.pop_job() else {
-                return Ok(());
-            };
-            match job {
-                Job::Barrier(b) if b == id => return Ok(()),
-                // a barrier of an older drain: its jobs ran already, so remember it instead of running on
-                Job::Barrier(b) => {
-                    self.rt.barriers_seen.insert(b);
-                }
-                job => self.in_frame(fr, |it| it.run_job(job))?,
-            }
-        }
+        Ok(())
+    }
+
+    /// A checkpoint of the event loop (after a macrotask callback): ticks, then the runtime's microtask
+    /// queue (native continuations and every realm's jobs in enqueue order), then what only this realm's
+    /// local drain covers (vm contexts, a build with no runtime, unhandled rejections).
+    pub(crate) fn checkpoint(&mut self) -> R<()> {
+        self.drain_ticks()?;
+        crate::host::native_checkpoint();
+        self.run_jobs()
     }
 
     /// Route an exception that escaped a callback to `process.on('uncaughtException')`, if any.
@@ -1751,7 +1770,7 @@ impl Interp {
             let cb = self.get(&this, "_onTimeout")?;
             if !cb.is_callable() {
                 self.remove_timer_local(id);
-                self.run_jobs()?;
+                self.checkpoint()?;
                 continue;
             }
             // a repeat restarts from the clock read before its callback runs (as Node does)
@@ -1785,7 +1804,7 @@ impl Interp {
                     self.remove_timer_local(id);
                 }
             }
-            self.run_jobs()?;
+            self.checkpoint()?;
             if self.rt.native_checkpoint {
                 crate::host::native_checkpoint();
             }
@@ -1862,7 +1881,7 @@ impl Interp {
             if let Err(e) = self.call(&watch.cb, &Value::Undefined, &[]) {
                 self.uncaught(e)?;
             }
-            self.run_jobs()?;
+            self.checkpoint()?;
             if self.rt.native_checkpoint {
                 crate::host::native_checkpoint();
             }
@@ -1897,7 +1916,7 @@ impl Interp {
             if let Err(e) = r {
                 self.uncaught(e)?;
             }
-            self.run_jobs()?;
+            self.checkpoint()?;
             self.turn_checkpoint();
         }
         self.rt.cleared.clear();
@@ -1970,13 +1989,13 @@ impl Interp {
         // Promise jobs and the native continuations they release run before any pending nextTick (Node: the
         // microtask queue, shared with the compiled code's promises, drains before the tick queue).
         loop {
-            self.run_micro_jobs()?;
             crate::host::native_checkpoint();
+            self.run_micro_jobs()?;
             if self.rt.micro.borrow().is_empty() {
                 break;
             }
         }
-        self.run_jobs()?;
+        self.checkpoint()?;
         self.rt.first_turn = false;
         self.rt.now = clock_ms();
         self.poll_platform_events()?;
@@ -1987,7 +2006,7 @@ impl Interp {
         if !self.rt.immediates.is_empty() {
             self.run_immediates()?;
         }
-        self.run_jobs()
+        self.checkpoint()
     }
 
     /// An uncaught error from a callback run by `drive_once`: exit code 1 and `exit`, as `fatal` does.
@@ -2002,6 +2021,9 @@ impl Interp {
 
     fn report_held_rejections(&mut self) -> R<()> {
         self.rt.unhandled.append(&mut self.rt.held_rejections);
+        // the loop may start with the microtask queue still busy (an async main resolved mid-queue): its ticks
+        // wait until the queue is empty, which the runtime's checkpoint does
+        crate::host::native_checkpoint();
         self.run_jobs()
     }
 
@@ -2056,7 +2078,7 @@ impl Interp {
         let f = self.get(&g, "__thaw_poll_platform_events")?;
         if matches!(f, Value::Object(_)) {
             self.call(&f, &g, &[])?;
-            self.run_jobs()?;
+            self.checkpoint()?;
         } else if crate::child::active() {
             // ponytail: this realm has no child_process hook (a call made through another package, e.g.
             // promisify(execFile)); the realm that owns the shim's `children` map drains the thread-wide table.
@@ -2069,7 +2091,7 @@ impl Interp {
                 let og = Value::Object(other.global_object.clone());
                 match other.get(&og, "__thaw_poll_platform_events") {
                     Ok(h @ Value::Object(_)) => {
-                        if let Err(e) = other.call(&h, &og, &[]).and_then(|_| other.run_jobs()) {
+                        if let Err(e) = other.call(&h, &og, &[]).and_then(|_| other.checkpoint()) {
                             failed = Some(e);
                         }
                     }
@@ -2086,7 +2108,7 @@ impl Interp {
             let f = self.get(&g, "__thaw_worker_dispatch")?;
             if matches!(f, Value::Object(_)) {
                 self.call(&f, &g, &[Value::str(&events)])?;
-                self.run_jobs()?;
+                self.checkpoint()?;
             }
         }
         // Atomics.waitAsync waiters that a notify took since the last poll settle here, a loop turn after the notify
@@ -2095,7 +2117,7 @@ impl Interp {
             let f = self.get(&g, "__thaw_waitasync_dispatch")?;
             if matches!(f, Value::Object(_)) {
                 self.call(&f, &g, &[Value::str(&done)])?;
-                self.run_jobs()?;
+                self.checkpoint()?;
             }
         }
         if self.rt.stdin_started {
@@ -2104,7 +2126,7 @@ impl Interp {
                 let f = self.get(&g, "__thaw_stdin_dispatch")?;
                 if matches!(f, Value::Object(_)) {
                     self.call(&f, &g, &[Value::str(&events)])?;
-                    self.run_jobs()?;
+                    self.checkpoint()?;
                 }
             }
         }
@@ -2692,8 +2714,7 @@ impl Interp {
             it.need_callback(&cb)?;
             it.rt
                 .micro
-                .borrow_mut()
-                .push_back((it.rt.actx.clone(), Job::Call(cb, Vec::new())));
+                .push((it.rt.actx.clone(), Job::Call(cb, Vec::new())));
             Ok(Value::Undefined)
         });
         g.declare("queueMicrotask", f, true);

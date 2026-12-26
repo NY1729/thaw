@@ -572,6 +572,8 @@ fn thaw_js_link_args(
     for sym in [
         "thaw_runtime_poll_one",
         "thaw_runtime_set_js_job_hooks",
+        "thaw_runtime_queue_js_job",
+        "thaw_runtime_cancel_js_job",
         "thaw_runtime_set_js_turn_hook",
         "thaw_runtime_microtask_checkpoint",
         "thaw_promise_state",
