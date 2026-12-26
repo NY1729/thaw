@@ -1412,6 +1412,13 @@ impl<'a> FnLowerer<'a> {
                         },
                         _ => None,
                     };
+                    // `(...args)` in an `any` slot collects the arguments; the slot's own type is one of them.
+                    if annotation.is_none()
+                        && matches!(parameter, Pat::Rest(_))
+                        && matches!(contextual, HirType::Dynamic | HirType::Json | HirType::JsValue)
+                    {
+                        return Ok(HirType::Array(Box::new(HirType::Json)));
+                    }
                     let ty = annotation.map_or_else(
                         || Ok(contextual.clone()),
                         |annotation| {

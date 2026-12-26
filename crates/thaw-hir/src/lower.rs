@@ -141,6 +141,22 @@ fn dynamic_or_wrapper_symbol(name: &str) -> Option<(DynamicBackend, String)> {
     })
 }
 
+/// The `node:*` symbol behind a bare reference to a builtin's typed wrapper (see `dynamic_or_wrapper_symbol`).
+fn builtin_wrapper_reference(value: &HirExpr) -> Option<String> {
+    match value {
+        HirExpr::FunctionRef(name, ..) if name.starts_with("__thaw_typed_wrapper_tjs_") => {
+            dynamic_or_wrapper_symbol(name)
+                .map(|(_, symbol)| symbol)
+                .filter(|symbol| symbol.starts_with("node:"))
+        }
+        HirExpr::TypedClosure(_, inner) => builtin_wrapper_reference(inner),
+        HirExpr::Call(callee, args) if matches!(callee.as_ref(), HirExpr::Var(name) if name == "__thaw_closure_alias") => {
+            args.get(1).and_then(builtin_wrapper_reference)
+        }
+        _ => None,
+    }
+}
+
 /// Module values (`__thaw_value_<pkg>_<Class>`) that are JS-realm classes, mapped to their `<pkg>::<Class>` key.
 /// A program that uses such a class as a value (`Transform.prototype`) binds `extends Transform` to the value
 /// local instead of the constructor symbol; this table lets the class layout still recognise the base.
