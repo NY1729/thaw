@@ -36,6 +36,27 @@ impl Runtime {
         Value::cell(p)
     }
 
+    /// `a` followed by `b`, or nothing if that is longer than a string may be.
+    ///
+    /// # Safety
+    /// `a` and `b` are live strings of this runtime.
+    pub(crate) unsafe fn concat(&mut self, a: Value, b: Value) -> Option<Value> {
+        let (x, y) = (units(a), units(b));
+        let len = x.len() + y.len();
+        if len > 1 << 28 {
+            return None;
+        }
+        // ponytail: concatenation copies; ropes when the string benches say so
+        let p = self.heap.alloc(STRING, UNITS + len * 2).as_ptr();
+        p.cast::<usize>().write(len);
+        let to = p.add(UNITS).cast::<u16>();
+        to.copy_from_nonoverlapping(x.as_ptr(), x.len());
+        to.add(x.len())
+            .copy_from_nonoverlapping(y.as_ptr(), y.len());
+        std::hint::black_box((a, b));
+        Some(Value::cell(p))
+    }
+
     pub(crate) fn symbol(&mut self, description: Value) -> Value {
         // the second word, zero unless set, marks a private name
         let p = self.heap.alloc(SYMBOL, 16).as_ptr();
@@ -66,9 +87,44 @@ impl Runtime {
         }
         let atom = self.string(units);
         // SAFETY: a cell just allocated; the atom table is not scanned, so the table holds a handle.
-        unsafe { crate::heap::Heap::retain(atom.as_cell().expect("a string is a cell")) };
+        unsafe {
+            let p = atom.as_cell().expect("a string is a cell");
+            crate::heap::Heap::retain(p);
+            crate::heap::Heap::set_flag(p);
+        }
         self.atoms.insert(units.into(), atom);
         atom
+    }
+}
+
+impl Runtime {
+    /// The atom of a string's text.
+    ///
+    /// # Safety
+    /// `s` is a live string of this runtime.
+    pub(crate) unsafe fn atom_of(&mut self, s: Value) -> Value {
+        if crate::heap::Heap::flag(s.as_cell().expect("a string is a cell")) {
+            return s;
+        }
+        let atom = self.atom_units(units(s));
+        std::hint::black_box(s);
+        atom
+    }
+
+    /// The atom of a non-negative integer, as a property key.
+    pub(crate) fn index_atom(&mut self, n: u32) -> Value {
+        match self.indices.get(n as usize) {
+            Some(&atom) if atom != Value::EMPTY => atom,
+            _ => {
+                let atom = self.atom(&n.to_string());
+                if n < 1024 {
+                    let len = self.indices.len().max(n as usize + 1);
+                    self.indices.resize(len, Value::EMPTY);
+                    self.indices[n as usize] = atom;
+                }
+                atom
+            }
+        }
     }
 }
 

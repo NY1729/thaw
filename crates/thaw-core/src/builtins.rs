@@ -717,7 +717,7 @@ natives! {
     },
     Core "global" |vm, _, _, args| {
         let key = vm.to_string(arg(args, 0))?;
-        let key = vm.rt.atom_units(units(key));
+        let key = vm.rt.atom_of(key);
         vm.rt.define(vm.global, key, arg(args, 1), HIDDEN);
         Ok(Value::UNDEFINED)
     },

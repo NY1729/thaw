@@ -13,7 +13,7 @@ use std::cell::Cell;
 use crate::cache::Cache;
 use crate::compile::{Binary, Op, Unary};
 use crate::interp::helpers::{
-    call_helper, equals_bits, helper, return_helper, truthy_bits, type_of_bits,
+    call_helper, concat_bits, equals_bits, helper, return_helper, truthy_bits, type_of_bits,
 };
 use crate::interp::{layout, Vm};
 use crate::object::{
@@ -195,6 +195,29 @@ pub(crate) fn compile(
                     ; shr rdx, 48
                     ; cmp edx, tag
                     ; jne >$slow
+                )
+            };
+        }
+        // rdi and rsi are the strings in registers `x` and `y`, or control goes to `other`
+        macro_rules! strings {
+            ($x:expr, $y:expr) => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rdi, [rbx + r($x)]
+                    ; mov rsi, [rbx + r($y)]
+                    ; mov rdx, QWORD NOT_CELL as i64
+                    ; test rdi, rdx
+                    ; jnz >other
+                    ; test rsi, rdx
+                    ; jnz >other
+                    ; cmp rdi, 0xf
+                    ; jbe >other
+                    ; cmp rsi, 0xf
+                    ; jbe >other
+                    ; cmp BYTE [rdi - 8], STRING as i8
+                    ; jne >other
+                    ; cmp BYTE [rsi - 8], STRING as i8
+                    ; jne >other
                 )
             };
         }
@@ -531,11 +554,16 @@ pub(crate) fn compile(
                     ; jne >slow
                     // unsigned, so a negative index is past the end
                     ; cmp ecx, [rax + LENGTH_OFFSET]
-                    ; jae >slow
+                    ; jae >past
                     ; mov rax, [rax + INTERNAL_OFFSET]
                     ; mov ecx, ecx
                     ; mov rax, [rax + rcx * 8 + 8]
                     ; mov [rbx + r(d)], rax
+                    ; jmp =>next
+                    ; past:
+                    ; test ecx, ecx
+                    ; js >slow
+                    ; mov QWORD [rbx + r(d)], Value::UNDEFINED.bits() as i32
                     ; jmp =>next
                     ; slow:
                 );
@@ -551,7 +579,7 @@ pub(crate) fn compile(
                     ; mov edx, [rcx + Cache::SLOT]
                     ; movzx esi, WORD [rax + CAPACITY_OFFSET]
                     ; cmp edx, esi
-                    ; jae >slow
+                    ; jae >far
                     ; mov rsi, [rcx + Cache::NEXT]
                     ; test rsi, rsi
                     ; jz >store
@@ -562,6 +590,15 @@ pub(crate) fn compile(
                     ; store:
                     ; mov rsi, [rbx + r(v)]
                     ; mov [rax + rdx * 8 + INLINE_OFFSET], rsi
+                    ; jmp =>next
+                    // an existing property past the inline slots; adding one there is the helper's
+                    ; far:
+                    ; cmp QWORD [rcx + Cache::NEXT], 0
+                    ; jne >slow
+                    ; sub edx, esi
+                    ; mov rax, [rax + OVERFLOW_OFFSET]
+                    ; mov rsi, [rbx + r(v)]
+                    ; mov [rax + rdx * 8 + 8], rsi
                     ; jmp =>next
                     ; slow:
                 );
@@ -632,6 +669,27 @@ pub(crate) fn compile(
                     );
                 }
                 dynasm!(a ; .arch x64 ; slow:);
+                // two strings are loosely equal as they are strictly
+                if matches!(op, Binary::Eq | Binary::Ne) {
+                    let (same, differ) = if op == Binary::Eq {
+                        (Value::TRUE, Value::FALSE)
+                    } else {
+                        (Value::FALSE, Value::TRUE)
+                    };
+                    strings!(x, y);
+                    dynasm!(a
+                        ; .arch x64
+                        ; mov rax, QWORD equals_bits as *const () as i64
+                        ; call rax
+                        ; test eax, eax
+                        ; mov rax, QWORD differ.bits() as i64
+                        ; mov rdx, QWORD same.bits() as i64
+                        ; cmovnz rax, rdx
+                        ; mov [rbx + r(d)], rax
+                        ; jmp =>labels[at + 2]
+                        ; other:
+                    );
+                }
                 call!(None::<dynasmrt::DynamicLabel>);
             }
             Op::Mov { d, s } => {
@@ -676,6 +734,22 @@ pub(crate) fn compile(
                         Arithmetic::Sub
                     };
                     arithmetic!(what, d, x, y, next);
+                    if what == Arithmetic::Add {
+                        strings!(x, y);
+                        dynasm!(a
+                            ; .arch x64
+                            ; mov rdx, rsi
+                            ; mov rsi, rdi
+                            ; mov rdi, r12
+                            ; mov rax, QWORD concat_bits as *const () as i64
+                            ; call rax
+                            ; test rax, rax
+                            ; jz >other
+                            ; mov [rbx + r(d)], rax
+                            ; jmp =>next
+                            ; other:
+                        );
+                    }
                 }
                 call!(None::<dynasmrt::DynamicLabel>);
             }

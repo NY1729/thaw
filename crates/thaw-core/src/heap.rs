@@ -28,7 +28,8 @@ struct Header {
     kind: u8,
     state: u8,
     class: u8,
-    _pad: u8,
+    /// A bit for the cell's owner; strings mark their atoms with it.
+    flag: u8,
     handles: u32,
 }
 
@@ -172,7 +173,7 @@ impl Heap {
                 kind,
                 state: LIVE,
                 class,
-                _pad: 0,
+                flag: 0,
                 handles: 0,
             });
             NonNull::new_unchecked(h.as_ptr().cast::<u8>().add(HEADER))
@@ -185,6 +186,18 @@ impl Heap {
     /// `payload` is a live cell of this heap.
     pub unsafe fn kind(payload: *mut u8) -> u8 {
         (*payload.sub(HEADER).cast::<Header>()).kind
+    }
+
+    /// # Safety
+    /// `payload` is a live cell of this heap.
+    pub unsafe fn flag(payload: *mut u8) -> bool {
+        (*payload.sub(HEADER).cast::<Header>()).flag != 0
+    }
+
+    /// # Safety
+    /// `payload` is a live cell of this heap.
+    pub unsafe fn set_flag(payload: *mut u8) {
+        (*payload.sub(HEADER).cast::<Header>()).flag = 1;
     }
 
     /// Keep a cell alive for a holder the collector does not scan.
