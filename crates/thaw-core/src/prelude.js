@@ -47,8 +47,9 @@
   };
   const sameValueZero = (a, b) => a === b || (a !== a && b !== b);
 
-  function Function() {
-    throw new Error('unsupported: the Function constructor');
+  function Function(...parts) {
+    const body = parts.length ? parts.pop() : '';
+    return core.compile(parts.join(','), `${body}`);
   }
   install(Function, { prototype: core.functionProto });
   core.global('Function', Function);
@@ -719,7 +720,20 @@
       return new RegExp(pattern)[symbolSearch](s);
     },
   });
-  install(String, { prototype: core.stringProto, fromCharCode: fromCharCode });
+  install(String, {
+    prototype: core.stringProto,
+    fromCharCode: fromCharCode,
+    raw(template, ...values) {
+      const raw = template.raw;
+      const n = toLength(raw.length);
+      let out = '';
+      for (let i = 0; i < n; i++) {
+        out += `${raw[i]}`;
+        if (i + 1 < n && i < values.length) out += `${values[i]}`;
+      }
+      return out;
+    },
+  });
 
   install(Number, {
     prototype: core.numberProto,
@@ -1541,6 +1555,177 @@
     step(0, undefined);
     return c.promise;
   });
+
+  const toStringTag = core.symbol('Symbol.toStringTag');
+  install(Symbol, { toStringTag: toStringTag });
+  install(core.objectProto, {
+    toString() {
+      const builtin = core.classOf(this);
+      const tag = this === null || this === undefined ? undefined : this[toStringTag];
+      return '[object ' + (typeof tag === 'string' ? tag : builtin) + ']';
+    },
+  });
+  for (const [prototype, name] of [
+    [Map.prototype, 'Map'],
+    [Set.prototype, 'Set'],
+    [WeakMap.prototype, 'WeakMap'],
+    [WeakSet.prototype, 'WeakSet'],
+    [Promise.prototype, 'Promise'],
+    [core.symbolProto, 'Symbol'],
+  ]) {
+    core.defineProperty(prototype, toStringTag, { value: name, configurable: true });
+  }
+  core.intrinsic(4, (cooked, raw) => {
+    core.defineProperty(cooked, 'raw', { value: Object.freeze(raw) });
+    return Object.freeze(cooked);
+  });
+
+  // the global object under its names
+  for (const name of ['globalThis', 'global']) core.global(name, core.globalObject);
+
+  // Reflect
+  const target = (o) => {
+    if (typeof o !== 'object' && typeof o !== 'function' || o === null) throw new TypeError('Reflect called on non-object');
+    return o;
+  };
+  const ownReceiver = (o, rest, at) => {
+    if (rest.length > at && rest[at] !== o) throw new Error('unsupported: a Reflect receiver');
+  };
+  const succeeds = (f) => {
+    try {
+      f();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+  const Reflect = {};
+  install(Reflect, {
+    apply(f, self, args) {
+      return callable(f).apply(self, [...args]);
+    },
+    construct(f, args, ...rest) {
+      ownReceiver(f, rest, 0);
+      return new f(...args);
+    },
+    get(o, key, ...rest) {
+      ownReceiver(o, rest, 0);
+      return target(o)[key];
+    },
+    set(o, key, value, ...rest) {
+      ownReceiver(o, rest, 0);
+      return succeeds(() => {
+        target(o)[key] = value;
+      });
+    },
+    has(o, key) {
+      return key in target(o);
+    },
+    ownKeys(o) {
+      return [...core.ownKeys(target(o), false), ...core.ownKeys(o, true)];
+    },
+    defineProperty(o, key, descriptor) {
+      target(o);
+      return succeeds(() => core.defineProperty(o, key, descriptor));
+    },
+    getOwnPropertyDescriptor(o, key) {
+      return core.getOwnPropertyDescriptor(target(o), key);
+    },
+    getPrototypeOf(o) {
+      return core.getPrototypeOf(target(o));
+    },
+    setPrototypeOf(o, proto) {
+      target(o);
+      return succeeds(() => core.setPrototypeOf(o, proto));
+    },
+    deleteProperty(o, key) {
+      target(o);
+      return succeeds(() => delete o[key]);
+    },
+    preventExtensions(o) {
+      core.restrict(target(o), 0);
+      return true;
+    },
+    isExtensible(o) {
+      return !core.restricted(target(o), 0);
+    },
+  });
+  core.global('Reflect', Reflect);
+
+  // URI escapes: UTF-8 bytes as %XX
+  const upper = '0123456789ABCDEF';
+  const byte = (b) => '%' + upper[b >> 4] + upper[b & 15];
+  const encoder = (unescaped) =>
+    function (value) {
+      const s = `${value}`;
+      let out = '';
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        let c = s.charCodeAt(i);
+        if (c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || unescaped.indexOf(ch) !== -1) {
+          out += ch;
+          continue;
+        }
+        if (c >= 0xd800 && c <= 0xdfff) {
+          const low = s.charCodeAt(i + 1);
+          if (c >= 0xdc00 || !(low >= 0xdc00 && low <= 0xdfff)) throw new URIError('URI malformed');
+          c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+          i++;
+        }
+        if (c < 0x80) out += byte(c);
+        else if (c < 0x800) out += byte(0xc0 | (c >> 6)) + byte(0x80 | (c & 63));
+        else if (c < 0x10000) out += byte(0xe0 | (c >> 12)) + byte(0x80 | ((c >> 6) & 63)) + byte(0x80 | (c & 63));
+        else {
+          out +=
+            byte(0xf0 | (c >> 18)) + byte(0x80 | ((c >> 12) & 63)) + byte(0x80 | ((c >> 6) & 63)) + byte(0x80 | (c & 63));
+        }
+      }
+      return out;
+    };
+  const decoder = (reserved) =>
+    function (value) {
+      const s = `${value}`;
+      const fail = () => {
+        throw new URIError('URI malformed');
+      };
+      let i = 0;
+      const next = () => {
+        const h = s.slice(i + 1, i + 3);
+        if (s[i] !== '%' || h.length !== 2 || !/^[0-9a-fA-F]{2}$/.test(h)) fail();
+        i += 3;
+        return parseInt(h, 16);
+      };
+      let out = '';
+      while (i < s.length) {
+        if (s[i] !== '%') {
+          out += s[i++];
+          continue;
+        }
+        const start = i;
+        const first = next();
+        if (first < 0x80) {
+          const ch = core.fromCharCode(first);
+          out += reserved.indexOf(ch) !== -1 ? s.slice(start, i) : ch;
+          continue;
+        }
+        const count = first >= 0xf0 ? 3 : first >= 0xe0 ? 2 : 1;
+        if (first < 0xc2 || first > 0xf4) fail();
+        let c = first & (0x3f >> count);
+        for (let j = 0; j < count; j++) {
+          const b = next();
+          if ((b & 0xc0) !== 0x80) fail();
+          c = (c << 6) | (b & 63);
+        }
+        if (c < [0x80, 0x800, 0x10000][count - 1] || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) fail();
+        if (c < 0x10000) out += core.fromCharCode(c);
+        else out += core.fromCharCode(0xd800 + ((c - 0x10000) >> 10), 0xdc00 + ((c - 0x10000) & 1023));
+      }
+      return out;
+    };
+  core.global('encodeURIComponent', encoder("-_.!~*'()"));
+  core.global('encodeURI', encoder("-_.!~*'();/?:@&=+$,#"));
+  core.global('decodeURIComponent', decoder(''));
+  core.global('decodeURI', decoder(';/?:@&=+$,#'));
 
   // JSON
   const hex = '0123456789abcdef';

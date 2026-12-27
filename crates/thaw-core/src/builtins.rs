@@ -719,6 +719,48 @@ natives! {
         vm.intrinsics[which] = f;
         Ok(Value::UNDEFINED)
     },
+    // what `Object.prototype.toString` calls a value that has no tag of its own
+    Core "classOf" |vm, _, _, args| {
+        let v = arg(args, 0);
+        let name = match vm.class(v) {
+            Some(Class::Array) => "Array",
+            Some(Class::Function | Class::Native) => "Function",
+            Some(Class::Error) => "Error",
+            Some(Class::Plain) if regexp::of(object(v).internal).is_some() => "RegExp",
+            Some(Class::Plain) => "Object",
+            None if v == Value::UNDEFINED => "Undefined",
+            None if v == Value::NULL => "Null",
+            None if is_string(v) => "String",
+            None if v.is_number() => "Number",
+            None if v.as_bool().is_some() => "Boolean",
+            None => "Object",
+        };
+        Ok(vm.string(name))
+    },
+    // `new Function(params, body)`
+    Core "compile" |vm, _, _, args| {
+        let params = vm.to_string(arg(args, 0))?;
+        let body = vm.to_string(arg(args, 1))?;
+        // ponytail: one parse of the whole text, so parameters that close the list early are not rejected
+        let source = format!(
+            "__thaw_made = (function anonymous({}\n) {{\n{}\n}});",
+            ops::text(params),
+            ops::text(body)
+        );
+        let module = match thaw_parser::parse_javascript_script(&source) {
+            Ok(m) => m,
+            Err(e) => return Err(vm.error("SyntaxError", &e.to_string())),
+        };
+        let functions = match crate::compile::Compiler::program(&module) {
+            Ok(f) => f,
+            Err(e) => return Err(vm.error("SyntaxError", &e)),
+        };
+        vm.script(functions)?;
+        let key = vm.rt.atom("__thaw_made");
+        let made = vm.get(vm.global, key)?;
+        vm.rt.delete(vm.global, key);
+        Ok(made)
+    },
     Core "resume" |vm, _, _, args| {
         let mode = number(vm, args, 1)? as u8;
         vm.resume(arg(args, 0), mode, arg(args, 2))
@@ -934,13 +976,9 @@ natives! {
     Global "RangeError" |vm, callee, _, args| error(vm, callee, args),
     Global "ReferenceError" |vm, callee, _, args| error(vm, callee, args),
     Global "SyntaxError" |vm, callee, _, args| error(vm, callee, args),
+    Global "URIError" |vm, callee, _, args| error(vm, callee, args),
+    Global "EvalError" |vm, callee, _, args| error(vm, callee, args),
     ErrorProto "toString" |vm, _, this, _| error_to_string(vm, this),
-    ObjectProto "toString" |vm, _, this, _| {
-        match vm.class(this) {
-            Some(Class::Plain) => Ok(vm.string("[object Object]")),
-            _ => Err(vm.error("Error", "unsupported: toString of this value")),
-        }
-    },
     ObjectProto "valueOf" |_, _, this, _| Ok(this),
     ArrayProto "toString" |vm, _, this, _| join(vm, this, &[]),
     Math "floor" |vm, _, _, args| math(vm, args, f64::floor),
@@ -1047,6 +1085,7 @@ pub(crate) fn install(vm: &mut Vm) {
             ("symbolProto", vm.symbol_proto),
             ("booleanProto", vm.boolean_proto),
             ("generatorProto", vm.generator_proto),
+            ("globalObject", vm.global),
             ("iterator", vm.iterator_symbol),
         ] {
             let key = vm.rt.atom(name);
@@ -1090,6 +1129,8 @@ pub(crate) fn install(vm: &mut Vm) {
             "RangeError",
             "ReferenceError",
             "SyntaxError",
+            "URIError",
+            "EvalError",
         ] {
             let key = vm.rt.atom(name);
             let ctor = vm.rt.get(global, key).expect("installed above");

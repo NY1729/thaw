@@ -278,6 +278,11 @@ pub(crate) enum Op {
         s: Reg,
         to: u32,
     },
+    /// `__proto__` in a literal: `v` becomes the prototype of `o` if it is an object or null.
+    SetProto {
+        o: Reg,
+        v: Reg,
+    },
     /// What a `for`-`of` steps over: an array, or an iterator object.
     Iterator {
         d: Reg,
@@ -503,6 +508,12 @@ impl Visit for Captures {
     fn visit_function(&mut self, f: &Function_) {
         self.depth += 1;
         f.visit_children_with(self);
+        self.depth -= 1;
+    }
+    // constructors and field initializers are not `Function` nodes: take a whole class as nested
+    fn visit_class(&mut self, c: &Class) {
+        self.depth += 1;
+        c.visit_children_with(self);
         self.depth -= 1;
     }
     fn visit_arrow_expr(&mut self, f: &ArrowExpr) {

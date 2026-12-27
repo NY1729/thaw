@@ -241,8 +241,9 @@ pub(crate) struct Vm {
     pub symbol_proto: Value,
     pub boolean_proto: Value,
     /// Functions of the prelude the VM calls: 0 a regular expression literal, 1 the driver of an async function,
-    /// 2 the stepper of `yield*`, 3 the job queue's drain.
-    pub intrinsics: [Value; 4],
+    /// 2 the stepper of `yield*`, 3 the job queue's drain,
+    /// 4 the object a tagged template gets.
+    pub intrinsics: [Value; 5],
     pub generator_proto: Value,
     pub iterator_symbol: Value,
     seed: u64,
@@ -337,7 +338,7 @@ impl Vm {
         };
         let mut vm = Vm {
             names,
-            intrinsics: [Value::UNDEFINED; 4],
+            intrinsics: [Value::UNDEFINED; 5],
             generator_proto: pin(rt.object(object_proto, 4)),
             native_new_target: Value::EMPTY,
             jit,
@@ -392,7 +393,7 @@ impl Vm {
         (self.seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    unsafe fn script(&mut self, functions: Vec<Function>) -> R<Value> {
+    pub unsafe fn script(&mut self, functions: Vec<Function>) -> R<Value> {
         // the functions of earlier scripts come first
         let first = self.code.len();
         for mut f in functions {
@@ -2018,6 +2019,11 @@ impl Vm {
                 return Ok(self.leave(*frame, value, depth));
             }
             Op::Throw { s } => return Err(reg!(s)),
+            Op::SetProto { o, v } => {
+                if reg!(v) == Value::NULL || self.class(reg!(v)).is_some() {
+                    self.rt.set_proto(reg!(o), reg!(v));
+                }
+            }
             Op::Intrinsic { d, which } => reg!(d) = self.intrinsics[which as usize],
             Op::Generator { asynchronous } => {
                 let value = self.suspend(frame, asynchronous)?;
