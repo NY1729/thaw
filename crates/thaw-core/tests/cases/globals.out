@@ -1,0 +1,15 @@
+8 20 true true object
+undefined
+1 true 2 true x,y
+3 2
+false true y
+a%20b%26%3D%C3%A9%E2%82%AC%F0%9F%98%80 http://x/a%20b?q=1#f
+a é😀# %23 
+URIError true
+0000000000001100000000011000000000001100000000011000000000001100000000011000000000001000000000001000000000001000000000001 16
+1 false false
+-1 false false
+1 false false
+NaN true false
+0 true false
+1.5 false false

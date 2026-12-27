@@ -10,9 +10,10 @@ use crate::compile::{Compiler, Constant, Function, FunctionKind, MethodKind, Op}
 use crate::heap::{CellType, Heap};
 use crate::object::{object, Class, ACCESSOR, FIXED, FROZEN, HIDDEN, NOT_EXTENSIBLE, READONLY};
 use crate::ops::{self, nullish, truthy};
-use crate::string::{description, is_string, is_symbol, key_units, units};
+use crate::string::{description, is_private, is_string, is_symbol, key_units, units};
+use crate::typed::{view, View};
 use crate::value::Value;
-use crate::{Runtime, CLOSURE, ENV, SLOTS};
+use crate::{Runtime, CLOSURE, ENV, GENERATOR, SLOTS};
 use std::cell::Cell;
 
 /// A thrown value is the error.
@@ -41,6 +42,44 @@ pub(crate) const CLOSURE_TYPE: CellType = CellType {
     finalize: None,
 };
 
+/// What a suspended generator or async function goes on from. Its cell is the generator object's `internal`.
+struct Suspended {
+    code: *const Code,
+    registers: Vec<Value>,
+    /// After the `Yield`, and where `next` goes on instead.
+    pc: usize,
+    next: usize,
+    /// The `Yield`'s register for what resumes it; none before the first.
+    sent: Option<u16>,
+    running: bool,
+    /// Whether the frame left by `Yield` this time.
+    yielded: bool,
+    done: bool,
+}
+
+pub(crate) const GENERATOR_TYPE: CellType = CellType {
+    trace: |p, t| unsafe {
+        if let Some(state) = p.cast::<*mut Suspended>().read().as_ref() {
+            state.registers.iter().for_each(|&v| t.value(v));
+        }
+    },
+    finalize: Some(|p| unsafe {
+        let state = p.cast::<*mut Suspended>().read();
+        if !state.is_null() {
+            drop(Box::from_raw(state));
+        }
+    }),
+};
+
+/// # Safety
+/// `v` is a live generator state cell.
+unsafe fn suspended<'a>(v: Value) -> &'a mut Suspended {
+    &mut **v
+        .as_cell()
+        .expect("a state is a cell")
+        .cast::<*mut Suspended>()
+}
+
 struct Closure {
     env: Value,
     home: Value,
@@ -53,6 +92,14 @@ unsafe fn closure_of<'a>(f: Value) -> &'a mut Closure {
         .as_cell()
         .expect("a closure")
         .cast::<Closure>()
+}
+
+/// What a conversion of an object would rather have.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Hint {
+    Default,
+    Number,
+    String,
 }
 
 pub(crate) enum Flow {
@@ -177,6 +224,8 @@ struct Code {
 #[derive(Clone, Copy)]
 struct Frame {
     code: *const Code,
+    /// The state cell of a resumed generator, or empty.
+    generator: Value,
     base: usize,
     /// Where the caller resumes, and the absolute register its result goes to.
     pc: usize,
@@ -200,7 +249,13 @@ pub(crate) struct Vm {
     pub number_proto: Value,
     pub symbol_proto: Value,
     pub boolean_proto: Value,
+    /// Functions of the prelude the VM calls: 0 a regular expression literal, 1 the driver of an async function,
+    /// 2 the stepper of `yield*`, 3 the job queue's drain,
+    /// 4 the object a tagged template gets.
+    pub intrinsics: [Value; 5],
+    pub generator_proto: Value,
     pub iterator_symbol: Value,
+    pub to_primitive_symbol: Value,
     seed: u64,
     pub error_proto: Value,
     pub names: Names,
@@ -258,7 +313,7 @@ pub fn run_script(source: &str, stress: bool, jit: bool) -> Outcome {
         // SAFETY: as above.
         unsafe { vm.load(prelude) };
         vm.rt.heap.stress = stress;
-        let error = match unsafe { vm.script(functions) } {
+        let error = match unsafe { vm.script(functions).and_then(|_| vm.drain()) } {
             Ok(_) => None,
             Err(thrown) => Some(format!("Uncaught {}", vm.describe(thrown))),
         };
@@ -293,6 +348,8 @@ impl Vm {
         };
         let mut vm = Vm {
             names,
+            intrinsics: [Value::UNDEFINED; 5],
+            generator_proto: pin(rt.object(object_proto, 4)),
             native_new_target: Value::EMPTY,
             jit,
             depth: 0,
@@ -304,6 +361,10 @@ impl Vm {
             number_proto: pin(rt.object(object_proto, 4)),
             symbol_proto: pin(rt.object(object_proto, 4)),
             boolean_proto: pin(rt.object(object_proto, 4)),
+            to_primitive_symbol: {
+                let description = rt.atom("Symbol.toPrimitive");
+                pin(rt.symbol(description))
+            },
             iterator_symbol: {
                 let description = rt.atom("Symbol.iterator");
                 pin(rt.symbol(description))
@@ -333,6 +394,11 @@ impl Vm {
         self.rt.delete(self.global, core);
     }
 
+    /// Run the jobs the script queued, and those they queue.
+    unsafe fn drain(&mut self) -> R<Value> {
+        self.call(self.intrinsics[3], Value::UNDEFINED, &[])
+    }
+
     /// xorshift64*, as a double in [0, 1).
     pub fn random(&mut self) -> f64 {
         self.seed ^= self.seed >> 12;
@@ -341,7 +407,7 @@ impl Vm {
         (self.seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    unsafe fn script(&mut self, functions: Vec<Function>) -> R<Value> {
+    pub unsafe fn script(&mut self, functions: Vec<Function>) -> R<Value> {
         // the functions of earlier scripts come first
         let first = self.code.len();
         for mut f in functions {
@@ -362,7 +428,7 @@ impl Vm {
             let caches: Box<[Cell<Cache>]> = vec![Cell::new(Cache::EMPTY); f.code.len()].into();
             #[cfg(target_arch = "x86_64")]
             let native = match self.jit {
-                true => crate::jit::compile(&f.code, &constants, &caches),
+                true => crate::jit::compile(&f.code, 2 + f.params, &constants, &caches),
                 false => None,
             };
             self.code.push(Box::new(Code {
@@ -417,10 +483,11 @@ impl Vm {
         object(o).class = Class::Function;
         object(o).internal = Value::cell(cell);
         // ponytail: every constructor gets its `prototype` now; make it on first use
-        if !matches!(
-            self.code[function].f.kind,
-            FunctionKind::Arrow | FunctionKind::Method
-        ) {
+        let f = &self.code[function].f;
+        if f.generator {
+            let prototype = self.rt.object(self.generator_proto, 2);
+            self.rt.define(o, self.names.prototype, prototype, HIDDEN);
+        } else if !f.is_async && !matches!(f.kind, FunctionKind::Arrow | FunctionKind::Method) {
             let prototype = self.plain();
             self.rt.define(prototype, self.names.constructor, o, HIDDEN);
             self.rt.define(o, self.names.prototype, prototype, HIDDEN);
@@ -556,11 +623,25 @@ impl Vm {
         }
     }
 
-    pub unsafe fn to_primitive(&mut self, v: Value, string_first: bool) -> R<Value> {
+    pub unsafe fn to_primitive(&mut self, v: Value, hint: Hint) -> R<Value> {
         if self.class(v).is_none() {
             return Ok(v);
         }
-        let order = if string_first {
+        let exotic = self.get(v, self.to_primitive_symbol)?;
+        if !nullish(exotic) {
+            let text = match hint {
+                Hint::Default => "default",
+                Hint::Number => "number",
+                Hint::String => "string",
+            };
+            let text = self.string(text);
+            let result = self.call(exotic, v, &[text])?;
+            if self.class(result).is_none() {
+                return Ok(result);
+            }
+            return Err(self.type_error("Cannot convert object to primitive value"));
+        }
+        let order = if hint == Hint::String {
             ["toString", "valueOf"]
         } else {
             ["valueOf", "toString"]
@@ -592,7 +673,7 @@ impl Vm {
             _ if is_string(v) => ops::string_to_number(&ops::text(v)),
             // SAFETY: a live object.
             _ => {
-                let p = unsafe { self.to_primitive(v, false)? };
+                let p = unsafe { self.to_primitive(v, Hint::Number)? };
                 self.to_number(p)?
             }
         })
@@ -616,7 +697,7 @@ impl Vm {
             Value::UNDEFINED => self.string("undefined"),
             // SAFETY: a live object.
             _ => {
-                let p = unsafe { self.to_primitive(v, true)? };
+                let p = unsafe { self.to_primitive(v, Hint::String)? };
                 self.to_string(p)?
             }
         })
@@ -638,6 +719,20 @@ impl Vm {
     pub unsafe fn get(&mut self, o: Value, key: Value) -> R<Value> {
         let name = key_units(key);
         let holder = match self.class(o) {
+            Some(Class::Typed) => {
+                let view = view(object(o).internal).expect("a view");
+                if name == LENGTH {
+                    return Ok(Value::number(view.length as f64));
+                }
+                if let Some(i) = index_of(name) {
+                    return Ok(if i < view.length {
+                        view.get(i)
+                    } else {
+                        Value::UNDEFINED
+                    });
+                }
+                o
+            }
             Some(Class::Array) => {
                 if name == LENGTH {
                     return Ok(Value::number(object(o).length as f64));
@@ -746,6 +841,13 @@ impl Vm {
     }
 
     pub unsafe fn set(&mut self, o: Value, key: Value, v: Value) -> R<()> {
+        if let (Some(view), Some(i)) = (self.typed(o), index_of(key_units(key))) {
+            let number = self.to_number(v)?;
+            if i < view.length {
+                view.set(i, number);
+            }
+            return Ok(());
+        }
         match self.class(o) {
             Some(Class::Array) => {
                 let name = key_units(key);
@@ -915,6 +1017,7 @@ impl Vm {
         let mut indices: Vec<(usize, Value)> = Vec::new();
         let count = match self.class(o) {
             Some(Class::Array) => object(o).length as usize,
+            Some(Class::Typed) => self.typed(o).map_or(0, |v| v.length),
             None if is_string(o) => units(o).len(),
             _ => 0,
         };
@@ -1065,13 +1168,39 @@ impl Vm {
         }
     }
 
+    /// The view of a typed array.
+    pub unsafe fn typed<'a>(&self, o: Value) -> Option<&'a View> {
+        match self.class(o) {
+            Some(Class::Typed) => view(object(o).internal),
+            _ => None,
+        }
+    }
+
     unsafe fn get_element(&mut self, o: Value, i: Value) -> R<Value> {
+        if let (Some(n), Some(view)) = (i.as_int(), self.typed(o)) {
+            if let Ok(n) = usize::try_from(n) {
+                return Ok(if n < view.length {
+                    view.get(n)
+                } else {
+                    Value::UNDEFINED
+                });
+            }
+        }
         if let (Some(n), Some(Class::Array)) = (i.as_int(), self.class(o)) {
             if let Some(&v) = usize::try_from(n)
                 .ok()
                 .and_then(|n| self.elements(o).get(n))
             {
                 return Ok(v);
+            }
+        }
+        // a character of a string, without making a key of the index
+        if let Some(n) = i.as_int().filter(|_| is_string(o)) {
+            if let Some(&unit) = usize::try_from(n).ok().and_then(|n| units(o).get(n)) {
+                return Ok(match unit {
+                    0..=255 => self.rt.atom_units(&[unit]),
+                    _ => self.rt.string(&[unit]),
+                });
             }
         }
         if nullish(o) {
@@ -1083,10 +1212,30 @@ impl Vm {
             return Err(self.type_error(&format!("Cannot read properties of {what}")));
         }
         let key = self.property_key(i)?;
+        self.brand(o, key)?;
         self.get(o, key)
     }
 
+    /// A private member is only there on an object it was added to.
+    unsafe fn brand(&mut self, o: Value, key: Value) -> R<()> {
+        if is_private(key) && (self.class(o).is_none() || self.rt.own(o, key).is_none()) {
+            return Err(self.type_error(
+                "Cannot access a private member of an object whose class did not declare it",
+            ));
+        }
+        Ok(())
+    }
+
     unsafe fn set_element(&mut self, o: Value, i: Value, v: Value) -> R<()> {
+        if let (Some(n), Some(view)) = (i.as_int(), self.typed(o)) {
+            if let Ok(n) = usize::try_from(n) {
+                let number = self.to_number(v)?;
+                if n < view.length {
+                    view.set(n, number);
+                }
+                return Ok(());
+            }
+        }
         if let (Some(n), Some(Class::Array)) = (i.as_int(), self.class(o)) {
             if let Some(slot) = usize::try_from(n)
                 .ok()
@@ -1098,14 +1247,15 @@ impl Vm {
             }
         }
         let key = self.property_key(i)?;
+        self.brand(o, key)?;
         self.set(o, key, v)
     }
 
     // ---- operators
 
     unsafe fn add(&mut self, a: Value, b: Value) -> R<Value> {
-        let a = self.to_primitive(a, false)?;
-        let b = self.to_primitive(b, false)?;
+        let a = self.to_primitive(a, Hint::Default)?;
+        let b = self.to_primitive(b, Hint::Default)?;
         if is_string(a) || is_string(b) {
             let a = self.to_string(a)?;
             let b = self.to_string(b)?;
@@ -1125,11 +1275,11 @@ impl Vm {
     /// The abstract relational comparison; `None` when a NaN makes it undefined.
     unsafe fn less(&mut self, a: Value, b: Value, a_first: bool) -> R<Option<bool>> {
         let (a, b) = if a_first {
-            let a = self.to_primitive(a, false)?;
-            (a, self.to_primitive(b, false)?)
+            let a = self.to_primitive(a, Hint::Number)?;
+            (a, self.to_primitive(b, Hint::Number)?)
         } else {
-            let b = self.to_primitive(b, false)?;
-            (self.to_primitive(a, false)?, b)
+            let b = self.to_primitive(b, Hint::Number)?;
+            (self.to_primitive(a, Hint::Number)?, b)
         };
         if is_string(a) && is_string(b) {
             return Ok(Some(units(a) < units(b)));
@@ -1147,7 +1297,10 @@ impl Vm {
             return Ok(a == b);
         }
         if oa || ob {
-            let (a, b) = (self.to_primitive(a, false)?, self.to_primitive(b, false)?);
+            let (a, b) = (
+                self.to_primitive(a, Hint::Default)?,
+                self.to_primitive(b, Hint::Default)?,
+            );
             return self.loose_equals(a, b);
         }
         if is_string(a) && is_string(b) {
@@ -1211,11 +1364,24 @@ impl Vm {
                 if self.class(b).is_none() {
                     return Err(self.type_error("Cannot use 'in' operator on a non-object"));
                 }
+                // an element an array has, without making a key of the index
+                let element = a.as_int().filter(|_| self.class(b) == Some(Class::Array));
+                if element.is_some_and(|i| i >= 0 && (i as u32) < object(b).length) {
+                    return Ok(Value::TRUE);
+                }
                 let key = self.property_key(a)?;
                 let array = self.class(b) == Some(Class::Array)
-                    && (units(key) == LENGTH
-                        || index_of(units(key)).is_some_and(|i| i < object(b).length as usize));
-                Value::bool(array || self.rt.get(b, key).is_some())
+                    && (key_units(key) == LENGTH
+                        || index_of(key_units(key)).is_some_and(|i| i < object(b).length as usize));
+                // a private name is never inherited
+                if is_private(key) {
+                    return Ok(Value::bool(self.rt.own(b, key).is_some()));
+                }
+                let element = self.typed(b).is_some_and(|v| {
+                    key_units(key) == LENGTH
+                        || index_of(key_units(key)).is_some_and(|i| i < v.length)
+                });
+                Value::bool(element || array || self.rt.get(b, key).is_some())
             }
             B::InstanceOf => Value::bool(self.instance_of(a, b)?),
         })
@@ -1305,6 +1471,7 @@ impl Vm {
                 self.rt.heap.regs[base + 2 + params] = env;
                 self.frames.push(Frame {
                     code,
+                    generator: Value::EMPTY,
                     base,
                     pc: self.pc,
                     result,
@@ -1396,7 +1563,13 @@ impl Vm {
     ) -> R<bool> {
         let callee = self.rt.heap.regs[base];
         let kind = match self.class(callee) {
-            Some(Class::Function) => Some(self.code[closure_of(callee).function].f.kind),
+            Some(Class::Function) => {
+                let f = &self.code[closure_of(callee).function].f;
+                if f.generator || f.is_async {
+                    return Err(self.type_error("value is not a constructor"));
+                }
+                Some(f.kind)
+            }
             Some(Class::Native) if self.rt.own(callee, self.names.prototype).is_some() => None,
             _ => return Err(self.type_error("value is not a constructor")),
         };
@@ -1479,6 +1652,123 @@ impl Vm {
         }
     }
 
+    /// Take the top frame off with its result.
+    unsafe fn leave(&mut self, frame: Frame, value: Value, depth: usize) -> Flow {
+        self.frames.pop();
+        self.pc = frame.pc;
+        match self.frames.last() {
+            Some(caller) if self.frames.len() > depth => {
+                self.rt.heap.top = caller.base + (*caller.code).f.registers as usize;
+                self.rt.heap.regs[frame.result] = value;
+                Flow::Reload
+            }
+            _ => Flow::Return(value),
+        }
+    }
+
+    /// The generator object, or for an async function the promise, of the frame that has just been entered.
+    unsafe fn suspend(&mut self, frame: &Frame, asynchronous: bool) -> R<Value> {
+        let registers = (*frame.code).f.registers as usize;
+        let proto = if asynchronous {
+            self.generator_proto
+        } else {
+            let callee = self.rt.heap.regs[frame.base];
+            let proto = self.get(callee, self.names.prototype)?;
+            match self.class(proto) {
+                Some(_) => proto,
+                None => self.generator_proto,
+            }
+        };
+        let object_ = self.rt.object(proto, 2);
+        let cell = self.rt.heap.alloc(GENERATOR, 8).as_ptr();
+        let state = Box::new(Suspended {
+            code: frame.code,
+            registers: self.rt.heap.regs[frame.base..frame.base + registers].to_vec(),
+            pc: self.pc,
+            next: self.pc,
+            sent: None,
+            running: false,
+            yielded: false,
+            done: false,
+        });
+        cell.cast::<*mut Suspended>().write(Box::into_raw(state));
+        object(object_).internal = Value::cell(cell);
+        if !asynchronous {
+            return Ok(object_);
+        }
+        let promise = self.call(self.intrinsics[1], Value::UNDEFINED, &[object_]);
+        std::hint::black_box(object_);
+        promise
+    }
+
+    /// `next`, `throw` or `return` (`mode` 0, 1, 2) of a generator: `{ value, done }`.
+    pub unsafe fn resume(&mut self, generator: Value, mode: u8, value: Value) -> R<Value> {
+        let cell = self
+            .class(generator)
+            .map(|_| object(generator).internal)
+            .filter(|v| v.as_cell().is_some_and(|p| Heap::kind(p) == GENERATOR));
+        let Some(cell) = cell else {
+            return Err(self.type_error("not a generator"));
+        };
+        let state = suspended(cell);
+        if state.running {
+            return Err(self.type_error("Generator is already running"));
+        }
+        // nothing runs for a finished generator, or one thrown into or returned from before it started
+        state.done |= state.sent.is_none() && mode != 0;
+        if state.done {
+            state.registers = Vec::new();
+            return match mode {
+                1 => Err(value),
+                0 => Ok(self.step_result(Value::UNDEFINED, true)),
+                _ => Ok(self.step_result(value, true)),
+            };
+        }
+        let base = self.rt.heap.top;
+        let end = base + state.registers.len();
+        if self.frames.len() >= MAX_DEPTH || end > self.rt.heap.regs.len() {
+            return Err(self.error("RangeError", "Maximum call stack size exceeded"));
+        }
+        self.rt.heap.regs[base..end].copy_from_slice(&state.registers);
+        if let Some(sent) = state.sent {
+            self.rt.heap.regs[base + sent as usize] = value;
+        }
+        let depth = self.frames.len();
+        let pc = self.pc;
+        self.frames.push(Frame {
+            code: state.code,
+            generator: cell,
+            base,
+            pc,
+            result: base,
+            new_target: Value::EMPTY,
+        });
+        self.rt.heap.top = end;
+        self.pc = if mode == 0 { state.next } else { state.pc };
+        (state.running, state.yielded) = (true, false);
+        let outcome = match mode {
+            1 => self.unwind(depth, value).and_then(|()| self.run(depth)),
+            _ => self.run(depth),
+        };
+        state.running = false;
+        self.pc = pc;
+        self.rt.heap.top = base;
+        std::hint::black_box((generator, cell));
+        state.done = outcome.is_err() || !state.yielded;
+        if state.done {
+            state.registers = Vec::new();
+        }
+        Ok(self.step_result(outcome?, state.done))
+    }
+
+    unsafe fn step_result(&mut self, value: Value, done: bool) -> Value {
+        let o = self.plain();
+        self.rt.set(o, self.names.value, value);
+        self.rt.set(o, self.names.done, Value::bool(done));
+        std::hint::black_box(value);
+        o
+    }
+
     /// Run one instruction of the top frame, with `pc` already past it.
     #[inline(always)]
     unsafe fn step(
@@ -1559,7 +1849,7 @@ impl Vm {
                     U::BitNot => Value::int(!ops::to_int32(self.to_number(v)?)),
                     U::TypeOf => {
                         let name = self.type_of(v);
-                        self.string(name)
+                        self.rt.atom(name)
                     }
                     U::String => self.to_string(v)?,
                 };
@@ -1592,8 +1882,12 @@ impl Vm {
             }
             Op::Global { d, k } | Op::GlobalOrUndefined { d, k } => {
                 let key = code.constants[k as usize];
-                reg!(d) = match self.rt.get(self.global, key) {
+                let site = code.caches.get_unchecked(self.pc - 1);
+                reg!(d) = match self.rt.cached_get(self.global, site.get()) {
                     Some(v) => v,
+                    None if self.rt.get(self.global, key).is_some() => {
+                        self.get_miss(self.global, key, site)?
+                    }
                     None if matches!(op, Op::GlobalOrUndefined { .. }) => Value::UNDEFINED,
                     None => {
                         let name = ops::text(key);
@@ -1709,6 +2003,13 @@ impl Vm {
                 }
             }
             Op::Iterable { d, s } => reg!(d) = self.iterable(reg!(s))?,
+            Op::Regexp { d, source, flags } => {
+                let args = [
+                    code.constants[source as usize],
+                    code.constants[flags as usize],
+                ];
+                reg!(d) = self.call(self.intrinsics[0], Value::UNDEFINED, &args)?;
+            }
             Op::Iterator { d, s } => {
                 let v = reg!(s);
                 reg!(d) = if self.class(v) == Some(Class::Array) || is_string(v) {
@@ -1832,18 +2133,51 @@ impl Vm {
                         ));
                     }
                 }
-                self.frames.pop();
-                self.pc = frame.pc;
-                match self.frames.last() {
-                    Some(caller) if self.frames.len() > depth => {
-                        self.rt.heap.top = caller.base + (*caller.code).f.registers as usize;
-                        self.rt.heap.regs[frame.result] = value;
-                        return Ok(Flow::Reload);
-                    }
-                    _ => return Ok(Flow::Return(value)),
-                }
+                return Ok(self.leave(*frame, value, depth));
             }
             Op::Throw { s } => return Err(reg!(s)),
+            Op::SetProto { o, v } => {
+                if reg!(v) == Value::NULL || self.class(reg!(v)).is_some() {
+                    self.rt.set_proto(reg!(o), reg!(v));
+                }
+            }
+            Op::SetHome { f, o } => closure_of(reg!(f)).home = reg!(o),
+            Op::PrivateName { d, k } => {
+                reg!(d) = self.rt.private_name(code.constants[k as usize]);
+            }
+            Op::DefinePrivate { o, k, v, kind } => {
+                let (target, key) = (reg!(o), reg!(k));
+                if self.rt.own(target, key).is_some() {
+                    return Err(self
+                        .type_error("Cannot initialize private members twice on the same object"));
+                }
+                match kind {
+                    0 => self.rt.define(target, key, reg!(v), HIDDEN),
+                    1 => self.rt.define(target, key, reg!(v), HIDDEN | READONLY),
+                    _ => {
+                        let pair = self.array(2);
+                        self.push(pair, reg!(v))?;
+                        self.push(pair, reg!(v + 1))?;
+                        self.rt.define(target, key, pair, ACCESSOR | HIDDEN);
+                    }
+                }
+            }
+            Op::Intrinsic { d, which } => reg!(d) = self.intrinsics[which as usize],
+            Op::Generator { asynchronous } => {
+                let value = self.suspend(frame, asynchronous)?;
+                return Ok(self.leave(*frame, value, depth));
+            }
+            Op::Yield { d, s, to } => {
+                let value = reg!(s);
+                let state = suspended(frame.generator);
+                let registers = code.f.registers as usize;
+                let live = &self.rt.heap.regs[frame.base..frame.base + registers];
+                state.registers.clear();
+                state.registers.extend_from_slice(live);
+                (state.pc, state.next) = (self.pc, to as usize);
+                (state.sent, state.yielded) = (Some(d), true);
+                return Ok(self.leave(*frame, value, depth));
+            }
         }
         Ok(Flow::Next)
     }

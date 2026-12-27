@@ -256,6 +256,51 @@ pub(crate) enum Op {
         s: Reg,
     },
     /// An array of the enumerable string keys of `s` and its prototypes.
+    /// A regular expression literal: its source and flags are constants.
+    Regexp {
+        d: Reg,
+        source: u16,
+        flags: u16,
+    },
+    /// The value the prelude registered under this number.
+    Intrinsic {
+        d: Reg,
+        which: u8,
+    },
+    /// The end of a generator's or async function's entry: return the generator object, or the promise.
+    Generator {
+        asynchronous: bool,
+    },
+    /// Suspend with the value in `s`. `next(v)` resumes at `to` and `return(v)` at the instruction after this one,
+    /// both with `v` in `d`; `throw(v)` throws as from here.
+    Yield {
+        d: Reg,
+        s: Reg,
+        to: u32,
+    },
+    /// `__proto__` in a literal: `v` becomes the prototype of `o` if it is an object or null.
+    SetProto {
+        o: Reg,
+        v: Reg,
+    },
+    /// What `super` in the closure `f` refers from: `o`.
+    SetHome {
+        f: Reg,
+        o: Reg,
+    },
+    /// A new private name, described by the constant `k`.
+    PrivateName {
+        d: Reg,
+        k: u16,
+    },
+    /// Add the private member `k` to `o`: a field (`kind` 0), a method (1), or a getter in `v` and a setter in the
+    /// register after it (2).
+    DefinePrivate {
+        o: Reg,
+        k: Reg,
+        v: Reg,
+        kind: u8,
+    },
     /// What a `for`-`of` steps over: an array, or an iterator object.
     Iterator {
         d: Reg,
@@ -376,6 +421,8 @@ impl Function {
             registers: 0,
             kind: FunctionKind::Normal,
             strict: false,
+            generator: false,
+            is_async: false,
         }
     }
 }
@@ -395,6 +442,8 @@ pub(crate) struct Function {
     pub registers: u16,
     pub kind: FunctionKind,
     pub strict: bool,
+    pub generator: bool,
+    pub is_async: bool,
 }
 
 pub(crate) type CompileResult<T> = Result<T, String>;
@@ -450,6 +499,16 @@ enum Exit<'a> {
     },
 }
 
+/// What a constructor adds to each instance.
+#[derive(Clone)]
+enum Field<'a> {
+    Public(&'a PropName),
+    /// The name with its `#`.
+    Private(String),
+    /// A private method or accessor, made once per class and kept in bindings named after it.
+    Method(String, bool),
+}
+
 struct Builder<'a> {
     code: Vec<Op>,
     constants: Vec<Constant>,
@@ -459,7 +518,7 @@ struct Builder<'a> {
     exits: Vec<Exit<'a>>,
     kind: FunctionKind,
     /// The instance fields a constructor initializes.
-    fields: Vec<(&'a PropName, Option<&'a Expr>)>,
+    fields: Vec<(Field<'a>, Option<&'a Expr>)>,
     strict: bool,
     env_reg: Reg,
     next: Reg,
@@ -477,6 +536,12 @@ impl Visit for Captures {
     fn visit_function(&mut self, f: &Function_) {
         self.depth += 1;
         f.visit_children_with(self);
+        self.depth -= 1;
+    }
+    // constructors and field initializers are not `Function` nodes: take a whole class as nested
+    fn visit_class(&mut self, c: &Class) {
+        self.depth += 1;
+        c.visit_children_with(self);
         self.depth -= 1;
     }
     fn visit_arrow_expr(&mut self, f: &ArrowExpr) {
@@ -625,6 +690,8 @@ impl<'a> Compiler<'a> {
             registers: b.max,
             kind: b.kind,
             strict: b.strict,
+            generator: false,
+            is_async: false,
         })
     }
 
@@ -649,7 +716,8 @@ impl<'a> Compiler<'a> {
             | Op::JumpTrue { to: t, .. }
             | Op::JumpNotNullish { to: t, .. }
             | Op::JumpNullish { to: t, .. }
-            | Op::JumpNotUndefined { to: t, .. } => *t = to,
+            | Op::JumpNotUndefined { to: t, .. }
+            | Op::Yield { to: t, .. } => *t = to,
             other => unreachable!("not a jump: {other:?}"),
         }
     }

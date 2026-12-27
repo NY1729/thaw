@@ -2,12 +2,15 @@
 //! sees them. A value a native makes and keeps across another allocation stays in a local (the stack is scanned),
 //! never in a `Vec`.
 
+use crate::date;
 use crate::interp::index_of;
 use crate::interp::{Vm, R};
 use crate::object::{object, Class, ACCESSOR, FIXED, FROZEN, HIDDEN, NOT_EXTENSIBLE, READONLY};
 use crate::ops;
-use crate::string::{description, is_string, is_symbol, key_units, units};
+use crate::regexp;
+use crate::string::{description, is_private, is_string, is_symbol, key_units, units};
 use crate::table;
+use crate::typed;
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 use crate::value::Value;
@@ -417,6 +420,67 @@ unsafe fn length_of(vm: &mut Vm, o: Value) -> usize {
     }
 }
 
+unsafe fn regexp_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a regexp::Regexp> {
+    let o = arg(args, 0);
+    let found = match vm.class(o) {
+        Some(Class::Plain) => regexp::of(object(o).internal),
+        _ => None,
+    };
+    found.ok_or_else(|| vm.error("TypeError", "Receiver is not a RegExp"))
+}
+
+unsafe fn offset(vm: &mut Vm, t: f64) -> R<f64> {
+    date::offset_minutes(t).ok_or_else(|| vm.error("Error", "unsupported: local time here"))
+}
+
+fn find(re: &regexp::Regexp, text: &[u16], from: usize) -> Option<regress::Match> {
+    if re.flags.contains(['u', 'v']) {
+        re.regex.find_from_utf16(text, from).next()
+    } else {
+        re.regex.find_from_ucs2(text, from).next()
+    }
+}
+
+/// The position after `at`, past a whole code point for a unicode expression.
+fn advance(re: &regexp::Regexp, text: &[u16], at: usize) -> usize {
+    let pair = re.flags.contains(['u', 'v'])
+        && text.get(at).is_some_and(|c| (0xd800..0xdc00).contains(c))
+        && text
+            .get(at + 1)
+            .is_some_and(|c| (0xdc00..0xe000).contains(c));
+    at + 1 + usize::from(pair)
+}
+
+/// The match and its groups.
+unsafe fn captures(vm: &mut Vm, text: &[u16], m: &regress::Match) -> R<Value> {
+    let out = vm.array(m.captures.len() + 1);
+    for range in m.groups() {
+        let part = match range {
+            Some(r) => vm.rt.string(&text[r]),
+            None => Value::UNDEFINED,
+        };
+        vm.push(out, part)?;
+    }
+    Ok(out)
+}
+
+/// The named groups, or undefined.
+unsafe fn groups(vm: &mut Vm, text: &[u16], m: &regress::Match) -> Value {
+    let mut groups = Value::UNDEFINED;
+    for (name, range) in m.named_groups() {
+        if groups == Value::UNDEFINED {
+            groups = vm.rt.object(Value::NULL, 4);
+        }
+        let part = match range {
+            Some(r) => vm.rt.string(&text[r]),
+            None => Value::UNDEFINED,
+        };
+        let key = vm.rt.atom(name);
+        vm.rt.set(groups, key, part);
+    }
+    groups
+}
+
 /// The collection that the first argument is.
 unsafe fn table_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a mut table::Table> {
     let o = arg(args, 0);
@@ -474,7 +538,29 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
     }
     let parts = match vm.class(v) {
         None => return Ok(vm.describe(v)),
+        Some(Class::Typed) if depth < 2 => {
+            let view = vm.typed(v).expect("a view");
+            if !vm.rt.enumerable(v).is_empty() || view.length > 6 {
+                return Err(vm.error("Error", "unsupported: console.log of this typed array"));
+            }
+            let mut parts = Vec::new();
+            for i in 0..view.length {
+                parts.push(inspect(vm, view.get(i), depth + 1)?);
+            }
+            let name = typed::NAMES[view.kind];
+            let body = match parts.len() {
+                0 => "[]".to_string(),
+                _ => format!("[ {} ]", parts.join(", ")),
+            };
+            return fits(vm, format!("{name}({}) {body}", view.length));
+        }
         Some(Class::Array) if depth < 2 => {
+            if !vm.rt.enumerable(v).is_empty() {
+                return Err(vm.error(
+                    "Error",
+                    "unsupported: console.log of an array with named properties",
+                ));
+            }
             let mut parts = Vec::new();
             for i in 0..vm.elements(v).len() {
                 let e = vm.elements(v)[i];
@@ -483,6 +569,22 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
             (parts, '[', ']')
         }
         Some(Class::Plain) if depth < 2 => {
+            if object(v).internal.is_number() {
+                if !vm.rt.enumerable(v).is_empty() || !class_prefix(vm, v)?.eq("Date") {
+                    return Err(vm.error("Error", "unsupported: console.log of this date"));
+                }
+                if object(v).internal.as_number().is_some_and(f64::is_nan) {
+                    return Ok("Invalid Date".into());
+                }
+                let key = vm.rt.atom("toISOString");
+                let method = vm.get(v, key)?;
+                let text = vm.call(method, v, &[])?;
+                return Ok(ops::text(text));
+            }
+            if let Some(re) = regexp::of(object(v).internal) {
+                let source = String::from_utf16_lossy(&re.source);
+                return Ok(format!("/{source}/{}", re.flags));
+            }
             if table::of(object(v).internal).is_some() {
                 return Err(vm.error("Error", "unsupported: console.log of a collection"));
             }
@@ -588,6 +690,7 @@ natives! {
         }
         let key = vm.property_key(arg(args, 0))?;
         let found = match vm.class(this) {
+            Some(Class::Typed) if index_of(key_units(key)).is_some() => vm.own_keys(this).contains(&key),
             Some(Class::Array) | None if key_units(key) == LENGTH => vm.class(this).is_some() || is_string(this),
             _ => vm.own_keys(this).contains(&key) || (vm.class(this).is_some() && vm.rt.own(this, key).is_some()),
         };
@@ -651,7 +754,7 @@ natives! {
         }
         if vm.class(o).is_some() {
             let named = vm.rt.keys(o).into_iter();
-            keys.extend(named.filter(|&k| is_symbol(k) == symbols));
+            keys.extend(named.filter(|&k| is_symbol(k) == symbols && !is_private(k)));
         }
         let out = vm.array(keys.len());
         for k in keys {
@@ -683,13 +786,338 @@ natives! {
         if level > 0 {
             is &= vm.rt.keys(o).into_iter().all(|k| {
                 let (_, attrs) = vm.rt.own(o, k).expect("its own key");
-                attrs & FIXED != 0 && (level < 2 || attrs & (READONLY | ACCESSOR) != 0)
+                is_private(k) || attrs & FIXED != 0 && (level < 2 || attrs & (READONLY | ACCESSOR) != 0)
             });
             if vm.class(o) == Some(Class::Array) && object(o).length > 0 {
                 is &= level < 2 && flags & NOT_EXTENSIBLE != 0 || flags & FROZEN != 0;
             }
         }
         Ok(Value::bool(is))
+    },
+    Core "intrinsic" |vm, _, _, args| {
+        let which = number(vm, args, 0)? as usize;
+        let f = arg(args, 1);
+        // SAFETY: a function just made by the prelude, kept for as long as the runtime
+        crate::heap::Heap::retain(f.as_cell().expect("a function"));
+        vm.intrinsics[which] = f;
+        Ok(Value::UNDEFINED)
+    },
+    // what `Object.prototype.toString` calls a value that has no tag of its own
+    Core "classOf" |vm, _, _, args| {
+        let v = arg(args, 0);
+        let name = match vm.class(v) {
+            Some(Class::Array) => "Array",
+            Some(Class::Typed) => "Object",
+            Some(Class::Function | Class::Native) => "Function",
+            Some(Class::Error) => "Error",
+            Some(Class::Plain) if regexp::of(object(v).internal).is_some() => "RegExp",
+            Some(Class::Plain) if object(v).internal.is_number() => "Date",
+            Some(Class::Plain) => "Object",
+            None if v == Value::UNDEFINED => "Undefined",
+            None if v == Value::NULL => "Null",
+            None if is_string(v) => "String",
+            None if v.is_number() => "Number",
+            None if v.as_bool().is_some() => "Boolean",
+            None => "Object",
+        };
+        Ok(vm.string(name))
+    },
+    // `new Function(params, body)`
+    Core "compile" |vm, _, _, args| {
+        let params = vm.to_string(arg(args, 0))?;
+        let body = vm.to_string(arg(args, 1))?;
+        // ponytail: one parse of the whole text, so parameters that close the list early are not rejected
+        let source = format!(
+            "__thaw_made = (function anonymous({}\n) {{\n{}\n}});",
+            ops::text(params),
+            ops::text(body)
+        );
+        let module = match thaw_parser::parse_javascript_script(&source) {
+            Ok(m) => m,
+            Err(e) => return Err(vm.error("SyntaxError", &e.to_string())),
+        };
+        let functions = match crate::compile::Compiler::program(&module) {
+            Ok(f) => f,
+            Err(e) => return Err(vm.error("SyntaxError", &e)),
+        };
+        vm.script(functions)?;
+        let key = vm.rt.atom("__thaw_made");
+        let made = vm.get(vm.global, key)?;
+        vm.rt.delete(vm.global, key);
+        Ok(made)
+    },
+    // a date is a plain object with its time value as `internal`
+    Core "dateSet" |vm, _, _, args| {
+        let o = arg(args, 0);
+        if vm.class(o) != Some(Class::Plain) {
+            return Err(vm.error("TypeError", "this is not a Date object."));
+        }
+        let t = number(vm, args, 1)?;
+        object(o).internal = Value::number(t);
+        Ok(Value::number(t))
+    },
+    Core "dateGet" |vm, _, _, args| {
+        let o = arg(args, 0);
+        let time = match vm.class(o) {
+            Some(Class::Plain) if object(o).internal.is_number() => Some(object(o).internal),
+            _ => None,
+        };
+        time.ok_or_else(|| vm.error("TypeError", "this is not a Date object."))
+    },
+    Core "now" |_, _, _, _| {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        Ok(Value::number(since.map_or(0.0, |d| d.as_millis() as f64)))
+    },
+    // the minutes local time is ahead of UTC at the instant given in milliseconds
+    Core "zoneOffset" |vm, _, _, args| {
+        let t = number(vm, args, 0)?;
+        Ok(Value::number(offset(vm, t)?))
+    },
+    Core "toLocal" |vm, _, _, args| {
+        let t = number(vm, args, 0)?;
+        Ok(Value::number(t + offset(vm, t)? * 60_000.0))
+    },
+    // the earlier instant when a local time happens twice, the one after the gap when it never does
+    Core "toUtc" |vm, _, _, args| {
+        let local = number(vm, args, 0)?;
+        if !local.is_finite() {
+            return Ok(Value::number(f64::NAN));
+        }
+        let before = offset(vm, local - 86_400_000.0)? * 60_000.0;
+        let after = offset(vm, local + 86_400_000.0)? * 60_000.0;
+        let t = if offset(vm, local - before)? * 60_000.0 == before {
+            local - before
+        } else if offset(vm, local - after)? * 60_000.0 == after {
+            local - after
+        } else {
+            local - before
+        };
+        Ok(Value::number(t))
+    },
+    Core "dateField" |vm, _, _, args| {
+        let (t, at) = (number(vm, args, 0)?, number(vm, args, 1)? as usize);
+        Ok(Value::number(date::parts(t)[at.min(7)]))
+    },
+    Core "dateMake" |vm, _, _, args| {
+        let mut fields = [0.0; 7];
+        for (i, field) in fields.iter_mut().enumerate() {
+            *field = number(vm, args, i)?;
+        }
+        Ok(Value::number(date::make(fields)))
+    },
+    // every match, each `[start, captures, groups]`
+    Core "regexpAll" |vm, _, _, args| {
+        let re = regexp_of(vm, args)?;
+        let s = vm.to_string(arg(args, 1))?;
+        let text = units(s);
+        let out = vm.array(0);
+        let mut from = 0;
+        while let Some(m) = find(re, text, from) {
+            if re.flags.contains('y') && m.start() != from {
+                break;
+            }
+            let captures = captures(vm, text, &m)?;
+            let groups = groups(vm, text, &m);
+            let found = vm.array(3);
+            for part in [Value::number(m.start() as f64), captures, groups] {
+                vm.push(found, part)?;
+            }
+            vm.push(out, found)?;
+            from = if m.end() == m.start() { advance(re, text, m.end()) } else { m.end() };
+            if from > text.len() {
+                break;
+            }
+        }
+        std::hint::black_box(s);
+        Ok(out)
+    },
+    Core "regexpSplit" |vm, _, _, args| {
+        let re = regexp_of(vm, args)?;
+        let s = vm.to_string(arg(args, 1))?;
+        let max = number(vm, args, 2)? as usize;
+        let text = units(s);
+        let out = vm.array(0);
+        if max == 0 {
+            return Ok(out);
+        }
+        if text.is_empty() {
+            if find(re, text, 0).is_none() {
+                vm.push(out, s)?;
+            }
+            return Ok(out);
+        }
+        let (mut done, mut from) = (0, 0);
+        while from < text.len() {
+            let Some(m) = find(re, text, from).filter(|m| m.start() < text.len()) else { break };
+            if m.end() == done {
+                from = advance(re, text, m.start());
+                continue;
+            }
+            let part = vm.rt.string(&text[done..m.start()]);
+            vm.push(out, part)?;
+            for range in m.groups().skip(1) {
+                if (object(out).length as usize) < max {
+                    let part = match range {
+                        Some(r) => vm.rt.string(&text[r]),
+                        None => Value::UNDEFINED,
+                    };
+                    vm.push(out, part)?;
+                }
+            }
+            if object(out).length as usize >= max {
+                return Ok(out);
+            }
+            done = m.end();
+            from = if m.end() == m.start() { advance(re, text, m.end()) } else { m.end() };
+        }
+        let part = vm.rt.string(&text[done..]);
+        vm.push(out, part)?;
+        std::hint::black_box(s);
+        Ok(out)
+    },
+    Core "stringSplit" |vm, _, _, args| {
+        let s = vm.to_string(arg(args, 0))?;
+        let separator = vm.to_string(arg(args, 1))?;
+        let max = number(vm, args, 2)? as usize;
+        let (text, separator) = (units(s), units(separator));
+        let out = vm.array(0);
+        let mut done = 0;
+        while (object(out).length as usize) < max {
+            let next = match separator.len() {
+                // every code unit on its own
+                0 => (done < text.len()).then_some(done + 1),
+                n => text[done..].windows(n).position(|w| w == separator).map(|at| done + at),
+            };
+            let (end, after) = match next {
+                Some(at) if separator.is_empty() => (at, at),
+                Some(at) => (at, at + separator.len()),
+                None if separator.is_empty() => break,
+                None => (text.len(), text.len() + 1),
+            };
+            let part = vm.rt.string(&text[done..end]);
+            vm.push(out, part)?;
+            if after > text.len() {
+                break;
+            }
+            done = after;
+        }
+        std::hint::black_box(s);
+        Ok(out)
+    },
+    // make `o` an `ArrayBuffer` of so many bytes
+    Core "bytesNew" |vm, _, _, args| {
+        let o = arg(args, 0);
+        let length = number(vm, args, 1)?;
+        if vm.class(o) != Some(Class::Plain) || !(0.0..=(1u64 << 30) as f64).contains(&length) {
+            return Err(vm.error("RangeError", "Array buffer allocation failed"));
+        }
+        object(o).internal = vm.rt.bytes(length as usize);
+        Ok(Value::UNDEFINED)
+    },
+    Core "bytesLength" |vm, _, _, args| {
+        let o = arg(args, 0);
+        let bytes = match vm.class(o) {
+            Some(Class::Plain) => typed::contents(object(o).internal),
+            _ => None,
+        };
+        Ok(bytes.map_or(Value::UNDEFINED, |b| Value::number(b.len() as f64)))
+    },
+    // make `o` a typed array of `kind` over `length` elements of `buffer` from byte `offset`; the prelude has checked
+    // the range
+    Core "viewNew" |vm, _, _, args| {
+        let (o, buffer) = (arg(args, 0), arg(args, 2));
+        let kind = number(vm, args, 1)? as usize;
+        let offset = number(vm, args, 3)? as usize;
+        let length = number(vm, args, 4)? as usize;
+        let bytes = match vm.class(buffer) {
+            Some(Class::Plain) => object(buffer).internal,
+            _ => Value::UNDEFINED,
+        };
+        let size = typed::SIZES[kind];
+        let fits = typed::contents(bytes).is_some_and(|b| {
+            length.checked_mul(size).and_then(|n| n.checked_add(offset)).is_some_and(|end| end <= b.len())
+        });
+        if !fits || vm.class(o) != Some(Class::Plain) {
+            return Err(vm.error("RangeError", "Invalid typed array length"));
+        }
+        let view = vm.rt.view(typed::View { buffer, bytes, offset, length, kind });
+        object(o).class = Class::Typed;
+        object(o).internal = view;
+        Ok(Value::UNDEFINED)
+    },
+    // `[kind, buffer, offset, length]` of a typed array, else undefined
+    Core "viewOf" |vm, _, _, args| {
+        let Some(view) = vm.typed(arg(args, 0)) else { return Ok(Value::UNDEFINED) };
+        let parts = [
+            Value::number(view.kind as f64),
+            view.buffer,
+            Value::number(view.offset as f64),
+            Value::number(view.length as f64),
+        ];
+        let out = vm.array(4);
+        for part in parts {
+            vm.push(out, part)?;
+        }
+        Ok(out)
+    },
+    Core "resume" |vm, _, _, args| {
+        let mode = number(vm, args, 1)? as u8;
+        vm.resume(arg(args, 0), mode, arg(args, 2))
+    },
+    Core "regexpNew" |vm, _, _, args| {
+        let o = arg(args, 0);
+        if vm.class(o) != Some(Class::Plain) {
+            return Err(vm.error("TypeError", "not a regular expression"));
+        }
+        let source = vm.to_string(arg(args, 1))?;
+        let flags = vm.to_string(arg(args, 2))?;
+        let mut letters: Vec<char> = ops::text(flags).chars().collect();
+        let given: String = letters.iter().collect();
+        letters.sort_unstable();
+        let flags: String = letters.into_iter().collect();
+        if flags.contains('d') {
+            return Err(vm.error("Error", "unsupported: the `d` flag"));
+        }
+        let distinct = flags.chars().enumerate().all(|(i, c)| "gimsuvy".contains(c) && !flags[..i].contains(c));
+        if !distinct || flags.contains('u') && flags.contains('v') {
+            let message = format!("Invalid flags supplied to RegExp constructor '{given}'");
+            return Err(vm.error("SyntaxError", &message));
+        }
+        match vm.rt.regexp(units(source).to_vec(), flags.clone()) {
+            Ok(cell) => object(o).internal = cell,
+            Err(e) => {
+                let message = format!("Invalid regular expression: /{}/{flags}: {e}", ops::text(source));
+                return Err(vm.error("SyntaxError", &message));
+            }
+        }
+        Ok(Value::UNDEFINED)
+    },
+    Core "regexpSource" |vm, _, _, args| {
+        let source = &regexp_of(vm, args)?.source;
+        Ok(vm.rt.string(source))
+    },
+    Core "regexpFlags" |vm, _, _, args| {
+        let flags = &regexp_of(vm, args)?.flags;
+        Ok(vm.rt.atom(flags))
+    },
+    // the first match at or after the index (only at it when sticky): `[start, end, captures, groups]`
+    Core "regexpExec" |vm, _, _, args| {
+        let re = regexp_of(vm, args)?;
+        let s = vm.to_string(arg(args, 1))?;
+        let from = number(vm, args, 2)? as usize;
+        let text = units(s);
+        // ponytail: a sticky match scans on before it is rejected
+        let Some(m) = find(re, text, from).filter(|m| !re.flags.contains('y') || m.start() == from) else {
+            return Ok(Value::NULL);
+        };
+        let captures = captures(vm, text, &m)?;
+        let groups = groups(vm, text, &m);
+        let out = vm.array(4);
+        for part in [Value::number(m.start() as f64), Value::number(m.end() as f64), captures, groups] {
+            vm.push(out, part)?;
+        }
+        std::hint::black_box((s, captures, groups));
+        Ok(out)
     },
     Core "getPrototypeOf" |vm, _, _, args| {
         let v = arg(args, 0);
@@ -827,13 +1255,9 @@ natives! {
     Global "RangeError" |vm, callee, _, args| error(vm, callee, args),
     Global "ReferenceError" |vm, callee, _, args| error(vm, callee, args),
     Global "SyntaxError" |vm, callee, _, args| error(vm, callee, args),
+    Global "URIError" |vm, callee, _, args| error(vm, callee, args),
+    Global "EvalError" |vm, callee, _, args| error(vm, callee, args),
     ErrorProto "toString" |vm, _, this, _| error_to_string(vm, this),
-    ObjectProto "toString" |vm, _, this, _| {
-        match vm.class(this) {
-            Some(Class::Plain) => Ok(vm.string("[object Object]")),
-            _ => Err(vm.error("Error", "unsupported: toString of this value")),
-        }
-    },
     ObjectProto "valueOf" |_, _, this, _| Ok(this),
     ArrayProto "toString" |vm, _, this, _| join(vm, this, &[]),
     Math "floor" |vm, _, _, args| math(vm, args, f64::floor),
@@ -902,13 +1326,22 @@ natives! {
         Ok(vm.rt.string(unit.as_slice()))
     },
     StringProto "indexOf" |vm, _, this, args| {
+        if ops::nullish(this) {
+            return Err(vm.error("TypeError", "String.prototype.indexOf called on null or undefined"));
+        }
         let s = vm.to_string(this)?;
         let needle = vm.to_string(arg(args, 0))?;
-        if args.len() > 1 {
-            return Err(vm.error("Error", "unsupported: indexOf from an index"));
-        }
+        let from = match arg(args, 1) {
+            Value::UNDEFINED => 0.0,
+            v => vm.to_number(v)?,
+        };
         let (hay, needle) = (units(s), units(needle));
-        let at = if needle.is_empty() { Some(0) } else { hay.windows(needle.len()).position(|w| w == needle) };
+        // NaN and negative starts are 0
+        let from = (from.max(0.0) as usize).min(hay.len());
+        let at = match needle.len() {
+            0 => Some(from),
+            n => hay[from..].windows(n).position(|w| w == needle).map(|i| from + i),
+        };
         Ok(Value::number(at.map_or(-1.0, |i| i as f64)))
     },
     StringProto "slice" |vm, _, this, args| {
@@ -939,7 +1372,10 @@ pub(crate) fn install(vm: &mut Vm) {
             ("objectProto", vm.object_proto),
             ("symbolProto", vm.symbol_proto),
             ("booleanProto", vm.boolean_proto),
+            ("generatorProto", vm.generator_proto),
+            ("globalObject", vm.global),
             ("iterator", vm.iterator_symbol),
+            ("toPrimitive", vm.to_primitive_symbol),
         ] {
             let key = vm.rt.atom(name);
             vm.rt.define(core, key, value, 0);
@@ -982,6 +1418,8 @@ pub(crate) fn install(vm: &mut Vm) {
             "RangeError",
             "ReferenceError",
             "SyntaxError",
+            "URIError",
+            "EvalError",
         ] {
             let key = vm.rt.atom(name);
             let ctor = vm.rt.get(global, key).expect("installed above");

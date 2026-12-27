@@ -1,0 +1,28 @@
+start
+executor
+one begins
+end
+micro
+then 1
+one resumed 1
+then2
+one again
+caught bad
+4 plain
+then3
+await threw no
+fin
+resolved wr
+then4
+nested
+1,4,3
+fulfilled:2,rejected:r
+10
+12
+AggregateError 1
+thenable
+finally ran
+9
+loop 1
+loop 2
+11

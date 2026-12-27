@@ -37,11 +37,20 @@ impl Runtime {
     }
 
     pub(crate) fn symbol(&mut self, description: Value) -> Value {
-        let p = self.heap.alloc(SYMBOL, 8).as_ptr();
-        // SAFETY: the cell holds one word.
+        // the second word, zero unless set, marks a private name
+        let p = self.heap.alloc(SYMBOL, 16).as_ptr();
+        // SAFETY: the cell holds two words.
         unsafe { p.cast::<Value>().write(description) };
         std::hint::black_box(description);
         Value::cell(p)
+    }
+
+    /// The key of a class's `#name`: a symbol that reflection does not show.
+    pub(crate) fn private_name(&mut self, description: Value) -> Value {
+        let v = self.symbol(description);
+        // SAFETY: the symbol cell just made.
+        unsafe { v.as_cell().expect("a cell").add(8).write(1) };
+        v
     }
 
     /// The one string cell of this text that property keys use. Atoms live as long as the runtime.
@@ -104,4 +113,9 @@ pub(crate) unsafe fn description(v: Value) -> Value {
         .expect("a symbol is a cell")
         .cast::<Value>()
         .read()
+}
+
+pub(crate) fn is_private(v: Value) -> bool {
+    // SAFETY: a symbol has two words.
+    is_symbol(v) && unsafe { v.as_cell().expect("a cell").add(8).read() != 0 }
 }

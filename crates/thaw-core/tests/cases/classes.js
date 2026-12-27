@@ -53,3 +53,15 @@ const derived = { __x: 1, greet() { return 'x'; } };
 console.log(lit.greet(), derived.greet());
 class Temp { ['comp' + 'uted']() { return 1; } }
 console.log(new Temp().computed());
+{
+  const scale = 3;
+  const helper = (x) => x * scale;
+  class Made {
+    size = scale;
+    constructor(n) {
+      this.value = helper(n);
+    }
+  }
+  const made = new Made(2);
+  console.log(made.value, made.size);
+}

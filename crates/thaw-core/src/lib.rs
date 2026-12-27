@@ -8,14 +8,17 @@
 mod builtins;
 mod cache;
 mod compile;
+mod date;
 pub mod heap;
 mod interp;
 #[cfg(target_arch = "x86_64")]
 mod jit;
 pub mod object;
 mod ops;
+mod regexp;
 pub mod string;
 mod table;
+mod typed;
 pub mod value;
 
 use std::collections::HashMap;
@@ -57,10 +60,14 @@ pub(crate) const ENV: u8 = 4;
 pub(crate) const CLOSURE: u8 = 5;
 pub(crate) const SYMBOL: u8 = 6;
 pub(crate) const TABLE: u8 = 7;
+pub(crate) const REGEXP: u8 = 8;
+pub(crate) const GENERATOR: u8 = 9;
+pub(crate) const BYTES: u8 = 10;
+pub(crate) const VIEW: u8 = 11;
 
 pub use interp::{run_script, Outcome};
 
-static TYPES: [CellType; 8] = [
+static TYPES: [CellType; 12] = [
     string::TYPE,
     object::SHAPE_TYPE,
     object::OBJECT_TYPE,
@@ -69,11 +76,17 @@ static TYPES: [CellType; 8] = [
     interp::CLOSURE_TYPE,
     string::SYMBOL_TYPE,
     table::TYPE,
+    regexp::TYPE,
+    interp::GENERATOR_TYPE,
+    typed::BYTES_TYPE,
+    typed::VIEW_TYPE,
 ];
 
 /// One realm's heap and the tables rooted in it.
 pub struct Runtime {
     pub heap: Heap,
+    /// Compiled regular expressions by source and flags.
+    patterns: Map<(Vec<u16>, String), std::rc::Rc<regress::Regex>>,
     atoms: Map<Box<[u16]>, Value>,
     /// Empty shapes, by prototype word.
     roots: Map<u64, Value>,
@@ -87,6 +100,7 @@ impl Runtime {
         Runtime {
             heap: Heap::new(&TYPES),
             atoms: Map::default(),
+            patterns: Default::default(),
             roots: Map::default(),
             epoch: 0,
         }
@@ -99,6 +113,7 @@ impl Runtime {
         let mut rt = Runtime {
             heap,
             atoms: Map::default(),
+            patterns: Default::default(),
             roots: Map::default(),
             epoch: 0,
         };

@@ -155,7 +155,7 @@ impl<'a> Compiler<'a> {
         match &m.prop {
             MemberProp::Ident(i) => self.string(units(&i.sym), k),
             MemberProp::Computed(c) => self.expr(&c.expr, k)?,
-            MemberProp::PrivateName(_) => return unsupported("private name"),
+            MemberProp::PrivateName(p) => self.read(&format!("#{}", p.name), k)?,
         }
         Ok((o, k))
     }
@@ -170,7 +170,11 @@ impl<'a> Compiler<'a> {
                 let i = self.operand(&c.expr)?;
                 self.emit(Op::GetElem { d, o, i });
             }
-            MemberProp::PrivateName(_) => return unsupported("private name"),
+            MemberProp::PrivateName(p) => {
+                let i = self.temp()?;
+                self.read(&format!("#{}", p.name), i)?;
+                self.emit(Op::GetElem { d, o, i });
+            }
         }
         Ok(())
     }
@@ -286,6 +290,122 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// `yield` or `await` the value in `v`; what resumes it goes to `d`.
+    fn suspend(&mut self, v: Reg, d: Reg) -> CompileResult<()> {
+        let sent = self.temp()?;
+        let at = self.emit(Op::Yield {
+            d: sent,
+            s: v,
+            to: 0,
+        });
+        // `return(x)` leaves as `return x` here would
+        let tries = self.leave(0)?;
+        self.emit(Op::Return { s: sent });
+        self.left(tries);
+        let to = self.here();
+        self.patch(at, to);
+        self.emit(Op::Mov { d, s: sent });
+        Ok(())
+    }
+
+    /// `yield* v`: the prelude's stepper drives the inner iterator; all three ways of resuming go back to it.
+    fn delegate(&mut self, v: Reg, d: Reg) -> CompileResult<()> {
+        let [step, mode, sent, result, part] = [
+            self.temp()?,
+            self.temp()?,
+            self.temp()?,
+            self.temp()?,
+            self.temp()?,
+        ];
+        let (done, value, returning) = (
+            self.key("done")?,
+            self.key("value")?,
+            self.key("returning")?,
+        );
+        // a call block is the last registers in use
+        let base = self.temp()?;
+        let this = self.temp()?;
+        let first = self.temp()?;
+        let second = self.temp()?;
+        self.emit(Op::Intrinsic { d: base, which: 2 });
+        self.emit(Op::Undefined { d: this });
+        self.emit(Op::Mov { d: first, s: v });
+        self.emit(Op::Call {
+            d: step,
+            base,
+            argc: 1,
+        });
+        self.emit(Op::Int { d: mode, i: 0 });
+        self.emit(Op::Undefined { d: sent });
+        let top = self.here();
+        self.emit(Op::Mov { d: base, s: step });
+        self.emit(Op::Undefined { d: this });
+        self.emit(Op::Mov { d: first, s: mode });
+        self.emit(Op::Mov { d: second, s: sent });
+        self.emit(Op::Call {
+            d: result,
+            base,
+            argc: 2,
+        });
+        self.emit(Op::GetProp {
+            d: part,
+            o: result,
+            k: done,
+        });
+        let finished = self.emit(Op::JumpTrue { c: part, to: 0 });
+        self.emit(Op::GetProp {
+            d: part,
+            o: result,
+            k: value,
+        });
+        let start = self.here();
+        let at = self.emit(Op::Yield {
+            d: sent,
+            s: part,
+            to: 0,
+        });
+        let end = self.here();
+        self.emit(Op::Int { d: mode, i: 2 });
+        self.emit(Op::Jump { to: top });
+        let target = self.here();
+        self.b().handlers.push(Handler {
+            start,
+            end,
+            target,
+            reg: sent,
+        });
+        self.emit(Op::Int { d: mode, i: 1 });
+        self.emit(Op::Jump { to: top });
+        let to = self.here();
+        self.patch(at, to);
+        self.emit(Op::Int { d: mode, i: 0 });
+        self.emit(Op::Jump { to: top });
+        let to = self.here();
+        self.patch(finished, to);
+        self.emit(Op::GetProp {
+            d: part,
+            o: result,
+            k: returning,
+        });
+        let plain = self.emit(Op::JumpFalse { c: part, to: 0 });
+        self.emit(Op::GetProp {
+            d: part,
+            o: result,
+            k: value,
+        });
+        let tries = self.leave(0)?;
+        self.emit(Op::Return { s: part });
+        self.left(tries);
+        let to = self.here();
+        self.patch(plain, to);
+        self.emit(Op::GetProp {
+            d,
+            o: result,
+            k: value,
+        });
+        Ok(())
+    }
+
     fn read_this(&mut self, d: Reg) -> CompileResult<()> {
         // an arrow's `this` is a binding of an enclosing function
         if self.b().kind == FunctionKind::Arrow {
@@ -366,6 +486,70 @@ impl<'a> Compiler<'a> {
         self.invoke(&c.args, base, d, false)
     }
 
+    /// ``tag`a${b}` ``: the tag is called with the template object and the values.
+    // ponytail: a new template object each time; keep one per site if a library keys a cache by it
+    fn tagged(&mut self, t: &'a TaggedTpl, d: Reg) -> CompileResult<()> {
+        let template = self.temp()?;
+        let [cooked, raw, part] = [self.temp()?, self.temp()?, self.temp()?];
+        self.emit(Op::NewArray { d: cooked, size: 0 });
+        self.emit(Op::NewArray { d: raw, size: 0 });
+        for q in &t.tpl.quasis {
+            match &q.cooked {
+                Some(c) => self.string(c.to_ill_formed_utf16().collect(), part),
+                None => {
+                    self.emit(Op::Undefined { d: part });
+                }
+            }
+            self.emit(Op::Push { a: cooked, v: part });
+            self.string(q.raw.encode_utf16().collect(), part);
+            self.emit(Op::Push { a: raw, v: part });
+        }
+        let [base, this, first, second] = [self.temp()?, self.temp()?, self.temp()?, self.temp()?];
+        self.emit(Op::Intrinsic { d: base, which: 4 });
+        self.emit(Op::Undefined { d: this });
+        self.emit(Op::Mov {
+            d: first,
+            s: cooked,
+        });
+        self.emit(Op::Mov { d: second, s: raw });
+        self.emit(Op::Call {
+            d: template,
+            base,
+            argc: 2,
+        });
+        self.release(cooked);
+        let base = self.temp()?;
+        let this = self.temp()?;
+        let mut callee = &*t.tag;
+        while let Expr::Paren(p) = callee {
+            callee = &p.expr;
+        }
+        match callee {
+            Expr::Member(m) => {
+                self.expr(&m.obj, this)?;
+                self.member(m, this, base)?;
+            }
+            _ => {
+                self.expr(callee, base)?;
+                self.emit(Op::Undefined { d: this });
+            }
+        }
+        // the arguments must follow `this` directly
+        self.b().next = base + 2;
+        let first = self.temp()?;
+        self.emit(Op::Mov {
+            d: first,
+            s: template,
+        });
+        for e in &t.tpl.exprs {
+            let r = self.temp()?;
+            self.expr(e, r)?;
+        }
+        let argc = u16::try_from(t.tpl.exprs.len() + 1).map_err(|_| "too many arguments")?;
+        self.emit(Op::Call { d, base, argc });
+        Ok(())
+    }
+
     /// One link of an optional chain; `skips` collects the jumps taken when a `?.` finds nothing.
     fn chain(&mut self, e: &'a Expr, d: Reg, skips: &mut Vec<usize>) -> CompileResult<()> {
         let Expr::OptChain(o) = e else {
@@ -443,9 +627,9 @@ impl<'a> Compiler<'a> {
                 }
                 Prop::KeyValue(kv) => {
                     if matches!(&kv.key, PropName::Ident(i) if &*i.sym == "__proto__") {
-                        return unsupported("__proto__ in a literal");
-                    }
-                    if let PropName::Ident(i) = &kv.key {
+                        self.expr(&kv.value, v)?;
+                        self.emit(Op::SetProto { o: t, v });
+                    } else if let PropName::Ident(i) = &kv.key {
                         self.named(&kv.value, &i.sym, v)?;
                         let k = self.key(&i.sym)?;
                         self.emit(Op::DefineProp { o: t, k, v });
@@ -506,7 +690,11 @@ impl<'a> Compiler<'a> {
                 Lit::Null(_) => {
                     self.emit(Op::Null { d });
                 }
-                _ => return unsupported("bigint, regexp or JSX literal"),
+                Lit::Regex(r) => {
+                    let (source, flags) = (self.key(&r.exp)?, self.key(&r.flags)?);
+                    self.emit(Op::Regexp { d, source, flags });
+                }
+                _ => return unsupported("bigint or JSX literal"),
             },
             Expr::Ident(i) => self.read(&i.sym, d)?,
             Expr::This(_) => self.read_this(d)?,
@@ -569,12 +757,35 @@ impl<'a> Compiler<'a> {
                 }
                 self.emit(Op::Mov { d, s: acc });
             }
+            Expr::TaggedTpl(t) => self.tagged(t, d)?,
+            // the left side of `#name in object`
+            Expr::PrivateName(p) => self.read(&format!("#{}", p.name), d)?,
             Expr::Array(a) => {
-                if a.elems.iter().any(Option::is_none) {
-                    return unsupported("array hole");
-                }
                 let t = self.temp()?;
-                self.list(&a.elems.iter().flatten().collect::<Vec<_>>(), t)?;
+                if a.elems.iter().all(Option::is_some) {
+                    self.list(&a.elems.iter().flatten().collect::<Vec<_>>(), t)?;
+                } else {
+                    // ponytail: a hole is `undefined`, so `map`, `forEach` and `in` see it
+                    self.emit(Op::NewArray { d: t, size: 0 });
+                    for item in &a.elems {
+                        let v = self.temp()?;
+                        match item {
+                            Some(e) if e.spread.is_some() => {
+                                self.expr(&e.expr, v)?;
+                                self.emit(Op::PushSpread { a: t, s: v });
+                            }
+                            Some(e) => {
+                                self.expr(&e.expr, v)?;
+                                self.emit(Op::Push { a: t, v });
+                            }
+                            None => {
+                                self.emit(Op::Undefined { d: v });
+                                self.emit(Op::Push { a: t, v });
+                            }
+                        }
+                        self.release(v);
+                    }
+                }
                 self.emit(Op::Mov { d, s: t });
             }
             Expr::Object(o) => self.object_literal(o, d)?,
@@ -716,7 +927,29 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::Undefined { d: this });
                 self.invoke(n.args.as_deref().unwrap_or(&[]), base, d, true)?;
             }
-            Expr::Await(_) | Expr::Yield(_) => return unsupported("await or yield"),
+            Expr::Await(a) => {
+                // a script's own `await` would need the module goal
+                if self.stack.len() == 1 {
+                    return unsupported("top-level await");
+                }
+                let v = self.temp()?;
+                self.expr(&a.arg, v)?;
+                self.suspend(v, d)?;
+            }
+            Expr::Yield(y) => {
+                let v = self.temp()?;
+                match &y.arg {
+                    Some(e) => self.expr(e, v)?,
+                    None => {
+                        self.emit(Op::Undefined { d: v });
+                    }
+                }
+                if y.delegate {
+                    self.delegate(v, d)?;
+                } else {
+                    self.suspend(v, d)?;
+                }
+            }
             other => return unsupported(&format!("expression at byte {}", other.span().lo.0)),
         }
         Ok(())
