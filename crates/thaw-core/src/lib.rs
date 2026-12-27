@@ -86,7 +86,9 @@ static TYPES: [CellType; 12] = [
 pub struct Runtime {
     pub heap: Heap,
     /// Compiled regular expressions by source and flags.
-    patterns: Map<(Vec<u16>, String), std::rc::Rc<regress::Regex>>,
+    patterns: Map<(Vec<u16>, String), std::rc::Rc<regexp::Regexp>>,
+    /// The same by the constants of a literal, which are atoms: an evaluation allocates nothing but its object.
+    pub(crate) literals: Map<(u64, u64), std::rc::Rc<regexp::Regexp>>,
     atoms: Map<Box<[u16]>, Value>,
     /// Empty shapes, by prototype word.
     roots: Map<u64, Value>,
@@ -101,6 +103,7 @@ impl Runtime {
             heap: Heap::new(&TYPES),
             atoms: Map::default(),
             patterns: Default::default(),
+            literals: Map::default(),
             roots: Map::default(),
             epoch: 0,
         }
@@ -114,6 +117,7 @@ impl Runtime {
             heap,
             atoms: Map::default(),
             patterns: Default::default(),
+            literals: Map::default(),
             roots: Map::default(),
             epoch: 0,
         };

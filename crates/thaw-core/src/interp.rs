@@ -211,6 +211,15 @@ pub(crate) mod helpers {
     pub(crate) extern "sysv64" fn truthy_bits(v: Value) -> u32 {
         u32::from(truthy(v))
     }
+
+    pub(crate) extern "sysv64" fn equals_bits(a: Value, b: Value) -> u32 {
+        u32::from(crate::ops::strict_equals(a, b))
+    }
+
+    pub(crate) unsafe extern "sysv64" fn type_of_bits(vm: *mut Vm, v: Value) -> Value {
+        let vm = &*vm;
+        vm.names.types[vm.type_index(v)]
+    }
 }
 
 /// What native code reads of a function to call it and to return into it.
@@ -385,9 +394,22 @@ pub(crate) struct Vm {
     returned: Option<Value>,
 }
 
+const TYPES: [&str; 7] = [
+    "number",
+    "string",
+    "boolean",
+    "symbol",
+    "undefined",
+    "function",
+    "object",
+];
+
 /// Atoms the VM looks up itself.
 #[derive(Clone, Copy)]
 pub(crate) struct Names {
+    pub last_index: Value,
+    /// The atoms `typeof` gives, as in [`TYPES`].
+    pub types: [Value; 7],
     pub prototype: Value,
     pub constructor: Value,
     pub message: Value,
@@ -454,6 +476,8 @@ impl Vm {
     fn new(mut rt: Runtime, jit: Option<u32>) -> Vm {
         let object_proto = pin(rt.object(Value::NULL, 8));
         let names = Names {
+            last_index: rt.atom("lastIndex"),
+            types: TYPES.map(|name| rt.atom(name)),
             prototype: rt.atom("prototype"),
             constructor: rt.atom("constructor"),
             message: rt.atom("message"),
@@ -725,20 +749,25 @@ impl Vm {
     // ---- conversions
 
     pub fn type_of(&self, v: Value) -> &'static str {
+        TYPES[self.type_index(v)]
+    }
+
+    /// Where `typeof v` is in [`TYPES`].
+    fn type_index(&self, v: Value) -> usize {
         if v.as_number().is_some() {
-            "number"
+            0
         } else if is_string(v) {
-            "string"
+            1
         } else if v.as_bool().is_some() {
-            "boolean"
+            2
         } else if is_symbol(v) {
-            "symbol"
+            3
         } else if v == Value::UNDEFINED {
-            "undefined"
+            4
         } else if self.callable(v) {
-            "function"
+            5
         } else {
-            "object"
+            6
         }
     }
 
@@ -899,6 +928,10 @@ impl Vm {
         let value = self.get(o, key)?;
         if self.rt.is_object(o) {
             if let Some(c) = self.rt.load_cache(o, key) {
+                c.install(site);
+            }
+        } else if is_string(o) {
+            if let Some(c) = self.rt.string_cache(self.string_proto, key) {
                 c.install(site);
             }
         }
@@ -1966,10 +1999,7 @@ impl Vm {
                     U::Plus | U::Number => Value::number(self.to_number(v)?),
                     U::Not => Value::bool(!truthy(v)),
                     U::BitNot => Value::int(!ops::to_int32(self.to_number(v)?)),
-                    U::TypeOf => {
-                        let name = self.type_of(v);
-                        self.rt.atom(name)
-                    }
+                    U::TypeOf => self.names.types[self.type_index(v)],
                     U::String => self.to_string(v)?,
                 };
             }
@@ -2135,9 +2165,21 @@ impl Vm {
                 let o = self.rt.object(self.intrinsics[0], 4);
                 let source = code.constants[source as usize];
                 let flags = code.constants[flags as usize];
-                crate::builtins::compile_into(self, o, source, flags)?;
-                let last_index = self.rt.atom("lastIndex");
-                self.rt.define(o, last_index, Value::int(0), HIDDEN | FIXED);
+                let key = (source.bits(), flags.bits());
+                match self.rt.literals.get(&key) {
+                    Some(data) => {
+                        let data = data.clone();
+                        object(o).internal = self.rt.regexp_cell(data);
+                    }
+                    None => {
+                        crate::builtins::compile_into(self, o, source, flags)?;
+                        if let Some(data) = crate::regexp::data(object(o).internal) {
+                            self.rt.literals.insert(key, data);
+                        }
+                    }
+                }
+                self.rt
+                    .define(o, self.names.last_index, Value::int(0), HIDDEN | FIXED);
                 reg!(d) = o;
             }
             Op::Iterator { d, s } => {

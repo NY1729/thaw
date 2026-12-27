@@ -12,10 +12,13 @@ use std::cell::Cell;
 
 use crate::cache::Cache;
 use crate::compile::{Binary, Op, Unary};
-use crate::interp::helpers::{call_helper, helper, return_helper, truthy_bits};
+use crate::interp::helpers::{
+    call_helper, equals_bits, helper, return_helper, truthy_bits, type_of_bits,
+};
 use crate::interp::{layout, Vm};
 use crate::object::{
     Class, CAPACITY_OFFSET, CLASS_OFFSET, INLINE_OFFSET, INTERNAL_OFFSET, LENGTH_OFFSET,
+    OVERFLOW_OFFSET,
 };
 use crate::string::key_units;
 use crate::value::{Value, DOUBLE_OFFSET, NAN_BITS, NOT_CELL};
@@ -234,8 +237,15 @@ pub(crate) fn compile(
                     ; mov edx, [rcx + Cache::SLOT]
                     ; movzx esi, WORD [rax + CAPACITY_OFFSET]
                     ; cmp edx, esi
-                    ; jae >slow
+                    ; jae >overflow
                     ; mov rax, [rax + rdx * 8 + INLINE_OFFSET]
+                    ; mov [rbx + r($d)], rax
+                    ; jmp =>next
+                    // past the inline slots: a cell of a count and the rest
+                    ; overflow:
+                    ; sub edx, esi
+                    ; mov rax, [rax + OVERFLOW_OFFSET]
+                    ; mov rax, [rax + rdx * 8 + 8]
                     ; mov [rbx + r($d)], rax
                     ; jmp =>next
                     ; slow:
@@ -318,7 +328,29 @@ pub(crate) fn compile(
                         ; shaped:
                     );
                 }
-                cached!(o);
+                // an object of the cached shape, or a string at a site that last saw one
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r(o)]
+                    ; mov rdx, QWORD NOT_CELL as i64
+                    ; test rax, rdx
+                    ; jnz >slow
+                    ; test rax, rax
+                    ; jz >slow
+                    ; mov rcx, QWORD caches[at].as_ptr() as i64
+                    ; cmp BYTE [rax - 8], OBJECT as i8
+                    ; jne >string
+                    ; mov rdx, [rcx + Cache::SHAPE]
+                    ; cmp [rax], rdx
+                    ; jne >slow
+                    ; jmp >found
+                    ; string:
+                    ; cmp BYTE [rax - 8], STRING as i8
+                    ; jne >slow
+                    ; cmp QWORD [rcx + Cache::SHAPE], Cache::STRING_RECEIVER.bits() as i32
+                    ; jne >slow
+                    ; found:
+                );
                 load!(d);
                 call!(None::<dynasmrt::DynamicLabel>);
             }
@@ -402,6 +434,52 @@ pub(crate) fn compile(
                     ; no:
                     ; mov QWORD [rbx + r(d)], differ.bits() as i32
                     ; jmp =>labels[at + 2]
+                    // strings by their text, and NaN
+                    ; slow:
+                    ; mov rdi, [rbx + r(x)]
+                    ; mov rsi, [rbx + r(y)]
+                    ; mov rax, QWORD equals_bits as *const () as i64
+                    ; call rax
+                    ; test eax, eax
+                    ; mov rax, QWORD differ.bits() as i64
+                    ; mov rdx, QWORD same.bits() as i64
+                    ; cmovnz rax, rdx
+                    ; mov [rbx + r(d)], rax
+                    ; jmp =>labels[at + 2]
+                );
+            }
+            Op::Unary {
+                op: Unary::TypeOf,
+                d,
+                a: x,
+            } => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rdi, r12
+                    ; mov rsi, [rbx + r(x)]
+                    ; mov rax, QWORD type_of_bits as *const () as i64
+                    ; call rax
+                    ; mov [rbx + r(d)], rax
+                );
+            }
+            // of a string it is the string
+            Op::Unary {
+                op: Unary::String,
+                d,
+                a: x,
+            } => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r(x)]
+                    ; mov rdx, QWORD NOT_CELL as i64
+                    ; test rax, rdx
+                    ; jnz >slow
+                    ; test rax, rax
+                    ; jz >slow
+                    ; cmp BYTE [rax - 8], STRING as i8
+                    ; jne >slow
+                    ; mov [rbx + r(d)], rax
+                    ; jmp =>next
                     ; slow:
                 );
                 call!(None::<dynasmrt::DynamicLabel>);
