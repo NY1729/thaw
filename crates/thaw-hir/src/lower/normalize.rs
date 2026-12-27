@@ -1715,34 +1715,22 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
         })
         .collect();
     let mut scripts = HashMap::new();
-    fn collect<'a>(module: &'a Module, rewired: &HashSet<String>) -> Vec<&'a FnDecl> {
-        struct Declarations<'a, 'b>(Vec<&'a FnDecl>, &'b HashSet<String>);
-        // `swc`'s `Visit` cannot keep references, so walk the two statement-list shapes by hand.
-        impl<'a> Declarations<'a, '_> {
-            fn statement(&mut self, statement: &'a Stmt) {
-                match statement {
-                    Stmt::Decl(Decl::Fn(declaration)) => {
-                        if self.1.contains(declaration.ident.sym.as_ref()) {
-                            self.0.push(declaration);
-                        }
-                        if let Some(body) = &declaration.function.body {
-                            body.stmts.iter().for_each(|statement| self.statement(statement));
-                        }
-                    }
-                    Stmt::Block(block) => block.stmts.iter().for_each(|statement| self.statement(statement)),
-                    _ => {}
-                }
-            }
-        }
-        let mut found = Declarations(Vec::new(), rewired);
-        for item in &module.body {
-            if let ModuleItem::Stmt(statement) = item {
-                found.statement(statement);
-            }
-        }
-        found.0
+    // Declarations anywhere: in a `try`, a branch, a loop or a closure as much as at the top level.
+    struct Declarations<'a> {
+        rewired: &'a HashSet<String>,
+        found: Vec<FnDecl>,
     }
-    for declaration in collect(module, &targets.rewired) {
+    impl Visit for Declarations<'_> {
+        fn visit_fn_decl(&mut self, declaration: &FnDecl) {
+            if self.rewired.contains(declaration.ident.sym.as_ref()) {
+                self.found.push(declaration.clone());
+            }
+            declaration.visit_children_with(self);
+        }
+    }
+    let mut declarations = Declarations { rewired: &targets.rewired, found: Vec::new() };
+    module.visit_with(&mut declarations);
+    for declaration in &declarations.found {
         if let Some(found) = script(declaration, &targets, &aliases) {
             scripts.insert(declaration.ident.sym.to_string(), found);
         }
