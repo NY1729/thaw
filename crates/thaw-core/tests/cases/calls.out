@@ -5,3 +5,28 @@ bottom 5
 bottom 500
 RangeError
 1225
+3
+5
+7
+3
+2
+1 a
+3.5 undefined
+undefined undefined
+undefined undefined
+undefined undefined
+two b
+3 2
+true -0 0
+false 0 -0
+false -5 5
+false 5 -5
+false -2.5 2.5
+false 2147483648 -2147483648
+false -2147483647 2147483647
+false -7 7
+false NaN NaN
+a-b.c a::b::c abc >abc ba abbc
+true false false true 2 false
+1|-2|0|0|2147483647|-2147483648|1.5|||x
+3 0 false  true /a(b)?/g g

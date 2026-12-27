@@ -481,6 +481,36 @@ unsafe fn groups(vm: &mut Vm, text: &[u16], m: &regress::Match) -> Value {
     groups
 }
 
+/// Give the object `o` the expression `/source/flags`.
+pub(crate) unsafe fn compile_into(vm: &mut Vm, o: Value, source: Value, flags: Value) -> R<()> {
+    let mut letters: Vec<char> = ops::text(flags).chars().collect();
+    let given: String = letters.iter().collect();
+    letters.sort_unstable();
+    let flags: String = letters.into_iter().collect();
+    if flags.contains('d') {
+        return Err(vm.error("Error", "unsupported: the `d` flag"));
+    }
+    let distinct = flags
+        .chars()
+        .enumerate()
+        .all(|(i, c)| "gimsuvy".contains(c) && !flags[..i].contains(c));
+    if !distinct || flags.contains('u') && flags.contains('v') {
+        let message = format!("Invalid flags supplied to RegExp constructor '{given}'");
+        return Err(vm.error("SyntaxError", &message));
+    }
+    match vm.rt.regexp(units(source).to_vec(), flags.clone()) {
+        Ok(cell) => object(o).internal = cell,
+        Err(e) => {
+            let message = format!(
+                "Invalid regular expression: /{}/{flags}: {e}",
+                ops::text(source)
+            );
+            return Err(vm.error("SyntaxError", &message));
+        }
+    }
+    Ok(())
+}
+
 /// The collection that the first argument is.
 unsafe fn table_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a mut table::Table> {
     let o = arg(args, 0);
@@ -508,7 +538,14 @@ unsafe fn join(vm: &mut Vm, this: Value, args: &[Value]) -> R<Value> {
         let Some(&v) = vm.elements(a).get(i) else {
             break;
         };
-        if !ops::nullish(v) {
+        // no heap string for an int
+        if let Some(n) = v.as_int() {
+            let mut digits = [0u8; 12];
+            let mut left = &mut digits[..];
+            std::io::Write::write_fmt(&mut left, format_args!("{n}")).expect("fits");
+            let written = 12 - left.len();
+            out.extend(digits[..written].iter().map(|&d| u16::from(d)));
+        } else if !ops::nullish(v) {
             let s = vm.to_string(v)?;
             out.extend_from_slice(units(s));
         }
@@ -868,6 +905,11 @@ natives! {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         Ok(Value::number(since.map_or(0.0, |d| d.as_millis() as f64)))
     },
+    Core "sleep" |vm, _, _, args| {
+        let ms = number(vm, args, 0)?;
+        std::thread::sleep(std::time::Duration::from_millis(ms.clamp(0.0, 2_147_483_647.0) as u64));
+        Ok(Value::UNDEFINED)
+    },
     // the minutes local time is ahead of UTC at the instant given in milliseconds
     Core "zoneOffset" |vm, _, _, args| {
         let t = number(vm, args, 0)?;
@@ -1071,25 +1113,7 @@ natives! {
         }
         let source = vm.to_string(arg(args, 1))?;
         let flags = vm.to_string(arg(args, 2))?;
-        let mut letters: Vec<char> = ops::text(flags).chars().collect();
-        let given: String = letters.iter().collect();
-        letters.sort_unstable();
-        let flags: String = letters.into_iter().collect();
-        if flags.contains('d') {
-            return Err(vm.error("Error", "unsupported: the `d` flag"));
-        }
-        let distinct = flags.chars().enumerate().all(|(i, c)| "gimsuvy".contains(c) && !flags[..i].contains(c));
-        if !distinct || flags.contains('u') && flags.contains('v') {
-            let message = format!("Invalid flags supplied to RegExp constructor '{given}'");
-            return Err(vm.error("SyntaxError", &message));
-        }
-        match vm.rt.regexp(units(source).to_vec(), flags.clone()) {
-            Ok(cell) => object(o).internal = cell,
-            Err(e) => {
-                let message = format!("Invalid regular expression: /{}/{flags}: {e}", ops::text(source));
-                return Err(vm.error("SyntaxError", &message));
-            }
-        }
+        compile_into(vm, o, source, flags)?;
         Ok(Value::UNDEFINED)
     },
     Core "regexpSource" |vm, _, _, args| {
@@ -1101,6 +1125,39 @@ natives! {
         Ok(vm.rt.atom(flags))
     },
     // the first match at or after the index (only at it when sticky): `[start, end, captures, groups]`
+    // whether an expression that keeps no `lastIndex` matches anywhere
+    Core "regexpTest" |vm, _, _, args| {
+        let re = regexp_of(vm, args)?;
+        let s = vm.to_string(arg(args, 1))?;
+        let found = find(re, units(s), 0).is_some();
+        std::hint::black_box(s);
+        Ok(Value::bool(found))
+    },
+    // a string for a string, when the replacement holds no `$` pattern; else undefined
+    Core "stringReplace" |vm, _, _, args| {
+        let (s, pattern, with) = (arg(args, 0), arg(args, 1), arg(args, 2));
+        let all = arg(args, 3) == Value::TRUE;
+        let (text, needle, with) = (units(s), units(pattern), units(with));
+        if with.contains(&u16::from(b'$')) || needle.is_empty() {
+            return Ok(Value::UNDEFINED);
+        }
+        let mut out = Vec::new();
+        let mut done = 0;
+        while let Some(at) = text[done..].windows(needle.len()).position(|w| w == needle) {
+            out.extend_from_slice(&text[done..done + at]);
+            out.extend_from_slice(with);
+            done += at + needle.len();
+            if !all {
+                break;
+            }
+        }
+        if done == 0 {
+            return Ok(s);
+        }
+        out.extend_from_slice(&text[done..]);
+        std::hint::black_box((s, pattern));
+        Ok(vm.rt.string(&out))
+    },
     Core "regexpExec" |vm, _, _, args| {
         let re = regexp_of(vm, args)?;
         let s = vm.to_string(arg(args, 1))?;

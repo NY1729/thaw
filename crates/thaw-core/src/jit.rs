@@ -14,9 +14,12 @@ use crate::cache::Cache;
 use crate::compile::{Binary, Op, Unary};
 use crate::interp::helpers::{call_helper, helper, return_helper, truthy_bits};
 use crate::interp::{layout, Vm};
-use crate::object::{Class, CAPACITY_OFFSET, CLASS_OFFSET, INLINE_OFFSET, INTERNAL_OFFSET};
+use crate::object::{
+    Class, CAPACITY_OFFSET, CLASS_OFFSET, INLINE_OFFSET, INTERNAL_OFFSET, LENGTH_OFFSET,
+};
+use crate::string::key_units;
 use crate::value::{Value, DOUBLE_OFFSET, NAN_BITS, NOT_CELL};
-use crate::OBJECT;
+use crate::{OBJECT, STRING};
 
 /// Load the number in register offset `from` into an xmm register, or go to `slow`.
 macro_rules! double {
@@ -283,7 +286,38 @@ pub(crate) fn compile(
         }
         match op {
             // own and prototype properties in an inline slot; the rest is the helper's
-            Op::GetProp { d, o, .. } => {
+            Op::GetProp { d, o, k } => {
+                // no shape holds the length of an array or a string
+                // SAFETY: a property name constant is a live atom
+                let name = unsafe { key_units(constants[k as usize]) };
+                if name.iter().copied().eq("length".encode_utf16()) {
+                    dynasm!(a
+                        ; .arch x64
+                        ; mov rax, [rbx + r(o)]
+                        ; mov rdx, QWORD NOT_CELL as i64
+                        ; test rax, rdx
+                        ; jnz >shaped
+                        ; test rax, rax
+                        ; jz >shaped
+                        ; cmp BYTE [rax - 8], STRING as i8
+                        ; jne >object
+                        // the count of its units, far below 2^31
+                        ; mov eax, [rax]
+                        ; jmp >length
+                        ; object:
+                        ; cmp BYTE [rax - 8], OBJECT as i8
+                        ; jne >shaped
+                        ; cmp BYTE [rax + CLASS_OFFSET], Class::Array as i8
+                        ; jne >shaped
+                        ; mov eax, [rax + LENGTH_OFFSET]
+                        ; length:
+                        ; mov rdx, QWORD int_tag
+                        ; or rax, rdx
+                        ; mov [rbx + r(d)], rax
+                        ; jmp =>next
+                        ; shaped:
+                    );
+                }
                 cached!(o);
                 load!(d);
                 call!(None::<dynasmrt::DynamicLabel>);
@@ -394,6 +428,37 @@ pub(crate) fn compile(
                     ; or rax, rdx
                     ; mov [rbx + r(d)], rax
                     ; jmp =>labels[at + 2]
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            // an element an array has
+            Op::GetElem { d, o, i } => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r(o)]
+                    ; mov rdx, QWORD NOT_CELL as i64
+                    ; test rax, rdx
+                    ; jnz >slow
+                    ; test rax, rax
+                    ; jz >slow
+                    ; cmp BYTE [rax - 8], OBJECT as i8
+                    ; jne >slow
+                    ; cmp BYTE [rax + CLASS_OFFSET], Class::Array as i8
+                    ; jne >slow
+                    ; mov rcx, [rbx + r(i)]
+                    ; mov rdx, rcx
+                    ; shr rdx, 48
+                    ; cmp edx, tag
+                    ; jne >slow
+                    // unsigned, so a negative index is past the end
+                    ; cmp ecx, [rax + LENGTH_OFFSET]
+                    ; jae >slow
+                    ; mov rax, [rax + INTERNAL_OFFSET]
+                    ; mov ecx, ecx
+                    ; mov rax, [rax + rcx * 8 + 8]
+                    ; mov [rbx + r(d)], rax
+                    ; jmp =>next
                     ; slow:
                 );
                 call!(None::<dynasmrt::DynamicLabel>);
@@ -553,7 +618,26 @@ pub(crate) fn compile(
                 call!(None::<dynasmrt::DynamicLabel>);
             }
             Op::Unary {
-                op: Unary::Number,
+                op: Unary::Number | Unary::Plus,
+                d,
+                a: x,
+            } => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r(x)]
+                    ; mov rdx, rax
+                    ; shr rdx, 48
+                    // the top bits of a number are 2 and up, of an int all but the last
+                    ; cmp edx, 2
+                    ; jb >slow
+                    ; mov [rbx + r(d)], rax
+                    ; jmp =>next
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::Unary {
+                op: Unary::Neg,
                 d,
                 a: x,
             } => {
@@ -564,6 +648,12 @@ pub(crate) fn compile(
                     ; shr rdx, 48
                     ; cmp edx, tag
                     ; jne >slow
+                    // 0 negates to -0, and the least int has no opposite
+                    ; test eax, 0x7fffffff
+                    ; jz >slow
+                    ; neg eax
+                    ; mov rdx, QWORD int_tag
+                    ; or rax, rdx
                     ; mov [rbx + r(d)], rax
                     ; jmp =>next
                     ; slow:
