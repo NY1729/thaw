@@ -1307,7 +1307,7 @@
   const enqueue = (job) => {
     jobs.push(job);
   };
-  core.intrinsic(3, () => {
+  const runJobs = () => {
     while (head < jobs.length) {
       const job = jobs[head];
       jobs[head++] = undefined;
@@ -1318,6 +1318,103 @@
       }
     }
     for (const record of rejected) if (!record.handled) throw record.value;
+  };
+
+  // timers: after the jobs, what is due runs, then the immediates, then there is a wait for the next
+  // ponytail: a scan of every timer per turn; a heap when a program holds thousands
+  const timers = new Map();
+  let immediates = [];
+  let lastTimer = 0;
+  class Timeout {
+    #id;
+    constructor(id) {
+      this.#id = id;
+    }
+    static idOf(handle) {
+      return typeof handle === 'object' && handle !== null && #id in handle ? handle.#id : +handle;
+    }
+    ref() {
+      const t = timers.get(this.#id);
+      if (t !== undefined) t.ref = true;
+      return this;
+    }
+    unref() {
+      const t = timers.get(this.#id);
+      if (t !== undefined) t.ref = false;
+      return this;
+    }
+    hasRef() {
+      const t = timers.get(this.#id);
+      return t === undefined || t.ref;
+    }
+    refresh() {
+      const t = timers.get(this.#id);
+      if (t !== undefined) t.due = core.now() + t.delay;
+      return this;
+    }
+    [core.toPrimitive]() {
+      return this.#id;
+    }
+  }
+  const schedule = (callback, delay, args, repeat) => {
+    callable(callback);
+    let ms = Math.trunc(+delay);
+    if (!(ms >= 1 && ms <= 2147483647)) ms = 1;
+    const id = ++lastTimer;
+    const handle = new Timeout(id);
+    timers.set(id, { callback, args, handle, delay: ms, due: core.now() + ms, repeat, ref: true });
+    return handle;
+  };
+  const clear = (handle) => {
+    timers.delete(Timeout.idOf(handle));
+  };
+  core.global('setTimeout', (callback, delay, ...args) => schedule(callback, delay, args, false));
+  core.global('setInterval', (callback, delay, ...args) => schedule(callback, delay, args, true));
+  core.global('clearTimeout', clear);
+  core.global('clearInterval', clear);
+  core.global('setImmediate', (callback, ...args) => {
+    callable(callback);
+    const immediate = { callback, args };
+    immediates.push(immediate);
+    return immediate;
+  });
+  core.global('clearImmediate', (immediate) => {
+    if (typeof immediate === 'object' && immediate !== null) immediate.callback = undefined;
+  });
+  const fire = (t) => {
+    t.callback.apply(t.handle, t.args);
+    runJobs();
+  };
+  core.intrinsic(3, () => {
+    runJobs();
+    for (;;) {
+      const now = core.now();
+      const due = [];
+      let first = Infinity;
+      let alive = immediates.length > 0;
+      for (const [id, t] of timers) {
+        if (t.ref) alive = true;
+        if (t.due <= now) due.push([t.due, id]);
+        if (t.due < first) first = t.due;
+      }
+      if (!alive) return;
+      due.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      for (const [, id] of due) {
+        const t = timers.get(id);
+        if (t === undefined) continue;
+        if (t.repeat) t.due = core.now() + t.delay;
+        else timers.delete(id);
+        fire(t);
+      }
+      const batch = immediates;
+      immediates = [];
+      for (const immediate of batch) {
+        if (immediate.callback === undefined) continue;
+        immediate.callback(...immediate.args);
+        runJobs();
+      }
+      if (due.length === 0 && batch.length === 0) core.sleep(first - now);
+    }
   });
   const slot = core.symbol('promise');
   const record = (p) => {

@@ -905,6 +905,11 @@ natives! {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         Ok(Value::number(since.map_or(0.0, |d| d.as_millis() as f64)))
     },
+    Core "sleep" |vm, _, _, args| {
+        let ms = number(vm, args, 0)?;
+        std::thread::sleep(std::time::Duration::from_millis(ms.clamp(0.0, 2_147_483_647.0) as u64));
+        Ok(Value::UNDEFINED)
+    },
     // the minutes local time is ahead of UTC at the instant given in milliseconds
     Core "zoneOffset" |vm, _, _, args| {
         let t = number(vm, args, 0)?;
