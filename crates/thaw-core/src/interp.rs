@@ -855,10 +855,11 @@ impl Vm {
         if is_symbol(v) {
             return Ok(v);
         }
+        if let Some(n) = v.as_int().filter(|n| *n >= 0) {
+            return Ok(self.rt.index_atom(n as u32));
+        }
         let s = self.to_string(v)?;
-        let key = self.rt.atom_units(units(s));
-        std::hint::black_box(s);
-        Ok(key)
+        Ok(self.rt.atom_of(s))
     }
 
     // ---- properties

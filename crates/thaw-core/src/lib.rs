@@ -32,8 +32,18 @@ impl Hasher for Fx {
     fn finish(&self) -> u64 {
         self.0
     }
+    // a word at a time: the text of every computed property key passes here
     fn write(&mut self, bytes: &[u8]) {
-        bytes.iter().for_each(|&b| self.write_u64(b as u64));
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.write_u64(u64::from_ne_bytes(w.try_into().expect("eight bytes")));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_ne_bytes(last));
+        }
     }
     fn write_u64(&mut self, n: u64) {
         self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
@@ -90,6 +100,8 @@ pub struct Runtime {
     /// The same by the constants of a literal, which are atoms: an evaluation allocates nothing but its object.
     pub(crate) literals: Map<(u64, u64), std::rc::Rc<regexp::Regexp>>,
     atoms: Map<Box<[u16]>, Value>,
+    /// The atoms of small integers, or empty.
+    indices: Vec<Value>,
     /// Empty shapes, by prototype word.
     roots: Map<u64, Value>,
     /// Counts the changes that can bring a setter to a prototype chain.
@@ -102,6 +114,7 @@ impl Runtime {
         Runtime {
             heap: Heap::new(&TYPES),
             atoms: Map::default(),
+            indices: Vec::new(),
             patterns: Default::default(),
             literals: Map::default(),
             roots: Map::default(),
@@ -116,6 +129,7 @@ impl Runtime {
         let mut rt = Runtime {
             heap,
             atoms: Map::default(),
+            indices: Vec::new(),
             patterns: Default::default(),
             literals: Map::default(),
             roots: Map::default(),

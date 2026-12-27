@@ -66,9 +66,44 @@ impl Runtime {
         }
         let atom = self.string(units);
         // SAFETY: a cell just allocated; the atom table is not scanned, so the table holds a handle.
-        unsafe { crate::heap::Heap::retain(atom.as_cell().expect("a string is a cell")) };
+        unsafe {
+            let p = atom.as_cell().expect("a string is a cell");
+            crate::heap::Heap::retain(p);
+            crate::heap::Heap::set_flag(p);
+        }
         self.atoms.insert(units.into(), atom);
         atom
+    }
+}
+
+impl Runtime {
+    /// The atom of a string's text.
+    ///
+    /// # Safety
+    /// `s` is a live string of this runtime.
+    pub(crate) unsafe fn atom_of(&mut self, s: Value) -> Value {
+        if crate::heap::Heap::flag(s.as_cell().expect("a string is a cell")) {
+            return s;
+        }
+        let atom = self.atom_units(units(s));
+        std::hint::black_box(s);
+        atom
+    }
+
+    /// The atom of a non-negative integer, as a property key.
+    pub(crate) fn index_atom(&mut self, n: u32) -> Value {
+        match self.indices.get(n as usize) {
+            Some(&atom) if atom != Value::EMPTY => atom,
+            _ => {
+                let atom = self.atom(&n.to_string());
+                if n < 1024 {
+                    let len = self.indices.len().max(n as usize + 1);
+                    self.indices.resize(len, Value::EMPTY);
+                    self.indices[n as usize] = atom;
+                }
+                atom
+            }
+        }
     }
 }
 
