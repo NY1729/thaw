@@ -1,0 +1,5 @@
+{"message":"hello v8","total":6}
+9
+[2,4]
+"undefined,object"
+TypeError: boom

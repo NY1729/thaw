@@ -681,6 +681,15 @@ fn build_with_thaw_js_routing(
     )
 }
 
+/// `--engine=v8` / `THAW_ENGINE=v8` (experimental): link `thaw-v8` instead of thaw-js.
+fn v8_engine() -> Result<bool, String> {
+    match std::env::var("THAW_ENGINE").as_deref() {
+        Ok("v8") => Ok(true),
+        Ok("thaw-js" | "") | Err(_) => Ok(false),
+        Ok(other) => Err(format!("--engine={other}: unknown engine (thaw-js or v8)")),
+    }
+}
+
 /// Marker error: a program that lowered timers to the native queue also needs a JS engine (or another
 /// event-loop owner), so it is rebuilt with timers served by the build's engine (thaw-js or thaw-js).
 const NATIVE_TIMERS_NEED_ENGINE: &str = "native timers need engine-served timers";
@@ -775,6 +784,9 @@ fn build_with_thaw_js_routing_shared(
             Err(error) => {
                 #[cfg(test)]
                 NATIVE_TIMER_RETRIES.with(|retries| retries.borrow_mut().push(error.clone()));
+                if error.starts_with("--engine=") {
+                    return Err(error);
+                }
                 if error != NATIVE_TIMERS_NEED_ENGINE {
                     // In error mode the attempt's error carries the routed "unsupported on thaw-js" wrapper;
                     // this is a timer rebuild note, not a refusal, so drop that prefix.
@@ -824,7 +836,7 @@ fn build_with_thaw_js_routing_inner(
     crate::native_workers::reset();
     match result {
         // A refusal or routed failure is a build error: thaw-js is the only engine, there is no retry.
-        Err(error) if routed_failure_falls_back(&error) => {
+        Err(error) if routed_failure_falls_back(&error) && !error.starts_with("--engine=") => {
             let refused = thaw_js_recorded_refusals_text();
             let sep = if refused.is_empty() { "" } else { "; " };
             Err(format!("unsupported on thaw-js: {error}{sep}{refused}"))
@@ -1406,6 +1418,27 @@ fn build_with_native_mode_routed(
             manifest["shared_rt_variant"] = serde_json::json!("intl");
         }
     }
+    let v8 = v8_engine()?;
+    if v8 {
+        let js = compiler.uses_thaw_js();
+        let unsupported = if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some("targets other than Linux x86-64".to_string())
+        } else if lib_mode.is_some() {
+            Some("`thaw lib`".to_string())
+        } else if uses_napi {
+            Some("native addons".to_string())
+        } else if js && shared_rt {
+            Some("--shared-rt".to_string())
+        } else if js && !runtime_features.is_empty() {
+            Some(format!("the runtime features {runtime_features:?}"))
+        } else {
+            None
+        };
+        if let Some(what) = unsupported {
+            return Err(format!("--engine=v8 does not support {what} yet"));
+        }
+        manifest["engine"] = serde_json::json!("v8");
+    }
     if let Some(lib) = lib_mode {
         let library_features = runtime_features.iter().any(|f| *f != "intl") || (needs_intl && lib.variant != RtVariant::Intl);
         if uses_napi || compiler.uses_thaw_js() || library_features {
@@ -1480,7 +1513,9 @@ fn build_with_native_mode_routed(
     thaw_js_features.extend(gates);
     let thaw_js_lib = (compiler.uses_thaw_js() && !shared_rt_js)
         .then(|| {
-            if default_build {
+            if v8 {
+                build_staticlib("thaw-v8")
+            } else if default_build {
                 build_staticlib("thaw-js")
             } else {
                 // without default features: the gated groups are exactly the ones in the list

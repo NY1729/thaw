@@ -20,7 +20,7 @@ include!("node_compat.rs");
 include!("completeness.rs");
 include!("js_infer_report.rs");
 
-const USAGE: &str = "usage: thaw <script.ts> [arguments...]\n       thaw prepare\n       thaw install [directory]\n       thaw add <package>... [--prefix <directory>]\n       thaw run <file.ts> [arguments...]\n       thaw run <package-script> [--prefix <directory>]\n       thaw x <package>[@<version>] [--] [arguments...]\n       thaw dev <input.ts|project> [build options]\n       thaw build <input.ts|project> [-o <output>] [--static] [--external-native] [--no-install] [--icu4c] [--fast-compile] [-q|--quiet] [--assets <directory> | --vite <directory>] [--link <path>]... [--bridge <path.d.ts>]... [--ffi-metadata <path.json>]... [--registry <dir>] [--use <package>]...\n       thaw inspect <executable>\n       thaw install-rt <abi-hash>\n       thaw napi-lib\n       thaw rt list|prune --keep <abi-hash>...\n       thaw compat [manifest.json]\n       thaw node-compat [manifest.json|directory]\n       thaw completeness [--json] [--with-node]\n       thaw registry add <package>[@<version>] [--registry <dir>] [--from-node-modules <dir>]\n       thaw --help\n       thaw --version";
+const USAGE: &str = "usage: thaw <script.ts> [arguments...]\n       thaw prepare\n       thaw install [directory]\n       thaw add <package>... [--prefix <directory>]\n       thaw run <file.ts> [arguments...]\n       thaw run <package-script> [--prefix <directory>]\n       thaw x <package>[@<version>] [--] [arguments...]\n       thaw dev <input.ts|project> [build options]\n       thaw build <input.ts|project> [-o <output>] [--static] [--external-native] [--no-install] [--icu4c] [--fast-compile] [--engine=thaw-js|v8] [-q|--quiet] [--assets <directory> | --vite <directory>] [--link <path>]... [--bridge <path.d.ts>]... [--ffi-metadata <path.json>]... [--registry <dir>] [--use <package>]...\n       thaw inspect <executable>\n       thaw install-rt <abi-hash>\n       thaw napi-lib\n       thaw rt list|prune --keep <abi-hash>...\n       thaw compat [manifest.json]\n       thaw node-compat [manifest.json|directory]\n       thaw completeness [--json] [--with-node]\n       thaw registry add <package>[@<version>] [--registry <dir>] [--from-node-modules <dir>]\n       thaw --help\n       thaw --version";
 
 fn main() {
     // The compiler recurses deeply on large sources; the 8 MB main-thread stack overflows, so run
@@ -986,6 +986,9 @@ fn build_to_output(args: &[String]) -> Result<PathBuf, String> {
             // Backend without instruction-selection optimisation: faster to compile, slower code.
             "--fast-compile" => fast_compile = true,
             "--shared-rt" => shared_rt = true,
+            // Experimental: the JavaScript engine that `loadScript`/`callDynamic` programs link.
+            "--engine=v8" => std::env::set_var("THAW_ENGINE", "v8"),
+            "--engine=thaw-js" => std::env::set_var("THAW_ENGINE", "thaw-js"),
             // Windows: also copy the shared runtime DLL next to the output (a self-contained program).
             "--bundle" => std::env::set_var("THAW_BUNDLE_RT", "1"),
             // Declare npm bundles instead of loading them at startup; thaw-js loads one on first use.
