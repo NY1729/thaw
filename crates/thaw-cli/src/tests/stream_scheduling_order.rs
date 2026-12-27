@@ -156,8 +156,8 @@ setImmediate(() => console.log(log.join(' ')));
 // whole tick queue before any promise job: stream internals scheduled as promise jobs would pile up (with everything
 // they capture) for the length of the chain. They are tick-queue work in Node, so here too.
 fn assert_rss_is_flat(body: &str, imports: &str) {
-    let (_, small_rss) = stream_cycle_run(2000, body, imports);
-    let (_, large_rss) = stream_cycle_run(8000, body, imports);
+    let (_, small_rss) = stream_cycle_run(2000, body, imports, "");
+    let (_, large_rss) = stream_cycle_run(8000, body, imports, "");
     assert!(
         large_rss <= small_rss + 40 * 1024,
         "RSS grows with the cycle count: {small_rss} KB at 2000 cycles, {large_rss} KB at 8000"
