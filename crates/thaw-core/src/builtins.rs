@@ -4,14 +4,17 @@
 
 use crate::interp::{Vm, R};
 use crate::object::{object, Class, ACCESSOR, HIDDEN};
-use crate::ops::{self, truthy};
+use crate::ops;
 use crate::string::{is_string, units};
+
+const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 use crate::value::Value;
 
 pub(crate) type Native = unsafe fn(&mut Vm, Value, Value, &[Value]) -> R<Value>;
 
 #[derive(Clone, Copy)]
 enum On {
+    Core,
     Console,
     Global,
     Math,
@@ -57,6 +60,95 @@ unsafe fn extreme(vm: &mut Vm, args: &[Value], start: f64, max: bool) -> R<Value
     Ok(Value::number(best))
 }
 
+unsafe fn case(vm: &mut Vm, this: Value, upper: bool) -> R<Value> {
+    if ops::nullish(this) {
+        return Err(vm.error(
+            "TypeError",
+            "String.prototype method called on null or undefined",
+        ));
+    }
+    let s = vm.to_string(this)?;
+    // unpaired surrogates stay as they are
+    let mut out = Vec::new();
+    let mut buffer = [0; 2];
+    for c in char::decode_utf16(units(s).iter().copied()) {
+        match c {
+            Ok('\u{3a3}') if !upper => {
+                return Err(vm.error("Error", "unsupported: toLowerCase of a sigma"));
+            }
+            Ok(c) if upper => c
+                .to_uppercase()
+                .for_each(|c| out.extend_from_slice(c.encode_utf16(&mut buffer))),
+            Ok(c) => c
+                .to_lowercase()
+                .for_each(|c| out.extend_from_slice(c.encode_utf16(&mut buffer))),
+            Err(e) => out.push(e.unpaired_surrogate()),
+        }
+    }
+    Ok(vm.rt.string(&out))
+}
+
+unsafe fn this_number(vm: &mut Vm, this: Value) -> R<f64> {
+    match this.as_number().or_else(|| this.as_int().map(f64::from)) {
+        Some(n) => Ok(n),
+        None => Err(vm.error(
+            "TypeError",
+            "Number.prototype method called on a non-number",
+        )),
+    }
+}
+
+fn js_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
+
+fn parse_int(s: &str, radix: i32) -> f64 {
+    let s = s.trim_start_matches(js_space);
+    let (sign, mut s) = match s.strip_prefix('-') {
+        Some(rest) => (-1.0, rest),
+        None => (1.0, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let mut radix = radix;
+    if radix == 0 || radix == 16 {
+        if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            s = rest;
+            radix = 16;
+        }
+    }
+    if radix == 0 {
+        radix = 10;
+    }
+    if !(2..=36).contains(&radix) {
+        return f64::NAN;
+    }
+    let mut digits = s.chars().map_while(|c| c.to_digit(radix as u32)).peekable();
+    if digits.peek().is_none() {
+        return f64::NAN;
+    }
+    // ponytail: past 2^53 the last digit may round differently
+    sign * digits.fold(0.0, |n, d| n * f64::from(radix) + f64::from(d))
+}
+
+fn parse_float(s: &str) -> f64 {
+    let s = s.trim_start_matches(js_space);
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if unsigned.starts_with("Infinity") {
+        return if s.starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    // the longest prefix that is a decimal literal
+    let end = s
+        .find(|c: char| !(c.is_ascii_digit() || "+-.eE".contains(c)))
+        .unwrap_or(s.len());
+    (1..=end)
+        .rev()
+        .find_map(|n| s[..n].parse::<f64>().ok())
+        .unwrap_or(f64::NAN)
+}
+
 unsafe fn array_this(vm: &mut Vm, this: Value) -> R<Value> {
     if vm.class(this) != Some(Class::Array) {
         return Err(vm.error(
@@ -65,40 +157,6 @@ unsafe fn array_this(vm: &mut Vm, this: Value) -> R<Value> {
         ));
     }
     Ok(this)
-}
-
-#[derive(Clone, Copy)]
-#[allow(clippy::enum_variant_names)]
-enum Each {
-    Map,
-    Filter,
-    ForEach,
-}
-
-unsafe fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> R<Value> {
-    let a = array_this(vm, this)?;
-    let f = arg(args, 0);
-    if !vm.callable(f) {
-        return Err(vm.error("TypeError", "value is not a function"));
-    }
-    let n = vm.elements(a).len();
-    let out = vm.array(if matches!(kind, Each::Map) { n } else { 0 });
-    for i in 0..n {
-        let Some(&v) = vm.elements(a).get(i) else {
-            break;
-        };
-        let r = vm.call(f, arg(args, 1), &[v, Value::number(i as f64), a])?;
-        match kind {
-            Each::Map => vm.push(out, r)?,
-            Each::Filter if truthy(r) => vm.push(out, v)?,
-            _ => {}
-        }
-    }
-    Ok(if matches!(kind, Each::ForEach) {
-        Value::UNDEFINED
-    } else {
-        out
-    })
 }
 
 /// `start`/`end` arguments of `slice`, resolved against a length.
@@ -288,7 +346,143 @@ unsafe fn class_prefix(vm: &mut Vm, v: Value) -> R<String> {
     ))
 }
 
+/// `call` and `apply` rearrange the registers of the call: [`Vm`] does that itself.
+pub(crate) const CALL: u32 = 0;
+pub(crate) const APPLY: u32 = 1;
+
 natives! {
+    Core "call" |_, _, _, _| unreachable!("handled by the call"),
+    Core "apply" |_, _, _, _| unreachable!("handled by the call"),
+    Core "install" |vm, _, _, args| {
+        let (target, members) = (arg(args, 0), arg(args, 1));
+        for key in vm.own_keys(members) {
+            let value = vm.get(members, key)?;
+            vm.rt.define(target, key, value, HIDDEN);
+        }
+        Ok(Value::UNDEFINED)
+    },
+    Core "global" |vm, _, _, args| {
+        let key = vm.to_string(arg(args, 0))?;
+        let key = vm.rt.atom_units(units(key));
+        vm.rt.define(vm.global, key, arg(args, 1), HIDDEN);
+        Ok(Value::UNDEFINED)
+    },
+    Core "hasOwn" |vm, _, this, args| {
+        if ops::nullish(this) {
+            return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
+        }
+        let key = vm.to_string(arg(args, 0))?;
+        let key = vm.rt.atom_units(units(key));
+        let found = match vm.class(this) {
+            Some(Class::Array) | None if units(key) == LENGTH => vm.class(this).is_some() || is_string(this),
+            _ => vm.own_keys(this).contains(&key) || (vm.class(this).is_some() && vm.rt.own(this, key).is_some()),
+        };
+        Ok(Value::bool(found))
+    },
+    Core "getPrototypeOf" |vm, _, _, args| {
+        let v = arg(args, 0);
+        Ok(match vm.class(v) {
+            Some(_) => vm.rt.proto(v),
+            None if is_string(v) => vm.string_proto,
+            None if v.is_number() => vm.number_proto,
+            None if ops::nullish(v) => {
+                return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
+            }
+            None => vm.object_proto,
+        })
+    },
+    Core "setPrototypeOf" |vm, _, _, args| {
+        let (o, proto) = (arg(args, 0), arg(args, 1));
+        if ops::nullish(o) {
+            return Err(vm.error("TypeError", "Object.setPrototypeOf called on null or undefined"));
+        }
+        if proto != Value::NULL && vm.class(proto).is_none() {
+            return Err(vm.error("TypeError", "Object prototype may only be an Object or null"));
+        }
+        if vm.class(o).is_some() {
+            let mut at = proto;
+            while at != Value::NULL {
+                if at == o {
+                    return Err(vm.error("TypeError", "Cyclic __proto__ value"));
+                }
+                at = vm.rt.proto(at);
+            }
+            vm.rt.set_proto(o, proto);
+        }
+        Ok(o)
+    },
+    Core "fromCharCode" |vm, _, _, args| {
+        let mut out = Vec::with_capacity(args.len());
+        for i in 0..args.len() {
+            out.push(ops::to_int32(number(vm, args, i)?) as u16);
+        }
+        Ok(vm.rt.string(&out))
+    },
+    Core "toUpperCase" |vm, _, this, _| case(vm, this, true),
+    Core "toLowerCase" |vm, _, this, _| case(vm, this, false),
+    Core "parseInt" |vm, _, _, args| {
+        let s = vm.to_string(arg(args, 0))?;
+        let radix = ops::to_int32(number(vm, args, 1).unwrap_or(0.0));
+        Ok(Value::number(parse_int(&ops::text(s), radix)))
+    },
+    Core "parseFloat" |vm, _, _, args| {
+        let s = vm.to_string(arg(args, 0))?;
+        Ok(Value::number(parse_float(&ops::text(s))))
+    },
+    Core "numberToString" |vm, _, this, args| {
+        let n = this_number(vm, this)?;
+        let radix = match arg(args, 0) {
+            Value::UNDEFINED => 10.0,
+            r => vm.to_number(r)?.trunc(),
+        };
+        if !(2.0..=36.0).contains(&radix) {
+            return Err(vm.error("RangeError", "toString() radix must be between 2 and 36"));
+        }
+        if radix == 10.0 {
+            return vm.to_string(Value::number(n));
+        }
+        if n.fract() != 0.0 || n.abs() > 9007199254740991.0 {
+            return Err(vm.error("Error", "unsupported: a fraction in another radix"));
+        }
+        let (mut left, mut digits) = (n.abs() as u64, Vec::new());
+        loop {
+            digits.push(char::from_digit((left % radix as u64) as u32, radix as u32).expect("a digit"));
+            left /= radix as u64;
+            if left == 0 {
+                break;
+            }
+        }
+        if n < 0.0 {
+            digits.push('-');
+        }
+        Ok(vm.string(&digits.into_iter().rev().collect::<String>()))
+    },
+    Core "toFixed" |vm, _, this, args| {
+        let n = this_number(vm, this)?;
+        let digits = number(vm, args, 0)?;
+        let digits = if digits.is_nan() { 0.0 } else { digits.trunc() };
+        if !(0.0..=100.0).contains(&digits) {
+            return Err(vm.error("RangeError", "toFixed() digits argument must be between 0 and 100"));
+        }
+        if !n.is_finite() || n.abs() >= 1e21 {
+            return vm.to_string(Value::number(n));
+        }
+        // Rust rounds the exact value to even on a tie; the specification rounds a tie up
+        let scale = 10f64.powi(digits as i32);
+        let scaled = n.abs() * scale;
+        if scaled - scaled.floor() == 0.5 && scaled / scale == n.abs() {
+            return Err(vm.error("Error", "unsupported: toFixed of a tie"));
+        }
+        let text = format!("{:.*}", digits as usize, n.abs());
+        Ok(vm.string(&if n < 0.0 { format!("-{text}") } else { text }))
+    },
+    Core "numberValue" |vm, _, this, _| Ok(Value::number(this_number(vm, this)?)),
+    Core "floor" |vm, _, _, args| math(vm, args, f64::floor),
+    Core "log" |vm, _, _, args| math(vm, args, f64::ln),
+    Core "log2" |vm, _, _, args| math(vm, args, f64::log2),
+    Core "log10" |vm, _, _, args| math(vm, args, f64::log10),
+    Core "exp" |vm, _, _, args| math(vm, args, f64::exp),
+    Core "random" |vm, _, _, _| Ok(Value::number(vm.random())),
     Console "log" |vm, _, _, args| {
         for (i, &v) in args.iter().enumerate() {
             let text = inspect(vm, v, 0)?;
@@ -372,27 +566,6 @@ natives! {
         Ok(last)
     },
     ArrayProto "join" |vm, _, this, args| join(vm, this, args),
-    ArrayProto "indexOf" |vm, _, this, args| {
-        let a = array_this(vm, this)?;
-        if args.len() > 1 {
-            return Err(vm.error("Error", "unsupported: indexOf from an index"));
-        }
-        let at = vm.elements(a).iter().position(|&v| ops::strict_equals(v, arg(args, 0)));
-        Ok(Value::number(at.map_or(-1.0, |i| i as f64)))
-    },
-    ArrayProto "slice" |vm, _, this, args| {
-        let a = array_this(vm, this)?;
-        let (start, end) = range(vm, args, vm.elements(a).len())?;
-        let out = vm.array(end - start);
-        for i in start..end {
-            let v = vm.elements(a).get(i).copied().unwrap_or(Value::UNDEFINED);
-            vm.push(out, v)?;
-        }
-        Ok(out)
-    },
-    ArrayProto "map" |vm, _, this, args| each(vm, this, args, Each::Map),
-    ArrayProto "filter" |vm, _, this, args| each(vm, this, args, Each::Filter),
-    ArrayProto "forEach" |vm, _, this, args| each(vm, this, args, Each::ForEach),
     StringProto "charCodeAt" |vm, _, this, args| {
         let s = vm.to_string(this)?;
         let i = number(vm, args, 0)?;
@@ -435,6 +608,16 @@ pub(crate) fn install(vm: &mut Vm) {
             vm.rt.define(global, key, o, HIDDEN);
             o
         };
+        // what the prelude uses; `run_script` removes it afterwards
+        let core = holder(vm, "__core");
+        for (name, value) in [
+            ("functionProto", vm.function_proto),
+            ("stringProto", vm.string_proto),
+            ("numberProto", vm.number_proto),
+        ] {
+            let key = vm.rt.atom(name);
+            vm.rt.define(core, key, value, 0);
+        }
         let console = holder(vm, "console");
         let math = holder(vm, "Math");
         let object_ = holder(vm, "Object");
@@ -444,6 +627,7 @@ pub(crate) fn install(vm: &mut Vm) {
             object(f).class = Class::Native;
             object(f).length = i as u32;
             let target = match on {
+                On::Core => core,
                 On::Console => console,
                 On::Global => global,
                 On::Math => math,

@@ -149,7 +149,22 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        let params = u16::try_from(source.params.len()).map_err(|_| "too many parameters")?;
+        // `arguments` arrives as one more parameter
+        let mut arguments = false;
+        if source.kind != FunctionKind::Arrow {
+            let mut uses = Uses::default();
+            stmts.iter().for_each(|s| s.visit_with(&mut uses));
+            source.params.iter().for_each(|p| p.visit_with(&mut uses));
+            let mut own = registers.clone();
+            own.extend(vars.0.iter().cloned());
+            own.extend(declared.iter().cloned());
+            own.extend(lexical(&stmts).into_iter().map(|(n, _)| n));
+            arguments = uses.names.contains("arguments") && !own.iter().any(|n| n == "arguments");
+            if arguments {
+                registers.push("arguments".to_string());
+            }
+        }
+        let params = u16::try_from(registers.len()).map_err(|_| "too many parameters")?;
         self.enter(params, captures.names, source.kind, &stmts);
         self.b().fields = fields;
         let mut vars = vars.0;
@@ -172,6 +187,7 @@ impl<'a> Compiler<'a> {
         }
         let mut done = self.finish(units(&source.name))?;
         done.rest = rest;
+        done.arguments = arguments;
         done.length = length as u16;
         self.functions.push(done);
         let f = self.functions.len() as u32 - 1;

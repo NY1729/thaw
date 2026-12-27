@@ -367,6 +367,7 @@ impl Function {
             params: 0,
             length: 0,
             rest: false,
+            arguments: false,
             registers: 0,
             kind: FunctionKind::Normal,
             strict: false,
@@ -384,6 +385,8 @@ pub(crate) struct Function {
     pub length: u16,
     /// The last parameter collects the remaining arguments.
     pub rest: bool,
+    /// The parameter after that collects all of them.
+    pub arguments: bool,
     pub registers: u16,
     pub kind: FunctionKind,
     pub strict: bool,
@@ -613,6 +616,7 @@ impl<'a> Compiler<'a> {
             params: b.env_reg - 2,
             length: b.env_reg - 2,
             rest: false,
+            arguments: false,
             registers: b.max,
             kind: b.kind,
             strict: b.strict,

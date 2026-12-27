@@ -4,6 +4,7 @@
 //! Registers live in the heap's register file, so the collector sees them; a frame's window starts at the caller's
 //! call block, which makes the arguments the callee's parameter registers without a copy.
 
+use crate::builtins::{APPLY, CALL};
 use crate::cache::Cache;
 use crate::compile::{Compiler, Constant, Function, FunctionKind, MethodKind, Op};
 use crate::heap::{CellType, Heap};
@@ -196,6 +197,8 @@ pub(crate) struct Vm {
     pub function_proto: Value,
     pub array_proto: Value,
     pub string_proto: Value,
+    pub number_proto: Value,
+    seed: u64,
     pub error_proto: Value,
     pub names: Names,
     pub out: String,
@@ -238,9 +241,17 @@ pub fn run_script(source: &str, stress: bool, jit: bool) -> Outcome {
         Ok(f) => f,
         Err(e) => return fail(e),
     };
+    let prelude = thaw_parser::parse_javascript_script(include_str!("prelude.js"))
+        .expect("the prelude parses");
+    let prelude = Compiler::program(&prelude).expect("the prelude compiles");
     Runtime::run(stress, |rt| {
         // SAFETY: the VM is a local of this frame, and what it keeps outside the stack is retained.
         let mut vm = Vm::new(std::mem::replace(rt, Runtime::empty()), jit);
+        // stress is for the script: collecting at each of the prelude's allocations finds nothing new
+        let stress = std::mem::replace(&mut vm.rt.heap.stress, false);
+        // SAFETY: as above.
+        unsafe { vm.load(prelude) };
+        vm.rt.heap.stress = stress;
         let error = match unsafe { vm.script(functions) } {
             Ok(_) => None,
             Err(thrown) => Some(format!("Uncaught {}", vm.describe(thrown))),
@@ -281,6 +292,10 @@ impl Vm {
             function_proto: pin(rt.object(object_proto, 4)),
             array_proto: pin(rt.object(object_proto, 8)),
             string_proto: pin(rt.object(object_proto, 8)),
+            number_proto: pin(rt.object(object_proto, 4)),
+            seed: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64 | 1),
             error_proto: pin(rt.object(object_proto, 4)),
             global: pin(rt.object(object_proto, 16)),
             object_proto,
@@ -294,8 +309,32 @@ impl Vm {
         vm
     }
 
+    /// Run the prelude, then hide what it was given.
+    unsafe fn load(&mut self, prelude: Vec<Function>) {
+        if let Err(thrown) = self.script(prelude) {
+            panic!("the prelude: {}", self.describe(thrown));
+        }
+        let core = self.rt.atom("__core");
+        self.rt.delete(self.global, core);
+    }
+
+    /// xorshift64*, as a double in [0, 1).
+    pub fn random(&mut self) -> f64 {
+        self.seed ^= self.seed >> 12;
+        self.seed ^= self.seed << 25;
+        self.seed ^= self.seed >> 27;
+        (self.seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
     unsafe fn script(&mut self, functions: Vec<Function>) -> R<Value> {
-        for f in functions {
+        // the functions of earlier scripts come first
+        let first = self.code.len();
+        for mut f in functions {
+            for op in &mut f.code {
+                if let Op::Closure { f, .. } = op {
+                    *f += first as u32;
+                }
+            }
             let constants: Vec<Value> = f
                 .constants
                 .iter()
@@ -319,7 +358,7 @@ impl Vm {
                 native,
             }));
         }
-        let main = self.closure(0, Value::EMPTY);
+        let main = self.closure(first, Value::EMPTY);
         let this = self.plain();
         self.call(main, this, &[])
     }
@@ -580,6 +619,7 @@ impl Vm {
                 }
                 self.string_proto
             }
+            None if o.is_number() => self.number_proto,
             None if nullish(o) => {
                 let what = if o == Value::NULL {
                     "null"
@@ -1102,21 +1142,19 @@ impl Vm {
                 if self.frames.len() >= MAX_DEPTH || end > self.rt.heap.regs.len() {
                     return Err(self.error("RangeError", "Maximum call stack size exceeded"));
                 }
-                // the rest parameter is gathered before its registers are cleared
-                let mut given = params;
-                let rest = if f.rest {
-                    given = params - 1;
+                // the rest parameter and `arguments` are gathered before their registers are cleared
+                let given = params - usize::from(f.rest) - usize::from(f.arguments);
+                let (mut rest, mut all) = (None, None);
+                if f.rest || f.arguments {
                     self.rt.heap.top = self.rt.heap.top.max(base + 2 + argc);
-                    let extra = argc.saturating_sub(given);
-                    let list = self.array(extra);
-                    for i in 0..extra {
-                        let v = self.rt.heap.regs[base + 2 + given + i];
-                        self.push(list, v)?;
+                    if f.rest {
+                        rest = Some(self.gather(base + 2 + given, argc.saturating_sub(given))?);
                     }
-                    Some(list)
-                } else {
-                    None
-                };
+                    // ponytail: an array, not an exotic arguments object; `Array.isArray` tells them apart
+                    if f.arguments {
+                        all = Some(self.gather(base + 2, argc)?);
+                    }
+                }
                 // a sloppy function called without a receiver sees the global object
                 let this = &mut self.rt.heap.regs[base + 1];
                 if !f.strict && kind != FunctionKind::Arrow && nullish(*this) {
@@ -1127,6 +1165,9 @@ impl Vm {
                 self.rt.heap.regs[from..end].fill(Value::UNDEFINED);
                 if let Some(list) = rest {
                     self.rt.heap.regs[base + 2 + given] = list;
+                }
+                if let Some(list) = all {
+                    self.rt.heap.regs[base + 2 + params - 1] = list;
                 }
                 self.rt.heap.regs[base + 2 + params] = env;
                 self.frames.push(Frame {
@@ -1139,6 +1180,36 @@ impl Vm {
                 self.rt.heap.top = end;
                 self.pc = 0;
                 Ok(true)
+            }
+            // `f.call(this, a, b)`: move everything down a register and call `f`
+            Some(Class::Native) if object(callee).length == CALL => {
+                if argc == 0 {
+                    self.rt.heap.regs[base] = self.rt.heap.regs[base + 1];
+                    self.rt.heap.regs[base + 1] = Value::UNDEFINED;
+                } else {
+                    self.rt
+                        .heap
+                        .regs
+                        .copy_within(base + 1..base + 2 + argc, base);
+                }
+                self.enter(base, argc.saturating_sub(1), result, new_target)
+            }
+            Some(Class::Native) if object(callee).length == APPLY => {
+                let given = |i: usize| match i < argc {
+                    true => self.rt.heap.regs[base + 2 + i],
+                    false => Value::UNDEFINED,
+                };
+                let (this, list) = (given(0), given(1));
+                self.rt.heap.regs[base] = self.rt.heap.regs[base + 1];
+                self.rt.heap.regs[base + 1] = this;
+                let argc = if nullish(list) {
+                    0
+                } else if self.class(list) == Some(Class::Array) {
+                    self.spread_arguments(base, list)?
+                } else {
+                    return Err(self.error("Error", "unsupported: apply with an array-like"));
+                };
+                self.enter(base, argc, result, new_target)
             }
             Some(Class::Native) => {
                 let native = crate::builtins::NATIVES[object(callee).length as usize];
@@ -1160,6 +1231,16 @@ impl Vm {
                 Err(self.type_error(&format!("{what} is not a function")))
             }
         }
+    }
+
+    /// An array of the `count` registers from `from`.
+    unsafe fn gather(&mut self, from: usize, count: usize) -> R<Value> {
+        let list = self.array(count);
+        for i in 0..count {
+            let v = self.rt.heap.regs[from + i];
+            self.push(list, v)?;
+        }
+        Ok(list)
     }
 
     unsafe fn parent_constructor(&mut self, callee: Value, this: Value) -> R<Value> {
