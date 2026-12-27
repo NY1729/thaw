@@ -126,7 +126,7 @@ pub(crate) unsafe extern "sysv64" fn return_helper(vm: *mut Vm, at: usize) -> Th
     state.frames.pop();
     state.pc = frame.pc;
     let caller = state.frames.last().expect("a caller");
-    state.rt.heap.top = caller.base + (&(*caller.code).f).registers as usize;
+    state.rt.heap.top = caller.base + (*caller.code).f.registers as usize;
     state.rt.heap.regs[frame.result] = value;
     switch(state)
 }

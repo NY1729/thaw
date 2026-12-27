@@ -28,6 +28,7 @@ impl Cache {
     pub const NEXT: i32 = std::mem::offset_of!(Cache, next) as i32;
     pub const HOLDER: i32 = std::mem::offset_of!(Cache, holder) as i32;
     pub const SLOT: i32 = std::mem::offset_of!(Cache, slot) as i32;
+    pub const EPOCH: i32 = std::mem::offset_of!(Cache, epoch) as i32;
 
     pub const EMPTY: Cache = Cache {
         shape: Value::EMPTY,

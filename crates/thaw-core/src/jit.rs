@@ -14,7 +14,7 @@ use crate::compile::{Binary, Op, Unary};
 use crate::interp::{call_helper, helper, return_helper, truthy_bits, Vm};
 use crate::object::{CAPACITY_OFFSET, INLINE_OFFSET};
 use crate::value::{Value, NOT_CELL};
-use crate::OBJECT;
+use crate::{Runtime, OBJECT};
 
 pub(crate) struct Native {
     buffer: ExecutableBuffer,
@@ -160,18 +160,26 @@ pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) 
                 );
                 call!(None::<dynasmrt::DynamicLabel>);
             }
-            // stores to an existing inline slot; adding a property is the helper's
+            // stores to an inline slot, existing or added
             Op::SetProp { o, v, .. } | Op::DefineProp { o, v, .. } => {
                 cached!(o);
+                let epoch =
+                    (std::mem::offset_of!(Vm, rt) + std::mem::offset_of!(Runtime, epoch)) as i32;
                 // ponytail: no write barrier; the collector is not generational yet
                 dynasm!(a
                     ; .arch x64
-                    ; cmp QWORD [rcx + Cache::NEXT], 0
-                    ; jne >slow
                     ; mov edx, [rcx + Cache::SLOT]
                     ; movzx esi, WORD [rax + CAPACITY_OFFSET]
                     ; cmp edx, esi
                     ; jae >slow
+                    ; mov rsi, [rcx + Cache::NEXT]
+                    ; test rsi, rsi
+                    ; jz >store
+                    ; mov edi, [rcx + Cache::EPOCH]
+                    ; cmp edi, [r12 + epoch]
+                    ; jne >slow
+                    ; mov [rax], rsi
+                    ; store:
                     ; mov rsi, [rbx + r(v)]
                     ; mov [rax + rdx * 8 + INLINE_OFFSET], rsi
                     ; jmp =>next

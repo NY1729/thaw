@@ -416,7 +416,11 @@ impl<'a> Compiler<'a> {
         let t = self.temp()?;
         self.emit(Op::NewObject {
             d: t,
-            size: o.props.len().min(64) as u16,
+            // room for what code adds to an empty literal
+            size: match o.props.len() {
+                0 => 4,
+                n => n.min(64) as u16,
+            },
         });
         for p in &o.props {
             let mark = self.mark();

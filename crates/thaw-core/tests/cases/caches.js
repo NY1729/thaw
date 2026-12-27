@@ -45,3 +45,11 @@ console.log(new C(1).m());
 const many = [];
 for (let i = 0; i < 2000; i++) many.push({ x: i, ['k' + i]: 1 }.x);
 console.log(many.length, many[1999]);
+
+// properties added by cached sites, past the inline slots and after an accessor appears anywhere
+function fill(o, i) { o.a = i; o.b = i; o.c = i; o.d = i; o.e = i; o.f = i; return o; }
+let filled;
+for (let i = 0; i < 100; i++) filled = fill({}, i);
+console.log(filled);
+const unrelated = { get g() { return 0; } };
+console.log(fill({}, unrelated.g), fill(filled, 1));
