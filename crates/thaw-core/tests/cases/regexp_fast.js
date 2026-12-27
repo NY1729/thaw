@@ -9,3 +9,5 @@ while ((r = m.exec("1- 22-x 333")) !== null) console.log(r.index, r.input.length
 var e = /x*/y; console.log(e.exec("y").index, e.lastIndex, /q/.exec("y"));
 var sym = Symbol("k"), src = { b: 1, 2: "two", a: 3 }; src[sym] = 4;
 var cp = { ...src, ..."hi", ...[9] }; console.log(Object.keys(cp).join(), cp[sym], Object.keys({ ...{ z: 1, y: 2 } }).join());
+console.log("hello world".replace(/o/g, c => c.toUpperCase()), "a1b2".replace(/\d/g, (m, at, all) => "<" + m + at + all.length + ">"), "a1b2".replace(/([a-z])(\d)/g, "$2$1"), "a1".replace(/(?<d>\d)/g, "$<d>$<d>"), "abc".replace(/(?:)/g, "-"), "xx".replace(/x/g, () => undefined), "abab".replace(/q/g, "z"));
+console.log("aaab".indexOf("aab"), "abc".indexOf("c"), "abc".indexOf("abcd"), "abc".indexOf("", 9), "abcabc".indexOf("b", 2), "abc".indexOf("c", 3), "aXbXc".replace("X", "-"), "aXbXc".replaceAll("X", "--"));

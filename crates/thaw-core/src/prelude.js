@@ -1157,6 +1157,28 @@
     [symbolReplace](string, value) {
       const s = `${string}`;
       const v = typeof value === 'function' ? value : String(value);
+      const flags = this.flags;
+      // the built-in global search: take each match as the native code gives it, `[index, captures, groups]`
+      if (this.exec === builtinExec && flags.includes('g') && !flags.includes('y')) {
+        this.lastIndex = 0;
+        const all = core.regexpAll(this, s);
+        let out = '';
+        let done = 0;
+        for (let i = 0; i < all.length; i++) {
+          const found = all[i];
+          const at = found[0];
+          const captures = found[1];
+          const match = captures[0];
+          const groups = found[2];
+          const put =
+            typeof v === 'function' && captures.length === 1 && groups === undefined
+              ? String(v(match, at, s))
+              : replacement(v, match, at, s, captures.slice(1), groups);
+          out += s.slice(done, at) + put;
+          done = at + match.length;
+        }
+        return out + s.slice(done);
+      }
       const found = matches(this, s);
       let out = '';
       let done = 0;

@@ -433,6 +433,14 @@ unsafe fn offset(vm: &mut Vm, t: f64) -> R<f64> {
     date::offset_minutes(t).ok_or_else(|| vm.error("Error", "unsupported: local time here"))
 }
 
+/// Where `needle`, which is not empty, first is in `hay`.
+fn search(hay: &[u16], needle: &[u16]) -> Option<usize> {
+    let (first, rest) = needle.split_first()?;
+    let last = hay.len().checked_sub(needle.len())?;
+    // the first unit alone rules out nearly every position, without a call to compare
+    (0..=last).find(|&i| hay[i] == *first && hay[i + 1..].starts_with(rest))
+}
+
 fn find(re: &regexp::Regexp, text: &[u16], from: usize) -> Option<regress::Match> {
     if re.flags.contains(['u', 'v']) {
         re.regex.find_from_utf16(text, from).next()
@@ -1048,7 +1056,7 @@ natives! {
             let next = match separator.len() {
                 // every code unit on its own
                 0 => (done < text.len()).then_some(done + 1),
-                n => text[done..].windows(n).position(|w| w == separator).map(|at| done + at),
+                _ => search(&text[done..], separator).map(|at| done + at),
             };
             let (end, after) = match next {
                 Some(at) if separator.is_empty() => (at, at),
@@ -1165,7 +1173,7 @@ natives! {
         }
         let mut out = Vec::new();
         let mut done = 0;
-        while let Some(at) = text[done..].windows(needle.len()).position(|w| w == needle) {
+        while let Some(at) = search(&text[done..], needle) {
             out.extend_from_slice(&text[done..done + at]);
             out.extend_from_slice(with);
             done += at + needle.len();
@@ -1423,7 +1431,7 @@ natives! {
         let from = (from.max(0.0) as usize).min(hay.len());
         let at = match needle.len() {
             0 => Some(from),
-            n => hay[from..].windows(n).position(|w| w == needle).map(|i| from + i),
+            _ => search(&hay[from..], needle).map(|i| from + i),
         };
         Ok(Value::number(at.map_or(-1.0, |i| i as f64)))
     },
