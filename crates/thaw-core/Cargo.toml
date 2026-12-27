@@ -8,3 +8,5 @@ description = "New execution core of thaw-js (parallel rewrite, not yet used by 
 [dependencies]
 thaw-parser = { path = "../thaw-parser" }
 swc_ecma_visit = "29.0.0"
+dynasm = "5.1.0"
+dynasmrt = "5.1.0"

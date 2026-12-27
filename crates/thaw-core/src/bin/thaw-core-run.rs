@@ -1,5 +1,5 @@
 //! `thaw-core-run file.js`: run a classic script on the new core. `THAW_CORE_GC_STRESS=1` collects at every
-//! allocation.
+//! allocation, `THAW_CORE_JIT=0` only interprets.
 
 fn main() -> std::process::ExitCode {
     let Some(path) = std::env::args().nth(1) else {
@@ -13,7 +13,9 @@ fn main() -> std::process::ExitCode {
             return 2.into();
         }
     };
-    let outcome = thaw_core::run_script(&source, std::env::var_os("THAW_CORE_GC_STRESS").is_some());
+    let stress = std::env::var_os("THAW_CORE_GC_STRESS").is_some();
+    let jit = std::env::var_os("THAW_CORE_JIT").is_none_or(|v| v != "0");
+    let outcome = thaw_core::run_script(&source, stress, jit);
     print!("{}", outcome.out);
     match outcome.error {
         Some(e) => {

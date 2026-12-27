@@ -7,6 +7,8 @@ mod cache;
 mod compile;
 pub mod heap;
 mod interp;
+#[cfg(target_arch = "x86_64")]
+mod jit;
 pub mod object;
 mod ops;
 pub mod string;

@@ -12,10 +12,10 @@ fn cases_print_what_node_prints() {
         }
         let source = std::fs::read_to_string(&path).unwrap();
         let want = std::fs::read_to_string(path.with_extension("out")).unwrap();
-        for stress in [false, true] {
-            let got = thaw_core::run_script(&source, stress);
-            assert_eq!(got.error, None, "{path:?} stress={stress}");
-            assert_eq!(got.out, want, "{path:?} stress={stress}");
+        for (stress, jit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let got = thaw_core::run_script(&source, stress, jit);
+            assert_eq!(got.error, None, "{path:?} stress={stress} jit={jit}");
+            assert_eq!(got.out, want, "{path:?} stress={stress} jit={jit}");
         }
         ran += 1;
     }
@@ -31,7 +31,7 @@ fn what_is_not_compiled_yet_says_so() {
         "[1, , 2];",
         "let re = /a/;",
     ] {
-        let got = thaw_core::run_script(source, false);
+        let got = thaw_core::run_script(source, false, true);
         assert!(
             got.error
                 .as_ref()

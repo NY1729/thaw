@@ -54,12 +54,54 @@ unsafe fn closure_of<'a>(f: Value) -> &'a mut Closure {
         .cast::<Closure>()
 }
 
+pub(crate) enum Flow {
+    Next,
+    /// Another frame is on top.
+    Reload,
+    /// The frames are back down to where the run started.
+    Return(Value),
+}
+
+/// Run instruction `at` of the top frame for native code. 0: go on; 1: leave the native code; 2: `pc` moved, so
+/// branch.
+pub(crate) unsafe extern "sysv64" fn helper(vm: *mut Vm, at: usize) -> u32 {
+    let vm = &mut *vm;
+    let frame = *vm.frames.last().expect("a frame");
+    let code = &*frame.code;
+    let r = vm.rt.heap.regs.as_mut_ptr().add(frame.base);
+    vm.pc = at + 1;
+    match vm.step(&frame, code, r, vm.depth, code.f.code[at]) {
+        Ok(Flow::Next) => {
+            if vm.pc == at + 1 {
+                0
+            } else {
+                2
+            }
+        }
+        Ok(Flow::Reload) => 1,
+        Ok(Flow::Return(value)) => {
+            vm.returned = Some(value);
+            1
+        }
+        Err(thrown) => {
+            vm.thrown = Some(thrown);
+            1
+        }
+    }
+}
+
+pub(crate) extern "sysv64" fn truthy_bits(v: Value) -> u32 {
+    u32::from(truthy(v))
+}
+
 struct Code {
     f: Function,
     /// Retained for the life of the VM.
     constants: Vec<Value>,
     // ponytail: one per instruction, most unused; number the property sites if code memory matters
     caches: Box<[Cell<Cache>]>,
+    #[cfg(target_arch = "x86_64")]
+    native: Option<crate::jit::Native>,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +132,12 @@ pub(crate) struct Vm {
     pub out: String,
     /// `new_target` of the native running a construction.
     pub native_new_target: Value,
+    /// Compile functions to native code.
+    jit: bool,
+    /// The frame count the current run returns at, and what a helper leaves for it.
+    depth: usize,
+    thrown: Option<Value>,
+    returned: Option<Value>,
 }
 
 /// Atoms the VM looks up itself.
@@ -106,8 +154,9 @@ pub struct Outcome {
     pub error: Option<String>,
 }
 
-/// Compile and run a classic script. `stress` collects at every allocation.
-pub fn run_script(source: &str, stress: bool) -> Outcome {
+/// Compile and run a classic script. `stress` collects at every allocation; `jit` runs native code where the
+/// target has a compiler for it.
+pub fn run_script(source: &str, stress: bool, jit: bool) -> Outcome {
     let fail = |error| Outcome {
         out: String::new(),
         error: Some(error),
@@ -122,7 +171,7 @@ pub fn run_script(source: &str, stress: bool) -> Outcome {
     };
     Runtime::run(stress, |rt| {
         // SAFETY: the VM is a local of this frame, and what it keeps outside the stack is retained.
-        let mut vm = Vm::new(std::mem::replace(rt, Runtime::empty()));
+        let mut vm = Vm::new(std::mem::replace(rt, Runtime::empty()), jit);
         let error = match unsafe { vm.script(functions) } {
             Ok(_) => None,
             Err(thrown) => Some(format!("Uncaught {}", vm.describe(thrown))),
@@ -146,7 +195,7 @@ fn pin(v: Value) -> Value {
 // the `to_*` names are the specification's abstract operations
 #[allow(clippy::wrong_self_convention)]
 impl Vm {
-    fn new(mut rt: Runtime) -> Vm {
+    fn new(mut rt: Runtime, jit: bool) -> Vm {
         let object_proto = pin(rt.object(Value::NULL, 8));
         let names = Names {
             prototype: rt.atom("prototype"),
@@ -156,6 +205,10 @@ impl Vm {
         let mut vm = Vm {
             names,
             native_new_target: Value::EMPTY,
+            jit,
+            depth: 0,
+            thrown: None,
+            returned: None,
             function_proto: pin(rt.object(object_proto, 4)),
             array_proto: pin(rt.object(object_proto, 8)),
             string_proto: pin(rt.object(object_proto, 8)),
@@ -174,7 +227,7 @@ impl Vm {
 
     unsafe fn script(&mut self, functions: Vec<Function>) -> R<Value> {
         for f in functions {
-            let constants = f
+            let constants: Vec<Value> = f
                 .constants
                 .iter()
                 .map(|c| match c {
@@ -184,10 +237,17 @@ impl Vm {
                 })
                 .collect();
             let caches = vec![Cell::new(Cache::EMPTY); f.code.len()].into();
+            #[cfg(target_arch = "x86_64")]
+            let native = match self.jit {
+                true => crate::jit::compile(&f.code, &constants),
+                false => None,
+            };
             self.code.push(Box::new(Code {
                 f,
                 constants,
                 caches,
+                #[cfg(target_arch = "x86_64")]
+                native,
             }));
         }
         let main = self.closure(0, Value::EMPTY);
@@ -1104,363 +1164,384 @@ impl Vm {
         Err(thrown)
     }
 
+    /// Run frames until they are back down to `depth`, natively where compiled.
     unsafe fn dispatch(&mut self, depth: usize) -> R<Value> {
         // reloaded whenever the current frame changes
         'frame: loop {
             let frame = *self.frames.last().expect("a frame");
             let code = &*frame.code;
             let r = self.rt.heap.regs.as_mut_ptr().add(frame.base);
-            let env_reg = 2 + code.f.params;
-            macro_rules! reg {
-                ($i:expr) => {
-                    *r.add($i as usize)
-                };
+            #[cfg(target_arch = "x86_64")]
+            if let Some(native) = &code.native {
+                let outer = std::mem::replace(&mut self.depth, depth);
+                native.run(self, r, self.pc);
+                self.depth = outer;
+                if let Some(thrown) = self.thrown.take() {
+                    return Err(thrown);
+                }
+                if let Some(value) = self.returned.take() {
+                    return Ok(value);
+                }
+                continue 'frame;
             }
             loop {
                 let op = *code.f.code.get_unchecked(self.pc);
                 self.pc += 1;
-                match op {
-                    Op::Const { d, k } => reg!(d) = code.constants[k as usize],
-                    Op::Int { d, i } => reg!(d) = Value::int(i),
-                    Op::Undefined { d } => reg!(d) = Value::UNDEFINED,
-                    Op::Null { d } => reg!(d) = Value::NULL,
-                    Op::Bool { d, b } => reg!(d) = Value::bool(b),
-                    Op::Hole { d } => reg!(d) = Value::EMPTY,
-                    Op::Mov { d, s } => reg!(d) = reg!(s),
-                    Op::Add { d, a, b } => {
-                        let (x, y) = (reg!(a), reg!(b));
-                        reg!(d) = match (x.as_int(), y.as_int()) {
-                            (Some(x), Some(y)) => match x.checked_add(y) {
-                                Some(n) => Value::int(n),
-                                None => Value::number(x as f64 + y as f64),
-                            },
-                            _ => match (x.as_number(), y.as_number()) {
-                                (Some(x), Some(y)) => Value::number(x + y),
-                                _ => self.add(x, y)?,
-                            },
-                        };
-                    }
-                    Op::Sub { d, a, b } => {
-                        let (x, y) = (reg!(a), reg!(b));
-                        reg!(d) = match (x.as_int(), y.as_int()) {
-                            (Some(x), Some(y)) => match x.checked_sub(y) {
-                                Some(n) => Value::int(n),
-                                None => Value::number(x as f64 - y as f64),
-                            },
-                            _ => match (x.as_number(), y.as_number()) {
-                                (Some(x), Some(y)) => Value::number(x - y),
-                                _ => Value::number(self.to_number(x)? - self.to_number(y)?),
-                            },
-                        };
-                    }
-                    Op::Lt { d, a, b } => {
-                        let (x, y) = (reg!(a), reg!(b));
-                        reg!(d) = Value::bool(match (x.as_int(), y.as_int()) {
-                            (Some(x), Some(y)) => x < y,
-                            _ => match (x.as_number(), y.as_number()) {
-                                (Some(x), Some(y)) => x < y,
-                                _ => self.less(x, y, true)? == Some(true),
-                            },
-                        });
-                    }
-                    Op::Binary { op, d, a } => {
-                        let Op::Rhs { b } = code.f.code[self.pc] else {
-                            unreachable!("an operand")
-                        };
-                        let value = self.binary(op, reg!(a), reg!(b))?;
-                        self.pc += 1;
-                        reg!(d) = value;
-                    }
-                    Op::Rhs { .. } => unreachable!("consumed by the operator before it"),
-                    Op::Unary { op, d, a } => {
-                        use crate::compile::Unary as U;
-                        let v = reg!(a);
-                        reg!(d) = match op {
-                            U::Number if v.is_number() => v,
-                            U::Neg => Value::number(-self.to_number(v)?),
-                            U::Plus | U::Number => Value::number(self.to_number(v)?),
-                            U::Not => Value::bool(!truthy(v)),
-                            U::BitNot => Value::int(!ops::to_int32(self.to_number(v)?)),
-                            U::TypeOf => {
-                                let name = self.type_of(v);
-                                self.string(name)
-                            }
-                            U::String => self.to_string(v)?,
-                        };
-                    }
-                    Op::Jump { to } => self.pc = to as usize,
-                    Op::JumpFalse { c, to } => {
-                        if !truthy(reg!(c)) {
-                            self.pc = to as usize;
-                        }
-                    }
-                    Op::JumpTrue { c, to } => {
-                        if truthy(reg!(c)) {
-                            self.pc = to as usize;
-                        }
-                    }
-                    Op::JumpNotNullish { c, to } => {
-                        if !nullish(reg!(c)) {
-                            self.pc = to as usize;
-                        }
-                    }
-                    Op::JumpNullish { c, to } => {
-                        if nullish(reg!(c)) {
-                            self.pc = to as usize;
-                        }
-                    }
-                    Op::JumpNotUndefined { c, to } => {
-                        if reg!(c) != Value::UNDEFINED {
-                            self.pc = to as usize;
-                        }
-                    }
-                    Op::Global { d, k } | Op::GlobalOrUndefined { d, k } => {
-                        let key = code.constants[k as usize];
-                        reg!(d) = match self.rt.get(self.global, key) {
-                            Some(v) => v,
-                            None if matches!(op, Op::GlobalOrUndefined { .. }) => Value::UNDEFINED,
-                            None => {
-                                let name = ops::text(key);
-                                return Err(
-                                    self.error("ReferenceError", &format!("{name} is not defined"))
-                                );
-                            }
-                        };
-                    }
-                    Op::SetGlobal { s, k } => {
-                        // ponytail: sloppy mode only; strict scripts need the ReferenceError
-                        self.rt
-                            .set(self.global, code.constants[k as usize], reg!(s));
-                    }
-                    Op::Env {
-                        d,
-                        depth: up,
-                        index,
-                    } => {
-                        reg!(d) = *env_slot(reg!(env_reg), up, index);
-                    }
-                    Op::SetEnv {
-                        s,
-                        depth: up,
-                        index,
-                    } => {
-                        *env_slot(reg!(env_reg), up, index) = reg!(s);
-                    }
-                    Op::PushEnv { size } => {
-                        let env = self.environment(reg!(env_reg), size as usize);
-                        reg!(env_reg) = env;
-                    }
-                    Op::PopEnv => {
-                        reg!(env_reg) = reg!(env_reg)
-                            .as_cell()
-                            .expect("an environment")
-                            .cast::<Value>()
-                            .read();
-                    }
-                    Op::CopyEnv => {
-                        let old = reg!(env_reg).as_cell().expect("an environment");
-                        let parent = old.cast::<Value>().read();
-                        let size = old.add(8).cast::<usize>().read();
-                        let new = self.environment(parent, size);
-                        let to = new
-                            .as_cell()
-                            .expect("an environment")
-                            .add(16)
-                            .cast::<Value>();
-                        to.copy_from_nonoverlapping(old.add(16).cast::<Value>(), size);
-                        reg!(env_reg) = new;
-                    }
-                    Op::CheckInit { r: at, k } => {
-                        if reg!(at) == Value::EMPTY {
-                            let name = ops::text(code.constants[k as usize]);
-                            let message = format!("Cannot access '{name}' before initialization");
-                            return Err(self.error("ReferenceError", &message));
-                        }
-                    }
-                    Op::ThrowConstAssign => {
-                        return Err(self.type_error("Assignment to constant variable."));
-                    }
-                    Op::GetProp { d, o, k } => {
-                        let site = code.caches.get_unchecked(self.pc - 1);
-                        reg!(d) = match self.rt.cached_get(reg!(o), site.get()) {
-                            Some(value) => value,
-                            None => self.get_miss(reg!(o), code.constants[k as usize], site)?,
-                        };
-                    }
-                    Op::SetProp { o, k, v } => {
-                        let site = code.caches.get_unchecked(self.pc - 1);
-                        if !self.rt.cached_set(reg!(o), reg!(v), site.get()) {
-                            self.set_miss(reg!(o), code.constants[k as usize], reg!(v), site)?;
-                        }
-                    }
-                    Op::GetElem { d, o, i } => reg!(d) = self.get_element(reg!(o), reg!(i))?,
-                    Op::SetElem { o, i, v } => self.set_element(reg!(o), reg!(i), reg!(v))?,
-                    Op::DeleteElem { d, o, i } => {
-                        let target = reg!(o);
-                        if nullish(target) {
-                            return Err(
-                                self.type_error("Cannot convert undefined or null to object")
-                            );
-                        }
-                        let key = self.property_key(reg!(i))?;
-                        if self.class(target) == Some(Class::Array)
-                            && index_of(units(key)).is_some()
-                        {
-                            return Err(
-                                self.error("Error", "unsupported: delete of an array element")
-                            );
-                        }
-                        if self.class(target).is_some() {
-                            self.rt.delete(target, key);
-                        }
-                        reg!(d) = Value::TRUE;
-                    }
-                    Op::NewObject { d, size } => {
-                        reg!(d) = self.rt.object(self.object_proto, size as usize);
-                    }
-                    Op::NewArray { d, size } => reg!(d) = self.array(size as usize),
-                    Op::Push { a, v } => self.push(reg!(a), reg!(v))?,
-                    Op::Closure { d, f } => reg!(d) = self.closure(f as usize, reg!(env_reg)),
-                    Op::DefineProp { o, k, v } => {
-                        let site = code.caches.get_unchecked(self.pc - 1);
-                        if !self.rt.cached_set(reg!(o), reg!(v), site.get()) {
-                            let (target, key) = (reg!(o), code.constants[k as usize]);
-                            let before = self.rt.shape_of(target);
-                            self.rt.define(target, key, reg!(v), 0);
-                            std::hint::black_box(before);
-                            if let Some(c) = self.rt.store_cache(target, key, before) {
-                                c.install(site);
-                            }
-                        }
-                    }
-                    Op::Iterable { d, s } => reg!(d) = self.iterable(reg!(s))?,
-                    Op::Keys { d, s } => reg!(d) = self.for_in_keys(reg!(s))?,
-                    Op::Next { d, it, i } => {
-                        let at = reg!(i).as_int().expect("an index") as usize;
-                        if let Some(&item) = self.elements(reg!(it)).get(at) {
-                            reg!(d) = item;
-                            reg!(i) = Value::int(at as i32 + 1);
-                            self.pc += 1;
-                        }
-                    }
-                    Op::Define { o, k, v } => {
-                        let key = self.property_key(reg!(k))?;
-                        self.rt.define(reg!(o), key, reg!(v), 0);
-                    }
-                    Op::DefineMethod { o, k, f, kind } => {
-                        let key = self.property_key(reg!(k))?;
-                        self.define_method(reg!(o), key, reg!(f), kind);
-                    }
-                    Op::CheckObject { r: v } => {
-                        if nullish(reg!(v)) {
-                            return Err(
-                                self.type_error("Cannot destructure a null or undefined value")
-                            );
-                        }
-                    }
-                    Op::Rest { d, s, from } => {
-                        let source = reg!(s);
-                        let out = self.array(0);
-                        for i in from as usize..self.elements(source).len() {
-                            let v = self.elements(source)[i];
-                            self.push(out, v)?;
-                        }
-                        reg!(d) = out;
-                    }
-                    Op::ObjectRest { d, s, except } => {
-                        let mut keys = Vec::new();
-                        let listed = reg!(except);
-                        for i in 0..self.elements(listed).len() {
-                            keys.push(self.property_key(self.elements(listed)[i])?);
-                        }
-                        let out = self.plain();
-                        self.copy(reg!(s), out, &keys)?;
-                        reg!(d) = out;
-                    }
-                    Op::Spread { o, s } => self.copy(reg!(s), reg!(o), &[])?,
-                    Op::PushSpread { a, s } => {
-                        let items = self.iterable(reg!(s))?;
-                        let target = reg!(a);
-                        for i in 0..self.elements(items).len() {
-                            let v = self.elements(items)[i];
-                            self.push(target, v)?;
-                        }
-                        std::hint::black_box(items);
-                    }
-                    Op::Class { c, parent } => self.link_class(reg!(c), reg!(parent))?,
-                    Op::SuperGet { d, k } => {
-                        let key = self.property_key(reg!(k))?;
-                        reg!(d) = self.super_get(reg!(0u16), reg!(1u16), key)?;
-                    }
-                    Op::Call { d, base, argc } => {
-                        let at = frame.base + base as usize;
-                        if self.enter(at, argc as usize, frame.base + d as usize, Value::EMPTY)? {
-                            continue 'frame;
-                        }
-                    }
-                    Op::CallSpread { d, base, args } => {
-                        let at = frame.base + base as usize;
-                        let argc = self.spread_arguments(at, reg!(args))?;
-                        if self.enter(at, argc, frame.base + d as usize, Value::EMPTY)? {
-                            continue 'frame;
-                        }
-                    }
-                    Op::New { d, base, argc } => {
-                        let at = frame.base + base as usize;
-                        if self.construct(at, argc as usize, frame.base + d as usize, reg!(base))? {
-                            continue 'frame;
-                        }
-                    }
-                    Op::NewSpread { d, base, args } => {
-                        let at = frame.base + base as usize;
-                        let callee = reg!(base);
-                        let argc = self.spread_arguments(at, reg!(args))?;
-                        if self.construct(at, argc, frame.base + d as usize, callee)? {
-                            continue 'frame;
-                        }
-                    }
-                    Op::Super { base, argc } => {
-                        let at = frame.base + base as usize;
-                        reg!(base) = self.parent_constructor(reg!(0u16), reg!(1u16))?;
-                        if self.construct(at, argc as usize, frame.base + 1, frame.new_target)? {
-                            continue 'frame;
-                        }
-                    }
-                    Op::SuperSpread { base, args } => {
-                        let at = frame.base + base as usize;
-                        reg!(base) = self.parent_constructor(reg!(0u16), reg!(1u16))?;
-                        let argc = self.spread_arguments(at, reg!(args))?;
-                        if self.construct(at, argc, frame.base + 1, frame.new_target)? {
-                            continue 'frame;
-                        }
-                    }
-                    Op::Return { s } => {
-                        let mut value = reg!(s);
-                        if frame.new_target != Value::EMPTY && self.class(value).is_none() {
-                            value = reg!(1u16);
-                            if value == Value::EMPTY {
-                                return Err(self.error(
-                                    "ReferenceError",
-                                    "Must call super constructor in derived class before returning from derived constructor",
-                                ));
-                            }
-                        }
-                        self.frames.pop();
-                        self.pc = frame.pc;
-                        match self.frames.last() {
-                            Some(caller) if self.frames.len() > depth => {
-                                self.rt.heap.top =
-                                    caller.base + (*caller.code).f.registers as usize;
-                                self.rt.heap.regs[frame.result] = value;
-                                continue 'frame;
-                            }
-                            _ => return Ok(value),
-                        }
-                    }
-                    Op::Throw { s } => return Err(reg!(s)),
+                match self.step(&frame, code, r, depth, op)? {
+                    Flow::Next => {}
+                    Flow::Reload => continue 'frame,
+                    Flow::Return(value) => return Ok(value),
                 }
             }
         }
+    }
+
+    /// Run one instruction of the top frame, with `pc` already past it.
+    #[inline(always)]
+    unsafe fn step(
+        &mut self,
+        frame: &Frame,
+        code: &Code,
+        r: *mut Value,
+        depth: usize,
+        op: Op,
+    ) -> R<Flow> {
+        let env_reg = 2 + code.f.params;
+        macro_rules! reg {
+            ($i:expr) => {
+                *r.add($i as usize)
+            };
+        }
+        match op {
+            Op::Const { d, k } => reg!(d) = code.constants[k as usize],
+            Op::Int { d, i } => reg!(d) = Value::int(i),
+            Op::Undefined { d } => reg!(d) = Value::UNDEFINED,
+            Op::Null { d } => reg!(d) = Value::NULL,
+            Op::Bool { d, b } => reg!(d) = Value::bool(b),
+            Op::Hole { d } => reg!(d) = Value::EMPTY,
+            Op::Mov { d, s } => reg!(d) = reg!(s),
+            Op::Add { d, a, b } => {
+                let (x, y) = (reg!(a), reg!(b));
+                reg!(d) = match (x.as_int(), y.as_int()) {
+                    (Some(x), Some(y)) => match x.checked_add(y) {
+                        Some(n) => Value::int(n),
+                        None => Value::number(x as f64 + y as f64),
+                    },
+                    _ => match (x.as_number(), y.as_number()) {
+                        (Some(x), Some(y)) => Value::number(x + y),
+                        _ => self.add(x, y)?,
+                    },
+                };
+            }
+            Op::Sub { d, a, b } => {
+                let (x, y) = (reg!(a), reg!(b));
+                reg!(d) = match (x.as_int(), y.as_int()) {
+                    (Some(x), Some(y)) => match x.checked_sub(y) {
+                        Some(n) => Value::int(n),
+                        None => Value::number(x as f64 - y as f64),
+                    },
+                    _ => match (x.as_number(), y.as_number()) {
+                        (Some(x), Some(y)) => Value::number(x - y),
+                        _ => Value::number(self.to_number(x)? - self.to_number(y)?),
+                    },
+                };
+            }
+            Op::Lt { d, a, b } => {
+                let (x, y) = (reg!(a), reg!(b));
+                reg!(d) = Value::bool(match (x.as_int(), y.as_int()) {
+                    (Some(x), Some(y)) => x < y,
+                    _ => match (x.as_number(), y.as_number()) {
+                        (Some(x), Some(y)) => x < y,
+                        _ => self.less(x, y, true)? == Some(true),
+                    },
+                });
+            }
+            Op::Binary { op, d, a } => {
+                let Op::Rhs { b } = code.f.code[self.pc] else {
+                    unreachable!("an operand")
+                };
+                let value = self.binary(op, reg!(a), reg!(b))?;
+                self.pc += 1;
+                reg!(d) = value;
+            }
+            Op::Rhs { .. } => unreachable!("consumed by the operator before it"),
+            Op::Unary { op, d, a } => {
+                use crate::compile::Unary as U;
+                let v = reg!(a);
+                reg!(d) = match op {
+                    U::Number if v.is_number() => v,
+                    U::Neg => Value::number(-self.to_number(v)?),
+                    U::Plus | U::Number => Value::number(self.to_number(v)?),
+                    U::Not => Value::bool(!truthy(v)),
+                    U::BitNot => Value::int(!ops::to_int32(self.to_number(v)?)),
+                    U::TypeOf => {
+                        let name = self.type_of(v);
+                        self.string(name)
+                    }
+                    U::String => self.to_string(v)?,
+                };
+            }
+            Op::Jump { to } => self.pc = to as usize,
+            Op::JumpFalse { c, to } => {
+                if !truthy(reg!(c)) {
+                    self.pc = to as usize;
+                }
+            }
+            Op::JumpTrue { c, to } => {
+                if truthy(reg!(c)) {
+                    self.pc = to as usize;
+                }
+            }
+            Op::JumpNotNullish { c, to } => {
+                if !nullish(reg!(c)) {
+                    self.pc = to as usize;
+                }
+            }
+            Op::JumpNullish { c, to } => {
+                if nullish(reg!(c)) {
+                    self.pc = to as usize;
+                }
+            }
+            Op::JumpNotUndefined { c, to } => {
+                if reg!(c) != Value::UNDEFINED {
+                    self.pc = to as usize;
+                }
+            }
+            Op::Global { d, k } | Op::GlobalOrUndefined { d, k } => {
+                let key = code.constants[k as usize];
+                reg!(d) = match self.rt.get(self.global, key) {
+                    Some(v) => v,
+                    None if matches!(op, Op::GlobalOrUndefined { .. }) => Value::UNDEFINED,
+                    None => {
+                        let name = ops::text(key);
+                        return Err(self.error("ReferenceError", &format!("{name} is not defined")));
+                    }
+                };
+            }
+            Op::SetGlobal { s, k } => {
+                // ponytail: sloppy mode only; strict scripts need the ReferenceError
+                self.rt
+                    .set(self.global, code.constants[k as usize], reg!(s));
+            }
+            Op::Env {
+                d,
+                depth: up,
+                index,
+            } => {
+                reg!(d) = *env_slot(reg!(env_reg), up, index);
+            }
+            Op::SetEnv {
+                s,
+                depth: up,
+                index,
+            } => {
+                *env_slot(reg!(env_reg), up, index) = reg!(s);
+            }
+            Op::PushEnv { size } => {
+                let env = self.environment(reg!(env_reg), size as usize);
+                reg!(env_reg) = env;
+            }
+            Op::PopEnv => {
+                reg!(env_reg) = reg!(env_reg)
+                    .as_cell()
+                    .expect("an environment")
+                    .cast::<Value>()
+                    .read();
+            }
+            Op::CopyEnv => {
+                let old = reg!(env_reg).as_cell().expect("an environment");
+                let parent = old.cast::<Value>().read();
+                let size = old.add(8).cast::<usize>().read();
+                let new = self.environment(parent, size);
+                let to = new
+                    .as_cell()
+                    .expect("an environment")
+                    .add(16)
+                    .cast::<Value>();
+                to.copy_from_nonoverlapping(old.add(16).cast::<Value>(), size);
+                reg!(env_reg) = new;
+            }
+            Op::CheckInit { r: at, k } => {
+                if reg!(at) == Value::EMPTY {
+                    let name = ops::text(code.constants[k as usize]);
+                    let message = format!("Cannot access '{name}' before initialization");
+                    return Err(self.error("ReferenceError", &message));
+                }
+            }
+            Op::ThrowConstAssign => {
+                return Err(self.type_error("Assignment to constant variable."));
+            }
+            Op::GetProp { d, o, k } => {
+                let site = code.caches.get_unchecked(self.pc - 1);
+                reg!(d) = match self.rt.cached_get(reg!(o), site.get()) {
+                    Some(value) => value,
+                    None => self.get_miss(reg!(o), code.constants[k as usize], site)?,
+                };
+            }
+            Op::SetProp { o, k, v } => {
+                let site = code.caches.get_unchecked(self.pc - 1);
+                if !self.rt.cached_set(reg!(o), reg!(v), site.get()) {
+                    self.set_miss(reg!(o), code.constants[k as usize], reg!(v), site)?;
+                }
+            }
+            Op::GetElem { d, o, i } => reg!(d) = self.get_element(reg!(o), reg!(i))?,
+            Op::SetElem { o, i, v } => self.set_element(reg!(o), reg!(i), reg!(v))?,
+            Op::DeleteElem { d, o, i } => {
+                let target = reg!(o);
+                if nullish(target) {
+                    return Err(self.type_error("Cannot convert undefined or null to object"));
+                }
+                let key = self.property_key(reg!(i))?;
+                if self.class(target) == Some(Class::Array) && index_of(units(key)).is_some() {
+                    return Err(self.error("Error", "unsupported: delete of an array element"));
+                }
+                if self.class(target).is_some() {
+                    self.rt.delete(target, key);
+                }
+                reg!(d) = Value::TRUE;
+            }
+            Op::NewObject { d, size } => {
+                reg!(d) = self.rt.object(self.object_proto, size as usize);
+            }
+            Op::NewArray { d, size } => reg!(d) = self.array(size as usize),
+            Op::Push { a, v } => self.push(reg!(a), reg!(v))?,
+            Op::Closure { d, f } => reg!(d) = self.closure(f as usize, reg!(env_reg)),
+            Op::DefineProp { o, k, v } => {
+                let site = code.caches.get_unchecked(self.pc - 1);
+                if !self.rt.cached_set(reg!(o), reg!(v), site.get()) {
+                    let (target, key) = (reg!(o), code.constants[k as usize]);
+                    let before = self.rt.shape_of(target);
+                    self.rt.define(target, key, reg!(v), 0);
+                    std::hint::black_box(before);
+                    if let Some(c) = self.rt.store_cache(target, key, before) {
+                        c.install(site);
+                    }
+                }
+            }
+            Op::Iterable { d, s } => reg!(d) = self.iterable(reg!(s))?,
+            Op::Keys { d, s } => reg!(d) = self.for_in_keys(reg!(s))?,
+            Op::Next { d, it, i } => {
+                let at = reg!(i).as_int().expect("an index") as usize;
+                if let Some(&item) = self.elements(reg!(it)).get(at) {
+                    reg!(d) = item;
+                    reg!(i) = Value::int(at as i32 + 1);
+                    self.pc += 1;
+                }
+            }
+            Op::Define { o, k, v } => {
+                let key = self.property_key(reg!(k))?;
+                self.rt.define(reg!(o), key, reg!(v), 0);
+            }
+            Op::DefineMethod { o, k, f, kind } => {
+                let key = self.property_key(reg!(k))?;
+                self.define_method(reg!(o), key, reg!(f), kind);
+            }
+            Op::CheckObject { r: v } => {
+                if nullish(reg!(v)) {
+                    return Err(self.type_error("Cannot destructure a null or undefined value"));
+                }
+            }
+            Op::Rest { d, s, from } => {
+                let source = reg!(s);
+                let out = self.array(0);
+                for i in from as usize..self.elements(source).len() {
+                    let v = self.elements(source)[i];
+                    self.push(out, v)?;
+                }
+                reg!(d) = out;
+            }
+            Op::ObjectRest { d, s, except } => {
+                let mut keys = Vec::new();
+                let listed = reg!(except);
+                for i in 0..self.elements(listed).len() {
+                    keys.push(self.property_key(self.elements(listed)[i])?);
+                }
+                let out = self.plain();
+                self.copy(reg!(s), out, &keys)?;
+                reg!(d) = out;
+            }
+            Op::Spread { o, s } => self.copy(reg!(s), reg!(o), &[])?,
+            Op::PushSpread { a, s } => {
+                let items = self.iterable(reg!(s))?;
+                let target = reg!(a);
+                for i in 0..self.elements(items).len() {
+                    let v = self.elements(items)[i];
+                    self.push(target, v)?;
+                }
+                std::hint::black_box(items);
+            }
+            Op::Class { c, parent } => self.link_class(reg!(c), reg!(parent))?,
+            Op::SuperGet { d, k } => {
+                let key = self.property_key(reg!(k))?;
+                reg!(d) = self.super_get(reg!(0u16), reg!(1u16), key)?;
+            }
+            Op::Call { d, base, argc } => {
+                let at = frame.base + base as usize;
+                if self.enter(at, argc as usize, frame.base + d as usize, Value::EMPTY)? {
+                    return Ok(Flow::Reload);
+                }
+            }
+            Op::CallSpread { d, base, args } => {
+                let at = frame.base + base as usize;
+                let argc = self.spread_arguments(at, reg!(args))?;
+                if self.enter(at, argc, frame.base + d as usize, Value::EMPTY)? {
+                    return Ok(Flow::Reload);
+                }
+            }
+            Op::New { d, base, argc } => {
+                let at = frame.base + base as usize;
+                if self.construct(at, argc as usize, frame.base + d as usize, reg!(base))? {
+                    return Ok(Flow::Reload);
+                }
+            }
+            Op::NewSpread { d, base, args } => {
+                let at = frame.base + base as usize;
+                let callee = reg!(base);
+                let argc = self.spread_arguments(at, reg!(args))?;
+                if self.construct(at, argc, frame.base + d as usize, callee)? {
+                    return Ok(Flow::Reload);
+                }
+            }
+            Op::Super { base, argc } => {
+                let at = frame.base + base as usize;
+                reg!(base) = self.parent_constructor(reg!(0u16), reg!(1u16))?;
+                if self.construct(at, argc as usize, frame.base + 1, frame.new_target)? {
+                    return Ok(Flow::Reload);
+                }
+            }
+            Op::SuperSpread { base, args } => {
+                let at = frame.base + base as usize;
+                reg!(base) = self.parent_constructor(reg!(0u16), reg!(1u16))?;
+                let argc = self.spread_arguments(at, reg!(args))?;
+                if self.construct(at, argc, frame.base + 1, frame.new_target)? {
+                    return Ok(Flow::Reload);
+                }
+            }
+            Op::Return { s } => {
+                let mut value = reg!(s);
+                if frame.new_target != Value::EMPTY && self.class(value).is_none() {
+                    value = reg!(1u16);
+                    if value == Value::EMPTY {
+                        return Err(self.error(
+                            "ReferenceError",
+                            "Must call super constructor in derived class before returning from derived constructor",
+                        ));
+                    }
+                }
+                self.frames.pop();
+                self.pc = frame.pc;
+                match self.frames.last() {
+                    Some(caller) if self.frames.len() > depth => {
+                        self.rt.heap.top = caller.base + (*caller.code).f.registers as usize;
+                        self.rt.heap.regs[frame.result] = value;
+                        return Ok(Flow::Reload);
+                    }
+                    _ => return Ok(Flow::Return(value)),
+                }
+            }
+            Op::Throw { s } => return Err(reg!(s)),
+        }
+        Ok(Flow::Next)
     }
 }
 
