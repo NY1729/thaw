@@ -674,7 +674,7 @@ impl Vm {
     }
 
     pub unsafe fn resize(&mut self, a: Value, length: usize) -> R<()> {
-        if object(a).flags != 0 && length != object(a).length as usize {
+        if object(a).flags & (NOT_EXTENSIBLE | FROZEN) != 0 && length != object(a).length as usize {
             return Err(self.type_error("Cannot change the length of a non-extensible array"));
         }
         // ponytail: arrays are dense; a sparse tail when a program needs one

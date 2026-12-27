@@ -26,6 +26,9 @@ pub(crate) const FIXED: u8 = 8;
 pub(crate) const NOT_EXTENSIBLE: u8 = 1;
 /// [`Object::flags`]: an array's elements cannot be written either.
 pub(crate) const FROZEN: u8 = 2;
+/// Something inherits from this object: a setter or a read-only property that appears on it invalidates the cached
+/// additions of properties.
+const PROTOTYPE: u8 = 4;
 
 struct Shape {
     proto: Value,
@@ -160,6 +163,10 @@ unsafe fn index(o: Value, key: Value) -> Option<usize> {
 impl Runtime {
     fn shape(&mut self, data: Shape) -> Value {
         // the caller keeps what `data` points at alive: the allocation may collect before `data` is in a cell
+        if self.is_object(data.proto) {
+            // SAFETY: the caller keeps the prototype alive.
+            unsafe { object(data.proto).flags |= PROTOTYPE };
+        }
         let p = self.heap.alloc(SHAPE, 8).as_ptr();
         // SAFETY: the zeroed cell holds one pointer.
         unsafe { p.cast::<*mut Shape>().write(Box::into_raw(Box::new(data))) };
@@ -232,7 +239,7 @@ impl Runtime {
     /// As for [`Runtime::set`].
     pub(crate) unsafe fn define(&mut self, o: Value, key: Value, value: Value, attrs: u8) {
         if attrs & (ACCESSOR | READONLY) != 0 {
-            self.epoch += 1;
+            self.invalidate(o);
         }
         match index(o, key) {
             Some(i) if shape(object(o).shape).attrs[i] == attrs => *slot(o, i) = value,
@@ -333,11 +340,18 @@ impl Runtime {
     /// # Safety
     /// `o` is a live object and `proto` a live object or null.
     pub(crate) unsafe fn set_proto(&mut self, o: Value, proto: Value) {
-        self.epoch += 1;
+        self.invalidate(o);
         let old = shape(object(o).shape);
         let (keys, attrs) = (old.keys.clone(), old.attrs.clone());
         object(o).shape = self.dictionary(proto, keys, attrs);
         std::hint::black_box((o, proto));
+    }
+
+    /// `o` changes in a way that its heirs' caches cannot see from their own shapes.
+    unsafe fn invalidate(&mut self, o: Value) {
+        if object(o).flags & PROTOTYPE != 0 {
+            self.epoch += 1;
+        }
     }
 
     pub(crate) fn is_object(&self, v: Value) -> bool {
@@ -427,7 +441,7 @@ impl Runtime {
     /// # Safety
     /// `o` is a live object of this runtime.
     pub(crate) unsafe fn restrict(&mut self, o: Value, add: u8) {
-        self.epoch += 1;
+        self.invalidate(o);
         let old = shape(object(o).shape);
         let (proto, keys, mut attrs) = (old.proto, old.keys.clone(), old.attrs.clone());
         for (a, &k) in attrs.iter_mut().zip(&keys) {

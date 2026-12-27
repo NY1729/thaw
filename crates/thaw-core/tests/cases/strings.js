@@ -36,3 +36,21 @@ var sum = 0; for (var i = 0; i < 40; i++) sum += put(far, i);
 console.log(sum, far.k19, far.k18);
 var long = "ab"; for (var i = 0; i < 12; i++) long = long + long;
 console.log(long.length, long.slice(-3));
+// a setter or a read-only property that reaches a chain after a store site has cached an addition
+function add(o) { o.p = 1; return o.p; }
+var base = {}, mid = Object.create(base), out = [];
+for (var i = 0; i < 40; i++) out.push(add(Object.create(mid)));
+Object.defineProperty(base, "p", { set: function (v) { this.q = v; }, get: function () { return "set"; }, configurable: true });
+out.push(add(Object.create(mid)));
+Object.defineProperty(base, "p", { value: "ro", writable: false, configurable: true });
+out.push(add(Object.create(mid)));
+delete base.p;
+out.push(add(Object.create(mid)));
+var other = {}; Object.defineProperty(other, "p", { set: function (v) {}, get: function () { return "other"; } });
+Object.setPrototypeOf(mid, other);
+out.push(add(Object.create(mid)));
+console.log(String(out.slice(38)));
+var frozen = Object.create(mid); Object.setPrototypeOf(mid, Object.freeze({ p: "frozen" }));
+console.log(add(Object.create(mid)), add(frozen));
+// an array others inherit from still grows
+var proto = [1]; Object.create(proto); proto.push(2); console.log(proto.length, Object.isFrozen(proto), Object.isExtensible(proto));
