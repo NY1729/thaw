@@ -98,27 +98,24 @@
   };
 
   install(Array.prototype, {
-    forEach(f, ...rest) {
+    forEach(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       for (let i = 0; i < n; i++) if (i in o) f.call(self, o[i], i, o);
     },
-    map(f, ...rest) {
+    map(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       const out = [];
       for (let i = 0; i < n; i++) out.push(f.call(self, o[i], i, o));
       return out;
     },
-    filter(f, ...rest) {
+    filter(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       const out = [];
       for (let i = 0; i < n; i++) {
         if (i in o) {
@@ -128,53 +125,47 @@
       }
       return out;
     },
-    some(f, ...rest) {
+    some(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       for (let i = 0; i < n; i++) if (i in o && f.call(self, o[i], i, o)) return true;
       return false;
     },
-    every(f, ...rest) {
+    every(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       for (let i = 0; i < n; i++) if (i in o && !f.call(self, o[i], i, o)) return false;
       return true;
     },
-    find(f, ...rest) {
+    find(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       for (let i = 0; i < n; i++) {
         const v = o[i];
         if (f.call(self, v, i, o)) return v;
       }
     },
-    findIndex(f, ...rest) {
+    findIndex(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       for (let i = 0; i < n; i++) if (f.call(self, o[i], i, o)) return i;
       return -1;
     },
-    findLast(f, ...rest) {
+    findLast(f, self = undefined) {
       const o = toObject(this);
       callable(f);
-      const self = rest[0];
       for (let i = toLength(o.length) - 1; i >= 0; i--) {
         const v = o[i];
         if (f.call(self, v, i, o)) return v;
       }
     },
-    findLastIndex(f, ...rest) {
+    findLastIndex(f, self = undefined) {
       const o = toObject(this);
       callable(f);
-      const self = rest[0];
       for (let i = toLength(o.length) - 1; i >= 0; i--) if (f.call(self, o[i], i, o)) return i;
       return -1;
     },
@@ -201,10 +192,10 @@
       for (; i >= 0; i--) if (i in o) acc = f(acc, o[i], i, o);
       return acc;
     },
-    indexOf(v, ...rest) {
+    indexOf(v, from = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
-      for (let i = relative(rest[0], n, 0); i < n; i++) if (i in o && o[i] === v) return i;
+      for (let i = relative(from, n, 0); i < n; i++) if (i in o && o[i] === v) return i;
       return -1;
     },
     lastIndexOf(v, ...rest) {
@@ -218,10 +209,13 @@
       for (; i >= 0; i--) if (i in o && o[i] === v) return i;
       return -1;
     },
-    includes(v, ...rest) {
+    includes(v, from = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
-      for (let i = relative(rest[0], n, 0); i < n; i++) if (sameValueZero(o[i], v)) return true;
+      for (let i = relative(from, n, 0); i < n; i++) {
+        const x = o[i];
+        if (x === v || (x !== x && v !== v)) return true;
+      }
       return false;
     },
     at(index) {
@@ -450,7 +444,9 @@
     },
   });
 
+  const text = (v) => (typeof v === 'string' ? v : String(v));
   const thisString = (v) => {
+    if (typeof v === 'string') return v;
     if (v === null || v === undefined) throw new TypeError('String.prototype method called on null or undefined');
     return String(v);
   };
@@ -565,22 +561,22 @@
       for (; i >= 0; i--) if (s.slice(i, i + p.length) === p) return i;
       return -1;
     },
-    includes(search, ...rest) {
+    includes(search, position = undefined) {
       plain(search);
-      return thisString(this).indexOf(String(search), rest[0]) !== -1;
+      return thisString(this).indexOf(text(search), position) !== -1;
     },
-    startsWith(search, ...rest) {
+    startsWith(search, position = undefined) {
       plain(search);
       const s = thisString(this);
-      const p = String(search);
-      const at = relative(rest[0] < 0 ? 0 : rest[0], s.length, 0);
+      const p = text(search);
+      const at = relative(position < 0 ? 0 : position, s.length, 0);
       return s.slice(at, at + p.length) === p;
     },
-    endsWith(search, ...rest) {
+    endsWith(search, position = undefined) {
       plain(search);
       const s = thisString(this);
-      const p = String(search);
-      const end = relative(rest[0] < 0 ? 0 : rest[0], s.length, s.length);
+      const p = text(search);
+      const end = relative(position < 0 ? 0 : position, s.length, s.length);
       return end >= p.length && s.slice(end - p.length, end) === p;
     },
     substring(start, end) {
@@ -1133,9 +1129,8 @@
     ).get;
   install(RegExp.prototype, {
     exec(string) {
-      const flags = core.regexpFlags(this);
+      const tracked = core.regexpTracked(this);
       const s = `${string}`;
-      const tracked = flags.includes('g') || flags.includes('y');
       let last = toLength(this.lastIndex);
       if (!tracked) last = 0;
       const out = last > s.length ? null : core.regexpExec(this, s, last);

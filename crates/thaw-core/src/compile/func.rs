@@ -149,6 +149,15 @@ impl<'a> Compiler<'a> {
             };
             match p {
                 Pat::Ident(id) => registers.push(id.id.sym.to_string()),
+                Pat::Assign(a)
+                    if matches!(&*a.right, Expr::Ident(i) if i.sym == *"undefined")
+                        && matches!(&*a.left, Pat::Ident(_)) =>
+                {
+                    let Pat::Ident(id) = &*a.left else {
+                        unreachable!("an identifier")
+                    };
+                    registers.push(id.id.sym.to_string())
+                }
                 p => {
                     registers.push(format!("%{i}"));
                     pattern_names(p, &mut declared);
@@ -346,6 +355,10 @@ impl<'a> Compiler<'a> {
         let mark = self.mark();
         match p {
             Pat::Ident(i) => self.write(&i.id.sym, src, init)?,
+            // `x = undefined` gives the parameter nothing it does not have
+            Pat::Assign(a) if matches!(&*a.right, Expr::Ident(i) if i.sym == *"undefined" && self.resolve(&i.sym).is_none()) => {
+                self.pattern(&a.left, src, init)?
+            }
             Pat::Assign(a) => {
                 let t = self.temp()?;
                 self.emit(Op::Mov { d: t, s: src });

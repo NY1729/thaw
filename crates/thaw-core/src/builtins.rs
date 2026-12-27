@@ -973,6 +973,8 @@ natives! {
         std::hint::black_box(s);
         Ok(out)
     },
+    // whether `exec` reads and writes `lastIndex`
+    Core "regexpTracked" |vm, _, _, args| Ok(Value::bool(regexp_of(vm, args)?.flags.contains(['g', 'y']))),
     // the text of every match of a global expression, or null
     Core "regexpMatch" |vm, _, _, args| {
         let re = regexp_of(vm, args)?;
