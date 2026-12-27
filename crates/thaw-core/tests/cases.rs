@@ -14,10 +14,18 @@ fn cases_print_what_node_prints() {
         }
         let source = std::fs::read_to_string(&path).unwrap();
         let want = std::fs::read_to_string(path.with_extension("out")).unwrap();
-        for (stress, jit) in [(false, false), (false, true), (true, false), (true, true)] {
+        // interpreted, compiled at once, and compiled once hot
+        let (never, eager, hot) = (None, Some(0), Some(thaw_core::HOT));
+        for (stress, jit) in [
+            (false, never),
+            (false, eager),
+            (false, hot),
+            (true, never),
+            (true, eager),
+        ] {
             let got = thaw_core::run_script(&source, stress, jit);
-            assert_eq!(got.error, None, "{path:?} stress={stress} jit={jit}");
-            assert_eq!(got.out, want, "{path:?} stress={stress} jit={jit}");
+            assert_eq!(got.error, None, "{path:?} stress={stress} jit={jit:?}");
+            assert_eq!(got.out, want, "{path:?} stress={stress} jit={jit:?}");
         }
         ran += 1;
     }
@@ -27,7 +35,7 @@ fn cases_print_what_node_prints() {
 #[test]
 fn what_is_not_compiled_yet_says_so() {
     let source = "async function* f() {}";
-    let got = thaw_core::run_script(source, false, true);
+    let got = thaw_core::run_script(source, false, Some(thaw_core::HOT));
     assert!(
         got.error
             .as_ref()

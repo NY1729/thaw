@@ -14,7 +14,7 @@ use crate::string::{description, is_private, is_string, is_symbol, key_units, un
 use crate::typed::{view, View};
 use crate::value::Value;
 use crate::{Runtime, CLOSURE, ENV, GENERATOR, SLOTS};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 
 /// A thrown value is the error.
 pub(crate) type R<T> = Result<T, Value>;
@@ -80,10 +80,12 @@ unsafe fn suspended<'a>(v: Value) -> &'a mut Suspended {
         .cast::<*mut Suspended>()
 }
 
+#[repr(C)]
 struct Closure {
     env: Value,
     home: Value,
     function: usize,
+    code: *const Code,
 }
 
 unsafe fn closure_of<'a>(f: Value) -> &'a mut Closure {
@@ -136,7 +138,7 @@ pub(crate) mod helpers {
     /// Continue in the top frame, natively if its code is compiled.
     unsafe fn switch(vm: &mut Vm) -> Then {
         let frame = *vm.frames.last().expect("a frame");
-        match &(*frame.code).native {
+        match (*frame.code).native() {
             Some(native) => Then {
                 to: native.address(vm.pc),
                 regs: vm.rt.heap.regs.as_mut_ptr().add(frame.base),
@@ -211,17 +213,127 @@ pub(crate) mod helpers {
     }
 }
 
+/// What native code reads of a function to call it and to return into it.
+#[repr(C)]
+struct Head {
+    /// The address of each instruction's native code, or null.
+    entries: Cell<*const u64>,
+    registers: usize,
+    params: usize,
+    flags: u64,
+}
+
+/// A call binds nothing but its parameters and `this`.
+const SIMPLE: u64 = 1;
+/// A missing receiver becomes the global object.
+const SLOPPY: u64 = 2;
+
+impl Head {
+    fn new(f: &Function) -> Head {
+        let simple = !matches!(f.kind, FunctionKind::Base | FunctionKind::Derived)
+            && !f.rest
+            && !f.arguments;
+        let sloppy = !f.strict && f.kind != FunctionKind::Arrow;
+        Head {
+            entries: Cell::new(std::ptr::null()),
+            registers: f.registers.into(),
+            params: f.params.into(),
+            flags: u64::from(simple) * SIMPLE + u64::from(sloppy) * SLOPPY,
+        }
+    }
+}
+
+#[repr(C)]
 struct Code {
+    head: Head,
     f: Function,
     /// Retained for the life of the VM.
     constants: Vec<Value>,
     // ponytail: one per instruction, most unused; number the property sites if code memory matters
     caches: Box<[Cell<Cache>]>,
     #[cfg(target_arch = "x86_64")]
-    native: Option<crate::jit::Native>,
+    native: OnceCell<Option<crate::jit::Native>>,
+    /// How often the interpreter has run it.
+    heat: Cell<u32>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Code {
+    fn native(&self) -> Option<&crate::jit::Native> {
+        self.native.get()?.as_ref()
+    }
+
+    /// The native code, compiling it once the function has been run `after` times.
+    fn tier_up(&self, after: u32) -> Option<&crate::jit::Native> {
+        if self.native.get().is_none() {
+            let heat = self.heat.get();
+            if heat < after {
+                self.heat.set(heat + 1);
+                return None;
+            }
+            let env_reg = 2 + self.f.params;
+            let native = crate::jit::compile(&self.f.code, env_reg, &self.constants, &self.caches);
+            if let Some(native) = &native {
+                self.head.entries.set(native.entries());
+            }
+            let _ = self.native.set(native);
+        }
+        self.native()
+    }
+}
+
+/// The call stack. It never grows, so native code pushes and pops it in place.
+#[repr(C)]
+struct Frames {
+    ptr: *mut Frame,
+    len: usize,
+    store: Box<[Frame]>,
+}
+
+impl Frames {
+    fn new() -> Frames {
+        let empty = Frame {
+            code: std::ptr::null(),
+            generator: Value::EMPTY,
+            base: 0,
+            pc: 0,
+            result: 0,
+            new_target: Value::EMPTY,
+        };
+        let mut store = vec![empty; MAX_DEPTH].into_boxed_slice();
+        Frames {
+            ptr: store.as_mut_ptr(),
+            len: 0,
+            store,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn last(&self) -> Option<&Frame> {
+        self.len.checked_sub(1).map(|i| {
+            // SAFETY: the first `len` frames of `store`, which `ptr` points to.
+            unsafe { &*self.ptr.add(i) }
+        })
+    }
+
+    /// The callers have checked that `len` is below `MAX_DEPTH`.
+    fn push(&mut self, frame: Frame) {
+        debug_assert!(self.len < self.store.len());
+        // SAFETY: as in `last`, within the store.
+        unsafe { self.ptr.add(self.len).write(frame) };
+        self.len += 1;
+    }
+
+    fn pop(&mut self) {
+        self.len = self.len.saturating_sub(1);
+    }
 }
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Frame {
     code: *const Code,
     /// The state cell of a resumed generator, or empty.
@@ -239,7 +351,10 @@ pub(crate) struct Vm {
     // boxed so frames can point into it while it grows
     #[allow(clippy::vec_box)]
     code: Vec<Box<Code>>,
-    frames: Vec<Frame>,
+    frames: Frames,
+    /// The register file of `rt.heap`, for native code.
+    regs: *mut Value,
+    regs_len: usize,
     pc: usize,
     pub global: Value,
     pub object_proto: Value,
@@ -263,7 +378,7 @@ pub(crate) struct Vm {
     /// `new_target` of the native running a construction.
     pub native_new_target: Value,
     /// Compile functions to native code.
-    jit: bool,
+    jit: Option<u32>,
     /// The frame count the current run returns at, and what a helper leaves for it.
     depth: usize,
     thrown: Option<Value>,
@@ -289,7 +404,7 @@ pub struct Outcome {
 
 /// Compile and run a classic script. `stress` collects at every allocation; `jit` runs native code where the
 /// target has a compiler for it.
-pub fn run_script(source: &str, stress: bool, jit: bool) -> Outcome {
+pub fn run_script(source: &str, stress: bool, jit: Option<u32>) -> Outcome {
     let fail = |error| Outcome {
         out: String::new(),
         error: Some(error),
@@ -336,7 +451,7 @@ fn pin(v: Value) -> Value {
 // the `to_*` names are the specification's abstract operations
 #[allow(clippy::wrong_self_convention)]
 impl Vm {
-    fn new(mut rt: Runtime, jit: bool) -> Vm {
+    fn new(mut rt: Runtime, jit: Option<u32>) -> Vm {
         let object_proto = pin(rt.object(Value::NULL, 8));
         let names = Names {
             prototype: rt.atom("prototype"),
@@ -377,10 +492,14 @@ impl Vm {
             object_proto,
             rt,
             code: Vec::new(),
-            frames: Vec::new(),
+            frames: Frames::new(),
+            regs: std::ptr::null_mut(),
+            regs_len: 0,
             pc: 0,
             out: String::new(),
         };
+        vm.regs = vm.rt.heap.regs.as_mut_ptr();
+        vm.regs_len = vm.rt.heap.regs.len();
         crate::builtins::install(&mut vm);
         vm
     }
@@ -426,17 +545,16 @@ impl Vm {
                 })
                 .collect();
             let caches: Box<[Cell<Cache>]> = vec![Cell::new(Cache::EMPTY); f.code.len()].into();
-            #[cfg(target_arch = "x86_64")]
-            let native = match self.jit {
-                true => crate::jit::compile(&f.code, 2 + f.params, &constants, &caches),
-                false => None,
-            };
             self.code.push(Box::new(Code {
+                head: Head::new(&f),
                 f,
                 constants,
                 caches,
                 #[cfg(target_arch = "x86_64")]
-                native,
+                #[cfg(target_arch = "x86_64")]
+                native: OnceCell::new(),
+                #[cfg(target_arch = "x86_64")]
+                heat: Cell::new(0),
             }));
         }
         let main = self.closure(first, Value::EMPTY);
@@ -479,6 +597,7 @@ impl Vm {
             env,
             home: Value::EMPTY,
             function,
+            code: &*self.code[function],
         });
         object(o).class = Class::Function;
         object(o).internal = Value::cell(cell);
@@ -1628,7 +1747,7 @@ impl Vm {
             let code = &*frame.code;
             let r = self.rt.heap.regs.as_mut_ptr().add(frame.base);
             #[cfg(target_arch = "x86_64")]
-            if let Some(native) = &code.native {
+            if let Some(native) = self.jit.and_then(|after| code.tier_up(after)) {
                 let outer = std::mem::replace(&mut self.depth, depth);
                 native.run(self, r, self.pc);
                 self.depth = outer;
@@ -1854,7 +1973,15 @@ impl Vm {
                     U::String => self.to_string(v)?,
                 };
             }
-            Op::Jump { to } => self.pc = to as usize,
+            Op::Jump { to } => {
+                let backward = (to as usize) < self.pc;
+                self.pc = to as usize;
+                // back to `dispatch`, which counts the turns of a loop not compiled yet
+                #[cfg(target_arch = "x86_64")]
+                if backward && self.jit.is_some() && code.native.get().is_none() {
+                    return Ok(Flow::Reload);
+                }
+            }
             Op::JumpFalse { c, to } => {
                 if !truthy(reg!(c)) {
                     self.pc = to as usize;
@@ -2206,4 +2333,40 @@ unsafe fn env_slot(env: Value, up: u16, index: u16) -> *mut Value {
             .expect("a parent environment");
     }
     env.add(16).cast::<Value>().add(index as usize)
+}
+
+/// Where native code finds what it reads and writes of the VM.
+pub(crate) mod layout {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    pub const GLOBAL: i32 = offset_of!(Vm, global) as i32;
+    pub const EPOCH: i32 = (offset_of!(Vm, rt) + offset_of!(Runtime, epoch)) as i32;
+    pub const TOP: i32 = (offset_of!(Vm, rt)
+        + offset_of!(Runtime, heap)
+        + offset_of!(crate::heap::Heap, top)) as i32;
+    pub const REGS: i32 = offset_of!(Vm, regs) as i32;
+    pub const REGS_LEN: i32 = offset_of!(Vm, regs_len) as i32;
+    pub const DEPTH: i32 = offset_of!(Vm, depth) as i32;
+    pub const FRAMES: i32 = (offset_of!(Vm, frames) + offset_of!(Frames, ptr)) as i32;
+    pub const FRAMES_LEN: i32 = (offset_of!(Vm, frames) + offset_of!(Frames, len)) as i32;
+    pub const MAX_FRAMES: i32 = MAX_DEPTH as i32;
+
+    pub const FRAME_SIZE: i32 = size_of::<Frame>() as i32;
+    pub const CODE: i32 = offset_of!(Frame, code) as i32;
+    pub const GENERATOR: i32 = offset_of!(Frame, generator) as i32;
+    pub const BASE: i32 = offset_of!(Frame, base) as i32;
+    pub const PC: i32 = offset_of!(Frame, pc) as i32;
+    pub const RESULT: i32 = offset_of!(Frame, result) as i32;
+    pub const NEW_TARGET: i32 = offset_of!(Frame, new_target) as i32;
+
+    pub const ENV: i32 = offset_of!(Closure, env) as i32;
+    pub const CLOSURE_CODE: i32 = offset_of!(Closure, code) as i32;
+
+    pub const ENTRIES: i32 = (offset_of!(Code, head) + offset_of!(Head, entries)) as i32;
+    pub const REGISTERS: i32 = (offset_of!(Code, head) + offset_of!(Head, registers)) as i32;
+    pub const PARAMS: i32 = (offset_of!(Code, head) + offset_of!(Head, params)) as i32;
+    pub const FLAGS: i32 = (offset_of!(Code, head) + offset_of!(Head, flags)) as i32;
+    pub const SIMPLE: i8 = super::SIMPLE as i8;
+    pub const SLOPPY: i8 = super::SLOPPY as i8;
 }

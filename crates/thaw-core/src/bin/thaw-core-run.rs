@@ -14,7 +14,12 @@ fn main() -> std::process::ExitCode {
         }
     };
     let stress = std::env::var_os("THAW_CORE_GC_STRESS").is_some();
-    let jit = std::env::var_os("THAW_CORE_JIT").is_none_or(|v| v != "0");
+    // 0: never compile; a number: compile a function once it has run that often
+    let jit = match std::env::var("THAW_CORE_JIT") {
+        Ok(v) if v == "0" => None,
+        Ok(v) => Some(v.parse().unwrap_or(0)),
+        Err(_) => Some(thaw_core::HOT),
+    };
     let outcome = thaw_core::run_script(&source, stress, jit);
     print!("{}", outcome.out);
     match outcome.error {
