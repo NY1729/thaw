@@ -34,11 +34,10 @@ impl Hasher for Fx {
     }
     // a word at a time: the text of every computed property key passes here
     fn write(&mut self, bytes: &[u8]) {
-        let mut words = bytes.chunks_exact(8);
-        for w in &mut words {
-            self.write_u64(u64::from_ne_bytes(w.try_into().expect("eight bytes")));
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.write_u64(u64::from_ne_bytes(*w));
         }
-        let rest = words.remainder();
         if !rest.is_empty() {
             let mut last = [0; 8];
             last[..rest.len()].copy_from_slice(rest);
