@@ -2,10 +2,12 @@
 //! sees them. A value a native makes and keeps across another allocation stays in a local (the stack is scanned),
 //! never in a `Vec`.
 
+use crate::interp::index_of;
 use crate::interp::{Vm, R};
-use crate::object::{object, Class, ACCESSOR, HIDDEN};
+use crate::object::{object, Class, ACCESSOR, FIXED, FROZEN, HIDDEN, NOT_EXTENSIBLE, READONLY};
 use crate::ops;
 use crate::string::{description, is_string, is_symbol, key_units, units};
+use crate::table;
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 use crate::value::Value;
@@ -219,6 +221,212 @@ unsafe fn error_to_string(vm: &mut Vm, this: Value) -> R<Value> {
     Ok(vm.string(&both))
 }
 
+/// The field `name` of a property descriptor, if it has one, inherited ones too.
+unsafe fn field(vm: &mut Vm, descriptor: Value, name: &str) -> R<Option<Value>> {
+    let key = vm.rt.atom(name);
+    if vm.rt.lookup(descriptor, key).is_none() {
+        return Ok(None);
+    }
+    vm.get(descriptor, key).map(Some)
+}
+
+unsafe fn define_property(vm: &mut Vm, o: Value, key: Value, descriptor: Value) -> R<Value> {
+    if vm.class(o).is_none() {
+        return Err(vm.error("TypeError", "Object.defineProperty called on non-object"));
+    }
+    if vm.class(descriptor).is_none() {
+        return Err(vm.error("TypeError", "Property description must be an object"));
+    }
+    let key = vm.property_key(key)?;
+    let value = field(vm, descriptor, "value")?;
+    let get = field(vm, descriptor, "get")?;
+    let set = field(vm, descriptor, "set")?;
+    let mut flags = [None; 3];
+    for (flag, name) in flags
+        .iter_mut()
+        .zip(["writable", "enumerable", "configurable"])
+    {
+        *flag = field(vm, descriptor, name)?.map(ops::truthy);
+    }
+    let [writable, enumerable, configurable] = flags;
+    let accessor = get.is_some() || set.is_some();
+    if accessor && (value.is_some() || writable.is_some()) {
+        return Err(vm.error("TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"));
+    }
+    for f in [get, set].into_iter().flatten() {
+        if f != Value::UNDEFINED && !vm.callable(f) {
+            return Err(vm.error("TypeError", "Getter and setter must be functions"));
+        }
+    }
+    if vm.class(o) == Some(Class::Array) {
+        let name = key_units(key);
+        if index_of(name).is_some() || units(vm.rt.atom("length")) == name {
+            // ponytail: elements are plain values; only the descriptor that says so is supported
+            if accessor || [writable, enumerable, configurable] != [Some(true); 3] {
+                return Err(vm.error("Error", "unsupported: defineProperty on array elements"));
+            }
+            if let Some(v) = value {
+                vm.set(o, key, v)?;
+            }
+            return Ok(o);
+        }
+    }
+    let existing = vm.rt.own(o, key);
+    let (old, mut attrs) = match existing {
+        Some((v, attrs)) => (Some(v), attrs),
+        None => (None, HIDDEN | READONLY | FIXED),
+    };
+    let was_accessor = old.is_some() && attrs & ACCESSOR != 0;
+    let becomes_accessor = accessor || was_accessor && value.is_none() && writable.is_none();
+    if existing.is_none() && object(o).flags & NOT_EXTENSIBLE != 0 {
+        return Err(vm.error(
+            "TypeError",
+            "Cannot define property, object is not extensible",
+        ));
+    }
+    if existing.is_some() && attrs & FIXED != 0 {
+        // only a writable data property can still change: its value, or to read only
+        let same = |new: Option<bool>, bit: u8, means: bool| {
+            new.is_none_or(|n| n == ((attrs & bit != 0) == means))
+        };
+        let mut allowed = configurable != Some(true)
+            && same(enumerable, HIDDEN, false)
+            && becomes_accessor == was_accessor;
+        if was_accessor {
+            let pair = vm.elements(old.expect("existing"));
+            allowed &= get.is_none_or(|g| g == pair[0]) && set.is_none_or(|s| s == pair[1]);
+        } else if attrs & READONLY != 0 {
+            allowed &= writable != Some(true)
+                && value.is_none_or(|v| ops::strict_equals(v, old.expect("existing")));
+        }
+        if !allowed {
+            let name = vm.describe(key);
+            return Err(vm.error("TypeError", &format!("Cannot redefine property: {name}")));
+        }
+    }
+    for (flag, bit) in [
+        (writable, READONLY),
+        (enumerable, HIDDEN),
+        (configurable, FIXED),
+    ] {
+        match flag {
+            Some(true) => attrs &= !bit,
+            Some(false) => attrs |= bit,
+            None => {}
+        }
+    }
+    let slot = if becomes_accessor {
+        let pair = vm.array(2);
+        for (at, new) in [get, set].into_iter().enumerate() {
+            let kept = match old {
+                Some(old) if was_accessor => vm.elements(old)[at],
+                _ => Value::UNDEFINED,
+            };
+            vm.push(pair, new.unwrap_or(kept))?;
+        }
+        attrs = (attrs | ACCESSOR) & !READONLY;
+        pair
+    } else {
+        if was_accessor {
+            attrs &= !ACCESSOR;
+            if writable.is_none() {
+                attrs |= READONLY;
+            }
+        }
+        value.unwrap_or(if was_accessor {
+            Value::UNDEFINED
+        } else {
+            old.unwrap_or(Value::UNDEFINED)
+        })
+    };
+    vm.rt.define(o, key, slot, attrs);
+    std::hint::black_box(slot);
+    Ok(o)
+}
+
+unsafe fn own_descriptor(vm: &mut Vm, o: Value, key: Value) -> R<Value> {
+    if ops::nullish(o) {
+        return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
+    }
+    let key = vm.property_key(key)?;
+    let name = key_units(key);
+    let class = vm.class(o);
+    let found = match class {
+        Some(_) => vm.rt.own(o, key),
+        None => None,
+    };
+    let found = match found {
+        Some(found) => Some(found),
+        None => {
+            // what is not kept as a property: indices and `length`, a function's `name` and `length`
+            let length = vm.rt.atom("length") == key;
+            let indexed = class == Some(Class::Array) || is_string(o);
+            let element = indexed && index_of(name).is_some();
+            let intrinsic = class == Some(Class::Function) && (length || key == vm.rt.atom("name"));
+            let past_end = element && index_of(name).is_some_and(|i| i >= length_of(vm, o));
+            if past_end || !(element || indexed && length || intrinsic) {
+                None
+            } else {
+                let frozen = class.is_some() && object(o).flags & FROZEN != 0;
+                let attrs = if element && class.is_some() {
+                    if frozen {
+                        FIXED | READONLY
+                    } else {
+                        0
+                    }
+                } else if element {
+                    FIXED | READONLY
+                } else if intrinsic {
+                    HIDDEN | READONLY
+                } else if class.is_some() && !frozen {
+                    HIDDEN | FIXED
+                } else {
+                    HIDDEN | FIXED | READONLY
+                };
+                Some((vm.get(o, key)?, attrs))
+            }
+        }
+    };
+    let Some((value, attrs)) = found else {
+        return Ok(Value::UNDEFINED);
+    };
+    let out = vm.plain();
+    let put = |vm: &mut Vm, name: &str, v: Value| {
+        let k = vm.rt.atom(name);
+        vm.rt.set(out, k, v);
+    };
+    if attrs & ACCESSOR != 0 {
+        let (get, set) = (vm.elements(value)[0], vm.elements(value)[1]);
+        put(vm, "get", get);
+        put(vm, "set", set);
+    } else {
+        put(vm, "value", value);
+        put(vm, "writable", Value::bool(attrs & READONLY == 0));
+    }
+    put(vm, "enumerable", Value::bool(attrs & HIDDEN == 0));
+    put(vm, "configurable", Value::bool(attrs & FIXED == 0));
+    std::hint::black_box(value);
+    Ok(out)
+}
+
+unsafe fn length_of(vm: &mut Vm, o: Value) -> usize {
+    if is_string(o) {
+        units(o).len()
+    } else {
+        vm.elements(o).len()
+    }
+}
+
+/// The collection that the first argument is.
+unsafe fn table_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a mut table::Table> {
+    let o = arg(args, 0);
+    let found = match vm.class(o) {
+        Some(Class::Plain) => table::of(object(o).internal),
+        _ => None,
+    };
+    found.ok_or_else(|| vm.error("TypeError", "Method called on incompatible receiver"))
+}
+
 unsafe fn join(vm: &mut Vm, this: Value, args: &[Value]) -> R<Value> {
     let a = array_this(vm, this)?;
     let separator = match arg(args, 0) {
@@ -275,6 +483,9 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
             (parts, '[', ']')
         }
         Some(Class::Plain) if depth < 2 => {
+            if table::of(object(v).internal).is_some() {
+                return Err(vm.error("Error", "unsupported: console.log of a collection"));
+            }
             let prefix = class_prefix(vm, v)?;
             if vm.rt.enumerable(v).into_iter().any(is_symbol) {
                 return Err(vm.error("Error", "unsupported: console.log of a symbol key"));
@@ -396,6 +607,90 @@ natives! {
         }
         Ok(description(v))
     },
+    Core "tableNew" |vm, _, _, args| {
+        let o = arg(args, 0);
+        if vm.class(o) != Some(Class::Plain) {
+            return Err(vm.error("TypeError", "not a collection"));
+        }
+        object(o).internal = vm.rt.table();
+        Ok(Value::UNDEFINED)
+    },
+    Core "tableSize" |vm, _, _, args| Ok(Value::number(table_of(vm, args)?.len() as f64)),
+    Core "tableGet" |vm, _, _, args| Ok(table_of(vm, args)?.get(arg(args, 1)).unwrap_or(Value::UNDEFINED)),
+    Core "tableHas" |vm, _, _, args| Ok(Value::bool(table_of(vm, args)?.get(arg(args, 1)).is_some())),
+    Core "tableSet" |vm, _, _, args| {
+        table_of(vm, args)?.set(arg(args, 1), arg(args, 2));
+        Ok(Value::UNDEFINED)
+    },
+    Core "tableDelete" |vm, _, _, args| Ok(Value::bool(table_of(vm, args)?.delete(arg(args, 1)))),
+    Core "tableClear" |vm, _, _, args| {
+        table_of(vm, args)?.clear();
+        Ok(Value::UNDEFINED)
+    },
+    // `[number, key, value]` of the first entry numbered `from` or later
+    Core "tableEntry" |vm, _, _, args| {
+        let from = number(vm, args, 1)? as u64;
+        let Some((at, k, v)) = table_of(vm, args)?.entry(from) else { return Ok(Value::UNDEFINED) };
+        let out = vm.array(3);
+        for part in [Value::number(at as f64), k, v] {
+            vm.push(out, part)?;
+        }
+        Ok(out)
+    },
+    Core "defineProperty" |vm, _, _, args| define_property(vm, arg(args, 0), arg(args, 1), arg(args, 2)),
+    Core "getOwnPropertyDescriptor" |vm, _, _, args| own_descriptor(vm, arg(args, 0), arg(args, 1)),
+    // every own key, hidden ones too: the strings if the second argument is false, else the symbols
+    Core "ownKeys" |vm, _, _, args| {
+        let o = arg(args, 0);
+        let symbols = ops::truthy(arg(args, 1));
+        let mut keys = Vec::new();
+        if !symbols && (vm.class(o) == Some(Class::Array) || is_string(o)) {
+            keys = vm.own_keys(o);
+            keys.retain(|&k| index_of(units(k)).is_some());
+            keys.push(vm.rt.atom("length"));
+        }
+        if vm.class(o).is_some() {
+            let named = vm.rt.keys(o).into_iter();
+            keys.extend(named.filter(|&k| is_symbol(k) == symbols));
+        }
+        let out = vm.array(keys.len());
+        for k in keys {
+            vm.push(out, k)?;
+        }
+        Ok(out)
+    },
+    // 0 no more additions, 1 sealed, 2 frozen
+    Core "restrict" |vm, _, _, args| {
+        let o = arg(args, 0);
+        let level = number(vm, args, 1)? as u8;
+        if vm.class(o).is_some() {
+            vm.rt.restrict(o, [0, FIXED, FIXED | READONLY][level.min(2) as usize]);
+            if level == 2 {
+                object(o).flags |= FROZEN;
+            }
+        }
+        Ok(o)
+    },
+    // whether `restrict` of that level would change nothing
+    Core "restricted" |vm, _, _, args| {
+        let o = arg(args, 0);
+        let level = number(vm, args, 1)? as u8;
+        if vm.class(o).is_none() {
+            return Ok(Value::TRUE);
+        }
+        let flags = object(o).flags;
+        let mut is = flags & NOT_EXTENSIBLE != 0;
+        if level > 0 {
+            is &= vm.rt.keys(o).into_iter().all(|k| {
+                let (_, attrs) = vm.rt.own(o, k).expect("its own key");
+                attrs & FIXED != 0 && (level < 2 || attrs & (READONLY | ACCESSOR) != 0)
+            });
+            if vm.class(o) == Some(Class::Array) && object(o).length > 0 {
+                is &= level < 2 && flags & NOT_EXTENSIBLE != 0 || flags & FROZEN != 0;
+            }
+        }
+        Ok(Value::bool(is))
+    },
     Core "getPrototypeOf" |vm, _, _, args| {
         let v = arg(args, 0);
         Ok(match vm.class(v) {
@@ -403,6 +698,7 @@ natives! {
             None if is_string(v) => vm.string_proto,
             None if v.is_number() => vm.number_proto,
             None if is_symbol(v) => vm.symbol_proto,
+            None if v.as_bool().is_some() => vm.boolean_proto,
             None if ops::nullish(v) => {
                 return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
             }
@@ -639,7 +935,10 @@ pub(crate) fn install(vm: &mut Vm) {
             ("functionProto", vm.function_proto),
             ("stringProto", vm.string_proto),
             ("numberProto", vm.number_proto),
+            ("arrayProto", vm.array_proto),
+            ("objectProto", vm.object_proto),
             ("symbolProto", vm.symbol_proto),
+            ("booleanProto", vm.boolean_proto),
             ("iterator", vm.iterator_symbol),
         ] {
             let key = vm.rt.atom(name);

@@ -15,6 +15,7 @@ mod jit;
 pub mod object;
 mod ops;
 pub mod string;
+mod table;
 pub mod value;
 
 use std::collections::HashMap;
@@ -55,10 +56,11 @@ pub(crate) const SLOTS: u8 = 3;
 pub(crate) const ENV: u8 = 4;
 pub(crate) const CLOSURE: u8 = 5;
 pub(crate) const SYMBOL: u8 = 6;
+pub(crate) const TABLE: u8 = 7;
 
 pub use interp::{run_script, Outcome};
 
-static TYPES: [CellType; 7] = [
+static TYPES: [CellType; 8] = [
     string::TYPE,
     object::SHAPE_TYPE,
     object::OBJECT_TYPE,
@@ -66,6 +68,7 @@ static TYPES: [CellType; 7] = [
     interp::ENV_TYPE,
     interp::CLOSURE_TYPE,
     string::SYMBOL_TYPE,
+    table::TYPE,
 ];
 
 /// One realm's heap and the tables rooted in it.
