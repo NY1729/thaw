@@ -39,6 +39,15 @@ macro_rules! natives {
     };
 }
 
+/// The time value of the Date `o`.
+unsafe fn time_of(vm: &mut Vm, o: Value) -> R<Value> {
+    let time = match vm.class(o) {
+        Some(Class::Plain) if object(o).internal.is_number() => Some(object(o).internal),
+        _ => None,
+    };
+    time.ok_or_else(|| vm.error("TypeError", "this is not a Date object."))
+}
+
 fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).copied().unwrap_or(Value::UNDEFINED)
 }
@@ -901,13 +910,19 @@ natives! {
         object(o).internal = Value::number(t);
         Ok(Value::number(t))
     },
-    Core "dateGet" |vm, _, _, args| {
-        let o = arg(args, 0);
-        let time = match vm.class(o) {
-            Some(Class::Plain) if object(o).internal.is_number() => Some(object(o).internal),
-            _ => None,
-        };
-        time.ok_or_else(|| vm.error("TypeError", "this is not a Date object."))
+    Core "dateGet" |vm, _, _, args| time_of(vm, arg(args, 0)),
+    // a getter in one call: `(date, field, utc)`
+    Core "dateRead" |vm, _, _, args| {
+        let time = time_of(vm, arg(args, 0))?;
+        let mut t = vm.to_number(time)?;
+        if t.is_nan() {
+            return Ok(time);
+        }
+        if arg(args, 2) != Value::TRUE {
+            t += offset(vm, t)? * 60_000.0;
+        }
+        let at = number(vm, args, 1)? as usize;
+        Ok(Value::number(date::parts(t)[at.min(7)]))
     },
     Core "now" |_, _, _, _| {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

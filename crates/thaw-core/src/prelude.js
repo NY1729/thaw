@@ -1950,10 +1950,10 @@
     },
   });
   const names = ['FullYear', 'Month', 'Date', 'Hours', 'Minutes', 'Seconds', 'Milliseconds'];
+  const dateRead = core.dateRead;
   const getter = (at, utc) =>
     function () {
-      const t = time(this);
-      return t !== t ? NaN : dateField(utc ? t : toLocal(t), at);
+      return dateRead(this, at, utc);
     };
   // a setter takes its own field and those after it in the same group (date or time)
   const setter = (at, count, utc) =>
