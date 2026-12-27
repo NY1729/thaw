@@ -1616,3 +1616,20 @@ fn builtin_invalid_argument_types_throw_node_errors() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
+
+#[test]
+fn fs_streams_look_up_reassigned_operations_and_promisify_names_read_results() {
+    let dir = temp_registry("builtin_fs_stream_late_ops");
+    fs::write(
+        dir.join("index.js"),
+        r#"var fs = require('node:fs'), util = require('node:util'); module.exports = async function(root) { var path = root + '/late.txt', calls = [], open = fs.open, write = fs.write, read = fs.read; fs.open = function() { calls.push('open'); return open.apply(fs, arguments); }; fs.write = function() { calls.push('write'); return write.apply(fs, arguments); }; fs.read = function() { calls.push('read'); return read.apply(fs, arguments); }; await new Promise(function(resolve, reject) { var out = fs.createWriteStream(path); out.on('error', reject); out.on('close', resolve); out.end('ab'); }); var text = await new Promise(function(resolve, reject) { var input = fs.createReadStream(path, { encoding: 'utf8' }), seen = ''; input.on('error', reject); input.on('data', function(chunk) { seen += chunk; }); input.on('end', function() { resolve(seen); }); }); fs.open = open; fs.write = write; fs.read = read; var fd = fs.openSync(path, 'r'), result = await util.promisify(fs.read)(fd, Buffer.alloc(2), 0, 2, 0); fs.closeSync(fd); return [calls, text, result.bytesRead, result.buffer.toString()]; };"#,
+    )
+    .unwrap();
+    let empty_node_modules = temp_registry("builtin_fs_stream_late_ops_modules");
+    let (bundle, ..) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    let result = run_js_with_args(&bundle, vec![thaw_js::host::Native::Str(dir.to_string_lossy().into_owned())]);
+    assert_eq!(result, r#"[["open","write","open","read","read"],"ab",2,"ab"]"#);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_node_modules);
+}
