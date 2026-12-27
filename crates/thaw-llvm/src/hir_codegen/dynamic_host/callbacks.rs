@@ -1137,7 +1137,11 @@ impl<'ctx> HirCompiler<'ctx> {
         String,
     > {
         let optional_args = std::mem::take(&mut self.optional_native_args);
-        let non_escaping_json = std::mem::take(&mut self.callback_non_escaping_json);
+        let mut non_escaping_json = std::mem::take(&mut self.callback_non_escaping_json);
+        // An async body runs on after the adapter returned, so no argument may be released with the call.
+        if matches!(ret, HirType::Promise(_)) {
+            non_escaping_json.clear();
+        }
         let graph_native_method = graph_mode && !method_mode;
         let callback_name = format!("__thaw_napi_value_callback_{}", self.next_lambda);
         self.next_lambda += 1;
