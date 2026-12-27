@@ -39,6 +39,40 @@ macro_rules! natives {
     };
 }
 
+/// The receiver and the search string of `includes`, `startsWith` and `endsWith`.
+unsafe fn searched(vm: &mut Vm, this: Value, pattern: Value) -> R<(Value, Value)> {
+    if ops::nullish(this) {
+        return Err(vm.error(
+            "TypeError",
+            "String.prototype method called on null or undefined",
+        ));
+    }
+    if vm.class(pattern).is_some() && !vm.callable(pattern) {
+        return Err(vm.error("Error", "unsupported: a pattern object"));
+    }
+    let s = vm.to_string(this)?;
+    Ok((s, vm.to_string(pattern)?))
+}
+
+/// An index into a string of `len` units: `otherwise` when not given, kept within the string.
+unsafe fn position(vm: &mut Vm, v: Value, otherwise: f64, len: usize) -> R<usize> {
+    let n = match v {
+        Value::UNDEFINED => otherwise,
+        v => vm.to_number(v)?,
+    };
+    // NaN and negative positions are 0
+    Ok((n.max(0.0) as usize).min(len))
+}
+
+/// The time value of the Date `o`.
+unsafe fn time_of(vm: &mut Vm, o: Value) -> R<Value> {
+    let time = match vm.class(o) {
+        Some(Class::Plain) if object(o).internal.is_number() => Some(object(o).internal),
+        _ => None,
+    };
+    time.ok_or_else(|| vm.error("TypeError", "this is not a Date object."))
+}
+
 fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).copied().unwrap_or(Value::UNDEFINED)
 }
@@ -431,6 +465,14 @@ unsafe fn regexp_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a regexp::Regexp> {
 
 unsafe fn offset(vm: &mut Vm, t: f64) -> R<f64> {
     date::offset_minutes(t).ok_or_else(|| vm.error("Error", "unsupported: local time here"))
+}
+
+/// Where `needle`, which is not empty, first is in `hay`.
+fn search(hay: &[u16], needle: &[u16]) -> Option<usize> {
+    let (first, rest) = needle.split_first()?;
+    let last = hay.len().checked_sub(needle.len())?;
+    // the first unit alone rules out nearly every position, without a call to compare
+    (0..=last).find(|&i| hay[i] == *first && hay[i + 1..].starts_with(rest))
 }
 
 fn find(re: &regexp::Regexp, text: &[u16], from: usize) -> Option<regress::Match> {
@@ -893,13 +935,19 @@ natives! {
         object(o).internal = Value::number(t);
         Ok(Value::number(t))
     },
-    Core "dateGet" |vm, _, _, args| {
-        let o = arg(args, 0);
-        let time = match vm.class(o) {
-            Some(Class::Plain) if object(o).internal.is_number() => Some(object(o).internal),
-            _ => None,
-        };
-        time.ok_or_else(|| vm.error("TypeError", "this is not a Date object."))
+    Core "dateGet" |vm, _, _, args| time_of(vm, arg(args, 0)),
+    // a getter in one call: `(date, field, utc)`
+    Core "dateRead" |vm, _, _, args| {
+        let time = time_of(vm, arg(args, 0))?;
+        let mut t = vm.to_number(time)?;
+        if t.is_nan() {
+            return Ok(time);
+        }
+        if arg(args, 2) != Value::TRUE {
+            t += offset(vm, t)? * 60_000.0;
+        }
+        let at = number(vm, args, 1)? as usize;
+        Ok(Value::number(date::parts(t)[at.min(7)]))
     },
     Core "now" |_, _, _, _| {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -973,6 +1021,26 @@ natives! {
         std::hint::black_box(s);
         Ok(out)
     },
+    // whether `exec` reads and writes `lastIndex`
+    Core "regexpTracked" |vm, _, _, args| Ok(Value::bool(regexp_of(vm, args)?.flags.contains(['g', 'y']))),
+    // the text of every match of a global expression, or null
+    Core "regexpMatch" |vm, _, _, args| {
+        let re = regexp_of(vm, args)?;
+        let s = vm.to_string(arg(args, 1))?;
+        let text = units(s);
+        let out = vm.array(0);
+        let mut from = 0;
+        while let Some(m) = find(re, text, from) {
+            let part = vm.rt.string(&text[m.range()]);
+            vm.push(out, part)?;
+            from = if m.end() == m.start() { advance(re, text, m.end()) } else { m.end() };
+            if from > text.len() {
+                break;
+            }
+        }
+        std::hint::black_box(s);
+        Ok(if object(out).length == 0 { Value::NULL } else { out })
+    },
     Core "regexpSplit" |vm, _, _, args| {
         let re = regexp_of(vm, args)?;
         let s = vm.to_string(arg(args, 1))?;
@@ -1028,7 +1096,7 @@ natives! {
             let next = match separator.len() {
                 // every code unit on its own
                 0 => (done < text.len()).then_some(done + 1),
-                n => text[done..].windows(n).position(|w| w == separator).map(|at| done + at),
+                _ => search(&text[done..], separator).map(|at| done + at),
             };
             let (end, after) = match next {
                 Some(at) if separator.is_empty() => (at, at),
@@ -1124,10 +1192,12 @@ natives! {
         let flags = &regexp_of(vm, args)?.flags;
         Ok(vm.rt.atom(flags))
     },
-    // the first match at or after the index (only at it when sticky): `[start, end, captures, groups]`
-    // whether an expression that keeps no `lastIndex` matches anywhere
+    // whether an expression that keeps no `lastIndex` matches anywhere, or null for one that keeps it
     Core "regexpTest" |vm, _, _, args| {
         let re = regexp_of(vm, args)?;
+        if re.flags.contains(['g', 'y']) {
+            return Ok(Value::NULL);
+        }
         let s = vm.to_string(arg(args, 1))?;
         let found = find(re, units(s), 0).is_some();
         std::hint::black_box(s);
@@ -1143,7 +1213,7 @@ natives! {
         }
         let mut out = Vec::new();
         let mut done = 0;
-        while let Some(at) = text[done..].windows(needle.len()).position(|w| w == needle) {
+        while let Some(at) = search(&text[done..], needle) {
             out.extend_from_slice(&text[done..done + at]);
             out.extend_from_slice(with);
             done += at + needle.len();
@@ -1158,6 +1228,7 @@ natives! {
         std::hint::black_box((s, pattern));
         Ok(vm.rt.string(&out))
     },
+    // what `exec` gives for the first match at or after the index (only at it when sticky)
     Core "regexpExec" |vm, _, _, args| {
         let re = regexp_of(vm, args)?;
         let s = vm.to_string(arg(args, 1))?;
@@ -1169,12 +1240,15 @@ natives! {
         };
         let captures = captures(vm, text, &m)?;
         let groups = groups(vm, text, &m);
-        let out = vm.array(4);
-        for part in [Value::number(m.start() as f64), Value::number(m.end() as f64), captures, groups] {
-            vm.push(out, part)?;
+        for (key, value) in [
+            (vm.names.index, Value::int(m.start() as i32)),
+            (vm.names.input, s),
+            (vm.names.groups, groups),
+        ] {
+            vm.rt.set(captures, key, value);
         }
         std::hint::black_box((s, captures, groups));
-        Ok(out)
+        Ok(captures)
     },
     Core "getPrototypeOf" |vm, _, _, args| {
         let v = arg(args, 0);
@@ -1382,6 +1456,29 @@ natives! {
         let unit = (i >= 0.0).then(|| units(s).get(i as usize).copied()).flatten();
         Ok(vm.rt.string(unit.as_slice()))
     },
+    StringProto "includes" |vm, _, this, args| {
+        let (s, needle) = searched(vm, this, arg(args, 0))?;
+        let from = position(vm, arg(args, 1), 0.0, units(s).len())?;
+        let hay = &units(s)[from..];
+        let found = units(needle).is_empty() || search(hay, units(needle)).is_some();
+        std::hint::black_box((s, needle));
+        Ok(Value::bool(found))
+    },
+    StringProto "startsWith" |vm, _, this, args| {
+        let (s, needle) = searched(vm, this, arg(args, 0))?;
+        let at = position(vm, arg(args, 1), 0.0, units(s).len())?;
+        let found = units(s)[at..].starts_with(units(needle));
+        std::hint::black_box((s, needle));
+        Ok(Value::bool(found))
+    },
+    StringProto "endsWith" |vm, _, this, args| {
+        let (s, needle) = searched(vm, this, arg(args, 0))?;
+        let len = units(s).len();
+        let end = position(vm, arg(args, 1), len as f64, len)?;
+        let found = units(s)[..end].ends_with(units(needle));
+        std::hint::black_box((s, needle));
+        Ok(Value::bool(found))
+    },
     StringProto "indexOf" |vm, _, this, args| {
         if ops::nullish(this) {
             return Err(vm.error("TypeError", "String.prototype.indexOf called on null or undefined"));
@@ -1397,7 +1494,7 @@ natives! {
         let from = (from.max(0.0) as usize).min(hay.len());
         let at = match needle.len() {
             0 => Some(from),
-            n => hay[from..].windows(n).position(|w| w == needle).map(|i| from + i),
+            _ => search(&hay[from..], needle).map(|i| from + i),
         };
         Ok(Value::number(at.map_or(-1.0, |i| i as f64)))
     },

@@ -59,12 +59,25 @@ pub(crate) fn make(fields: [f64; 7]) -> f64 {
 
 #[cfg(unix)]
 pub(crate) fn offset_minutes(ms: f64) -> Option<f64> {
+    use std::cell::Cell;
+    // by quarter hour, for programs that move among a few dates
+    thread_local!(static SEEN: [Cell<Option<(libc::time_t, f64)>>; 64] = const { [const { Cell::new(None) }; 64] });
     let seconds = (ms / 1000.0).floor() as libc::time_t;
+    // zones change their offset on a quarter of an hour, and glibc reads the zone's rule again on every call
+    // ponytail: `TZ` cannot change while a program runs
+    let quarter = seconds.div_euclid(900);
+    // days apart are 96 quarters apart: mix the day in
+    let at = (quarter ^ (quarter >> 6)).rem_euclid(64) as usize;
+    if let Some((_, offset)) = SEEN.with(|s| s[at].get()).filter(|(q, _)| *q == quarter) {
+        return Some(offset);
+    }
     // SAFETY: both pointers are to locals; `localtime_r` fills `parts` or returns null.
-    unsafe {
+    let offset = unsafe {
         let mut parts: libc::tm = std::mem::zeroed();
         (!libc::localtime_r(&seconds, &mut parts).is_null()).then(|| parts.tm_gmtoff as f64 / 60.0)
-    }
+    }?;
+    SEEN.with(|s| s[at].set(Some((quarter, offset))));
+    Some(offset)
 }
 
 #[cfg(not(unix))]

@@ -98,27 +98,24 @@
   };
 
   install(Array.prototype, {
-    forEach(f, ...rest) {
+    forEach(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       for (let i = 0; i < n; i++) if (i in o) f.call(self, o[i], i, o);
     },
-    map(f, ...rest) {
+    map(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       const out = [];
       for (let i = 0; i < n; i++) out.push(f.call(self, o[i], i, o));
       return out;
     },
-    filter(f, ...rest) {
+    filter(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       const out = [];
       for (let i = 0; i < n; i++) {
         if (i in o) {
@@ -128,53 +125,47 @@
       }
       return out;
     },
-    some(f, ...rest) {
+    some(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       for (let i = 0; i < n; i++) if (i in o && f.call(self, o[i], i, o)) return true;
       return false;
     },
-    every(f, ...rest) {
+    every(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       for (let i = 0; i < n; i++) if (i in o && !f.call(self, o[i], i, o)) return false;
       return true;
     },
-    find(f, ...rest) {
+    find(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       for (let i = 0; i < n; i++) {
         const v = o[i];
         if (f.call(self, v, i, o)) return v;
       }
     },
-    findIndex(f, ...rest) {
+    findIndex(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      const self = rest[0];
       for (let i = 0; i < n; i++) if (f.call(self, o[i], i, o)) return i;
       return -1;
     },
-    findLast(f, ...rest) {
+    findLast(f, self = undefined) {
       const o = toObject(this);
       callable(f);
-      const self = rest[0];
       for (let i = toLength(o.length) - 1; i >= 0; i--) {
         const v = o[i];
         if (f.call(self, v, i, o)) return v;
       }
     },
-    findLastIndex(f, ...rest) {
+    findLastIndex(f, self = undefined) {
       const o = toObject(this);
       callable(f);
-      const self = rest[0];
       for (let i = toLength(o.length) - 1; i >= 0; i--) if (f.call(self, o[i], i, o)) return i;
       return -1;
     },
@@ -201,10 +192,10 @@
       for (; i >= 0; i--) if (i in o) acc = f(acc, o[i], i, o);
       return acc;
     },
-    indexOf(v, ...rest) {
+    indexOf(v, from = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
-      for (let i = relative(rest[0], n, 0); i < n; i++) if (i in o && o[i] === v) return i;
+      for (let i = relative(from, n, 0); i < n; i++) if (i in o && o[i] === v) return i;
       return -1;
     },
     lastIndexOf(v, ...rest) {
@@ -218,10 +209,13 @@
       for (; i >= 0; i--) if (i in o && o[i] === v) return i;
       return -1;
     },
-    includes(v, ...rest) {
+    includes(v, from = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
-      for (let i = relative(rest[0], n, 0); i < n; i++) if (sameValueZero(o[i], v)) return true;
+      for (let i = relative(from, n, 0); i < n; i++) {
+        const x = o[i];
+        if (x === v || (x !== x && v !== v)) return true;
+      }
       return false;
     },
     at(index) {
@@ -450,7 +444,9 @@
     },
   });
 
+  const text = (v) => (typeof v === 'string' ? v : String(v));
   const thisString = (v) => {
+    if (typeof v === 'string') return v;
     if (v === null || v === undefined) throw new TypeError('String.prototype method called on null or undefined');
     return String(v);
   };
@@ -564,24 +560,6 @@
       if (i < 0) i = p === '' ? 0 : -1;
       for (; i >= 0; i--) if (s.slice(i, i + p.length) === p) return i;
       return -1;
-    },
-    includes(search, ...rest) {
-      plain(search);
-      return thisString(this).indexOf(String(search), rest[0]) !== -1;
-    },
-    startsWith(search, ...rest) {
-      plain(search);
-      const s = thisString(this);
-      const p = String(search);
-      const at = relative(rest[0] < 0 ? 0 : rest[0], s.length, 0);
-      return s.slice(at, at + p.length) === p;
-    },
-    endsWith(search, ...rest) {
-      plain(search);
-      const s = thisString(this);
-      const p = String(search);
-      const end = relative(rest[0] < 0 ? 0 : rest[0], s.length, s.length);
-      return end >= p.length && s.slice(end - p.length, end) === p;
     },
     substring(start, end) {
       const s = thisString(this);
@@ -1133,29 +1111,21 @@
     ).get;
   install(RegExp.prototype, {
     exec(string) {
-      const flags = core.regexpFlags(this);
+      const tracked = core.regexpTracked(this);
       const s = `${string}`;
-      const tracked = flags.includes('g') || flags.includes('y');
       let last = toLength(this.lastIndex);
       if (!tracked) last = 0;
-      const found = last > s.length ? null : core.regexpExec(this, s, last);
-      if (found === null) {
-        if (tracked) this.lastIndex = 0;
-        return null;
-      }
-      if (tracked) this.lastIndex = found[1];
-      const out = found[2];
-      out.index = found[0];
-      out.input = s;
-      out.groups = found[3];
+      const out = last > s.length ? null : core.regexpExec(this, s, last);
+      if (tracked) this.lastIndex = out === null ? 0 : out.index + out[0].length;
       return out;
     },
     test(string) {
-      const flags = core.regexpFlags(this);
-      if (this.exec === builtinExec && !flags.includes('g') && !flags.includes('y')) {
-        return core.regexpTest(this, `${string}`);
+      const s = `${string}`;
+      if (this.exec === builtinExec) {
+        const found = core.regexpTest(this, s);
+        if (found !== null) return found;
       }
-      return this.exec(string) !== null;
+      return this.exec(s) !== null;
     },
     toString() {
       return '/' + this.source + '/' + this.flags;
@@ -1169,6 +1139,28 @@
     [symbolReplace](string, value) {
       const s = `${string}`;
       const v = typeof value === 'function' ? value : String(value);
+      const flags = this.flags;
+      // the built-in global search: take each match as the native code gives it, `[index, captures, groups]`
+      if (this.exec === builtinExec && flags.includes('g') && !flags.includes('y')) {
+        this.lastIndex = 0;
+        const all = core.regexpAll(this, s);
+        let out = '';
+        let done = 0;
+        for (let i = 0; i < all.length; i++) {
+          const found = all[i];
+          const at = found[0];
+          const captures = found[1];
+          const match = captures[0];
+          const groups = found[2];
+          const put =
+            typeof v === 'function' && captures.length === 1 && groups === undefined
+              ? String(v(match, at, s))
+              : replacement(v, match, at, s, captures.slice(1), groups);
+          out += s.slice(done, at) + put;
+          done = at + match.length;
+        }
+        return out + s.slice(done);
+      }
       const found = matches(this, s);
       let out = '';
       let done = 0;
@@ -1188,7 +1180,12 @@
     },
     [symbolMatch](string) {
       const s = `${string}`;
-      if (!this.flags.includes('g')) return this.exec(s);
+      const flags = this.flags;
+      if (!flags.includes('g')) return this.exec(s);
+      if (this.exec === builtinExec && !flags.includes('y')) {
+        this.lastIndex = 0;
+        return core.regexpMatch(this, s);
+      }
       const found = matches(this, s);
       return found.length === 0 ? null : found.map((m) => String(m[0]));
     },
@@ -1839,12 +1836,17 @@
   const toLocal = core.toLocal;
   const toUtc = core.toUtc;
   const fields = (args) => {
-    const n = [];
-    for (let i = 0; i < 7; i++) n.push(i < args.length ? +args[i] : i === 2 ? 1 : 0);
-    let year = n[0];
+    const n = args.length;
+    let year = n > 0 ? +args[0] : 0;
+    const month = n > 1 ? +args[1] : 0;
+    const date = n > 2 ? +args[2] : 1;
+    const hours = n > 3 ? +args[3] : 0;
+    const minutes = n > 4 ? +args[4] : 0;
+    const seconds = n > 5 ? +args[5] : 0;
+    const ms = n > 6 ? +args[6] : 0;
     const whole = toInteger(year);
     if (year === year && whole >= 0 && whole <= 99) year = 1900 + whole;
-    return make(year, n[1], n[2], n[3], n[4], n[5], n[6]);
+    return make(year, month, date, hours, minutes, seconds, ms);
   };
   const padded = (n, width) => {
     let s = `${n < 0 ? -n : n}`;
@@ -1930,10 +1932,10 @@
     },
   });
   const names = ['FullYear', 'Month', 'Date', 'Hours', 'Minutes', 'Seconds', 'Milliseconds'];
+  const dateRead = core.dateRead;
   const getter = (at, utc) =>
     function () {
-      const t = time(this);
-      return t !== t ? NaN : dateField(utc ? t : toLocal(t), at);
+      return dateRead(this, at, utc);
     };
   // a setter takes its own field and those after it in the same group (date or time)
   const setter = (at, count, utc) =>
@@ -2464,4 +2466,10 @@
   const JSON = {};
   install(JSON, { stringify: stringify, parse: parse });
   core.global('JSON', JSON);
+  // the string searches are native for speed; a native function has no `name` or `length` of its own
+  for (const name of ['includes', 'startsWith', 'endsWith']) {
+    const f = String.prototype[name];
+    Object.defineProperty(f, 'name', { value: name, configurable: true });
+    Object.defineProperty(f, 'length', { value: 1, configurable: true });
+  }
 })(__core);
