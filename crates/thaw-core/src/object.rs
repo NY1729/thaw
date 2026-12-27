@@ -16,6 +16,15 @@ const MAX_SHAPED: usize = 128;
 pub(crate) const HIDDEN: u8 = 1;
 /// The slot holds a two-element array cell `[getter, setter]`.
 pub(crate) const ACCESSOR: u8 = 2;
+/// Assignment does not change it.
+pub(crate) const READONLY: u8 = 4;
+/// Neither deleted nor redefined.
+pub(crate) const FIXED: u8 = 8;
+
+/// [`Object::flags`]: no property can be added.
+pub(crate) const NOT_EXTENSIBLE: u8 = 1;
+/// [`Object::flags`]: an array's elements cannot be written either.
+pub(crate) const FROZEN: u8 = 2;
 
 struct Shape {
     proto: Value,
@@ -24,7 +33,7 @@ struct Shape {
     keys: Vec<Value>,
     /// `HIDDEN` and `ACCESSOR` bits, one byte per key.
     attrs: Vec<u8>,
-    transitions: Map<u64, Value>,
+    transitions: Map<(u64, u8), Value>,
     dictionary: bool,
 }
 
@@ -81,6 +90,7 @@ pub(crate) struct Object {
     pub(crate) length: u32,
     capacity: u16,
     pub(crate) class: Class,
+    pub(crate) flags: u8,
 }
 
 const INLINE: usize = std::mem::size_of::<Object>();
@@ -178,6 +188,7 @@ impl Runtime {
                 length: 0,
                 capacity: capacity as u16,
                 class: Class::Plain,
+                flags: 0,
             })
         };
         Value::cell(p)
@@ -213,7 +224,7 @@ impl Runtime {
     /// # Safety
     /// As for [`Runtime::set`].
     pub(crate) unsafe fn define(&mut self, o: Value, key: Value, value: Value, attrs: u8) {
-        if attrs & ACCESSOR != 0 {
+        if attrs & (ACCESSOR | READONLY) != 0 {
             self.epoch += 1;
         }
         match index(o, key) {
@@ -233,8 +244,7 @@ impl Runtime {
     unsafe fn append(&mut self, o: Value, key: Value, value: Value, attrs: u8) {
         let from = object(o).shape;
         let count = shape(from).keys.len();
-        // cells are 8-byte aligned, so the attributes fit below the key's address
-        let edge = key.bits() | attrs as u64;
+        let edge = (key.bits(), attrs);
         let to = match shape(from).transitions.get(&edge) {
             Some(&to) => to,
             None => {
@@ -394,6 +404,35 @@ impl Runtime {
         }
         *slot(o, count - 1) = Value::EMPTY;
         object(o).shape = new;
+        std::hint::black_box(o);
+    }
+
+    /// Every own key, hidden ones too, in insertion order.
+    ///
+    /// # Safety
+    /// `o` is a live object of this runtime.
+    pub(crate) unsafe fn keys(&self, o: Value) -> Vec<Value> {
+        shape(object(o).shape).keys.clone()
+    }
+
+    /// Stop additions to `o`, and give each own property the attributes `add` (`READONLY` not to accessors).
+    ///
+    /// # Safety
+    /// `o` is a live object of this runtime.
+    pub(crate) unsafe fn restrict(&mut self, o: Value, add: u8) {
+        self.epoch += 1;
+        let old = shape(object(o).shape);
+        let (proto, keys, mut attrs) = (old.proto, old.keys.clone(), old.attrs.clone());
+        for a in &mut attrs {
+            *a |= if *a & ACCESSOR != 0 {
+                add & !READONLY
+            } else {
+                add
+            };
+        }
+        // a shape of its own: no cache can hold a way to add to it
+        object(o).shape = self.dictionary(proto, keys, attrs);
+        object(o).flags |= NOT_EXTENSIBLE;
         std::hint::black_box(o);
     }
 

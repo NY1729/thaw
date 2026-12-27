@@ -3,7 +3,7 @@
 //! checks that no accessor or prototype change (`Runtime::epoch`) happened since, as either could bring a setter.
 
 use crate::heap::Heap;
-use crate::object::{object, Class, ACCESSOR};
+use crate::object::{object, Class, ACCESSOR, READONLY};
 use crate::string::units;
 use crate::value::Value;
 use crate::Runtime;
@@ -127,7 +127,7 @@ impl Runtime {
             slot: slot as u32,
             epoch: self.epoch,
         };
-        if attrs & ACCESSOR != 0 {
+        if attrs & (ACCESSOR | READONLY) != 0 {
             return None;
         }
         if now != before {
@@ -135,7 +135,7 @@ impl Runtime {
             let setter = proto.as_cell().is_some()
                 && self
                     .lookup(proto, key)
-                    .is_some_and(|(_, a)| a & ACCESSOR != 0);
+                    .is_some_and(|(_, a)| a & (ACCESSOR | READONLY) != 0);
             if setter || self.is_dictionary(o) || !self.appended(before, now) {
                 return None;
             }

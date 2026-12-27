@@ -34,6 +34,12 @@
     if (typeof f !== 'function') throw new TypeError(typeof f + ' is not a function');
     return f;
   };
+  const weakKey = (v) => {
+    const t = typeof v;
+    if (t !== 'symbol' && t !== 'function' && (t !== 'object' || v === null)) {
+      throw new TypeError('Invalid value used as weak collection key');
+    }
+  };
   const sameValueZero = (a, b) => a === b || (a !== a && b !== b);
 
   function Function() {
@@ -347,7 +353,51 @@
     },
   });
 
+  const defineProperties = (o, properties) => {
+    const from = toObject(properties);
+    const names = [...keys(from), ...core.ownKeys(from, true)];
+    for (let i = 0; i < names.length; i++) core.defineProperty(o, names[i], from[names[i]]);
+    return o;
+  };
+  const create = Object.create;
   install(Object, {
+    create(proto, ...properties) {
+      const o = create(proto);
+      return properties[0] === undefined ? o : defineProperties(o, properties[0]);
+    },
+    defineProperty: core.defineProperty,
+    defineProperties: defineProperties,
+    getOwnPropertyDescriptor: core.getOwnPropertyDescriptor,
+    getOwnPropertyDescriptors(o) {
+      const out = {};
+      const names = [...core.ownKeys(toObject(o), false), ...core.ownKeys(o, true)];
+      for (let i = 0; i < names.length; i++) out[names[i]] = core.getOwnPropertyDescriptor(o, names[i]);
+      return out;
+    },
+    getOwnPropertyNames(o) {
+      return core.ownKeys(toObject(o), false);
+    },
+    getOwnPropertySymbols(o) {
+      return core.ownKeys(toObject(o), true);
+    },
+    preventExtensions(o) {
+      return core.restrict(o, 0);
+    },
+    seal(o) {
+      return core.restrict(o, 1);
+    },
+    freeze(o) {
+      return core.restrict(o, 2);
+    },
+    isExtensible(o) {
+      return (typeof o === 'object' && o !== null || typeof o === 'function') && !core.restricted(o, 0);
+    },
+    isSealed(o) {
+      return core.restricted(o, 1);
+    },
+    isFrozen(o) {
+      return core.restricted(o, 2);
+    },
     getPrototypeOf: core.getPrototypeOf,
     setPrototypeOf: core.setPrototypeOf,
     hasOwn(o, key) {
@@ -648,6 +698,55 @@
     random: core.random,
   });
 
+  // `Object`, `Array` and `Boolean` as functions, with what the VM had put on the plain objects of those names
+  const promote = (name, constructor, prototype) => {
+    const holder = name === 'Object' ? Object : Array;
+    const members = core.ownKeys(holder, false);
+    for (let i = 0; i < members.length; i++) install(constructor, { [members[i]]: holder[members[i]] });
+    install(constructor, { prototype: prototype });
+    install(prototype, { constructor: constructor });
+    core.global(name, constructor);
+  };
+  promote(
+    'Object',
+    function Object(...value) {
+      const v = value[0];
+      if (v === null || v === undefined) return {};
+      if (typeof v === 'object' || typeof v === 'function') return v;
+      throw new Error('unsupported: wrapper objects');
+    },
+    core.objectProto,
+  );
+  promote(
+    'Array',
+    function Array(...items) {
+      if (this !== undefined && core.getPrototypeOf(this) !== core.arrayProto) {
+        throw new Error('unsupported: extending Array');
+      }
+      if (items.length !== 1 || typeof items[0] !== 'number') return items;
+      // ponytail: the elements are `undefined`, not holes, so `map` and `forEach` visit them
+      const out = [];
+      out.length = items[0];
+      return out;
+    },
+    core.arrayProto,
+  );
+  function Boolean(...value) {
+    if (this !== undefined) throw new Error('unsupported: wrapper objects');
+    return !!value[0];
+  }
+  install(core.booleanProto, {
+    constructor: Boolean,
+    toString() {
+      return this ? 'true' : 'false';
+    },
+    valueOf() {
+      return this;
+    },
+  });
+  install(Boolean, { prototype: core.booleanProto });
+  core.global('Boolean', Boolean);
+
   // Symbol; method syntax, so `new Symbol()` throws
   const { Symbol } = {
     Symbol(...description) {
@@ -735,6 +834,160 @@
       return arrayIterator(chars, (o, i) => o[i]);
     },
   });
+
+  // Map and Set: classes, so that they can be extended; the entries live in a table only `core` reaches
+  // ponytail: the weak ones hold their keys strongly; weak cells when a heap profile shows the leak
+  const tableIterator = (source, item) => {
+    core.tableSize(source);
+    let from = 0;
+    let done = false;
+    return makeIterator(() => {
+      const found = done ? undefined : core.tableEntry(source, from);
+      if (found === undefined) {
+        done = true;
+        return { value: undefined, done: true };
+      }
+      from = found[0] + 1;
+      return { value: item(found[1], found[2]), done: false };
+    });
+  };
+  const each = (source, callback, self, item) => {
+    core.tableSize(source);
+    callable(callback);
+    let from = 0;
+    for (;;) {
+      const found = core.tableEntry(source, from);
+      if (found === undefined) return;
+      from = found[0] + 1;
+      callback.call(self, item(found[1], found[2]), found[1], source);
+    }
+  };
+  const first = (k) => k;
+  const second = (k, v) => v;
+
+  class Map {
+    constructor(...init) {
+      core.tableNew(this);
+      const entries = init[0];
+      if (entries !== null && entries !== undefined) {
+        for (const e of entries) {
+          if (typeof e !== 'object' || e === null) throw new TypeError('Iterator value is not an entry object');
+          this.set(e[0], e[1]);
+        }
+      }
+    }
+    get size() {
+      return core.tableSize(this);
+    }
+    get(key) {
+      return core.tableGet(this, key);
+    }
+    has(key) {
+      return core.tableHas(this, key);
+    }
+    set(key, value) {
+      core.tableSet(this, key, value);
+      return this;
+    }
+    delete(key) {
+      return core.tableDelete(this, key);
+    }
+    clear() {
+      core.tableClear(this);
+    }
+    forEach(callback, ...rest) {
+      each(this, callback, rest[0], second);
+    }
+    entries() {
+      return tableIterator(this, (k, v) => [k, v]);
+    }
+    keys() {
+      return tableIterator(this, first);
+    }
+    values() {
+      return tableIterator(this, second);
+    }
+  }
+  install(Map.prototype, { [iterator]: Map.prototype.entries });
+  core.global('Map', Map);
+
+  class Set {
+    constructor(...init) {
+      core.tableNew(this);
+      const values = init[0];
+      if (values !== null && values !== undefined) for (const v of values) this.add(v);
+    }
+    get size() {
+      return core.tableSize(this);
+    }
+    has(value) {
+      return core.tableHas(this, value);
+    }
+    add(value) {
+      core.tableSet(this, value, value);
+      return this;
+    }
+    delete(value) {
+      return core.tableDelete(this, value);
+    }
+    clear() {
+      core.tableClear(this);
+    }
+    forEach(callback, ...rest) {
+      each(this, callback, rest[0], first);
+    }
+    entries() {
+      return tableIterator(this, (k) => [k, k]);
+    }
+    values() {
+      return tableIterator(this, first);
+    }
+  }
+  install(Set.prototype, { keys: Set.prototype.values, [iterator]: Set.prototype.values });
+  core.global('Set', Set);
+
+  class WeakMap {
+    constructor(...init) {
+      core.tableNew(this);
+      const entries = init[0];
+      if (entries !== null && entries !== undefined) for (const e of entries) this.set(e[0], e[1]);
+    }
+    get(key) {
+      return core.tableGet(this, key);
+    }
+    has(key) {
+      return core.tableHas(this, key);
+    }
+    set(key, value) {
+      weakKey(key);
+      core.tableSet(this, key, value);
+      return this;
+    }
+    delete(key) {
+      return core.tableDelete(this, key);
+    }
+  }
+  core.global('WeakMap', WeakMap);
+
+  class WeakSet {
+    constructor(...init) {
+      core.tableNew(this);
+      const values = init[0];
+      if (values !== null && values !== undefined) for (const v of values) this.add(v);
+    }
+    has(value) {
+      return core.tableHas(this, value);
+    }
+    add(value) {
+      weakKey(value);
+      core.tableSet(this, value, value);
+      return this;
+    }
+    delete(value) {
+      return core.tableDelete(this, value);
+    }
+  }
+  core.global('WeakSet', WeakSet);
 
   // JSON
   const hex = '0123456789abcdef';
