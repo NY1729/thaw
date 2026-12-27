@@ -4465,6 +4465,14 @@ impl<'a> FnLowerer<'a> {
                         } else {
                             read
                         };
+                        // An object stays its raw `Optional`: every sink keeps `undefined` from it, and a
+                        // `Json` round trip would replace the instance (and its class identity) with a copy.
+                        let object_payload = matches!(&read, HirExpr::PropAccess(_, HirType::Object(fields), field)
+                            if fields.iter().any(|(name, ty)| name == field
+                                && matches!(ty, HirType::Optional(payload) if matches!(payload.as_ref(), HirType::Object(_)))));
+                        if is_dynamic_read(member.span) && object_payload {
+                            break 'read Ok(read);
+                        }
                         if is_dynamic_read(member.span) && !json_payload {
                             // A sink that keeps `undefined`: the field's raw value as `Json`.
                             break 'read self.optional_read_as_json(read);
