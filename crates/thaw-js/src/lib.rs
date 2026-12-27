@@ -730,18 +730,7 @@ impl ObjData {
             return props.iter().position(|p| &*p.key == key);
         }
         let mut idx = self.raw_props.index.borrow_mut();
-        let index = idx.get_or_insert_with(|| {
-            let tomb = tomb();
-            Box::new(KeyIndex {
-                map: props
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| !Rc::ptr_eq(&p.key, &tomb))
-                    .map(|(i, p)| (p.key.clone(), i))
-                    .collect(),
-                tombstones: false,
-            })
-        });
+        let index = idx.get_or_insert_with(|| KeyIndex::build(&props));
         index.map.get(key).copied()
     }
 
@@ -757,6 +746,7 @@ impl ObjData {
         let Some(i) = self.position_raw(key) else {
             return true;
         };
+        self.raw_props.unstamp();
         let mut props = self.raw_props.v.borrow_mut();
         if need_configurable && !props[i].configurable {
             return false;
@@ -802,6 +792,30 @@ struct KeyIndex {
     map: FxMap<Rc<str>, usize>,
     /// A delete left a tombstone in the vector (here, not in `PropVec`, so `ObjData` keeps its size).
     tombstones: bool,
+    /// V8's prototype validity cell, per object: a number no other key set has ever had, or 0. Every mutable
+    /// borrow of the properties clears it (dropping the index does too), so an equal stamp means the same object
+    /// with the same keys (`propic::set_fast`). Here for the same reason as `tombstones`.
+    stamp: Cell<u32>,
+}
+
+impl KeyIndex {
+    fn build(props: &[Prop]) -> Box<KeyIndex> {
+        let tomb = tomb();
+        Box::new(KeyIndex {
+            map: props
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !Rc::ptr_eq(&p.key, &tomb))
+                .map(|(i, p)| (p.key.clone(), i))
+                .collect(),
+            tombstones: false,
+            stamp: Cell::new(0),
+        })
+    }
+}
+
+thread_local! {
+    static NEXT_STAMP: Cell<u32> = const { Cell::new(1) };
 }
 
 /// An object's own properties plus their key index. `delete` on a large object leaves a tombstone (see `compact`);
@@ -848,6 +862,7 @@ impl PropVec {
 
     pub(crate) fn borrow_mut(&self) -> RefMut<'_, Vec<Prop>> {
         self.compact();
+        self.unstamp();
         self.v.borrow_mut()
     }
 
@@ -860,7 +875,40 @@ impl PropVec {
         &self,
     ) -> Result<RefMut<'_, Vec<Prop>>, std::cell::BorrowMutError> {
         self.compact();
+        self.unstamp();
         self.v.try_borrow_mut()
+    }
+
+    #[inline(always)]
+    fn unstamp(&self) {
+        if let Ok(Some(i)) = self.index.try_borrow().as_deref() {
+            i.stamp.set(0);
+        }
+    }
+
+    /// The stamp the current key set already has, or 0.
+    #[inline]
+    fn cached_stamp(&self) -> u32 {
+        match self.index.try_borrow().as_deref() {
+            Ok(Some(i)) => i.stamp.get(),
+            _ => 0,
+        }
+    }
+
+    /// Give the current key set a stamp; 0 (never cache) once the numbers run out.
+    fn stamp(&self) -> u32 {
+        let (Ok(props), Ok(mut index)) = (self.v.try_borrow(), self.index.try_borrow_mut()) else {
+            return 0;
+        };
+        let index = index.get_or_insert_with(|| KeyIndex::build(&props));
+        if index.stamp.get() == 0 {
+            index.stamp.set(NEXT_STAMP.with(|n| {
+                let s = n.get();
+                n.set(if s == 0 { 0 } else { s.wrapping_add(1) });
+                s
+            }));
+        }
+        index.stamp.get()
     }
 }
 

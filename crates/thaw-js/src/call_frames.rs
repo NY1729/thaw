@@ -104,5 +104,20 @@ impl Interp {
             Ok(arg(a, 1))
         });
         g.declare("__thaw_node_code", f, true);
+        // the `ERR_` code of an error so flagged, read without running a getter or a Proxy trap
+        let f = self.native(|_, _, a| {
+            let v = arg(a, 0);
+            let Value::Object(o) = &v else {
+                return Ok(Value::Undefined);
+            };
+            let flagged = crate::find_own(o, "\0node").is_some();
+            Ok(match crate::find_own(o, "code") {
+                Some((Slot::Data(Value::Str(code)), _)) if flagged && code.starts_with("ERR_") => {
+                    Value::Str(code)
+                }
+                _ => Value::Undefined,
+            })
+        });
+        g.declare("__thaw_node_code_of", f, true);
     }
 }

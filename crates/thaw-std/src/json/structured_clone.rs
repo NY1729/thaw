@@ -379,7 +379,7 @@ fn classify_host_for_clone(lease: &Rc<HostLease>, _mode: CloneMode) -> Result<Ho
         let message = format!("{text} could not be cloned.");
         // Same legacy tagged text the compiled `structuredClone(fn)` throw uses, carrying `code` 25.
         set_host_error(format!(
-            "\u{1}DataCloneError\u{1}{message}\u{5}{{\"code\":25}}"
+            "\u{1}\u{1e}DataCloneError\u{1f}DOMException\u{1f}Error\u{1}{message}\u{5}{{\"code\":25}}"
         ));
         return Err(());
     }

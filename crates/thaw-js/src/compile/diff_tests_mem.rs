@@ -349,3 +349,35 @@ fn getters_read_through_a_site() {
         1,
     );
 }
+
+/// A site that has added a property before must see what the prototype chain gained since: a setter, a read-only
+/// property, a swapped prototype, a delete followed by a new definition.
+#[test]
+fn add_site_cache_sees_later_prototype_changes() {
+    let out = same(
+        r#"
+        function add(o, v) { o.k = v; return o }
+        function own(o) { return String(Object.prototype.hasOwnProperty.call(o, "k")) + ":" + String(o.k) }
+        class A {}
+        class B extends A {}
+        for (let i = 0; i < 3; i++) console.log(own(add(new B(), i)));
+        Object.defineProperty(A.prototype, "k", { configurable: true, set(v) { console.log("set", v) }, get() { return "got" } });
+        console.log(own(add(new B(), 3)));
+        delete A.prototype.k;
+        console.log(own(add(new B(), 4)));
+        Object.defineProperty(Object.prototype, "k", { configurable: true, writable: false, value: "ro" });
+        console.log(own(add(new B(), 5)));
+        delete Object.prototype.k;
+        console.log(own(add(new B(), 6)));
+        const p = {};
+        console.log(own(add(Object.create(p), 7)));
+        Object.setPrototypeOf(B.prototype, { set k(v) { console.log("swapped", v) } });
+        console.log(own(add(new B(), 8)));
+        p.k = 0;
+        Object.freeze(p);
+        console.log(own(add(Object.create(p), 9)));
+        "#,
+        1,
+    );
+    assert_eq!(out[3], "set 3");
+}

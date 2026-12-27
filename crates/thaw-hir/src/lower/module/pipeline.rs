@@ -8,6 +8,11 @@ thread_local! {
     /// The program names `maxByteLength` or `resize`, so a byte view can fall out of bounds; only then do typed-array
     /// and DataView methods check their receiver for that.
     static PROGRAM_USES_RESIZABLE: Cell<bool> = const { Cell::new(false) };
+    /// Method names the program itself can put on a plain object as an own function (`{ test: (v) => .. }`,
+    /// `o.get = fn`). Only for these does a builtin-named call on an `any` receiver check for one.
+    static PROGRAM_OWN_METHODS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Call sites whose builtin arm is being lowered by `lower_own_method_override`.
+    static OWN_METHOD_CHECKED: RefCell<HashSet<swc_common::BytePos>> = RefCell::new(HashSet::new());
     /// Maps a decorated class's own identity marker field name (the
     /// `__thaw_class_identity_<chain>` field every native class carries
     /// as `fields[0]`, see `module/classes.rs`'s `resolve_layout`) to the
@@ -277,6 +282,7 @@ fn lower_module_once(module: &Module) -> Result<HirProgram, String> {
     PROGRAM_DELETES_STACK.with(|flag| flag.set(module_deletes_stack(module)));
     PROGRAM_USES_BIGINT.with(|flag| flag.set(module_uses_bigint(module)));
     PROGRAM_USES_RESIZABLE.with(|flag| flag.set(module_uses_resizable(module)));
+    PROGRAM_OWN_METHODS.with(|names| *names.borrow_mut() = module_own_method_names(module));
     FN_LOCS.with(|locs| locs.borrow_mut().clear());
     CALLBACK_VIA.with(|via| via.borrow_mut().clear());
     let mut normalized = normalize_module_for_lowering(module)?;
@@ -3404,6 +3410,50 @@ fn module_uses_resizable(module: &Module) -> bool {
         }
     }
     let mut finder = Finder(false);
+    module.visit_with(&mut finder);
+    finder.0
+}
+
+/// Property names given a function-valued expression by an object literal, a class field or `x.name = ..`.
+fn module_own_method_names(module: &Module) -> HashSet<String> {
+    fn may_be_function(value: &Expr) -> bool {
+        matches!(value, Expr::Arrow(_) | Expr::Fn(_) | Expr::Ident(_))
+    }
+    fn key_name(key: &swc_ecma_ast::PropName) -> Option<String> {
+        match key {
+            swc_ecma_ast::PropName::Ident(name) => Some(name.sym.to_string()),
+            swc_ecma_ast::PropName::Str(name) => name.value.as_str().map(str::to_string),
+            _ => None,
+        }
+    }
+    struct Finder(HashSet<String>);
+    impl Visit for Finder {
+        fn visit_prop(&mut self, prop: &swc_ecma_ast::Prop) {
+            use swc_ecma_ast::Prop;
+            self.0.extend(match prop {
+                Prop::Method(method) => key_name(&method.key),
+                Prop::KeyValue(entry) if may_be_function(&entry.value) => key_name(&entry.key),
+                Prop::Shorthand(name) => Some(name.sym.to_string()),
+                _ => None,
+            });
+            prop.visit_children_with(self);
+        }
+        fn visit_class_prop(&mut self, prop: &swc_ecma_ast::ClassProp) {
+            if prop.value.as_deref().is_some_and(may_be_function) {
+                self.0.extend(key_name(&prop.key));
+            }
+            prop.visit_children_with(self);
+        }
+        fn visit_assign_expr(&mut self, assign: &swc_ecma_ast::AssignExpr) {
+            if let swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Member(member)) = &assign.left {
+                if let (swc_ecma_ast::MemberProp::Ident(name), true) = (&member.prop, may_be_function(&assign.right)) {
+                    self.0.insert(name.sym.to_string());
+                }
+            }
+            assign.visit_children_with(self);
+        }
+    }
+    let mut finder = Finder(HashSet::new());
     module.visit_with(&mut finder);
     finder.0
 }

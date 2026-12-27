@@ -3817,41 +3817,45 @@ impl<'a> FnLowerer<'a> {
                             );
                         }
                     }
-                    // `server.on('request', cb)` on a typed server: one more request listener. The free function takes
-                    // the record's `__thaw_setNumberOption` closure (it carries the server state) because an FFI argument
-                    // of record type is flattened field by field.
+                    // `server.on('request' | 'checkContinue' | 'checkExpectation', cb)` on a typed server. The free
+                    // function takes the record's `__thaw_setNumberOption` closure (it carries the server state)
+                    // because an FFI argument of record type is flattened field by field.
                     if requested_property == "on"
                         && call.args.len() == 2
                         && call.args.iter().all(|arg| arg.spread.is_none())
-                        && matches!(call.args[0].expr.as_ref(), Expr::Lit(Lit::Str(event)) if event.value == *"request")
                         && matches!(&object_ty, HirType::Object(fields) if fields.iter().any(|(name, _)| name == "__thaw_setNumberOption"))
-                        && self.signatures.contains_key("__thaw_serverOnRequest")
                     {
-                        let handle = Expr::Member(MemberExpr {
-                            span: member.span,
-                            obj: member.obj.clone(),
-                            prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("__thaw_setNumberOption".into(), member.span)),
-                        });
-                        let mut routed = call.clone();
-                        routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
-"__thaw_serverOnRequest"
-                            .into(),
-                            call.span,
-                        ))));
-                        routed.args = vec![
-                            swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(handle) },
-                            call.args[1].clone(),
-                        ];
-                        return self.lower_call(&routed);
+                        let registrar = match call.args[0].expr.as_ref() {
+                            Expr::Lit(Lit::Str(event)) if event.value == *"request" => Some(("__thaw_serverOnRequest", None)),
+                            Expr::Lit(Lit::Str(event)) if event.value == *"checkContinue" => Some(("__thaw_serverOnExpect", Some(true))),
+                            Expr::Lit(Lit::Str(event)) if event.value == *"checkExpectation" => Some(("__thaw_serverOnExpect", Some(false))),
+                            _ => None,
+                        };
+                        if let Some((function, is_continue)) = registrar.filter(|(function, _)| self.signatures.contains_key(*function)) {
+                            let argument = |expr: Expr| swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(expr) };
+                            let handle = Expr::Member(MemberExpr {
+                                span: member.span,
+                                obj: member.obj.clone(),
+                                prop: MemberProp::Ident(swc_ecma_ast::IdentName::new("__thaw_setNumberOption".into(), member.span)),
+                            });
+                            let mut routed = call.clone();
+                            routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(function.into(), call.span))));
+                            routed.args = vec![argument(handle)];
+                            if let Some(is_continue) = is_continue {
+                                routed.args.push(argument(Expr::Lit(Lit::Bool(swc_ecma_ast::Bool { span: call.span, value: is_continue }))));
+                            }
+                            routed.args.push(call.args[1].clone());
+                            return self.lower_call(&routed);
+                        }
                     }
-                    // `server.listen(callback)`: Node's port-less form (an ephemeral port); the typed
-                    // `listen` takes a port first, so route it as `listen(0, callback)`.
+                    // `server.listen()` / `server.listen(callback)`: Node's port-less forms (an ephemeral port); the
+                    // typed `listen` takes a port first, so route them as `listen(0[, callback])`.
                     if requested_property == "listen"
-                        && call.args.len() == 1
-                        && call.args[0].spread.is_none()
+                        && call.args.len() <= 1
+                        && call.args.iter().all(|arg| arg.spread.is_none())
                         && matches!(&object_ty, HirType::Object(fields)
                             if fields.iter().any(|(name, _)| name == "__thaw_listenWithCallback"))
-                        && match call.args[0].expr.as_ref() {
+                        && call.args.first().is_none_or(|first| match first.expr.as_ref() {
                             Expr::Arrow(_) | Expr::Fn(_) => true,
                             Expr::Ident(ident) => {
                                 let resolved = self.resolve_binding(ident.sym.as_ref());
@@ -3867,7 +3871,7 @@ impl<'a> FnLowerer<'a> {
                                 Expr::Member(MemberExpr { prop: MemberProp::Ident(name), .. }) if name.sym.starts_with("mustCall")
                             )),
                             _ => false,
-                        }
+                        })
                     {
                         let mut routed = call.clone();
                         routed.args.insert(
@@ -4739,7 +4743,7 @@ impl<'a> FnLowerer<'a> {
             };
             // `atob`/`btoa` reject bad input with a DOMException-shaped error.
             let failure = if matches!(callee_name.as_str(), "atob" | "btoa") {
-                "\u{1}InvalidCharacterError\u{1}Invalid character\u{5}{\"code\":5}"
+                "\u{1}\u{1e}InvalidCharacterError\u{1f}DOMException\u{1f}Error\u{1}Invalid character\u{5}{\"code\":5}"
             } else {
                 "\u{1}URIError\u{1}URI malformed"
             };
