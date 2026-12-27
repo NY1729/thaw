@@ -1,0 +1,490 @@
+//! Baseline compiler: each bytecode instruction becomes x86-64 code. Frequent cases are inline; the rest call
+//! [`helper`], which runs the instruction as the interpreter would. Native code runs one frame: a call, a return or
+//! a throw goes back to Rust, which enters the code of whatever frame is now on top at its `pc`. So the frames and
+//! the unwinding are the interpreter's.
+
+use dynasmrt::{
+    dynasm, x64::Assembler, AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi,
+    ExecutableBuffer,
+};
+
+use std::cell::Cell;
+
+use crate::cache::Cache;
+use crate::compile::{Binary, Op, Unary};
+use crate::interp::helpers::{call_helper, helper, return_helper, truthy_bits};
+use crate::interp::Vm;
+use crate::object::{CAPACITY_OFFSET, INLINE_OFFSET};
+use crate::value::{Value, DOUBLE_OFFSET, NAN_BITS, NOT_CELL};
+use crate::{Runtime, OBJECT};
+
+/// Load the number in register offset `from` into an xmm register, or go to `slow`.
+macro_rules! double {
+    ($a:ident, $from:expr, $xmm:tt, $tag:expr) => {
+        dynasm!($a
+            ; .arch x64
+            ; mov rax, [rbx + $from]
+            ; mov rdx, rax
+            ; shr rdx, 48
+            ; cmp edx, $tag
+            ; jne >offset
+            ; cvtsi2sd $xmm, eax
+            ; jmp >loaded
+            ; offset:
+            // the top bits of a double are 2 to 0xfffd
+            ; sub edx, 2
+            ; cmp edx, 0xfffc
+            ; jae >slow
+            ; mov rdx, QWORD DOUBLE_OFFSET as i64
+            ; sub rax, rdx
+            ; movq $xmm, rax
+            ; loaded:
+        )
+    };
+}
+
+/// Store xmm0 in register offset `to` as `Value::number` would, and go to `next`.
+fn number(a: &mut Assembler, to: i32, next: DynamicLabel) {
+    dynasm!(a
+        ; .arch x64
+        ; cvttsd2si eax, xmm0
+        ; cvtsi2sd xmm1, eax
+        ; ucomisd xmm0, xmm1
+        ; jne >double
+        ; jp >double
+        // -0 stays a double
+        ; test eax, eax
+        ; jnz >int
+        ; movq rdx, xmm0
+        ; test rdx, rdx
+        ; js >double
+        ; int:
+        ; mov rdx, QWORD Value::int(0).bits() as i64
+        ; or rax, rdx
+        ; mov [rbx + to], rax
+        ; jmp =>next
+        ; double:
+        ; movq rax, xmm0
+        ; ucomisd xmm0, xmm0
+        ; jnp >ordered
+        ; mov rax, QWORD NAN_BITS as i64
+        ; ordered:
+        ; mov rdx, QWORD DOUBLE_OFFSET as i64
+        ; add rax, rdx
+        ; mov [rbx + to], rax
+        ; jmp =>next
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Arithmetic {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+pub(crate) struct Native {
+    buffer: ExecutableBuffer,
+    /// Where each instruction starts.
+    offsets: Vec<AssemblyOffset>,
+}
+
+type Entry = unsafe extern "sysv64" fn(*mut Vm, *mut Value, *const u8);
+
+impl Native {
+    /// Where instruction `pc` starts, to continue there from other native code.
+    pub fn address(&self, pc: usize) -> u64 {
+        self.buffer.ptr(self.offsets[pc]) as u64
+    }
+
+    /// Run the top frame, whose registers are at `regs`, from instruction `pc`.
+    ///
+    /// # Safety
+    /// The top frame of `vm` runs the code this was compiled from, and `pc` is where it stopped.
+    pub unsafe fn run(&self, vm: *mut Vm, regs: *mut Value, pc: usize) {
+        let entry: Entry = std::mem::transmute(self.buffer.ptr(AssemblyOffset(0)));
+        entry(vm, regs, self.buffer.ptr(self.offsets[pc]));
+    }
+}
+
+/// Compile `code`; `None` leaves the function to the interpreter.
+///
+/// `caches` must stay where it is for as long as the code can run.
+pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) -> Option<Native> {
+    let mut a = Assembler::new().ok()?;
+    let labels: Vec<_> = (0..=code.len()).map(|_| a.new_dynamic_label()).collect();
+    let exit = a.new_dynamic_label();
+    // into another function's code: all of it uses the same native frame
+    let switch = a.new_dynamic_label();
+    let int_tag = Value::int(0).bits() as i64;
+    let tag = (Value::int(0).bits() >> 48) as i32;
+    // rbx: the frame's registers, r12: the VM
+    dynasm!(a
+        ; .arch x64
+        ; push rbp
+        ; mov rbp, rsp
+        ; push rbx
+        ; push r12
+        ; push r13
+        ; sub rsp, 8
+        ; mov r12, rdi
+        ; mov rbx, rsi
+        ; jmp rdx
+    );
+    let mut offsets = Vec::with_capacity(code.len());
+    for (at, &op) in code.iter().enumerate() {
+        dynasm!(a ; .arch x64 ; =>labels[at]);
+        offsets.push(a.offset());
+        let r = |reg: u16| i32::from(reg) * 8;
+        let next = labels[at + 1];
+        macro_rules! store {
+            ($d:expr, $bits:expr) => {
+                dynasm!(a ; .arch x64 ; mov rax, QWORD $bits as i64 ; mov [rbx + r($d)], rax)
+            };
+        }
+        // run it in Rust; `target` is where the instruction goes if it does not fall through
+        macro_rules! call {
+            ($target:expr) => {
+                call!($target, helper)
+            };
+            ($target:expr, $helper:ident) => {{
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rdi, r12
+                    ; mov esi, at as i32
+                    ; mov rax, QWORD $helper as *const () as i64
+                    ; call rax
+                    ; cmp rax, 1
+                    ; je =>exit
+                    ; cmp rax, 2
+                    ; ja =>switch
+                );
+                if let Some(target) = $target {
+                    dynasm!(a ; .arch x64 ; je =>target);
+                }
+            }};
+        }
+        // both operands int32, or go to `slow`
+        macro_rules! ints {
+            ($x:expr, $y:expr, $slow:ident) => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r($x)]
+                    ; mov rcx, [rbx + r($y)]
+                    ; mov rdx, rax
+                    ; shr rdx, 48
+                    ; cmp edx, tag
+                    ; jne >$slow
+                    ; mov rdx, rcx
+                    ; shr rdx, 48
+                    ; cmp edx, tag
+                    ; jne >$slow
+                )
+            };
+        }
+        // load the object in register `o` into rax and the site's cache into rcx if it has the cached shape
+        macro_rules! cached {
+            ($o:expr) => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r($o)]
+                    ; mov rdx, QWORD NOT_CELL as i64
+                    ; test rax, rdx
+                    ; jnz >slow
+                    ; test rax, rax
+                    ; jz >slow
+                    ; cmp BYTE [rax - 8], OBJECT as i8
+                    ; jne >slow
+                    ; mov rcx, QWORD caches[at].as_ptr() as i64
+                    ; mov rdx, [rcx + Cache::SHAPE]
+                    ; cmp [rax], rdx
+                    ; jne >slow
+                )
+            };
+        }
+        macro_rules! arithmetic {
+            ($what:expr, $d:expr, $x:expr, $y:expr, $next:expr) => {{
+                let (what, next) = ($what, $next);
+                if what != Arithmetic::Div {
+                    ints!($x, $y, float);
+                    dynasm!(a ; .arch x64 ; mov edx, eax);
+                    match what {
+                        Arithmetic::Add => dynasm!(a ; .arch x64 ; add edx, ecx ; jo >float),
+                        Arithmetic::Sub => dynasm!(a ; .arch x64 ; sub edx, ecx ; jo >float),
+                        // a zero may be -0: the doubles tell
+                        _ => dynasm!(a ; .arch x64 ; imul edx, ecx ; jo >float ; test edx, edx ; jz >float),
+                    }
+                    dynasm!(a
+                        ; .arch x64
+                        ; mov rax, QWORD int_tag
+                        ; or rax, rdx
+                        ; mov [rbx + r($d)], rax
+                        ; jmp =>next
+                        ; float:
+                    );
+                }
+                double!(a, r($x), xmm0, tag);
+                double!(a, r($y), xmm1, tag);
+                match what {
+                    Arithmetic::Add => dynasm!(a ; .arch x64 ; addsd xmm0, xmm1),
+                    Arithmetic::Sub => dynasm!(a ; .arch x64 ; subsd xmm0, xmm1),
+                    Arithmetic::Mul => dynasm!(a ; .arch x64 ; mulsd xmm0, xmm1),
+                    Arithmetic::Div => dynasm!(a ; .arch x64 ; divsd xmm0, xmm1),
+                }
+                number(&mut a, r($d), next);
+                dynasm!(a ; .arch x64 ; slow:);
+            }};
+        }
+        match op {
+            // own and prototype properties in an inline slot; the rest is the helper's
+            Op::GetProp { d, o, .. } => {
+                cached!(o);
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rsi, [rcx + Cache::HOLDER]
+                    ; test rsi, rsi
+                    ; jz >load
+                    ; mov rdx, [rcx + Cache::NEXT]
+                    ; cmp [rsi], rdx
+                    ; jne >slow
+                    ; mov rax, rsi
+                    ; load:
+                    ; mov edx, [rcx + Cache::SLOT]
+                    ; movzx esi, WORD [rax + CAPACITY_OFFSET]
+                    ; cmp edx, esi
+                    ; jae >slow
+                    ; mov rax, [rax + rdx * 8 + INLINE_OFFSET]
+                    ; mov [rbx + r(d)], rax
+                    ; jmp =>next
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            // stores to an inline slot, existing or added
+            Op::SetProp { o, v, .. } | Op::DefineProp { o, v, .. } => {
+                cached!(o);
+                let epoch =
+                    (std::mem::offset_of!(Vm, rt) + std::mem::offset_of!(Runtime, epoch)) as i32;
+                // ponytail: no write barrier; the collector is not generational yet
+                dynasm!(a
+                    ; .arch x64
+                    ; mov edx, [rcx + Cache::SLOT]
+                    ; movzx esi, WORD [rax + CAPACITY_OFFSET]
+                    ; cmp edx, esi
+                    ; jae >slow
+                    ; mov rsi, [rcx + Cache::NEXT]
+                    ; test rsi, rsi
+                    ; jz >store
+                    ; mov edi, [rcx + Cache::EPOCH]
+                    ; cmp edi, [r12 + epoch]
+                    ; jne >slow
+                    ; mov [rax], rsi
+                    ; store:
+                    ; mov rsi, [rbx + r(v)]
+                    ; mov [rax + rdx * 8 + INLINE_OFFSET], rsi
+                    ; jmp =>next
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::Binary {
+                op:
+                    op @ (Binary::Le
+                    | Binary::Gt
+                    | Binary::Ge
+                    | Binary::Eq
+                    | Binary::Ne
+                    | Binary::StrictEq
+                    | Binary::StrictNe
+                    | Binary::BitAnd
+                    | Binary::BitOr
+                    | Binary::BitXor),
+                d,
+                a: x,
+            } => {
+                let Op::Rhs { b: y } = code[at + 1] else {
+                    unreachable!("an operand")
+                };
+                let relational = matches!(op, Binary::Le | Binary::Gt | Binary::Ge);
+                if relational {
+                    ints!(x, y, float);
+                } else {
+                    ints!(x, y, slow);
+                }
+                match op {
+                    Binary::BitAnd => dynasm!(a ; .arch x64 ; mov edx, eax ; and edx, ecx),
+                    Binary::BitOr => dynasm!(a ; .arch x64 ; mov edx, eax ; or edx, ecx),
+                    Binary::BitXor => dynasm!(a ; .arch x64 ; mov edx, eax ; xor edx, ecx),
+                    _ => {
+                        dynasm!(a ; .arch x64 ; xor edx, edx ; cmp eax, ecx);
+                        match op {
+                            Binary::Le => dynasm!(a ; .arch x64 ; setle dl),
+                            Binary::Gt => dynasm!(a ; .arch x64 ; setg dl),
+                            Binary::Ge => dynasm!(a ; .arch x64 ; setge dl),
+                            Binary::Eq | Binary::StrictEq => dynasm!(a ; .arch x64 ; sete dl),
+                            _ => dynasm!(a ; .arch x64 ; setne dl),
+                        }
+                    }
+                }
+                if matches!(op, Binary::BitAnd | Binary::BitOr | Binary::BitXor) {
+                    dynasm!(a ; .arch x64 ; mov rax, QWORD int_tag ; or rdx, rax);
+                } else {
+                    dynasm!(a ; .arch x64 ; add rdx, Value::FALSE.bits() as i32);
+                }
+                dynasm!(a
+                    ; .arch x64
+                    ; mov [rbx + r(d)], rdx
+                    ; jmp =>labels[at + 2]
+                );
+                if relational {
+                    dynasm!(a ; .arch x64 ; float:);
+                    double!(a, r(x), xmm0, tag);
+                    double!(a, r(y), xmm1, tag);
+                    dynasm!(a ; .arch x64 ; xor edx, edx);
+                    match op {
+                        Binary::Le => dynasm!(a ; .arch x64 ; ucomisd xmm1, xmm0 ; setae dl),
+                        Binary::Gt => dynasm!(a ; .arch x64 ; ucomisd xmm0, xmm1 ; seta dl),
+                        _ => dynasm!(a ; .arch x64 ; ucomisd xmm0, xmm1 ; setae dl),
+                    }
+                    dynasm!(a
+                        ; .arch x64
+                        ; add rdx, Value::FALSE.bits() as i32
+                        ; mov [rbx + r(d)], rdx
+                        ; jmp =>labels[at + 2]
+                    );
+                }
+                dynasm!(a ; .arch x64 ; slow:);
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::Mov { d, s } => {
+                dynasm!(a ; .arch x64 ; mov rax, [rbx + r(s)] ; mov [rbx + r(d)], rax)
+            }
+            Op::Const { d, k } => store!(d, constants[k as usize].bits()),
+            Op::Int { d, i } => store!(d, Value::int(i).bits()),
+            Op::Undefined { d } => store!(d, Value::UNDEFINED.bits()),
+            Op::Null { d } => store!(d, Value::NULL.bits()),
+            Op::Bool { d, b } => store!(d, Value::bool(b).bits()),
+            Op::Hole { d } => store!(d, Value::EMPTY.bits()),
+            Op::Add { d, a: x, b: y } | Op::Sub { d, a: x, b: y } | Op::Lt { d, a: x, b: y } => {
+                if matches!(op, Op::Lt { .. }) {
+                    ints!(x, y, float);
+                    dynasm!(a
+                        ; .arch x64
+                        ; xor edx, edx
+                        ; cmp eax, ecx
+                        ; setl dl
+                        ; add rdx, Value::FALSE.bits() as i32
+                        ; mov [rbx + r(d)], rdx
+                        ; jmp =>next
+                        ; float:
+                    );
+                    double!(a, r(x), xmm0, tag);
+                    double!(a, r(y), xmm1, tag);
+                    // unordered sets every flag, which `seta` reads as false
+                    dynasm!(a
+                        ; .arch x64
+                        ; xor edx, edx
+                        ; ucomisd xmm1, xmm0
+                        ; seta dl
+                        ; add rdx, Value::FALSE.bits() as i32
+                        ; mov [rbx + r(d)], rdx
+                        ; jmp =>next
+                        ; slow:
+                    );
+                } else {
+                    let what = if matches!(op, Op::Add { .. }) {
+                        Arithmetic::Add
+                    } else {
+                        Arithmetic::Sub
+                    };
+                    arithmetic!(what, d, x, y, next);
+                }
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::Binary {
+                op: op @ (Binary::Mul | Binary::Div),
+                d,
+                a: x,
+            } => {
+                let Op::Rhs { b: y } = code[at + 1] else {
+                    unreachable!("an operand")
+                };
+                let what = if op == Binary::Mul {
+                    Arithmetic::Mul
+                } else {
+                    Arithmetic::Div
+                };
+                arithmetic!(what, d, x, y, labels[at + 2]);
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::Unary {
+                op: Unary::Number,
+                d,
+                a: x,
+            } => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r(x)]
+                    ; mov rdx, rax
+                    ; shr rdx, 48
+                    ; cmp edx, tag
+                    ; jne >slow
+                    ; mov [rbx + r(d)], rax
+                    ; jmp =>next
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::Jump { to } => dynasm!(a ; .arch x64 ; jmp =>labels[to as usize]),
+            Op::JumpFalse { c, to } | Op::JumpTrue { c, to } => {
+                let target = labels[to as usize];
+                let (jumps, stays) = if matches!(op, Op::JumpTrue { .. }) {
+                    (Value::TRUE, Value::FALSE)
+                } else {
+                    (Value::FALSE, Value::TRUE)
+                };
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rdi, [rbx + r(c)]
+                    ; cmp rdi, stays.bits() as i32
+                    ; je =>next
+                    ; cmp rdi, jumps.bits() as i32
+                    ; je =>target
+                    ; mov rax, QWORD truthy_bits as *const () as i64
+                    ; call rax
+                    ; cmp eax, i32::from(matches!(op, Op::JumpTrue { .. }))
+                    ; je =>target
+                );
+            }
+            Op::JumpNotNullish { to, .. }
+            | Op::JumpNullish { to, .. }
+            | Op::JumpNotUndefined { to, .. } => {
+                call!(Some(labels[to as usize]))
+            }
+            Op::Next { .. } => call!(Some(labels[at + 2])),
+            Op::Call { .. } => call!(None::<dynasmrt::DynamicLabel>, call_helper),
+            Op::Return { .. } => call!(None::<dynasmrt::DynamicLabel>, return_helper),
+            // the operand of the instruction before, which its helper call consumes
+            Op::Rhs { .. } => {}
+            _ => call!(None::<dynasmrt::DynamicLabel>),
+        }
+    }
+    dynasm!(a
+        ; .arch x64
+        ; =>labels[code.len()]
+        ; jmp =>exit
+        ; =>switch
+        ; mov rbx, rdx
+        ; jmp rax
+        ; =>exit
+        ; add rsp, 8
+        ; pop r13
+        ; pop r12
+        ; pop rbx
+        ; pop rbp
+        ; ret
+    );
+    let buffer = a.finalize().ok()?;
+    Some(Native { buffer, offsets })
+}

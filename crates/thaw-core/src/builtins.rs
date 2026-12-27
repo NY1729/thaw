@@ -1,0 +1,706 @@
+//! The globals a script sees. A native takes `(vm, callee, this, args)`; `args` are registers, so the collector
+//! sees them. A value a native makes and keeps across another allocation stays in a local (the stack is scanned),
+//! never in a `Vec`.
+
+use crate::interp::{Vm, R};
+use crate::object::{object, Class, ACCESSOR, HIDDEN};
+use crate::ops;
+use crate::string::{description, is_string, is_symbol, key_units, units};
+
+const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
+use crate::value::Value;
+
+pub(crate) type Native = unsafe fn(&mut Vm, Value, Value, &[Value]) -> R<Value>;
+
+#[derive(Clone, Copy)]
+enum On {
+    Core,
+    Console,
+    Global,
+    Math,
+    Object,
+    Array,
+    ArrayProto,
+    StringProto,
+    ErrorProto,
+    ObjectProto,
+}
+
+macro_rules! natives {
+    ($($on:ident $name:literal |$vm:pat_param, $callee:pat_param, $this:pat_param, $args:pat_param| $body:expr),* $(,)?) => {
+        #[allow(unused_unsafe)]
+        pub(crate) const NATIVES: &[Native] = &[$(|$vm, $callee, $this, $args| unsafe { $body }),*];
+        const PLACES: &[(On, &str)] = &[$((On::$on, $name)),*];
+    };
+}
+
+fn arg(args: &[Value], i: usize) -> Value {
+    args.get(i).copied().unwrap_or(Value::UNDEFINED)
+}
+
+unsafe fn number(vm: &mut Vm, args: &[Value], i: usize) -> R<f64> {
+    vm.to_number(arg(args, i))
+}
+
+unsafe fn math(vm: &mut Vm, args: &[Value], f: fn(f64) -> f64) -> R<Value> {
+    Ok(Value::number(f(number(vm, args, 0)?)))
+}
+
+unsafe fn extreme(vm: &mut Vm, args: &[Value], start: f64, max: bool) -> R<Value> {
+    let mut best = start;
+    for i in 0..args.len() {
+        let n = number(vm, args, i)?;
+        let wins = n.is_nan() || if max { n > best } else { n < best };
+        // +0 is larger than -0
+        let zero = n == 0.0 && best == 0.0 && (n.is_sign_positive() == max);
+        if !best.is_nan() && (wins || zero) {
+            best = n;
+        }
+    }
+    Ok(Value::number(best))
+}
+
+unsafe fn case(vm: &mut Vm, this: Value, upper: bool) -> R<Value> {
+    if ops::nullish(this) {
+        return Err(vm.error(
+            "TypeError",
+            "String.prototype method called on null or undefined",
+        ));
+    }
+    let s = vm.to_string(this)?;
+    // unpaired surrogates stay as they are
+    let mut out = Vec::new();
+    let mut buffer = [0; 2];
+    for c in char::decode_utf16(units(s).iter().copied()) {
+        match c {
+            Ok('\u{3a3}') if !upper => {
+                return Err(vm.error("Error", "unsupported: toLowerCase of a sigma"));
+            }
+            Ok(c) if upper => c
+                .to_uppercase()
+                .for_each(|c| out.extend_from_slice(c.encode_utf16(&mut buffer))),
+            Ok(c) => c
+                .to_lowercase()
+                .for_each(|c| out.extend_from_slice(c.encode_utf16(&mut buffer))),
+            Err(e) => out.push(e.unpaired_surrogate()),
+        }
+    }
+    Ok(vm.rt.string(&out))
+}
+
+unsafe fn this_number(vm: &mut Vm, this: Value) -> R<f64> {
+    match this.as_number().or_else(|| this.as_int().map(f64::from)) {
+        Some(n) => Ok(n),
+        None => Err(vm.error(
+            "TypeError",
+            "Number.prototype method called on a non-number",
+        )),
+    }
+}
+
+fn js_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
+
+fn parse_int(s: &str, radix: i32) -> f64 {
+    let s = s.trim_start_matches(js_space);
+    let (sign, mut s) = match s.strip_prefix('-') {
+        Some(rest) => (-1.0, rest),
+        None => (1.0, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let mut radix = radix;
+    if radix == 0 || radix == 16 {
+        if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            s = rest;
+            radix = 16;
+        }
+    }
+    if radix == 0 {
+        radix = 10;
+    }
+    if !(2..=36).contains(&radix) {
+        return f64::NAN;
+    }
+    let mut digits = s.chars().map_while(|c| c.to_digit(radix as u32)).peekable();
+    if digits.peek().is_none() {
+        return f64::NAN;
+    }
+    // ponytail: past 2^53 the last digit may round differently
+    sign * digits.fold(0.0, |n, d| n * f64::from(radix) + f64::from(d))
+}
+
+fn parse_float(s: &str) -> f64 {
+    let s = s.trim_start_matches(js_space);
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if unsigned.starts_with("Infinity") {
+        return if s.starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    // the longest prefix that is a decimal literal
+    let end = s
+        .find(|c: char| !(c.is_ascii_digit() || "+-.eE".contains(c)))
+        .unwrap_or(s.len());
+    (1..=end)
+        .rev()
+        .find_map(|n| s[..n].parse::<f64>().ok())
+        .unwrap_or(f64::NAN)
+}
+
+unsafe fn array_this(vm: &mut Vm, this: Value) -> R<Value> {
+    if vm.class(this) != Some(Class::Array) {
+        return Err(vm.error(
+            "TypeError",
+            "unsupported: Array.prototype method on a non-array",
+        ));
+    }
+    Ok(this)
+}
+
+/// `start`/`end` arguments of `slice`, resolved against a length.
+unsafe fn range(vm: &mut Vm, args: &[Value], n: usize) -> R<(usize, usize)> {
+    let at = |vm: &mut Vm, v: Value, otherwise: f64| -> R<usize> {
+        let x = if v == Value::UNDEFINED {
+            otherwise
+        } else {
+            vm.to_number(v)?
+        };
+        let x = if x.is_nan() { 0.0 } else { x.trunc() };
+        Ok(if x < 0.0 {
+            (x + n as f64).max(0.0)
+        } else {
+            x.min(n as f64)
+        } as usize)
+    };
+    let start = at(vm, arg(args, 0), 0.0)?;
+    let end = at(vm, arg(args, 1), n as f64)?;
+    Ok((start, end.max(start)))
+}
+
+unsafe fn error(vm: &mut Vm, callee: Value, args: &[Value]) -> R<Value> {
+    let target = match vm.native_new_target {
+        Value::EMPTY => callee,
+        target => target,
+    };
+    let proto = vm.get(target, vm.names.prototype)?;
+    let proto = if vm.class(proto).is_some() {
+        proto
+    } else {
+        vm.error_proto
+    };
+    let e = vm.rt.object(proto, 2);
+    object(e).class = Class::Error;
+    if arg(args, 0) != Value::UNDEFINED {
+        let message = vm.to_string(arg(args, 0))?;
+        let key = vm.rt.atom("message");
+        vm.rt.define(e, key, message, HIDDEN);
+    }
+    Ok(e)
+}
+
+unsafe fn error_to_string(vm: &mut Vm, this: Value) -> R<Value> {
+    let (name, message) = (vm.rt.atom("name"), vm.rt.atom("message"));
+    let name = vm.get(this, name)?;
+    let name = vm.to_string(name)?;
+    let message = vm.get(this, message)?;
+    let message = if message == Value::UNDEFINED {
+        vm.string("")
+    } else {
+        vm.to_string(message)?
+    };
+    let (n, m) = (ops::text(name), ops::text(message));
+    let both = if n.is_empty() || m.is_empty() {
+        format!("{n}{m}")
+    } else {
+        format!("{n}: {m}")
+    };
+    Ok(vm.string(&both))
+}
+
+unsafe fn join(vm: &mut Vm, this: Value, args: &[Value]) -> R<Value> {
+    let a = array_this(vm, this)?;
+    let separator = match arg(args, 0) {
+        Value::UNDEFINED => ",".encode_utf16().collect(),
+        v => {
+            let s = vm.to_string(v)?;
+            units(s).to_vec()
+        }
+    };
+    let mut out: Vec<u16> = Vec::new();
+    for i in 0..vm.elements(a).len() {
+        if i > 0 {
+            out.extend_from_slice(&separator);
+        }
+        let Some(&v) = vm.elements(a).get(i) else {
+            break;
+        };
+        if !ops::nullish(v) {
+            let s = vm.to_string(v)?;
+            out.extend_from_slice(units(s));
+        }
+    }
+    Ok(vm.rt.string(&out))
+}
+
+/// The one-line form of `util.inspect`. What Node would print some other way is an error, not a guess.
+unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
+    if is_string(v) {
+        let s = ops::text(v);
+        if depth == 0 {
+            return Ok(s);
+        }
+        if s.contains(['\'', '\\']) || s.chars().any(char::is_control) {
+            return Err(vm.error(
+                "Error",
+                "unsupported: console.log of a string that needs escapes",
+            ));
+        }
+        return Ok(format!("'{s}'"));
+    }
+    if v.as_number()
+        .is_some_and(|n| n == 0.0 && n.is_sign_negative())
+    {
+        return Ok("-0".into());
+    }
+    let parts = match vm.class(v) {
+        None => return Ok(vm.describe(v)),
+        Some(Class::Array) if depth < 2 => {
+            let mut parts = Vec::new();
+            for i in 0..vm.elements(v).len() {
+                let e = vm.elements(v)[i];
+                parts.push(inspect(vm, e, depth + 1)?);
+            }
+            (parts, '[', ']')
+        }
+        Some(Class::Plain) if depth < 2 => {
+            let prefix = class_prefix(vm, v)?;
+            if vm.rt.enumerable(v).into_iter().any(is_symbol) {
+                return Err(vm.error("Error", "unsupported: console.log of a symbol key"));
+            }
+            let mut parts = Vec::new();
+            for key in vm.own_keys(v) {
+                let name = ops::text(key);
+                let identifier = !name.starts_with(|c: char| c.is_ascii_digit())
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let label = if identifier {
+                    name
+                } else {
+                    format!("'{name}'")
+                };
+                if vm
+                    .rt
+                    .own(v, key)
+                    .is_some_and(|(_, attrs)| attrs & ACCESSOR != 0)
+                {
+                    return Err(vm.error("Error", "unsupported: console.log of an accessor"));
+                }
+                let value = vm.get(v, key)?;
+                parts.push(format!("{label}: {}", inspect(vm, value, depth + 1)?));
+            }
+            if !prefix.is_empty() {
+                return Ok(match parts.len() {
+                    0 => format!("{prefix} {{}}"),
+                    _ => fits(vm, format!("{prefix} {{ {} }}", parts.join(", ")))?,
+                });
+            }
+            (parts, '{', '}')
+        }
+        _ => return Err(vm.error("Error", "unsupported: console.log of this object")),
+    };
+    let (parts, open, close) = parts;
+    if parts.is_empty() {
+        return Ok(format!("{open}{close}"));
+    }
+    if open == '[' && parts.len() > 6 {
+        return Err(vm.error("Error", "unsupported: console.log output over one line"));
+    }
+    fits(vm, format!("{open} {} {close}", parts.join(", ")))
+}
+
+unsafe fn fits(vm: &mut Vm, line: String) -> R<String> {
+    if line.len() > 72 {
+        return Err(vm.error("Error", "unsupported: console.log output over one line"));
+    }
+    Ok(line)
+}
+
+/// What `util.inspect` writes before the braces of an object whose prototype is not `Object.prototype`.
+unsafe fn class_prefix(vm: &mut Vm, v: Value) -> R<String> {
+    let proto = vm.rt.proto(v);
+    if proto == vm.object_proto {
+        return Ok(String::new());
+    }
+    if proto.as_cell().is_some() {
+        if let Some((constructor, _)) = vm.rt.own(proto, vm.names.constructor) {
+            if vm.callable(constructor) {
+                let key = vm.rt.atom("name");
+                let name = vm.get(constructor, key)?;
+                if is_string(name) && !units(name).is_empty() {
+                    return Ok(ops::text(name));
+                }
+            }
+        }
+    }
+    Err(vm.error(
+        "Error",
+        "unsupported: console.log of an object with this prototype",
+    ))
+}
+
+/// `call` and `apply` rearrange the registers of the call: [`Vm`] does that itself.
+pub(crate) const CALL: u32 = 0;
+pub(crate) const APPLY: u32 = 1;
+
+natives! {
+    Core "call" |_, _, _, _| unreachable!("handled by the call"),
+    Core "apply" |_, _, _, _| unreachable!("handled by the call"),
+    Core "install" |vm, _, _, args| {
+        let (target, members) = (arg(args, 0), arg(args, 1));
+        for key in vm.rt.enumerable(members) {
+            // the slot as it is, so an accessor stays one
+            let (value, attrs) = vm.rt.own(members, key).expect("its own key");
+            vm.rt.define(target, key, value, attrs | HIDDEN);
+        }
+        Ok(Value::UNDEFINED)
+    },
+    Core "global" |vm, _, _, args| {
+        let key = vm.to_string(arg(args, 0))?;
+        let key = vm.rt.atom_units(units(key));
+        vm.rt.define(vm.global, key, arg(args, 1), HIDDEN);
+        Ok(Value::UNDEFINED)
+    },
+    Core "hasOwn" |vm, _, this, args| {
+        if ops::nullish(this) {
+            return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
+        }
+        let key = vm.property_key(arg(args, 0))?;
+        let found = match vm.class(this) {
+            Some(Class::Array) | None if key_units(key) == LENGTH => vm.class(this).is_some() || is_string(this),
+            _ => vm.own_keys(this).contains(&key) || (vm.class(this).is_some() && vm.rt.own(this, key).is_some()),
+        };
+        Ok(Value::bool(found))
+    },
+    Core "symbol" |vm, _, _, args| {
+        let d = match arg(args, 0) {
+            Value::UNDEFINED => Value::UNDEFINED,
+            v => vm.to_string(v)?,
+        };
+        Ok(vm.rt.symbol(d))
+    },
+    Core "description" |vm, _, _, args| {
+        let v = arg(args, 0);
+        if !is_symbol(v) {
+            return Err(vm.error("TypeError", "not a symbol"));
+        }
+        Ok(description(v))
+    },
+    Core "getPrototypeOf" |vm, _, _, args| {
+        let v = arg(args, 0);
+        Ok(match vm.class(v) {
+            Some(_) => vm.rt.proto(v),
+            None if is_string(v) => vm.string_proto,
+            None if v.is_number() => vm.number_proto,
+            None if is_symbol(v) => vm.symbol_proto,
+            None if ops::nullish(v) => {
+                return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
+            }
+            None => vm.object_proto,
+        })
+    },
+    Core "setPrototypeOf" |vm, _, _, args| {
+        let (o, proto) = (arg(args, 0), arg(args, 1));
+        if ops::nullish(o) {
+            return Err(vm.error("TypeError", "Object.setPrototypeOf called on null or undefined"));
+        }
+        if proto != Value::NULL && vm.class(proto).is_none() {
+            return Err(vm.error("TypeError", "Object prototype may only be an Object or null"));
+        }
+        if vm.class(o).is_some() {
+            let mut at = proto;
+            while at != Value::NULL {
+                if at == o {
+                    return Err(vm.error("TypeError", "Cyclic __proto__ value"));
+                }
+                at = vm.rt.proto(at);
+            }
+            vm.rt.set_proto(o, proto);
+        }
+        Ok(o)
+    },
+    Core "fromCharCode" |vm, _, _, args| {
+        let mut out = Vec::with_capacity(args.len());
+        for i in 0..args.len() {
+            out.push(ops::to_int32(number(vm, args, i)?) as u16);
+        }
+        Ok(vm.rt.string(&out))
+    },
+    Core "toUpperCase" |vm, _, this, _| case(vm, this, true),
+    Core "toLowerCase" |vm, _, this, _| case(vm, this, false),
+    Core "parseInt" |vm, _, _, args| {
+        let s = vm.to_string(arg(args, 0))?;
+        let radix = ops::to_int32(number(vm, args, 1).unwrap_or(0.0));
+        Ok(Value::number(parse_int(&ops::text(s), radix)))
+    },
+    Core "parseFloat" |vm, _, _, args| {
+        let s = vm.to_string(arg(args, 0))?;
+        Ok(Value::number(parse_float(&ops::text(s))))
+    },
+    Core "numberToString" |vm, _, this, args| {
+        let n = this_number(vm, this)?;
+        let radix = match arg(args, 0) {
+            Value::UNDEFINED => 10.0,
+            r => vm.to_number(r)?.trunc(),
+        };
+        if !(2.0..=36.0).contains(&radix) {
+            return Err(vm.error("RangeError", "toString() radix must be between 2 and 36"));
+        }
+        if radix == 10.0 {
+            return vm.to_string(Value::number(n));
+        }
+        if n.fract() != 0.0 || n.abs() > 9007199254740991.0 {
+            return Err(vm.error("Error", "unsupported: a fraction in another radix"));
+        }
+        let (mut left, mut digits) = (n.abs() as u64, Vec::new());
+        loop {
+            digits.push(char::from_digit((left % radix as u64) as u32, radix as u32).expect("a digit"));
+            left /= radix as u64;
+            if left == 0 {
+                break;
+            }
+        }
+        if n < 0.0 {
+            digits.push('-');
+        }
+        Ok(vm.string(&digits.into_iter().rev().collect::<String>()))
+    },
+    Core "toFixed" |vm, _, this, args| {
+        let n = this_number(vm, this)?;
+        let digits = number(vm, args, 0)?;
+        let digits = if digits.is_nan() { 0.0 } else { digits.trunc() };
+        if !(0.0..=100.0).contains(&digits) {
+            return Err(vm.error("RangeError", "toFixed() digits argument must be between 0 and 100"));
+        }
+        if !n.is_finite() || n.abs() >= 1e21 {
+            return vm.to_string(Value::number(n));
+        }
+        // Rust rounds the exact value to even on a tie; the specification rounds a tie up
+        let scale = 10f64.powi(digits as i32);
+        let scaled = n.abs() * scale;
+        if scaled - scaled.floor() == 0.5 && scaled / scale == n.abs() {
+            return Err(vm.error("Error", "unsupported: toFixed of a tie"));
+        }
+        let text = format!("{:.*}", digits as usize, n.abs());
+        Ok(vm.string(&if n < 0.0 { format!("-{text}") } else { text }))
+    },
+    Core "numberValue" |vm, _, this, _| Ok(Value::number(this_number(vm, this)?)),
+    Core "floor" |vm, _, _, args| math(vm, args, f64::floor),
+    Core "log" |vm, _, _, args| math(vm, args, f64::ln),
+    Core "log2" |vm, _, _, args| math(vm, args, f64::log2),
+    Core "log10" |vm, _, _, args| math(vm, args, f64::log10),
+    Core "exp" |vm, _, _, args| math(vm, args, f64::exp),
+    Core "random" |vm, _, _, _| Ok(Value::number(vm.random())),
+    Console "log" |vm, _, _, args| {
+        for (i, &v) in args.iter().enumerate() {
+            let text = inspect(vm, v, 0)?;
+            if i > 0 {
+                vm.out.push(' ');
+            }
+            vm.out.push_str(&text);
+        }
+        vm.out.push('\n');
+        Ok(Value::UNDEFINED)
+    },
+    Global "String" |vm, _, _, args| {
+        match args.first() {
+            None => Ok(vm.string("")),
+            Some(&v) if is_symbol(v) => {
+                let text = vm.describe(v);
+                Ok(vm.string(&text))
+            }
+            Some(&v) => vm.to_string(v),
+        }
+    },
+    Global "Number" |vm, _, _, args| {
+        Ok(if args.is_empty() { Value::int(0) } else { Value::number(vm.to_number(args[0])?) })
+    },
+    Global "isNaN" |vm, _, _, args| Ok(Value::bool(number(vm, args, 0)?.is_nan())),
+    Global "Error" |vm, callee, _, args| error(vm, callee, args),
+    Global "TypeError" |vm, callee, _, args| error(vm, callee, args),
+    Global "RangeError" |vm, callee, _, args| error(vm, callee, args),
+    Global "ReferenceError" |vm, callee, _, args| error(vm, callee, args),
+    Global "SyntaxError" |vm, callee, _, args| error(vm, callee, args),
+    ErrorProto "toString" |vm, _, this, _| error_to_string(vm, this),
+    ObjectProto "toString" |vm, _, this, _| {
+        match vm.class(this) {
+            Some(Class::Plain) => Ok(vm.string("[object Object]")),
+            _ => Err(vm.error("Error", "unsupported: toString of this value")),
+        }
+    },
+    ObjectProto "valueOf" |_, _, this, _| Ok(this),
+    ArrayProto "toString" |vm, _, this, _| join(vm, this, &[]),
+    Math "floor" |vm, _, _, args| math(vm, args, f64::floor),
+    Math "ceil" |vm, _, _, args| math(vm, args, f64::ceil),
+    Math "abs" |vm, _, _, args| math(vm, args, f64::abs),
+    Math "sqrt" |vm, _, _, args| math(vm, args, f64::sqrt),
+    Math "trunc" |vm, _, _, args| math(vm, args, f64::trunc),
+    // halves go up, and -0.5..0 gives -0
+    Math "round" |vm, _, _, args| math(vm, args, |x| {
+        let f = x.floor();
+        (if x - f >= 0.5 { f + 1.0 } else { f }).copysign(x)
+    }),
+    Math "max" |vm, _, _, args| extreme(vm, args, f64::NEG_INFINITY, true),
+    Math "min" |vm, _, _, args| extreme(vm, args, f64::INFINITY, false),
+    Math "imul" |vm, _, _, args| {
+        let (a, b) = (ops::to_int32(number(vm, args, 0)?), ops::to_int32(number(vm, args, 1)?));
+        Ok(Value::int(a.wrapping_mul(b)))
+    },
+    Object "keys" |vm, _, _, args| {
+        let o = arg(args, 0);
+        if ops::nullish(o) {
+            return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
+        }
+        let keys = vm.own_keys(o);
+        let out = vm.array(keys.len());
+        for k in keys {
+            vm.push(out, k)?;
+        }
+        Ok(out)
+    },
+    Object "create" |vm, _, _, args| {
+        let proto = arg(args, 0);
+        if args.len() > 1 || (proto != Value::NULL && vm.class(proto).is_none()) {
+            return Err(vm.error("TypeError", "Object prototype may only be an Object or null"));
+        }
+        Ok(vm.rt.object(proto, 4))
+    },
+    Array "isArray" |vm, _, _, args| Ok(Value::bool(vm.class(arg(args, 0)) == Some(Class::Array))),
+    ArrayProto "push" |vm, _, this, args| {
+        let a = array_this(vm, this)?;
+        for &v in args {
+            vm.push(a, v)?;
+        }
+        Ok(Value::number(object(a).length as f64))
+    },
+    ArrayProto "pop" |vm, _, this, _| {
+        let a = array_this(vm, this)?;
+        let Some(&last) = vm.elements(a).last() else { return Ok(Value::UNDEFINED) };
+        let n = object(a).length as usize;
+        vm.resize(a, n - 1)?;
+        Ok(last)
+    },
+    ArrayProto "join" |vm, _, this, args| join(vm, this, args),
+    StringProto "charCodeAt" |vm, _, this, args| {
+        let s = vm.to_string(this)?;
+        let i = number(vm, args, 0)?;
+        let i = if i.is_nan() { 0.0 } else { i.trunc() };
+        let unit = (i >= 0.0).then(|| units(s).get(i as usize).copied()).flatten();
+        Ok(unit.map_or(Value::number(f64::NAN), |u| Value::int(u as i32)))
+    },
+    StringProto "charAt" |vm, _, this, args| {
+        let s = vm.to_string(this)?;
+        let i = number(vm, args, 0)?;
+        let i = if i.is_nan() { 0.0 } else { i.trunc() };
+        let unit = (i >= 0.0).then(|| units(s).get(i as usize).copied()).flatten();
+        Ok(vm.rt.string(unit.as_slice()))
+    },
+    StringProto "indexOf" |vm, _, this, args| {
+        let s = vm.to_string(this)?;
+        let needle = vm.to_string(arg(args, 0))?;
+        if args.len() > 1 {
+            return Err(vm.error("Error", "unsupported: indexOf from an index"));
+        }
+        let (hay, needle) = (units(s), units(needle));
+        let at = if needle.is_empty() { Some(0) } else { hay.windows(needle.len()).position(|w| w == needle) };
+        Ok(Value::number(at.map_or(-1.0, |i| i as f64)))
+    },
+    StringProto "slice" |vm, _, this, args| {
+        let s = vm.to_string(this)?;
+        let (start, end) = range(vm, args, units(s).len())?;
+        let part = units(s)[start..end].to_vec();
+        Ok(vm.rt.string(&part))
+    },
+}
+
+pub(crate) fn install(vm: &mut Vm) {
+    // SAFETY: the VM's objects are pinned, and each new object is stored in a live one before the next is made.
+    unsafe {
+        let global = vm.global;
+        let holder = |vm: &mut Vm, name: &str| {
+            let o = vm.plain();
+            let key = vm.rt.atom(name);
+            vm.rt.define(global, key, o, HIDDEN);
+            o
+        };
+        // what the prelude uses; `run_script` removes it afterwards
+        let core = holder(vm, "__core");
+        for (name, value) in [
+            ("functionProto", vm.function_proto),
+            ("stringProto", vm.string_proto),
+            ("numberProto", vm.number_proto),
+            ("symbolProto", vm.symbol_proto),
+            ("iterator", vm.iterator_symbol),
+        ] {
+            let key = vm.rt.atom(name);
+            vm.rt.define(core, key, value, 0);
+        }
+        let console = holder(vm, "console");
+        let math = holder(vm, "Math");
+        let object_ = holder(vm, "Object");
+        let array = holder(vm, "Array");
+        for (i, &(on, name)) in PLACES.iter().enumerate() {
+            let f = vm.rt.object(vm.function_proto, 1);
+            object(f).class = Class::Native;
+            object(f).length = i as u32;
+            let target = match on {
+                On::Core => core,
+                On::Console => console,
+                On::Global => global,
+                On::Math => math,
+                On::Object => object_,
+                On::Array => array,
+                On::ArrayProto => vm.array_proto,
+                On::StringProto => vm.string_proto,
+                On::ErrorProto => vm.error_proto,
+                On::ObjectProto => vm.object_proto,
+            };
+            let key = vm.rt.atom(name);
+            vm.rt.define(target, key, f, HIDDEN);
+        }
+        for (ctor, proto) in [(object_, vm.object_proto), (array, vm.array_proto)] {
+            let key = vm.rt.atom("prototype");
+            vm.rt.define(ctor, key, proto, HIDDEN);
+        }
+        let (prototype, name_key, constructor) = (
+            vm.rt.atom("prototype"),
+            vm.rt.atom("name"),
+            vm.rt.atom("constructor"),
+        );
+        for name in [
+            "Error",
+            "TypeError",
+            "RangeError",
+            "ReferenceError",
+            "SyntaxError",
+        ] {
+            let key = vm.rt.atom(name);
+            let ctor = vm.rt.get(global, key).expect("installed above");
+            let proto = if name == "Error" {
+                vm.error_proto
+            } else {
+                vm.rt.object(vm.error_proto, 2)
+            };
+            vm.rt.define(ctor, prototype, proto, HIDDEN);
+            let text = vm.string(name);
+            vm.rt.define(proto, name_key, text, HIDDEN);
+            vm.rt.define(proto, constructor, ctor, HIDDEN);
+        }
+        for (name, value) in [("NaN", f64::NAN), ("Infinity", f64::INFINITY)] {
+            let key = vm.rt.atom(name);
+            vm.rt.define(global, key, Value::number(value), HIDDEN);
+        }
+        let key = vm.rt.atom("globalThis");
+        vm.rt.define(global, key, global, HIDDEN);
+    }
+}
