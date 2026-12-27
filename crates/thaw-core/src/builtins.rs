@@ -6,6 +6,7 @@ use crate::interp::{Vm, R};
 use crate::object::{object, Class, ACCESSOR, HIDDEN};
 use crate::ops;
 use crate::string::{description, is_string, is_symbol, key_units, units};
+use crate::table;
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 use crate::value::Value;
@@ -219,6 +220,16 @@ unsafe fn error_to_string(vm: &mut Vm, this: Value) -> R<Value> {
     Ok(vm.string(&both))
 }
 
+/// The collection that the first argument is.
+unsafe fn table_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a mut table::Table> {
+    let o = arg(args, 0);
+    let found = match vm.class(o) {
+        Some(Class::Plain) => table::of(object(o).internal),
+        _ => None,
+    };
+    found.ok_or_else(|| vm.error("TypeError", "Method called on incompatible receiver"))
+}
+
 unsafe fn join(vm: &mut Vm, this: Value, args: &[Value]) -> R<Value> {
     let a = array_this(vm, this)?;
     let separator = match arg(args, 0) {
@@ -275,6 +286,9 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
             (parts, '[', ']')
         }
         Some(Class::Plain) if depth < 2 => {
+            if table::of(object(v).internal).is_some() {
+                return Err(vm.error("Error", "unsupported: console.log of a collection"));
+            }
             let prefix = class_prefix(vm, v)?;
             if vm.rt.enumerable(v).into_iter().any(is_symbol) {
                 return Err(vm.error("Error", "unsupported: console.log of a symbol key"));
@@ -395,6 +409,36 @@ natives! {
             return Err(vm.error("TypeError", "not a symbol"));
         }
         Ok(description(v))
+    },
+    Core "tableNew" |vm, _, _, args| {
+        let o = arg(args, 0);
+        if vm.class(o) != Some(Class::Plain) {
+            return Err(vm.error("TypeError", "not a collection"));
+        }
+        object(o).internal = vm.rt.table();
+        Ok(Value::UNDEFINED)
+    },
+    Core "tableSize" |vm, _, _, args| Ok(Value::number(table_of(vm, args)?.len() as f64)),
+    Core "tableGet" |vm, _, _, args| Ok(table_of(vm, args)?.get(arg(args, 1)).unwrap_or(Value::UNDEFINED)),
+    Core "tableHas" |vm, _, _, args| Ok(Value::bool(table_of(vm, args)?.get(arg(args, 1)).is_some())),
+    Core "tableSet" |vm, _, _, args| {
+        table_of(vm, args)?.set(arg(args, 1), arg(args, 2));
+        Ok(Value::UNDEFINED)
+    },
+    Core "tableDelete" |vm, _, _, args| Ok(Value::bool(table_of(vm, args)?.delete(arg(args, 1)))),
+    Core "tableClear" |vm, _, _, args| {
+        table_of(vm, args)?.clear();
+        Ok(Value::UNDEFINED)
+    },
+    // `[number, key, value]` of the first entry numbered `from` or later
+    Core "tableEntry" |vm, _, _, args| {
+        let from = number(vm, args, 1)? as u64;
+        let Some((at, k, v)) = table_of(vm, args)?.entry(from) else { return Ok(Value::UNDEFINED) };
+        let out = vm.array(3);
+        for part in [Value::number(at as f64), k, v] {
+            vm.push(out, part)?;
+        }
+        Ok(out)
     },
     Core "getPrototypeOf" |vm, _, _, args| {
         let v = arg(args, 0);

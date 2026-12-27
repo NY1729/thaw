@@ -34,6 +34,12 @@
     if (typeof f !== 'function') throw new TypeError(typeof f + ' is not a function');
     return f;
   };
+  const weakKey = (v) => {
+    const t = typeof v;
+    if (t !== 'symbol' && t !== 'function' && (t !== 'object' || v === null)) {
+      throw new TypeError('Invalid value used as weak collection key');
+    }
+  };
   const sameValueZero = (a, b) => a === b || (a !== a && b !== b);
 
   function Function() {
@@ -735,6 +741,160 @@
       return arrayIterator(chars, (o, i) => o[i]);
     },
   });
+
+  // Map and Set: classes, so that they can be extended; the entries live in a table only `core` reaches
+  // ponytail: the weak ones hold their keys strongly; weak cells when a heap profile shows the leak
+  const tableIterator = (source, item) => {
+    core.tableSize(source);
+    let from = 0;
+    let done = false;
+    return makeIterator(() => {
+      const found = done ? undefined : core.tableEntry(source, from);
+      if (found === undefined) {
+        done = true;
+        return { value: undefined, done: true };
+      }
+      from = found[0] + 1;
+      return { value: item(found[1], found[2]), done: false };
+    });
+  };
+  const each = (source, callback, self, item) => {
+    core.tableSize(source);
+    callable(callback);
+    let from = 0;
+    for (;;) {
+      const found = core.tableEntry(source, from);
+      if (found === undefined) return;
+      from = found[0] + 1;
+      callback.call(self, item(found[1], found[2]), found[1], source);
+    }
+  };
+  const first = (k) => k;
+  const second = (k, v) => v;
+
+  class Map {
+    constructor(...init) {
+      core.tableNew(this);
+      const entries = init[0];
+      if (entries !== null && entries !== undefined) {
+        for (const e of entries) {
+          if (typeof e !== 'object' || e === null) throw new TypeError('Iterator value is not an entry object');
+          this.set(e[0], e[1]);
+        }
+      }
+    }
+    get size() {
+      return core.tableSize(this);
+    }
+    get(key) {
+      return core.tableGet(this, key);
+    }
+    has(key) {
+      return core.tableHas(this, key);
+    }
+    set(key, value) {
+      core.tableSet(this, key, value);
+      return this;
+    }
+    delete(key) {
+      return core.tableDelete(this, key);
+    }
+    clear() {
+      core.tableClear(this);
+    }
+    forEach(callback, ...rest) {
+      each(this, callback, rest[0], second);
+    }
+    entries() {
+      return tableIterator(this, (k, v) => [k, v]);
+    }
+    keys() {
+      return tableIterator(this, first);
+    }
+    values() {
+      return tableIterator(this, second);
+    }
+  }
+  install(Map.prototype, { [iterator]: Map.prototype.entries });
+  core.global('Map', Map);
+
+  class Set {
+    constructor(...init) {
+      core.tableNew(this);
+      const values = init[0];
+      if (values !== null && values !== undefined) for (const v of values) this.add(v);
+    }
+    get size() {
+      return core.tableSize(this);
+    }
+    has(value) {
+      return core.tableHas(this, value);
+    }
+    add(value) {
+      core.tableSet(this, value, value);
+      return this;
+    }
+    delete(value) {
+      return core.tableDelete(this, value);
+    }
+    clear() {
+      core.tableClear(this);
+    }
+    forEach(callback, ...rest) {
+      each(this, callback, rest[0], first);
+    }
+    entries() {
+      return tableIterator(this, (k) => [k, k]);
+    }
+    values() {
+      return tableIterator(this, first);
+    }
+  }
+  install(Set.prototype, { keys: Set.prototype.values, [iterator]: Set.prototype.values });
+  core.global('Set', Set);
+
+  class WeakMap {
+    constructor(...init) {
+      core.tableNew(this);
+      const entries = init[0];
+      if (entries !== null && entries !== undefined) for (const e of entries) this.set(e[0], e[1]);
+    }
+    get(key) {
+      return core.tableGet(this, key);
+    }
+    has(key) {
+      return core.tableHas(this, key);
+    }
+    set(key, value) {
+      weakKey(key);
+      core.tableSet(this, key, value);
+      return this;
+    }
+    delete(key) {
+      return core.tableDelete(this, key);
+    }
+  }
+  core.global('WeakMap', WeakMap);
+
+  class WeakSet {
+    constructor(...init) {
+      core.tableNew(this);
+      const values = init[0];
+      if (values !== null && values !== undefined) for (const v of values) this.add(v);
+    }
+    has(value) {
+      return core.tableHas(this, value);
+    }
+    add(value) {
+      weakKey(value);
+      core.tableSet(this, value, value);
+      return this;
+    }
+    delete(value) {
+      return core.tableDelete(this, value);
+    }
+  }
+  core.global('WeakSet', WeakSet);
 
   // JSON
   const hex = '0123456789abcdef';
