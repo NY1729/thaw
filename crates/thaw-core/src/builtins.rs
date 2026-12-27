@@ -1,10 +1,9 @@
 //! The globals a script sees. A native takes `(vm, callee, this, args)`; `args` are registers, so the collector
 //! sees them. A value a native makes and keeps across another allocation stays in a local (the stack is scanned),
 //! never in a `Vec`.
-// ponytail: no property attributes yet, so builtin members and `constructor` enumerate (N4).
 
 use crate::interp::{Vm, R};
-use crate::object::{object, Class};
+use crate::object::{object, Class, ACCESSOR, HIDDEN};
 use crate::ops::{self, truthy};
 use crate::string::{is_string, units};
 use crate::value::Value;
@@ -123,14 +122,22 @@ unsafe fn range(vm: &mut Vm, args: &[Value], n: usize) -> R<(usize, usize)> {
 }
 
 unsafe fn error(vm: &mut Vm, callee: Value, args: &[Value]) -> R<Value> {
-    let key = vm.rt.atom("prototype");
-    let proto = vm.get(callee, key)?;
+    let target = match vm.native_new_target {
+        Value::EMPTY => callee,
+        target => target,
+    };
+    let proto = vm.get(target, vm.names.prototype)?;
+    let proto = if vm.class(proto).is_some() {
+        proto
+    } else {
+        vm.error_proto
+    };
     let e = vm.rt.object(proto, 2);
     object(e).class = Class::Error;
     if arg(args, 0) != Value::UNDEFINED {
         let message = vm.to_string(arg(args, 0))?;
         let key = vm.rt.atom("message");
-        vm.rt.set(e, key, message);
+        vm.rt.define(e, key, message, HIDDEN);
     }
     Ok(e)
 }
@@ -210,16 +217,32 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
             (parts, '[', ']')
         }
         Some(Class::Plain) if depth < 2 => {
+            let prefix = class_prefix(vm, v)?;
             let mut parts = Vec::new();
-            for &key in vm.rt.keys(v) {
+            for key in vm.own_keys(v) {
                 let name = ops::text(key);
                 let identifier = !name.starts_with(|c: char| c.is_ascii_digit())
                     && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                if !identifier {
-                    return Err(vm.error("Error", "unsupported: console.log of a quoted key"));
+                let label = if identifier {
+                    name
+                } else {
+                    format!("'{name}'")
+                };
+                if vm
+                    .rt
+                    .own(v, key)
+                    .is_some_and(|(_, attrs)| attrs & ACCESSOR != 0)
+                {
+                    return Err(vm.error("Error", "unsupported: console.log of an accessor"));
                 }
                 let value = vm.get(v, key)?;
-                parts.push(format!("{name}: {}", inspect(vm, value, depth + 1)?));
+                parts.push(format!("{label}: {}", inspect(vm, value, depth + 1)?));
+            }
+            if !prefix.is_empty() {
+                return Ok(match parts.len() {
+                    0 => format!("{prefix} {{}}"),
+                    _ => fits(vm, format!("{prefix} {{ {} }}", parts.join(", ")))?,
+                });
             }
             (parts, '{', '}')
         }
@@ -229,11 +252,40 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
     if parts.is_empty() {
         return Ok(format!("{open}{close}"));
     }
-    let line = format!("{open} {} {close}", parts.join(", "));
-    if line.len() > 72 || (open == '[' && parts.len() > 6) {
+    if open == '[' && parts.len() > 6 {
+        return Err(vm.error("Error", "unsupported: console.log output over one line"));
+    }
+    fits(vm, format!("{open} {} {close}", parts.join(", ")))
+}
+
+unsafe fn fits(vm: &mut Vm, line: String) -> R<String> {
+    if line.len() > 72 {
         return Err(vm.error("Error", "unsupported: console.log output over one line"));
     }
     Ok(line)
+}
+
+/// What `util.inspect` writes before the braces of an object whose prototype is not `Object.prototype`.
+unsafe fn class_prefix(vm: &mut Vm, v: Value) -> R<String> {
+    let proto = vm.rt.proto(v);
+    if proto == vm.object_proto {
+        return Ok(String::new());
+    }
+    if proto.as_cell().is_some() {
+        if let Some((constructor, _)) = vm.rt.own(proto, vm.names.constructor) {
+            if vm.callable(constructor) {
+                let key = vm.rt.atom("name");
+                let name = vm.get(constructor, key)?;
+                if is_string(name) && !units(name).is_empty() {
+                    return Ok(ops::text(name));
+                }
+            }
+        }
+    }
+    Err(vm.error(
+        "Error",
+        "unsupported: console.log of an object with this prototype",
+    ))
 }
 
 natives! {
@@ -287,15 +339,12 @@ natives! {
     },
     Object "keys" |vm, _, _, args| {
         let o = arg(args, 0);
-        if !matches!(vm.class(o), Some(Class::Plain)) {
-            return Err(vm.error("Error", "unsupported: Object.keys of this value"));
+        if ops::nullish(o) {
+            return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
         }
-        let keys = vm.rt.keys(o);
-        if keys.iter().any(|&k| crate::interp::index_of(units(k)).is_some()) {
-            return Err(vm.error("Error", "unsupported: Object.keys order of index keys"));
-        }
+        let keys = vm.own_keys(o);
         let out = vm.array(keys.len());
-        for &k in keys {
+        for k in keys {
             vm.push(out, k)?;
         }
         Ok(out)
@@ -383,7 +432,7 @@ pub(crate) fn install(vm: &mut Vm) {
         let holder = |vm: &mut Vm, name: &str| {
             let o = vm.plain();
             let key = vm.rt.atom(name);
-            vm.rt.set(global, key, o);
+            vm.rt.define(global, key, o, HIDDEN);
             o
         };
         let console = holder(vm, "console");
@@ -406,11 +455,11 @@ pub(crate) fn install(vm: &mut Vm) {
                 On::ObjectProto => vm.object_proto,
             };
             let key = vm.rt.atom(name);
-            vm.rt.set(target, key, f);
+            vm.rt.define(target, key, f, HIDDEN);
         }
         for (ctor, proto) in [(object_, vm.object_proto), (array, vm.array_proto)] {
             let key = vm.rt.atom("prototype");
-            vm.rt.set(ctor, key, proto);
+            vm.rt.define(ctor, key, proto, HIDDEN);
         }
         let (prototype, name_key, constructor) = (
             vm.rt.atom("prototype"),
@@ -431,16 +480,16 @@ pub(crate) fn install(vm: &mut Vm) {
             } else {
                 vm.rt.object(vm.error_proto, 2)
             };
-            vm.rt.set(ctor, prototype, proto);
+            vm.rt.define(ctor, prototype, proto, HIDDEN);
             let text = vm.string(name);
-            vm.rt.set(proto, name_key, text);
-            vm.rt.set(proto, constructor, ctor);
+            vm.rt.define(proto, name_key, text, HIDDEN);
+            vm.rt.define(proto, constructor, ctor, HIDDEN);
         }
         for (name, value) in [("NaN", f64::NAN), ("Infinity", f64::INFINITY)] {
             let key = vm.rt.atom(name);
-            vm.rt.set(global, key, Value::number(value));
+            vm.rt.define(global, key, Value::number(value), HIDDEN);
         }
         let key = vm.rt.atom("globalThis");
-        vm.rt.set(global, key, global);
+        vm.rt.define(global, key, global, HIDDEN);
     }
 }

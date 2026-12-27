@@ -1,0 +1,17 @@
+5 (3, 4) 0 o (2, 2)
+Point { count: 0, label: 'p', x: 3, y: 4 }
+true [ 'count', 'label', 'x', 'y' ] function Point Point
+P3(1, 2) 3 3 true true o
+P3(1, 1)
+Point3 { count: 0, label: 'p', x: 1, y: 2, z: 3, sum: 3 }
+Empty {} P3(5, 6)
+bad MyError true true MyError: bad
+true Class constructor Point cannot be invoked without 'new'
+ReferenceError
+ReferenceError Super constructor may only be called once
+ReferenceError
+2
+Anon K
+2
+base x
+1

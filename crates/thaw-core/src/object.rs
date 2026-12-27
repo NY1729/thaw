@@ -12,11 +12,18 @@ use crate::{Map, Runtime, OBJECT, SHAPE, SLOTS};
 /// Past this many keys an object is a dictionary: shapes would cost more than they save.
 const MAX_SHAPED: usize = 128;
 
+/// Not enumerable.
+pub(crate) const HIDDEN: u8 = 1;
+/// The slot holds a two-element array cell `[getter, setter]`.
+pub(crate) const ACCESSOR: u8 = 2;
+
 struct Shape {
     proto: Value,
     // ponytail: each shape copies its parent's keys (V8 shares one descriptor array along a chain); at most
     // `MAX_SHAPED` entries, share them if shape memory shows up in a heap profile
     keys: Vec<Value>,
+    /// `HIDDEN` and `ACCESSOR` bits, one byte per key.
+    attrs: Vec<u8>,
     transitions: Map<u64, Value>,
     dictionary: bool,
 }
@@ -140,6 +147,7 @@ impl Runtime {
                 let root = self.shape(Shape {
                     proto,
                     keys: Vec::new(),
+                    attrs: Vec::new(),
                     transitions: Map::default(),
                     dictionary: false,
                 });
@@ -179,33 +187,60 @@ impl Runtime {
         None
     }
 
-    /// Set the own property `key` of `o`, adding it if it is new.
+    /// Set the own property `key` of `o`, adding it (as an enumerable data property) if it is new.
     ///
     /// # Safety
     /// `o`, `key` and `value` are live values of this runtime.
     pub unsafe fn set(&mut self, o: Value, key: Value, value: Value) {
-        if let Some(i) = index(o, key) {
-            *slot(o, i) = value;
-            return;
+        match index(o, key) {
+            Some(i) => *slot(o, i) = value,
+            None => self.append(o, key, value, 0),
         }
+    }
+
+    /// Set the own property `key` of `o` with exactly these attributes.
+    ///
+    /// # Safety
+    /// As for [`Runtime::set`].
+    pub(crate) unsafe fn define(&mut self, o: Value, key: Value, value: Value, attrs: u8) {
+        match index(o, key) {
+            Some(i) if shape(object(o).shape).attrs[i] == attrs => *slot(o, i) = value,
+            Some(i) => {
+                let old = shape(object(o).shape);
+                let (proto, keys, mut all) = (old.proto, old.keys.clone(), old.attrs.clone());
+                all[i] = attrs;
+                object(o).shape = self.dictionary(proto, keys, all);
+                *slot(o, i) = value;
+            }
+            None => self.append(o, key, value, attrs),
+        }
+        std::hint::black_box((o, value));
+    }
+
+    unsafe fn append(&mut self, o: Value, key: Value, value: Value, attrs: u8) {
         let from = object(o).shape;
         let count = shape(from).keys.len();
-        let to = match shape(from).transitions.get(&key.bits()) {
+        // cells are 8-byte aligned, so the attributes fit below the key's address
+        let edge = key.bits() | attrs as u64;
+        let to = match shape(from).transitions.get(&edge) {
             Some(&to) => to,
             None => {
                 let parent = shape(from);
                 let mut keys = parent.keys.clone();
                 keys.push(key);
+                let mut all = parent.attrs.clone();
+                all.push(attrs);
                 let dictionary = parent.dictionary || keys.len() > MAX_SHAPED;
                 let proto = parent.proto;
                 let to = self.shape(Shape {
                     proto,
                     keys,
+                    attrs: all,
                     transitions: Map::default(),
                     dictionary,
                 });
                 if !dictionary {
-                    shape(from).transitions.insert(key.bits(), to);
+                    shape(from).transitions.insert(edge, to);
                 }
                 std::hint::black_box(from);
                 to
@@ -215,6 +250,63 @@ impl Runtime {
         object(o).shape = to;
         *slot(o, count) = value;
         std::hint::black_box((o, value));
+    }
+
+    /// A shape no other object shares.
+    fn dictionary(&mut self, proto: Value, keys: Vec<Value>, attrs: Vec<u8>) -> Value {
+        self.shape(Shape {
+            proto,
+            keys,
+            attrs,
+            transitions: Map::default(),
+            dictionary: true,
+        })
+    }
+
+    /// The first holder of `key` along the prototype chain: its slot value and attributes.
+    ///
+    /// # Safety
+    /// `o` is a live object of this runtime.
+    pub(crate) unsafe fn lookup(&self, mut o: Value, key: Value) -> Option<(Value, u8)> {
+        while o.as_cell().is_some() {
+            if let Some(i) = index(o, key) {
+                return Some((*slot(o, i), shape(object(o).shape).attrs[i]));
+            }
+            o = shape(object(o).shape).proto;
+        }
+        None
+    }
+
+    /// `o`'s own property `key`: its slot value and attributes.
+    ///
+    /// # Safety
+    /// As for [`Runtime::lookup`].
+    pub(crate) unsafe fn own(&self, o: Value, key: Value) -> Option<(Value, u8)> {
+        index(o, key).map(|i| (*slot(o, i), shape(object(o).shape).attrs[i]))
+    }
+
+    /// The enumerable own keys, in insertion order (atoms).
+    ///
+    /// # Safety
+    /// `o` is a live object of this runtime.
+    pub(crate) unsafe fn enumerable(&self, o: Value) -> Vec<Value> {
+        let s = shape(object(o).shape);
+        let keys = s.keys.iter().zip(&s.attrs);
+        // atoms live as long as the runtime, so a `Vec` may hold them
+        keys.filter(|(_, &a)| a & HIDDEN == 0)
+            .map(|(&k, _)| k)
+            .collect()
+    }
+
+    /// Change the prototype of `o`; its shape becomes a dictionary of its own.
+    ///
+    /// # Safety
+    /// `o` is a live object and `proto` a live object or null.
+    pub(crate) unsafe fn set_proto(&mut self, o: Value, proto: Value) {
+        let old = shape(object(o).shape);
+        let (keys, attrs) = (old.keys.clone(), old.attrs.clone());
+        object(o).shape = self.dictionary(proto, keys, attrs);
+        std::hint::black_box((o, proto));
     }
 
     /// Make room for `count` properties.
@@ -243,15 +335,12 @@ impl Runtime {
         let old = shape(object(o).shape);
         let mut keys = old.keys.clone();
         keys.remove(at);
+        let mut attrs = old.attrs.clone();
+        attrs.remove(at);
         let proto = old.proto;
         // a new cell each time, so a cache keyed by the shape never sees it change
         // ponytail: O(keys) per delete; mutate in place once caches can be told
-        let new = self.shape(Shape {
-            proto,
-            keys,
-            transitions: Map::default(),
-            dictionary: true,
-        });
+        let new = self.dictionary(proto, keys, attrs);
         let count = shape(object(o).shape).keys.len();
         for i in at..count - 1 {
             *slot(o, i) = *slot(o, i + 1);
@@ -259,14 +348,6 @@ impl Runtime {
         *slot(o, count - 1) = Value::EMPTY;
         object(o).shape = new;
         std::hint::black_box(o);
-    }
-
-    /// The own keys of `o`, in insertion order (atoms).
-    ///
-    /// # Safety
-    /// `o` is a live object of this runtime; the slice is used before its shape can die.
-    pub(crate) unsafe fn keys<'a>(&self, o: Value) -> &'a [Value] {
-        &shape(object(o).shape).keys
     }
 
     /// The prototype of `o` (an object or null).

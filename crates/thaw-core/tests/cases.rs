@@ -25,10 +25,11 @@ fn cases_print_what_node_prints() {
 #[test]
 fn what_is_not_compiled_yet_says_so() {
     for source in [
-        "class A {}",
-        "for (const x of [1]) {}",
+        "class A { #x = 1 }",
         "async function f() {}",
-        "const [a] = [1];",
+        "function* g() {}",
+        "[1, , 2];",
+        "let re = /a/;",
     ] {
         let got = thaw_core::run_script(source, false);
         assert!(

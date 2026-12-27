@@ -4,9 +4,9 @@
 //! Registers live in the heap's register file, so the collector sees them; a frame's window starts at the caller's
 //! call block, which makes the arguments the callee's parameter registers without a copy.
 
-use crate::compile::{Compiler, Constant, Function, Op};
+use crate::compile::{Compiler, Constant, Function, FunctionKind, MethodKind, Op};
 use crate::heap::{CellType, Heap};
-use crate::object::{object, Class};
+use crate::object::{object, Class, ACCESSOR, HIDDEN};
 use crate::ops::{self, nullish, truthy};
 use crate::string::{is_string, units};
 use crate::value::Value;
@@ -29,11 +29,28 @@ pub(crate) const ENV_TYPE: CellType = CellType {
     finalize: None,
 };
 
-/// Closure payload: the environment, then the function's index.
+/// Closure payload: the environment, the home object for `super`, then the function's index.
 pub(crate) const CLOSURE_TYPE: CellType = CellType {
-    trace: |p, t| unsafe { t.value(*p.cast::<Value>()) },
+    trace: |p, t| unsafe {
+        t.value(*p.cast::<Value>());
+        t.value(*p.cast::<Value>().add(1));
+    },
     finalize: None,
 };
+
+struct Closure {
+    env: Value,
+    home: Value,
+    function: usize,
+}
+
+unsafe fn closure_of<'a>(f: Value) -> &'a mut Closure {
+    &mut *object(f)
+        .internal
+        .as_cell()
+        .expect("a closure")
+        .cast::<Closure>()
+}
 
 struct Code {
     f: Function,
@@ -48,7 +65,8 @@ struct Frame {
     /// Where the caller resumes, and the absolute register its result goes to.
     pc: usize,
     result: usize,
-    construct: bool,
+    /// The constructor `new` named, or empty for a call.
+    new_target: Value,
 }
 
 pub(crate) struct Vm {
@@ -66,6 +84,8 @@ pub(crate) struct Vm {
     pub error_proto: Value,
     pub names: Names,
     pub out: String,
+    /// `new_target` of the native running a construction.
+    pub native_new_target: Value,
 }
 
 /// Atoms the VM looks up itself.
@@ -131,6 +151,7 @@ impl Vm {
         };
         let mut vm = Vm {
             names,
+            native_new_target: Value::EMPTY,
             function_proto: pin(rt.object(object_proto, 4)),
             array_proto: pin(rt.object(object_proto, 8)),
             string_proto: pin(rt.object(object_proto, 8)),
@@ -191,16 +212,26 @@ impl Vm {
 
     unsafe fn closure(&mut self, function: usize, env: Value) -> Value {
         let o = self.rt.object(self.function_proto, 2);
-        let cell = self.rt.heap.alloc(CLOSURE, 16).as_ptr();
-        cell.cast::<Value>().write(env);
-        cell.add(8).cast::<usize>().write(function);
+        let cell = self
+            .rt
+            .heap
+            .alloc(CLOSURE, std::mem::size_of::<Closure>())
+            .as_ptr();
+        cell.cast::<Closure>().write(Closure {
+            env,
+            home: Value::EMPTY,
+            function,
+        });
         object(o).class = Class::Function;
         object(o).internal = Value::cell(cell);
-        // ponytail: every non-arrow function gets its `prototype` now (methods too); make it on first use
-        if !self.code[function].f.arrow {
+        // ponytail: every constructor gets its `prototype` now; make it on first use
+        if !matches!(
+            self.code[function].f.kind,
+            FunctionKind::Arrow | FunctionKind::Method
+        ) {
             let prototype = self.plain();
-            self.rt.set(prototype, self.names.constructor, o);
-            self.rt.set(o, self.names.prototype, prototype);
+            self.rt.define(prototype, self.names.constructor, o, HIDDEN);
+            self.rt.define(o, self.names.prototype, prototype, HIDDEN);
         }
         std::hint::black_box(env);
         o
@@ -283,7 +314,7 @@ impl Vm {
             object(e).class = Class::Error;
             let message = self.string(message);
             let key = self.names.message;
-            self.rt.set(e, key, message);
+            self.rt.define(e, key, message, HIDDEN);
             e
         }
     }
@@ -400,20 +431,6 @@ impl Vm {
                 }
                 o
             }
-            Some(Class::Function) if name == NAME => {
-                let cell = object(o).internal.as_cell().expect("a closure");
-                let function = cell.add(8).cast::<usize>().read();
-                let text = self.code[function].f.name.clone();
-                return Ok(self.rt.string(&text));
-            }
-            Some(Class::Function) if name == LENGTH => {
-                let cell = object(o).internal.as_cell().expect("a closure");
-                let function = cell.add(8).cast::<usize>().read();
-                return Ok(Value::int(self.code[function].f.params as i32));
-            }
-            Some(Class::Native) if name == LENGTH || name == NAME => {
-                return Err(self.error("Error", "unsupported: name or length of a builtin"));
-            }
             Some(_) => o,
             None if is_string(o) => {
                 if name == LENGTH {
@@ -438,7 +455,49 @@ impl Vm {
             }
             None => self.object_proto,
         };
-        Ok(self.rt.get(holder, key).unwrap_or(Value::UNDEFINED))
+        match self.rt.lookup(holder, key) {
+            Some((value, attrs)) => self.value_of(value, attrs, o),
+            None => self.intrinsic(o, key),
+        }
+    }
+
+    /// What a found slot reads as, with `this` as the receiver of a getter.
+    unsafe fn value_of(&mut self, value: Value, attrs: u8, this: Value) -> R<Value> {
+        if attrs & ACCESSOR == 0 {
+            return Ok(value);
+        }
+        let getter = self.elements(value)[0];
+        if getter == Value::UNDEFINED {
+            return Ok(Value::UNDEFINED);
+        }
+        self.call(getter, this, &[])
+    }
+
+    /// `name` and `length` of functions, which are not stored as properties.
+    unsafe fn intrinsic(&mut self, o: Value, key: Value) -> R<Value> {
+        let name = units(key);
+        if name != NAME && name != LENGTH {
+            return Ok(Value::UNDEFINED);
+        }
+        match self.class(o) {
+            Some(Class::Function) => {
+                let f = &self.code[closure_of(o).function].f;
+                if name == LENGTH {
+                    return Ok(Value::int(f.length as i32));
+                }
+                let text = f.name.clone();
+                Ok(self.rt.string(&text))
+            }
+            Some(Class::Native) => {
+                Err(self.error("Error", "unsupported: name or length of a builtin"))
+            }
+            _ => Ok(Value::UNDEFINED),
+        }
+    }
+
+    /// Whether the running function is strict code.
+    unsafe fn strict(&self) -> bool {
+        self.frames.last().is_some_and(|f| (*f.code).f.strict)
     }
 
     pub unsafe fn set(&mut self, o: Value, key: Value, v: Value) -> R<()> {
@@ -461,7 +520,30 @@ impl Vm {
                 }
                 self.rt.set(o, key, v);
             }
-            Some(_) => self.rt.set(o, key, v),
+            Some(_) => {
+                let own = self.rt.own(o, key);
+                let found = match own {
+                    Some(found) => Some(found),
+                    None => {
+                        let proto = self.rt.proto(o);
+                        self.rt.lookup(proto, key)
+                    }
+                };
+                match found {
+                    Some((pair, attrs)) if attrs & ACCESSOR != 0 => {
+                        let setter = self.elements(pair)[1];
+                        if setter != Value::UNDEFINED {
+                            self.call(setter, o, &[v])?;
+                        } else if self.strict() {
+                            let name = String::from_utf16_lossy(units(key));
+                            return Err(self.type_error(&format!(
+                                "Cannot set property {name} which has only a getter"
+                            )));
+                        }
+                    }
+                    _ => self.rt.set(o, key, v),
+                }
+            }
             None if nullish(o) => {
                 let what = if o == Value::NULL {
                     "null"
@@ -476,6 +558,175 @@ impl Vm {
             None => {}
         }
         Ok(())
+    }
+
+    // ---- iteration and copying
+
+    /// An array to iterate `v` by.
+    pub unsafe fn iterable(&mut self, v: Value) -> R<Value> {
+        if self.class(v) == Some(Class::Array) {
+            return Ok(v);
+        }
+        if !is_string(v) {
+            let what = self.type_of(v);
+            return Err(self.type_error(&format!("{what} is not iterable")));
+        }
+        let out = self.array(units(v).len());
+        let mut at = 0;
+        while at < units(v).len() {
+            let rest = &units(v)[at..];
+            let pair = rest.len() > 1
+                && (0xd800..0xdc00).contains(&rest[0])
+                && (0xdc00..0xe000).contains(&rest[1]);
+            let part = rest[..1 + usize::from(pair)].to_vec();
+            at += part.len();
+            let s = self.rt.string(&part);
+            self.push(out, s)?;
+        }
+        std::hint::black_box(v);
+        Ok(out)
+    }
+
+    /// The own enumerable string keys of `o` in property order: indices ascending, then the rest as added.
+    pub unsafe fn own_keys(&mut self, o: Value) -> Vec<Value> {
+        let mut named = Vec::new();
+        let mut indices: Vec<(usize, Value)> = Vec::new();
+        let count = match self.class(o) {
+            Some(Class::Array) => object(o).length as usize,
+            None if is_string(o) => units(o).len(),
+            _ => 0,
+        };
+        for i in 0..count {
+            let text: Vec<u16> = i.to_string().encode_utf16().collect();
+            indices.push((i, self.rt.atom_units(&text)));
+        }
+        if self.class(o).is_some() {
+            for key in self.rt.enumerable(o) {
+                match index_of(units(key)) {
+                    Some(i) => indices.push((i, key)),
+                    None => named.push(key),
+                }
+            }
+        }
+        indices.sort_by_key(|&(i, _)| i);
+        indices.into_iter().map(|(_, k)| k).chain(named).collect()
+    }
+
+    /// `for (k in v)`: the keys along the prototype chain.
+    unsafe fn for_in_keys(&mut self, v: Value) -> R<Value> {
+        // ponytail: keys deleted during the loop are still visited
+        let out = self.array(0);
+        let mut seen = std::collections::HashSet::new();
+        let mut at = v;
+        while at.as_cell().is_some() {
+            for key in self.own_keys(at) {
+                if seen.insert(key.bits()) {
+                    self.push(out, key)?;
+                }
+            }
+            if self.class(at).is_none() {
+                break;
+            }
+            at = self.rt.proto(at);
+        }
+        Ok(out)
+    }
+
+    /// Copy the own enumerable properties of `from` onto the object `to`, but for the keys in `except`.
+    unsafe fn copy(&mut self, from: Value, to: Value, except: &[Value]) -> R<()> {
+        if nullish(from) {
+            return Ok(());
+        }
+        for key in self.own_keys(from) {
+            if !except.contains(&key) {
+                let v = self.get(from, key)?;
+                self.rt.define(to, key, v, 0);
+                std::hint::black_box(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// Put the elements of `list` in the argument registers of the call block at `base`.
+    unsafe fn spread_arguments(&mut self, base: usize, list: Value) -> R<usize> {
+        let items = self.elements(list);
+        let end = base + 2 + items.len();
+        if end > self.rt.heap.regs.len() {
+            return Err(self.error("RangeError", "Maximum call stack size exceeded"));
+        }
+        self.rt.heap.regs[base + 2..end].copy_from_slice(items);
+        self.rt.heap.top = self.rt.heap.top.max(end);
+        std::hint::black_box(list);
+        Ok(items.len())
+    }
+
+    // ---- classes
+
+    unsafe fn link_class(&mut self, c: Value, parent: Value) -> R<()> {
+        let (prototype, _) = self.rt.own(c, self.names.prototype).expect("a constructor");
+        closure_of(c).home = prototype;
+        if parent == Value::EMPTY {
+            return Ok(());
+        }
+        if parent == Value::NULL {
+            self.rt.set_proto(prototype, Value::NULL);
+            return Ok(());
+        }
+        if !self.callable(parent) {
+            return Err(self.type_error("Class extends value is not a constructor or null"));
+        }
+        let parent_prototype = self.get(parent, self.names.prototype)?;
+        if parent_prototype != Value::NULL && self.class(parent_prototype).is_none() {
+            return Err(
+                self.type_error("Class extends value does not have valid prototype property")
+            );
+        }
+        self.rt.set_proto(c, parent);
+        self.rt.set_proto(prototype, parent_prototype);
+        Ok(())
+    }
+
+    unsafe fn define_method(&mut self, o: Value, key: Value, f: Value, kind: MethodKind) {
+        use MethodKind as M;
+        closure_of(f).home = o;
+        let hidden = if matches!(kind, M::ClassMethod | M::ClassGet | M::ClassSet) {
+            HIDDEN
+        } else {
+            0
+        };
+        let at = match kind {
+            M::Method | M::ClassMethod => return self.rt.define(o, key, f, hidden),
+            M::Get | M::ClassGet => 0,
+            M::Set | M::ClassSet => 1,
+        };
+        let pair = match self.rt.own(o, key) {
+            Some((pair, attrs)) if attrs & ACCESSOR != 0 => pair,
+            _ => {
+                let pair = self.array(2);
+                for _ in 0..2 {
+                    let _ = self.push(pair, Value::UNDEFINED);
+                }
+                self.rt.define(o, key, pair, ACCESSOR | hidden);
+                pair
+            }
+        };
+        self.elements(pair)[at] = f;
+        std::hint::black_box(f);
+    }
+
+    unsafe fn super_get(&mut self, callee: Value, this: Value, key: Value) -> R<Value> {
+        let home = closure_of(callee).home;
+        if home == Value::EMPTY {
+            return Err(self.error("Error", "unsupported: super outside a method"));
+        }
+        let parent = self.rt.proto(home);
+        if parent.as_cell().is_none() {
+            return Err(self.type_error("Cannot read properties of null"));
+        }
+        match self.rt.lookup(parent, key) {
+            Some((value, attrs)) => self.value_of(value, attrs, this),
+            None => Ok(Value::UNDEFINED),
+        }
     }
 
     unsafe fn get_element(&mut self, o: Value, i: Value) -> R<Value> {
@@ -647,7 +898,7 @@ impl Vm {
         self.rt.heap.top = base + 2 + args.len();
         let depth = self.frames.len();
         let pc = self.pc;
-        let result = match self.enter(base, args.len(), base, false) {
+        let result = match self.enter(base, args.len(), base, Value::EMPTY) {
             Ok(true) => self.run(depth),
             Ok(false) => Ok(self.rt.heap.regs[base]),
             Err(e) => Err(e),
@@ -664,34 +915,62 @@ impl Vm {
         base: usize,
         argc: usize,
         result: usize,
-        construct: bool,
+        new_target: Value,
     ) -> R<bool> {
         let callee = self.rt.heap.regs[base];
         match self.class(callee) {
             Some(Class::Function) => {
-                let cell = object(callee).internal.as_cell().expect("a closure");
-                let env = cell.cast::<Value>().read();
-                let code: *const Code = &*self.code[cell.add(8).cast::<usize>().read()];
-                let params = (*code).f.params as usize;
-                let end = base + (*code).f.registers as usize;
+                let closure = closure_of(callee);
+                let env = closure.env;
+                let code: *const Code = &*self.code[closure.function];
+                let f = &(*code).f;
+                let kind = f.kind;
+                if new_target == Value::EMPTY
+                    && matches!(kind, FunctionKind::Base | FunctionKind::Derived)
+                {
+                    let name = String::from_utf16_lossy(&f.name);
+                    return Err(self.type_error(&format!(
+                        "Class constructor {name} cannot be invoked without 'new'"
+                    )));
+                }
+                let params = f.params as usize;
+                let end = base + f.registers as usize;
                 if self.frames.len() >= MAX_DEPTH || end > self.rt.heap.regs.len() {
                     return Err(self.error("RangeError", "Maximum call stack size exceeded"));
                 }
-                // missing arguments, the environment and the locals
+                // the rest parameter is gathered before its registers are cleared
+                let mut given = params;
+                let rest = if f.rest {
+                    given = params - 1;
+                    self.rt.heap.top = self.rt.heap.top.max(base + 2 + argc);
+                    let extra = argc.saturating_sub(given);
+                    let list = self.array(extra);
+                    for i in 0..extra {
+                        let v = self.rt.heap.regs[base + 2 + given + i];
+                        self.push(list, v)?;
+                    }
+                    Some(list)
+                } else {
+                    None
+                };
                 // a sloppy function called without a receiver sees the global object
                 let this = &mut self.rt.heap.regs[base + 1];
-                if !(*code).f.strict && !(*code).f.arrow && nullish(*this) {
+                if !f.strict && kind != FunctionKind::Arrow && nullish(*this) {
                     *this = self.global;
                 }
-                let from = base + 2 + argc.min(params);
+                // missing arguments, the environment and the locals
+                let from = base + 2 + argc.min(given);
                 self.rt.heap.regs[from..end].fill(Value::UNDEFINED);
+                if let Some(list) = rest {
+                    self.rt.heap.regs[base + 2 + given] = list;
+                }
                 self.rt.heap.regs[base + 2 + params] = env;
                 self.frames.push(Frame {
                     code,
                     base,
                     pc: self.pc,
                     result,
-                    construct,
+                    new_target,
                 });
                 self.rt.heap.top = end;
                 self.pc = 0;
@@ -705,9 +984,11 @@ impl Vm {
                 // the slice stays valid: the register file never moves
                 let args =
                     std::slice::from_raw_parts(self.rt.heap.regs.as_ptr().add(base + 2), argc);
-                let value = native(self, callee, this, args)?;
+                let outer = std::mem::replace(&mut self.native_new_target, new_target);
+                let value = native(self, callee, this, args);
+                self.native_new_target = outer;
                 self.rt.heap.top = top;
-                self.rt.heap.regs[result] = value;
+                self.rt.heap.regs[result] = value?;
                 Ok(false)
             }
             _ => {
@@ -715,6 +996,49 @@ impl Vm {
                 Err(self.type_error(&format!("{what} is not a function")))
             }
         }
+    }
+
+    unsafe fn parent_constructor(&mut self, callee: Value, this: Value) -> R<Value> {
+        if this != Value::EMPTY {
+            return Err(self.error(
+                "ReferenceError",
+                "Super constructor may only be called once",
+            ));
+        }
+        Ok(self.rt.proto(callee))
+    }
+
+    /// `new`, and `super(...)` with the outer `new_target`.
+    unsafe fn construct(
+        &mut self,
+        base: usize,
+        argc: usize,
+        result: usize,
+        new_target: Value,
+    ) -> R<bool> {
+        let callee = self.rt.heap.regs[base];
+        let kind = match self.class(callee) {
+            Some(Class::Function) => Some(self.code[closure_of(callee).function].f.kind),
+            Some(Class::Native) if self.rt.own(callee, self.names.prototype).is_some() => None,
+            _ => return Err(self.type_error("value is not a constructor")),
+        };
+        match kind {
+            Some(FunctionKind::Arrow | FunctionKind::Method) => {
+                return Err(self.type_error("value is not a constructor"));
+            }
+            Some(FunctionKind::Derived) => self.rt.heap.regs[base + 1] = Value::EMPTY,
+            Some(FunctionKind::Normal | FunctionKind::Base) => {
+                let proto = self.get(new_target, self.names.prototype)?;
+                let proto = if self.class(proto).is_some() {
+                    proto
+                } else {
+                    self.object_proto
+                };
+                self.rt.heap.regs[base + 1] = self.rt.object(proto, 4);
+            }
+            None => {}
+        }
+        self.enter(base, argc, result, new_target)
     }
 
     /// Run until the frames are back down to `depth`, returning the last result.
@@ -845,6 +1169,16 @@ impl Vm {
                             self.pc = to as usize;
                         }
                     }
+                    Op::JumpNullish { c, to } => {
+                        if nullish(reg!(c)) {
+                            self.pc = to as usize;
+                        }
+                    }
+                    Op::JumpNotUndefined { c, to } => {
+                        if reg!(c) != Value::UNDEFINED {
+                            self.pc = to as usize;
+                        }
+                    }
                     Op::Global { d, k } | Op::GlobalOrUndefined { d, k } => {
                         let key = code.constants[k as usize];
                         reg!(d) = match self.rt.get(self.global, key) {
@@ -945,37 +1279,121 @@ impl Vm {
                     Op::NewArray { d, size } => reg!(d) = self.array(size as usize),
                     Op::Push { a, v } => self.push(reg!(a), reg!(v))?,
                     Op::Closure { d, f } => reg!(d) = self.closure(f as usize, reg!(env_reg)),
+                    Op::DefineProp { o, k, v } => {
+                        self.rt
+                            .define(reg!(o), code.constants[k as usize], reg!(v), 0);
+                    }
+                    Op::Iterable { d, s } => reg!(d) = self.iterable(reg!(s))?,
+                    Op::Keys { d, s } => reg!(d) = self.for_in_keys(reg!(s))?,
+                    Op::Next { d, it, i } => {
+                        let at = reg!(i).as_int().expect("an index") as usize;
+                        if let Some(&item) = self.elements(reg!(it)).get(at) {
+                            reg!(d) = item;
+                            reg!(i) = Value::int(at as i32 + 1);
+                            self.pc += 1;
+                        }
+                    }
+                    Op::Define { o, k, v } => {
+                        let key = self.property_key(reg!(k))?;
+                        self.rt.define(reg!(o), key, reg!(v), 0);
+                    }
+                    Op::DefineMethod { o, k, f, kind } => {
+                        let key = self.property_key(reg!(k))?;
+                        self.define_method(reg!(o), key, reg!(f), kind);
+                    }
+                    Op::CheckObject { r: v } => {
+                        if nullish(reg!(v)) {
+                            return Err(
+                                self.type_error("Cannot destructure a null or undefined value")
+                            );
+                        }
+                    }
+                    Op::Rest { d, s, from } => {
+                        let source = reg!(s);
+                        let out = self.array(0);
+                        for i in from as usize..self.elements(source).len() {
+                            let v = self.elements(source)[i];
+                            self.push(out, v)?;
+                        }
+                        reg!(d) = out;
+                    }
+                    Op::ObjectRest { d, s, except } => {
+                        let mut keys = Vec::new();
+                        let listed = reg!(except);
+                        for i in 0..self.elements(listed).len() {
+                            keys.push(self.property_key(self.elements(listed)[i])?);
+                        }
+                        let out = self.plain();
+                        self.copy(reg!(s), out, &keys)?;
+                        reg!(d) = out;
+                    }
+                    Op::Spread { o, s } => self.copy(reg!(s), reg!(o), &[])?,
+                    Op::PushSpread { a, s } => {
+                        let items = self.iterable(reg!(s))?;
+                        let target = reg!(a);
+                        for i in 0..self.elements(items).len() {
+                            let v = self.elements(items)[i];
+                            self.push(target, v)?;
+                        }
+                        std::hint::black_box(items);
+                    }
+                    Op::Class { c, parent } => self.link_class(reg!(c), reg!(parent))?,
+                    Op::SuperGet { d, k } => {
+                        let key = self.property_key(reg!(k))?;
+                        reg!(d) = self.super_get(reg!(0u16), reg!(1u16), key)?;
+                    }
                     Op::Call { d, base, argc } => {
                         let at = frame.base + base as usize;
-                        if self.enter(at, argc as usize, frame.base + d as usize, false)? {
+                        if self.enter(at, argc as usize, frame.base + d as usize, Value::EMPTY)? {
+                            continue 'frame;
+                        }
+                    }
+                    Op::CallSpread { d, base, args } => {
+                        let at = frame.base + base as usize;
+                        let argc = self.spread_arguments(at, reg!(args))?;
+                        if self.enter(at, argc, frame.base + d as usize, Value::EMPTY)? {
                             continue 'frame;
                         }
                     }
                     Op::New { d, base, argc } => {
                         let at = frame.base + base as usize;
-                        let callee = reg!(base);
-                        let construct = self.class(callee) == Some(Class::Function);
-                        if construct {
-                            let cell = object(callee).internal.as_cell().expect("a closure");
-                            if self.code[cell.add(8).cast::<usize>().read()].f.arrow {
-                                return Err(self.type_error("value is not a constructor"));
-                            }
-                            let proto = self.get(callee, self.names.prototype)?;
-                            let proto = if self.class(proto).is_some() {
-                                proto
-                            } else {
-                                self.object_proto
-                            };
-                            reg!(base + 1) = self.rt.object(proto, 4);
+                        if self.construct(at, argc as usize, frame.base + d as usize, reg!(base))? {
+                            continue 'frame;
                         }
-                        if self.enter(at, argc as usize, frame.base + d as usize, construct)? {
+                    }
+                    Op::NewSpread { d, base, args } => {
+                        let at = frame.base + base as usize;
+                        let callee = reg!(base);
+                        let argc = self.spread_arguments(at, reg!(args))?;
+                        if self.construct(at, argc, frame.base + d as usize, callee)? {
+                            continue 'frame;
+                        }
+                    }
+                    Op::Super { base, argc } => {
+                        let at = frame.base + base as usize;
+                        reg!(base) = self.parent_constructor(reg!(0u16), reg!(1u16))?;
+                        if self.construct(at, argc as usize, frame.base + 1, frame.new_target)? {
+                            continue 'frame;
+                        }
+                    }
+                    Op::SuperSpread { base, args } => {
+                        let at = frame.base + base as usize;
+                        reg!(base) = self.parent_constructor(reg!(0u16), reg!(1u16))?;
+                        let argc = self.spread_arguments(at, reg!(args))?;
+                        if self.construct(at, argc, frame.base + 1, frame.new_target)? {
                             continue 'frame;
                         }
                     }
                     Op::Return { s } => {
                         let mut value = reg!(s);
-                        if frame.construct && self.class(value).is_none() {
+                        if frame.new_target != Value::EMPTY && self.class(value).is_none() {
                             value = reg!(1u16);
+                            if value == Value::EMPTY {
+                                return Err(self.error(
+                                    "ReferenceError",
+                                    "Must call super constructor in derived class before returning from derived constructor",
+                                ));
+                            }
                         }
                         self.frames.pop();
                         self.pc = frame.pc;
