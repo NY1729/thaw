@@ -6,6 +6,7 @@
 //! Every call here needs live arguments: the caller keeps them on the stack (or retained).
 
 use crate::heap::{CellType, Heap, Tracer};
+use crate::string::is_private;
 use crate::value::Value;
 use crate::{Map, Runtime, OBJECT, SHAPE, SLOTS};
 
@@ -79,6 +80,8 @@ pub(crate) enum Class {
     /// `length` is the index of the native.
     Native,
     Error,
+    /// A typed array: `internal` holds its view.
+    Typed,
 }
 
 /// Object payload, then the inline slots.
@@ -423,7 +426,11 @@ impl Runtime {
         self.epoch += 1;
         let old = shape(object(o).shape);
         let (proto, keys, mut attrs) = (old.proto, old.keys.clone(), old.attrs.clone());
-        for a in &mut attrs {
+        for (a, &k) in attrs.iter_mut().zip(&keys) {
+            // a private field stays as it is in a frozen object
+            if is_private(k) {
+                continue;
+            }
             *a |= if *a & ACCESSOR != 0 {
                 add & !READONLY
             } else {

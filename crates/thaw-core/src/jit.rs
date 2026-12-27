@@ -111,7 +111,12 @@ impl Native {
 /// Compile `code`; `None` leaves the function to the interpreter.
 ///
 /// `caches` must stay where it is for as long as the code can run.
-pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) -> Option<Native> {
+pub(crate) fn compile(
+    code: &[Op],
+    env_reg: u16,
+    constants: &[Value],
+    caches: &[Cell<Cache>],
+) -> Option<Native> {
     let mut a = Assembler::new().ok()?;
     let labels: Vec<_> = (0..=code.len()).map(|_| a.new_dynamic_label()).collect();
     let exit = a.new_dynamic_label();
@@ -186,9 +191,12 @@ pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) 
         // load the object in register `o` into rax and the site's cache into rcx if it has the cached shape
         macro_rules! cached {
             ($o:expr) => {
+                dynasm!(a ; .arch x64 ; mov rax, [rbx + r($o)]);
+                cached!();
+            };
+            () => {
                 dynasm!(a
                     ; .arch x64
-                    ; mov rax, [rbx + r($o)]
                     ; mov rdx, QWORD NOT_CELL as i64
                     ; test rax, rdx
                     ; jnz >slow
@@ -201,6 +209,39 @@ pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) 
                     ; cmp [rax], rdx
                     ; jne >slow
                 )
+            };
+        }
+        // load what the cached shape `rax` passed `cached!` for holds into register `d`, and go to `next`
+        macro_rules! load {
+            ($d:expr) => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rsi, [rcx + Cache::HOLDER]
+                    ; test rsi, rsi
+                    ; jz >load
+                    ; mov rdx, [rcx + Cache::NEXT]
+                    ; cmp [rsi], rdx
+                    ; jne >slow
+                    ; mov rax, rsi
+                    ; load:
+                    ; mov edx, [rcx + Cache::SLOT]
+                    ; movzx esi, WORD [rax + CAPACITY_OFFSET]
+                    ; cmp edx, esi
+                    ; jae >slow
+                    ; mov rax, [rax + rdx * 8 + INLINE_OFFSET]
+                    ; mov [rbx + r($d)], rax
+                    ; jmp =>next
+                    ; slow:
+                )
+            };
+        }
+        // the environment `depth` parents up, in rax
+        macro_rules! environment {
+            ($depth:expr) => {
+                dynasm!(a ; .arch x64 ; mov rax, [rbx + r(env_reg)]);
+                for _ in 0..$depth {
+                    dynasm!(a ; .arch x64 ; mov rax, [rax]);
+                }
             };
         }
         macro_rules! arithmetic {
@@ -240,23 +281,116 @@ pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) 
             // own and prototype properties in an inline slot; the rest is the helper's
             Op::GetProp { d, o, .. } => {
                 cached!(o);
+                load!(d);
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::Global { d, .. } | Op::GlobalOrUndefined { d, .. } => {
+                let global = std::mem::offset_of!(Vm, global) as i32;
+                dynasm!(a ; .arch x64 ; mov rax, [r12 + global]);
+                cached!();
+                load!(d);
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            // a variable a closure captured
+            Op::Env { d, depth, index } => {
+                environment!(depth);
+                dynasm!(a ; .arch x64 ; mov rax, [rax + 16 + i32::from(index) * 8] ; mov [rbx + r(d)], rax);
+            }
+            Op::SetEnv { s, depth, index } => {
+                environment!(depth);
+                dynasm!(a ; .arch x64 ; mov rcx, [rbx + r(s)] ; mov [rax + 16 + i32::from(index) * 8], rcx);
+            }
+            Op::CheckInit { r: x, .. } => {
+                dynasm!(a ; .arch x64 ; cmp QWORD [rbx + r(x)], 0 ; jne =>next);
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::Unary {
+                op: Unary::Not,
+                d,
+                a: x,
+            } => {
                 dynasm!(a
                     ; .arch x64
-                    ; mov rsi, [rcx + Cache::HOLDER]
-                    ; test rsi, rsi
-                    ; jz >load
-                    ; mov rdx, [rcx + Cache::NEXT]
-                    ; cmp [rsi], rdx
-                    ; jne >slow
-                    ; mov rax, rsi
-                    ; load:
-                    ; mov edx, [rcx + Cache::SLOT]
-                    ; movzx esi, WORD [rax + CAPACITY_OFFSET]
-                    ; cmp edx, esi
-                    ; jae >slow
-                    ; mov rax, [rax + rdx * 8 + INLINE_OFFSET]
-                    ; mov [rbx + r(d)], rax
+                    ; mov rdi, [rbx + r(x)]
+                    ; cmp rdi, Value::FALSE.bits() as i32
+                    ; je >yes
+                    ; cmp rdi, Value::TRUE.bits() as i32
+                    ; je >no
+                    ; mov rax, QWORD truthy_bits as *const () as i64
+                    ; call rax
+                    ; test eax, eax
+                    ; jz >yes
+                    ; no:
+                    ; mov QWORD [rbx + r(d)], Value::FALSE.bits() as i32
                     ; jmp =>next
+                    ; yes:
+                    ; mov QWORD [rbx + r(d)], Value::TRUE.bits() as i32
+                );
+            }
+            // identical values, the immediates and ints; the rest is the helper's
+            Op::Binary {
+                op: op @ (Binary::StrictEq | Binary::StrictNe),
+                d,
+                a: x,
+            } => {
+                let Op::Rhs { b: y } = code[at + 1] else {
+                    unreachable!("an operand")
+                };
+                let (same, differ) = if op == Binary::StrictEq {
+                    (Value::TRUE, Value::FALSE)
+                } else {
+                    (Value::FALSE, Value::TRUE)
+                };
+                let nan = (NAN_BITS + DOUBLE_OFFSET) as i64;
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r(x)]
+                    ; mov rcx, [rbx + r(y)]
+                    ; cmp rax, rcx
+                    ; jne >unequal
+                    ; mov rdx, QWORD nan
+                    ; cmp rax, rdx
+                    ; je >slow
+                    ; mov QWORD [rbx + r(d)], same.bits() as i32
+                    ; jmp =>labels[at + 2]
+                    ; unequal:
+                    ; cmp rax, 0xf
+                    ; jbe >no
+                    ; cmp rcx, 0xf
+                    ; jbe >no
+                );
+                ints!(x, y, slow);
+                dynasm!(a
+                    ; .arch x64
+                    ; no:
+                    ; mov QWORD [rbx + r(d)], differ.bits() as i32
+                    ; jmp =>labels[at + 2]
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            // of a non-negative int by a positive one
+            Op::Binary {
+                op: Binary::Mod,
+                d,
+                a: x,
+            } => {
+                let Op::Rhs { b: y } = code[at + 1] else {
+                    unreachable!("an operand")
+                };
+                ints!(x, y, slow);
+                dynasm!(a
+                    ; .arch x64
+                    ; test eax, eax
+                    ; js >slow
+                    ; test ecx, ecx
+                    ; jle >slow
+                    ; xor edx, edx
+                    ; div ecx
+                    ; mov rax, QWORD int_tag
+                    ; or rax, rdx
+                    ; mov [rbx + r(d)], rax
+                    ; jmp =>labels[at + 2]
                     ; slow:
                 );
                 call!(None::<dynasmrt::DynamicLabel>);
@@ -295,8 +429,6 @@ pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) 
                     | Binary::Ge
                     | Binary::Eq
                     | Binary::Ne
-                    | Binary::StrictEq
-                    | Binary::StrictNe
                     | Binary::BitAnd
                     | Binary::BitOr
                     | Binary::BitXor),
@@ -322,7 +454,7 @@ pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) 
                             Binary::Le => dynasm!(a ; .arch x64 ; setle dl),
                             Binary::Gt => dynasm!(a ; .arch x64 ; setg dl),
                             Binary::Ge => dynasm!(a ; .arch x64 ; setge dl),
-                            Binary::Eq | Binary::StrictEq => dynasm!(a ; .arch x64 ; sete dl),
+                            Binary::Eq => dynasm!(a ; .arch x64 ; sete dl),
                             _ => dynasm!(a ; .arch x64 ; setne dl),
                         }
                     }

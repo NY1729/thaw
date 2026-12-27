@@ -3,11 +3,18 @@
 use super::*;
 
 /// What a function is made from.
+enum Static<'a> {
+    Field(Field<'a>, Option<&'a Expr>),
+    Block(&'a StaticBlock),
+}
+
 pub(super) struct Source<'a> {
     pub params: Vec<&'a Pat>,
     pub body: Body<'a>,
     pub kind: FunctionKind,
     pub name: String,
+    pub generator: bool,
+    pub is_async: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -64,22 +71,21 @@ impl<'a> Compiler<'a> {
         kind: FunctionKind,
         d: Reg,
     ) -> CompileResult<()> {
-        if f.is_async || f.is_generator {
-            return unsupported("async or generator function");
+        if f.is_async && f.is_generator {
+            return unsupported("async generator function");
         }
         let source = Source {
             params: f.params.iter().map(|p| &p.pat).collect(),
             body: Body::Block(f.body.as_ref().map_or(&[], |b| &b.stmts)),
             kind,
             name: name.to_string(),
+            generator: f.is_generator,
+            is_async: f.is_async,
         };
         self.compile_function(source, Vec::new(), d)
     }
 
     pub(super) fn arrow(&mut self, f: &'a ArrowExpr, name: &str, d: Reg) -> CompileResult<()> {
-        if f.is_async {
-            return unsupported("async arrow");
-        }
         let source = Source {
             params: f.params.iter().collect(),
             body: match &*f.body {
@@ -88,6 +94,8 @@ impl<'a> Compiler<'a> {
             },
             kind: FunctionKind::Arrow,
             name: name.to_string(),
+            generator: false,
+            is_async: f.is_async,
         };
         self.compile_function(source, Vec::new(), d)
     }
@@ -96,7 +104,7 @@ impl<'a> Compiler<'a> {
     fn compile_function(
         &mut self,
         source: Source<'a>,
-        fields: Vec<(&'a PropName, Option<&'a Expr>)>,
+        fields: Vec<(Field<'a>, Option<&'a Expr>)>,
         d: Reg,
     ) -> CompileResult<()> {
         let stmts: Vec<&'a Stmt> = match source.body {
@@ -180,6 +188,11 @@ impl<'a> Compiler<'a> {
         if source.kind == FunctionKind::Base {
             self.fields()?;
         }
+        if source.generator || source.is_async {
+            self.emit(Op::Generator {
+                asynchronous: source.is_async,
+            });
+        }
         self.statements(&stmts)?;
         if let Body::Expr(e) = source.body {
             let t = self.operand(e)?;
@@ -187,6 +200,8 @@ impl<'a> Compiler<'a> {
         }
         let mut done = self.finish(units(&source.name))?;
         done.rest = rest;
+        done.generator = source.generator;
+        done.is_async = source.is_async;
         done.arguments = arguments;
         done.length = length as u16;
         self.functions.push(done);
@@ -260,20 +275,69 @@ impl<'a> Compiler<'a> {
     /// Define the instance fields on `this`.
     pub(super) fn fields(&mut self) -> CompileResult<()> {
         let fields = self.b().fields.clone();
-        for (key, value) in fields {
-            let mark = self.mark();
-            let k = self.temp()?;
-            self.property_name(key, k)?;
-            let v = self.temp()?;
+        if fields.is_empty() {
+            return Ok(());
+        }
+        // an initializer sees the class's surroundings, not the constructor's parameters and locals
+        let hidden: Vec<_> = self
+            .b()
+            .scopes
+            .iter_mut()
+            .map(|scope| {
+                let mut names = std::mem::take(&mut scope.names);
+                if let Some(this) = names.remove("this") {
+                    scope.names.insert("this".to_string(), this);
+                }
+                names
+            })
+            .collect();
+        for (field, value) in fields {
+            self.field(1, field, value)?;
+        }
+        for (scope, names) in self.b().scopes.iter_mut().zip(hidden) {
+            scope.names.extend(names);
+        }
+        Ok(())
+    }
+
+    fn field(&mut self, o: Reg, field: Field<'a>, value: Option<&'a Expr>) -> CompileResult<()> {
+        let mark = self.mark();
+        let k = self.temp()?;
+        let v = self.temp()?;
+        let setter = self.temp()?;
+        let (name, kind) = match &field {
+            Field::Public(key) => {
+                self.property_name(key, k)?;
+                (prop_name(key), None)
+            }
+            Field::Private(name) => {
+                self.read(name, k)?;
+                (name.clone(), Some(0))
+            }
+            Field::Method(name, accessor) => {
+                self.read(name, k)?;
+                if *accessor {
+                    self.read(&format!("{name} get"), v)?;
+                    self.read(&format!("{name} set"), setter)?;
+                } else {
+                    self.read(&format!("{name} method"), v)?;
+                }
+                (name.clone(), Some(1 + u8::from(*accessor)))
+            }
+        };
+        if !matches!(field, Field::Method(..)) {
             match value {
-                Some(e) => self.named(e, &prop_name(key), v)?,
+                Some(e) => self.named(e, &name, v)?,
                 None => {
                     self.emit(Op::Undefined { d: v });
                 }
             }
-            self.emit(Op::Define { o: 1, k, v });
-            self.release(mark);
         }
+        match kind {
+            Some(kind) => self.emit(Op::DefinePrivate { o, k, v, kind }),
+            None => self.emit(Op::Define { o, k, v }),
+        };
+        self.release(mark);
         Ok(())
     }
 
@@ -420,6 +484,45 @@ impl<'a> Compiler<'a> {
             self.b().captured.insert(name.to_string());
             env = self.open(vec![(name.to_string(), Kind::Const)])?;
         }
+        // the private names are bindings of the class scope, and so are its private methods
+        let mut privates: Vec<(String, Kind)> = Vec::new();
+        for member in &class.body {
+            let name = match member {
+                ClassMember::PrivateProp(p) => format!("#{}", p.key.name),
+                ClassMember::PrivateMethod(m) => format!("#{}", m.key.name),
+                _ => continue,
+            };
+            let parts = match member {
+                ClassMember::PrivateMethod(m) if m.kind != thaw_parser::ast::MethodKind::Method => {
+                    ["", " get", " set"].as_slice()
+                }
+                ClassMember::PrivateMethod(_) => &["", " method"],
+                _ => &[""],
+            };
+            for part in parts {
+                let binding = format!("{name}{part}");
+                if !privates.iter().any(|(n, _)| *n == binding) {
+                    self.b().captured.insert(binding.clone());
+                    privates.push((binding, Kind::Var));
+                }
+            }
+        }
+        let private_env = !privates.is_empty();
+        let has_env = if private_env {
+            let names: Vec<String> = privates.iter().map(|(n, _)| n.clone()).collect();
+            let opened = self.open(privates)?;
+            for name in names.iter().filter(|n| !n.contains(' ')) {
+                let mark = self.mark();
+                let t = self.temp()?;
+                let k = self.key(name)?;
+                self.emit(Op::PrivateName { d: t, k });
+                self.write(name, t, true)?;
+                self.release(mark);
+            }
+            opened
+        } else {
+            false
+        };
         let parent = self.temp()?;
         match &class.super_class {
             Some(e) => self.expr(e, parent)?,
@@ -432,6 +535,7 @@ impl<'a> Compiler<'a> {
         let mut methods = Vec::new();
         let mut fields = Vec::new();
         let mut statics = Vec::new();
+        let mut private_methods = Vec::new();
         for member in &class.body {
             match member {
                 ClassMember::Constructor(c) => constructor = Some(c),
@@ -442,15 +546,47 @@ impl<'a> Compiler<'a> {
                     }
                     let value = p.value.as_deref();
                     if p.is_static {
-                        statics.push((&p.key, value));
+                        statics.push(Static::Field(Field::Public(&p.key), value));
                     } else {
-                        fields.push((&p.key, value));
+                        fields.push((Field::Public(&p.key), value));
                     }
                 }
+                ClassMember::PrivateProp(p) => {
+                    let field = Field::Private(format!("#{}", p.key.name));
+                    let value = p.value.as_deref();
+                    if p.is_static {
+                        statics.push(Static::Field(field, value));
+                    } else {
+                        fields.push((field, value));
+                    }
+                }
+                ClassMember::PrivateMethod(m) => private_methods.push(m),
+                ClassMember::StaticBlock(b) => statics.push(Static::Block(b)),
                 ClassMember::Empty(_) => {}
-                _ => return unsupported("private member or static block"),
+                _ => return unsupported("class member"),
             }
         }
+
+        let mut added: Vec<(Field<'a>, Option<&'a Expr>)> = Vec::new();
+        let mut static_methods = Vec::new();
+        for m in &private_methods {
+            let name = format!("#{}", m.key.name);
+            let field = Field::Method(name, m.kind != thaw_parser::ast::MethodKind::Method);
+            let list = if m.is_static {
+                &mut static_methods
+            } else {
+                &mut added
+            };
+            let known = list.iter().any(|(f, _)| match (f, &field) {
+                (Field::Method(a, _), Field::Method(b, _)) => a == b,
+                _ => false,
+            });
+            if !known {
+                list.push((field, None));
+            }
+        }
+        added.append(&mut fields);
+        let fields = added;
 
         let derived = class.super_class.is_some();
         let kind = if derived {
@@ -469,20 +605,6 @@ impl<'a> Compiler<'a> {
                 .collect::<CompileResult<_>>()?,
             None => Vec::new(),
         };
-        // field initializers are compiled inside the constructor but must not see its parameters
-        let mut param_names = Vec::new();
-        params
-            .iter()
-            .for_each(|p| pattern_names(p, &mut param_names));
-        for (_, value) in &fields {
-            let mut uses = Uses::default();
-            if let Some(value) = value {
-                value.visit_with(&mut uses);
-            }
-            if param_names.iter().any(|p| uses.names.contains(p)) {
-                return unsupported("class field named like a constructor parameter");
-            }
-        }
         let c = self.temp()?;
         match constructor {
             Some(found) => {
@@ -491,6 +613,8 @@ impl<'a> Compiler<'a> {
                     body: Body::Block(found.body.as_ref().map_or(&[], |b| &b.stmts)),
                     kind,
                     name: name.to_string(),
+                    generator: false,
+                    is_async: false,
                 };
                 self.compile_function(source, fields, c)?;
             }
@@ -520,32 +644,69 @@ impl<'a> Compiler<'a> {
             self.emit(Op::DefineMethod { o, k, f, kind });
             self.release(mark);
         }
-        if scoped {
-            self.write(name, c, true)?;
-        }
-        for (key, value) in statics {
-            let mut uses = Uses::default();
-            if let Some(value) = value {
-                value.visit_with(&mut uses);
-            }
-            if uses.this {
-                return unsupported("this in a static field");
-            }
+        for m in private_methods {
             let mark = self.mark();
-            let k = self.temp()?;
-            self.property_name(key, k)?;
-            let v = self.temp()?;
-            match value {
-                Some(e) => self.named(e, &prop_name(key), v)?,
-                None => {
-                    self.emit(Op::Undefined { d: v });
-                }
-            }
-            self.emit(Op::Define { o: c, k, v });
+            let f = self.temp()?;
+            let key = format!("#{}", m.key.name);
+            self.function(&m.function, &key, FunctionKind::Method, f)?;
+            let part = match m.kind {
+                thaw_parser::ast::MethodKind::Method => "method",
+                thaw_parser::ast::MethodKind::Getter => "get",
+                thaw_parser::ast::MethodKind::Setter => "set",
+            };
+            let o = if m.is_static { c } else { prototype };
+            self.emit(Op::SetHome { f, o });
+            self.write(&format!("{key} {part}"), f, true)?;
             self.release(mark);
         }
         if scoped {
+            self.write(name, c, true)?;
+        }
+        for (field, _) in static_methods {
+            self.field(c, field, None)?;
+        }
+        for member in statics {
+            match member {
+                Static::Field(field, value) => {
+                    let mut uses = Uses::default();
+                    if let Some(value) = value {
+                        value.visit_with(&mut uses);
+                    }
+                    if uses.this {
+                        return unsupported("this in a static field");
+                    }
+                    self.field(c, field, value)?;
+                }
+                // a method of the class, called at once
+                Static::Block(block) => {
+                    let mark = self.mark();
+                    let base = self.temp()?;
+                    let this = self.temp()?;
+                    let source = Source {
+                        params: Vec::new(),
+                        body: Body::Block(&block.body.stmts),
+                        kind: FunctionKind::Method,
+                        name: String::new(),
+                        generator: false,
+                        is_async: false,
+                    };
+                    self.compile_function(source, Vec::new(), base)?;
+                    self.emit(Op::Mov { d: this, s: c });
+                    self.emit(Op::SetHome { f: base, o: c });
+                    self.emit(Op::Call {
+                        d: base,
+                        base,
+                        argc: 0,
+                    });
+                    self.release(mark);
+                }
+            }
+        }
+        if scoped {
             self.close(env);
+        }
+        if private_env {
+            self.close(has_env);
         }
         self.emit(Op::Mov { d, s: c });
         self.b().strict = was_strict;
@@ -557,7 +718,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         name: &str,
         kind: FunctionKind,
-        fields: Vec<(&'a PropName, Option<&'a Expr>)>,
+        fields: Vec<(Field<'a>, Option<&'a Expr>)>,
         d: Reg,
     ) -> CompileResult<()> {
         let mut captures = Captures::default();

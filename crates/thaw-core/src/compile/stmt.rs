@@ -101,7 +101,7 @@ impl<'a> Compiler<'a> {
 
     /// Leave everything from `exits[target]` up: pop environments and run finalizers. Returns the `try`s left and
     /// where each was left, for [`Compiler::left`].
-    fn leave(&mut self, target: usize) -> CompileResult<Vec<(usize, u32)>> {
+    pub(super) fn leave(&mut self, target: usize) -> CompileResult<Vec<(usize, u32)>> {
         let mut tries = Vec::new();
         for i in (target..self.b().exits.len()).rev() {
             match &self.b().exits[i] {
@@ -130,7 +130,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The jump that leaves has been emitted: what `leave` added is outside those `try`s.
-    fn left(&mut self, tries: Vec<(usize, u32)>) {
+    pub(super) fn left(&mut self, tries: Vec<(usize, u32)>) {
         let end = self.here();
         for (i, start) in tries {
             if let Exit::Try { holes, .. } = &mut self.b().exits[i] {

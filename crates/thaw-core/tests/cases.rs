@@ -3,6 +3,8 @@
 
 #[test]
 fn cases_print_what_node_prints() {
+    // the dates case prints local times
+    std::env::set_var("TZ", "UTC");
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
     let mut ran = 0;
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -24,20 +26,13 @@ fn cases_print_what_node_prints() {
 
 #[test]
 fn what_is_not_compiled_yet_says_so() {
-    for source in [
-        "class A { #x = 1 }",
-        "async function f() {}",
-        "function* g() {}",
-        "[1, , 2];",
-        "let re = /a/;",
-    ] {
-        let got = thaw_core::run_script(source, false, true);
-        assert!(
-            got.error
-                .as_ref()
-                .is_some_and(|e| e.starts_with("unsupported: ")),
-            "{source}: {:?}",
-            got.error
-        );
-    }
+    let source = "async function* f() {}";
+    let got = thaw_core::run_script(source, false, true);
+    assert!(
+        got.error
+            .as_ref()
+            .is_some_and(|e| e.starts_with("unsupported: ")),
+        "{source}: {:?}",
+        got.error
+    );
 }
