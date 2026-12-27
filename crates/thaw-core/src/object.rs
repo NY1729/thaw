@@ -39,6 +39,8 @@ struct Shape {
     attrs: Vec<u8>,
     transitions: Map<(u64, u8), Value>,
     dictionary: bool,
+    /// Searches made, then where each key is: a shape's keys never change.
+    index: (std::cell::Cell<u8>, std::cell::OnceCell<Map<u64, u32>>),
 }
 
 pub(crate) const SHAPE_TYPE: CellType = CellType {
@@ -157,7 +159,20 @@ unsafe fn slot(o: Value, i: usize) -> *mut Value {
 
 /// `o`'s own slot index of the atom `key`.
 unsafe fn index(o: Value, key: Value) -> Option<usize> {
-    shape(object(o).shape).keys.iter().position(|&k| k == key)
+    let s = shape(object(o).shape);
+    let scan = || s.keys.iter().position(|&k| k == key);
+    // a map pays for itself only for many keys searched again and again: one that an object passes through while
+    // it is filled is searched once or twice
+    let (searches, map) = &s.index;
+    if s.keys.len() <= 8 {
+        return scan();
+    }
+    if map.get().is_none() && searches.get() < 8 {
+        searches.set(searches.get() + 1);
+        return scan();
+    }
+    let map = map.get_or_init(|| (0..).zip(&s.keys).map(|(i, k)| (k.bits(), i)).collect());
+    map.get(&key.bits()).map(|&i| i as usize)
 }
 
 impl Runtime {
@@ -184,6 +199,7 @@ impl Runtime {
                     attrs: Vec::new(),
                     transitions: Map::default(),
                     dictionary: false,
+                    index: Default::default(),
                 });
                 // SAFETY: a cell just allocated; the table is not scanned.
                 // ponytail: a prototype with objects stays alive as long as the runtime; weak roots when GC gets them
@@ -275,6 +291,7 @@ impl Runtime {
                     attrs: all,
                     transitions: Map::default(),
                     dictionary,
+                    index: Default::default(),
                 });
                 if !dictionary {
                     shape(from).transitions.insert(edge, to);
@@ -297,6 +314,7 @@ impl Runtime {
             attrs,
             transitions: Map::default(),
             dictionary: true,
+            index: Default::default(),
         })
     }
 
