@@ -2091,7 +2091,12 @@ impl<'ctx> HirCompiler<'ctx> {
     ) -> Result<(), String> {
         // a `Json` box the closure body may keep (a local, field, global, capture, ...) lives until the arena
         // resets; one it provably only reads is destroyed here
-        let escapes = !non_escaping && matches!(param, Some(HirType::Json | HirType::Dictionary(_)));
+        // An absent-capable `any` (`v?: any`, a `T | undefined` slot setter) holds the box itself too.
+        let held = match param {
+            Some(HirType::Optional(payload) | HirType::Nullable(payload) | HirType::Nullish(payload)) => Some(payload.as_ref()),
+            other => other,
+        };
+        let escapes = !non_escaping && matches!(held, Some(HirType::Json | HirType::Dictionary(_)));
         let function = if escapes { "thaw_json_track_arena_owned_root" } else { "thaw_json_destroy" };
         self.builder
             .build_call(self.module.get_function(function).unwrap(), &[value.into()], label)
