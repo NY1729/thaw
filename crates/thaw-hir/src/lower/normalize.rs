@@ -1730,20 +1730,31 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
     }
     let mut declarations = Declarations { rewired: &targets.rewired, found: Vec::new() };
     module.visit_with(&mut declarations);
+    // Scripts are per declaration (scopes may reuse a name); the order below is per name, over every
+    // declaration's captures, and drops a name if any of its declarations cannot be promoted.
+    let mut needs: HashMap<String, Option<Vec<String>>> = HashMap::new();
     for declaration in &declarations.found {
-        if let Some(found) = script(declaration, &targets, &aliases) {
-            scripts.insert(declaration.ident.sym.to_string(), found);
+        let found = script(declaration, &targets, &aliases);
+        let entry = needs.entry(declaration.ident.sym.to_string()).or_insert_with(|| Some(Vec::new()));
+        match (entry.as_mut(), found) {
+            (Some(captures), Some(found)) => {
+                captures.extend(found.1.iter().cloned());
+                scripts.insert(declaration.function.span.lo, found);
+            }
+            _ => *entry = None,
         }
     }
     // A promoted function can only be handed another one that is created before it, so keep the ones whose
     // rewired captures are all promotable without a cycle, in creation order.
     let mut order: Vec<String> = Vec::new();
     loop {
-        let mut ready: Vec<String> = scripts
+        let mut ready: Vec<String> = needs
             .iter()
-            .filter(|(name, (_, captures))| {
+            .filter(|(name, captures)| {
                 !order.contains(name)
-                    && captures.iter().all(|capture| !targets.rewired.contains(capture) || order.contains(capture))
+                    && captures.as_ref().is_some_and(|captures| {
+                        captures.iter().all(|capture| !targets.rewired.contains(capture) || order.contains(capture))
+                    })
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -1758,13 +1769,13 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
     }
 
     struct Promote {
-        scripts: HashMap<String, (String, Vec<String>)>,
+        scripts: HashMap<swc_common::BytePos, (String, Vec<String>)>,
         order: Vec<String>,
     }
     impl Promote {
-        fn declaration(&self, identifier: &Ident) -> Stmt {
+        fn declaration(&self, identifier: &Ident, at: swc_common::BytePos) -> Stmt {
             let sp = swc_common::DUMMY_SP;
-            let (script, captures) = &self.scripts[identifier.sym.as_ref()];
+            let (script, captures) = &self.scripts[&at];
             let identifier_of = |name: &str| Expr::Ident(Ident::new_no_ctxt(name.into(), sp));
             let string = |value: &str| Expr::Lit(Lit::Str(Str { span: sp, value: value.into(), raw: None }));
             let call = |callee: Expr, args: Vec<Expr>| {
@@ -1821,16 +1832,18 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
         fn hoist<T: VisitWith<Mentions> + Clone>(&self, list: &mut Vec<T>, statement: impl Fn(&T) -> Option<&Stmt>, wrap: impl Fn(Stmt) -> T) {
             let promoted = |item: &T| match statement(item) {
                 Some(Stmt::Decl(Decl::Fn(declaration))) => {
-                    self.scripts.contains_key(declaration.ident.sym.as_ref()).then(|| declaration.ident.clone())
+                    (self.order.iter().any(|name| name.as_str() == declaration.ident.sym.as_ref())
+                        && self.scripts.contains_key(&declaration.function.span.lo))
+                    .then(|| (declaration.ident.clone(), declaration.function.span.lo))
                 }
                 _ => None,
             };
-            let mut found: Vec<Ident> = list.iter().filter_map(promoted).collect();
+            let mut found: Vec<(Ident, swc_common::BytePos)> = list.iter().filter_map(promoted).collect();
             if found.is_empty() {
                 return;
             }
-            found.sort_by_key(|identifier| self.order.iter().position(|name| name.as_str() == identifier.sym.as_ref()));
-            let names: HashSet<String> = found.iter().map(|identifier| identifier.sym.to_string()).collect();
+            found.sort_by_key(|(identifier, _)| self.order.iter().position(|name| name.as_str() == identifier.sym.as_ref()));
+            let names: HashSet<String> = found.iter().map(|(identifier, _)| identifier.sym.to_string()).collect();
             let first = list
                 .iter()
                 .position(|item| {
@@ -1839,8 +1852,8 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
                     promoted(item).is_some() || mentions.found
                 })
                 .unwrap_or(0);
-            list.retain(|item| !promoted(item).is_some_and(|identifier| names.contains(identifier.sym.as_ref())));
-            let declarations = found.iter().map(|identifier| wrap(self.declaration(identifier)));
+            list.retain(|item| promoted(item).is_none());
+            let declarations = found.iter().map(|(identifier, at)| wrap(self.declaration(identifier, *at)));
             list.splice(first..first, declarations);
         }
     }
@@ -1870,7 +1883,6 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
             self.hoist(statements, |statement| Some(statement), |statement| statement);
         }
     }
-    scripts.retain(|name, _| order.contains(name));
     let mut promoted = module.clone();
     promoted.visit_mut_with(&mut Promote { scripts, order });
     promoted
