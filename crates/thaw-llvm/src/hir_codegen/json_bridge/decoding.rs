@@ -419,6 +419,11 @@ impl<'ctx> HirCompiler<'ctx> {
             HirType::Array(element) => self.compile_json_to_native_array(json, element),
             HirType::Map(..) | HirType::Set(_) => self.compile_json_to_native_collection(json, ty),
             HirType::Tuple(elements) => self.compile_json_to_native_tuple(json, elements),
+            // A snapshot of a native class instance (a class field or value that crossed `any`) decodes
+            // back to that instance: a copy would fail the class identity check of its accessors.
+            HirType::Object(fields) if fields.first().is_some_and(|(marker, _)| {
+                marker.starts_with("__thaw_class_identity_\u{1e}") && marker != "__thaw_class_identity_\u{1e}Date"
+            }) => self.compile_json_to_native_object_argument(json.into_pointer_value(), ty),
             HirType::Object(_) => self.compile_json_to_native_object(json, ty),
             HirType::Recursive(key) => self.compile_recursive_from_json(json, key),
             HirType::Optional(_) | HirType::Nullable(_) | HirType::Nullish(_) => {
