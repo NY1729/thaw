@@ -2131,11 +2131,14 @@ impl Vm {
             }
             Op::Iterable { d, s } => reg!(d) = self.iterable(reg!(s))?,
             Op::Regexp { d, source, flags } => {
-                let args = [
-                    code.constants[source as usize],
-                    code.constants[flags as usize],
-                ];
-                reg!(d) = self.call(self.intrinsics[0], Value::UNDEFINED, &args)?;
+                // as `new RegExp` would, without running it: intrinsic 0 is `RegExp.prototype`
+                let o = self.rt.object(self.intrinsics[0], 4);
+                let source = code.constants[source as usize];
+                let flags = code.constants[flags as usize];
+                crate::builtins::compile_into(self, o, source, flags)?;
+                let last_index = self.rt.atom("lastIndex");
+                self.rt.define(o, last_index, Value::int(0), HIDDEN | FIXED);
+                reg!(d) = o;
             }
             Op::Iterator { d, s } => {
                 let v = reg!(s);

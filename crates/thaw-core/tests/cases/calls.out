@@ -26,3 +26,7 @@ false 2147483648 -2147483648
 false -2147483647 2147483647
 false -7 7
 false NaN NaN
+a-b.c a::b::c abc >abc ba abbc
+true false false true 2 false
+1|-2|0|0|2147483647|-2147483648|1.5|||x
+3 0 false  true /a(b)?/g g

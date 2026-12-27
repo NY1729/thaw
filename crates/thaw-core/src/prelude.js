@@ -537,6 +537,10 @@
   const replace = (s, pattern, value, all) => {
     const p = String(pattern);
     const v = typeof value === 'function' ? value : String(value);
+    if (typeof v === 'string') {
+      const whole = core.stringReplace(s, p, v, all);
+      if (whole !== undefined) return whole;
+    }
     let out = '';
     let done = 0;
     let at = s.indexOf(p);
@@ -1147,6 +1151,10 @@
       return out;
     },
     test(string) {
+      const flags = core.regexpFlags(this);
+      if (this.exec === builtinExec && !flags.includes('g') && !flags.includes('y')) {
+        return core.regexpTest(this, `${string}`);
+      }
       return this.exec(string) !== null;
     },
     toString() {
@@ -1256,7 +1264,7 @@
   }
   install(RegExp.prototype, { constructor: RegExp });
   core.global('RegExp', RegExp);
-  core.intrinsic(0, (source, flags) => new RegExp(source, flags));
+  core.intrinsic(0, RegExp.prototype);
 
   // generators
   Object.setPrototypeOf(core.generatorProto, iteratorProto);
