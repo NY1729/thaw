@@ -231,6 +231,27 @@ fn local_js_base_class_kept_with_instances_dropped_stays_usable() {
     assert!(ten < five + 10_000, "{ten} live objects with 10 instances per class against {five} with 5");
 }
 
+// Instances an arena reset reclaimed queue their handle releases; a collection must run them even when nothing is
+// constructed afterwards (the top-level allocation loops make the resets happen). Read the last collection's own
+// trace line: the teardown line has no handles left either way.
+#[test]
+fn collection_releases_handles_of_instances_the_arena_reclaimed() {
+    let dir = std::env::temp_dir().join(format!("thaw-cli-reclaimed_handles-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("main.ts");
+    std::fs::write(&entry, format!("{LOCAL_CLASS_HEAD}for (let i = 0; i < 200; i++) {{ const A = make('x' + i); kept.push(A); for (let j = 0; j < 10; j++) {{ const t = new A(); if (!(t instanceof A)) bad++; }} }}\nlet pad = '';\nfor (let k = 0; k < 500000; k++) pad = 'pad' + k;\n(globalThis as any).__thaw_gc();\nfor (let k = 0; k < 500000; k++) pad = 'pad' + k;\n(globalThis as any).__thaw_gc();\nconsole.log('ok', bad, kept.length, pad);\n")).unwrap();
+    let output = dir.join("app");
+    build(&entry, &output, &[], &[], &[], &dir.join("registry"), &[]).unwrap();
+    let result = Command::new(&output).env("THAW_JS_MEM_TRACE", "1").output().unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+    assert!(stdout.contains("ok 0 200 pad499999"), "stdout {stdout:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    let line = stderr.lines().rev().find(|line| line.contains("mem-trace collect")).expect("a collect trace line");
+    let handles = trace_field(line, "handles=");
+    assert!(handles < 100, "{handles} handles still held after 2000 instances were dropped: {line}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn transform_subclass_cycles_driven_from_the_end_callback_do_not_leak_handles() {
     assert_handles_are_flat(
