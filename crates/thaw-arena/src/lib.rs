@@ -120,6 +120,8 @@ const RETAINED_PENDING_RECORDS: usize = 128 * 1024;
 /// More pending allocations than this are folded into `ALLOCATIONS` before a lookup; fewer are
 /// scanned in place.
 const PENDING_SCAN_LIMIT: usize = 32;
+/// Newest pending records `contains_allocation` scans before it settles them.
+const RECENT_SCAN_LIMIT: usize = 256;
 
 thread_local! {
     static ARENA: RefCell<Bump> = RefCell::new({ stats::init(); Bump::new() });
@@ -763,7 +765,18 @@ pub fn contains_allocation(pointer: usize) -> bool {
     if pointer == 0 || !is_tracing() {
         return false;
     }
-    locate_allocation(pointer).is_some() || external_contains(pointer)
+    // The asked-about owner (a coroutine frame) is usually a recent allocation: look there first, so the
+    // question does not move every pending record into the ordered map (`locate_allocation`).
+    let recent = PENDING_ALLOCATIONS.with(|pending| {
+        pending.try_borrow().is_ok_and(|pending| {
+            pending
+                .iter()
+                .rev()
+                .take(RECENT_SCAN_LIMIT)
+                .any(|record| pointer.wrapping_sub(record.base) < record.size)
+        })
+    });
+    recent || locate_allocation(pointer).is_some() || external_contains(pointer)
 }
 
 /// `hook(base, length)` of an unregistered external record.
@@ -2174,6 +2187,23 @@ mod external_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Recent and old allocations are both found, through the newest-records scan and past it.
+    #[test]
+    fn contains_allocation_finds_recent_and_older_records() {
+        thaw_arena_enable_tracing();
+        let old = thaw_arena_alloc(64, 8) as usize;
+        for _ in 0..2 * RECENT_SCAN_LIMIT {
+            thaw_arena_alloc(8, 8);
+        }
+        let new = thaw_arena_alloc(64, 8) as usize;
+        for base in [new, old] {
+            assert!(contains_allocation(base));
+            assert!(contains_allocation(base + 63));
+        }
+        let foreign = 0u64;
+        assert!(!contains_allocation(&foreign as *const u64 as usize));
+    }
+
     /// Traced allocations start zeroed even though a slab is zeroed once, not per allocation: across a reset (the
     /// slab's memory is reused dirty) and when tracing is switched on after a slab was already taken.
     #[test]

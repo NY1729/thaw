@@ -5454,7 +5454,8 @@ pub extern "C" fn thaw_json_graph_encode(value: *const Value) -> *const c_char {
     let mut output_leases = Vec::new();
     let mut napi_output_leases = Vec::new();
     let mut lease_error = false;
-    let mut out = b"{\"root\":".to_vec();
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"{\"root\":");
     write_graph_token(value, &mut out, &mut ids, &mut nodes);
     out.extend_from_slice(b",\"nodes\":[");
     let mut index = 0;
@@ -5812,6 +5813,19 @@ fn napi_wire_lease_tokens(graph: &Value) -> Vec<u64> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The wire text as a `Value` owned by the caller (`None` when it does not parse).
+fn parse_wire_tree(bytes: &[u8]) -> Option<Value> {
+    note_parsed_bytes(bytes);
+    let value = JsonParser::new(bytes).parse()?;
+    if bytes
+        .windows(NULL_PROTO_WIRE_KEY.len())
+        .any(|window| window == NULL_PROTO_WIRE_KEY)
+    {
+        adopt_null_protos(&value);
+    }
+    Some(value)
 }
 
 fn parse_graph_grant_snapshot(bytes: &[u8]) -> *mut Value {
@@ -6310,15 +6324,28 @@ pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
             return leak(value);
         }
     }
-    let graph = match grant.as_ref() {
-        Some((bytes, _)) => parse_graph_grant_snapshot(bytes),
-        None => thaw_json_parse(source),
+    // A granted wire is parsed into a plain local tree, dropped below: a Json box would be registered with
+    // the arena only to be destroyed again.
+    let tree = grant.as_ref().map(|(bytes, _)| parse_wire_tree(bytes));
+    let unregistered = if tree.is_none() {
+        thaw_json_parse(source)
+    } else {
+        std::ptr::null_mut()
     };
-    let parse_error = thaw_json_take_parse_error() != 0;
+    let parse_error = match &tree {
+        Some(tree) => tree.is_none(),
+        None => thaw_json_take_parse_error() != 0,
+    };
+    let null = Value::Null;
+    let graph: &Value = match &tree {
+        Some(tree) => tree.as_ref().unwrap_or(&null),
+        // SAFETY: `thaw_json_parse` returned a live box.
+        None => unsafe { &*unregistered },
+    };
     let leases = if parse_error {
         Vec::new()
     } else {
-        graph_field(unsafe { &*graph }, b"leases")
+        graph_field(graph, b"leases")
             .and_then(Value::as_array)
             .map(|handles| {
                 handles
@@ -6338,7 +6365,7 @@ pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
     let napi_leases = if parse_error {
         Vec::new()
     } else {
-        napi_wire_lease_tokens(unsafe { &*graph })
+        napi_wire_lease_tokens(graph)
     };
     let decoded = if parse_error
         || (grant.is_some() && !bytes_match)
@@ -6346,7 +6373,7 @@ pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
     {
         None
     } else {
-        decode_graph_value(unsafe { &*graph })
+        decode_graph_value(graph)
     };
     // The JS encoder owns these initial references. A decoded Host node
     // independently retains its handle, including when it escapes the call.
@@ -6362,7 +6389,7 @@ pub extern "C" fn thaw_json_graph_decode(source: *const c_char) -> *mut Value {
             }
         }
     }
-    unsafe { thaw_json_destroy(graph) };
+    unsafe { thaw_json_destroy(unregistered) };
     match decoded {
         Some(value) => leak(value),
         None => {
