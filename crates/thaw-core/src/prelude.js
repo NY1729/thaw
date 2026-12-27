@@ -1727,6 +1727,262 @@
   core.global('decodeURIComponent', decoder(''));
   core.global('decodeURI', decoder(';/?:@&=+$,#'));
 
+  // Date: the arithmetic of the specification; only the clock and the zone's offset are native
+  const DAY = 86400000;
+  const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const mod = (a, b) => ((a % b) + b) % b;
+  const dayFromYear = (y) =>
+    365 * (y - 1970) + floor((y - 1969) / 4) - floor((y - 1901) / 100) + floor((y - 1601) / 400);
+  const leap = (y) => y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  const monthStart = (y, m) =>
+    [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][m] + (m > 1 && leap(y) ? 1 : 0);
+  const yearOf = (t) => {
+    const day = floor(t / DAY);
+    let y = floor(day / 365.2425) + 1970;
+    while (dayFromYear(y) > day) y--;
+    while (dayFromYear(y + 1) <= day) y++;
+    return y;
+  };
+  // [year, month, date, hours, minutes, seconds, milliseconds, weekday]
+  const parts = (t) => {
+    const y = yearOf(t);
+    const day = floor(t / DAY) - dayFromYear(y);
+    let m = 11;
+    while (monthStart(y, m) > day) m--;
+    const time = mod(t, DAY);
+    return [
+      y,
+      m,
+      day - monthStart(y, m) + 1,
+      floor(time / 3600000),
+      floor(time / 60000) % 60,
+      floor(time / 1000) % 60,
+      time % 1000,
+      mod(floor(t / DAY) + 4, 7),
+    ];
+  };
+  const finite = (v) => v - v === 0;
+  const make = (year, month, date, hours, minutes, seconds, ms) => {
+    if (!(finite(year) && finite(month) && finite(date) && finite(hours + minutes + seconds + ms))) return NaN;
+    const y = toInteger(year) + floor(toInteger(month) / 12);
+    const m = mod(toInteger(month), 12);
+    const day = dayFromYear(y) + monthStart(y, m) + toInteger(date) - 1;
+    return (
+      day * DAY +
+      (toInteger(hours) * 3600000 + toInteger(minutes) * 60000 + toInteger(seconds) * 1000 + toInteger(ms))
+    );
+  };
+  const clip = (t) => (finite(t) && t <= 8.64e15 && t >= -8.64e15 ? toInteger(t) + 0 : NaN);
+  const offset = (t) => core.zoneOffset(t) * 60000;
+  const toLocal = (t) => t + offset(t);
+  // the earlier instant when a local time happens twice, the one after the gap when it never does
+  const toUtc = (local) => {
+    if (!finite(local)) return NaN;
+    const before = offset(local - DAY);
+    const after = offset(local + DAY);
+    if (offset(local - before) === before) return local - before;
+    if (offset(local - after) === after) return local - after;
+    return local - before;
+  };
+  const fields = (args) => {
+    const n = [];
+    for (let i = 0; i < 7; i++) n.push(i < args.length ? +args[i] : i === 2 ? 1 : 0);
+    let year = n[0];
+    const whole = toInteger(year);
+    if (year === year && whole >= 0 && whole <= 99) year = 1900 + whole;
+    return make(year, n[1], n[2], n[3], n[4], n[5], n[6]);
+  };
+  const padded = (n, width) => {
+    let s = `${n < 0 ? -n : n}`;
+    while (s.length < width) s = '0' + s;
+    return n < 0 ? '-' + s : s;
+  };
+  const isoYear = (y) => (y >= 0 && y <= 9999 ? padded(y, 4) : (y < 0 ? '-' : '+') + padded(y < 0 ? -y : y, 6));
+  const dateText = (p) => `${weekdays[p[7]]} ${months[p[1]]} ${padded(p[2], 2)} ${padded(p[0], 4)}`;
+  const clock = (p) => `${padded(p[3], 2)}:${padded(p[4], 2)}:${padded(p[5], 2)}`;
+  const zoneText = (t) => {
+    const minutes = core.zoneOffset(t);
+    const a = minutes < 0 ? -minutes : minutes;
+    // ponytail: the zone's long name needs ICU's data; only UTC has one here
+    if (minutes !== 0) throw new Error('unsupported: the time zone name in a date string');
+    return `GMT${minutes < 0 ? '-' : '+'}${padded(floor(a / 60), 2)}${padded(a % 60, 2)} (Coordinated Universal Time)`;
+  };
+  const full = (t) => {
+    if (t !== t) return 'Invalid Date';
+    const p = parts(toLocal(t));
+    return `${dateText(p)} ${clock(p)} ${zoneText(t)}`;
+  };
+
+  const isoForm =
+    /^([+-]\d{6}|\d{4})(?:-(\d\d)(?:-(\d\d))?)?(?:[T ](\d\d):(\d\d)(?::(\d\d)(?:\.(\d+))?)?(Z|[+-]\d\d:?\d\d)?)?$/i;
+  const written = /^(?:[A-Z][a-z]{2},? )?(?:(\d\d) ([A-Z][a-z]{2})|([A-Z][a-z]{2}) (\d\d)),? (\d{4}) (\d\d):(\d\d):(\d\d) GMT(?:([+-])(\d\d)(\d\d))?(?: \(.*\))?$/;
+  const parseDate = (text) => {
+    const s = `${text}`;
+    let m = isoForm.exec(s);
+    if (m !== null) {
+      const year = +m[1];
+      const month = m[2] === undefined ? 1 : +m[2];
+      const date = m[3] === undefined ? 1 : +m[3];
+      const hours = m[4] === undefined ? 0 : +m[4];
+      const minutes = m[5] === undefined ? 0 : +m[5];
+      const seconds = m[6] === undefined ? 0 : +m[6];
+      const ms = m[7] === undefined ? 0 : +(m[7] + '00').slice(0, 3);
+      if (month < 1 || month > 12 || date < 1 || date > 31 || minutes > 59 || seconds > 59) return NaN;
+      if (hours > 24 || (hours === 24 && minutes + seconds + ms > 0) || m[1] === '-000000') return NaN;
+      const t = make(year, month - 1, date, hours, minutes, seconds, ms);
+      // a date alone is UTC, a date and time without a zone is local
+      if (m[8] === undefined) return clip(m[4] === undefined ? t : toUtc(t));
+      if (m[8] === 'Z' || m[8] === 'z') return clip(t);
+      const sign = m[8][0] === '-' ? -1 : 1;
+      return clip(t - sign * (+m[8].slice(1, 3) * 60 + +m[8].slice(-2)) * 60000);
+    }
+    m = written.exec(s);
+    if (m !== null) {
+      const month = months.indexOf(m[2] || m[3]);
+      if (month >= 0) {
+        const t = make(+m[5], month, +(m[1] || m[4]), +m[6], +m[7], +m[8], 0);
+        const sign = m[9] === '-' ? -1 : 1;
+        return clip(m[9] === undefined ? t : t - sign * (+m[10] * 60 + +m[11]) * 60000);
+      }
+    }
+    // V8 accepts many other shapes; guessing at them would give wrong times
+    if (/\d/.test(s)) throw new Error('unsupported: this date string format');
+    return NaN;
+  };
+
+  function Date(...args) {
+    if (this === undefined) return full(core.now());
+    let t;
+    if (args.length === 0) t = core.now();
+    else if (args.length === 1) {
+      let v = args[0];
+      if (typeof v === 'object' && v !== null) {
+        if (core.classOf(v) === 'Date') v = core.dateGet(v);
+        else v = v[core.toPrimitive] !== undefined ? v[core.toPrimitive]('default') : `${v}`;
+      }
+      t = typeof v === 'string' ? parseDate(v) : clip(+v);
+    } else t = clip(toUtc(fields(args)));
+    core.dateSet(this, t);
+  }
+  const prototype = Date.prototype;
+  const time = (d) => core.dateGet(d);
+  install(Date, {
+    now: core.now,
+    parse(text) {
+      return parseDate(text);
+    },
+    UTC(...args) {
+      return args.length === 0 ? NaN : clip(fields(args));
+    },
+  });
+  const names = ['FullYear', 'Month', 'Date', 'Hours', 'Minutes', 'Seconds', 'Milliseconds'];
+  const getter = (at, utc) =>
+    function () {
+      const t = time(this);
+      return t !== t ? NaN : parts(utc ? t : toLocal(t))[at];
+    };
+  // a setter takes its own field and those after it in the same group (date or time)
+  const setter = (at, count, utc) =>
+    function (...args) {
+      let t = time(this);
+      const values = [];
+      for (let i = 0; i < count && i < args.length; i++) values.push(+args[i]);
+      if (args.length === 0) values.push(NaN);
+      if (t !== t) {
+        if (at !== 0) return NaN;
+        t = 0;
+      } else if (!utc) t = toLocal(t);
+      const p = parts(t);
+      for (let i = 0; i < values.length; i++) p[at + i] = values[i];
+      const made = make(p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+      return core.dateSet(this, clip(utc ? made : toUtc(made)));
+    };
+  const counts = [3, 2, 1, 4, 3, 2, 1];
+  for (let i = 0; i < 7; i++) {
+    install(prototype, {
+      ['get' + names[i]]: getter(i, false),
+      ['getUTC' + names[i]]: getter(i, true),
+      ['set' + names[i]]: setter(i, counts[i], false),
+      ['setUTC' + names[i]]: setter(i, counts[i], true),
+    });
+  }
+  const iso = (t) => {
+    if (t !== t) throw new RangeError('Invalid time value');
+    const p = parts(t);
+    return `${isoYear(p[0])}-${padded(p[1] + 1, 2)}-${padded(p[2], 2)}T${clock(p)}.${padded(p[6], 3)}Z`;
+  };
+  const localOrInvalid = (text) =>
+    function () {
+      const t = time(this);
+      return t !== t ? 'Invalid Date' : text(t, parts(toLocal(t)));
+    };
+  install(prototype, {
+    getDay: getter(7, false),
+    getUTCDay: getter(7, true),
+    getTime() {
+      return time(this);
+    },
+    valueOf() {
+      return time(this);
+    },
+    setTime(v) {
+      time(this);
+      return core.dateSet(this, clip(+v));
+    },
+    getTimezoneOffset() {
+      const t = time(this);
+      return t !== t ? NaN : (t - toLocal(t)) / 60000;
+    },
+    getYear() {
+      const t = time(this);
+      return t !== t ? NaN : parts(toLocal(t))[0] - 1900;
+    },
+    toISOString() {
+      return iso(time(this));
+    },
+    toJSON() {
+      const t = +this;
+      return t - t === 0 ? this.toISOString() : null;
+    },
+    toString: localOrInvalid((t, p) => `${dateText(p)} ${clock(p)} ${zoneText(t)}`),
+    toDateString: localOrInvalid((t, p) => dateText(p)),
+    toTimeString: localOrInvalid((t, p) => `${clock(p)} ${zoneText(t)}`),
+    toUTCString() {
+      const t = time(this);
+      if (t !== t) return 'Invalid Date';
+      const p = parts(t);
+      return `${weekdays[p[7]]}, ${padded(p[2], 2)} ${months[p[1]]} ${padded(p[0], 4)} ${clock(p)} GMT`;
+    },
+    toLocaleString() {
+      throw new Error('unsupported: toLocaleString of a date');
+    },
+    toLocaleDateString() {
+      throw new Error('unsupported: toLocaleDateString of a date');
+    },
+    toLocaleTimeString() {
+      throw new Error('unsupported: toLocaleTimeString of a date');
+    },
+  });
+  install(prototype, { toGMTString: prototype.toUTCString, constructor: Date });
+  core.defineProperty(prototype, core.toPrimitive, {
+    value(hint) {
+      const string = hint === 'string' || hint === 'default';
+      const order = string ? ['toString', 'valueOf'] : ['valueOf', 'toString'];
+      for (const name of order) {
+        const method = this[name];
+        if (typeof method === 'function') {
+          const result = method.call(this);
+          if (typeof result !== 'object' || result === null) return result;
+        }
+      }
+      throw new TypeError('Cannot convert object to primitive value');
+    },
+    configurable: true,
+  });
+  install(Symbol, { toPrimitive: core.toPrimitive });
+  core.global('Date', Date);
+
   // JSON
   const hex = '0123456789abcdef';
   const unicode = (c) => '\\u' + hex[c >> 12] + hex[(c >> 8) & 15] + hex[(c >> 4) & 15] + hex[c & 15];

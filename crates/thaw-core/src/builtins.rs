@@ -427,6 +427,21 @@ unsafe fn regexp_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a regexp::Regexp> {
     found.ok_or_else(|| vm.error("TypeError", "Receiver is not a RegExp"))
 }
 
+#[cfg(unix)]
+fn local_offset(ms: f64) -> Option<f64> {
+    let seconds = (ms / 1000.0).floor() as libc::time_t;
+    // SAFETY: both pointers are to locals; `localtime_r` fills `parts` or returns null.
+    unsafe {
+        let mut parts: libc::tm = std::mem::zeroed();
+        (!libc::localtime_r(&seconds, &mut parts).is_null()).then(|| parts.tm_gmtoff as f64 / 60.0)
+    }
+}
+
+#[cfg(not(unix))]
+fn local_offset(_: f64) -> Option<f64> {
+    None
+}
+
 /// The collection that the first argument is.
 unsafe fn table_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a mut table::Table> {
     let o = arg(args, 0);
@@ -499,6 +514,18 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
             (parts, '[', ']')
         }
         Some(Class::Plain) if depth < 2 => {
+            if object(v).internal.is_number() {
+                if !vm.rt.enumerable(v).is_empty() || !class_prefix(vm, v)?.eq("Date") {
+                    return Err(vm.error("Error", "unsupported: console.log of this date"));
+                }
+                if object(v).internal.as_number().is_some_and(f64::is_nan) {
+                    return Ok("Invalid Date".into());
+                }
+                let key = vm.rt.atom("toISOString");
+                let method = vm.get(v, key)?;
+                let text = vm.call(method, v, &[])?;
+                return Ok(ops::text(text));
+            }
             if let Some(re) = regexp::of(object(v).internal) {
                 let source = String::from_utf16_lossy(&re.source);
                 return Ok(format!("/{source}/{}", re.flags));
@@ -727,6 +754,7 @@ natives! {
             Some(Class::Function | Class::Native) => "Function",
             Some(Class::Error) => "Error",
             Some(Class::Plain) if regexp::of(object(v).internal).is_some() => "RegExp",
+            Some(Class::Plain) if object(v).internal.is_number() => "Date",
             Some(Class::Plain) => "Object",
             None if v == Value::UNDEFINED => "Undefined",
             None if v == Value::NULL => "Null",
@@ -760,6 +788,36 @@ natives! {
         let made = vm.get(vm.global, key)?;
         vm.rt.delete(vm.global, key);
         Ok(made)
+    },
+    // a date is a plain object with its time value as `internal`
+    Core "dateSet" |vm, _, _, args| {
+        let o = arg(args, 0);
+        if vm.class(o) != Some(Class::Plain) {
+            return Err(vm.error("TypeError", "this is not a Date object."));
+        }
+        let t = number(vm, args, 1)?;
+        object(o).internal = Value::number(t);
+        Ok(Value::number(t))
+    },
+    Core "dateGet" |vm, _, _, args| {
+        let o = arg(args, 0);
+        let time = match vm.class(o) {
+            Some(Class::Plain) if object(o).internal.is_number() => Some(object(o).internal),
+            _ => None,
+        };
+        time.ok_or_else(|| vm.error("TypeError", "this is not a Date object."))
+    },
+    Core "now" |_, _, _, _| {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        Ok(Value::number(since.map_or(0.0, |d| d.as_millis() as f64)))
+    },
+    // the minutes local time is ahead of UTC at the instant given in milliseconds
+    Core "zoneOffset" |vm, _, _, args| {
+        let t = number(vm, args, 0)?;
+        match local_offset(t) {
+            Some(minutes) => Ok(Value::number(minutes)),
+            None => Err(vm.error("Error", "unsupported: local time here")),
+        }
     },
     Core "resume" |vm, _, _, args| {
         let mode = number(vm, args, 1)? as u8;
@@ -1087,6 +1145,7 @@ pub(crate) fn install(vm: &mut Vm) {
             ("generatorProto", vm.generator_proto),
             ("globalObject", vm.global),
             ("iterator", vm.iterator_symbol),
+            ("toPrimitive", vm.to_primitive_symbol),
         ] {
             let key = vm.rt.atom(name);
             vm.rt.define(core, key, value, 0);

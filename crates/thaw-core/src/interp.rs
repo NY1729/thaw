@@ -93,6 +93,14 @@ unsafe fn closure_of<'a>(f: Value) -> &'a mut Closure {
         .cast::<Closure>()
 }
 
+/// What a conversion of an object would rather have.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Hint {
+    Default,
+    Number,
+    String,
+}
+
 pub(crate) enum Flow {
     Next,
     /// Another frame is on top.
@@ -246,6 +254,7 @@ pub(crate) struct Vm {
     pub intrinsics: [Value; 5],
     pub generator_proto: Value,
     pub iterator_symbol: Value,
+    pub to_primitive_symbol: Value,
     seed: u64,
     pub error_proto: Value,
     pub names: Names,
@@ -351,6 +360,10 @@ impl Vm {
             number_proto: pin(rt.object(object_proto, 4)),
             symbol_proto: pin(rt.object(object_proto, 4)),
             boolean_proto: pin(rt.object(object_proto, 4)),
+            to_primitive_symbol: {
+                let description = rt.atom("Symbol.toPrimitive");
+                pin(rt.symbol(description))
+            },
             iterator_symbol: {
                 let description = rt.atom("Symbol.iterator");
                 pin(rt.symbol(description))
@@ -609,11 +622,25 @@ impl Vm {
         }
     }
 
-    pub unsafe fn to_primitive(&mut self, v: Value, string_first: bool) -> R<Value> {
+    pub unsafe fn to_primitive(&mut self, v: Value, hint: Hint) -> R<Value> {
         if self.class(v).is_none() {
             return Ok(v);
         }
-        let order = if string_first {
+        let exotic = self.get(v, self.to_primitive_symbol)?;
+        if !nullish(exotic) {
+            let text = match hint {
+                Hint::Default => "default",
+                Hint::Number => "number",
+                Hint::String => "string",
+            };
+            let text = self.string(text);
+            let result = self.call(exotic, v, &[text])?;
+            if self.class(result).is_none() {
+                return Ok(result);
+            }
+            return Err(self.type_error("Cannot convert object to primitive value"));
+        }
+        let order = if hint == Hint::String {
             ["toString", "valueOf"]
         } else {
             ["valueOf", "toString"]
@@ -645,7 +672,7 @@ impl Vm {
             _ if is_string(v) => ops::string_to_number(&ops::text(v)),
             // SAFETY: a live object.
             _ => {
-                let p = unsafe { self.to_primitive(v, false)? };
+                let p = unsafe { self.to_primitive(v, Hint::Number)? };
                 self.to_number(p)?
             }
         })
@@ -669,7 +696,7 @@ impl Vm {
             Value::UNDEFINED => self.string("undefined"),
             // SAFETY: a live object.
             _ => {
-                let p = unsafe { self.to_primitive(v, true)? };
+                let p = unsafe { self.to_primitive(v, Hint::String)? };
                 self.to_string(p)?
             }
         })
@@ -1169,8 +1196,8 @@ impl Vm {
     // ---- operators
 
     unsafe fn add(&mut self, a: Value, b: Value) -> R<Value> {
-        let a = self.to_primitive(a, false)?;
-        let b = self.to_primitive(b, false)?;
+        let a = self.to_primitive(a, Hint::Default)?;
+        let b = self.to_primitive(b, Hint::Default)?;
         if is_string(a) || is_string(b) {
             let a = self.to_string(a)?;
             let b = self.to_string(b)?;
@@ -1190,11 +1217,11 @@ impl Vm {
     /// The abstract relational comparison; `None` when a NaN makes it undefined.
     unsafe fn less(&mut self, a: Value, b: Value, a_first: bool) -> R<Option<bool>> {
         let (a, b) = if a_first {
-            let a = self.to_primitive(a, false)?;
-            (a, self.to_primitive(b, false)?)
+            let a = self.to_primitive(a, Hint::Number)?;
+            (a, self.to_primitive(b, Hint::Number)?)
         } else {
-            let b = self.to_primitive(b, false)?;
-            (self.to_primitive(a, false)?, b)
+            let b = self.to_primitive(b, Hint::Number)?;
+            (self.to_primitive(a, Hint::Number)?, b)
         };
         if is_string(a) && is_string(b) {
             return Ok(Some(units(a) < units(b)));
@@ -1212,7 +1239,10 @@ impl Vm {
             return Ok(a == b);
         }
         if oa || ob {
-            let (a, b) = (self.to_primitive(a, false)?, self.to_primitive(b, false)?);
+            let (a, b) = (
+                self.to_primitive(a, Hint::Default)?,
+                self.to_primitive(b, Hint::Default)?,
+            );
             return self.loose_equals(a, b);
         }
         if is_string(a) && is_string(b) {

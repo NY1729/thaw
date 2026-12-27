@@ -3270,6 +3270,7 @@ version = "0.1.0"
 dependencies = [
  "dynasm",
  "dynasmrt",
+ "libc",
  "regress",
  "swc_ecma_visit",
  "thaw-parser",

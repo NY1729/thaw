@@ -3,6 +3,8 @@
 
 #[test]
 fn cases_print_what_node_prints() {
+    // the dates case prints local times
+    std::env::set_var("TZ", "UTC");
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
     let mut ran = 0;
     for entry in std::fs::read_dir(dir).unwrap() {
