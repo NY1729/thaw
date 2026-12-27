@@ -2,6 +2,9 @@
 //! The value word, the heap, strings with atoms, objects with shapes, a register bytecode compiler and its
 //! interpreter. A construct the compiler does not handle yet is a compile error, never a silent difference.
 
+// what only the native compiler reads is unused where there is none
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+
 mod builtins;
 mod cache;
 mod compile;
