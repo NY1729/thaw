@@ -6,7 +6,7 @@
 //! views (`Json` / native class instances, design.md section 2) are milestone M4.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::rc::{Rc, Weak};
@@ -1737,6 +1737,7 @@ pub(crate) fn classify(it: &mut Interp, c: Ctl) -> HostError {
     // the framed form belongs to the error classified last: a later throw of anything else (a string whose text
     // equals that error's display) must not pick it up
     LAST_FRAME.with(|f| *f.borrow_mut() = None);
+    LAST_ORIGIN.with(|o| *o.borrow_mut() = None);
     LAST_MESSAGE.with(|m| *m.borrow_mut() = None);
     // Reading the thrown object (its `message` and `name`, a Proxy's prototype trap) runs user code exactly
     // once, here. What that read threw is kept with the error instead of being swallowed, and host query 60
@@ -1776,6 +1777,7 @@ pub(crate) fn classify(it: &mut Interp, c: Ctl) -> HostError {
         Ctl::Unsupported(f) => HostError::Unsupported(f),
         Ctl::Throw(v) => {
             if let Some((display, framed, message)) = framed {
+                LAST_ORIGIN.with(|o| *o.borrow_mut() = Some((framed.clone(), v.clone())));
                 LAST_FRAME.with(|f| *f.borrow_mut() = Some((display.clone(), framed)));
                 LAST_MESSAGE.with(|m| *m.borrow_mut() = Some(Ok(message)));
                 return HostError::Thrown(display);
@@ -2382,6 +2384,7 @@ pub extern "C" fn thaw_tjs_release_handle(handle: i64) -> u8 {
 #[no_mangle]
 pub extern "C" fn thaw_tjs_release_all_handles() -> u64 {
     // one thaw-js Error per native id, and each thrown carrier's packet, are live references too
+    ORIGINS.with(|ring| ring.borrow_mut().clear());
     PACKAGES.with(|ps| {
         for package in ps.borrow_mut().iter_mut().flatten() {
             package.interp.native_errors.clear();
@@ -7308,6 +7311,53 @@ fn function_label_symbol(_identity: usize) -> *const std::ffi::c_char {
     std::ptr::null()
 }
 
+/// Errors thaw-js threw last, by the address of the framed string compiled code received, so that the same
+/// string coming back is the same object (identity, hidden `code` flag, class) and not a rebuilt copy.
+// ponytail: a ring of the last 128; an error held by compiled code across more throws than that crosses back
+// as a copy. Upgrade: key on the arena allocation and purge like `native_errors`.
+const ORIGINS_KEPT: usize = 128;
+
+/// Ties the error string `pointer` (framed text `text`) to the object it was made from. An object that is
+/// itself a compiled Error makes the string an alias of that Error, so `===` holds on the compiled side.
+fn bind_origin(pointer: *const c_char, text: &str) {
+    let Some((framed, value)) = LAST_ORIGIN.with(|o| o.borrow_mut().take()) else {
+        return;
+    };
+    let Value::Object(o) = &value else { return };
+    if framed != text {
+        return;
+    }
+    if let Some((Slot::Data(Value::Number(id)), _)) = crate::find_own(o, NATIVE_ID_KEY) {
+        if !thaw_arena::is_dead(id as usize) {
+            thaw_arena::register_native_error_alias(pointer, id as usize);
+        }
+        return;
+    }
+    // the string is not an arena allocation: an alias to itself marks it as an Error identity for the packet
+    thaw_arena::register_native_error_alias(pointer, pointer as usize);
+    let allocation = thaw_arena::allocation_identity(pointer as usize);
+    ORIGINS.with(|ring| {
+        let mut ring = ring.borrow_mut();
+        if ring.len() == ORIGINS_KEPT {
+            ring.pop_front();
+        }
+        ring.push_back((pointer as usize, allocation, value));
+    });
+}
+
+/// The object [`bind_origin`] tied to the string at `id`, if its message is still `message`.
+fn origin_of(it: &mut Interp, id: u64, message: &str) -> Option<Value> {
+    let value = ORIGINS.with(|ring| {
+        ring.borrow()
+            .iter()
+            .rfind(|(p, allocation, _)| {
+                *p == id as usize && *allocation == thaw_arena::allocation_identity(*p)
+            })
+            .map(|(.., value)| value.clone())
+    })?;
+    matches!(it.get(&value, "message"), Ok(Value::Str(m)) if &*m == message).then_some(value)
+}
+
 /// Rebuild a thrown error from the compiled side's `\u{1}Name\u{1}message` framing.
 pub(crate) fn tagged_error(it: &mut Interp, tagged: &str) -> Ctl {
     match error_object(it, tagged, None) {
@@ -7439,16 +7489,54 @@ fn error_object(it: &mut Interp, tagged: &str, id_hint: Option<u64>) -> Result<V
             })
             .map(|(_, _, err, _)| err.clone())
     });
-    let err = match cached {
+    let adopted = match (cached, native_id) {
+        (Some(err), _) => Some(err),
+        // the string thaw-js itself handed out: its object, cached from here on like any native Error
+        (None, Some(id)) => origin_of(it, id, message).inspect(|err| {
+            if let Value::Object(o) = err {
+                crate::put_hidden(o, NATIVE_ID_KEY, Value::Number(id as f64));
+                purge_native_errors(it);
+                let allocation = thaw_arena::allocation_identity(id as usize);
+                let entry = (
+                    name.to_string(),
+                    message.to_string(),
+                    err.clone(),
+                    allocation,
+                );
+                it.native_errors.insert(id, entry);
+            }
+        }),
+        (None, None) => None,
+    };
+    let err = match adopted {
         Some(err) => err,
         None => {
             let global = it.global.clone();
-            let ctor = it
-                .lookup(&global, name)
-                .filter(|c| c.is_callable())
+            // `name` is either a constructor/error name or a versioned ancestry chain ending at its builtin class
+            let chain: Vec<&str> = match name.strip_prefix('\u{1e}') {
+                Some(chain) => chain.split('\u{1f}').collect(),
+                None => vec![name],
+            };
+            let leaf = chain[0];
+            let dom = chain.contains(&"DOMException");
+            let found = it
+                .lookup(&global, if dom { "DOMException" } else { name })
+                .filter(|c| c.is_callable());
+            let known = found.is_some();
+            let ctor = found
                 .or_else(|| it.lookup(&global, "Error"))
                 .unwrap_or(Value::Undefined);
-            let err = it.construct(&ctor, &[Value::str(message)])?;
+            let err = if dom && known {
+                it.construct(&ctor, &[Value::str(message), Value::str(leaf)])?
+            } else {
+                it.construct(&ctor, &[Value::str(message)])?
+            };
+            // a name no constructor answers to (`AbortError`): the frame is all that says it
+            if let Value::Object(o) = &err {
+                if !known && !name.contains('\u{1f}') {
+                    crate::put_hidden(o, "name", Value::str(name));
+                }
+            }
             if let (Some(id), Value::Object(o)) = (native_id, &err) {
                 crate::put_hidden(o, NATIVE_ID_KEY, Value::Number(id as f64));
                 purge_native_errors(it);
@@ -7484,6 +7572,10 @@ fn error_object(it: &mut Interp, tagged: &str, id_hint: Option<u64>) -> Result<V
         // a native Error's own `stack` (compiled frames) replaces the interpreter's
         if let (true, Native::Str(text), Value::Object(o)) = (k == "stack", &v, &err) {
             crate::put_hidden(o, "stack", Value::str(text));
+        }
+        // a Node error's hidden `code` flag (`__thawCode`): `String(error)` prints `Name [CODE]: message`
+        if let (true, Value::Object(o)) = (k == "\u{0}node", &err) {
+            crate::put_hidden(o, "\u{0}node", Value::str("1"));
         }
         if k != "name" && k != "message" && k != "stack" && !k.starts_with('\u{0}') {
             has_code |= k == "code";
@@ -8676,6 +8768,9 @@ thread_local! {
     /// `(display, framed)` of the last `Error` object a package call threw: compiled code asks for the
     /// framed form of an error string (`thaw_tjs_frame_error`) when it raises it as a TypeScript error.
     static LAST_FRAME: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    static LAST_ORIGIN: RefCell<Option<(String, Value)>> = const { RefCell::new(None) };
+    static ORIGINS: RefCell<VecDeque<(usize, Option<thaw_arena::AllocationId>, Value)>> =
+        const { RefCell::new(VecDeque::new()) };
     /// The `message` `classify` read from the error it framed (see `MESSAGE_SNAPSHOTS`).
     static LAST_MESSAGE: RefCell<Option<Result<String, Value>>> = const { RefCell::new(None) };
     /// handle -> the `message` read when that thrown Error was reported. The compiled console prints a caught
@@ -8767,7 +8862,8 @@ fn carrier_packet(
 /// An owned error string for a failed call. A carrier classified just before it keeps its packet bound to
 /// the string, as a callback result does, so the native side resolves the same exception by token.
 pub(crate) fn error_string(e: String) -> *mut c_char {
-    let pointer = thaw_arena::owned_string(e);
+    let pointer = thaw_arena::owned_string(e.as_str());
+    bind_origin(pointer, &e);
     let primitive = LAST_PRIMITIVE.with(|p| p.borrow_mut().take());
     if let Some(packet) = LAST_PACKET.with(|p| p.borrow_mut().take()) {
         thaw_arena::bind_owned_exception(pointer, packet);
@@ -8798,11 +8894,31 @@ pub unsafe extern "C" fn thaw_tjs_frame_error(error: *mut c_char) -> *mut c_char
         Some((display, framed)) if display == text => framed,
         _ => text,
     });
-    let pointer = thaw_arena::owned_string(framed);
+    let pointer = thaw_arena::owned_string(framed.as_str());
+    bind_origin(pointer, &framed);
     if let Some(packet) = packet {
         thaw_arena::bind_owned_exception(pointer, packet);
     }
     pointer
+}
+
+/// Whether `v` inherits from this realm's `DOMException.prototype` (no user code runs for a plain object).
+fn is_dom_exception(it: &mut Interp, v: &Value) -> bool {
+    let global = it.global.clone();
+    let Some(ctor) = it.lookup(&global, "DOMException") else {
+        return false;
+    };
+    let (Ok(Value::Object(proto)), Value::Object(o)) = (it.get(&ctor, "prototype"), v) else {
+        return false;
+    };
+    let mut cur = o.proto.borrow().clone();
+    while let Some(c) = cur {
+        if Rc::ptr_eq(&c, &proto) {
+            return true;
+        }
+        cur = c.proto.borrow().clone();
+    }
+    false
 }
 
 /// The wire framing of a thrown `Error`-like object (`message` is a string): `\u{1}name\u{1}message`,
@@ -8850,6 +8966,8 @@ pub(crate) fn frame_error(
     };
     let mut framed = if foreign {
         format!("\u{1}\u{1e}{name}\u{1f}\u{18}\u{1}{message}")
+    } else if is_dom_exception(it, v) {
+        format!("\u{1}\u{1e}{name}\u{1f}DOMException\u{1f}Error\u{1}{message}")
     } else {
         format!("\u{1}{name}\u{1}{message}")
     };

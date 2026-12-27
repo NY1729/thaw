@@ -6693,18 +6693,20 @@ pub unsafe extern "C" fn thaw_json_callback_error_tuple(
     // exact alias with the producer-proven native-text channel authorizes a
     // C-string read; tag 7 is specifically the tracked Box<Value> throw path.
     let pending_is_text = !message.is_null() && message == native_text;
-    let native_error_identity =
-        if !native_text.is_null() && thaw_arena::contains_allocation(native_text as usize) {
-            let bytes = unsafe { thaw_arena::NativeStr::from_ptr(native_text) }.to_bytes();
-            let legacy_frame = bytes.first() == Some(&1) && bytes[1..].contains(&1);
-            if thaw_arena::error_wire::parse_tagged(bytes).is_some() || legacy_frame {
-                thaw_error_canonical_pointer(native_text.cast())
-            } else {
-                0
-            }
+    let native_error_identity = if !native_text.is_null()
+        && (thaw_arena::contains_allocation(native_text as usize)
+            || thaw_arena::native_error_alias(native_text as usize).is_some())
+    {
+        let bytes = unsafe { thaw_arena::NativeStr::from_ptr(native_text) }.to_bytes();
+        let legacy_frame = bytes.first() == Some(&1) && bytes[1..].contains(&1);
+        if thaw_arena::error_wire::parse_tagged(bytes).is_some() || legacy_frame {
+            thaw_error_canonical_pointer(native_text.cast())
         } else {
             0
-        };
+        }
+    } else {
+        0
+    };
     let pending = if !pending_is_text {
         if !message.is_null() && thaw_arena::contains_allocation(message as usize) {
             roots.push(thaw_arena::ArenaRoot::new(message as usize));
