@@ -981,6 +981,17 @@ fn host_key_json(key: &[u8]) -> CString {
 
 fn host_get_property(lease: &HostLease, key: &[u8]) -> Value {
     let value = host_get_property_raw(lease, key);
+    // A native regex path reads an `any` receiver through its wrapper key; a live engine RegExp
+    // (`new RegExp(..)` stored in `any[]`) answers with the same three fields.
+    if key == b"__thaw_regexp__" {
+        let fields: Vec<(Vec<u8>, Value)> = [b"source".as_slice(), b"flags", b"lastIndex"]
+            .iter()
+            .map(|name| (name.to_vec(), host_get_property_raw(lease, name)))
+            .collect();
+        if matches!(fields[0].1, Value::String(_) | Value::Wtf8(_)) {
+            return Value::shared_object(fields.into_iter().collect());
+        }
+    }
     // The factory-built Error of a user subclass reports the plain `Error` name; the native Error it
     // stands for knows its own.
     if key == b"name" && matches!(&value, Value::String(name) if name == "Error") {
@@ -9139,6 +9150,9 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
             return track_typed_decode_child(leak(Value::Number(units.into())));
         }
     }
+    if let Some(unit) = array_index_key(&key).and_then(|i| string_index_value(value, i as usize)) {
+        return track_typed_decode_child(leak(unit));
+    }
     let result = match json_array_or_buffer_data(value) {
         Some(items) if key.as_slice() == b"length" => Value::Number((items.len() as u64).into()),
         Some(_)
@@ -9284,6 +9298,21 @@ pub unsafe extern "C" fn thaw_json_take(value: *mut Value, key: *const c_char) -
     thaw_json_track_arena_owned_root(leak(result))
 }
 
+/// `s[i]` of a string held in `any`: the i-th UTF-16 code unit. `None` for anything else,
+/// including the wire texts of symbols and errors.
+fn string_index_value(value: &Value, index: usize) -> Option<Value> {
+    let bytes = match value {
+        Value::String(text) => text.as_bytes(),
+        Value::Wtf8(bytes) => bytes,
+        _ => return None,
+    };
+    if is_symbol_key_wire(bytes) || error_ref(value).is_some() {
+        return None;
+    }
+    let unit = *wtf8_decode_utf16(bytes).get(index)?;
+    Some(utf8_or_wtf8(wtf8_encode_utf16(&[unit])))
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_char) -> *mut Value {
     let value = unsafe { &*value };
@@ -9324,6 +9353,7 @@ pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_c
         Value::Object(fields) => shared_object_ref(fields)
             .get(to_key(key).as_slice())
             .cloned(),
+        _ if valid_index => string_index_value(value, index as usize),
         _ => None,
     }
     .unwrap_or_else(napi_undefined_value);

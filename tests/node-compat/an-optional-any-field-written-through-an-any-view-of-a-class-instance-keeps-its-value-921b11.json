@@ -1,0 +1,5 @@
+{
+  "name": "an optional any field written through an any view of a class instance keeps its value",
+  "expect": "matched",
+  "source": "class N { res?: number; n = 1; }\nclass S { res?: string; }\nclass Context { res: any; log: string[] = []; }\nfunction set(context: any, v: any) { context.res = v; }\nfunction compose(middleware: any): any {\n  return (context: any): any => {\n    async function dispatch(i: any): Promise<any> {\n      const handler: any = middleware[i];\n      const res: any = await handler(context, () => dispatch(i + 1));\n      if (res) context.res = res;\n      return 1;\n    }\n    return dispatch(0);\n  };\n}\nasync function main() {\n  const n = new N();\n  const a: any = n;\n  a.n = 5;\n  a.res = 7;\n  console.log(n.n, n.res, a.res);\n  const s = new S();\n  set(s, \"do\" + \"ne\");\n  console.log(s.res);\n  const c = new Context();\n  await compose([\n    async (ctx: any, next: any) => { ctx.log.push(\"a\"); await next(); ctx.log.push(\"c\"); },\n    async (ctx: any) => { ctx.log.push(\"b\"); return \"do\" + \"ne\"; },\n  ])(c);\n  console.log(c.log.join(\"\"), c.res);\n}\n"
+}

@@ -1769,8 +1769,22 @@ impl<'a> FnLowerer<'a> {
                 let rhs_name = format!("__thaw_nullish_assign_rhs_{}", self.next_binding);
                 self.next_binding += 1;
                 self.scope.insert(rhs_name.clone(), HirType::Json);
+                // A `T | undefined` field whose `T` is dynamic reads as plain Json, but its slot
+                // is still tagged: the store must wrap the value.
+                let slot = match &target {
+                    Target::Prop(_, HirType::Object(fields), field) => {
+                        fields.iter().find(|(name, _)| name == field).map(|(_, ty)| ty.clone())
+                    }
+                    _ => None,
+                };
+                let stored = match slot {
+                    Some(slot @ (HirType::Optional(_) | HirType::Nullable(_) | HirType::Nullish(_))) => {
+                        self.coerce_to_declared(&slot, HirExpr::Var(rhs_name.clone()))?
+                    }
+                    _ => HirExpr::Var(rhs_name.clone()),
+                };
                 let assigned = HirExpr::Block(vec![
-                    HirStmt::Expr(self.lower_assignment_target_write(target, HirExpr::Var(rhs_name.clone()))?),
+                    HirStmt::Expr(self.lower_assignment_target_write(target, stored)?),
                     HirStmt::Return(Some(HirExpr::Var(rhs_name.clone()))),
                 ]);
                 let assigned = self

@@ -1,0 +1,5 @@
+{
+  "name": "nullish assignment to an optional any slot persists",
+  "expect": "matched",
+  "source": "class C { h: number | undefined;\n  set: any = () => { this.h ??= 3; }; }\nclass D { #s: string | undefined; o: number | null = null;\n  set: any = () => { this.#s ??= \"x\"; this.#s ??= \"y\"; this.o ??= 4; return [this.#s, this.o]; }; }\nclass Ctx { #raw: string; #u: string | undefined;\n  constructor(raw: string) { this.#raw = raw; }\n  get url(): string { this.#u ??= this.#raw; return this.#u; } }\nasync function main() {\n  const c = new C();\n  c.set();\n  console.log(c.h, JSON.stringify(new D().set()));\n  const x = new Ctx(\"/u\");\n  console.log(x.url);\n  const h: any = async (v: Ctx) => v.url;\n  console.log(await h(x));\n}\n"
+}

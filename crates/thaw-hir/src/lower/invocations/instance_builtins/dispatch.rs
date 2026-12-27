@@ -1000,14 +1000,14 @@ impl<'a> FnLowerer<'a> {
             "set" => 2,
             _ => return Ok(None),
         };
-        // A plain local RegExp keeps the native path, which writes `lastIndex` back onto the local.
-        if matches!(name, "test" | "exec") && matches!(member.obj.as_ref(), Expr::Ident(_)) {
-            return Ok(None);
-        }
         if call.args.len() != arity
             || call.args.iter().any(|argument| argument.spread.is_some())
             || !self.json_receiver_candidate(&member.obj)
         {
+            return Ok(None);
+        }
+        // `exec` on a plain local keeps the native path and its typed result (`index`/`groups`).
+        if name == "exec" && matches!(member.obj.as_ref(), Expr::Ident(_)) {
             return Ok(None);
         }
         let Ok(receiver) = self.lower_required_member_receiver(&member.obj, name) else {
@@ -1018,10 +1018,18 @@ impl<'a> FnLowerer<'a> {
         }
         let id = self.next_binding;
         self.next_binding += 1;
-        let receiver_name = format!("__thaw_json_collection_receiver_{id}");
-        self.scope.insert(receiver_name.clone(), HirType::Json);
+        // A local tested for a match is not copied: the native branch writes `lastIndex` back onto it.
+        let in_place = match &receiver {
+            HirExpr::Var(local) if name == "test" => Some(local.clone()),
+            _ => None,
+        };
         let mut copy_member = member.clone();
-        *copy_member.obj = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(receiver_name.as_str().into(), member.span));
+        let receiver_name = in_place.clone().unwrap_or_else(|| {
+            let temporary = format!("__thaw_json_collection_receiver_{id}");
+            *copy_member.obj = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(temporary.as_str().into(), member.span));
+            temporary
+        });
+        self.scope.insert(receiver_name.clone(), HirType::Json);
         let mut copy_call = call.clone();
         copy_call.callee = Callee::Expr(Box::new(Expr::Member(copy_member.clone())));
         let native = self.lower_native_instance_builtin_unchecked(&copy_member, property, &copy_call)?;
@@ -1055,7 +1063,10 @@ impl<'a> FnLowerer<'a> {
         };
         let has_handle = Self::strict_has_handle(Self::strict_json_handle(HirExpr::Var(receiver_name.clone())));
         let result = HirExpr::Conditional(Box::new(has_handle), Box::new(live), Box::new(native), native_type);
-        Ok(Some(self.wrap_call_argument_bindings(result, &[(receiver_name, HirType::Json, receiver)])?))
+        Ok(Some(match in_place {
+            Some(_) => result,
+            None => self.wrap_call_argument_bindings(result, &[(receiver_name, HirType::Json, receiver)])?,
+        }))
     }
 
     /// A live (engine) `exec` result as a Json array that keeps `.groups` / `.index` / `.input`

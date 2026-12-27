@@ -1,0 +1,5 @@
+{
+  "name": "a string held in any answers index reads",
+  "expect": "matched",
+  "source": "const a: any = \"/a\\u{1F600}\";\nconst s: string = a;\nfunction h(base: string | undefined): void { console.log(base![0] === \"/\", base![0], base!.at(0)); }\nclass C { _b: string = \"/x\"; run() { h(this._b); } }\nfunction main(): void {\n  console.log(a[0], a[1], a[9], a[\"1\"], a.length, s[0], s[2] === \"\\uD83D\", s[3] === \"\\uDE00\", s[4]);\n  let i: number = 1;\n  console.log(a[i], s[i]);\n  h(a);\n  new C().run();\n}\n"
+}
