@@ -16,12 +16,16 @@
   var support = { enabled: false, nodeModules: false, generatedCode: false };
   M.setSourceMapsSupport = function setSourceMapsSupport(enabled, options) {
     if (typeof enabled !== 'boolean') throw argError('enabled', 'of type boolean', enabled);
-    options = options || {};
+    if (options === undefined) options = {};
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) throw argError('options', 'of type object', options);
+    ['nodeModules', 'generatedCode'].forEach(function (key) {
+      if (options[key] !== undefined && typeof options[key] !== 'boolean') throw argError('options.' + key, 'of type boolean', options[key]);
+    });
     support = { enabled: enabled, nodeModules: Boolean(options.nodeModules), generatedCode: Boolean(options.generatedCode) };
   };
   M.getSourceMapsSupport = function getSourceMapsSupport() { return { enabled: support.enabled, nodeModules: support.nodeModules, generatedCode: support.generatedCode }; };
   // thaw keeps no on-disk compile cache: report Node's DISABLED status instead of pretending to enable one.
-  M.enableCompileCache = function enableCompileCache(options) { return { status: M.constants.compileCacheStatus.DISABLED, message: 'thaw does not use a compile cache' }; };
+  M.enableCompileCache = function enableCompileCache(options) { if (options !== undefined && typeof options !== 'string') throw argError('cacheDir', 'of type string', options); return { status: M.constants.compileCacheStatus.DISABLED, message: 'thaw does not use a compile cache' }; };
   M.getCompileCacheDir = function getCompileCacheDir() { return undefined; };
   M.flushCompileCache = function flushCompileCache() {};
   var home = (typeof process !== 'undefined' && process.env && process.env.HOME) || '';
