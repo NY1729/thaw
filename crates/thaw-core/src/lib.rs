@@ -1,13 +1,42 @@
 //! The new execution core of thaw-js, built beside the old one and switched in once it passes the same suites.
-//! So far: the value word, the heap, strings with atoms, and objects with shapes. Bytecode and the interpreter
-//! build on these.
+//! The value word, the heap, strings with atoms, objects with shapes, a register bytecode compiler and its
+//! interpreter. A construct the compiler does not handle yet is a compile error, never a silent difference.
 
+mod builtins;
+mod compile;
 pub mod heap;
+mod interp;
 pub mod object;
+mod ops;
 pub mod string;
 pub mod value;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// FxHash: the keys are pointers and short texts from the program itself.
+#[derive(Default)]
+pub(crate) struct Fx(u64);
+
+impl Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(b as u64));
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_u16(&mut self, n: u16) {
+        self.write_u64(n as u64);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+pub(crate) type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
 use heap::{CellType, Heap};
 use value::Value;
@@ -17,31 +46,46 @@ pub(crate) const STRING: u8 = 0;
 pub(crate) const SHAPE: u8 = 1;
 pub(crate) const OBJECT: u8 = 2;
 pub(crate) const SLOTS: u8 = 3;
+pub(crate) const ENV: u8 = 4;
+pub(crate) const CLOSURE: u8 = 5;
 
-static TYPES: [CellType; 4] = [
+pub use interp::{run_script, Outcome};
+
+static TYPES: [CellType; 6] = [
     string::TYPE,
     object::SHAPE_TYPE,
     object::OBJECT_TYPE,
     object::SLOTS_TYPE,
+    interp::ENV_TYPE,
+    interp::CLOSURE_TYPE,
 ];
 
 /// One realm's heap and the tables rooted in it.
 pub struct Runtime {
     pub heap: Heap,
-    atoms: HashMap<Box<[u16]>, Value>,
+    atoms: Map<Box<[u16]>, Value>,
     /// Empty shapes, by prototype word.
-    roots: HashMap<u64, Value>,
+    roots: Map<u64, Value>,
 }
 
 impl Runtime {
+    /// A runtime with nothing in it: what `run`'s caller leaves behind when it takes the runtime.
+    pub(crate) fn empty() -> Runtime {
+        Runtime {
+            heap: Heap::new(&TYPES),
+            atoms: Map::default(),
+            roots: Map::default(),
+        }
+    }
+
     /// Run `f` with a new runtime; values on the stack below this call are roots.
     pub fn run<R>(stress: bool, f: impl FnOnce(&mut Runtime) -> R) -> R {
         let mut heap = Heap::new(&TYPES);
         heap.stress = stress;
         let mut rt = Runtime {
             heap,
-            atoms: HashMap::new(),
-            roots: HashMap::new(),
+            atoms: Map::default(),
+            roots: Map::default(),
         };
         Heap::enter(&mut rt, |rt| &mut rt.heap, f)
     }

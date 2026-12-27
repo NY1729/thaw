@@ -6,3 +6,5 @@ license.workspace = true
 description = "New execution core of thaw-js (parallel rewrite, not yet used by any build)"
 
 [dependencies]
+thaw-parser = { path = "../thaw-parser" }
+swc_ecma_visit = "29.0.0"

@@ -1,0 +1,9 @@
+6.5 1 -1 1024 0.30000000000000004 Infinity -Infinity NaN
+2147483648 -2147483649 1e+21 1e-7 121932631112635260
+true false true true false false false
+true false true false false false
+1 7 6 -6 -2147483648 -4 15
+a1 1a 3a 3 10 42 NaN
+number string boolean undefined object object object function undefined
+true false true d 0 e f
+-2 -2 3 3 Infinity -0 0

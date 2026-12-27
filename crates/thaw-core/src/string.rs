@@ -32,15 +32,27 @@ impl Runtime {
     /// The one string cell of this text that property keys use. Atoms live as long as the runtime.
     pub fn atom(&mut self, text: &str) -> Value {
         let units: Box<[u16]> = text.encode_utf16().collect();
-        if let Some(&atom) = self.atoms.get(&units) {
+        self.atom_units(&units)
+    }
+
+    // ponytail: atoms made from computed keys are never freed; weak atoms when dictionaries with churning keys matter
+    pub fn atom_units(&mut self, units: &[u16]) -> Value {
+        if let Some(&atom) = self.atoms.get(units) {
             return atom;
         }
-        let atom = self.string(&units);
+        let atom = self.string(units);
         // SAFETY: a cell just allocated; the atom table is not scanned, so the table holds a handle.
         unsafe { crate::heap::Heap::retain(atom.as_cell().expect("a string is a cell")) };
-        self.atoms.insert(units, atom);
+        self.atoms.insert(units.into(), atom);
         atom
     }
+}
+
+/// Whether `v` is a string cell.
+pub fn is_string(v: Value) -> bool {
+    // SAFETY: a cell value is a live cell of this heap.
+    v.as_cell()
+        .is_some_and(|p| unsafe { crate::heap::Heap::kind(p) } == STRING)
 }
 
 /// The code units of a string value.

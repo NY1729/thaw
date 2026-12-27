@@ -1,0 +1,13 @@
+const a = [];
+for (let i = 0; i < 2000; i++) a.push({ id: i, name: "n" + i });
+console.log(a.length, a[1999].name, a.filter((x) => x.id % 500 === 0).map((x) => x.name).join("|"));
+const dict = {};
+for (let i = 0; i < 300; i++) dict["k" + i] = i;
+delete dict.k5;
+console.log(dict.k4, dict.k5, dict.k299, Object.keys(dict).length);
+let s = "";
+for (let i = 0; i < 100; i++) s += i;
+console.log(s.length, s.slice(0, 12), s.slice(-4), s.charCodeAt(1), s.charAt(2), s.indexOf("42"), s[3]);
+console.log([3, 1, 2], { a: 1, b: "x", c: [true, null] }, []);
+const n = [1]; n.length = 3; console.log(n.length, n[2], n.indexOf(1), n.pop(), n.length, n.slice(0, 1).join());
+console.log(Array.isArray(a), Array.isArray({}), Object.create(a[0]).name);

@@ -42,6 +42,7 @@ const BLOCK: usize = 64 * 1024;
 const CLASSES: [usize; 12] = [16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048];
 const LARGE: u8 = u8::MAX;
 const MIN_THRESHOLD: usize = 4 << 20;
+const REGISTERS: usize = 1 << 17;
 
 #[derive(Default)]
 pub struct Tracer {
@@ -83,6 +84,9 @@ pub struct Heap {
     live_bytes: usize,
     since_gc: usize,
     threshold: usize,
+    /// The interpreter's register file: the words below `top` are roots, treated like stack words.
+    pub regs: Box<[Value]>,
+    pub top: usize,
     /// Collect at every allocation (tests: a value the collector cannot see dies at once).
     pub stress: bool,
 }
@@ -98,6 +102,8 @@ impl Heap {
             live_bytes: 0,
             since_gc: 0,
             threshold: MIN_THRESHOLD,
+            regs: vec![Value::UNDEFINED; REGISTERS].into_boxed_slice(),
+            top: 0,
             stress: false,
         }
     }
@@ -171,6 +177,14 @@ impl Heap {
             });
             NonNull::new_unchecked(h.as_ptr().cast::<u8>().add(HEADER))
         }
+    }
+
+    /// The kind a cell was allocated with.
+    ///
+    /// # Safety
+    /// `payload` is a live cell of this heap.
+    pub unsafe fn kind(payload: *mut u8) -> u8 {
+        (*payload.sub(HEADER).cast::<Header>()).kind
     }
 
     /// Keep a cell alive for a holder the collector does not scan.
@@ -256,6 +270,12 @@ impl Heap {
             }
         });
         self.scan_stack(&mut tracer);
+        for v in &self.regs[..self.top] {
+            if let Some(h) = self.find(v.bits() as usize) {
+                // SAFETY: `find` returns headers of cells in this heap.
+                unsafe { tracer.mark(h) };
+            }
+        }
         while let Some(h) = tracer.todo.pop() {
             // SAFETY: marked cells are live, and `kind` indexes `types` (checked at allocation).
             unsafe {

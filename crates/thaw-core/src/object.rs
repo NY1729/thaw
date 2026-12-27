@@ -5,11 +5,9 @@
 //!
 //! Every call here needs live arguments: the caller keeps them on the stack (or retained).
 
-use std::collections::HashMap;
-
 use crate::heap::{CellType, Tracer};
 use crate::value::Value;
-use crate::{Runtime, OBJECT, SHAPE, SLOTS};
+use crate::{Map, Runtime, OBJECT, SHAPE, SLOTS};
 
 /// Past this many keys an object is a dictionary: shapes would cost more than they save.
 const MAX_SHAPED: usize = 128;
@@ -19,7 +17,7 @@ struct Shape {
     // ponytail: each shape copies its parent's keys (V8 shares one descriptor array along a chain); at most
     // `MAX_SHAPED` entries, share them if shape memory shows up in a heap profile
     keys: Vec<Value>,
-    transitions: HashMap<u64, Value>,
+    transitions: Map<u64, Value>,
     dictionary: bool,
 }
 
@@ -47,12 +45,29 @@ impl Shape {
     }
 }
 
-/// Object payload: shape, overflow slots (or empty), inline capacity, then the inline slots.
+/// What an object is beyond its properties.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Class {
+    Plain,
+    /// `internal` holds the elements (a slots cell), `length` their count.
+    Array,
+    /// `internal` holds the closure cell.
+    Function,
+    /// `length` is the index of the native.
+    Native,
+    Error,
+}
+
+/// Object payload, then the inline slots.
 #[repr(C)]
-struct Object {
+pub(crate) struct Object {
     shape: Value,
     overflow: Value,
-    capacity: usize,
+    pub(crate) internal: Value,
+    pub(crate) length: u32,
+    capacity: u16,
+    pub(crate) class: Class,
 }
 
 const INLINE: usize = std::mem::size_of::<Object>();
@@ -62,8 +77,9 @@ pub(crate) const OBJECT_TYPE: CellType = CellType {
         let object = &*p.cast::<Object>();
         t.value(object.shape);
         t.value(object.overflow);
+        t.value(object.internal);
         let inline = p.add(INLINE).cast::<Value>();
-        for i in 0..object.capacity {
+        for i in 0..object.capacity as usize {
             t.value(*inline.add(i));
         }
     },
@@ -86,14 +102,14 @@ unsafe fn shape<'a>(v: Value) -> &'a mut Shape {
     &mut **v.as_cell().expect("a shape is a cell").cast::<*mut Shape>()
 }
 
-unsafe fn object<'a>(v: Value) -> &'a mut Object {
+pub(crate) unsafe fn object<'a>(v: Value) -> &'a mut Object {
     &mut *v.as_cell().expect("an object is a cell").cast::<Object>()
 }
 
 /// The slot of key index `i`, which the object has room for.
 unsafe fn slot(o: Value, i: usize) -> *mut Value {
     let p = o.as_cell().expect("an object is a cell");
-    let capacity = object(o).capacity;
+    let capacity = object(o).capacity as usize;
     if i < capacity {
         p.add(INLINE).cast::<Value>().add(i)
     } else {
@@ -124,7 +140,7 @@ impl Runtime {
                 let root = self.shape(Shape {
                     proto,
                     keys: Vec::new(),
-                    transitions: HashMap::new(),
+                    transitions: Map::default(),
                     dictionary: false,
                 });
                 // SAFETY: a cell just allocated; the table is not scanned.
@@ -140,7 +156,10 @@ impl Runtime {
             p.cast::<Object>().write(Object {
                 shape: root,
                 overflow: Value::EMPTY,
-                capacity,
+                internal: Value::EMPTY,
+                length: 0,
+                capacity: capacity as u16,
+                class: Class::Plain,
             })
         };
         Value::cell(p)
@@ -182,7 +201,7 @@ impl Runtime {
                 let to = self.shape(Shape {
                     proto,
                     keys,
-                    transitions: HashMap::new(),
+                    transitions: Map::default(),
                     dictionary,
                 });
                 if !dictionary {
@@ -200,7 +219,7 @@ impl Runtime {
 
     /// Make room for `count` properties.
     unsafe fn reserve(&mut self, o: Value, count: usize) {
-        let capacity = object(o).capacity;
+        let capacity = object(o).capacity as usize;
         let old = object(o).overflow.as_cell();
         let have = old.map_or(0, |p| p.cast::<usize>().read());
         if count <= capacity + have {
@@ -230,7 +249,7 @@ impl Runtime {
         let new = self.shape(Shape {
             proto,
             keys,
-            transitions: HashMap::new(),
+            transitions: Map::default(),
             dictionary: true,
         });
         let count = shape(object(o).shape).keys.len();
@@ -240,6 +259,22 @@ impl Runtime {
         *slot(o, count - 1) = Value::EMPTY;
         object(o).shape = new;
         std::hint::black_box(o);
+    }
+
+    /// The own keys of `o`, in insertion order (atoms).
+    ///
+    /// # Safety
+    /// `o` is a live object of this runtime; the slice is used before its shape can die.
+    pub(crate) unsafe fn keys<'a>(&self, o: Value) -> &'a [Value] {
+        &shape(object(o).shape).keys
+    }
+
+    /// The prototype of `o` (an object or null).
+    ///
+    /// # Safety
+    /// `o` is a live object of this runtime.
+    pub(crate) unsafe fn proto(&self, o: Value) -> Value {
+        shape(object(o).shape).proto
     }
 
     /// The shape word of `o`: equal words mean the same prototype and the same keys in the same slots.
