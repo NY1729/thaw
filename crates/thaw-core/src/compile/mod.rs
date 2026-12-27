@@ -262,6 +262,22 @@ pub(crate) enum Op {
         source: u16,
         flags: u16,
     },
+    /// The value the prelude registered under this number.
+    Intrinsic {
+        d: Reg,
+        which: u8,
+    },
+    /// The end of a generator's or async function's entry: return the generator object, or the promise.
+    Generator {
+        asynchronous: bool,
+    },
+    /// Suspend with the value in `s`. `next(v)` resumes at `to` and `return(v)` at the instruction after this one,
+    /// both with `v` in `d`; `throw(v)` throws as from here.
+    Yield {
+        d: Reg,
+        s: Reg,
+        to: u32,
+    },
     /// What a `for`-`of` steps over: an array, or an iterator object.
     Iterator {
         d: Reg,
@@ -382,6 +398,8 @@ impl Function {
             registers: 0,
             kind: FunctionKind::Normal,
             strict: false,
+            generator: false,
+            is_async: false,
         }
     }
 }
@@ -401,6 +419,8 @@ pub(crate) struct Function {
     pub registers: u16,
     pub kind: FunctionKind,
     pub strict: bool,
+    pub generator: bool,
+    pub is_async: bool,
 }
 
 pub(crate) type CompileResult<T> = Result<T, String>;
@@ -631,6 +651,8 @@ impl<'a> Compiler<'a> {
             registers: b.max,
             kind: b.kind,
             strict: b.strict,
+            generator: false,
+            is_async: false,
         })
     }
 
@@ -655,7 +677,8 @@ impl<'a> Compiler<'a> {
             | Op::JumpTrue { to: t, .. }
             | Op::JumpNotNullish { to: t, .. }
             | Op::JumpNullish { to: t, .. }
-            | Op::JumpNotUndefined { to: t, .. } => *t = to,
+            | Op::JumpNotUndefined { to: t, .. }
+            | Op::Yield { to: t, .. } => *t = to,
             other => unreachable!("not a jump: {other:?}"),
         }
     }

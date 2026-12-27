@@ -1248,7 +1248,299 @@
   }
   install(RegExp.prototype, { constructor: RegExp });
   core.global('RegExp', RegExp);
-  core.regexpFactory((source, flags) => new RegExp(source, flags));
+  core.intrinsic(0, (source, flags) => new RegExp(source, flags));
+
+  // generators
+  Object.setPrototypeOf(core.generatorProto, iteratorProto);
+  install(core.generatorProto, {
+    next(...value) {
+      return core.resume(this, 0, value[0]);
+    },
+    throw(error) {
+      return core.resume(this, 1, error);
+    },
+    return(...value) {
+      return core.resume(this, 2, value[0]);
+    },
+  });
+  // `yield*`: one step of the inner iterator for how the outer generator was resumed
+  core.intrinsic(2, (source) => {
+    const it = source[iterator]();
+    const next = it.next;
+    const object = (r) => {
+      if (typeof r !== 'object' || r === null) throw new TypeError('Iterator result is not an object');
+      return r;
+    };
+    return (mode, sent) => {
+      if (mode === 0) return object(next.call(it, sent));
+      const method = mode === 1 ? it.throw : it.return;
+      if (method !== null && method !== undefined) {
+        const r = object(method.call(it, sent));
+        return mode === 2 && r.done ? { done: true, value: r.value, returning: true } : r;
+      }
+      if (mode === 2) return { done: true, value: sent, returning: true };
+      if (it.return !== undefined) object(it.return());
+      throw new TypeError("The iterator does not provide a 'throw' method");
+    };
+  });
+
+  // Promise, and the queue of its jobs
+  let jobs = [];
+  let head = 0;
+  const rejected = [];
+  const enqueue = (job) => {
+    jobs.push(job);
+  };
+  core.intrinsic(3, () => {
+    while (head < jobs.length) {
+      const job = jobs[head];
+      jobs[head++] = undefined;
+      job();
+      if (head === jobs.length) {
+        jobs = [];
+        head = 0;
+      }
+    }
+    for (const record of rejected) if (!record.handled) throw record.value;
+  });
+  const slot = core.symbol('promise');
+  const record = (p) => {
+    const r = typeof p === 'object' && p !== null ? p[slot] : undefined;
+    if (r === undefined) throw new TypeError('Receiver is not a Promise');
+    return r;
+  };
+  const isPromise = (p) => typeof p === 'object' && p !== null && hasOwn.call(p, slot);
+  const react = (r, reaction) => {
+    const handler = r.state === 1 ? reaction.fulfilled : reaction.rejected;
+    const value = r.value;
+    const state = r.state;
+    enqueue(() => {
+      let result = value;
+      let ok = state === 1;
+      if (typeof handler === 'function') {
+        if (reaction.resolve === undefined) return void handler(value);
+        try {
+          result = handler(value);
+          ok = true;
+        } catch (e) {
+          result = e;
+          ok = false;
+        }
+      }
+      if (ok) reaction.resolve(result);
+      else reaction.reject(result);
+    });
+  };
+  const settle = (r, state, value) => {
+    r.state = state;
+    r.value = value;
+    const reactions = r.reactions;
+    r.reactions = undefined;
+    for (let i = 0; i < reactions.length; i++) react(r, reactions[i]);
+    if (state === 2 && !r.handled) rejected.push(r);
+  };
+  const resolvers = (p) => {
+    const r = p[slot];
+    let already = false;
+    const reject = (reason) => {
+      if (already) return;
+      already = true;
+      settle(r, 2, reason);
+    };
+    const resolve = (value) => {
+      if (already) return;
+      if (value === p) return reject(new TypeError('Chaining cycle detected for promise'));
+      let then;
+      if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+        try {
+          then = value.then;
+        } catch (e) {
+          return reject(e);
+        }
+      }
+      already = true;
+      if (typeof then !== 'function') return settle(r, 1, value);
+      enqueue(() => {
+        const again = resolvers(p);
+        try {
+          then.call(value, again.resolve, again.reject);
+        } catch (e) {
+          again.reject(e);
+        }
+      });
+    };
+    return { resolve: resolve, reject: reject };
+  };
+  const subscribe = (r, reaction) => {
+    r.handled = true;
+    if (r.state === 0) r.reactions.push(reaction);
+    else react(r, reaction);
+  };
+  // a promise of the constructor `C` and the functions that settle it
+  const capability = (C) => {
+    let resolve;
+    let reject;
+    const promise = new C((a, b) => {
+      resolve = a;
+      reject = b;
+    });
+    return { promise: promise, resolve: callable(resolve), reject: callable(reject) };
+  };
+  const promiseResolve = (C, value) => {
+    if (isPromise(value) && value.constructor === C) return value;
+    const c = capability(C);
+    c.resolve(value);
+    return c.promise;
+  };
+  const combine = (C, items, start) => {
+    const c = capability(C);
+    try {
+      let remaining = 1;
+      let index = 0;
+      const results = [];
+      const settleOne = () => --remaining === 0;
+      for (const item of items) {
+        const i = index++;
+        results.push(undefined);
+        remaining++;
+        start(C.resolve(item), c, i, results, settleOne);
+      }
+      if (--remaining === 0) start.finish(c, results);
+    } catch (e) {
+      c.reject(e);
+    }
+    return c.promise;
+  };
+  const once = (f) => {
+    let called = false;
+    return (v) => {
+      if (called) return;
+      called = true;
+      f(v);
+    };
+  };
+  const aggregate = (errors) => {
+    const e = new Error('All promises were rejected');
+    e.name = 'AggregateError';
+    e.errors = errors;
+    return e;
+  };
+
+  class Promise {
+    constructor(executor) {
+      callable(executor);
+      core.defineProperty(this, slot, { value: { state: 0, value: undefined, reactions: [], handled: false } });
+      const r = resolvers(this);
+      try {
+        executor(r.resolve, r.reject);
+      } catch (e) {
+        r.reject(e);
+      }
+    }
+    then(fulfilled, rejected) {
+      const r = record(this);
+      const C = this.constructor === undefined ? Promise : this.constructor;
+      const c = capability(C);
+      subscribe(r, { fulfilled: fulfilled, rejected: rejected, resolve: c.resolve, reject: c.reject });
+      return c.promise;
+    }
+    catch(rejected) {
+      return this.then(undefined, rejected);
+    }
+    finally(done) {
+      if (typeof done !== 'function') return this.then(done, done);
+      const C = this.constructor === undefined ? Promise : this.constructor;
+      return this.then(
+        (value) => promiseResolve(C, done()).then(() => value),
+        (reason) =>
+          promiseResolve(C, done()).then(() => {
+            throw reason;
+          }),
+      );
+    }
+    static resolve(value) {
+      return promiseResolve(this, value);
+    }
+    static reject(reason) {
+      const c = capability(this);
+      c.reject(reason);
+      return c.promise;
+    }
+    static withResolvers() {
+      return capability(this);
+    }
+    static race(items) {
+      const c = capability(this);
+      try {
+        for (const item of items) this.resolve(item).then(c.resolve, c.reject);
+      } catch (e) {
+        c.reject(e);
+      }
+      return c.promise;
+    }
+    static all(items) {
+      const start = (p, c, i, results, last) => {
+        p.then(
+          once((v) => {
+            results[i] = v;
+            if (last()) c.resolve(results);
+          }),
+          c.reject,
+        );
+      };
+      start.finish = (c, results) => c.resolve(results);
+      return combine(this, items, start);
+    }
+    static allSettled(items) {
+      const start = (p, c, i, results, last) => {
+        const record = once((result) => {
+          results[i] = result;
+          if (last()) c.resolve(results);
+        });
+        p.then(
+          (value) => record({ status: 'fulfilled', value: value }),
+          (reason) => record({ status: 'rejected', reason: reason }),
+        );
+      };
+      start.finish = (c, results) => c.resolve(results);
+      return combine(this, items, start);
+    }
+    static any(items) {
+      const start = (p, c, i, errors, last) => {
+        p.then(
+          c.resolve,
+          once((e) => {
+            errors[i] = e;
+            if (last()) c.reject(aggregate(errors));
+          }),
+        );
+      };
+      start.finish = (c, errors) => c.reject(aggregate(errors));
+      return combine(this, items, start);
+    }
+  }
+  core.global('Promise', Promise);
+  core.global('queueMicrotask', (job) => {
+    callable(job);
+    enqueue(() => job());
+  });
+  // an async function is a generator that this resumes with what each awaited value settles to
+  core.intrinsic(1, (generator) => {
+    const c = capability(Promise);
+    const step = (mode, value) => {
+      try {
+        const r = core.resume(generator, mode, value);
+        if (r.done) return c.resolve(r.value);
+        subscribe(record(promiseResolve(Promise, r.value)), { fulfilled: fulfilled, rejected: failed });
+      } catch (e) {
+        c.reject(e);
+      }
+    };
+    const fulfilled = (v) => step(0, v);
+    const failed = (e) => step(1, e);
+    step(0, undefined);
+    return c.promise;
+  });
 
   // JSON
   const hex = '0123456789abcdef';

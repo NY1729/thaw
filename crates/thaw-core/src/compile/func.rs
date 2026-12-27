@@ -8,6 +8,8 @@ pub(super) struct Source<'a> {
     pub body: Body<'a>,
     pub kind: FunctionKind,
     pub name: String,
+    pub generator: bool,
+    pub is_async: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -64,22 +66,21 @@ impl<'a> Compiler<'a> {
         kind: FunctionKind,
         d: Reg,
     ) -> CompileResult<()> {
-        if f.is_async || f.is_generator {
-            return unsupported("async or generator function");
+        if f.is_async && f.is_generator {
+            return unsupported("async generator function");
         }
         let source = Source {
             params: f.params.iter().map(|p| &p.pat).collect(),
             body: Body::Block(f.body.as_ref().map_or(&[], |b| &b.stmts)),
             kind,
             name: name.to_string(),
+            generator: f.is_generator,
+            is_async: f.is_async,
         };
         self.compile_function(source, Vec::new(), d)
     }
 
     pub(super) fn arrow(&mut self, f: &'a ArrowExpr, name: &str, d: Reg) -> CompileResult<()> {
-        if f.is_async {
-            return unsupported("async arrow");
-        }
         let source = Source {
             params: f.params.iter().collect(),
             body: match &*f.body {
@@ -88,6 +89,8 @@ impl<'a> Compiler<'a> {
             },
             kind: FunctionKind::Arrow,
             name: name.to_string(),
+            generator: false,
+            is_async: f.is_async,
         };
         self.compile_function(source, Vec::new(), d)
     }
@@ -180,6 +183,11 @@ impl<'a> Compiler<'a> {
         if source.kind == FunctionKind::Base {
             self.fields()?;
         }
+        if source.generator || source.is_async {
+            self.emit(Op::Generator {
+                asynchronous: source.is_async,
+            });
+        }
         self.statements(&stmts)?;
         if let Body::Expr(e) = source.body {
             let t = self.operand(e)?;
@@ -187,6 +195,8 @@ impl<'a> Compiler<'a> {
         }
         let mut done = self.finish(units(&source.name))?;
         done.rest = rest;
+        done.generator = source.generator;
+        done.is_async = source.is_async;
         done.arguments = arguments;
         done.length = length as u16;
         self.functions.push(done);
@@ -491,6 +501,8 @@ impl<'a> Compiler<'a> {
                     body: Body::Block(found.body.as_ref().map_or(&[], |b| &b.stmts)),
                     kind,
                     name: name.to_string(),
+                    generator: false,
+                    is_async: false,
                 };
                 self.compile_function(source, fields, c)?;
             }

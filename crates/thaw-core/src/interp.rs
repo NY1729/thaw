@@ -12,7 +12,7 @@ use crate::object::{object, Class, ACCESSOR, FIXED, FROZEN, HIDDEN, NOT_EXTENSIB
 use crate::ops::{self, nullish, truthy};
 use crate::string::{description, is_string, is_symbol, key_units, units};
 use crate::value::Value;
-use crate::{Runtime, CLOSURE, ENV, SLOTS};
+use crate::{Runtime, CLOSURE, ENV, GENERATOR, SLOTS};
 use std::cell::Cell;
 
 /// A thrown value is the error.
@@ -40,6 +40,44 @@ pub(crate) const CLOSURE_TYPE: CellType = CellType {
     },
     finalize: None,
 };
+
+/// What a suspended generator or async function goes on from. Its cell is the generator object's `internal`.
+struct Suspended {
+    code: *const Code,
+    registers: Vec<Value>,
+    /// After the `Yield`, and where `next` goes on instead.
+    pc: usize,
+    next: usize,
+    /// The `Yield`'s register for what resumes it; none before the first.
+    sent: Option<u16>,
+    running: bool,
+    /// Whether the frame left by `Yield` this time.
+    yielded: bool,
+    done: bool,
+}
+
+pub(crate) const GENERATOR_TYPE: CellType = CellType {
+    trace: |p, t| unsafe {
+        if let Some(state) = p.cast::<*mut Suspended>().read().as_ref() {
+            state.registers.iter().for_each(|&v| t.value(v));
+        }
+    },
+    finalize: Some(|p| unsafe {
+        let state = p.cast::<*mut Suspended>().read();
+        if !state.is_null() {
+            drop(Box::from_raw(state));
+        }
+    }),
+};
+
+/// # Safety
+/// `v` is a live generator state cell.
+unsafe fn suspended<'a>(v: Value) -> &'a mut Suspended {
+    &mut **v
+        .as_cell()
+        .expect("a state is a cell")
+        .cast::<*mut Suspended>()
+}
 
 struct Closure {
     env: Value,
@@ -177,6 +215,8 @@ struct Code {
 #[derive(Clone, Copy)]
 struct Frame {
     code: *const Code,
+    /// The state cell of a resumed generator, or empty.
+    generator: Value,
     base: usize,
     /// Where the caller resumes, and the absolute register its result goes to.
     pc: usize,
@@ -200,8 +240,10 @@ pub(crate) struct Vm {
     pub number_proto: Value,
     pub symbol_proto: Value,
     pub boolean_proto: Value,
-    /// What makes the value of a regular expression literal; the prelude sets it.
-    pub regexp_factory: Value,
+    /// Functions of the prelude the VM calls: 0 a regular expression literal, 1 the driver of an async function,
+    /// 2 the stepper of `yield*`, 3 the job queue's drain.
+    pub intrinsics: [Value; 4],
+    pub generator_proto: Value,
     pub iterator_symbol: Value,
     seed: u64,
     pub error_proto: Value,
@@ -260,7 +302,7 @@ pub fn run_script(source: &str, stress: bool, jit: bool) -> Outcome {
         // SAFETY: as above.
         unsafe { vm.load(prelude) };
         vm.rt.heap.stress = stress;
-        let error = match unsafe { vm.script(functions) } {
+        let error = match unsafe { vm.script(functions).and_then(|_| vm.drain()) } {
             Ok(_) => None,
             Err(thrown) => Some(format!("Uncaught {}", vm.describe(thrown))),
         };
@@ -295,7 +337,8 @@ impl Vm {
         };
         let mut vm = Vm {
             names,
-            regexp_factory: Value::UNDEFINED,
+            intrinsics: [Value::UNDEFINED; 4],
+            generator_proto: pin(rt.object(object_proto, 4)),
             native_new_target: Value::EMPTY,
             jit,
             depth: 0,
@@ -334,6 +377,11 @@ impl Vm {
         }
         let core = self.rt.atom("__core");
         self.rt.delete(self.global, core);
+    }
+
+    /// Run the jobs the script queued, and those they queue.
+    unsafe fn drain(&mut self) -> R<Value> {
+        self.call(self.intrinsics[3], Value::UNDEFINED, &[])
     }
 
     /// xorshift64*, as a double in [0, 1).
@@ -420,10 +468,11 @@ impl Vm {
         object(o).class = Class::Function;
         object(o).internal = Value::cell(cell);
         // ponytail: every constructor gets its `prototype` now; make it on first use
-        if !matches!(
-            self.code[function].f.kind,
-            FunctionKind::Arrow | FunctionKind::Method
-        ) {
+        let f = &self.code[function].f;
+        if f.generator {
+            let prototype = self.rt.object(self.generator_proto, 2);
+            self.rt.define(o, self.names.prototype, prototype, HIDDEN);
+        } else if !f.is_async && !matches!(f.kind, FunctionKind::Arrow | FunctionKind::Method) {
             let prototype = self.plain();
             self.rt.define(prototype, self.names.constructor, o, HIDDEN);
             self.rt.define(o, self.names.prototype, prototype, HIDDEN);
@@ -1308,6 +1357,7 @@ impl Vm {
                 self.rt.heap.regs[base + 2 + params] = env;
                 self.frames.push(Frame {
                     code,
+                    generator: Value::EMPTY,
                     base,
                     pc: self.pc,
                     result,
@@ -1399,7 +1449,13 @@ impl Vm {
     ) -> R<bool> {
         let callee = self.rt.heap.regs[base];
         let kind = match self.class(callee) {
-            Some(Class::Function) => Some(self.code[closure_of(callee).function].f.kind),
+            Some(Class::Function) => {
+                let f = &self.code[closure_of(callee).function].f;
+                if f.generator || f.is_async {
+                    return Err(self.type_error("value is not a constructor"));
+                }
+                Some(f.kind)
+            }
             Some(Class::Native) if self.rt.own(callee, self.names.prototype).is_some() => None,
             _ => return Err(self.type_error("value is not a constructor")),
         };
@@ -1480,6 +1536,123 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// Take the top frame off with its result.
+    unsafe fn leave(&mut self, frame: Frame, value: Value, depth: usize) -> Flow {
+        self.frames.pop();
+        self.pc = frame.pc;
+        match self.frames.last() {
+            Some(caller) if self.frames.len() > depth => {
+                self.rt.heap.top = caller.base + (*caller.code).f.registers as usize;
+                self.rt.heap.regs[frame.result] = value;
+                Flow::Reload
+            }
+            _ => Flow::Return(value),
+        }
+    }
+
+    /// The generator object, or for an async function the promise, of the frame that has just been entered.
+    unsafe fn suspend(&mut self, frame: &Frame, asynchronous: bool) -> R<Value> {
+        let registers = (*frame.code).f.registers as usize;
+        let proto = if asynchronous {
+            self.generator_proto
+        } else {
+            let callee = self.rt.heap.regs[frame.base];
+            let proto = self.get(callee, self.names.prototype)?;
+            match self.class(proto) {
+                Some(_) => proto,
+                None => self.generator_proto,
+            }
+        };
+        let object_ = self.rt.object(proto, 2);
+        let cell = self.rt.heap.alloc(GENERATOR, 8).as_ptr();
+        let state = Box::new(Suspended {
+            code: frame.code,
+            registers: self.rt.heap.regs[frame.base..frame.base + registers].to_vec(),
+            pc: self.pc,
+            next: self.pc,
+            sent: None,
+            running: false,
+            yielded: false,
+            done: false,
+        });
+        cell.cast::<*mut Suspended>().write(Box::into_raw(state));
+        object(object_).internal = Value::cell(cell);
+        if !asynchronous {
+            return Ok(object_);
+        }
+        let promise = self.call(self.intrinsics[1], Value::UNDEFINED, &[object_]);
+        std::hint::black_box(object_);
+        promise
+    }
+
+    /// `next`, `throw` or `return` (`mode` 0, 1, 2) of a generator: `{ value, done }`.
+    pub unsafe fn resume(&mut self, generator: Value, mode: u8, value: Value) -> R<Value> {
+        let cell = self
+            .class(generator)
+            .map(|_| object(generator).internal)
+            .filter(|v| v.as_cell().is_some_and(|p| Heap::kind(p) == GENERATOR));
+        let Some(cell) = cell else {
+            return Err(self.type_error("not a generator"));
+        };
+        let state = suspended(cell);
+        if state.running {
+            return Err(self.type_error("Generator is already running"));
+        }
+        // nothing runs for a finished generator, or one thrown into or returned from before it started
+        state.done |= state.sent.is_none() && mode != 0;
+        if state.done {
+            state.registers = Vec::new();
+            return match mode {
+                1 => Err(value),
+                0 => Ok(self.step_result(Value::UNDEFINED, true)),
+                _ => Ok(self.step_result(value, true)),
+            };
+        }
+        let base = self.rt.heap.top;
+        let end = base + state.registers.len();
+        if self.frames.len() >= MAX_DEPTH || end > self.rt.heap.regs.len() {
+            return Err(self.error("RangeError", "Maximum call stack size exceeded"));
+        }
+        self.rt.heap.regs[base..end].copy_from_slice(&state.registers);
+        if let Some(sent) = state.sent {
+            self.rt.heap.regs[base + sent as usize] = value;
+        }
+        let depth = self.frames.len();
+        let pc = self.pc;
+        self.frames.push(Frame {
+            code: state.code,
+            generator: cell,
+            base,
+            pc,
+            result: base,
+            new_target: Value::EMPTY,
+        });
+        self.rt.heap.top = end;
+        self.pc = if mode == 0 { state.next } else { state.pc };
+        (state.running, state.yielded) = (true, false);
+        let outcome = match mode {
+            1 => self.unwind(depth, value).and_then(|()| self.run(depth)),
+            _ => self.run(depth),
+        };
+        state.running = false;
+        self.pc = pc;
+        self.rt.heap.top = base;
+        std::hint::black_box((generator, cell));
+        state.done = outcome.is_err() || !state.yielded;
+        if state.done {
+            state.registers = Vec::new();
+        }
+        Ok(self.step_result(outcome?, state.done))
+    }
+
+    unsafe fn step_result(&mut self, value: Value, done: bool) -> Value {
+        let o = self.plain();
+        self.rt.set(o, self.names.value, value);
+        self.rt.set(o, self.names.done, Value::bool(done));
+        std::hint::black_box(value);
+        o
     }
 
     /// Run one instruction of the top frame, with `pc` already past it.
@@ -1717,7 +1890,7 @@ impl Vm {
                     code.constants[source as usize],
                     code.constants[flags as usize],
                 ];
-                reg!(d) = self.call(self.regexp_factory, Value::UNDEFINED, &args)?;
+                reg!(d) = self.call(self.intrinsics[0], Value::UNDEFINED, &args)?;
             }
             Op::Iterator { d, s } => {
                 let v = reg!(s);
@@ -1842,18 +2015,25 @@ impl Vm {
                         ));
                     }
                 }
-                self.frames.pop();
-                self.pc = frame.pc;
-                match self.frames.last() {
-                    Some(caller) if self.frames.len() > depth => {
-                        self.rt.heap.top = caller.base + (*caller.code).f.registers as usize;
-                        self.rt.heap.regs[frame.result] = value;
-                        return Ok(Flow::Reload);
-                    }
-                    _ => return Ok(Flow::Return(value)),
-                }
+                return Ok(self.leave(*frame, value, depth));
             }
             Op::Throw { s } => return Err(reg!(s)),
+            Op::Intrinsic { d, which } => reg!(d) = self.intrinsics[which as usize],
+            Op::Generator { asynchronous } => {
+                let value = self.suspend(frame, asynchronous)?;
+                return Ok(self.leave(*frame, value, depth));
+            }
+            Op::Yield { d, s, to } => {
+                let value = reg!(s);
+                let state = suspended(frame.generator);
+                let registers = code.f.registers as usize;
+                let live = &self.rt.heap.regs[frame.base..frame.base + registers];
+                state.registers.clear();
+                state.registers.extend_from_slice(live);
+                (state.pc, state.next) = (self.pc, to as usize);
+                (state.sent, state.yielded) = (Some(d), true);
+                return Ok(self.leave(*frame, value, depth));
+            }
         }
         Ok(Flow::Next)
     }

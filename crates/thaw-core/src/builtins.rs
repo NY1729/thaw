@@ -711,11 +711,17 @@ natives! {
         }
         Ok(Value::bool(is))
     },
-    Core "regexpFactory" |vm, _, _, args| {
-        vm.regexp_factory = arg(args, 0);
+    Core "intrinsic" |vm, _, _, args| {
+        let which = number(vm, args, 0)? as usize;
+        let f = arg(args, 1);
         // SAFETY: a function just made by the prelude, kept for as long as the runtime
-        crate::heap::Heap::retain(vm.regexp_factory.as_cell().expect("a function"));
+        crate::heap::Heap::retain(f.as_cell().expect("a function"));
+        vm.intrinsics[which] = f;
         Ok(Value::UNDEFINED)
+    },
+    Core "resume" |vm, _, _, args| {
+        let mode = number(vm, args, 1)? as u8;
+        vm.resume(arg(args, 0), mode, arg(args, 2))
     },
     Core "regexpNew" |vm, _, _, args| {
         let o = arg(args, 0);
@@ -1040,6 +1046,7 @@ pub(crate) fn install(vm: &mut Vm) {
             ("objectProto", vm.object_proto),
             ("symbolProto", vm.symbol_proto),
             ("booleanProto", vm.boolean_proto),
+            ("generatorProto", vm.generator_proto),
             ("iterator", vm.iterator_symbol),
         ] {
             let key = vm.rt.atom(name);

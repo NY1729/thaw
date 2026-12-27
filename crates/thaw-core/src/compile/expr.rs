@@ -286,6 +286,122 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// `yield` or `await` the value in `v`; what resumes it goes to `d`.
+    fn suspend(&mut self, v: Reg, d: Reg) -> CompileResult<()> {
+        let sent = self.temp()?;
+        let at = self.emit(Op::Yield {
+            d: sent,
+            s: v,
+            to: 0,
+        });
+        // `return(x)` leaves as `return x` here would
+        let tries = self.leave(0)?;
+        self.emit(Op::Return { s: sent });
+        self.left(tries);
+        let to = self.here();
+        self.patch(at, to);
+        self.emit(Op::Mov { d, s: sent });
+        Ok(())
+    }
+
+    /// `yield* v`: the prelude's stepper drives the inner iterator; all three ways of resuming go back to it.
+    fn delegate(&mut self, v: Reg, d: Reg) -> CompileResult<()> {
+        let [step, mode, sent, result, part] = [
+            self.temp()?,
+            self.temp()?,
+            self.temp()?,
+            self.temp()?,
+            self.temp()?,
+        ];
+        let (done, value, returning) = (
+            self.key("done")?,
+            self.key("value")?,
+            self.key("returning")?,
+        );
+        // a call block is the last registers in use
+        let base = self.temp()?;
+        let this = self.temp()?;
+        let first = self.temp()?;
+        let second = self.temp()?;
+        self.emit(Op::Intrinsic { d: base, which: 2 });
+        self.emit(Op::Undefined { d: this });
+        self.emit(Op::Mov { d: first, s: v });
+        self.emit(Op::Call {
+            d: step,
+            base,
+            argc: 1,
+        });
+        self.emit(Op::Int { d: mode, i: 0 });
+        self.emit(Op::Undefined { d: sent });
+        let top = self.here();
+        self.emit(Op::Mov { d: base, s: step });
+        self.emit(Op::Undefined { d: this });
+        self.emit(Op::Mov { d: first, s: mode });
+        self.emit(Op::Mov { d: second, s: sent });
+        self.emit(Op::Call {
+            d: result,
+            base,
+            argc: 2,
+        });
+        self.emit(Op::GetProp {
+            d: part,
+            o: result,
+            k: done,
+        });
+        let finished = self.emit(Op::JumpTrue { c: part, to: 0 });
+        self.emit(Op::GetProp {
+            d: part,
+            o: result,
+            k: value,
+        });
+        let start = self.here();
+        let at = self.emit(Op::Yield {
+            d: sent,
+            s: part,
+            to: 0,
+        });
+        let end = self.here();
+        self.emit(Op::Int { d: mode, i: 2 });
+        self.emit(Op::Jump { to: top });
+        let target = self.here();
+        self.b().handlers.push(Handler {
+            start,
+            end,
+            target,
+            reg: sent,
+        });
+        self.emit(Op::Int { d: mode, i: 1 });
+        self.emit(Op::Jump { to: top });
+        let to = self.here();
+        self.patch(at, to);
+        self.emit(Op::Int { d: mode, i: 0 });
+        self.emit(Op::Jump { to: top });
+        let to = self.here();
+        self.patch(finished, to);
+        self.emit(Op::GetProp {
+            d: part,
+            o: result,
+            k: returning,
+        });
+        let plain = self.emit(Op::JumpFalse { c: part, to: 0 });
+        self.emit(Op::GetProp {
+            d: part,
+            o: result,
+            k: value,
+        });
+        let tries = self.leave(0)?;
+        self.emit(Op::Return { s: part });
+        self.left(tries);
+        let to = self.here();
+        self.patch(plain, to);
+        self.emit(Op::GetProp {
+            d,
+            o: result,
+            k: value,
+        });
+        Ok(())
+    }
+
     fn read_this(&mut self, d: Reg) -> CompileResult<()> {
         // an arrow's `this` is a binding of an enclosing function
         if self.b().kind == FunctionKind::Arrow {
@@ -720,7 +836,29 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::Undefined { d: this });
                 self.invoke(n.args.as_deref().unwrap_or(&[]), base, d, true)?;
             }
-            Expr::Await(_) | Expr::Yield(_) => return unsupported("await or yield"),
+            Expr::Await(a) => {
+                // a script's own `await` would need the module goal
+                if self.stack.len() == 1 {
+                    return unsupported("top-level await");
+                }
+                let v = self.temp()?;
+                self.expr(&a.arg, v)?;
+                self.suspend(v, d)?;
+            }
+            Expr::Yield(y) => {
+                let v = self.temp()?;
+                match &y.arg {
+                    Some(e) => self.expr(e, v)?,
+                    None => {
+                        self.emit(Op::Undefined { d: v });
+                    }
+                }
+                if y.delegate {
+                    self.delegate(v, d)?;
+                } else {
+                    self.suspend(v, d)?;
+                }
+            }
             other => return unsupported(&format!("expression at byte {}", other.span().lo.0)),
         }
         Ok(())
