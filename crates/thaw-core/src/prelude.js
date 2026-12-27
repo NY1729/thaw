@@ -353,7 +353,51 @@
     },
   });
 
+  const defineProperties = (o, properties) => {
+    const from = toObject(properties);
+    const names = [...keys(from), ...core.ownKeys(from, true)];
+    for (let i = 0; i < names.length; i++) core.defineProperty(o, names[i], from[names[i]]);
+    return o;
+  };
+  const create = Object.create;
   install(Object, {
+    create(proto, ...properties) {
+      const o = create(proto);
+      return properties[0] === undefined ? o : defineProperties(o, properties[0]);
+    },
+    defineProperty: core.defineProperty,
+    defineProperties: defineProperties,
+    getOwnPropertyDescriptor: core.getOwnPropertyDescriptor,
+    getOwnPropertyDescriptors(o) {
+      const out = {};
+      const names = [...core.ownKeys(toObject(o), false), ...core.ownKeys(o, true)];
+      for (let i = 0; i < names.length; i++) out[names[i]] = core.getOwnPropertyDescriptor(o, names[i]);
+      return out;
+    },
+    getOwnPropertyNames(o) {
+      return core.ownKeys(toObject(o), false);
+    },
+    getOwnPropertySymbols(o) {
+      return core.ownKeys(toObject(o), true);
+    },
+    preventExtensions(o) {
+      return core.restrict(o, 0);
+    },
+    seal(o) {
+      return core.restrict(o, 1);
+    },
+    freeze(o) {
+      return core.restrict(o, 2);
+    },
+    isExtensible(o) {
+      return (typeof o === 'object' && o !== null || typeof o === 'function') && !core.restricted(o, 0);
+    },
+    isSealed(o) {
+      return core.restricted(o, 1);
+    },
+    isFrozen(o) {
+      return core.restricted(o, 2);
+    },
     getPrototypeOf: core.getPrototypeOf,
     setPrototypeOf: core.setPrototypeOf,
     hasOwn(o, key) {

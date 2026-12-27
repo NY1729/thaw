@@ -8,7 +8,7 @@ use crate::builtins::{APPLY, CALL};
 use crate::cache::Cache;
 use crate::compile::{Compiler, Constant, Function, FunctionKind, MethodKind, Op};
 use crate::heap::{CellType, Heap};
-use crate::object::{object, Class, ACCESSOR, HIDDEN};
+use crate::object::{object, Class, ACCESSOR, FIXED, FROZEN, HIDDEN, NOT_EXTENSIBLE, READONLY};
 use crate::ops::{self, nullish, truthy};
 use crate::string::{description, is_string, is_symbol, key_units, units};
 use crate::value::Value;
@@ -457,6 +457,9 @@ impl Vm {
     }
 
     pub unsafe fn resize(&mut self, a: Value, length: usize) -> R<()> {
+        if object(a).flags != 0 && length != object(a).length as usize {
+            return Err(self.type_error("Cannot change the length of a non-extensible array"));
+        }
         // ponytail: arrays are dense; a sparse tail when a program needs one
         if length > 1 << 24 {
             return Err(self.error("RangeError", "Invalid array length"));
@@ -751,13 +754,16 @@ impl Vm {
                     return self.resize(o, n as usize);
                 }
                 if let Some(i) = index_of(name) {
+                    if object(o).flags & FROZEN != 0 {
+                        return self.refuse("Cannot assign to read only property", name);
+                    }
                     if i >= object(o).length as usize {
                         self.resize(o, i + 1)?;
                     }
                     self.elements(o)[i] = v;
                     return Ok(());
                 }
-                self.rt.set(o, key, v);
+                self.write(o, key, v)?;
             }
             Some(_) => {
                 let own = self.rt.own(o, key);
@@ -780,7 +786,10 @@ impl Vm {
                             )));
                         }
                     }
-                    _ => self.rt.set(o, key, v),
+                    Some((_, attrs)) if attrs & READONLY != 0 => {
+                        return self.refuse("Cannot assign to read only property", key_units(key));
+                    }
+                    _ => self.write(o, key, v)?,
                 }
             }
             None if nullish(o) => {
@@ -797,6 +806,32 @@ impl Vm {
             None => {}
         }
         Ok(())
+    }
+
+    /// Set or add a data property that nothing forbids assigning to.
+    unsafe fn write(&mut self, o: Value, key: Value, v: Value) -> R<()> {
+        match self.rt.own(o, key) {
+            Some((_, attrs)) if attrs & READONLY != 0 => {
+                self.refuse("Cannot assign to read only property", key_units(key))
+            }
+            None if object(o).flags & NOT_EXTENSIBLE != 0 => self.refuse(
+                "Cannot add property to a non-extensible object:",
+                key_units(key),
+            ),
+            _ => {
+                self.rt.set(o, key, v);
+                Ok(())
+            }
+        }
+    }
+
+    /// A change that is not allowed: strict code throws, other code goes on.
+    unsafe fn refuse(&mut self, what: &str, name: &[u16]) -> R<()> {
+        if !self.strict() {
+            return Ok(());
+        }
+        let name = String::from_utf16_lossy(name);
+        Err(self.type_error(&format!("{what} '{name}'")))
     }
 
     // ---- iteration and copying
@@ -1053,6 +1088,7 @@ impl Vm {
             if let Some(slot) = usize::try_from(n)
                 .ok()
                 .and_then(|n| self.elements(o).get_mut(n))
+                .filter(|_| object(o).flags & FROZEN == 0)
             {
                 *slot = v;
                 return Ok(());
@@ -1636,13 +1672,20 @@ impl Vm {
                     return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 let key = self.property_key(reg!(i))?;
-                if self.class(target) == Some(Class::Array) && index_of(units(key)).is_some() {
+                if self.class(target) == Some(Class::Array) && index_of(key_units(key)).is_some() {
                     return Err(self.error("Error", "unsupported: delete of an array element"));
                 }
+                let mut gone = true;
                 if self.class(target).is_some() {
-                    self.rt.delete(target, key);
+                    match self.rt.own(target, key) {
+                        Some((_, attrs)) if attrs & FIXED != 0 => {
+                            self.refuse("Cannot delete property", key_units(key))?;
+                            gone = false;
+                        }
+                        _ => self.rt.delete(target, key),
+                    }
                 }
-                reg!(d) = Value::TRUE;
+                reg!(d) = Value::bool(gone);
             }
             Op::NewObject { d, size } => {
                 reg!(d) = self.rt.object(self.object_proto, size as usize);
