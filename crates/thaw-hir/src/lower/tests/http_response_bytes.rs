@@ -103,3 +103,21 @@ function main(): void {{
         }
     }
 }
+
+/// Node's port-less `listen()` and the `Expect` events route to the typed server entries.
+#[test]
+fn server_listen_without_arguments_and_expect_events_route_to_typed_entries() {
+    let source = r#"interface ServerResponse { end: (chunk: string) => boolean; }
+interface Server { listen: (port: number) => Server; __thaw_listenWithCallback: (port: number, callback: () => void) => Server; __thaw_setNumberOption: (name: string, value: number) => Server; on: (event: string, callback: () => void) => Server; }
+declare function createServer(callback: (request: number, response: ServerResponse) => void): Server;
+declare function __thaw_serverOnExpect(handle: (name: string, value: number) => Server, isContinue: boolean, callback: (request: number, response: ServerResponse) => void): Server;
+function main(): void {
+  const server = createServer((req, res) => { res.end("a"); });
+  server.on("checkContinue", (req, res) => { res.end("b"); });
+  server.on("checkExpectation", (req, res) => { res.end("c"); });
+  server.listen();
+}"#;
+    let module = thaw_parser::parse_typescript(source).expect("parse error");
+    let program = format!("{:?}", lower_module(&module).expect("listen() and Expect events lower"));
+    assert!(program.contains("__thaw_serverOnExpect"), "{program}");
+}
