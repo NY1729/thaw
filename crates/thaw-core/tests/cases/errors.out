@@ -1,0 +1,13 @@
+caught plain
+true TypeError Cannot read properties of null (reading 'x')
+ReferenceError missing is not defined
+Assignment to constant variable.
+ReferenceError Cannot access 'z' before initialization
+TypeError
+inner,deep,outer
+fin
+2
+true Maximum call stack size exceeded
+Error: boom boom true
+at 1
+1,-2

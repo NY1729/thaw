@@ -1,0 +1,12 @@
+[package]
+name = "thaw-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "New execution core of thaw-js (parallel rewrite, not yet used by any build)"
+
+[dependencies]
+thaw-parser = { path = "../thaw-parser" }
+swc_ecma_visit = "29.0.0"
+dynasm = "5.1.0"
+dynasmrt = "5.1.0"

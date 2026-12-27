@@ -1,0 +1,977 @@
+// Builtins written in the language itself, so the compiler treats them like any other code. Methods use method
+// syntax: not constructible, strict, and named after their key. `core` holds what needs the VM.
+(function (core) {
+  'use strict';
+  const install = core.install;
+  const floor = core.floor;
+  const keys = Object.keys;
+  const isArray = Array.isArray;
+  const fromCharCode = core.fromCharCode;
+  const hasOwn = core.hasOwn;
+  const iterator = core.iterator;
+
+  const toObject = (v) => {
+    if (v === null || v === undefined) throw new TypeError('Cannot convert undefined or null to object');
+    return v;
+  };
+  const toInteger = (v) => {
+    const n = +v;
+    if (n !== n) return 0;
+    if (n === 0 || n === Infinity || n === -Infinity) return n;
+    return n < 0 ? -floor(-n) : floor(n);
+  };
+  const toLength = (v) => {
+    const n = toInteger(v);
+    return n > 0 ? n : 0;
+  };
+  // an index argument counted from the end when negative, kept within 0 and `n`
+  const relative = (v, n, otherwise) => {
+    if (v === undefined) return otherwise;
+    const i = toInteger(v);
+    return i < 0 ? (i + n > 0 ? i + n : 0) : i < n ? i : n;
+  };
+  const callable = (f) => {
+    if (typeof f !== 'function') throw new TypeError(typeof f + ' is not a function');
+    return f;
+  };
+  const sameValueZero = (a, b) => a === b || (a !== a && b !== b);
+
+  function Function() {
+    throw new Error('unsupported: the Function constructor');
+  }
+  install(Function, { prototype: core.functionProto });
+  core.global('Function', Function);
+  install(core.functionProto, {
+    constructor: Function,
+    call: core.call,
+    apply: core.apply,
+    bind(self, ...bound) {
+      const target = callable(this);
+      // `new` on a bound function constructs the target
+      // ponytail: `name`, `length` and `instanceof` of a bound function differ; make bound functions a class if used
+      const wrapper = function (...args) {
+        if (this instanceof wrapper) return new target(...bound, ...args);
+        return target.apply(self, [...bound, ...args]);
+      };
+      return wrapper;
+    },
+  });
+
+  const merge = (a, compare) => {
+    const n = a.length;
+    let from = a;
+    let to = [];
+    for (let i = 0; i < n; i++) to.push(undefined);
+    for (let width = 1; width < n; width *= 2) {
+      for (let low = 0; low < n; low += 2 * width) {
+        const mid = low + width < n ? low + width : n;
+        const high = low + 2 * width < n ? low + 2 * width : n;
+        let i = low;
+        let j = mid;
+        for (let k = low; k < high; k++) {
+          if (i < mid && (j >= high || !(compare(from[j], from[i]) < 0))) to[k] = from[i++];
+          else to[k] = from[j++];
+        }
+      }
+      const spare = from;
+      from = to;
+      to = spare;
+    }
+    return from;
+  };
+  const byString = (a, b) => {
+    const x = String(a);
+    const y = String(b);
+    return x < y ? -1 : y < x ? 1 : 0;
+  };
+
+  install(Array.prototype, {
+    forEach(f, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      callable(f);
+      const self = rest[0];
+      for (let i = 0; i < n; i++) if (i in o) f.call(self, o[i], i, o);
+    },
+    map(f, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      callable(f);
+      const self = rest[0];
+      const out = [];
+      for (let i = 0; i < n; i++) out.push(f.call(self, o[i], i, o));
+      return out;
+    },
+    filter(f, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      callable(f);
+      const self = rest[0];
+      const out = [];
+      for (let i = 0; i < n; i++) {
+        if (i in o) {
+          const v = o[i];
+          if (f.call(self, v, i, o)) out.push(v);
+        }
+      }
+      return out;
+    },
+    some(f, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      callable(f);
+      const self = rest[0];
+      for (let i = 0; i < n; i++) if (i in o && f.call(self, o[i], i, o)) return true;
+      return false;
+    },
+    every(f, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      callable(f);
+      const self = rest[0];
+      for (let i = 0; i < n; i++) if (i in o && !f.call(self, o[i], i, o)) return false;
+      return true;
+    },
+    find(f, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      callable(f);
+      const self = rest[0];
+      for (let i = 0; i < n; i++) {
+        const v = o[i];
+        if (f.call(self, v, i, o)) return v;
+      }
+    },
+    findIndex(f, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      callable(f);
+      const self = rest[0];
+      for (let i = 0; i < n; i++) if (f.call(self, o[i], i, o)) return i;
+      return -1;
+    },
+    findLast(f, ...rest) {
+      const o = toObject(this);
+      callable(f);
+      const self = rest[0];
+      for (let i = toLength(o.length) - 1; i >= 0; i--) {
+        const v = o[i];
+        if (f.call(self, v, i, o)) return v;
+      }
+    },
+    findLastIndex(f, ...rest) {
+      const o = toObject(this);
+      callable(f);
+      const self = rest[0];
+      for (let i = toLength(o.length) - 1; i >= 0; i--) if (f.call(self, o[i], i, o)) return i;
+      return -1;
+    },
+    reduce(f, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      callable(f);
+      let i = 0;
+      let acc;
+      if (rest.length) acc = rest[0];
+      else if (n) acc = o[i++];
+      else throw new TypeError('Reduce of empty array with no initial value');
+      for (; i < n; i++) if (i in o) acc = f(acc, o[i], i, o);
+      return acc;
+    },
+    reduceRight(f, ...rest) {
+      const o = toObject(this);
+      callable(f);
+      let i = toLength(o.length) - 1;
+      let acc;
+      if (rest.length) acc = rest[0];
+      else if (i >= 0) acc = o[i--];
+      else throw new TypeError('Reduce of empty array with no initial value');
+      for (; i >= 0; i--) if (i in o) acc = f(acc, o[i], i, o);
+      return acc;
+    },
+    indexOf(v, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      for (let i = relative(rest[0], n, 0); i < n; i++) if (i in o && o[i] === v) return i;
+      return -1;
+    },
+    lastIndexOf(v, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      let i = n - 1;
+      if (rest.length) {
+        const from = toInteger(rest[0]);
+        i = from < 0 ? n + from : from < i ? from : i;
+      }
+      for (; i >= 0; i--) if (i in o && o[i] === v) return i;
+      return -1;
+    },
+    includes(v, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      for (let i = relative(rest[0], n, 0); i < n; i++) if (sameValueZero(o[i], v)) return true;
+      return false;
+    },
+    at(index) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      let i = toInteger(index);
+      if (i < 0) i += n;
+      return i < 0 || i >= n ? undefined : o[i];
+    },
+    reverse() {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      for (let i = 0, j = n - 1; i < j; i++, j--) {
+        const v = o[i];
+        o[i] = o[j];
+        o[j] = v;
+      }
+      return o;
+    },
+    slice(start, end) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      const to = relative(end, n, n);
+      const out = [];
+      for (let i = relative(start, n, 0); i < to; i++) out.push(o[i]);
+      return out;
+    },
+    concat(...args) {
+      const out = [];
+      const add = (v) => {
+        if (isArray(v)) for (let i = 0; i < v.length; i++) out.push(v[i]);
+        else out.push(v);
+      };
+      add(toObject(this));
+      for (let i = 0; i < args.length; i++) add(args[i]);
+      return out;
+    },
+    splice(start, ...rest) {
+      const o = toObject(this);
+      if (!isArray(o)) throw new Error('unsupported: splice of a non-array');
+      const n = o.length;
+      const from = relative(start, n, 0);
+      let count = 0;
+      if (rest.length) {
+        count = toLength(rest[0]);
+        if (count > n - from) count = n - from;
+      } else if (start !== undefined) count = n - from;
+      const removed = [];
+      for (let i = 0; i < count; i++) removed.push(o[from + i]);
+      const tail = [];
+      for (let i = from + count; i < n; i++) tail.push(o[i]);
+      o.length = from;
+      for (let i = 1; i < rest.length; i++) o.push(rest[i]);
+      for (let i = 0; i < tail.length; i++) o.push(tail[i]);
+      return removed;
+    },
+    shift() {
+      const o = toObject(this);
+      if (!isArray(o)) throw new Error('unsupported: shift of a non-array');
+      if (!o.length) return undefined;
+      const first = o[0];
+      for (let i = 1; i < o.length; i++) o[i - 1] = o[i];
+      o.length = o.length - 1;
+      return first;
+    },
+    unshift(...items) {
+      const o = toObject(this);
+      if (!isArray(o)) throw new Error('unsupported: unshift of a non-array');
+      const k = items.length;
+      if (k) {
+        const n = o.length;
+        o.length = n + k;
+        for (let i = n - 1; i >= 0; i--) o[i + k] = o[i];
+        for (let i = 0; i < k; i++) o[i] = items[i];
+      }
+      return o.length;
+    },
+    fill(v, ...rest) {
+      const o = toObject(this);
+      const n = toLength(o.length);
+      const to = relative(rest[1], n, n);
+      for (let i = relative(rest[0], n, 0); i < to; i++) o[i] = v;
+      return o;
+    },
+    sort(compare) {
+      if (compare !== undefined) callable(compare);
+      const o = toObject(this);
+      const n = toLength(o.length);
+      const values = [];
+      let undefinedCount = 0;
+      for (let i = 0; i < n; i++) {
+        if (o[i] === undefined) undefinedCount++;
+        else values.push(o[i]);
+      }
+      const sorted = merge(values, compare === undefined ? byString : compare);
+      let i = 0;
+      for (; i < sorted.length; i++) o[i] = sorted[i];
+      for (let j = 0; j < undefinedCount; j++) o[i++] = undefined;
+      return o;
+    },
+    flat(...rest) {
+      const out = [];
+      const add = (a, depth) => {
+        for (let i = 0; i < a.length; i++) {
+          const v = a[i];
+          if (depth > 0 && isArray(v)) add(v, depth - 1);
+          else out.push(v);
+        }
+      };
+      add(toObject(this), rest[0] === undefined ? 1 : toInteger(rest[0]));
+      return out;
+    },
+    flatMap(f, ...rest) {
+      return this.map(callable(f), rest[0]).flat();
+    },
+  });
+
+  install(Array, {
+    of(...items) {
+      return items;
+    },
+    from(source, ...rest) {
+      const f = rest[0];
+      const self = rest[1];
+      if (f !== undefined) callable(f);
+      const o = toObject(source);
+      let out = [];
+      if (o[iterator] !== undefined) out = [...o];
+      else {
+        const n = toLength(o.length);
+        for (let i = 0; i < n; i++) out.push(o[i]);
+      }
+      if (f !== undefined) for (let i = 0; i < out.length; i++) out[i] = f.call(self, out[i], i);
+      return out;
+    },
+  });
+
+  install(Object, {
+    getPrototypeOf: core.getPrototypeOf,
+    setPrototypeOf: core.setPrototypeOf,
+    hasOwn(o, key) {
+      return hasOwn.call(toObject(o), key);
+    },
+    assign(target, ...sources) {
+      const to = toObject(target);
+      for (let i = 0; i < sources.length; i++) {
+        const from = sources[i];
+        if (from === null || from === undefined) continue;
+        const k = keys(from);
+        for (let j = 0; j < k.length; j++) to[k[j]] = from[k[j]];
+      }
+      return to;
+    },
+    values(o) {
+      const k = keys(o);
+      const out = [];
+      for (let i = 0; i < k.length; i++) out.push(o[k[i]]);
+      return out;
+    },
+    entries(o) {
+      const k = keys(o);
+      const out = [];
+      for (let i = 0; i < k.length; i++) out.push([k[i], o[k[i]]]);
+      return out;
+    },
+    fromEntries(entries) {
+      const out = {};
+      for (const [k, v] of entries) out[k] = v;
+      return out;
+    },
+    is(a, b) {
+      if (a === b) return a !== 0 || 1 / a === 1 / b;
+      return a !== a && b !== b;
+    },
+  });
+  install(Object.prototype, {
+    hasOwnProperty: hasOwn,
+    isPrototypeOf(v) {
+      if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return false;
+      for (let p = core.getPrototypeOf(v); p !== null; p = core.getPrototypeOf(p)) if (p === this) return true;
+      return false;
+    },
+  });
+
+  const thisString = (v) => {
+    if (v === null || v === undefined) throw new TypeError('String.prototype method called on null or undefined');
+    return String(v);
+  };
+  const space = (c) =>
+    c === 32 ||
+    (c >= 9 && c <= 13) ||
+    c === 160 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000 ||
+    c === 0xfeff;
+  const trim = (s, start, end) => {
+    let i = 0;
+    let j = s.length;
+    if (start) while (i < j && space(s.charCodeAt(i))) i++;
+    if (end) while (j > i && space(s.charCodeAt(j - 1))) j--;
+    return s.slice(i, j);
+  };
+  const pad = (s, length, fill, atStart) => {
+    const want = toLength(length) - s.length;
+    const f = fill === undefined ? ' ' : String(fill);
+    if (want <= 0 || f === '') return s;
+    let p = f;
+    while (p.length < want) p += p;
+    p = p.slice(0, want);
+    return atStart ? p + s : s + p;
+  };
+  const plain = (pattern) => {
+    if (typeof pattern === 'object' && pattern !== null) throw new Error('unsupported: a pattern object');
+  };
+  const replacement = (value, match, at, s) => {
+    if (typeof value === 'function') return String(value(match, at, s));
+    if (value.includes('$')) throw new Error('unsupported: $ in a replacement string');
+    return value;
+  };
+  const replace = (s, pattern, value, all) => {
+    plain(pattern);
+    const p = String(pattern);
+    const v = typeof value === 'function' ? value : String(value);
+    let out = '';
+    let done = 0;
+    let at = s.indexOf(p);
+    while (at !== -1) {
+      out += s.slice(done, at) + replacement(v, p, at, s);
+      done = at + p.length;
+      if (!all) break;
+      at = s.indexOf(p, p === '' ? at + 1 : done);
+      if (p === '' && at < done) break;
+    }
+    return out + s.slice(done);
+  };
+  const stringIndexOf = core.stringProto.indexOf;
+
+  install(core.stringProto, {
+    indexOf(search, ...rest) {
+      const s = thisString(this);
+      const p = String(search);
+      const from = relative(rest[0] < 0 ? 0 : rest[0], s.length, 0);
+      if (from === 0) return stringIndexOf.call(s, p);
+      const at = stringIndexOf.call(s.slice(from), p);
+      return at === -1 ? -1 : at + from;
+    },
+    lastIndexOf(search, ...rest) {
+      const s = thisString(this);
+      const p = String(search);
+      const position = +rest[0];
+      let i = position !== position ? s.length : toInteger(position);
+      if (i > s.length - p.length) i = s.length - p.length;
+      if (i < 0) i = p === '' ? 0 : -1;
+      for (; i >= 0; i--) if (s.slice(i, i + p.length) === p) return i;
+      return -1;
+    },
+    includes(search, ...rest) {
+      plain(search);
+      return thisString(this).indexOf(String(search), rest[0]) !== -1;
+    },
+    startsWith(search, ...rest) {
+      plain(search);
+      const s = thisString(this);
+      const p = String(search);
+      const at = relative(rest[0] < 0 ? 0 : rest[0], s.length, 0);
+      return s.slice(at, at + p.length) === p;
+    },
+    endsWith(search, ...rest) {
+      plain(search);
+      const s = thisString(this);
+      const p = String(search);
+      const end = relative(rest[0] < 0 ? 0 : rest[0], s.length, s.length);
+      return end >= p.length && s.slice(end - p.length, end) === p;
+    },
+    substring(start, end) {
+      const s = thisString(this);
+      let a = relative(start < 0 ? 0 : start, s.length, 0);
+      let b = relative(end < 0 ? 0 : end, s.length, s.length);
+      if (a > b) {
+        const t = a;
+        a = b;
+        b = t;
+      }
+      return s.slice(a, b);
+    },
+    substr(start, length) {
+      const s = thisString(this);
+      const a = relative(start, s.length, 0);
+      const n = length === undefined ? s.length : toLength(length);
+      return s.slice(a, a + n);
+    },
+    at(index) {
+      const s = thisString(this);
+      let i = toInteger(index);
+      if (i < 0) i += s.length;
+      return i < 0 || i >= s.length ? undefined : s[i];
+    },
+    codePointAt(index) {
+      const s = thisString(this);
+      const i = toInteger(index);
+      if (i < 0 || i >= s.length) return undefined;
+      const a = s.charCodeAt(i);
+      if (a < 0xd800 || a > 0xdbff) return a;
+      const b = s.charCodeAt(i + 1);
+      return b >= 0xdc00 && b <= 0xdfff ? (a - 0xd800) * 0x400 + b - 0xdc00 + 0x10000 : a;
+    },
+    concat(...args) {
+      let s = thisString(this);
+      for (let i = 0; i < args.length; i++) s += String(args[i]);
+      return s;
+    },
+    repeat(count) {
+      let s = thisString(this);
+      let n = toInteger(count);
+      if (n < 0 || n === Infinity) throw new RangeError('Invalid count value: ' + count);
+      let out = '';
+      for (; n > 0; n = floor(n / 2)) {
+        if (n % 2) out += s;
+        if (n > 1) s += s;
+      }
+      return out;
+    },
+    padStart(length, fill) {
+      return pad(thisString(this), length, fill, true);
+    },
+    padEnd(length, fill) {
+      return pad(thisString(this), length, fill, false);
+    },
+    trim() {
+      return trim(thisString(this), true, true);
+    },
+    trimStart() {
+      return trim(thisString(this), true, false);
+    },
+    trimEnd() {
+      return trim(thisString(this), false, true);
+    },
+    toUpperCase: core.toUpperCase,
+    toLowerCase: core.toLowerCase,
+    toString() {
+      if (typeof this !== 'string') throw new TypeError('String.prototype.toString requires a string');
+      return this;
+    },
+    valueOf() {
+      if (typeof this !== 'string') throw new TypeError('String.prototype.valueOf requires a string');
+      return this;
+    },
+    split(separator, limit) {
+      plain(separator);
+      const s = thisString(this);
+      const max = limit === undefined ? 0xffffffff : limit >>> 0;
+      const out = [];
+      if (max === 0) return out;
+      if (separator === undefined) return [s];
+      const p = String(separator);
+      if (p === '') {
+        for (let i = 0; i < s.length && out.length < max; i++) out.push(s[i]);
+        return out;
+      }
+      let done = 0;
+      for (let at = s.indexOf(p); at !== -1; at = s.indexOf(p, done)) {
+        out.push(s.slice(done, at));
+        if (out.length === max) return out;
+        done = at + p.length;
+      }
+      out.push(s.slice(done));
+      return out;
+    },
+    replace(pattern, value) {
+      return replace(thisString(this), pattern, value, false);
+    },
+    replaceAll(pattern, value) {
+      return replace(thisString(this), pattern, value, true);
+    },
+  });
+  install(String, { prototype: core.stringProto, fromCharCode: fromCharCode });
+
+  install(Number, {
+    prototype: core.numberProto,
+    MAX_SAFE_INTEGER: 9007199254740991,
+    MIN_SAFE_INTEGER: -9007199254740991,
+    MAX_VALUE: 1.7976931348623157e308,
+    MIN_VALUE: 5e-324,
+    EPSILON: 2.220446049250313e-16,
+    POSITIVE_INFINITY: Infinity,
+    NEGATIVE_INFINITY: -Infinity,
+    NaN: NaN,
+    parseInt: core.parseInt,
+    parseFloat: core.parseFloat,
+    isNaN(v) {
+      return v !== v;
+    },
+    isFinite(v) {
+      return typeof v === 'number' && v - v === 0;
+    },
+    isInteger(v) {
+      return typeof v === 'number' && v - v === 0 && floor(v) === v;
+    },
+    isSafeInteger(v) {
+      return typeof v === 'number' && v - v === 0 && floor(v) === v && v <= 9007199254740991 && v >= -9007199254740991;
+    },
+  });
+  core.global('parseInt', core.parseInt);
+  core.global('parseFloat', core.parseFloat);
+  core.global('isFinite', (v) => {
+    const n = +v;
+    return n - n === 0;
+  });
+  install(core.numberProto, { toString: core.numberToString, toFixed: core.toFixed, valueOf: core.numberValue });
+
+  install(Math, {
+    PI: 3.141592653589793,
+    E: 2.718281828459045,
+    LN2: 0.6931471805599453,
+    LN10: 2.302585092994046,
+    LOG2E: 1.4426950408889634,
+    LOG10E: 0.4342944819032518,
+    SQRT2: 1.4142135623730951,
+    SQRT1_2: 0.7071067811865476,
+    pow(a, b) {
+      return a ** b;
+    },
+    sign(v) {
+      const n = +v;
+      return n > 0 ? 1 : n < 0 ? -1 : n;
+    },
+    log: core.log,
+    log2: core.log2,
+    log10: core.log10,
+    exp: core.exp,
+    random: core.random,
+  });
+
+  // Symbol; method syntax, so `new Symbol()` throws
+  const { Symbol } = {
+    Symbol(...description) {
+      return core.symbol(description[0]);
+    },
+  };
+  const registry = Object.create(null);
+  const registered = [];
+  install(Symbol, {
+    prototype: core.symbolProto,
+    iterator: iterator,
+    asyncIterator: core.symbol('Symbol.asyncIterator'),
+    for(key) {
+      const k = `${key}`;
+      let s = registry[k];
+      if (s === undefined) {
+        s = registry[k] = core.symbol(k);
+        registered.push(s);
+      }
+      return s;
+    },
+    keyFor(s) {
+      const d = core.description(s);
+      return registered.includes(s) ? d : undefined;
+    },
+  });
+  core.global('Symbol', Symbol);
+  install(core.symbolProto, {
+    constructor: Symbol,
+    toString() {
+      return String(this);
+    },
+    valueOf() {
+      return this;
+    },
+    get description() {
+      return core.description(this);
+    },
+  });
+
+  const iteratorProto = {};
+  install(iteratorProto, {
+    [iterator]() {
+      return this;
+    },
+  });
+  const makeIterator = (next) => {
+    const it = Object.create(iteratorProto);
+    install(it, { next: next });
+    return it;
+  };
+  const arrayIterator = (source, item) => {
+    const o = toObject(source);
+    let i = 0;
+    let done = false;
+    return makeIterator(() => {
+      if (done || i >= toLength(o.length)) {
+        done = true;
+        return { value: undefined, done: true };
+      }
+      const value = item(o, i);
+      i++;
+      return { value: value, done: false };
+    });
+  };
+  const values = {
+    values() {
+      return arrayIterator(this, (o, i) => o[i]);
+    },
+  }.values;
+  install(Array.prototype, {
+    values: values,
+    [iterator]: values,
+    keys() {
+      return arrayIterator(this, (o, i) => i);
+    },
+    entries() {
+      return arrayIterator(this, (o, i) => [i, o[i]]);
+    },
+  });
+  install(core.stringProto, {
+    [iterator]() {
+      // ponytail: splits the whole string up front
+      const chars = [...`${toObject(this)}`];
+      return arrayIterator(chars, (o, i) => o[i]);
+    },
+  });
+
+  // JSON
+  const hex = '0123456789abcdef';
+  const unicode = (c) => '\\u' + hex[c >> 12] + hex[(c >> 8) & 15] + hex[(c >> 4) & 15] + hex[c & 15];
+  const quote = (s) => {
+    let out = '"';
+    let done = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      let escaped;
+      if (c === 34) escaped = '\\"';
+      else if (c === 92) escaped = '\\\\';
+      else if (c < 32) {
+        escaped = c === 8 ? '\\b' : c === 9 ? '\\t' : c === 10 ? '\\n' : c === 12 ? '\\f' : c === 13 ? '\\r' : unicode(c);
+      } else if (c >= 0xd800 && c <= 0xdfff) {
+        const next = s.charCodeAt(i + 1);
+        if (c < 0xdc00 && next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+        escaped = unicode(c);
+      } else continue;
+      out += s.slice(done, i) + escaped;
+      done = i + 1;
+    }
+    return out + s.slice(done) + '"';
+  };
+
+  const stringify = (value, replacer, space) => {
+    const replace = typeof replacer === 'function' ? replacer : undefined;
+    let allowed;
+    if (isArray(replacer)) {
+      allowed = [];
+      for (const k of replacer) {
+        if (typeof k === 'string' || typeof k === 'number') {
+          if (!allowed.includes(String(k))) allowed.push(String(k));
+        }
+      }
+    }
+    let gap = '';
+    if (typeof space === 'number') for (let i = 0; i < space && i < 10; i++) gap += ' ';
+    else if (typeof space === 'string') gap = space.slice(0, 10);
+    const seen = [];
+    let indent = '';
+    const wrap = (open, parts, close) => {
+      if (!parts.length) return open + close;
+      if (!gap) return open + parts.join(',') + close;
+      const inner = indent + gap;
+      return open + '\n' + inner + parts.join(',\n' + inner) + '\n' + indent + close;
+    };
+    const serialize = (holder, key) => {
+      let v = holder[key];
+      if (v !== null && (typeof v === 'object' || typeof v === 'function') && typeof v.toJSON === 'function') {
+        v = v.toJSON(key);
+      }
+      if (replace) v = replace.call(holder, key, v);
+      if (v === null) return 'null';
+      if (v === true) return 'true';
+      if (v === false) return 'false';
+      if (typeof v === 'string') return quote(v);
+      if (typeof v === 'number') return v - v === 0 ? String(v) : 'null';
+      if (typeof v !== 'object') return undefined;
+      if (seen.includes(v)) throw new TypeError('Converting circular structure to JSON');
+      seen.push(v);
+      const before = indent;
+      indent += gap;
+      const parts = [];
+      const array = isArray(v);
+      if (array) {
+        for (let i = 0; i < v.length; i++) {
+          const s = serialize(v, String(i));
+          parts.push(s === undefined ? 'null' : s);
+        }
+      } else {
+        const names = allowed || keys(v);
+        for (let i = 0; i < names.length; i++) {
+          const s = serialize(v, names[i]);
+          if (s !== undefined) parts.push(quote(names[i]) + (gap ? ': ' : ':') + s);
+        }
+      }
+      indent = before;
+      seen.pop();
+      return array ? wrap('[', parts, ']') : wrap('{', parts, '}');
+    };
+    return serialize({ '': value }, '');
+  };
+
+  const parse = (text, reviver) => {
+    const s = String(text);
+    let at = 0;
+    const fail = () => {
+      throw new SyntaxError(at < s.length ? 'Unexpected token in JSON at position ' + at : 'Unexpected end of JSON input');
+    };
+    const skip = () => {
+      for (;;) {
+        const c = s.charCodeAt(at);
+        if (c !== 32 && c !== 10 && c !== 13 && c !== 9) return c;
+        at++;
+      }
+    };
+    const string = () => {
+      let out = '';
+      let done = ++at;
+      for (;;) {
+        if (at >= s.length) fail();
+        const c = s.charCodeAt(at);
+        if (c === 34) break;
+        if (c < 32) fail();
+        if (c !== 92) {
+          at++;
+          continue;
+        }
+        out += s.slice(done, at);
+        const e = s[at + 1];
+        at += 2;
+        if (e === '"' || e === '\\' || e === '/') out += e;
+        else if (e === 'b') out += '\b';
+        else if (e === 'f') out += '\f';
+        else if (e === 'n') out += '\n';
+        else if (e === 'r') out += '\r';
+        else if (e === 't') out += '\t';
+        else if (e === 'u') {
+          let code = 0;
+          for (let i = 0; i < 4; i++) {
+            const d = hex.indexOf((s[at] || '?').toLowerCase());
+            if (d < 0) fail();
+            code = code * 16 + d;
+            at++;
+          }
+          out += fromCharCode(code);
+        } else fail();
+        done = at;
+      }
+      out += s.slice(done, at);
+      at++;
+      return out;
+    };
+    const digits = () => {
+      const start = at;
+      while (s.charCodeAt(at) >= 48 && s.charCodeAt(at) <= 57) at++;
+      if (at === start) fail();
+    };
+    const number = () => {
+      const start = at;
+      if (s[at] === '-') at++;
+      if (s[at] === '0') at++;
+      else digits();
+      if (s[at] === '.') {
+        at++;
+        digits();
+      }
+      if (s[at] === 'e' || s[at] === 'E') {
+        at++;
+        if (s[at] === '+' || s[at] === '-') at++;
+        digits();
+      }
+      return +s.slice(start, at);
+    };
+    const value = () => {
+      const c = skip();
+      if (c === 34) return string();
+      if (c === 123) {
+        at++;
+        const o = {};
+        if (skip() === 125) {
+          at++;
+          return o;
+        }
+        for (;;) {
+          if (skip() !== 34) fail();
+          const k = string();
+          if (skip() !== 58) fail();
+          at++;
+          if (k === '__proto__') throw new Error('unsupported: __proto__ in JSON');
+          o[k] = value();
+          const next = skip();
+          at++;
+          if (next === 125) return o;
+          if (next !== 44) {
+            at--;
+            fail();
+          }
+        }
+      }
+      if (c === 91) {
+        at++;
+        const a = [];
+        if (skip() === 93) {
+          at++;
+          return a;
+        }
+        for (;;) {
+          a.push(value());
+          const next = skip();
+          at++;
+          if (next === 93) return a;
+          if (next !== 44) {
+            at--;
+            fail();
+          }
+        }
+      }
+      if (c === 45 || (c >= 48 && c <= 57)) return number();
+      if (s.slice(at, at + 4) === 'true') {
+        at += 4;
+        return true;
+      }
+      if (s.slice(at, at + 5) === 'false') {
+        at += 5;
+        return false;
+      }
+      if (s.slice(at, at + 4) === 'null') {
+        at += 4;
+        return null;
+      }
+      fail();
+    };
+    const result = value();
+    skip();
+    if (at < s.length) fail();
+    if (typeof reviver !== 'function') return result;
+    const walk = (holder, key) => {
+      const v = holder[key];
+      if (v !== null && typeof v === 'object') {
+        const names = keys(v);
+        for (let i = 0; i < names.length; i++) {
+          const next = walk(v, names[i]);
+          if (next === undefined) delete v[names[i]];
+          else v[names[i]] = next;
+        }
+      }
+      return reviver.call(holder, key, v);
+    };
+    return walk({ '': result }, '');
+  };
+
+  const JSON = {};
+  install(JSON, { stringify: stringify, parse: parse });
+  core.global('JSON', JSON);
+})(__core);
