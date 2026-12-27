@@ -2014,7 +2014,11 @@ impl Interp {
 
     /// Referenced timers/immediates or queued jobs remain.
     pub fn work_pending(&self) -> bool {
-        self.loop_alive() || self.has_job_work() || !self.rt.held_rejections.is_empty()
+        // `unhandled`: a rejection settled from outside a job (a bridged native Promise) has no job to report it
+        self.loop_alive()
+            || self.has_job_work()
+            || !self.rt.unhandled.is_empty()
+            || !self.rt.held_rejections.is_empty()
     }
 
     fn report_held_rejections(&mut self) -> R<()> {
