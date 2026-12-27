@@ -13,3 +13,13 @@ try {
 } catch (e) {
   console.log(e.name, e instanceof URIError);
 }
+
+// values the baseline compiler compares and divides inline
+const nan = 0 / 0;
+let captured = 0;
+const bump = () => captured++;
+const both = [nan, 'a', 'a'.toUpperCase().toLowerCase(), 1, 1.0, -0, 0, null, undefined, false, true];
+let table = '';
+for (const x of both) for (const y of both) table += x === y ? (bump(), 1) : x !== y ? 0 : 2;
+console.log(table, captured);
+for (const [x, y] of [[7, 3], [-7, 3], [7, -3], [7, 0], [6, 3], [7.5, 2]]) console.log(x % y, !(x % y), Object.is(x % y, -0));

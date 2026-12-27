@@ -428,7 +428,7 @@ impl Vm {
             let caches: Box<[Cell<Cache>]> = vec![Cell::new(Cache::EMPTY); f.code.len()].into();
             #[cfg(target_arch = "x86_64")]
             let native = match self.jit {
-                true => crate::jit::compile(&f.code, &constants, &caches),
+                true => crate::jit::compile(&f.code, 2 + f.params, &constants, &caches),
                 false => None,
             };
             self.code.push(Box::new(Code {
@@ -1849,7 +1849,7 @@ impl Vm {
                     U::BitNot => Value::int(!ops::to_int32(self.to_number(v)?)),
                     U::TypeOf => {
                         let name = self.type_of(v);
-                        self.string(name)
+                        self.rt.atom(name)
                     }
                     U::String => self.to_string(v)?,
                 };
@@ -1882,8 +1882,12 @@ impl Vm {
             }
             Op::Global { d, k } | Op::GlobalOrUndefined { d, k } => {
                 let key = code.constants[k as usize];
-                reg!(d) = match self.rt.get(self.global, key) {
+                let site = code.caches.get_unchecked(self.pc - 1);
+                reg!(d) = match self.rt.cached_get(self.global, site.get()) {
                     Some(v) => v,
+                    None if self.rt.get(self.global, key).is_some() => {
+                        self.get_miss(self.global, key, site)?
+                    }
                     None if matches!(op, Op::GlobalOrUndefined { .. }) => Value::UNDEFINED,
                     None => {
                         let name = ops::text(key);
