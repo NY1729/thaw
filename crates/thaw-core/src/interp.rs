@@ -10,7 +10,7 @@ use crate::compile::{Compiler, Constant, Function, FunctionKind, MethodKind, Op}
 use crate::heap::{CellType, Heap};
 use crate::object::{object, Class, ACCESSOR, HIDDEN};
 use crate::ops::{self, nullish, truthy};
-use crate::string::{is_string, units};
+use crate::string::{description, is_string, is_symbol, key_units, units};
 use crate::value::Value;
 use crate::{Runtime, CLOSURE, ENV, SLOTS};
 use std::cell::Cell;
@@ -198,6 +198,8 @@ pub(crate) struct Vm {
     pub array_proto: Value,
     pub string_proto: Value,
     pub number_proto: Value,
+    pub symbol_proto: Value,
+    pub iterator_symbol: Value,
     seed: u64,
     pub error_proto: Value,
     pub names: Names,
@@ -218,6 +220,9 @@ pub(crate) struct Names {
     pub prototype: Value,
     pub constructor: Value,
     pub message: Value,
+    pub next: Value,
+    pub done: Value,
+    pub value: Value,
 }
 
 /// What a script did: its console output and, if it failed, why.
@@ -281,6 +286,9 @@ impl Vm {
             prototype: rt.atom("prototype"),
             constructor: rt.atom("constructor"),
             message: rt.atom("message"),
+            next: rt.atom("next"),
+            done: rt.atom("done"),
+            value: rt.atom("value"),
         };
         let mut vm = Vm {
             names,
@@ -293,6 +301,11 @@ impl Vm {
             array_proto: pin(rt.object(object_proto, 8)),
             string_proto: pin(rt.object(object_proto, 8)),
             number_proto: pin(rt.object(object_proto, 4)),
+            symbol_proto: pin(rt.object(object_proto, 4)),
+            iterator_symbol: {
+                let description = rt.atom("Symbol.iterator");
+                pin(rt.symbol(description))
+            },
             seed: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(1, |d| d.as_nanos() as u64 | 1),
@@ -502,6 +515,16 @@ impl Vm {
 
     /// How an uncaught value is reported.
     pub fn describe(&mut self, v: Value) -> String {
+        if is_symbol(v) {
+            // SAFETY: a live symbol and its description.
+            let d = unsafe { description(v) };
+            let d = if d == Value::UNDEFINED {
+                String::new()
+            } else {
+                ops::text(d)
+            };
+            return format!("Symbol({d})");
+        }
         match self.to_string(v) {
             Ok(s) => ops::text(s),
             Err(_) => "value".into(),
@@ -517,6 +540,8 @@ impl Vm {
             "string"
         } else if v.as_bool().is_some() {
             "boolean"
+        } else if is_symbol(v) {
+            "symbol"
         } else if v == Value::UNDEFINED {
             "undefined"
         } else if self.callable(v) {
@@ -552,6 +577,9 @@ impl Vm {
         if let Some(n) = v.as_number() {
             return Ok(n);
         }
+        if is_symbol(v) {
+            return Err(self.type_error("Cannot convert a Symbol value to a number"));
+        }
         Ok(match v {
             Value::TRUE => 1.0,
             Value::FALSE | Value::NULL => 0.0,
@@ -573,6 +601,9 @@ impl Vm {
             let s = ops::number_to_string(n);
             return Ok(self.string(&s));
         }
+        if is_symbol(v) {
+            return Err(self.type_error("Cannot convert a Symbol value to a string"));
+        }
         Ok(match v {
             Value::TRUE => self.string("true"),
             Value::FALSE => self.string("false"),
@@ -586,7 +617,10 @@ impl Vm {
         })
     }
 
-    unsafe fn property_key(&mut self, v: Value) -> R<Value> {
+    pub unsafe fn property_key(&mut self, v: Value) -> R<Value> {
+        if is_symbol(v) {
+            return Ok(v);
+        }
         let s = self.to_string(v)?;
         let key = self.rt.atom_units(units(s));
         std::hint::black_box(s);
@@ -595,9 +629,9 @@ impl Vm {
 
     // ---- properties
 
-    /// `o[key]` for an atom key.
+    /// `o[key]` for a property key: an atom or a symbol.
     pub unsafe fn get(&mut self, o: Value, key: Value) -> R<Value> {
-        let name = units(key);
+        let name = key_units(key);
         let holder = match self.class(o) {
             Some(Class::Array) => {
                 if name == LENGTH {
@@ -620,6 +654,7 @@ impl Vm {
                 self.string_proto
             }
             None if o.is_number() => self.number_proto,
+            None if is_symbol(o) => self.symbol_proto,
             None if nullish(o) => {
                 let what = if o == Value::NULL {
                     "null"
@@ -679,7 +714,7 @@ impl Vm {
 
     /// `name` and `length` of functions, which are not stored as properties.
     unsafe fn intrinsic(&mut self, o: Value, key: Value) -> R<Value> {
-        let name = units(key);
+        let name = key_units(key);
         if name != NAME && name != LENGTH {
             return Ok(Value::UNDEFINED);
         }
@@ -707,7 +742,7 @@ impl Vm {
     pub unsafe fn set(&mut self, o: Value, key: Value, v: Value) -> R<()> {
         match self.class(o) {
             Some(Class::Array) => {
-                let name = units(key);
+                let name = key_units(key);
                 if name == LENGTH {
                     let n = self.to_number(v)?;
                     if n < 0.0 || n.fract() != 0.0 {
@@ -767,13 +802,21 @@ impl Vm {
     // ---- iteration and copying
 
     /// An array to iterate `v` by.
+    /// The elements of `v` as an array: `v` itself if it is one.
+    // ponytail: arrays and strings do not look up `Symbol.iterator`, and others are drained before the first item is
+    // used (destructuring an endless iterator never ends); step lazily when generators need it
     pub unsafe fn iterable(&mut self, v: Value) -> R<Value> {
         if self.class(v) == Some(Class::Array) {
             return Ok(v);
         }
         if !is_string(v) {
-            let what = self.type_of(v);
-            return Err(self.type_error(&format!("{what} is not iterable")));
+            let it = self.iterator(v)?;
+            let out = self.array(0);
+            while let Some(item) = self.iterator_step(it)? {
+                self.push(out, item)?;
+            }
+            std::hint::black_box(it);
+            return Ok(out);
         }
         let out = self.array(units(v).len());
         let mut at = 0;
@@ -791,6 +834,43 @@ impl Vm {
         Ok(out)
     }
 
+    unsafe fn iterator(&mut self, v: Value) -> R<Value> {
+        let method = if nullish(v) {
+            Value::UNDEFINED
+        } else {
+            self.get(v, self.iterator_symbol)?
+        };
+        if !self.callable(method) {
+            let what = self.type_of(v);
+            return Err(self.type_error(&format!("{what} is not iterable")));
+        }
+        let it = self.call(method, v, &[])?;
+        if self.class(it).is_none() {
+            return Err(self.type_error("Result of the Symbol.iterator method is not an object"));
+        }
+        Ok(it)
+    }
+
+    // ponytail: `return` is not called when a loop leaves early
+    unsafe fn iterator_step(&mut self, it: Value) -> R<Option<Value>> {
+        let next = self.get(it, self.names.next)?;
+        if !self.callable(next) {
+            return Err(self.type_error("next is not a function"));
+        }
+        let result = self.call(next, it, &[])?;
+        if self.class(result).is_none() {
+            return Err(self.type_error("Iterator result is not an object"));
+        }
+        let done = self.get(result, self.names.done)?;
+        let item = if truthy(done) {
+            None
+        } else {
+            Some(self.get(result, self.names.value)?)
+        };
+        std::hint::black_box(result);
+        Ok(item)
+    }
+
     /// The own enumerable string keys of `o` in property order: indices ascending, then the rest as added.
     pub unsafe fn own_keys(&mut self, o: Value) -> Vec<Value> {
         let mut named = Vec::new();
@@ -806,6 +886,9 @@ impl Vm {
         }
         if self.class(o).is_some() {
             for key in self.rt.enumerable(o) {
+                if is_symbol(key) {
+                    continue;
+                }
                 match index_of(units(key)) {
                     Some(i) => indices.push((i, key)),
                     None => named.push(key),
@@ -841,7 +924,18 @@ impl Vm {
         if nullish(from) {
             return Ok(());
         }
-        for key in self.own_keys(from) {
+        let mut keys = self.own_keys(from);
+        if self.class(from).is_some() {
+            keys.extend(
+                self.rt
+                    .enumerable(from)
+                    .into_iter()
+                    .filter(|&k| is_symbol(k)),
+            );
+        }
+        // the symbols are only in `from` and this `Vec`, which the collector does not see
+        // ponytail: a getter that deletes a later symbol key and collects would free it
+        for key in keys {
             if !except.contains(&key) {
                 let v = self.get(from, key)?;
                 self.rt.define(to, key, v, 0);
@@ -1569,12 +1663,26 @@ impl Vm {
                 }
             }
             Op::Iterable { d, s } => reg!(d) = self.iterable(reg!(s))?,
+            Op::Iterator { d, s } => {
+                let v = reg!(s);
+                reg!(d) = if self.class(v) == Some(Class::Array) || is_string(v) {
+                    self.iterable(v)?
+                } else {
+                    self.iterator(v)?
+                };
+            }
             Op::Keys { d, s } => reg!(d) = self.for_in_keys(reg!(s))?,
             Op::Next { d, it, i } => {
-                let at = reg!(i).as_int().expect("an index") as usize;
-                if let Some(&item) = self.elements(reg!(it)).get(at) {
+                let source = reg!(it);
+                if self.class(source) == Some(Class::Array) {
+                    let at = reg!(i).as_int().expect("an index") as usize;
+                    if let Some(&item) = self.elements(source).get(at) {
+                        reg!(d) = item;
+                        reg!(i) = Value::int(at as i32 + 1);
+                        self.pc += 1;
+                    }
+                } else if let Some(item) = self.iterator_step(source)? {
                     reg!(d) = item;
-                    reg!(i) = Value::int(at as i32 + 1);
                     self.pc += 1;
                 }
             }

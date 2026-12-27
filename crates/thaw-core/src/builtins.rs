@@ -5,7 +5,7 @@
 use crate::interp::{Vm, R};
 use crate::object::{object, Class, ACCESSOR, HIDDEN};
 use crate::ops;
-use crate::string::{is_string, units};
+use crate::string::{description, is_string, is_symbol, key_units, units};
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 use crate::value::Value;
@@ -276,6 +276,9 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
         }
         Some(Class::Plain) if depth < 2 => {
             let prefix = class_prefix(vm, v)?;
+            if vm.rt.enumerable(v).into_iter().any(is_symbol) {
+                return Err(vm.error("Error", "unsupported: console.log of a symbol key"));
+            }
             let mut parts = Vec::new();
             for key in vm.own_keys(v) {
                 let name = ops::text(key);
@@ -355,9 +358,10 @@ natives! {
     Core "apply" |_, _, _, _| unreachable!("handled by the call"),
     Core "install" |vm, _, _, args| {
         let (target, members) = (arg(args, 0), arg(args, 1));
-        for key in vm.own_keys(members) {
-            let value = vm.get(members, key)?;
-            vm.rt.define(target, key, value, HIDDEN);
+        for key in vm.rt.enumerable(members) {
+            // the slot as it is, so an accessor stays one
+            let (value, attrs) = vm.rt.own(members, key).expect("its own key");
+            vm.rt.define(target, key, value, attrs | HIDDEN);
         }
         Ok(Value::UNDEFINED)
     },
@@ -371,13 +375,26 @@ natives! {
         if ops::nullish(this) {
             return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
         }
-        let key = vm.to_string(arg(args, 0))?;
-        let key = vm.rt.atom_units(units(key));
+        let key = vm.property_key(arg(args, 0))?;
         let found = match vm.class(this) {
-            Some(Class::Array) | None if units(key) == LENGTH => vm.class(this).is_some() || is_string(this),
+            Some(Class::Array) | None if key_units(key) == LENGTH => vm.class(this).is_some() || is_string(this),
             _ => vm.own_keys(this).contains(&key) || (vm.class(this).is_some() && vm.rt.own(this, key).is_some()),
         };
         Ok(Value::bool(found))
+    },
+    Core "symbol" |vm, _, _, args| {
+        let d = match arg(args, 0) {
+            Value::UNDEFINED => Value::UNDEFINED,
+            v => vm.to_string(v)?,
+        };
+        Ok(vm.rt.symbol(d))
+    },
+    Core "description" |vm, _, _, args| {
+        let v = arg(args, 0);
+        if !is_symbol(v) {
+            return Err(vm.error("TypeError", "not a symbol"));
+        }
+        Ok(description(v))
     },
     Core "getPrototypeOf" |vm, _, _, args| {
         let v = arg(args, 0);
@@ -385,6 +402,7 @@ natives! {
             Some(_) => vm.rt.proto(v),
             None if is_string(v) => vm.string_proto,
             None if v.is_number() => vm.number_proto,
+            None if is_symbol(v) => vm.symbol_proto,
             None if ops::nullish(v) => {
                 return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
             }
@@ -495,7 +513,14 @@ natives! {
         Ok(Value::UNDEFINED)
     },
     Global "String" |vm, _, _, args| {
-        if args.is_empty() { Ok(vm.string("")) } else { vm.to_string(args[0]) }
+        match args.first() {
+            None => Ok(vm.string("")),
+            Some(&v) if is_symbol(v) => {
+                let text = vm.describe(v);
+                Ok(vm.string(&text))
+            }
+            Some(&v) => vm.to_string(v),
+        }
     },
     Global "Number" |vm, _, _, args| {
         Ok(if args.is_empty() { Value::int(0) } else { Value::number(vm.to_number(args[0])?) })
@@ -614,6 +639,8 @@ pub(crate) fn install(vm: &mut Vm) {
             ("functionProto", vm.function_proto),
             ("stringProto", vm.string_proto),
             ("numberProto", vm.number_proto),
+            ("symbolProto", vm.symbol_proto),
+            ("iterator", vm.iterator_symbol),
         ] {
             let key = vm.rt.atom(name);
             vm.rt.define(core, key, value, 0);

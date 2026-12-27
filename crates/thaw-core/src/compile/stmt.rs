@@ -370,7 +370,7 @@ impl<'a> Compiler<'a> {
         if keys {
             self.emit(Op::Keys { d: it, s: source });
         } else {
-            self.emit(Op::Iterable { d: it, s: source });
+            self.emit(Op::Iterator { d: it, s: source });
         }
         let i = self.temp()?;
         self.emit(Op::Int { d: i, i: 0 });

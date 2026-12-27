@@ -8,6 +8,7 @@
   const isArray = Array.isArray;
   const fromCharCode = core.fromCharCode;
   const hasOwn = core.hasOwn;
+  const iterator = core.iterator;
 
   const toObject = (v) => {
     if (v === null || v === undefined) throw new TypeError('Cannot convert undefined or null to object');
@@ -335,8 +336,8 @@
       const self = rest[1];
       if (f !== undefined) callable(f);
       const o = toObject(source);
-      const out = [];
-      if (typeof o === 'string') for (const c of o) out.push(c);
+      let out = [];
+      if (o[iterator] !== undefined) out = [...o];
       else {
         const n = toLength(o.length);
         for (let i = 0; i < n; i++) out.push(o[i]);
@@ -645,6 +646,94 @@
     log10: core.log10,
     exp: core.exp,
     random: core.random,
+  });
+
+  // Symbol; method syntax, so `new Symbol()` throws
+  const { Symbol } = {
+    Symbol(...description) {
+      return core.symbol(description[0]);
+    },
+  };
+  const registry = Object.create(null);
+  const registered = [];
+  install(Symbol, {
+    prototype: core.symbolProto,
+    iterator: iterator,
+    asyncIterator: core.symbol('Symbol.asyncIterator'),
+    for(key) {
+      const k = `${key}`;
+      let s = registry[k];
+      if (s === undefined) {
+        s = registry[k] = core.symbol(k);
+        registered.push(s);
+      }
+      return s;
+    },
+    keyFor(s) {
+      const d = core.description(s);
+      return registered.includes(s) ? d : undefined;
+    },
+  });
+  core.global('Symbol', Symbol);
+  install(core.symbolProto, {
+    constructor: Symbol,
+    toString() {
+      return String(this);
+    },
+    valueOf() {
+      return this;
+    },
+    get description() {
+      return core.description(this);
+    },
+  });
+
+  const iteratorProto = {};
+  install(iteratorProto, {
+    [iterator]() {
+      return this;
+    },
+  });
+  const makeIterator = (next) => {
+    const it = Object.create(iteratorProto);
+    install(it, { next: next });
+    return it;
+  };
+  const arrayIterator = (source, item) => {
+    const o = toObject(source);
+    let i = 0;
+    let done = false;
+    return makeIterator(() => {
+      if (done || i >= toLength(o.length)) {
+        done = true;
+        return { value: undefined, done: true };
+      }
+      const value = item(o, i);
+      i++;
+      return { value: value, done: false };
+    });
+  };
+  const values = {
+    values() {
+      return arrayIterator(this, (o, i) => o[i]);
+    },
+  }.values;
+  install(Array.prototype, {
+    values: values,
+    [iterator]: values,
+    keys() {
+      return arrayIterator(this, (o, i) => i);
+    },
+    entries() {
+      return arrayIterator(this, (o, i) => [i, o[i]]);
+    },
+  });
+  install(core.stringProto, {
+    [iterator]() {
+      // ponytail: splits the whole string up front
+      const chars = [...`${toObject(this)}`];
+      return arrayIterator(chars, (o, i) => o[i]);
+    },
   });
 
   // JSON

@@ -54,16 +54,18 @@ pub(crate) const OBJECT: u8 = 2;
 pub(crate) const SLOTS: u8 = 3;
 pub(crate) const ENV: u8 = 4;
 pub(crate) const CLOSURE: u8 = 5;
+pub(crate) const SYMBOL: u8 = 6;
 
 pub use interp::{run_script, Outcome};
 
-static TYPES: [CellType; 6] = [
+static TYPES: [CellType; 7] = [
     string::TYPE,
     object::SHAPE_TYPE,
     object::OBJECT_TYPE,
     object::SLOTS_TYPE,
     interp::ENV_TYPE,
     interp::CLOSURE_TYPE,
+    string::SYMBOL_TYPE,
 ];
 
 /// One realm's heap and the tables rooted in it.

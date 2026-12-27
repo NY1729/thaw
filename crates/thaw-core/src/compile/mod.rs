@@ -256,6 +256,11 @@ pub(crate) enum Op {
         s: Reg,
     },
     /// An array of the enumerable string keys of `s` and its prototypes.
+    /// What a `for`-`of` steps over: an array, or an iterator object.
+    Iterator {
+        d: Reg,
+        s: Reg,
+    },
     Keys {
         d: Reg,
         s: Reg,
