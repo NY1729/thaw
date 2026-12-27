@@ -253,6 +253,40 @@ pub(crate) mod helpers {
         u32::from((*vm).push(a, v).is_err())
     }
 
+    /// `o[i]` for instruction `at`; `EMPTY` when it threw.
+    pub(crate) unsafe extern "sysv64" fn get_element_bits(
+        vm: *mut Vm,
+        at: usize,
+        o: Value,
+        i: Value,
+    ) -> Value {
+        let vm = &mut *vm;
+        vm.pc = at + 1;
+        vm.get_element(o, i).unwrap_or_else(|thrown| {
+            vm.thrown = Some(thrown);
+            Value::EMPTY
+        })
+    }
+
+    /// `o[i] = v` for instruction `at`; nonzero when it threw.
+    pub(crate) unsafe extern "sysv64" fn set_element_bits(
+        vm: *mut Vm,
+        at: usize,
+        o: Value,
+        i: Value,
+        v: Value,
+    ) -> u32 {
+        let vm = &mut *vm;
+        vm.pc = at + 1;
+        match vm.set_element(o, i, v) {
+            Ok(()) => 0,
+            Err(thrown) => {
+                vm.thrown = Some(thrown);
+                1
+            }
+        }
+    }
+
     pub(crate) unsafe extern "sysv64" fn type_of_bits(vm: *mut Vm, v: Value) -> Value {
         let vm = &*vm;
         vm.names.types[vm.type_index(v)]

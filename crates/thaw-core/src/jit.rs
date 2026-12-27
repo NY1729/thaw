@@ -13,8 +13,9 @@ use std::cell::Cell;
 use crate::cache::Cache;
 use crate::compile::{Binary, Op, Unary};
 use crate::interp::helpers::{
-    array_bits, call_helper, closure_bits, concat_bits, environment_bits, equals_bits, helper,
-    object_bits, push_bits, return_helper, truthy_bits, type_of_bits,
+    array_bits, call_helper, closure_bits, concat_bits, environment_bits, equals_bits,
+    get_element_bits, helper, object_bits, push_bits, return_helper, set_element_bits, truthy_bits,
+    type_of_bits,
 };
 use crate::interp::{layout, Vm};
 use crate::object::{
@@ -567,8 +568,36 @@ pub(crate) fn compile(
                     ; mov QWORD [rbx + r(d)], Value::UNDEFINED.bits() as i32
                     ; jmp =>next
                     ; slow:
+                    ; mov rdi, r12
+                    ; mov esi, at as i32
+                    ; mov rdx, [rbx + r(o)]
+                    ; mov rcx, [rbx + r(i)]
+                    ; mov rax, QWORD get_element_bits as *const () as i64
+                    ; call rax
+                    ; test rax, rax
+                    ; jz >threw
+                    ; mov [rbx + r(d)], rax
+                    ; jmp =>next
+                    ; threw:
+                    ; mov eax, 1
+                    ; jmp =>exit
                 );
-                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::SetElem { o, i, v } => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rdi, r12
+                    ; mov esi, at as i32
+                    ; mov rdx, [rbx + r(o)]
+                    ; mov rcx, [rbx + r(i)]
+                    ; mov r8, [rbx + r(v)]
+                    ; mov rax, QWORD set_element_bits as *const () as i64
+                    ; call rax
+                    ; test eax, eax
+                    ; jz =>next
+                    ; mov eax, 1
+                    ; jmp =>exit
+                );
             }
             // stores to an inline slot, existing or added
             Op::SetProp { o, v, .. } | Op::DefineProp { o, v, .. } => {
