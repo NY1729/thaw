@@ -120,3 +120,6 @@ impl Runtime {
         Heap::enter(&mut rt, |rt| &mut rt.heap, f)
     }
 }
+
+/// How often the interpreter runs a function before compiling it.
+pub const HOT: u32 = 8;

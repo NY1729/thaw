@@ -13,10 +13,10 @@ use std::cell::Cell;
 use crate::cache::Cache;
 use crate::compile::{Binary, Op, Unary};
 use crate::interp::helpers::{call_helper, helper, return_helper, truthy_bits};
-use crate::interp::Vm;
-use crate::object::{CAPACITY_OFFSET, INLINE_OFFSET};
+use crate::interp::{layout, Vm};
+use crate::object::{Class, CAPACITY_OFFSET, CLASS_OFFSET, INLINE_OFFSET, INTERNAL_OFFSET};
 use crate::value::{Value, DOUBLE_OFFSET, NAN_BITS, NOT_CELL};
-use crate::{Runtime, OBJECT};
+use crate::OBJECT;
 
 /// Load the number in register offset `from` into an xmm register, or go to `slow`.
 macro_rules! double {
@@ -86,8 +86,8 @@ enum Arithmetic {
 
 pub(crate) struct Native {
     buffer: ExecutableBuffer,
-    /// Where each instruction starts.
-    offsets: Vec<AssemblyOffset>,
+    /// The address each instruction starts at.
+    entries: Box<[u64]>,
 }
 
 type Entry = unsafe extern "sysv64" fn(*mut Vm, *mut Value, *const u8);
@@ -95,7 +95,11 @@ type Entry = unsafe extern "sysv64" fn(*mut Vm, *mut Value, *const u8);
 impl Native {
     /// Where instruction `pc` starts, to continue there from other native code.
     pub fn address(&self, pc: usize) -> u64 {
-        self.buffer.ptr(self.offsets[pc]) as u64
+        self.entries[pc]
+    }
+
+    pub fn entries(&self) -> *const u64 {
+        self.entries.as_ptr()
     }
 
     /// Run the top frame, whose registers are at `regs`, from instruction `pc`.
@@ -104,7 +108,7 @@ impl Native {
     /// The top frame of `vm` runs the code this was compiled from, and `pc` is where it stopped.
     pub unsafe fn run(&self, vm: *mut Vm, regs: *mut Value, pc: usize) {
         let entry: Entry = std::mem::transmute(self.buffer.ptr(AssemblyOffset(0)));
-        entry(vm, regs, self.buffer.ptr(self.offsets[pc]));
+        entry(vm, regs, self.entries[pc] as *const u8);
     }
 }
 
@@ -285,8 +289,7 @@ pub(crate) fn compile(
                 call!(None::<dynasmrt::DynamicLabel>);
             }
             Op::Global { d, .. } | Op::GlobalOrUndefined { d, .. } => {
-                let global = std::mem::offset_of!(Vm, global) as i32;
-                dynasm!(a ; .arch x64 ; mov rax, [r12 + global]);
+                dynasm!(a ; .arch x64 ; mov rax, [r12 + layout::GLOBAL]);
                 cached!();
                 load!(d);
                 call!(None::<dynasmrt::DynamicLabel>);
@@ -398,8 +401,7 @@ pub(crate) fn compile(
             // stores to an inline slot, existing or added
             Op::SetProp { o, v, .. } | Op::DefineProp { o, v, .. } => {
                 cached!(o);
-                let epoch =
-                    (std::mem::offset_of!(Vm, rt) + std::mem::offset_of!(Runtime, epoch)) as i32;
+                let epoch = layout::EPOCH;
                 // ponytail: no write barrier; the collector is not generational yet
                 dynasm!(a
                     ; .arch x64
@@ -595,13 +597,128 @@ pub(crate) fn compile(
                 call!(Some(labels[to as usize]))
             }
             Op::Next { .. } => call!(Some(labels[at + 2])),
-            Op::Call { .. } => call!(None::<dynasmrt::DynamicLabel>, call_helper),
-            Op::Return { .. } => call!(None::<dynasmrt::DynamicLabel>, return_helper),
+            // push the frame here for a function that only binds its parameters
+            Op::Call { d, base, argc } => {
+                let next_pc = at as i32 + 1;
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r(base)]
+                    ; mov rdx, QWORD NOT_CELL as i64
+                    ; test rax, rdx
+                    ; jnz >slow
+                    ; test rax, rax
+                    ; jz >slow
+                    ; cmp BYTE [rax - 8], OBJECT as i8
+                    ; jne >slow
+                    ; cmp BYTE [rax + CLASS_OFFSET], Class::Function as i8
+                    ; jne >slow
+                    // rax: the closure, rsi: its code, rcx: its entries, rdx: its registers, r9: their end
+                    ; mov rax, [rax + INTERNAL_OFFSET]
+                    ; mov rsi, [rax + layout::CLOSURE_CODE]
+                    ; test BYTE [rsi + layout::FLAGS], layout::SIMPLE
+                    ; jz >slow
+                    ; mov rcx, [rsi + layout::ENTRIES]
+                    ; test rcx, rcx
+                    ; jz >slow
+                    ; cmp QWORD [r12 + layout::FRAMES_LEN], layout::MAX_FRAMES
+                    ; jae >slow
+                    ; lea rdx, [rbx + r(base)]
+                    ; mov r8, [rsi + layout::REGISTERS]
+                    ; lea r9, [rdx + r8 * 8]
+                    ; mov r10, [r12 + layout::REGS_LEN]
+                    ; mov r11, [r12 + layout::REGS]
+                    ; lea r10, [r11 + r10 * 8]
+                    ; cmp r9, r10
+                    ; ja >slow
+                    ; test BYTE [rsi + layout::FLAGS], layout::SLOPPY
+                    ; jz >bound
+                    ; mov r10, [rdx + 8]
+                    ; or r10, 8
+                    ; cmp r10, Value::UNDEFINED.bits() as i32
+                    ; jne >bound
+                    ; mov r10, [r12 + layout::GLOBAL]
+                    ; mov [rdx + 8], r10
+                    ; bound:
+                    // missing arguments and the locals are undefined
+                    ; mov r8, [rsi + layout::PARAMS]
+                    ; mov edi, i32::from(argc)
+                    ; cmp rdi, r8
+                    ; cmova rdi, r8
+                    ; lea rdi, [rdx + rdi * 8 + 16]
+                    ; jmp >check
+                    ; fill:
+                    ; mov QWORD [rdi], Value::UNDEFINED.bits() as i32
+                    ; add rdi, 8
+                    ; check:
+                    ; cmp rdi, r9
+                    ; jb <fill
+                    ; mov r10, [rax + layout::ENV]
+                    ; mov [rdx + r8 * 8 + 16], r10
+                    // the frame; r8: its base, r10: the caller's
+                    ; imul rdi, [r12 + layout::FRAMES_LEN], layout::FRAME_SIZE
+                    ; add rdi, [r12 + layout::FRAMES]
+                    ; mov [rdi + layout::CODE], rsi
+                    ; mov QWORD [rdi + layout::GENERATOR], 0
+                    ; mov r8, rdx
+                    ; sub r8, r11
+                    ; shr r8, 3
+                    ; mov [rdi + layout::BASE], r8
+                    ; mov QWORD [rdi + layout::PC], next_pc
+                    ; mov r10, rbx
+                    ; sub r10, r11
+                    ; shr r10, 3
+                    ; add r10, i32::from(d)
+                    ; mov [rdi + layout::RESULT], r10
+                    ; mov QWORD [rdi + layout::NEW_TARGET], 0
+                    ; inc QWORD [r12 + layout::FRAMES_LEN]
+                    ; add r8, [rsi + layout::REGISTERS]
+                    ; mov [r12 + layout::TOP], r8
+                    ; mov rbx, rdx
+                    ; jmp QWORD [rcx]
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>, call_helper);
+            }
+            // a return into compiled code of this run
+            Op::Return { s } => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [r12 + layout::FRAMES_LEN]
+                    ; mov rdx, [r12 + layout::DEPTH]
+                    ; inc rdx
+                    ; cmp rax, rdx
+                    ; jbe >slow
+                    ; imul rdi, rax, layout::FRAME_SIZE
+                    ; add rdi, [r12 + layout::FRAMES]
+                    ; sub rdi, layout::FRAME_SIZE
+                    ; cmp QWORD [rdi + layout::NEW_TARGET], 0
+                    ; jne >slow
+                    // rsi: the caller's code, rcx: its entries
+                    ; mov rsi, [rdi - layout::FRAME_SIZE + layout::CODE]
+                    ; mov rcx, [rsi + layout::ENTRIES]
+                    ; test rcx, rcx
+                    ; jz >slow
+                    ; mov r9, [r12 + layout::REGS]
+                    ; mov rax, [rbx + r(s)]
+                    ; mov r8, [rdi + layout::RESULT]
+                    ; mov [r9 + r8 * 8], rax
+                    ; dec QWORD [r12 + layout::FRAMES_LEN]
+                    ; mov r8, [rdi - layout::FRAME_SIZE + layout::BASE]
+                    ; lea rbx, [r9 + r8 * 8]
+                    ; add r8, [rsi + layout::REGISTERS]
+                    ; mov [r12 + layout::TOP], r8
+                    ; mov rdx, [rdi + layout::PC]
+                    ; jmp QWORD [rcx + rdx * 8]
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>, return_helper);
+            }
             // the operand of the instruction before, which its helper call consumes
             Op::Rhs { .. } => {}
             _ => call!(None::<dynasmrt::DynamicLabel>),
         }
     }
+    let end = a.offset();
     dynasm!(a
         ; .arch x64
         ; =>labels[code.len()]
@@ -618,5 +735,10 @@ pub(crate) fn compile(
         ; ret
     );
     let buffer = a.finalize().ok()?;
-    Some(Native { buffer, offsets })
+    let entries = offsets
+        .iter()
+        .chain([&end])
+        .map(|&at| buffer.ptr(at) as u64)
+        .collect();
+    Some(Native { buffer, entries })
 }
