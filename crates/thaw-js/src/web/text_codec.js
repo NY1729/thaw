@@ -96,7 +96,7 @@
   const replacement = '\ufffd';
   globalThis.TextDecoder = class TextDecoder {
     constructor(label = 'utf-8', options = {}) {
-      const normalized = String(label).trim().toLowerCase().replace(/[_\s]/g, '-');
+      const normalized = String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').toLowerCase().replace(/[_\s]/g, '-');
       const encoding = ['utf-8', 'utf8', 'unicode-1-1-utf-8'].includes(normalized) ? 'utf-8'
         : ['utf-16le', 'utf-16', 'ucs-2', 'unicode', 'csunicode', 'iso-10646-ucs-2', 'unicodefeff'].includes(normalized) ? 'utf-16le'
         : ['latin1', 'iso-8859-1', 'iso8859-1', 'l1', 'ascii', 'us-ascii', 'windows-1252', 'cp1252', 'x-cp1252'].includes(normalized) ? 'windows-1252'

@@ -18,6 +18,12 @@ function writableError(name) {
   e.code = 'ERR_CONSOLE_WRITABLE_STREAM';
   return e;
 }
+function argTypeError(name, expected, value) {
+  const received = value === null ? ' Received null' : typeof value === 'object' || value === undefined ? '' : ` Received type ${typeof value} (${typeof value === 'string' ? `'${value}'` : String(value)})`;
+  const e = new TypeError(`The "${name}" ${name.includes('.') ? 'property' : 'argument'} must be ${expected}.${received}`);
+  e.code = 'ERR_INVALID_ARG_TYPE';
+  return e;
+}
 function formatTime(ms) {
   if (ms >= 1000) return `${(ms / 1000).toFixed(3)}s`;
   return `${Number(ms.toFixed(3))}ms`;
@@ -94,6 +100,8 @@ function Console(options) {
     stderr = options.stderr;
     ignoreErrors = options.ignoreErrors;
     if (options.groupIndentation !== undefined) groupIndentation = options.groupIndentation;
+    const inspect = options.inspectOptions;
+    if (inspect !== undefined && (inspect === null || typeof inspect !== 'object')) throw argTypeError('options.inspectOptions', 'of type object', inspect);
   }
   if (!stdout || typeof stdout.write !== 'function') throw writableError('stdout');
   if (stderr === undefined || stderr === null) stderr = stdout;
@@ -187,6 +195,7 @@ Object.assign(Console.prototype, {
     st.indent = st.indent.slice(0, Math.max(0, st.indent.length - st.groupIndentation));
   },
   table(tabularData, properties) {
+    if (properties !== undefined && !Array.isArray(properties)) throw argTypeError('properties', 'an instance of Array');
     if (tabularData === null || typeof tabularData !== 'object') return this.log(tabularData);
     const map = Object.create(null);
     const valuesColumn = [];
