@@ -3,6 +3,7 @@
 //! interpreter. A construct the compiler does not handle yet is a compile error, never a silent difference.
 
 mod builtins;
+mod cache;
 mod compile;
 pub mod heap;
 mod interp;
@@ -66,6 +67,8 @@ pub struct Runtime {
     atoms: Map<Box<[u16]>, Value>,
     /// Empty shapes, by prototype word.
     roots: Map<u64, Value>,
+    /// Counts the changes that can bring a setter to a prototype chain.
+    pub(crate) epoch: u32,
 }
 
 impl Runtime {
@@ -75,6 +78,7 @@ impl Runtime {
             heap: Heap::new(&TYPES),
             atoms: Map::default(),
             roots: Map::default(),
+            epoch: 0,
         }
     }
 
@@ -86,6 +90,7 @@ impl Runtime {
             heap,
             atoms: Map::default(),
             roots: Map::default(),
+            epoch: 0,
         };
         Heap::enter(&mut rt, |rt| &mut rt.heap, f)
     }

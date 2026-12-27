@@ -4,6 +4,7 @@
 //! Registers live in the heap's register file, so the collector sees them; a frame's window starts at the caller's
 //! call block, which makes the arguments the callee's parameter registers without a copy.
 
+use crate::cache::Cache;
 use crate::compile::{Compiler, Constant, Function, FunctionKind, MethodKind, Op};
 use crate::heap::{CellType, Heap};
 use crate::object::{object, Class, ACCESSOR, HIDDEN};
@@ -11,6 +12,7 @@ use crate::ops::{self, nullish, truthy};
 use crate::string::{is_string, units};
 use crate::value::Value;
 use crate::{Runtime, CLOSURE, ENV, SLOTS};
+use std::cell::Cell;
 
 /// A thrown value is the error.
 pub(crate) type R<T> = Result<T, Value>;
@@ -56,6 +58,8 @@ struct Code {
     f: Function,
     /// Retained for the life of the VM.
     constants: Vec<Value>,
+    // ponytail: one per instruction, most unused; number the property sites if code memory matters
+    caches: Box<[Cell<Cache>]>,
 }
 
 #[derive(Clone, Copy)]
@@ -179,7 +183,12 @@ impl Vm {
                     Constant::Atom(u) => self.rt.atom_units(u),
                 })
                 .collect();
-            self.code.push(Box::new(Code { f, constants }));
+            let caches = vec![Cell::new(Cache::EMPTY); f.code.len()].into();
+            self.code.push(Box::new(Code {
+                f,
+                constants,
+                caches,
+            }));
         }
         let main = self.closure(0, Value::EMPTY);
         let this = self.plain();
@@ -459,6 +468,32 @@ impl Vm {
             Some((value, attrs)) => self.value_of(value, attrs, o),
             None => self.intrinsic(o, key),
         }
+    }
+
+    #[inline(never)]
+    unsafe fn get_miss(&mut self, o: Value, key: Value, site: &Cell<Cache>) -> R<Value> {
+        let value = self.get(o, key)?;
+        if self.rt.is_object(o) {
+            if let Some(c) = self.rt.load_cache(o, key) {
+                c.install(site);
+            }
+        }
+        std::hint::black_box(value);
+        Ok(value)
+    }
+
+    #[inline(never)]
+    unsafe fn set_miss(&mut self, o: Value, key: Value, v: Value, site: &Cell<Cache>) -> R<()> {
+        let before = self.rt.is_object(o).then(|| self.rt.shape_of(o));
+        // the old shape may be garbage once `o` has its new one
+        self.set(o, key, v)?;
+        if let Some(before) = before {
+            std::hint::black_box(before);
+            if let Some(c) = self.rt.store_cache(o, key, before) {
+                c.install(site);
+            }
+        }
+        Ok(())
     }
 
     /// What a found slot reads as, with `this` as the receiver of a getter.
@@ -1246,10 +1281,17 @@ impl Vm {
                         return Err(self.type_error("Assignment to constant variable."));
                     }
                     Op::GetProp { d, o, k } => {
-                        reg!(d) = self.get(reg!(o), code.constants[k as usize])?;
+                        let site = code.caches.get_unchecked(self.pc - 1);
+                        reg!(d) = match self.rt.cached_get(reg!(o), site.get()) {
+                            Some(value) => value,
+                            None => self.get_miss(reg!(o), code.constants[k as usize], site)?,
+                        };
                     }
                     Op::SetProp { o, k, v } => {
-                        self.set(reg!(o), code.constants[k as usize], reg!(v))?;
+                        let site = code.caches.get_unchecked(self.pc - 1);
+                        if !self.rt.cached_set(reg!(o), reg!(v), site.get()) {
+                            self.set_miss(reg!(o), code.constants[k as usize], reg!(v), site)?;
+                        }
                     }
                     Op::GetElem { d, o, i } => reg!(d) = self.get_element(reg!(o), reg!(i))?,
                     Op::SetElem { o, i, v } => self.set_element(reg!(o), reg!(i), reg!(v))?,
@@ -1280,8 +1322,16 @@ impl Vm {
                     Op::Push { a, v } => self.push(reg!(a), reg!(v))?,
                     Op::Closure { d, f } => reg!(d) = self.closure(f as usize, reg!(env_reg)),
                     Op::DefineProp { o, k, v } => {
-                        self.rt
-                            .define(reg!(o), code.constants[k as usize], reg!(v), 0);
+                        let site = code.caches.get_unchecked(self.pc - 1);
+                        if !self.rt.cached_set(reg!(o), reg!(v), site.get()) {
+                            let (target, key) = (reg!(o), code.constants[k as usize]);
+                            let before = self.rt.shape_of(target);
+                            self.rt.define(target, key, reg!(v), 0);
+                            std::hint::black_box(before);
+                            if let Some(c) = self.rt.store_cache(target, key, before) {
+                                c.install(site);
+                            }
+                        }
                     }
                     Op::Iterable { d, s } => reg!(d) = self.iterable(reg!(s))?,
                     Op::Keys { d, s } => reg!(d) = self.for_in_keys(reg!(s))?,

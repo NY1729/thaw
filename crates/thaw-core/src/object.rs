@@ -5,7 +5,7 @@
 //!
 //! Every call here needs live arguments: the caller keeps them on the stack (or retained).
 
-use crate::heap::{CellType, Tracer};
+use crate::heap::{CellType, Heap, Tracer};
 use crate::value::Value;
 use crate::{Map, Runtime, OBJECT, SHAPE, SLOTS};
 
@@ -41,6 +41,12 @@ pub(crate) const SHAPE_TYPE: CellType = CellType {
         }
     }),
 };
+
+impl Object {
+    pub(crate) unsafe fn proto(&self) -> Value {
+        shape(self.shape).proto
+    }
+}
 
 impl Shape {
     fn trace(&self, t: &mut Tracer) {
@@ -203,6 +209,9 @@ impl Runtime {
     /// # Safety
     /// As for [`Runtime::set`].
     pub(crate) unsafe fn define(&mut self, o: Value, key: Value, value: Value, attrs: u8) {
+        if attrs & ACCESSOR != 0 {
+            self.epoch += 1;
+        }
         match index(o, key) {
             Some(i) if shape(object(o).shape).attrs[i] == attrs => *slot(o, i) = value,
             Some(i) => {
@@ -303,10 +312,44 @@ impl Runtime {
     /// # Safety
     /// `o` is a live object and `proto` a live object or null.
     pub(crate) unsafe fn set_proto(&mut self, o: Value, proto: Value) {
+        self.epoch += 1;
         let old = shape(object(o).shape);
         let (keys, attrs) = (old.keys.clone(), old.attrs.clone());
         object(o).shape = self.dictionary(proto, keys, attrs);
         std::hint::black_box((o, proto));
+    }
+
+    pub(crate) fn is_object(&self, v: Value) -> bool {
+        // SAFETY: a live cell.
+        v.as_cell()
+            .is_some_and(|p| unsafe { Heap::kind(p) } == OBJECT)
+    }
+
+    /// `o`'s own slot of `key` and its attributes.
+    pub(crate) unsafe fn find(&self, o: Value, key: Value) -> Option<(usize, u8)> {
+        index(o, key).map(|i| (i, shape(object(o).shape).attrs[i]))
+    }
+
+    pub(crate) unsafe fn slot(&self, o: Value, i: usize) -> *mut Value {
+        slot(o, i)
+    }
+
+    /// Give `o` the shape `to`, which has `count` properties.
+    pub(crate) unsafe fn grow(&mut self, o: Value, count: usize, to: Value) {
+        self.reserve(o, count);
+        object(o).shape = to;
+    }
+
+    pub(crate) unsafe fn is_dictionary(&self, o: Value) -> bool {
+        shape(object(o).shape).dictionary
+    }
+
+    /// Whether the shape `to` is `from` with one property added.
+    pub(crate) unsafe fn appended(&self, from: Value, to: Value) -> bool {
+        let (from, to) = (shape(from), shape(to));
+        from.proto == to.proto
+            && to.keys.len() == from.keys.len() + 1
+            && to.keys.starts_with(&from.keys)
     }
 
     /// Make room for `count` properties.
