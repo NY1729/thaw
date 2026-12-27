@@ -583,6 +583,9 @@ fn collect(young: bool) -> usize {
     }
     let _guard = InGc;
     crate::weak::release_kept();
+    // What an arena reset reclaimed is released lazily (`construct_derived`, extras pins); until then the queued
+    // handles are roots. A program that stops constructing would keep them for good, so release them here.
+    crate::host::drain_dropped_extras();
     // nodes dropped by a coroutine thread after it handed the registry back (thread backend) left dead entries
     if !young {
         gc_registry::sweep_stale();
