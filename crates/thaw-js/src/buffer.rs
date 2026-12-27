@@ -522,7 +522,13 @@ pub(crate) const BUFFER_PRELUDE: &str = r#"
     return this;
   });
   def(P, 'copy', function (target, ts, ss, se) {
-    ts = ts || 0; ss = ss || 0; se = se === undefined ? this.length : se;
+    if (!ArrayBuffer.isView(this)) throw argType('source', 'an instance of Buffer or Uint8Array', this);
+    if (!ArrayBuffer.isView(target)) throw argType('target', 'an instance of Buffer or Uint8Array', target);
+    var int = function (v, d) { if (v === undefined) return d; v = +v; return v !== v ? 0 : Math.trunc(v); };
+    ts = int(ts, 0); if (ts < 0) throw outOfRange('targetStart', '>= 0', ts);
+    ss = int(ss, 0); if (ss < 0 || ss > this.length) throw outOfRange('sourceStart', '>= 0 && <= ' + this.length, ss);
+    se = int(se, this.length); if (se < 0) throw outOfRange('sourceEnd', '>= 0', se);
+    se = Math.min(se, this.length);
     var n = Math.min(se - ss, target.length - ts);
     if (n <= 0) return 0;
     target.set(this.subarray(ss, ss + n), ts);
