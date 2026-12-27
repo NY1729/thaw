@@ -39,6 +39,31 @@ macro_rules! natives {
     };
 }
 
+/// The receiver and the search string of `includes`, `startsWith` and `endsWith`.
+unsafe fn searched(vm: &mut Vm, this: Value, pattern: Value) -> R<(Value, Value)> {
+    if ops::nullish(this) {
+        return Err(vm.error(
+            "TypeError",
+            "String.prototype method called on null or undefined",
+        ));
+    }
+    if vm.class(pattern).is_some() && !vm.callable(pattern) {
+        return Err(vm.error("Error", "unsupported: a pattern object"));
+    }
+    let s = vm.to_string(this)?;
+    Ok((s, vm.to_string(pattern)?))
+}
+
+/// An index into a string of `len` units: `otherwise` when not given, kept within the string.
+unsafe fn position(vm: &mut Vm, v: Value, otherwise: f64, len: usize) -> R<usize> {
+    let n = match v {
+        Value::UNDEFINED => otherwise,
+        v => vm.to_number(v)?,
+    };
+    // NaN and negative positions are 0
+    Ok((n.max(0.0) as usize).min(len))
+}
+
 /// The time value of the Date `o`.
 unsafe fn time_of(vm: &mut Vm, o: Value) -> R<Value> {
     let time = match vm.class(o) {
@@ -1430,6 +1455,29 @@ natives! {
         let i = if i.is_nan() { 0.0 } else { i.trunc() };
         let unit = (i >= 0.0).then(|| units(s).get(i as usize).copied()).flatten();
         Ok(vm.rt.string(unit.as_slice()))
+    },
+    StringProto "includes" |vm, _, this, args| {
+        let (s, needle) = searched(vm, this, arg(args, 0))?;
+        let from = position(vm, arg(args, 1), 0.0, units(s).len())?;
+        let hay = &units(s)[from..];
+        let found = units(needle).is_empty() || search(hay, units(needle)).is_some();
+        std::hint::black_box((s, needle));
+        Ok(Value::bool(found))
+    },
+    StringProto "startsWith" |vm, _, this, args| {
+        let (s, needle) = searched(vm, this, arg(args, 0))?;
+        let at = position(vm, arg(args, 1), 0.0, units(s).len())?;
+        let found = units(s)[at..].starts_with(units(needle));
+        std::hint::black_box((s, needle));
+        Ok(Value::bool(found))
+    },
+    StringProto "endsWith" |vm, _, this, args| {
+        let (s, needle) = searched(vm, this, arg(args, 0))?;
+        let len = units(s).len();
+        let end = position(vm, arg(args, 1), len as f64, len)?;
+        let found = units(s)[..end].ends_with(units(needle));
+        std::hint::black_box((s, needle));
+        Ok(Value::bool(found))
     },
     StringProto "indexOf" |vm, _, this, args| {
         if ops::nullish(this) {

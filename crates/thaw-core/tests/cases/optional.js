@@ -7,3 +7,6 @@ a.forEach(function (x, i, o) { if (i === 0) console.log(this.k, x, o.length); },
 console.log([Array.prototype.map, Array.prototype.indexOf, Array.prototype.includes, String.prototype.includes, String.prototype.startsWith, String.prototype.endsWith].map(f => f.length).join());
 var s = "hello";
 console.log(s.includes("l"), s.includes("h", 1), s.startsWith("he"), s.startsWith("l", 2), s.startsWith("h", -3), s.endsWith("lo"), s.endsWith("ll", 4), s.endsWith("o", -1), "a1".includes(1), String.prototype.includes.call(123, "2"));
+console.log("abc".includes("", 9), "abc".startsWith("", 9), "abc".endsWith("", -1), "abc".startsWith("c", "2"), "abc".startsWith("a", "-3"), "abc".endsWith("a", 1.9), "abc".endsWith("c", NaN), "abc".includes("a", NaN), "undefined!".includes(), "xx".endsWith("xxx"));
+for (var f of [() => String.prototype.includes.call(null, "a"), () => "a".startsWith(Symbol("x"))]) try { f(); } catch (e) { console.log(e.name); }
+console.log(["includes", "startsWith", "endsWith"].map(k => String.prototype[k].name + String.prototype[k].length).join());

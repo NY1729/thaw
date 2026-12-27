@@ -561,24 +561,6 @@
       for (; i >= 0; i--) if (s.slice(i, i + p.length) === p) return i;
       return -1;
     },
-    includes(search, position = undefined) {
-      plain(search);
-      return thisString(this).indexOf(text(search), position) !== -1;
-    },
-    startsWith(search, position = undefined) {
-      plain(search);
-      const s = thisString(this);
-      const p = text(search);
-      const at = relative(position < 0 ? 0 : position, s.length, 0);
-      return s.slice(at, at + p.length) === p;
-    },
-    endsWith(search, position = undefined) {
-      plain(search);
-      const s = thisString(this);
-      const p = text(search);
-      const end = relative(position < 0 ? 0 : position, s.length, s.length);
-      return end >= p.length && s.slice(end - p.length, end) === p;
-    },
     substring(start, end) {
       const s = thisString(this);
       let a = relative(start < 0 ? 0 : start, s.length, 0);
@@ -2484,4 +2466,10 @@
   const JSON = {};
   install(JSON, { stringify: stringify, parse: parse });
   core.global('JSON', JSON);
+  // the string searches are native for speed; a native function has no `name` or `length` of its own
+  for (const name of ['includes', 'startsWith', 'endsWith']) {
+    const f = String.prototype[name];
+    Object.defineProperty(f, 'name', { value: name, configurable: true });
+    Object.defineProperty(f, 'length', { value: 1, configurable: true });
+  }
 })(__core);
