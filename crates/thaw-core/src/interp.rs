@@ -221,6 +221,38 @@ pub(crate) mod helpers {
         (*vm).rt.concat(a, b).unwrap_or(Value::EMPTY)
     }
 
+    // Allocations, which throw nothing: what they are given is in registers, so it survives a collection.
+
+    pub(crate) unsafe extern "sysv64" fn object_bits(vm: *mut Vm, size: usize) -> Value {
+        let vm = &mut *vm;
+        vm.rt.object(vm.object_proto, size)
+    }
+
+    pub(crate) unsafe extern "sysv64" fn array_bits(vm: *mut Vm, size: usize) -> Value {
+        (*vm).array(size)
+    }
+
+    pub(crate) unsafe extern "sysv64" fn environment_bits(
+        vm: *mut Vm,
+        parent: Value,
+        size: usize,
+    ) -> Value {
+        (*vm).environment(parent, size)
+    }
+
+    pub(crate) unsafe extern "sysv64" fn closure_bits(
+        vm: *mut Vm,
+        function: usize,
+        env: Value,
+    ) -> Value {
+        (*vm).closure(function, env)
+    }
+
+    /// An element of an array literal; nonzero leaves it to the helper to throw.
+    pub(crate) unsafe extern "sysv64" fn push_bits(vm: *mut Vm, a: Value, v: Value) -> u32 {
+        u32::from((*vm).push(a, v).is_err())
+    }
+
     pub(crate) unsafe extern "sysv64" fn type_of_bits(vm: *mut Vm, v: Value) -> Value {
         let vm = &*vm;
         vm.names.types[vm.type_index(v)]

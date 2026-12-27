@@ -13,7 +13,8 @@ use std::cell::Cell;
 use crate::cache::Cache;
 use crate::compile::{Binary, Op, Unary};
 use crate::interp::helpers::{
-    call_helper, concat_bits, equals_bits, helper, return_helper, truthy_bits, type_of_bits,
+    array_bits, call_helper, closure_bits, concat_bits, environment_bits, equals_bits, helper,
+    object_bits, push_bits, return_helper, truthy_bits, type_of_bits,
 };
 use crate::interp::{layout, Vm};
 use crate::object::{
@@ -690,6 +691,51 @@ pub(crate) fn compile(
                         ; other:
                     );
                 }
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::NewObject { d, size } => {
+                dynasm!(a ; .arch x64 ; mov rdi, r12 ; mov esi, i32::from(size) ; mov rax, QWORD object_bits as *const () as i64 ; call rax ; mov [rbx + r(d)], rax);
+            }
+            Op::NewArray { d, size } => {
+                dynasm!(a ; .arch x64 ; mov rdi, r12 ; mov esi, i32::from(size) ; mov rax, QWORD array_bits as *const () as i64 ; call rax ; mov [rbx + r(d)], rax);
+            }
+            Op::PushEnv { size } => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rdi, r12
+                    ; mov rsi, [rbx + r(env_reg)]
+                    ; mov edx, i32::from(size)
+                    ; mov rax, QWORD environment_bits as *const () as i64
+                    ; call rax
+                    ; mov [rbx + r(env_reg)], rax
+                );
+            }
+            // an environment's first word is its parent
+            Op::PopEnv => {
+                dynasm!(a ; .arch x64 ; mov rax, [rbx + r(env_reg)] ; mov rax, [rax] ; mov [rbx + r(env_reg)], rax);
+            }
+            Op::Closure { d, f } => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rdi, r12
+                    ; mov esi, f as i32
+                    ; mov rdx, [rbx + r(env_reg)]
+                    ; mov rax, QWORD closure_bits as *const () as i64
+                    ; call rax
+                    ; mov [rbx + r(d)], rax
+                );
+            }
+            Op::Push { a: list, v } => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rdi, r12
+                    ; mov rsi, [rbx + r(list)]
+                    ; mov rdx, [rbx + r(v)]
+                    ; mov rax, QWORD push_bits as *const () as i64
+                    ; call rax
+                    ; test eax, eax
+                    ; jz =>next
+                );
                 call!(None::<dynasmrt::DynamicLabel>);
             }
             Op::Mov { d, s } => {
