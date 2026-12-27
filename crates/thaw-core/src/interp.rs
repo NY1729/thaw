@@ -62,30 +62,93 @@ pub(crate) enum Flow {
     Return(Value),
 }
 
-/// Run instruction `at` of the top frame for native code. 0: go on; 1: leave the native code; 2: `pc` moved, so
-/// branch.
-pub(crate) unsafe extern "sysv64" fn helper(vm: *mut Vm, at: usize) -> u32 {
+/// What native code does after a helper.
+#[repr(C)]
+pub(crate) struct Then {
+    /// 0: go on; 1: leave the native code; 2: `pc` moved, so branch; anything else: the address to continue at.
+    pub to: u64,
+    /// The registers that go with that address.
+    pub regs: *mut Value,
+}
+
+impl Then {
+    fn new(to: u64) -> Then {
+        Then {
+            to,
+            regs: std::ptr::null_mut(),
+        }
+    }
+}
+
+/// Continue in the top frame, natively if its code is compiled.
+unsafe fn switch(vm: &mut Vm) -> Then {
+    let frame = *vm.frames.last().expect("a frame");
+    match &(*frame.code).native {
+        Some(native) => Then {
+            to: native.address(vm.pc),
+            regs: vm.rt.heap.regs.as_mut_ptr().add(frame.base),
+        },
+        None => Then::new(1),
+    }
+}
+
+/// [`helper`] for `Call`, the frequent one of its kind, without the rest of `step` around it.
+pub(crate) unsafe extern "sysv64" fn call_helper(vm: *mut Vm, at: usize) -> Then {
+    let vm = &mut *vm;
+    let frame = *vm.frames.last().expect("a frame");
+    let Op::Call { d, base, argc } = (&(*frame.code).f.code)[at] else {
+        unreachable!("a call")
+    };
+    vm.pc = at + 1;
+    let (base, result) = (frame.base + base as usize, frame.base + d as usize);
+    match vm.enter(base, argc as usize, result, Value::EMPTY) {
+        Ok(true) => switch(vm),
+        Ok(false) => Then::new(0),
+        Err(thrown) => {
+            vm.thrown = Some(thrown);
+            Then::new(1)
+        }
+    }
+}
+
+/// [`helper`] for `Return`.
+pub(crate) unsafe extern "sysv64" fn return_helper(vm: *mut Vm, at: usize) -> Then {
+    let state = &mut *vm;
+    let frame = *state.frames.last().expect("a frame");
+    // a construction picks its result: `step` does that
+    if frame.new_target != Value::EMPTY || state.frames.len() <= state.depth + 1 {
+        return helper(vm, at);
+    }
+    let Op::Return { s } = (&(*frame.code).f.code)[at] else {
+        unreachable!("a return")
+    };
+    let value = state.rt.heap.regs[frame.base + s as usize];
+    state.frames.pop();
+    state.pc = frame.pc;
+    let caller = state.frames.last().expect("a caller");
+    state.rt.heap.top = caller.base + (&(*caller.code).f).registers as usize;
+    state.rt.heap.regs[frame.result] = value;
+    switch(state)
+}
+
+/// Run instruction `at` of the top frame for native code.
+pub(crate) unsafe extern "sysv64" fn helper(vm: *mut Vm, at: usize) -> Then {
     let vm = &mut *vm;
     let frame = *vm.frames.last().expect("a frame");
     let code = &*frame.code;
     let r = vm.rt.heap.regs.as_mut_ptr().add(frame.base);
     vm.pc = at + 1;
     match vm.step(&frame, code, r, vm.depth, code.f.code[at]) {
-        Ok(Flow::Next) => {
-            if vm.pc == at + 1 {
-                0
-            } else {
-                2
-            }
-        }
-        Ok(Flow::Reload) => 1,
+        Ok(Flow::Next) => Then::new(if vm.pc == at + 1 { 0 } else { 2 }),
+        // another frame: stay native if its code is compiled
+        Ok(Flow::Reload) => switch(vm),
         Ok(Flow::Return(value)) => {
             vm.returned = Some(value);
-            1
+            Then::new(1)
         }
         Err(thrown) => {
             vm.thrown = Some(thrown);
-            1
+            Then::new(1)
         }
     }
 }

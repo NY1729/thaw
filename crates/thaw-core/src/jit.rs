@@ -11,7 +11,7 @@ use std::cell::Cell;
 
 use crate::cache::Cache;
 use crate::compile::{Binary, Op, Unary};
-use crate::interp::{helper, truthy_bits, Vm};
+use crate::interp::{call_helper, helper, return_helper, truthy_bits, Vm};
 use crate::object::{CAPACITY_OFFSET, INLINE_OFFSET};
 use crate::value::{Value, NOT_CELL};
 use crate::OBJECT;
@@ -25,6 +25,11 @@ pub(crate) struct Native {
 type Entry = unsafe extern "sysv64" fn(*mut Vm, *mut Value, *const u8);
 
 impl Native {
+    /// Where instruction `pc` starts, to continue there from other native code.
+    pub fn address(&self, pc: usize) -> u64 {
+        self.buffer.ptr(self.offsets[pc]) as u64
+    }
+
     /// Run the top frame, whose registers are at `regs`, from instruction `pc`.
     ///
     /// # Safety
@@ -42,6 +47,8 @@ pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) 
     let mut a = Assembler::new().ok()?;
     let labels: Vec<_> = (0..=code.len()).map(|_| a.new_dynamic_label()).collect();
     let exit = a.new_dynamic_label();
+    // into another function's code: all of it uses the same native frame
+    let switch = a.new_dynamic_label();
     let int_tag = Value::int(0).bits() as i64;
     let tag = (Value::int(0).bits() >> 48) as i32;
     // rbx: the frame's registers, r12: the VM
@@ -70,18 +77,23 @@ pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) 
         }
         // run it in Rust; `target` is where the instruction goes if it does not fall through
         macro_rules! call {
-            ($target:expr) => {{
+            ($target:expr) => {
+                call!($target, helper)
+            };
+            ($target:expr, $helper:ident) => {{
                 dynasm!(a
                     ; .arch x64
                     ; mov rdi, r12
                     ; mov esi, at as i32
-                    ; mov rax, QWORD helper as *const () as i64
+                    ; mov rax, QWORD $helper as *const () as i64
                     ; call rax
-                    ; cmp eax, 1
+                    ; cmp rax, 1
                     ; je =>exit
+                    ; cmp rax, 2
+                    ; ja =>switch
                 );
                 if let Some(target) = $target {
-                    dynasm!(a ; .arch x64 ; cmp eax, 2 ; je =>target);
+                    dynasm!(a ; .arch x64 ; je =>target);
                 }
             }};
         }
@@ -301,6 +313,8 @@ pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) 
                 call!(Some(labels[to as usize]))
             }
             Op::Next { .. } => call!(Some(labels[at + 2])),
+            Op::Call { .. } => call!(None::<dynasmrt::DynamicLabel>, call_helper),
+            Op::Return { .. } => call!(None::<dynasmrt::DynamicLabel>, return_helper),
             // the operand of the instruction before, which its helper call consumes
             Op::Rhs { .. } => {}
             _ => call!(None::<dynasmrt::DynamicLabel>),
@@ -309,6 +323,10 @@ pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) 
     dynasm!(a
         ; .arch x64
         ; =>labels[code.len()]
+        ; jmp =>exit
+        ; =>switch
+        ; mov rbx, rdx
+        ; jmp rax
         ; =>exit
         ; add rsp, 8
         ; pop r13
