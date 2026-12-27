@@ -1035,6 +1035,18 @@ impl Interp {
         job
     }
 
+    pub(crate) fn queued_jobs(&self) -> usize {
+        self.rt.micro.borrow().len()
+    }
+
+    /// Moves the jobs queued since `queued_jobs` returned `mark` to the head of the queue (their runtime
+    /// entries are interchangeable, so the caller only has to move as many of those).
+    pub(crate) fn promote_jobs_since(&mut self, mark: usize) {
+        let mut jobs = self.rt.micro.borrow_mut();
+        let new = jobs.len().saturating_sub(mark);
+        jobs.rotate_right(new);
+    }
+
     pub(crate) fn job_queue_id(&self) -> u64 {
         self.rt.micro.id
     }
@@ -1427,11 +1439,6 @@ impl Interp {
         )
     }
 
-    /// Run `f` from the next timer round (keeps the loop alive until it has run).
-    pub(crate) fn defer_tick(&mut self, f: Value) -> R<()> {
-        self.add_timer(&[f, Value::Number(0.0)], false).map(|_| ())
-    }
-
     /// `setImmediate(cb, ...args)`.
     fn add_immediate(&mut self, a: &[Value]) -> R<Value> {
         let cb = arg(a, 0);
@@ -1460,11 +1467,6 @@ impl Interp {
             async_id,
         });
         Ok(Value::Object(obj))
-    }
-
-    /// Run `f` in the next immediate round (no timer delay: the loop does not sleep first).
-    pub(crate) fn defer_immediate(&mut self, f: Value) -> R<()> {
-        self.add_immediate(&[f]).map(|_| ())
     }
 
     fn add_timer(&mut self, args: &[Value], repeat: bool) -> R<Value> {
@@ -2012,7 +2014,11 @@ impl Interp {
 
     /// Referenced timers/immediates or queued jobs remain.
     pub fn work_pending(&self) -> bool {
-        self.loop_alive() || self.has_job_work() || !self.rt.held_rejections.is_empty()
+        // `unhandled`: a rejection settled from outside a job (a bridged native Promise) has no job to report it
+        self.loop_alive()
+            || self.has_job_work()
+            || !self.rt.unhandled.is_empty()
+            || !self.rt.held_rejections.is_empty()
     }
 
     fn report_held_rejections(&mut self) -> R<()> {
@@ -2041,6 +2047,7 @@ impl Interp {
             || self.stdin_live()
             || self.ipc_live()
             || crate::napi_bridge::pending()
+            || crate::host::native_bridge_live()
             || crate::atomics::delivery_pending(self.realm_id)
             || crate::vm::owned_jobs_pending(self.realm_id)
     }
@@ -2062,11 +2069,15 @@ impl Interp {
             || crate::host::native_servers_live()
             || crate::atomics::async_pending()
             || crate::napi_bridge::pending()
+            || crate::host::native_bridge_live()
     }
 
     /// Call the shim-installed `globalThis.__thaw_poll_platform_events` (async zlib jobs, child process output and exits),
     /// then hand pending worker events to `globalThis.__thaw_worker_dispatch`.
     fn poll_platform_events(&mut self) -> R<()> {
+        if crate::host::native_bridge_live() {
+            crate::host::drain_native();
+        }
         crate::napi_bridge::poll();
         self.io_poll(0)?;
         self.poll_process_signals()?;

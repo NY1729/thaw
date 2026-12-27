@@ -8028,56 +8028,152 @@ fn decode_callback_wire(it: &mut Interp, text: &str) -> R<Value> {
     }
 }
 
-/// A JS Promise that settles when the compiled side's native Promise `promise` does.
-fn native_promise_value(it: &mut Interp, promise: usize, finish: usize) -> R<Value> {
-    let p = it.new_promise();
-    native_promise_mark_handled(promise);
-    poll_native_promise(it, p.clone(), promise, finish, 0)?;
-    Ok(Value::Object(p))
-}
-
-/// Polls a compiled-side Promise from the JS loop: the first `IMMEDIATE_POLLS` checks ride the immediate queue (the
-/// loop never sleeps before one), later ones a 1 ms timer so a long native wait does not spin a core.
-const IMMEDIATE_POLLS: u32 = 256;
-
-fn poll_native_promise(
-    it: &mut Interp,
+/// A compiled Promise a JS Promise is waiting on (see `native_promise_value`).
+struct NativeBridge {
+    id: usize,
+    package: usize,
+    /// The vm context that made the JS Promise, if it was not the package's own realm.
+    vm_tag: Option<u16>,
     p: Obj,
     promise: usize,
     finish: usize,
-    attempt: u32,
-) -> R<()> {
-    let check = it.native(move |it, _, _| {
-        let state = native_promise_state(promise);
-        if state == 0 {
-            return poll_native_promise(it, p.clone(), promise, finish, attempt + 1)
-                .map(|()| Value::Undefined);
-        }
-        let finish_fn: Adapter = unsafe { std::mem::transmute(finish) };
-        let result = thaw_arena::with_thread_stack_guard(|| unsafe {
-            finish_fn(promise as *const c_void, ptr::null())
-        });
-        match take_callback_result(it, result) {
-            Err(Ctl::Throw(e)) => it.reject_promise(&p, e),
-            Err(other) => return Err(other),
-            Ok(_) if state == 2 => {
-                it.reject_promise(&p, Value::str("native Promise rejected"));
-            }
-            Ok(None) => it.resolve_promise(&p, Value::Undefined)?,
-            Ok(Some(text)) => match decode_callback_wire(it, &text) {
-                Ok(v) => it.resolve_promise(&p, v)?,
-                Err(Ctl::Throw(e)) => it.reject_promise(&p, e),
-                Err(other) => return Err(other),
-            },
-        }
-        drain_result_releases();
-        Ok(Value::Undefined)
-    });
-    if attempt < IMMEDIATE_POLLS {
-        it.defer_immediate(check)
-    } else {
-        it.defer_tick(check)
+}
+
+thread_local! {
+    static NATIVE_BRIDGES: RefCell<Vec<NativeBridge>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A JS Promise that settles when the compiled side's native Promise `promise` does: at once when it already
+/// has, else from a reaction on it (no polling).
+fn native_promise_value(it: &mut Interp, promise: usize, finish: usize) -> R<Value> {
+    let p = it.new_promise();
+    if native_promise_state(promise) != 0 {
+        native_promise_mark_handled(promise);
+        complete_native_bridge(it, &p, promise, finish)?;
+        return Ok(Value::Object(p));
     }
+    // a pending promise means a runtime is linked, so its absence is a link error: never settle early
+    let Some(subscribe) = runtime_symbol(c"thaw_promise_subscribe") else {
+        return it.throw_error("Error", "thaw_promise_subscribe is not linked");
+    };
+    ensure_js_job_hooks();
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let bridge = NativeBridge {
+        id,
+        package: package_of_queue(it.job_queue_id())
+            .unwrap_or_else(|| LAST_PACKAGE.with(Cell::get)),
+        vm_tag: it.is_vm.then(|| crate::vm::tag_of(it.realm_id)),
+        p: p.clone(),
+        promise,
+        finish,
+    };
+    NATIVE_BRIDGES.with(|b| b.borrow_mut().push(bridge));
+    // SAFETY: the symbol is the compiled runtime's `thaw_promise_subscribe`; the "frame" is the bridge id, which
+    // the runtime only hands back to `native_bridge_settled`.
+    unsafe {
+        std::mem::transmute::<
+            *mut c_void,
+            unsafe extern "C" fn(*mut c_void, extern "C" fn(*mut u8, *const u8), *mut u8) -> u8,
+        >(subscribe)(promise as *mut c_void, native_bridge_settled, id as *mut u8);
+    }
+    Ok(Value::Object(p))
+}
+
+/// The reaction on a bridged native Promise: it holds that reaction's place in the microtask queue, so the jobs
+/// resolving the JS Promise queues run there (Node: `await nativePromise` is one job, not two).
+extern "C" fn native_bridge_settled(id: *mut u8, _result: *const u8) {
+    let bridge = NATIVE_BRIDGES.with(|b| {
+        let mut b = b.borrow_mut();
+        let at = b.iter().position(|x| x.id == id as usize)?;
+        Some(b.remove(at))
+    });
+    let Some(bridge) = bridge else {
+        return;
+    };
+    in_native_slot(|| {
+        // entering a package makes it the default realm: put the program's back
+        let last = LAST_PACKAGE.with(Cell::get);
+        let _ = with_package(bridge.package, |p| {
+            let complete = |it: &mut Interp| {
+                let mark = it.queued_jobs();
+                let result = complete_native_bridge(it, &bridge.p, bridge.promise, bridge.finish);
+                it.promote_jobs_since(mark);
+                end_on_fatal(it, result);
+            };
+            match bridge.vm_tag {
+                Some(tag) => {
+                    crate::vm::on_realm(&mut p.interp, tag, complete);
+                }
+                None => complete(&mut p.interp),
+            }
+            Ok(())
+        });
+        LAST_PACKAGE.with(|l| l.set(last));
+    });
+}
+
+/// Settles `p` from the settled native Promise `promise` (converted by the adapter `finish`).
+fn complete_native_bridge(it: &mut Interp, p: &Obj, promise: usize, finish: usize) -> R<()> {
+    let state = native_promise_state(promise);
+    let finish_fn: Adapter = unsafe { std::mem::transmute(finish) };
+    let result = thaw_arena::with_thread_stack_guard(|| unsafe {
+        finish_fn(promise as *const c_void, ptr::null())
+    });
+    match take_callback_result(it, result) {
+        Err(Ctl::Throw(e)) => it.reject_promise(p, e),
+        Err(other) => return Err(other),
+        Ok(_) if state == 2 => {
+            it.reject_promise(p, Value::str("native Promise rejected"));
+        }
+        Ok(None) => it.resolve_promise(p, Value::Undefined)?,
+        Ok(Some(text)) => match decode_callback_wire(it, &text) {
+            Ok(v) => it.resolve_promise(p, v)?,
+            Err(Ctl::Throw(e)) => it.reject_promise(p, e),
+            Err(other) => return Err(other),
+        },
+    }
+    drain_result_releases();
+    Ok(())
+}
+
+fn runtime_symbol(name: &std::ffi::CStr) -> Option<*mut c_void> {
+    let sym = crate::host_symbol(name);
+    (!sym.is_null()).then_some(sym)
+}
+
+/// Runs `f` as the running microtask's continuation: the native continuations and jobs it queues run next.
+fn in_native_slot(f: impl FnOnce()) {
+    extern "C" fn run<F: FnOnce()>(context: *mut c_void) {
+        // SAFETY: `context` is the `Option<F>` below, alive for the whole call.
+        if let Some(f) = unsafe { &mut *context.cast::<Option<F>>() }.take() {
+            f();
+        }
+    }
+    fn call<F: FnOnce()>(sym: *mut c_void, f: F) {
+        let mut f = Some(f);
+        // SAFETY: the symbol is the compiled runtime's `thaw_runtime_run_in_slot`.
+        unsafe {
+            std::mem::transmute::<
+                *mut c_void,
+                extern "C" fn(extern "C" fn(*mut c_void), *mut c_void),
+            >(sym)(run::<F>, (&raw mut f).cast());
+        }
+    }
+    match runtime_symbol(c"thaw_runtime_run_in_slot") {
+        Some(sym) => call(sym, f),
+        None => f(),
+    }
+}
+
+/// A JS Promise waits on a native one that the compiled runtime can still settle: a JS loop must keep
+/// running that runtime.
+pub(crate) fn native_bridge_live() -> bool {
+    !NATIVE_BRIDGES.with(|b| b.borrow().is_empty())
+        && runtime_symbol(c"thaw_runtime_async_work_pending").is_some_and(|sym| {
+            // SAFETY: the symbol is the compiled runtime's `extern "C" fn() -> u8`.
+            unsafe { std::mem::transmute::<*mut c_void, extern "C" fn() -> u8>(sym)() != 0 }
+        })
 }
 
 #[cfg(test)]
@@ -8096,7 +8192,7 @@ pub(crate) static TEST_SERVER_POLL: std::sync::Mutex<Option<extern "C" fn() -> u
 /// One drain of the compiled runtime's native continuations (`thaw_runtime_run_until_idle`).
 /// True when a continuation ran. Missing symbol (no compiled runtime, e.g. tests): no progress.
 #[cfg(unix)]
-fn drain_native() -> bool {
+pub(crate) fn drain_native() -> bool {
     // SAFETY: the symbol is the compiled runtime's `extern "C" fn() -> usize`, looked up like the other natives.
     unsafe {
         let sym = crate::host_symbol(c"thaw_runtime_run_until_idle");
@@ -8108,7 +8204,7 @@ fn drain_native() -> bool {
 }
 
 #[cfg(not(unix))]
-fn drain_native() -> bool {
+pub(crate) fn drain_native() -> bool {
     false
 }
 
@@ -8304,12 +8400,11 @@ fn abort_native_pending_work() {}
 pub(crate) fn drain_native_continuations(it: &mut Interp) -> bool {
     let http = poll_native_servers();
     let ran = drain_native();
-    let awaited = settle_handle_watches(it);
     // Node ends the process at the first drain that leaves a rejection unhandled, before a later timer runs
     if native_unhandled_failure() {
         it.yielded = true;
     }
-    ran || awaited || (http & 2) != 0
+    ran || (http & 2) != 0
 }
 
 thread_local! {
@@ -8431,22 +8526,11 @@ fn register_js_job_hooks() {
     }
 }
 
-/// One non-blocking pass over every realm for a native wait: settles watched Promises and turns each realm that
-/// has work. Answers 2 when a watched Promise settled (native continuations are queued: poll again at once), 1
-/// while a realm has work, 3 when only a Promise is watched (the wait must still wake to look again if it sleeps
-/// on file descriptors), else 0 (nothing in thaw-js can make progress, so a wait that can never finish ends).
+/// One non-blocking pass over every realm for a native wait. Answers 1 while a realm has work, else 0 (nothing
+/// in thaw-js can make progress, so a wait that can never finish ends). Watched Promises settle from their own
+/// reactions, which are jobs in the runtime's queue.
 pub(crate) extern "C" fn js_turn_hook() -> u8 {
-    let settled = pump_watches();
-    let ran = drive_other_realms_once(std::ptr::null());
-    if settled > 0 {
-        2
-    } else if ran {
-        1
-    } else if WATCHES.with(|w| !w.borrow().is_empty()) {
-        3
-    } else {
-        0
-    }
+    u8::from(drive_other_realms_once(std::ptr::null()))
 }
 
 #[cfg(not(unix))]
@@ -8470,14 +8554,12 @@ pub(crate) fn native_checkpoint() {}
 
 #[cfg(unix)]
 fn native_promise_state(promise: usize) -> u8 {
-    // SAFETY: both symbols are the compiled runtime's, looked up like the retired-engine host does.
+    // SAFETY: the symbol is the compiled runtime's, looked up like the retired-engine host does.
     unsafe {
-        let poll = crate::host_symbol(c"thaw_runtime_poll_one");
         let state = crate::host_symbol(c"thaw_promise_state");
-        if poll.is_null() || state.is_null() {
+        if state.is_null() {
             return 1;
         }
-        std::mem::transmute::<*mut c_void, extern "C" fn() -> u8>(poll)();
         std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_void) -> u8>(state)(
             promise as *const c_void,
         )
@@ -9430,6 +9512,7 @@ struct HostTls {
     aot_pairs: aot_derived::Parked,
     last_frame: Option<(String, String)>,
     watches: Vec<Watch>,
+    native_bridges: Vec<NativeBridge>,
     heap: crate::heap_limit::State,
     contexts: std::mem::ManuallyDrop<HashMap<u32, crate::vm::VmSlot>>,
     sandboxes: std::mem::ManuallyDrop<HashMap<usize, crate::Obj>>,
@@ -9474,6 +9557,7 @@ pub(crate) fn park_host_tls(key: usize) {
         aot_pairs: aot_derived::take(),
         last_frame: LAST_FRAME.with(|c| std::mem::take(&mut *c.borrow_mut())),
         watches: WATCHES.with(|c| std::mem::take(&mut *c.borrow_mut())),
+        native_bridges: NATIVE_BRIDGES.with(|c| std::mem::take(&mut *c.borrow_mut())),
         heap: crate::heap_limit::take(),
         contexts: crate::vm::take_contexts(),
         sandboxes: crate::vm::take_sandboxes(),
@@ -9521,6 +9605,7 @@ pub(crate) fn adopt_host_tls(key: usize) {
         aot_pairs,
         last_frame,
         watches,
+        native_bridges,
         heap,
         contexts,
         sandboxes,
@@ -9559,6 +9644,7 @@ pub(crate) fn adopt_host_tls(key: usize) {
     aot_derived::restore(aot_pairs);
     drop(LAST_FRAME.with(|c| c.replace(last_frame)));
     drop(WATCHES.with(|c| c.replace(watches)));
+    drop(NATIVE_BRIDGES.with(|c| c.replace(native_bridges)));
 }
 
 /// Where a "not loaded" package lookup failed: the thread, and what is loaded there.
@@ -9908,15 +9994,17 @@ pub extern "C" fn thaw_tjs_run_event_loop() -> i32 {
     // the runtime hook table is per thread: make sure this thread has it before the first check
     ensure_js_job_hooks();
     let mut fatal = false;
+    let watching = || !WATCHES.with(|w| w.borrow().is_empty());
+    let mut watched = false;
     loop {
         // the compiled http server (if any) is serviced here too, so a routed build with no JS timers still answers
         let http = poll_native_servers();
         let servers_live = (http & 1) != 0;
         let http_ran = (http & 2) != 0;
-        let settled = pump_watches();
-        // a settled watch resumes the compiled async code queued on the native side, which may watch new promises;
-        // a live server's accept watchers progress only through this drain
-        let drained = ((settled > 0 || servers_live) && drain_native()) || http_ran;
+        // a reaction that settled a watch last round queued compiled async code, which may watch new promises; a
+        // live server's accept watchers progress only through this drain
+        let watched_last = std::mem::replace(&mut watched, watching());
+        let drained = ((watched || watched_last || servers_live) && drain_native()) || http_ran;
         let count = PACKAGES.with(|ps| ps.borrow().len());
         let mut ran_any = false;
         let mut yielded_any = false;
@@ -9985,8 +10073,6 @@ pub extern "C" fn thaw_tjs_run_event_loop() -> i32 {
                 Ok(_) => {}
             }
         }
-        // ponytail: a long timer keeps a package's loop alive, so a watch whose promise settles only through jobs
-        // waits until that loop returns; pumping from inside the turn hook would re-enter `with_package`. Upgrade: pump there.
         if exited {
             break;
         }
@@ -9999,12 +10085,11 @@ pub extern "C" fn thaw_tjs_run_event_loop() -> i32 {
         if fatal {
             break;
         }
-        if servers_live && !ran_any && !yielded_any && settled == 0 && !drained {
+        if servers_live && !ran_any && !yielded_any && !drained {
             // ponytail: 1 ms poll like retired-engine api.rs:1821; upgrade = block in the runtime fd poll
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let watching = WATCHES.with(|w| !w.borrow().is_empty());
-        if !(settled != 0 || drained || yielded_any || servers_live || (ran_any && watching)) {
+        if !(drained || yielded_any || servers_live || (ran_any && (watched || watching()))) {
             break;
         }
     }
@@ -10525,7 +10610,10 @@ fn pending_marker_json(id: i64) -> String {
 pub type SettleFn = extern "C" fn(*mut c_void, *const c_char, *const c_char);
 
 struct Watch {
+    id: usize,
     package: usize,
+    /// Held so the watched Promise (and with it the reaction) outlives its last JS reference.
+    #[allow(dead_code)]
     promise: Value,
     native: *mut c_void,
     settle: SettleFn,
@@ -10534,12 +10622,89 @@ struct Watch {
 }
 
 thread_local! {
-    /// Pending promises compiled code watches (`thaw_tjs_watch_promise`); `pump_watches` settles them.
+    /// Pending promises compiled code watches (`thaw_tjs_watch_promise`); a reaction on each settles them.
     static WATCHES: RefCell<Vec<Watch>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Settles `native` from a reaction on `promise`: it runs as the awaiting frame's microtask, so the native
+/// continuations it releases take the reaction's place in the queue.
+fn watch(
+    package: usize,
+    promise: Value,
+    native: *mut c_void,
+    settle: SettleFn,
+    handle_result: bool,
+) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let target = promise.clone();
+    WATCHES.with(|w| {
+        w.borrow_mut().push(Watch {
+            id,
+            package,
+            promise,
+            native,
+            settle,
+            handle_result,
+        })
+    });
+    // registering is not a call into the package: the program's default realm stays
+    let last = LAST_PACKAGE.with(Cell::get);
+    let registered = with_package(package, |p| {
+        let fulfilled = p.interp.native(move |it, _, a| {
+            settle_watch(it, id, Ok(a.first().cloned().unwrap_or(Value::Undefined)));
+            Ok(Value::Undefined)
+        });
+        let rejected = p.interp.native(move |it, _, a| {
+            settle_watch(it, id, Err(a.first().cloned().unwrap_or(Value::Undefined)));
+            Ok(Value::Undefined)
+        });
+        p.interp.promise_then_native(&target, fulfilled, rejected);
+        Ok(())
+    });
+    LAST_PACKAGE.with(|l| l.set(last));
+    if let Err(e) = registered {
+        WATCHES.with(|w| w.borrow_mut().retain(|w| w.id != id));
+        settle_native(native, settle, Err(e.to_string()));
+    }
+}
+
+/// What a watch settles its native promise with.
+fn watch_outcome(
+    it: &mut Interp,
+    package: usize,
+    handle_result: bool,
+    state: Result<Value, Value>,
+) -> Result<String, String> {
+    match state {
+        Ok(v) if handle_result => Ok(store_handle(package, v).to_string()),
+        Ok(v) => from_value(it, &v, 0)
+            .map(|n| n.to_json_keeping_undefined())
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(match frame_error(it, &e).ok().flatten() {
+            Some((_, framed, _)) => framed,
+            None => from_value(it, &e, 0)
+                .map(|n| n.to_json())
+                .unwrap_or_default(),
+        }),
+    }
+}
+
+fn settle_watch(it: &mut Interp, id: usize, state: Result<Value, Value>) {
+    let found = WATCHES.with(|w| {
+        let mut w = w.borrow_mut();
+        let at = w.iter().position(|x| x.id == id)?;
+        Some(w.remove(at))
+    });
+    let Some(w) = found else {
+        return;
+    };
+    let result = watch_outcome(it, w.package, w.handle_result, state);
+    in_native_slot(|| settle_native(w.native, w.settle, result));
+}
+
 /// Watch the Promise behind a `\u{4}` call's pending handle: `settle` runs once it leaves Pending, after the
-/// queued jobs of its package have drained (see `pump_watches`).
+/// Promise leaves Pending.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_watch_promise(handle: i64, native: *mut c_void, settle: SettleFn) {
     ensure_js_job_hooks();
@@ -10550,15 +10715,7 @@ pub extern "C" fn thaw_tjs_watch_promise(handle: i64, native: *mut c_void, settl
         slot(handle as u64)
     };
     match entry {
-        Some((package, promise)) => WATCHES.with(|w| {
-            w.borrow_mut().push(Watch {
-                package,
-                promise,
-                native,
-                settle,
-                handle_result: false,
-            })
-        }),
+        Some((package, promise)) => watch(package, promise, native, settle, false),
         None => settle_native(
             native,
             settle,
@@ -10568,7 +10725,7 @@ pub extern "C" fn thaw_tjs_watch_promise(handle: i64, native: *mut c_void, settl
 }
 
 /// `await <JsValue>` of compiled code: links `native` (a fresh native promise) to the value behind `handle`.
-/// A Promise settles `native` once it leaves Pending (see `pump_watches`), a plain value at once; either way the
+/// A Promise settles `native` once it leaves Pending (see `watch`), a plain value at once; either way the
 /// result is a new handle id as decimal text. The input handle stays the caller's.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_watch_handle(handle: i64, native: *mut c_void, settle: SettleFn) {
@@ -10625,17 +10782,15 @@ fn watch_handle(handle: i64, native: *mut c_void, settle: SettleFn, only_thenabl
         }
         return !only_thenable;
     }
-    let watch = Watch {
-        package,
-        promise: value,
-        native,
-        settle,
-        handle_result: true,
-    };
     // already settled: `await` resumes on the next native tick, as in Node, not after the native microtasks drain
-    match watch_outcome(&watch) {
+    let settled = with_package(package, |p| {
+        Ok(p.interp
+            .promise_state(&value)
+            .map(|state| watch_outcome(&mut p.interp, package, true, state)))
+    });
+    match settled {
         Ok(Some(result)) => settle_native(native, settle, result),
-        _ => WATCHES.with(|w| w.borrow_mut().push(watch)),
+        _ => watch(package, value, native, settle, true),
     }
     true
 }
@@ -10656,126 +10811,6 @@ fn settle_native(native: *mut c_void, settle: SettleFn, result: Result<String, S
     );
     // SAFETY: `error` is null or the arena string made above, no longer used by the settler.
     unsafe { thaw_arena::destroy_string(error) };
-}
-
-/// From a loop turn of the realm `it` (which a realm's own loop keeps running while it waits on native work):
-/// settles the `await <JsValue>` watches (`thaw_tjs_watch_handle`) whose Promise has left Pending. They need no
-/// realm to convert the value (a handle is stored by id), so no re-entry into `with_package` is needed.
-/// Returns whether any settled.
-fn settle_handle_watches(it: &mut Interp) -> bool {
-    let watches = WATCHES.with(|w| std::mem::take(&mut *w.borrow_mut()));
-    if watches.is_empty() {
-        return false;
-    }
-    let mut waiting = Vec::new();
-    let mut settled = Vec::new();
-    for w in watches {
-        match it.promise_state(&w.promise).filter(|_| w.handle_result) {
-            Some(Ok(v)) => {
-                let id = store_handle(w.package, v).to_string();
-                settled.push((w, Ok(id)));
-            }
-            Some(Err(e)) => {
-                let text = match frame_error(it, &e).ok().flatten() {
-                    Some((_, framed, _)) => framed,
-                    None => from_value(it, &e, 0)
-                        .map(|n| n.to_json())
-                        .unwrap_or_default(),
-                };
-                settled.push((w, Err(text)));
-            }
-            None => waiting.push(w),
-        }
-    }
-    WATCHES.with(|w| {
-        let mut cur = w.borrow_mut();
-        waiting.append(&mut cur);
-        *cur = waiting;
-    });
-    let any = !settled.is_empty();
-    for (w, result) in settled {
-        settle_native(w.native, w.settle, result);
-    }
-    any
-}
-
-/// Drain the jobs of every package with a watched promise, then settle the watches that left Pending.
-/// A no-op while nothing is watched, so plain calls behave as before. Returns how many watches settled.
-fn pump_watches() -> usize {
-    let mut packages: Vec<usize> = WATCHES.with(|w| w.borrow().iter().map(|x| x.package).collect());
-    if packages.is_empty() {
-        return 0;
-    }
-    packages.sort_unstable();
-    packages.dedup();
-    // Promise jobs first: a watched Promise they settle queues a native continuation that must run before any
-    // pending nextTick (Node: an ES module body runs in a microtask). Ticks run only when no watch settled.
-    for micro_only in [true, false] {
-        for &package in &packages {
-            if let Err(e) = with_package(package, |p| {
-                if micro_only {
-                    p.interp.run_micro_jobs()
-                } else {
-                    p.interp.run_jobs()
-                }
-                .map_err(|c| classify(&mut p.interp, c))
-            }) {
-                eprintln!("{e}");
-            }
-        }
-        let settled = settle_watches();
-        if settled > 0 {
-            return settled;
-        }
-    }
-    0
-}
-
-/// The result a watch settles its native promise with; `None` while the watched Promise is pending.
-fn watch_outcome(w: &Watch) -> Result<Option<Result<String, String>>, HostError> {
-    with_package(w.package, |p| {
-        let Some(state) = p.interp.promise_state(&w.promise) else {
-            return Ok(None);
-        };
-        Ok(Some(match state {
-            Ok(v) if w.handle_result => Ok(store_handle(w.package, v).to_string()),
-            Ok(v) => from_value(&mut p.interp, &v, 0)
-                .map(|n| n.to_json_keeping_undefined())
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(match frame_error(&mut p.interp, &e).ok().flatten() {
-                Some((_, framed, _)) => framed,
-                None => from_value(&mut p.interp, &e, 0)
-                    .map(|n| n.to_json())
-                    .unwrap_or_default(),
-            }),
-        }))
-    })
-}
-
-/// Settle every watched Promise that left Pending; returns how many settled.
-fn settle_watches() -> usize {
-    let watches = WATCHES.with(|w| std::mem::take(&mut *w.borrow_mut()));
-    let mut waiting = Vec::new();
-    let mut settled = Vec::new();
-    for w in watches {
-        let state = watch_outcome(&w);
-        match state {
-            Ok(None) => waiting.push(w),
-            Ok(Some(result)) => settled.push((w, result)),
-            Err(e) => settled.push((w, Err(e.to_string()))),
-        }
-    }
-    // keep the still-pending watches (in order) and any added while settling; settle outside the borrow
-    WATCHES.with(|w| {
-        let mut cur = w.borrow_mut();
-        waiting.append(&mut cur);
-        *cur = waiting;
-    });
-    let count = settled.len();
-    for (w, result) in settled {
-        settle_native(w.native, w.settle, result);
-    }
-    count
 }
 
 /// Call `"<package>::<export>"` with a JSON array of arguments; the result is JSON text.

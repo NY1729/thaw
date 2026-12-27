@@ -687,6 +687,7 @@ thaw_runtime_report_uncaught
 thaw_runtime_report_unhandled
 thaw_runtime_report_unhandled_rejection
 thaw_runtime_run
+thaw_runtime_run_in_slot
 thaw_runtime_run_one_event
 thaw_runtime_run_until_idle
 thaw_runtime_run_until_resolved
