@@ -1522,47 +1522,89 @@ fn ast_block_has_value_return(statements: &[swc_ecma_ast::Stmt]) -> bool {
     })
 }
 
-/// A function declaration whose prototype chain the program rewires (`Object.setPrototypeOf(F, Base)` or
-/// `Object.setPrototypeOf(F.prototype, Base.prototype)`, also through `Reflect`) becomes a realm function: native
-/// functions and their instances have a fixed layout with no mutable prototype slot, while the JS realm already models
-/// the whole chain. `function F(a) { .. }` turns into `const F: any = new Function("return (function F(a) { .. })")()`;
-/// every other function (and every object nobody re-parents) keeps its native, fixed-layout fast path.
+/// A function declaration whose prototype chain the program rewires (`Object.setPrototypeOf(F, Base)`,
+/// `Object.setPrototypeOf(F.prototype, Base.prototype)`, also through `Reflect`, or `util.inherits(F, Base)`)
+/// becomes a realm function: native functions and their instances have a fixed layout with no mutable prototype
+/// slot, while the JS realm already models the whole chain. `function F(a) { .. }` turns into
+/// `const F: any = new Function(captures.., "return (function F(a) { .. })")(captures..)`; every other function
+/// (and every object nobody re-parents) keeps its native, fixed-layout fast path.
 ///
-/// ponytail: the body is evaluated in the realm, so it may only use its own parameters and locals and platform globals;
-/// a function that reads another binding of the program is left native (its `setPrototypeOf` stays unsupported).
+/// The realm body only sees its parameters, locals, platform globals and what can be passed in by value: builtin
+/// bindings and other module functions. The promoted declarations move up to the first statement that names one of
+/// them, which keeps function hoisting.
+///
+/// ponytail: a function reading a module *variable* is left native (its `setPrototypeOf` stays unsupported), as
+/// are two promoted functions referring to each other; both need live bindings in the realm.
 pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
+    use std::collections::BTreeSet;
     use swc_ecma_ast::*;
     use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
     #[derive(Default)]
-    struct Targets(HashSet<String>);
+    struct Targets {
+        functions: HashSet<String>,
+        /// Every name a declaration binds anywhere in the module; other names in a body are globals.
+        bound: HashSet<String>,
+        rewired: HashSet<String>,
+        /// `(child, base)`: the base is promoted only when the child is a function of this module.
+        bases: Vec<(String, String)>,
+    }
     impl Visit for Targets {
+        fn visit_binding_ident(&mut self, binding: &BindingIdent) {
+            self.bound.insert(binding.id.sym.to_string());
+        }
+        fn visit_ts_type(&mut self, _ty: &TsType) {}
+        fn visit_class_decl(&mut self, declaration: &ClassDecl) {
+            self.bound.insert(declaration.ident.sym.to_string());
+            declaration.visit_children_with(self);
+        }
+        fn visit_fn_decl(&mut self, declaration: &FnDecl) {
+            self.bound.insert(declaration.ident.sym.to_string());
+            if declaration.function.body.is_some() {
+                self.functions.insert(declaration.ident.sym.to_string());
+            }
+            declaration.visit_children_with(self);
+        }
         fn visit_call_expr(&mut self, call: &CallExpr) {
-            if let Callee::Expr(callee) = &call.callee {
-                if let Expr::Member(member) = callee.as_ref() {
-                    let on_builtin = matches!(member.obj.as_ref(), Expr::Ident(object) if object.sym == *"Object" || object.sym == *"Reflect");
-                    let named = matches!(&member.prop, MemberProp::Ident(property) if property.sym == *"setPrototypeOf");
-                    if on_builtin && named {
-                        match call.args.first().map(|argument| argument.expr.as_ref()) {
-                            Some(Expr::Ident(target)) => {
-                                self.0.insert(target.sym.to_string());
-                            }
-                            Some(Expr::Member(inner)) if matches!(&inner.prop, MemberProp::Ident(property) if property.sym == *"prototype") => {
-                                if let Expr::Ident(target) = inner.obj.as_ref() {
-                                    self.0.insert(target.sym.to_string());
-                                }
-                            }
-                            _ => {}
-                        }
+            call.visit_children_with(self);
+            let Callee::Expr(callee) = &call.callee else { return };
+            // `inherits` of `node:util` reaches here as its registry wrapper (the key is hex encoded).
+            let inherits = matches!(callee.as_ref(), Expr::Ident(name)
+                if builtin_key(&name.sym).is_some_and(|key| key == "node:util::inherits"));
+            let set_prototype = matches!(callee.as_ref(), Expr::Member(member)
+                if matches!(member.obj.as_ref(), Expr::Ident(object) if object.sym == *"Object" || object.sym == *"Reflect")
+                    && matches!(&member.prop, MemberProp::Ident(property) if property.sym == *"setPrototypeOf"));
+            if !inherits && !set_prototype {
+                return;
+            }
+            let name_of = |argument: Option<&ExprOrSpread>| match argument.map(|argument| argument.expr.as_ref()) {
+                Some(Expr::Ident(target)) => Some(target.sym.to_string()),
+                Some(Expr::Member(inner)) if matches!(&inner.prop, MemberProp::Ident(property) if property.sym == *"prototype") => {
+                    match inner.obj.as_ref() {
+                        Expr::Ident(target) => Some(target.sym.to_string()),
+                        _ => None,
                     }
                 }
+                _ => None,
+            };
+            if let Some(child) = name_of(call.args.first()) {
+                if let Some(base) = name_of(call.args.get(1)) {
+                    self.bases.push((child.clone(), base));
+                }
+                self.rewired.insert(child);
             }
-            call.visit_children_with(self);
         }
     }
     let mut targets = Targets::default();
     module.visit_with(&mut targets);
-    if targets.0.is_empty() {
+    for (child, base) in std::mem::take(&mut targets.bases) {
+        if targets.functions.contains(&child) {
+            targets.rewired.insert(base);
+        }
+    }
+    // A registry wrapper stands for a builtin, so it is never re-declared itself.
+    targets.rewired.retain(|name| targets.functions.contains(name) && builtin_key(name).is_none());
+    if targets.rewired.is_empty() {
         return module.clone();
     }
 
@@ -1570,7 +1612,7 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
     #[derive(Default)]
     struct Names {
         declared: HashSet<String>,
-        referenced: HashSet<String>,
+        referenced: BTreeSet<String>,
     }
     impl Visit for Names {
         fn visit_binding_ident(&mut self, binding: &BindingIdent) {
@@ -1589,27 +1631,39 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
         fn visit_ts_type(&mut self, _ty: &TsType) {}
     }
 
-    struct Promote<'a> {
-        targets: &'a HashSet<String>,
-    }
-    impl Promote<'_> {
-        fn script(&self, declaration: &FnDecl) -> Option<String> {
-            let function = &declaration.function;
-            if function.is_async || function.is_generator || function.body.is_none() {
+    /// The realm script of `declaration` and the outer names it is given.
+    fn script(
+        declaration: &FnDecl,
+        targets: &Targets,
+        aliases: &HashMap<String, swc_common::BytePos>,
+    ) -> Option<(String, Vec<String>)> {
+        let function = &declaration.function;
+        if function.is_async || function.is_generator || function.body.is_none() {
+            return None;
+        }
+        let mut names = Names::default();
+        function.visit_with(&mut names);
+        names.declared.insert(declaration.ident.sym.to_string());
+        let mut captures = Vec::new();
+        for name in &names.referenced {
+            if names.declared.contains(name)
+                || matches!(name.as_str(), "undefined" | "arguments" | "NaN" | "Infinity")
+                || crate::lower::platform_globals::platform_global(name).is_some()
+            {
+                continue;
+            }
+            let alias = aliases.get(name).is_some_and(|declared| *declared < function.span.lo);
+            if alias
+                || targets.functions.contains(name)
+                || name.starts_with("__thaw_value_")
+                || builtin_key(name).is_some()
+            {
+                captures.push(name.clone());
+            } else if targets.bound.contains(name) || name.starts_with("__thaw") {
                 return None;
             }
-            let mut names = Names::default();
-            function.visit_with(&mut names);
-            names.declared.insert(declaration.ident.sym.to_string());
-            let allowed = |name: &str| {
-                names.declared.contains(name)
-                    || matches!(name, "undefined" | "arguments" | "NaN" | "Infinity")
-                    || crate::lower::platform_globals::platform_global(name).is_some()
-            };
-            if names.referenced.iter().any(|name| !allowed(name)) {
-                return None;
-            }
-            let expression = Expr::Paren(ParenExpr {
+        }
+        let expression = Expr::Paren(ParenExpr {
                 span: swc_common::DUMMY_SP,
                 expr: Box::new(Expr::Fn(FnExpr { ident: Some(declaration.ident.clone()), function: function.clone() })),
             });
@@ -1637,36 +1691,120 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
                 }
                 String::from_utf8(buffer).ok()?
             };
-            Some(format!("return {}", text.trim().trim_end_matches(';')))
+            let parameters = captures.join(",");
+            Some((format!("return (function({parameters}){{return {}}})", text.trim().trim_end_matches(';')), captures))
+    }
+
+    // Module constants that only rename a builtin (`const EE = require('events').EventEmitter`) never change.
+    let aliases: HashMap<String, swc_common::BytePos> = module
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Var(variable))) if variable.kind == VarDeclKind::Const => Some(variable),
+            _ => None,
+        })
+        .flat_map(|variable| &variable.decls)
+        .filter_map(|declarator| {
+            let Pat::Ident(binding) = &declarator.name else { return None };
+            let mut root = declarator.init.as_deref()?;
+            while let Expr::Member(member) = root {
+                root = &member.obj;
+            }
+            matches!(root, Expr::Ident(name) if name.sym.starts_with("__thaw_value_"))
+                .then(|| (binding.id.sym.to_string(), declarator.span.lo))
+        })
+        .collect();
+    let mut scripts = HashMap::new();
+    // Declarations anywhere: in a `try`, a branch, a loop or a closure as much as at the top level.
+    struct Declarations<'a> {
+        rewired: &'a HashSet<String>,
+        found: Vec<FnDecl>,
+    }
+    impl Visit for Declarations<'_> {
+        fn visit_fn_decl(&mut self, declaration: &FnDecl) {
+            if self.rewired.contains(declaration.ident.sym.as_ref()) {
+                self.found.push(declaration.clone());
+            }
+            declaration.visit_children_with(self);
         }
     }
-    impl VisitMut for Promote<'_> {
-        fn visit_mut_stmt(&mut self, statement: &mut Stmt) {
-            statement.visit_mut_children_with(self);
-            let Stmt::Decl(Decl::Fn(declaration)) = statement else { return };
-            if !self.targets.contains(declaration.ident.sym.as_ref()) {
-                return;
+    let mut declarations = Declarations { rewired: &targets.rewired, found: Vec::new() };
+    module.visit_with(&mut declarations);
+    // Scripts are per declaration (scopes may reuse a name); the order below is per name, over every
+    // declaration's captures, and drops a name if any of its declarations cannot be promoted.
+    let mut needs: HashMap<String, Option<Vec<String>>> = HashMap::new();
+    for declaration in &declarations.found {
+        let found = script(declaration, &targets, &aliases);
+        let entry = needs.entry(declaration.ident.sym.to_string()).or_insert_with(|| Some(Vec::new()));
+        match (entry.as_mut(), found) {
+            (Some(captures), Some(found)) => {
+                captures.extend(found.1.iter().cloned());
+                scripts.insert(declaration.function.span.lo, found);
             }
-            let Some(script) = self.script(declaration) else { return };
+            _ => *entry = None,
+        }
+    }
+    // A promoted function can only be handed another one that is created before it, so keep the ones whose
+    // rewired captures are all promotable without a cycle, in creation order.
+    let mut order: Vec<String> = Vec::new();
+    loop {
+        let mut ready: Vec<String> = needs
+            .iter()
+            .filter(|(name, captures)| {
+                !order.contains(name)
+                    && captures.as_ref().is_some_and(|captures| {
+                        captures.iter().all(|capture| !targets.rewired.contains(capture) || order.contains(capture))
+                    })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        ready.sort();
+        order.extend(ready);
+    }
+    if order.is_empty() {
+        return module.clone();
+    }
+
+    struct Promote {
+        scripts: HashMap<swc_common::BytePos, (String, Vec<String>)>,
+        order: Vec<String>,
+    }
+    impl Promote {
+        fn declaration(&self, identifier: &Ident, at: swc_common::BytePos) -> Stmt {
             let sp = swc_common::DUMMY_SP;
+            let (script, captures) = &self.scripts[&at];
+            let identifier_of = |name: &str| Expr::Ident(Ident::new_no_ctxt(name.into(), sp));
+            let string = |value: &str| Expr::Lit(Lit::Str(Str { span: sp, value: value.into(), raw: None }));
+            let call = |callee: Expr, args: Vec<Expr>| {
+                Expr::Call(CallExpr {
+                    span: sp,
+                    ctxt: Default::default(),
+                    callee: Callee::Expr(Box::new(callee)),
+                    args: args.into_iter().map(|expr| ExprOrSpread { spread: None, expr: Box::new(expr) }).collect(),
+                    type_args: None,
+                })
+            };
             let construct = Expr::New(NewExpr {
                 span: sp,
                 ctxt: Default::default(),
-                callee: Box::new(Expr::Ident(Ident::new_no_ctxt("Function".into(), sp))),
-                args: Some(vec![ExprOrSpread {
-                    spread: None,
-                    expr: Box::new(Expr::Lit(Lit::Str(Str { span: sp, value: script.into(), raw: None }))),
-                }]),
+                callee: Box::new(identifier_of("Function")),
+                args: Some(vec![ExprOrSpread { spread: None, expr: Box::new(string(script)) }]),
                 type_args: None,
             });
-            let call = Expr::Call(CallExpr {
-                span: sp,
-                ctxt: Default::default(),
-                callee: Callee::Expr(Box::new(Expr::Paren(ParenExpr { span: sp, expr: Box::new(construct) }))),
-                args: Vec::new(),
-                type_args: None,
-            });
-            *statement = Stmt::Decl(Decl::Var(Box::new(VarDecl {
+            let factory = call(Expr::Paren(ParenExpr { span: sp, expr: Box::new(construct) }), Vec::new());
+            // A builtin class or function is named by its own realm value: the registry wrapper standing in
+            // for it here could not be called on the new function's `this`.
+            let arguments = captures
+                .iter()
+                .map(|capture| match builtin_key(capture) {
+                    Some(key) => call(identifier_of("getDynamicValue"), vec![string(&key)]),
+                    None => identifier_of(capture),
+                })
+                .collect();
+            Stmt::Decl(Decl::Var(Box::new(VarDecl {
                 span: sp,
                 ctxt: Default::default(),
                 kind: VarDeclKind::Const,
@@ -1674,7 +1812,7 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
                 decls: vec![VarDeclarator {
                     span: sp,
                     name: Pat::Ident(BindingIdent {
-                        id: declaration.ident.clone(),
+                        id: identifier.clone(),
                         type_ann: Some(Box::new(TsTypeAnn {
                             span: sp,
                             type_ann: Box::new(TsType::TsKeywordType(TsKeywordType {
@@ -1683,15 +1821,90 @@ pub fn promote_prototype_mutated_functions(module: &Module) -> Module {
                             })),
                         })),
                     }),
-                    init: Some(Box::new(call)),
+                    init: Some(Box::new(call(factory, arguments))),
                     definite: false,
                 }],
-            })));
+            })))
+        }
+
+        /// Takes the promoted declarations out of `list` and puts them, in creation order, before the first
+        /// statement that names one of them.
+        fn hoist<T: VisitWith<Mentions> + Clone>(&self, list: &mut Vec<T>, statement: impl Fn(&T) -> Option<&Stmt>, wrap: impl Fn(Stmt) -> T) {
+            let promoted = |item: &T| match statement(item) {
+                Some(Stmt::Decl(Decl::Fn(declaration))) => {
+                    (self.order.iter().any(|name| name.as_str() == declaration.ident.sym.as_ref())
+                        && self.scripts.contains_key(&declaration.function.span.lo))
+                    .then(|| (declaration.ident.clone(), declaration.function.span.lo))
+                }
+                _ => None,
+            };
+            let mut found: Vec<(Ident, swc_common::BytePos)> = list.iter().filter_map(promoted).collect();
+            if found.is_empty() {
+                return;
+            }
+            found.sort_by_key(|(identifier, _)| self.order.iter().position(|name| name.as_str() == identifier.sym.as_ref()));
+            let names: HashSet<String> = found.iter().map(|(identifier, _)| identifier.sym.to_string()).collect();
+            let first = list
+                .iter()
+                .position(|item| {
+                    let mut mentions = Mentions { names: names.clone(), found: false };
+                    item.visit_with(&mut mentions);
+                    promoted(item).is_some() || mentions.found
+                })
+                .unwrap_or(0);
+            list.retain(|item| promoted(item).is_none());
+            let declarations = found.iter().map(|(identifier, at)| wrap(self.declaration(identifier, *at)));
+            list.splice(first..first, declarations);
+        }
+    }
+    struct Mentions {
+        names: HashSet<String>,
+        found: bool,
+    }
+    impl Visit for Mentions {
+        fn visit_ident(&mut self, identifier: &Ident) {
+            self.found |= self.names.contains(identifier.sym.as_ref());
+        }
+    }
+    impl VisitMut for Promote {
+        fn visit_mut_module_items(&mut self, items: &mut Vec<ModuleItem>) {
+            items.visit_mut_children_with(self);
+            self.hoist(
+                items,
+                |item| match item {
+                    ModuleItem::Stmt(statement) => Some(statement),
+                    _ => None,
+                },
+                ModuleItem::Stmt,
+            );
+        }
+        fn visit_mut_stmts(&mut self, statements: &mut Vec<Stmt>) {
+            statements.visit_mut_children_with(self);
+            self.hoist(statements, |statement| Some(statement), |statement| statement);
         }
     }
     let mut promoted = module.clone();
-    promoted.visit_mut_with(&mut Promote { targets: &targets.0 });
+    promoted.visit_mut_with(&mut Promote { scripts, order });
     promoted
+}
+
+/// The registry key (`node:stream::Writable`) behind a generated builtin wrapper's name: the constructor
+/// dispatcher, a per-arity constructor, or a function wrapper (see `thaw-cli`'s `registry_integration`).
+fn builtin_key(name: &str) -> Option<String> {
+    let (hex, constructor) = if let Some(hex) = name.strip_prefix("__thaw_class_ctor_") {
+        (hex, true)
+    } else if let Some(hex) = name.strip_prefix("__thaw_typed_wrapper_tjs_") {
+        (hex, false)
+    } else {
+        (name.strip_prefix("__thaw_typed_tjs_")?, true)
+    };
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let key = String::from_utf8(bytes).ok()?;
+    let key = if constructor { key.strip_prefix("$new$")?.split("$arity").next()? } else { &key };
+    (key.starts_with("node:") && !key.contains('$')).then(|| key.to_string())
 }
 
 /// Gives a module-level `var x;`/`let x;` (no initializer) an

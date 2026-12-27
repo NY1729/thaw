@@ -107,7 +107,12 @@ var __streamsInternals = (function() {
     // The registry's own decoder (hoisted `StreamStringDecoder`); a static require of node:string_decoder would add a bundled module.
     'string_decoder': { StringDecoder: StreamStringDecoder },
     // The event system and `instanceof Stream` stay the registry's own `Stream` (shared with Duplex until it is ported).
-    'internal/streams/legacy': { Stream: NodeLegacyStream, prependListener: function(emitter, event, fn) { return emitter.prependListener(event, fn); } },
+    'internal/streams/legacy': { Stream: NodeLegacyStream, prependListener: function(emitter, event, fn) {
+      if (typeof emitter.prependListener === 'function') return emitter.prependListener(event, fn);
+      if (!emitter._events || !emitter._events[event]) emitter.on(event, fn);
+      else if (Array.isArray(emitter._events[event])) emitter._events[event].unshift(fn);
+      else emitter._events[event] = [fn, emitter._events[event]];
+    } },
     'internal/webstreams/adapters': {},
     'stream': { get Duplex() { return __streamsRequire('internal/streams/duplex'); } },
     'internal/assert': function assert(value, message) { if (!value) throw new Error(message || 'Assertion failed'); },
