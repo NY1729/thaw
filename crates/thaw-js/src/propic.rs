@@ -19,7 +19,11 @@ pub(crate) struct Hint {
     /// Reads of this site the fast path gave up on (an accessor, a proxy, an exotic holder): a site that keeps
     /// bailing goes straight to the generic read instead of paying for the probe twice.
     bails: Cell<u8>,
+    /// A write site's last adding chain: the stamps of the prototypes found not to hold the name.
+    chain: [Cell<u32>; CHAIN],
 }
+
+const CHAIN: usize = 3;
 
 enum Probe {
     Hit(Value),
@@ -197,14 +201,27 @@ fn set_fast(o: &Obj, key: &Rc<str>, value: Value, hint: &Hint) -> Result<Option<
         Ok(p) => p.clone(),
         Err(_) => return Err(value),
     };
+    let mut depth = 0;
     while let Some(c) = cur {
         match c.kind.try_borrow() {
             Ok(k) if plain_like(&k, key) => {}
             _ => return Err(value),
         }
-        if c.lazy_proto.get() || c.position(key).is_some() {
+        if c.lazy_proto.get() {
             return Err(value);
         }
+        // the same key set as at the last add still lacks the name (the site's name never changes)
+        let seen = hint.chain.get(depth);
+        let stamp = c.raw_props.cached_stamp();
+        if stamp == 0 || seen.is_none_or(|s| s.get() != stamp) {
+            if c.position(key).is_some() {
+                return Err(value);
+            }
+            if let Some(s) = seen {
+                s.set(c.raw_props.stamp());
+            }
+        }
+        depth += 1;
         cur = match c.proto.try_borrow() {
             Ok(p) => p.clone(),
             Err(_) => return Err(value),

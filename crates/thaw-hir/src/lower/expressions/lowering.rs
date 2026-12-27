@@ -2793,7 +2793,7 @@ impl<'a> FnLowerer<'a> {
                         // A thrown `Error` travels as a framed string; its
                         // ancestry is decoded from the frame (an unframed
                         // string is never an instance).
-                        if extends_error_family && !all_arrays {
+                        if (extends_error_family || class.sym == *"DOMException") && !all_arrays {
                             for (index, element) in elements.iter().enumerate() {
                                 if *element != HirType::Str {
                                     continue;
@@ -2845,7 +2845,7 @@ impl<'a> FnLowerer<'a> {
                         return self
                             .wrap_call_argument_bindings(query, &[(name, value_type, value)]);
                     }
-                    if extends_error_family && value_type == HirType::Str {
+                    if (extends_error_family || class.sym == *"DOMException") && value_type == HirType::Str {
                         let name = format!("__thaw_instanceof_text_{}", self.next_binding);
                         self.next_binding += 1;
                         self.scope.insert(name.clone(), value_type.clone());

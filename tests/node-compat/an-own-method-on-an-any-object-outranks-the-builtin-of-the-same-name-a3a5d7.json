@@ -1,0 +1,5 @@
+{
+  "name": "an own method on an any object outranks the builtin of the same name",
+  "expect": "matched",
+  "source": "function mk(): any { return { has: (k: string) => k + '!' } }\nfunction main() {\n  const a: any = { test: (v: string) => v.length, exec: (v: string) => 'e' + v, get: (k: string) => k + k, then: (n: number) => n + 1 }\n  console.log(a.test('abc'), a.exec('x'), a.get('k'), a.then(1), mk().has('z'), a?.test('q'))\n  const o: any = {}\n  o.indexOf = (s: string) => 'mine ' + s\n  console.log(o.indexOf('x'))\n  const re: any = /c+/g\n  console.log(re.test('ccc'), re.lastIndex, re.test('ccc'))\n  const m: any = new Map([['k', 1]])\n  const s: any = 'hello'\n  const list: any[] = [a, /b/]\n  console.log(m.get('k'), m.has('k'), s.indexOf('l'), list[0].test('xy'), list[1].test('b'))\n}"
+}

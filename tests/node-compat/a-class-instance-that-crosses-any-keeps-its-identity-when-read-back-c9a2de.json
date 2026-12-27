@@ -1,0 +1,5 @@
+{
+  "name": "a class instance that crosses any keeps its identity when read back",
+  "expect": "matched",
+  "source": "class Req { raw: string = '/u'; get url(): string { return this.raw } }\nclass Ctx { r: Req | undefined }\nclass Lazy { #req: Req | undefined\n  get req(): Req { this.#req ??= new Req(); return this.#req } }\nasync function main() {\n  const c = new Ctx(); c.r = new Req(); const q: Req = c.r\n  const h: any = (x: Ctx) => 1\n  console.log(q.url, h(c))\n  const l = new Lazy(); console.log(l.req.url)\n  const g: any = async (x: Lazy) => x.req.url\n  console.log(await g(l))\n}"
+}

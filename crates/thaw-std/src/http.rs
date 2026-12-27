@@ -132,7 +132,13 @@ fn decode_chunked_body_incremental(bytes: &[u8], start: usize) -> Option<(Vec<u8
         };
         // `<hex>[;extension]`: only hex digits are a valid size (llhttp is strict about it).
         let size_text = rest[..line_end].split(|&byte| byte == b';').next()?;
-        if size_text.is_empty() || !size_text.iter().all(u8::is_ascii_hexdigit) {
+        // A bare CR/LF inside the size line (or its extension) would let a proxy and us disagree on the framing.
+        if size_text.is_empty()
+            || !size_text.iter().all(u8::is_ascii_hexdigit)
+            || rest[..line_end]
+                .iter()
+                .any(|&byte| byte == b'\r' || byte == b'\n')
+        {
             return None;
         }
         let size = usize::from_str_radix(std::str::from_utf8(size_text).ok()?, 16).ok()?;
@@ -466,6 +472,17 @@ fn placed_or(placed: bool, framing: &str) -> String {
     }
 }
 
+/// Node: a 204/304 told to be chunked closes the connection instead of framing a body.
+fn close_bodyless_chunked(connection: &mut ConnectionState, spec: &ResponseSpec) {
+    if matches!(spec.status, 204 | 304)
+        && spec.headers.iter().any(|(name, value)| {
+            is_transfer_encoding(name) && value.to_ascii_lowercase().contains("chunked")
+        })
+    {
+        connection.keep_alive = false;
+    }
+}
+
 fn render_response(response_spec: ResponseSpec, keep_alive: bool) -> Vec<u8> {
     render_response_for(response_spec, keep_alive, false)
 }
@@ -734,6 +751,13 @@ struct IncomingMessage {
     pause: *const NativeClosure,
     /// `request.setEncoding(encoding)`: chains; body chunks already coerce to text.
     set_encoding: *const NativeClosure,
+    /// `request.connection`: Node's alias of `request.socket`.
+    connection: *const NativeSocket,
+    /// `request.destroyed`: set when `close` is delivered.
+    destroyed: u64,
+    /// `request.setTimeout(ms[, callback])`: arms the socket's timer; returns the request.
+    set_timeout: *const NativeClosure,
+    set_timeout_with_callback: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -800,12 +824,17 @@ struct ServerResponse {
     destroyed: u64,
     writable: u64,
     writable_corked: f64,
+    /// `response.setTimeout(ms[, callback])`.
+    set_timeout: *const NativeClosure,
+    set_timeout_with_callback: *const NativeClosure,
 }
 
 #[derive(Clone)]
 struct RequestListener {
     /// Non-zero: not a listener but a marker that sets `closed` on this `RequestContext` when it is delivered.
     mark_closed: usize,
+    /// Non-zero: a marker that hands `arg` to the `error` listeners of this `RequestContext` at delivery.
+    mark_error: usize,
     callback: usize,
     _root: Option<thaw_arena::ArenaRoot>,
     /// Called with the native error record `{ message, code, .. }` instead of an empty chunk.
@@ -839,6 +868,7 @@ impl RequestListener {
             thaw_arena::contains_allocation(callback).then(|| thaw_arena::ArenaRoot::new(callback));
         Self {
             mark_closed: 0,
+            mark_error: 0,
             callback,
             _root: root,
             error: false,
@@ -916,6 +946,8 @@ struct RequestContext {
     request_resume: NativeClosure,
     request_pause: NativeClosure,
     request_set_encoding: NativeClosure,
+    /// `setTimeout` / `setTimeout` with callback, for the request then the response.
+    message_timeouts: [NativeClosure; 4],
     /// Set by `request.pause()`: the body is held back until `resume()`.
     paused: bool,
     /// `response.flushHeaders()` before the handler returned: the head goes out when the context is parked.
@@ -1023,6 +1055,16 @@ impl RequestContext {
                 unsafe { (*connection).server } as usize,
                 "joinDuplicateHeaders",
             );
+        // `server.maxHeadersCount` (0: unlimited) drops the headers past the limit.
+        let limit = unsafe { connection.as_ref() }
+            .and_then(|connection| unsafe { connection.server.as_ref() })
+            .map(|server| server.record.load(Ordering::Acquire) as *const Server)
+            .and_then(|record| unsafe { record.as_ref() })
+            .map_or(0, |record| record.max_headers_count as usize);
+        let raw_headers = match limit {
+            0 => raw_headers,
+            limit => &raw_headers[..raw_headers.len().min(limit)],
+        };
         let headers = &merge_request_headers_with(raw_headers, join_duplicates);
         let mut context = Box::new(RequestContext {
             connection,
@@ -1085,6 +1127,8 @@ impl RequestContext {
                 destroyed: 0,
                 writable: 1,
                 writable_corked: 0.0,
+                set_timeout: std::ptr::null(),
+                set_timeout_with_callback: std::ptr::null(),
             },
             request: IncomingMessage {
                 method: std::ptr::null(),
@@ -1116,7 +1160,18 @@ impl RequestContext {
                 on_error_json: std::ptr::null(),
                 pause: std::ptr::null(),
                 set_encoding: std::ptr::null(),
+                connection: std::ptr::null(),
+                destroyed: 0,
+                set_timeout: std::ptr::null(),
+                set_timeout_with_callback: std::ptr::null(),
             },
+            message_timeouts: [
+                request_set_timeout as *const c_void,
+                request_set_timeout_with_callback as *const c_void,
+                response_set_timeout as *const c_void,
+                response_set_timeout_with_callback as *const c_void,
+            ]
+            .map(|code| NativeClosure::new(code, std::ptr::null_mut())),
             request_set_encoding: NativeClosure::new(
                 request_set_encoding as *const c_void,
                 std::ptr::null_mut(),
@@ -1324,6 +1379,13 @@ impl RequestContext {
         context.request_set_encoding.context = context_ptr.cast();
         context.request.set_encoding = &context.request_set_encoding;
         context.request.pause = &context.request_pause;
+        for closure in &mut context.message_timeouts {
+            closure.context = context_ptr.cast();
+        }
+        context.request.set_timeout = &context.message_timeouts[0];
+        context.request.set_timeout_with_callback = &context.message_timeouts[1];
+        context.response.set_timeout = &context.message_timeouts[2];
+        context.response.set_timeout_with_callback = &context.message_timeouts[3];
         context.write_bytes.context = context_ptr.cast();
         context.end_bytes.context = context_ptr.cast();
         context.response.set_header = &context.set_header;
@@ -1430,12 +1492,14 @@ impl RequestContext {
         if connection.is_null() {
             let socket_object = SocketObject::new(connection, socket_peer);
             context.request.socket = &socket_object.record;
+            context.request.connection = context.request.socket;
             context.response.socket = &socket_object.record;
             context.socket_object = Some(socket_object);
         } else {
             // Every request on one connection sees the same socket object (`req.socket === serverSocket`).
             let record = shared_socket_record(connection, socket_peer);
             context.request.socket = record;
+            context.request.connection = context.request.socket;
             context.response.socket = record;
         }
         context.request.headers = json[0];
@@ -1702,7 +1766,11 @@ unsafe extern "C" fn request_body_bytes(environment: *const c_void) -> *mut u8 {
 /// byte array so an arbitrary byte sequence goes out verbatim.
 unsafe extern "C" fn response_write_bytes(environment: *const c_void, chunk: *const u8) -> bool {
     let context = request_context(environment);
-    if context.state.ended || context.abandoned || reject_bodyless_write(context) {
+    if context.state.ended {
+        queue_write_after_end(context);
+        return false;
+    }
+    if context.abandoned || reject_bodyless_write(context) {
         return false;
     }
     let bytes = native_bytes_to_vec(chunk);
@@ -2078,6 +2146,41 @@ unsafe extern "C" fn request_resume(environment: *const c_void) -> *const c_void
 }
 
 /// ponytail: only the chaining contract; chunks are not re-decoded per encoding (utf-8 text bodies behave identically).
+/// `request.setTimeout` / `response.setTimeout`: the connection socket's inactivity timer.
+unsafe fn message_set_timeout(context: &RequestContext, ms: f64, callback: *const c_void) {
+    let Some(socket) = context.response.socket.as_ref() else {
+        return;
+    };
+    socket_set_timeout_with_callback(socket.set_timeout.cast(), ms, callback);
+}
+
+unsafe extern "C" fn request_set_timeout(environment: *const c_void, ms: f64) -> *const c_void {
+    request_set_timeout_with_callback(environment, ms, std::ptr::null())
+}
+
+unsafe extern "C" fn request_set_timeout_with_callback(
+    environment: *const c_void,
+    ms: f64,
+    callback: *const c_void,
+) -> *const c_void {
+    let context = request_context(environment);
+    message_set_timeout(context, ms, callback);
+    std::ptr::addr_of!(context.request).cast()
+}
+
+unsafe extern "C" fn response_set_timeout(environment: *const c_void, ms: f64) -> *const c_void {
+    response_set_timeout_with_callback(environment, ms, std::ptr::null())
+}
+
+unsafe extern "C" fn response_set_timeout_with_callback(
+    environment: *const c_void,
+    ms: f64,
+    callback: *const c_void,
+) -> *const c_void {
+    message_set_timeout(request_context(environment), ms, callback);
+    response_record(environment)
+}
+
 unsafe extern "C" fn request_set_encoding(
     environment: *const c_void,
     _encoding: *const c_char,
@@ -2195,6 +2298,7 @@ enum ResponseEvent {
     Close,
     Finish,
     Drain,
+    Error,
 }
 
 struct ResponseListener {
@@ -2213,6 +2317,7 @@ fn response_event_named(name: &str) -> Option<ResponseEvent> {
         "close" => Some(ResponseEvent::Close),
         "finish" => Some(ResponseEvent::Finish),
         "drain" => Some(ResponseEvent::Drain),
+        "error" => Some(ResponseEvent::Error),
         _ => None,
     }
 }
@@ -2300,11 +2405,14 @@ fn deliver_pending_response_events() -> bool {
     };
     for listener in batch {
         if listener.mark_closed != 0 {
-            unsafe {
-                (*(listener.mark_closed as *mut RequestContext))
-                    .response
-                    .closed = 1
-            };
+            let context = unsafe { &mut *(listener.mark_closed as *mut RequestContext) };
+            context.response.closed = 1;
+            context.response.destroyed = 1;
+            context.request.destroyed = 1;
+            continue;
+        }
+        if listener.mark_error != 0 {
+            emit_response_error(listener.mark_error as *mut RequestContext, listener.arg);
             continue;
         }
         let callback = listener.callback as *const c_void;
@@ -2350,6 +2458,40 @@ fn deliver_pending_response_events() -> bool {
     ran
 }
 
+/// Node: a `write`/`end` after `end()` emits `ERR_STREAM_WRITE_AFTER_END` on a later turn.
+fn queue_write_after_end(context: &mut RequestContext) {
+    let (error, frame) = crate::http_glue::coded_error_json(
+        "Error",
+        "ERR_STREAM_WRITE_AFTER_END",
+        "write after end",
+    );
+    let mut marker = RequestListener::with_json_arg(0, error as usize, frame);
+    marker.mark_error = context as *mut RequestContext as usize;
+    PENDING_RESPONSE_EVENTS.with(|queue| queue.borrow_mut().push(marker));
+}
+
+fn emit_response_error(context: *mut RequestContext, error: usize) {
+    let context = unsafe { &mut *context };
+    let mut due = Vec::new();
+    context.response_listeners.retain(|entry| {
+        if entry.event != ResponseEvent::Error {
+            return true;
+        }
+        due.push(entry.listener.clone());
+        !entry.once
+    });
+    for listener in due {
+        type Callback = unsafe extern "C" fn(*const c_void, *const c_void);
+        let callback = listener.callback as *const c_void;
+        unsafe {
+            let code = *(callback as *const *const c_void);
+            let callback_fn: Callback = std::mem::transmute(code);
+            callback_fn(callback, error as *const c_void);
+            thaw_runtime_callback_exception_check();
+        }
+    }
+}
+
 fn add_response_listener(
     environment: *const c_void,
     event: *const c_char,
@@ -2361,7 +2503,7 @@ fn add_response_listener(
     }
     let context = unsafe { request_context(environment) };
     let Some(event) = response_event_named(&string_from_ptr(event)) else {
-        // `error`/`pipe`/`unpipe`/... never fire on this buffered server response.
+        // `pipe`/`unpipe`/... never fire on this buffered server response.
         return true;
     };
     // A listener added after the event already happened still runs once, like an already-ended stream's `close`.
@@ -2493,6 +2635,7 @@ unsafe extern "C" fn response_event_names(environment: *const c_void) -> *const 
             ResponseEvent::Close => "close",
             ResponseEvent::Finish => "finish",
             ResponseEvent::Drain => "drain",
+            ResponseEvent::Error => "error",
         };
         if !names.iter().any(|existing| existing == name) {
             names.push(name.to_string());
@@ -2898,7 +3041,11 @@ unsafe extern "C" fn response_flush_headers(environment: *const c_void) -> bool 
 unsafe extern "C" fn response_write(environment: *const c_void, chunk: *const c_char) -> bool {
     let context = request_context(environment);
     // Node: a write after `end()` is `ERR_STREAM_WRITE_AFTER_END`; the connection may already serve another request.
-    if context.state.ended || context.abandoned || reject_bodyless_write(context) {
+    if context.state.ended {
+        queue_write_after_end(context);
+        return false;
+    }
+    if context.abandoned || reject_bodyless_write(context) {
         return false;
     }
     let bytes = string_from_ptr(chunk).into_bytes();
@@ -3191,6 +3338,12 @@ fn stream_write(context: &mut RequestContext, payload: &[u8]) {
 /// whole body is in hand and goes out buffered with a `Content-Length`
 /// (`finish_response` handles the synchronous vs parked-async split).
 fn stream_or_buffer_end(context: &mut RequestContext, tail: Vec<u8>) {
+    if context.state.ended {
+        if !tail.is_empty() {
+            queue_write_after_end(context);
+        }
+        return;
+    }
     if strict_length_violation(context, tail.len() as u64, true) || bail_if_client_gone(context) {
         return;
     }
@@ -3308,6 +3461,7 @@ fn finish_response(context: &mut RequestContext) {
     http10_keep_alive(connection, &spec.headers);
     note_keep_alive_seconds(connection);
     note_send_date(context);
+    close_bodyless_chunked(connection, &spec);
     connection.response = render_response_for(spec, connection.keep_alive, connection.http10);
     // Deliberately does not write here: this runs inside the async
     // handler's resume, and any handler code after `response.end(...)`
@@ -4055,6 +4209,12 @@ fn parse_error(head: &[u8], reject: &Reject) -> (&'static str, &'static str) {
             );
         }
         let value = &value[1..];
+        if value.contains(&b'\r') {
+            return (
+                "HPE_LF_EXPECTED",
+                "Parse Error: Missing expected LF after header value",
+            );
+        }
         if value
             .iter()
             .any(|&byte| (byte < b' ' && byte != b'\t') || byte == 0x7f)
@@ -4255,10 +4415,13 @@ struct NativeSocket {
     on_error: *const NativeClosure,
     writable: u64,
     destroyed: u64,
+    writable_ended: u64,
+    set_encoding: *const NativeClosure,
 }
 
 struct SocketObject {
     record: NativeSocket,
+    set_encoding: NativeClosure,
     set_timeout: NativeClosure,
     set_timeout_with_callback: NativeClosure,
     destroy: NativeClosure,
@@ -4369,6 +4532,8 @@ impl SocketObject {
                 on_error: std::ptr::null(),
                 writable: 1,
                 destroyed: 0,
+                writable_ended: 0,
+                set_encoding: std::ptr::null(),
             },
             write: NativeClosure::new(socket_write as *const c_void, std::ptr::null_mut()),
             end: NativeClosure::new(socket_end as *const c_void, std::ptr::null_mut()),
@@ -4385,6 +4550,10 @@ impl SocketObject {
             on: NativeClosure::new(socket_on as *const c_void, std::ptr::null_mut()),
             once: NativeClosure::new(socket_once as *const c_void, std::ptr::null_mut()),
             on_error: NativeClosure::new(socket_on as *const c_void, std::ptr::null_mut()),
+            set_encoding: NativeClosure::new(
+                socket_set_encoding as *const c_void,
+                std::ptr::null_mut(),
+            ),
             conn: connection as usize,
             _address: address,
             _family: family,
@@ -4408,6 +4577,8 @@ impl SocketObject {
         object.record.on = &object.on;
         object.record.once = &object.once;
         object.record.on_error = &object.on_error;
+        object.set_encoding.context = context.cast();
+        object.record.set_encoding = &object.set_encoding;
         thaw_arena::register_external_allocation(
             &*object as *const SocketObject as usize,
             std::mem::size_of::<SocketObject>(),
@@ -4551,10 +4722,24 @@ unsafe extern "C" fn socket_write(environment: *const c_void, chunk: *const c_ch
     false
 }
 
+/// An HTTP server socket's encoding cannot be changed (Node throws).
+unsafe extern "C" fn socket_set_encoding(
+    environment: *const c_void,
+    _encoding: *const c_char,
+) -> *const c_void {
+    crate::coded_error::throw_coded_error(
+        "Error",
+        "ERR_HTTP_SOCKET_ENCODING",
+        "Changing the socket encoding is not allowed per RFC7230 Section 3.",
+    );
+    socket_record((*(environment as *const NativeClosure)).context as *const SocketObject)
+}
+
 /// `socket.end(chunk)`: whatever is queued, then `chunk`, then the connection closes.
 unsafe extern "C" fn socket_end(environment: *const c_void, chunk: *const c_char) -> *const c_void {
     let (object, connection) = socket_connection(environment);
     if let Some(connection) = connection {
+        (*object.cast_mut()).record.writable_ended = 1;
         connection.keep_alive = false;
         connection.streaming = true;
         connection.response_ended = true;
@@ -5761,6 +5946,7 @@ fn respond_expectation_failed(connection_ptr: *mut ConnectionState) -> bool {
         reason: None,
     };
     note_keep_alive_seconds(connection);
+    close_bodyless_chunked(connection, &spec);
     connection.response = render_response_for(spec, connection.keep_alive, connection.http10);
     true
 }
@@ -5789,15 +5975,30 @@ fn request_has_leftover(connection: &ConnectionState) -> bool {
 fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
     let _ready_lease = unsafe { ConnectionReadyLease::new(connection_ptr) };
     let extras: Vec<usize>;
+    let checked;
     let (method, target, keep_alive, headers, callback) = {
         let connection = unsafe { &mut *connection_ptr };
         let (method, target, keep_alive, _, headers) =
             parse_head(&connection.request[..connection.head_end]);
         let callback = unsafe { &*connection.server }.callback as *const c_void;
-        extras = extra_request_listeners(connection.server as usize);
-        if headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("expect") && value.trim().eq_ignore_ascii_case("100-continue")
-        }) {
+        let expect = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("expect"))
+            .map(|(_, value)| value.trim().eq_ignore_ascii_case("100-continue"));
+        // `checkContinue` / `checkExpectation` listeners take the request over from the `request` listeners.
+        let checks = expect.map_or_else(Vec::new, |is_continue| {
+            expect_listeners(connection.server as usize, is_continue)
+        });
+        let callback = checks
+            .first()
+            .map_or(callback, |first| *first as *const c_void);
+        extras = if checks.is_empty() {
+            extra_request_listeners(connection.server as usize)
+        } else {
+            checks[1..].to_vec()
+        };
+        checked = !checks.is_empty();
+        if expect == Some(true) && !checked {
             // Node's default `checkContinue`: the interim response goes out before the handler runs.
             if let Some(stream) = connection.stream.as_mut() {
                 let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -5815,9 +6016,12 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
         connection.keep_alive = keep_alive;
         (method, target, keep_alive, headers, callback)
     };
-    if headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("expect") && !value.trim().eq_ignore_ascii_case("100-continue")
-    }) {
+    if !checked
+        && headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("expect")
+                && !value.trim().eq_ignore_ascii_case("100-continue")
+        })
+    {
         return respond_expectation_failed(connection_ptr);
     }
     let outcome = run_server_callback(
@@ -5881,6 +6085,7 @@ fn dispatch_request(connection_ptr: *mut ConnectionState) -> bool {
             }
             http10_keep_alive(connection, &spec.headers);
             note_keep_alive_seconds(connection);
+            close_bodyless_chunked(connection, &spec);
             connection.response =
                 render_response_for(spec, connection.keep_alive, connection.http10);
             true
@@ -7058,6 +7263,41 @@ pub unsafe extern "C" fn __thaw_serverOnRequest(
 /// `shouldUpgradeCallback` of each server created with an options object, keyed by `ServerState` address.
 // ponytail: side tables so `ServerState` (built in many tests) keeps its shape.
 static SHOULD_UPGRADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// `(ServerState address, is_continue, callback)` for `server.on('checkContinue' | 'checkExpectation', cb)`.
+static EXPECT_LISTENERS: Mutex<Vec<(usize, bool, usize)>> = Mutex::new(Vec::new());
+
+fn expect_listeners(state: usize, is_continue: bool) -> Vec<usize> {
+    EXPECT_LISTENERS
+        .lock()
+        .map(|table| {
+            table
+                .iter()
+                .filter(|(owner, kind, _)| *owner == state && *kind == is_continue)
+                .map(|(_, _, callback)| *callback)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Like `__thaw_serverOnRequest`, for the `Expect` events.
+#[no_mangle]
+pub unsafe extern "C" fn __thaw_serverOnExpect(
+    handle: *const c_void,
+    is_continue: bool,
+    callback: *const c_void,
+) -> *const c_void {
+    if handle.is_null() || callback.is_null() {
+        return std::ptr::null();
+    }
+    let closure = &*(handle as *const NativeClosure);
+    let state = &*(closure.context as *const ServerState);
+    thaw_arena::replace_reference(closure.context as usize, 0, callback as usize);
+    if let Ok(mut table) = EXPECT_LISTENERS.lock() {
+        table.push((closure.context as usize, is_continue, callback as usize));
+    }
+    server_record(state)
+}
+
 /// `(ServerState address, is_connect_event, callback)` for `server.on('upgrade' | 'connect', cb)`.
 static UPGRADE_LISTENERS: Mutex<Vec<(usize, bool, usize)>> = Mutex::new(Vec::new());
 
@@ -8689,6 +8929,13 @@ mod tests {
     /// chunk as soon as it's available -- not wait for the `0\r\n\r\n`
     /// terminator -- matching real Node's own incremental chunked-body
     /// streaming.
+    #[test]
+    fn bare_line_breaks_are_rejected_like_llhttp() {
+        assert!(decode_chunked_body_incremental(b"2;\nxx\r\n4c\r\n", 0).is_none());
+        let head = b"GET / HTTP/1.1\r\nDummy: Header\rContent-Length: 1\r\n\r\n";
+        assert_eq!(parse_error(head, &Reject::BadRequest).0, "HPE_LF_EXPECTED");
+    }
+
     #[test]
     fn decode_chunked_body_incremental_yields_each_chunk_as_it_arrives() {
         let mut buffer: Vec<u8> = Vec::new();
