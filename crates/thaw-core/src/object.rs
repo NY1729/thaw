@@ -100,6 +100,7 @@ const INLINE: usize = std::mem::size_of::<Object>();
 
 /// Offsets native code reads a property by; the shape is the first word.
 pub(crate) const INLINE_OFFSET: i32 = INLINE as i32;
+pub(crate) const OVERFLOW_OFFSET: i32 = std::mem::offset_of!(Object, overflow) as i32;
 pub(crate) const INTERNAL_OFFSET: i32 = std::mem::offset_of!(Object, internal) as i32;
 pub(crate) const LENGTH_OFFSET: i32 = std::mem::offset_of!(Object, length) as i32;
 pub(crate) const CLASS_OFFSET: i32 = std::mem::offset_of!(Object, class) as i32;

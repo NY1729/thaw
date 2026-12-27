@@ -4,7 +4,7 @@
 
 use crate::heap::Heap;
 use crate::object::{object, Class, ACCESSOR, READONLY};
-use crate::string::units;
+use crate::string::{is_string, units};
 use crate::value::Value;
 use crate::Runtime;
 
@@ -29,6 +29,9 @@ impl Cache {
     pub const HOLDER: i32 = std::mem::offset_of!(Cache, holder) as i32;
     pub const SLOT: i32 = std::mem::offset_of!(Cache, slot) as i32;
     pub const EPOCH: i32 = std::mem::offset_of!(Cache, epoch) as i32;
+
+    /// The `shape` of a cache whose receivers are strings; no shape is null.
+    pub const STRING_RECEIVER: Value = Value::NULL;
 
     pub const EMPTY: Cache = Cache {
         shape: Value::EMPTY,
@@ -61,6 +64,10 @@ impl Runtime {
     /// `o.key` as cached. `o` is any live value.
     #[inline]
     pub(crate) unsafe fn cached_get(&self, o: Value, c: Cache) -> Option<Value> {
+        if c.shape == Cache::STRING_RECEIVER && is_string(o) {
+            return (self.shape_of(c.holder) == c.next)
+                .then(|| *self.slot(c.holder, c.slot as usize));
+        }
         if !self.is_object(o) || self.shape_of(o) != c.shape {
             return None;
         }
@@ -111,6 +118,24 @@ impl Runtime {
                 self.shape_of(holder)
             },
             holder,
+            slot: slot as u32,
+            epoch: 0,
+        })
+    }
+
+    /// A cache for reading `key` of a string, whose prototype is `proto`. `length` and indices are the string's own.
+    pub(crate) unsafe fn string_cache(&self, proto: Value, key: Value) -> Option<Cache> {
+        let name = units(key);
+        if name == [108, 101, 110, 103, 116, 104]
+            || name.first().is_some_and(|&u| (48..58).contains(&u))
+        {
+            return None;
+        }
+        let (slot, attrs) = self.find(proto, key)?;
+        (attrs & ACCESSOR == 0).then(|| Cache {
+            shape: Cache::STRING_RECEIVER,
+            next: self.shape_of(proto),
+            holder: proto,
             slot: slot as u32,
             epoch: 0,
         })
