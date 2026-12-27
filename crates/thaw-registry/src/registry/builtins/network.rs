@@ -757,7 +757,7 @@ function validateListenTarget(first, options) {
     if (options.path.charCodeAt(0) === 0 && (options.readableAll || options.writableAll)) throw new Error('can not set readableAll or writableAllt to true when path is abstract unix socket');
     return;
   }
-  throw __thawArgValue('options', options, 'fd' in options || 'port' in options || 'path' in options ? 'is invalid' : 'must have the property "port" or "path"');
+  throw __thawArgValue('options', options, 'port' in options || 'path' in options ? 'is invalid' : 'must have the property "port" or "path"');
 }
 Server.prototype.listen = function() {
   var options = netArgs(arguments).options;
