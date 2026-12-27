@@ -102,16 +102,26 @@ impl Heap {
         }
     }
 
-    /// Run `f` with the stack below this frame treated as roots. Code that allocates runs inside.
+    /// Run `f` with the stack of everything it calls treated as roots; `heap` finds the heap in `ctx`. Code that
+    /// allocates runs inside.
     #[inline(never)]
-    pub fn enter<R>(&mut self, f: impl FnOnce(&mut Heap) -> R) -> R {
+    pub fn enter<C, R>(
+        ctx: &mut C,
+        heap: fn(&mut C) -> &mut Heap,
+        f: impl FnOnce(&mut C) -> R,
+    ) -> R {
         let anchor = 0usize;
-        let outer = self.stack_base;
+        let outer = heap(ctx).stack_base;
         if outer == 0 {
-            self.stack_base = std::hint::black_box(&anchor) as *const usize as usize;
+            heap(ctx).stack_base = std::hint::black_box(&anchor) as *const usize as usize;
         }
-        let r = f(self);
-        self.stack_base = outer;
+        // a frame of its own: inlined here, `f`'s locals could sit above `anchor` and go unscanned
+        #[inline(never)]
+        fn below<C, R>(ctx: &mut C, f: impl FnOnce(&mut C) -> R) -> R {
+            f(ctx)
+        }
+        let r = below(ctx, f);
+        heap(ctx).stack_base = outer;
         r
     }
 
@@ -442,28 +452,32 @@ mod tests {
     fn values_on_the_stack_survive_collection_at_every_allocation() {
         let mut heap = Heap::new(&TYPES);
         heap.stress = true;
-        heap.enter(|heap| {
-            let mut head = Value::NULL;
-            for i in 0..500 {
-                let node = link(heap, head);
-                head = Value::cell(node);
-                // unrelated garbage that would reuse a wrongly freed node
-                let junk = link(heap, Value::int(-i));
-                std::hint::black_box(junk);
-            }
-            let mut length = 0;
-            let mut at = head;
-            while let Some(p) = at.as_cell() {
-                length += 1;
-                at = unsafe { *p.cast::<Value>() };
-            }
-            assert_eq!(length, 500);
-            // a pointer into the middle of a cell keeps it too
-            let big = heap.alloc(0, 100_000).as_ptr();
-            let inside = std::hint::black_box(unsafe { big.add(50_000) });
-            heap.collect();
-            assert!(heap.live_bytes() >= 100_000);
-            std::hint::black_box(inside);
-        });
+        Heap::enter(
+            &mut heap,
+            |h| h,
+            |heap| {
+                let mut head = Value::NULL;
+                for i in 0..500 {
+                    let node = link(heap, head);
+                    head = Value::cell(node);
+                    // unrelated garbage that would reuse a wrongly freed node
+                    let junk = link(heap, Value::int(-i));
+                    std::hint::black_box(junk);
+                }
+                let mut length = 0;
+                let mut at = head;
+                while let Some(p) = at.as_cell() {
+                    length += 1;
+                    at = unsafe { *p.cast::<Value>() };
+                }
+                assert_eq!(length, 500);
+                // a pointer into the middle of a cell keeps it too
+                let big = heap.alloc(0, 100_000).as_ptr();
+                let inside = std::hint::black_box(unsafe { big.add(50_000) });
+                heap.collect();
+                assert!(heap.live_bytes() >= 100_000);
+                std::hint::black_box(inside);
+            },
+        );
     }
 }
