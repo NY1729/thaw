@@ -7,9 +7,14 @@ use dynasmrt::{
     dynasm, x64::Assembler, AssemblyOffset, DynasmApi, DynasmLabelApi, ExecutableBuffer,
 };
 
-use crate::compile::{Op, Unary};
+use std::cell::Cell;
+
+use crate::cache::Cache;
+use crate::compile::{Binary, Op, Unary};
 use crate::interp::{helper, truthy_bits, Vm};
-use crate::value::Value;
+use crate::object::{CAPACITY_OFFSET, INLINE_OFFSET};
+use crate::value::{Value, NOT_CELL};
+use crate::OBJECT;
 
 pub(crate) struct Native {
     buffer: ExecutableBuffer,
@@ -31,7 +36,9 @@ impl Native {
 }
 
 /// Compile `code`; `None` leaves the function to the interpreter.
-pub(crate) fn compile(code: &[Op], constants: &[Value]) -> Option<Native> {
+///
+/// `caches` must stay where it is for as long as the code can run.
+pub(crate) fn compile(code: &[Op], constants: &[Value], caches: &[Cell<Cache>]) -> Option<Native> {
     let mut a = Assembler::new().ok()?;
     let labels: Vec<_> = (0..=code.len()).map(|_| a.new_dynamic_label()).collect();
     let exit = a.new_dynamic_label();
@@ -96,7 +103,117 @@ pub(crate) fn compile(code: &[Op], constants: &[Value]) -> Option<Native> {
                 )
             };
         }
+        // load the object in register `o` into rax and the site's cache into rcx if it has the cached shape
+        macro_rules! cached {
+            ($o:expr) => {
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r($o)]
+                    ; mov rdx, QWORD NOT_CELL as i64
+                    ; test rax, rdx
+                    ; jnz >slow
+                    ; test rax, rax
+                    ; jz >slow
+                    ; cmp BYTE [rax - 8], OBJECT as i8
+                    ; jne >slow
+                    ; mov rcx, QWORD caches[at].as_ptr() as i64
+                    ; mov rdx, [rcx + Cache::SHAPE]
+                    ; cmp [rax], rdx
+                    ; jne >slow
+                )
+            };
+        }
         match op {
+            // own and prototype properties in an inline slot; the rest is the helper's
+            Op::GetProp { d, o, .. } => {
+                cached!(o);
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rsi, [rcx + Cache::HOLDER]
+                    ; test rsi, rsi
+                    ; jz >load
+                    ; mov rdx, [rcx + Cache::NEXT]
+                    ; cmp [rsi], rdx
+                    ; jne >slow
+                    ; mov rax, rsi
+                    ; load:
+                    ; mov edx, [rcx + Cache::SLOT]
+                    ; movzx esi, WORD [rax + CAPACITY_OFFSET]
+                    ; cmp edx, esi
+                    ; jae >slow
+                    ; mov rax, [rax + rdx * 8 + INLINE_OFFSET]
+                    ; mov [rbx + r(d)], rax
+                    ; jmp =>next
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            // stores to an existing inline slot; adding a property is the helper's
+            Op::SetProp { o, v, .. } | Op::DefineProp { o, v, .. } => {
+                cached!(o);
+                // ponytail: no write barrier; the collector is not generational yet
+                dynasm!(a
+                    ; .arch x64
+                    ; cmp QWORD [rcx + Cache::NEXT], 0
+                    ; jne >slow
+                    ; mov edx, [rcx + Cache::SLOT]
+                    ; movzx esi, WORD [rax + CAPACITY_OFFSET]
+                    ; cmp edx, esi
+                    ; jae >slow
+                    ; mov rsi, [rbx + r(v)]
+                    ; mov [rax + rdx * 8 + INLINE_OFFSET], rsi
+                    ; jmp =>next
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
+            Op::Binary {
+                op:
+                    op @ (Binary::Le
+                    | Binary::Gt
+                    | Binary::Ge
+                    | Binary::Eq
+                    | Binary::Ne
+                    | Binary::StrictEq
+                    | Binary::StrictNe
+                    | Binary::BitAnd
+                    | Binary::BitOr
+                    | Binary::BitXor),
+                d,
+                a: x,
+            } => {
+                let Op::Rhs { b: y } = code[at + 1] else {
+                    unreachable!("an operand")
+                };
+                ints!(x, y, slow);
+                match op {
+                    Binary::BitAnd => dynasm!(a ; .arch x64 ; mov edx, eax ; and edx, ecx),
+                    Binary::BitOr => dynasm!(a ; .arch x64 ; mov edx, eax ; or edx, ecx),
+                    Binary::BitXor => dynasm!(a ; .arch x64 ; mov edx, eax ; xor edx, ecx),
+                    _ => {
+                        dynasm!(a ; .arch x64 ; xor edx, edx ; cmp eax, ecx);
+                        match op {
+                            Binary::Le => dynasm!(a ; .arch x64 ; setle dl),
+                            Binary::Gt => dynasm!(a ; .arch x64 ; setg dl),
+                            Binary::Ge => dynasm!(a ; .arch x64 ; setge dl),
+                            Binary::Eq | Binary::StrictEq => dynasm!(a ; .arch x64 ; sete dl),
+                            _ => dynasm!(a ; .arch x64 ; setne dl),
+                        }
+                    }
+                }
+                if matches!(op, Binary::BitAnd | Binary::BitOr | Binary::BitXor) {
+                    dynasm!(a ; .arch x64 ; mov rax, QWORD int_tag ; or rdx, rax);
+                } else {
+                    dynasm!(a ; .arch x64 ; add rdx, Value::FALSE.bits() as i32);
+                }
+                dynasm!(a
+                    ; .arch x64
+                    ; mov [rbx + r(d)], rdx
+                    ; jmp =>labels[at + 2]
+                    ; slow:
+                );
+                call!(None::<dynasmrt::DynamicLabel>);
+            }
             Op::Mov { d, s } => {
                 dynasm!(a ; .arch x64 ; mov rax, [rbx + r(s)] ; mov [rbx + r(d)], rax)
             }

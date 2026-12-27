@@ -236,10 +236,10 @@ impl Vm {
                     Constant::Atom(u) => self.rt.atom_units(u),
                 })
                 .collect();
-            let caches = vec![Cell::new(Cache::EMPTY); f.code.len()].into();
+            let caches: Box<[Cell<Cache>]> = vec![Cell::new(Cache::EMPTY); f.code.len()].into();
             #[cfg(target_arch = "x86_64")]
             let native = match self.jit {
-                true => crate::jit::compile(&f.code, &constants),
+                true => crate::jit::compile(&f.code, &constants, &caches),
                 false => None,
             };
             self.code.push(Box::new(Code {

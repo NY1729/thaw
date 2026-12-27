@@ -10,6 +10,7 @@ use crate::Runtime;
 
 // ponytail: one shape per site; a few per site when polymorphic code shows up in profiles
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub(crate) struct Cache {
     /// The receiver's shape; empty for an unused cache.
     shape: Value,
@@ -22,6 +23,12 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    /// Field offsets, for native code.
+    pub const SHAPE: i32 = std::mem::offset_of!(Cache, shape) as i32;
+    pub const NEXT: i32 = std::mem::offset_of!(Cache, next) as i32;
+    pub const HOLDER: i32 = std::mem::offset_of!(Cache, holder) as i32;
+    pub const SLOT: i32 = std::mem::offset_of!(Cache, slot) as i32;
+
     pub const EMPTY: Cache = Cache {
         shape: Value::EMPTY,
         next: Value::EMPTY,

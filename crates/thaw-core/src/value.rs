@@ -11,7 +11,7 @@
 const INT_TAG: u64 = 0xfffe_0000_0000_0000;
 const DOUBLE_OFFSET: u64 = 1 << 49;
 /// Bits that no cell pointer has.
-const NOT_CELL: u64 = INT_TAG | 0b111;
+pub(crate) const NOT_CELL: u64 = INT_TAG | 0b111;
 /// The one NaN that is stored; other payloads could land in the int32 range.
 const NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 
