@@ -526,7 +526,8 @@ impl Parser<'_> {
             match c {
                 b'"' => {
                     self.i += 1;
-                    return Ok(String::from_utf8_lossy(&out).into_owned());
+                    return Ok(String::from_utf8(out)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()));
                 }
                 b'\\' => {
                     self.i += 1;
@@ -588,9 +589,15 @@ impl Parser<'_> {
                 c if c < 0x20 => {
                     return Err(self.pos_msg("Bad control character in string literal", self.i))
                 }
-                c => {
-                    out.push(c);
-                    self.i += 1;
+                _ => {
+                    // the whole run up to the next quote, escape or control character
+                    let rest = &self.s[self.i..];
+                    let run = rest
+                        .iter()
+                        .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
+                        .unwrap_or(rest.len());
+                    out.extend_from_slice(&rest[..run]);
+                    self.i += run;
                 }
             }
         }
