@@ -1604,6 +1604,27 @@ fn server_response_subclass_write_override_respects_has_body() {
     let _ = fs::remove_dir_all(empty_node_modules);
 }
 
+/// Node's shape: `writableEnded` is a getter over `finished` and
+/// `assignSocket`/`detachSocket` live on the prototype, never on the response.
+#[test]
+fn server_response_has_no_own_writable_ended_or_socket_methods() {
+    let dir = temp_registry("builtin_http_server_response_shape");
+    fs::write(
+        dir.join("index.js"),
+        "var http = require('node:http'); module.exports = function () { var own = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); }; var res = new http.ServerResponse({ method: 'GET', httpVersion: '1.1', headers: {} }); res.assignSocket({ write: function () { return true; }, end: function () {}, on: function () {} }); var before = [own(res, 'writableEnded'), own(res, 'assignSocket'), own(res, 'detachSocket'), res.writableEnded]; res.end('ok'); var keep = [['1.1'], ['1.1', 'Foo, Close'], ['1.0'], ['1.0', 'Keep-Alive'], ['1.0', 'keep-alive , close']].map(function (c) { return new http.ServerResponse({ method: 'GET', httpVersion: c[0], headers: { connection: c[1] } })._keepAlive; }); return JSON.stringify([before, own(res, 'writableEnded'), res.writableEnded, keep]); };",
+    )
+    .unwrap();
+    let empty_node_modules = temp_registry("builtin_http_server_response_shape_node_modules");
+    let (bundle, _, _, _) =
+        bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
+    assert_eq!(
+        run_js(&bundle),
+        "[[false,false,false,false],false,true,[true,false,false,true,false]]"
+    );
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(empty_node_modules);
+}
+
 /// Empty chunks, and chunks of a body-less (HEAD) response, run their `write`
 /// callbacks in write order, before the `end` callback, like Node.
 #[test]
