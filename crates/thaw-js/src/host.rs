@@ -5286,7 +5286,7 @@ fn extras_reset_hook(tracing: bool) {
 /// Releases the records `extras_reset_hook` queued, and forgets the wrapper entries of the native objects that reset
 /// reclaimed (their address may be reused by a new object, and an unpinned entry, see `extras_unpin`, would hand out
 /// the old wrapper for it).
-fn drain_dropped_extras() {
+pub(crate) fn drain_dropped_extras() {
     aot_derived::drain_releases();
     let dropped = EXTRAS_DROPPED.with(|q| std::mem::take(&mut *q.borrow_mut()));
     drop(dropped);
