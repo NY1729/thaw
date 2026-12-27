@@ -80,6 +80,8 @@ pub(crate) enum Class {
     /// `length` is the index of the native.
     Native,
     Error,
+    /// A typed array: `internal` holds its view.
+    Typed,
 }
 
 /// Object payload, then the inline slots.

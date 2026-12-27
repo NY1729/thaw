@@ -9,6 +9,7 @@ use crate::ops;
 use crate::regexp;
 use crate::string::{description, is_private, is_string, is_symbol, key_units, units};
 use crate::table;
+use crate::typed;
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 use crate::value::Value;
@@ -499,6 +500,22 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
     }
     let parts = match vm.class(v) {
         None => return Ok(vm.describe(v)),
+        Some(Class::Typed) if depth < 2 => {
+            let view = vm.typed(v).expect("a view");
+            if !vm.rt.enumerable(v).is_empty() || view.length > 6 {
+                return Err(vm.error("Error", "unsupported: console.log of this typed array"));
+            }
+            let mut parts = Vec::new();
+            for i in 0..view.length {
+                parts.push(inspect(vm, view.get(i), depth + 1)?);
+            }
+            let name = typed::NAMES[view.kind];
+            let body = match parts.len() {
+                0 => "[]".to_string(),
+                _ => format!("[ {} ]", parts.join(", ")),
+            };
+            return fits(vm, format!("{name}({}) {body}", view.length));
+        }
         Some(Class::Array) if depth < 2 => {
             if !vm.rt.enumerable(v).is_empty() {
                 return Err(vm.error(
@@ -635,6 +652,7 @@ natives! {
         }
         let key = vm.property_key(arg(args, 0))?;
         let found = match vm.class(this) {
+            Some(Class::Typed) if index_of(key_units(key)).is_some() => vm.own_keys(this).contains(&key),
             Some(Class::Array) | None if key_units(key) == LENGTH => vm.class(this).is_some() || is_string(this),
             _ => vm.own_keys(this).contains(&key) || (vm.class(this).is_some() && vm.rt.own(this, key).is_some()),
         };
@@ -751,6 +769,7 @@ natives! {
         let v = arg(args, 0);
         let name = match vm.class(v) {
             Some(Class::Array) => "Array",
+            Some(Class::Typed) => "Object",
             Some(Class::Function | Class::Native) => "Function",
             Some(Class::Error) => "Error",
             Some(Class::Plain) if regexp::of(object(v).internal).is_some() => "RegExp",
@@ -818,6 +837,62 @@ natives! {
             Some(minutes) => Ok(Value::number(minutes)),
             None => Err(vm.error("Error", "unsupported: local time here")),
         }
+    },
+    // make `o` an `ArrayBuffer` of so many bytes
+    Core "bytesNew" |vm, _, _, args| {
+        let o = arg(args, 0);
+        let length = number(vm, args, 1)?;
+        if vm.class(o) != Some(Class::Plain) || !(0.0..=(1u64 << 30) as f64).contains(&length) {
+            return Err(vm.error("RangeError", "Array buffer allocation failed"));
+        }
+        object(o).internal = vm.rt.bytes(length as usize);
+        Ok(Value::UNDEFINED)
+    },
+    Core "bytesLength" |vm, _, _, args| {
+        let o = arg(args, 0);
+        let bytes = match vm.class(o) {
+            Some(Class::Plain) => typed::contents(object(o).internal),
+            _ => None,
+        };
+        Ok(bytes.map_or(Value::UNDEFINED, |b| Value::number(b.len() as f64)))
+    },
+    // make `o` a typed array of `kind` over `length` elements of `buffer` from byte `offset`; the prelude has checked
+    // the range
+    Core "viewNew" |vm, _, _, args| {
+        let (o, buffer) = (arg(args, 0), arg(args, 2));
+        let kind = number(vm, args, 1)? as usize;
+        let offset = number(vm, args, 3)? as usize;
+        let length = number(vm, args, 4)? as usize;
+        let bytes = match vm.class(buffer) {
+            Some(Class::Plain) => object(buffer).internal,
+            _ => Value::UNDEFINED,
+        };
+        let size = typed::SIZES[kind];
+        let fits = typed::contents(bytes).is_some_and(|b| {
+            length.checked_mul(size).and_then(|n| n.checked_add(offset)).is_some_and(|end| end <= b.len())
+        });
+        if !fits || vm.class(o) != Some(Class::Plain) {
+            return Err(vm.error("RangeError", "Invalid typed array length"));
+        }
+        let view = vm.rt.view(typed::View { buffer, bytes, offset, length, kind });
+        object(o).class = Class::Typed;
+        object(o).internal = view;
+        Ok(Value::UNDEFINED)
+    },
+    // `[kind, buffer, offset, length]` of a typed array, else undefined
+    Core "viewOf" |vm, _, _, args| {
+        let Some(view) = vm.typed(arg(args, 0)) else { return Ok(Value::UNDEFINED) };
+        let parts = [
+            Value::number(view.kind as f64),
+            view.buffer,
+            Value::number(view.offset as f64),
+            Value::number(view.length as f64),
+        ];
+        let out = vm.array(4);
+        for part in parts {
+            vm.push(out, part)?;
+        }
+        Ok(out)
     },
     Core "resume" |vm, _, _, args| {
         let mode = number(vm, args, 1)? as u8;

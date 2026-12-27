@@ -11,6 +11,7 @@ use crate::heap::{CellType, Heap};
 use crate::object::{object, Class, ACCESSOR, FIXED, FROZEN, HIDDEN, NOT_EXTENSIBLE, READONLY};
 use crate::ops::{self, nullish, truthy};
 use crate::string::{description, is_private, is_string, is_symbol, key_units, units};
+use crate::typed::{view, View};
 use crate::value::Value;
 use crate::{Runtime, CLOSURE, ENV, GENERATOR, SLOTS};
 use std::cell::Cell;
@@ -718,6 +719,20 @@ impl Vm {
     pub unsafe fn get(&mut self, o: Value, key: Value) -> R<Value> {
         let name = key_units(key);
         let holder = match self.class(o) {
+            Some(Class::Typed) => {
+                let view = view(object(o).internal).expect("a view");
+                if name == LENGTH {
+                    return Ok(Value::number(view.length as f64));
+                }
+                if let Some(i) = index_of(name) {
+                    return Ok(if i < view.length {
+                        view.get(i)
+                    } else {
+                        Value::UNDEFINED
+                    });
+                }
+                o
+            }
             Some(Class::Array) => {
                 if name == LENGTH {
                     return Ok(Value::number(object(o).length as f64));
@@ -826,6 +841,13 @@ impl Vm {
     }
 
     pub unsafe fn set(&mut self, o: Value, key: Value, v: Value) -> R<()> {
+        if let (Some(view), Some(i)) = (self.typed(o), index_of(key_units(key))) {
+            let number = self.to_number(v)?;
+            if i < view.length {
+                view.set(i, number);
+            }
+            return Ok(());
+        }
         match self.class(o) {
             Some(Class::Array) => {
                 let name = key_units(key);
@@ -995,6 +1017,7 @@ impl Vm {
         let mut indices: Vec<(usize, Value)> = Vec::new();
         let count = match self.class(o) {
             Some(Class::Array) => object(o).length as usize,
+            Some(Class::Typed) => self.typed(o).map_or(0, |v| v.length),
             None if is_string(o) => units(o).len(),
             _ => 0,
         };
@@ -1145,7 +1168,24 @@ impl Vm {
         }
     }
 
+    /// The view of a typed array.
+    pub unsafe fn typed<'a>(&self, o: Value) -> Option<&'a View> {
+        match self.class(o) {
+            Some(Class::Typed) => view(object(o).internal),
+            _ => None,
+        }
+    }
+
     unsafe fn get_element(&mut self, o: Value, i: Value) -> R<Value> {
+        if let (Some(n), Some(view)) = (i.as_int(), self.typed(o)) {
+            if let Ok(n) = usize::try_from(n) {
+                return Ok(if n < view.length {
+                    view.get(n)
+                } else {
+                    Value::UNDEFINED
+                });
+            }
+        }
         if let (Some(n), Some(Class::Array)) = (i.as_int(), self.class(o)) {
             if let Some(&v) = usize::try_from(n)
                 .ok()
@@ -1178,6 +1218,15 @@ impl Vm {
     }
 
     unsafe fn set_element(&mut self, o: Value, i: Value, v: Value) -> R<()> {
+        if let (Some(n), Some(view)) = (i.as_int(), self.typed(o)) {
+            if let Ok(n) = usize::try_from(n) {
+                let number = self.to_number(v)?;
+                if n < view.length {
+                    view.set(n, number);
+                }
+                return Ok(());
+            }
+        }
         if let (Some(n), Some(Class::Array)) = (i.as_int(), self.class(o)) {
             if let Some(slot) = usize::try_from(n)
                 .ok()
@@ -1314,7 +1363,11 @@ impl Vm {
                 if is_private(key) {
                     return Ok(Value::bool(self.rt.own(b, key).is_some()));
                 }
-                Value::bool(array || self.rt.get(b, key).is_some())
+                let element = self.typed(b).is_some_and(|v| {
+                    key_units(key) == LENGTH
+                        || index_of(key_units(key)).is_some_and(|i| i < v.length)
+                });
+                Value::bool(element || array || self.rt.get(b, key).is_some())
             }
             B::InstanceOf => Value::bool(self.instance_of(a, b)?),
         })

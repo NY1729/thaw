@@ -14,9 +14,10 @@ mod interp;
 mod jit;
 pub mod object;
 mod ops;
-pub mod regexp;
-mod string;
+mod regexp;
+pub mod string;
 mod table;
+mod typed;
 pub mod value;
 
 use std::collections::HashMap;
@@ -60,10 +61,12 @@ pub(crate) const SYMBOL: u8 = 6;
 pub(crate) const TABLE: u8 = 7;
 pub(crate) const REGEXP: u8 = 8;
 pub(crate) const GENERATOR: u8 = 9;
+pub(crate) const BYTES: u8 = 10;
+pub(crate) const VIEW: u8 = 11;
 
 pub use interp::{run_script, Outcome};
 
-static TYPES: [CellType; 10] = [
+static TYPES: [CellType; 12] = [
     string::TYPE,
     object::SHAPE_TYPE,
     object::OBJECT_TYPE,
@@ -74,6 +77,8 @@ static TYPES: [CellType; 10] = [
     table::TYPE,
     regexp::TYPE,
     interp::GENERATOR_TYPE,
+    typed::BYTES_TYPE,
+    typed::VIEW_TYPE,
 ];
 
 /// One realm's heap and the tables rooted in it.

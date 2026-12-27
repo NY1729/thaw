@@ -1983,6 +1983,196 @@
   install(Symbol, { toPrimitive: core.toPrimitive });
   core.global('Date', Date);
 
+  // ArrayBuffer and the typed arrays; the elements are native, the methods are here
+  class ArrayBuffer {
+    constructor(length = 0) {
+      core.bytesNew(this, toInteger(length));
+    }
+    get byteLength() {
+      return core.bytesLength(this);
+    }
+    slice(start, end) {
+      const n = core.bytesLength(this);
+      const from = relative(start, n, 0);
+      const to = relative(end, n, n);
+      const out = new ArrayBuffer(to > from ? to - from : 0);
+      new Uint8Array(out).set(new Uint8Array(this, from, out.byteLength));
+      return out;
+    }
+    static isView(v) {
+      return core.viewOf(v) !== undefined;
+    }
+  }
+  core.defineProperty(ArrayBuffer.prototype, toStringTag, { value: 'ArrayBuffer', configurable: true });
+  core.global('ArrayBuffer', ArrayBuffer);
+
+  const view = (a) => {
+    const v = core.viewOf(a);
+    if (v === undefined) throw new TypeError('this is not a typed array.');
+    return v;
+  };
+  function TypedArray() {
+    throw new TypeError('Abstract class TypedArray not directly constructable');
+  }
+  const shared = TypedArray.prototype;
+  const sizes = [1, 1, 1, 2, 2, 4, 4, 4, 8];
+  const typedNames = [
+    'Int8Array',
+    'Uint8Array',
+    'Uint8ClampedArray',
+    'Int16Array',
+    'Uint16Array',
+    'Int32Array',
+    'Uint32Array',
+    'Float32Array',
+    'Float64Array',
+  ];
+  const constructors = [];
+  // a new array of the same kind
+  const same = (a, length) => new constructors[view(a)[0]](length);
+  install(shared, {
+    get buffer() {
+      return view(this)[1];
+    },
+    get byteOffset() {
+      return view(this)[2];
+    },
+    get byteLength() {
+      const v = view(this);
+      return v[3] * sizes[v[0]];
+    },
+    set(source, ...rest) {
+      const at = toInteger(rest[0]);
+      const n = view(this)[3];
+      const from = core.viewOf(source) !== undefined ? [...source] : toObject(source);
+      const count = toLength(from.length);
+      if (at < 0 || at + count > n) throw new RangeError('offset is out of bounds');
+      for (let i = 0; i < count; i++) this[at + i] = from[i];
+    },
+    subarray(start, end) {
+      const v = view(this);
+      const from = relative(start, v[3], 0);
+      const to = relative(end, v[3], v[3]);
+      return new constructors[v[0]](v[1], v[2] + from * sizes[v[0]], to > from ? to - from : 0);
+    },
+    slice(start, end) {
+      const n = view(this)[3];
+      const from = relative(start, n, 0);
+      const to = relative(end, n, n);
+      const out = same(this, to > from ? to - from : 0);
+      for (let i = from; i < to; i++) out[i - from] = this[i];
+      return out;
+    },
+    map(callback, ...rest) {
+      const n = view(this)[3];
+      callable(callback);
+      const out = same(this, n);
+      for (let i = 0; i < n; i++) out[i] = callback.call(rest[0], this[i], i, this);
+      return out;
+    },
+    filter(callback, ...rest) {
+      const n = view(this)[3];
+      callable(callback);
+      const kept = [];
+      for (let i = 0; i < n; i++) if (callback.call(rest[0], this[i], i, this)) kept.push(this[i]);
+      const out = same(this, kept.length);
+      out.set(kept);
+      return out;
+    },
+    sort(compare) {
+      const sorted = [...this].sort(compare === undefined ? (a, b) => a - b : compare);
+      for (let i = 0; i < sorted.length; i++) this[i] = sorted[i];
+      return this;
+    },
+    join(...separator) {
+      view(this);
+      return [...this].join(...separator);
+    },
+    toString() {
+      return this.join();
+    },
+    [toStringTag]: undefined,
+  });
+  for (const name of [
+    'at',
+    'every',
+    'some',
+    'find',
+    'findIndex',
+    'findLast',
+    'findLastIndex',
+    'forEach',
+    'reduce',
+    'reduceRight',
+    'indexOf',
+    'lastIndexOf',
+    'includes',
+    'reverse',
+    'fill',
+    'entries',
+    'keys',
+    'values',
+    iterator,
+  ]) {
+    install(shared, { [name]: Array.prototype[name] });
+  }
+  core.defineProperty(shared, toStringTag, {
+    get() {
+      const v = core.viewOf(this);
+      return v === undefined ? undefined : typedNames[v[0]];
+    },
+    configurable: true,
+  });
+
+  for (let kind = 0; kind < typedNames.length; kind++) {
+    const size = sizes[kind];
+    const Typed = function (...args) {
+      if (this === undefined) throw new TypeError("Constructor " + typedNames[kind] + " requires 'new'");
+      const source = args[0];
+      if (typeof source === 'object' && source !== null) {
+        if (core.bytesLength(source) !== undefined) {
+          const total = core.bytesLength(source);
+          const offset = toInteger(args[1]);
+          if (offset < 0 || offset % size !== 0 || offset > total) {
+            throw new RangeError('Start offset of ' + typedNames[kind] + ' is out of bounds');
+          }
+          if (args[2] === undefined && total % size !== 0) {
+            throw new RangeError('byte length of ' + typedNames[kind] + ' should be a multiple of ' + size);
+          }
+          const length = args[2] === undefined ? (total - offset) / size : toInteger(args[2]);
+          core.viewNew(this, kind, source, offset, length);
+          return;
+        }
+        const items = core.viewOf(source) !== undefined || source[iterator] !== undefined ? [...source] : source;
+        const n = toLength(items.length);
+        core.viewNew(this, kind, new ArrayBuffer(n * size), 0, n);
+        for (let i = 0; i < n; i++) this[i] = items[i];
+        return;
+      }
+      const n = toInteger(source);
+      if (n < 0) throw new RangeError('Invalid typed array length: ' + n);
+      core.viewNew(this, kind, new ArrayBuffer(n * size), 0, n);
+    };
+    core.defineProperty(Typed, 'name', { value: typedNames[kind], configurable: true });
+    core.setPrototypeOf(Typed, TypedArray);
+    core.setPrototypeOf(Typed.prototype, shared);
+    install(Typed, { BYTES_PER_ELEMENT: size });
+    install(Typed.prototype, { BYTES_PER_ELEMENT: size });
+    constructors.push(Typed);
+    core.global(typedNames[kind], Typed);
+  }
+  const Uint8Array = constructors[1];
+  install(TypedArray, {
+    of(...items) {
+      const out = new this(items.length);
+      for (let i = 0; i < items.length; i++) out[i] = items[i];
+      return out;
+    },
+    from(source, ...rest) {
+      return new this(Array.from(source, ...rest));
+    },
+  });
+
   // JSON
   const hex = '0123456789abcdef';
   const unicode = (c) => '\\u' + hex[c >> 12] + hex[(c >> 8) & 15] + hex[(c >> 4) & 15] + hex[c & 15];
