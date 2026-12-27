@@ -283,6 +283,24 @@ pub(crate) enum Op {
         o: Reg,
         v: Reg,
     },
+    /// What `super` in the closure `f` refers from: `o`.
+    SetHome {
+        f: Reg,
+        o: Reg,
+    },
+    /// A new private name, described by the constant `k`.
+    PrivateName {
+        d: Reg,
+        k: u16,
+    },
+    /// Add the private member `k` to `o`: a field (`kind` 0), a method (1), or a getter in `v` and a setter in the
+    /// register after it (2).
+    DefinePrivate {
+        o: Reg,
+        k: Reg,
+        v: Reg,
+        kind: u8,
+    },
     /// What a `for`-`of` steps over: an array, or an iterator object.
     Iterator {
         d: Reg,
@@ -481,6 +499,16 @@ enum Exit<'a> {
     },
 }
 
+/// What a constructor adds to each instance.
+#[derive(Clone)]
+enum Field<'a> {
+    Public(&'a PropName),
+    /// The name with its `#`.
+    Private(String),
+    /// A private method or accessor, made once per class and kept in bindings named after it.
+    Method(String, bool),
+}
+
 struct Builder<'a> {
     code: Vec<Op>,
     constants: Vec<Constant>,
@@ -490,7 +518,7 @@ struct Builder<'a> {
     exits: Vec<Exit<'a>>,
     kind: FunctionKind,
     /// The instance fields a constructor initializes.
-    fields: Vec<(&'a PropName, Option<&'a Expr>)>,
+    fields: Vec<(Field<'a>, Option<&'a Expr>)>,
     strict: bool,
     env_reg: Reg,
     next: Reg,

@@ -24,14 +24,13 @@ fn cases_print_what_node_prints() {
 
 #[test]
 fn what_is_not_compiled_yet_says_so() {
-    for source in ["class A { #x = 1 }", "async function* f() {}"] {
-        let got = thaw_core::run_script(source, false, true);
-        assert!(
-            got.error
-                .as_ref()
-                .is_some_and(|e| e.starts_with("unsupported: ")),
-            "{source}: {:?}",
-            got.error
-        );
-    }
+    let source = "async function* f() {}";
+    let got = thaw_core::run_script(source, false, true);
+    assert!(
+        got.error
+            .as_ref()
+            .is_some_and(|e| e.starts_with("unsupported: ")),
+        "{source}: {:?}",
+        got.error
+    );
 }

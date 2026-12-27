@@ -10,7 +10,7 @@ use crate::compile::{Compiler, Constant, Function, FunctionKind, MethodKind, Op}
 use crate::heap::{CellType, Heap};
 use crate::object::{object, Class, ACCESSOR, FIXED, FROZEN, HIDDEN, NOT_EXTENSIBLE, READONLY};
 use crate::ops::{self, nullish, truthy};
-use crate::string::{description, is_string, is_symbol, key_units, units};
+use crate::string::{description, is_private, is_string, is_symbol, key_units, units};
 use crate::value::Value;
 use crate::{Runtime, CLOSURE, ENV, GENERATOR, SLOTS};
 use std::cell::Cell;
@@ -1136,7 +1136,18 @@ impl Vm {
             return Err(self.type_error(&format!("Cannot read properties of {what}")));
         }
         let key = self.property_key(i)?;
+        self.brand(o, key)?;
         self.get(o, key)
+    }
+
+    /// A private member is only there on an object it was added to.
+    unsafe fn brand(&mut self, o: Value, key: Value) -> R<()> {
+        if is_private(key) && (self.class(o).is_none() || self.rt.own(o, key).is_none()) {
+            return Err(self.type_error(
+                "Cannot access a private member of an object whose class did not declare it",
+            ));
+        }
+        Ok(())
     }
 
     unsafe fn set_element(&mut self, o: Value, i: Value, v: Value) -> R<()> {
@@ -1151,6 +1162,7 @@ impl Vm {
             }
         }
         let key = self.property_key(i)?;
+        self.brand(o, key)?;
         self.set(o, key, v)
     }
 
@@ -1266,8 +1278,12 @@ impl Vm {
                 }
                 let key = self.property_key(a)?;
                 let array = self.class(b) == Some(Class::Array)
-                    && (units(key) == LENGTH
-                        || index_of(units(key)).is_some_and(|i| i < object(b).length as usize));
+                    && (key_units(key) == LENGTH
+                        || index_of(key_units(key)).is_some_and(|i| i < object(b).length as usize));
+                // a private name is never inherited
+                if is_private(key) {
+                    return Ok(Value::bool(self.rt.own(b, key).is_some()));
+                }
                 Value::bool(array || self.rt.get(b, key).is_some())
             }
             B::InstanceOf => Value::bool(self.instance_of(a, b)?),
@@ -2022,6 +2038,27 @@ impl Vm {
             Op::SetProto { o, v } => {
                 if reg!(v) == Value::NULL || self.class(reg!(v)).is_some() {
                     self.rt.set_proto(reg!(o), reg!(v));
+                }
+            }
+            Op::SetHome { f, o } => closure_of(reg!(f)).home = reg!(o),
+            Op::PrivateName { d, k } => {
+                reg!(d) = self.rt.private_name(code.constants[k as usize]);
+            }
+            Op::DefinePrivate { o, k, v, kind } => {
+                let (target, key) = (reg!(o), reg!(k));
+                if self.rt.own(target, key).is_some() {
+                    return Err(self
+                        .type_error("Cannot initialize private members twice on the same object"));
+                }
+                match kind {
+                    0 => self.rt.define(target, key, reg!(v), HIDDEN),
+                    1 => self.rt.define(target, key, reg!(v), HIDDEN | READONLY),
+                    _ => {
+                        let pair = self.array(2);
+                        self.push(pair, reg!(v))?;
+                        self.push(pair, reg!(v + 1))?;
+                        self.rt.define(target, key, pair, ACCESSOR | HIDDEN);
+                    }
                 }
             }
             Op::Intrinsic { d, which } => reg!(d) = self.intrinsics[which as usize],

@@ -155,7 +155,7 @@ impl<'a> Compiler<'a> {
         match &m.prop {
             MemberProp::Ident(i) => self.string(units(&i.sym), k),
             MemberProp::Computed(c) => self.expr(&c.expr, k)?,
-            MemberProp::PrivateName(_) => return unsupported("private name"),
+            MemberProp::PrivateName(p) => self.read(&format!("#{}", p.name), k)?,
         }
         Ok((o, k))
     }
@@ -170,7 +170,11 @@ impl<'a> Compiler<'a> {
                 let i = self.operand(&c.expr)?;
                 self.emit(Op::GetElem { d, o, i });
             }
-            MemberProp::PrivateName(_) => return unsupported("private name"),
+            MemberProp::PrivateName(p) => {
+                let i = self.temp()?;
+                self.read(&format!("#{}", p.name), i)?;
+                self.emit(Op::GetElem { d, o, i });
+            }
         }
         Ok(())
     }
@@ -754,6 +758,8 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::Mov { d, s: acc });
             }
             Expr::TaggedTpl(t) => self.tagged(t, d)?,
+            // the left side of `#name in object`
+            Expr::PrivateName(p) => self.read(&format!("#{}", p.name), d)?,
             Expr::Array(a) => {
                 let t = self.temp()?;
                 if a.elems.iter().all(Option::is_some) {

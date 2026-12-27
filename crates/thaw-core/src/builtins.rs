@@ -7,7 +7,7 @@ use crate::interp::{Vm, R};
 use crate::object::{object, Class, ACCESSOR, FIXED, FROZEN, HIDDEN, NOT_EXTENSIBLE, READONLY};
 use crate::ops;
 use crate::regexp;
-use crate::string::{description, is_string, is_symbol, key_units, units};
+use crate::string::{description, is_private, is_string, is_symbol, key_units, units};
 use crate::table;
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
@@ -671,7 +671,7 @@ natives! {
         }
         if vm.class(o).is_some() {
             let named = vm.rt.keys(o).into_iter();
-            keys.extend(named.filter(|&k| is_symbol(k) == symbols));
+            keys.extend(named.filter(|&k| is_symbol(k) == symbols && !is_private(k)));
         }
         let out = vm.array(keys.len());
         for k in keys {
@@ -703,7 +703,7 @@ natives! {
         if level > 0 {
             is &= vm.rt.keys(o).into_iter().all(|k| {
                 let (_, attrs) = vm.rt.own(o, k).expect("its own key");
-                attrs & FIXED != 0 && (level < 2 || attrs & (READONLY | ACCESSOR) != 0)
+                is_private(k) || attrs & FIXED != 0 && (level < 2 || attrs & (READONLY | ACCESSOR) != 0)
             });
             if vm.class(o) == Some(Class::Array) && object(o).length > 0 {
                 is &= level < 2 && flags & NOT_EXTENSIBLE != 0 || flags & FROZEN != 0;
