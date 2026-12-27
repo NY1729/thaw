@@ -289,6 +289,24 @@ fn rewrite_external_class_constructors_named(
             statement.visit_children_with(self);
             self.shadowed.pop();
         }
+        // Node's legacy stream classes construct when called without `new`
+        // (`stream.Writable(options)`); the callee becomes the same per-arity helper.
+        fn visit_call_expr(&mut self, call: &thaw_parser::ast::CallExpr) {
+            if let thaw_parser::ast::Callee::Expr(callee) = &call.callee {
+                let helper = self.class_for_callee(callee).and_then(|(package, class, helpers)| {
+                    let name = class.rsplit(['.', ':']).next().unwrap_or(class);
+                    (package.ends_with("stream")
+                        && matches!(name, "Readable" | "Writable" | "Duplex" | "Transform" | "PassThrough"))
+                    .then(|| helpers.iter().find(|(arity, _, _)| *arity == call.args.len()))
+                    .flatten()
+                    .map(|(_, helper, _)| helper.clone())
+                });
+                if let Some(helper) = helper {
+                    self.replacements.push((callee.span().lo.0, callee.span().hi.0, helper));
+                }
+            }
+            call.visit_children_with(self);
+        }
         fn visit_new_expr(&mut self, expression: &NewExpr) {
             let argument_count = expression.args.as_ref().map_or(0, Vec::len);
             let helper = self.class_for_callee(&expression.callee).and_then(|(_, _, helpers)| {
