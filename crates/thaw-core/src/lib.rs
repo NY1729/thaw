@@ -8,6 +8,7 @@
 mod builtins;
 mod cache;
 mod compile;
+mod date;
 pub mod heap;
 mod interp;
 #[cfg(target_arch = "x86_64")]
@@ -84,6 +85,8 @@ static TYPES: [CellType; 12] = [
 /// One realm's heap and the tables rooted in it.
 pub struct Runtime {
     pub heap: Heap,
+    /// Compiled regular expressions by source and flags.
+    patterns: Map<(Vec<u16>, String), std::rc::Rc<regress::Regex>>,
     atoms: Map<Box<[u16]>, Value>,
     /// Empty shapes, by prototype word.
     roots: Map<u64, Value>,
@@ -97,6 +100,7 @@ impl Runtime {
         Runtime {
             heap: Heap::new(&TYPES),
             atoms: Map::default(),
+            patterns: Default::default(),
             roots: Map::default(),
             epoch: 0,
         }
@@ -109,6 +113,7 @@ impl Runtime {
         let mut rt = Runtime {
             heap,
             atoms: Map::default(),
+            patterns: Default::default(),
             roots: Map::default(),
             epoch: 0,
         };

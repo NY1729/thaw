@@ -549,17 +549,8 @@
     }
     return out + s.slice(done);
   };
-  const stringIndexOf = core.stringProto.indexOf;
 
   install(core.stringProto, {
-    indexOf(search, ...rest) {
-      const s = thisString(this);
-      const p = String(search);
-      const from = relative(rest[0] < 0 ? 0 : rest[0], s.length, 0);
-      if (from === 0) return stringIndexOf.call(s, p);
-      const at = stringIndexOf.call(s.slice(from), p);
-      return at === -1 ? -1 : at + from;
-    },
     lastIndexOf(search, ...rest) {
       const s = thisString(this);
       const p = String(search);
@@ -670,19 +661,7 @@
       const out = [];
       if (max === 0) return out;
       if (separator === undefined) return [s];
-      const p = String(separator);
-      if (p === '') {
-        for (let i = 0; i < s.length && out.length < max; i++) out.push(s[i]);
-        return out;
-      }
-      let done = 0;
-      for (let at = s.indexOf(p); at !== -1; at = s.indexOf(p, done)) {
-        out.push(s.slice(done, at));
-        if (out.length === max) return out;
-        done = at + p.length;
-      }
-      out.push(s.slice(done));
-      return out;
+      return core.stringSplit(s, String(separator), max);
     },
     replace(pattern, value) {
       if (pattern !== null && pattern !== undefined && pattern[symbolReplace] !== undefined) {
@@ -1111,15 +1090,28 @@
     return c >= 0xd800 && c < 0xdc00 && d >= 0xdc00 && d < 0xe000 ? i + 2 : i + 1;
   };
   const unicodeFlags = (flags) => flags.includes('u') || flags.includes('v');
+  // whether `exec` is the built-in one, so a native loop does what calling it would
+  const plainExec = (re) => re.exec === builtinExec && !re.flags.includes('y');
   // every match of a global expression, or the first one of another
   const matches = (re, s) => {
-    const flags = String(re.flags);
+    const flags = re.flags;
     if (!flags.includes('g')) {
       const m = re.exec(s);
       return m === null ? [] : [m];
     }
     re.lastIndex = 0;
     const out = [];
+    if (plainExec(re)) {
+      const found = core.regexpAll(re, s);
+      for (let i = 0; i < found.length; i++) {
+        const m = found[i][1];
+        m.index = found[i][0];
+        m.input = s;
+        m.groups = found[i][2];
+        out.push(m);
+      }
+      return out;
+    }
     for (let m = re.exec(s); m !== null; m = re.exec(s)) {
       out.push(m);
       if (String(m[0]) === '') re.lastIndex = next(s, toLength(re.lastIndex), unicodeFlags(flags));
@@ -1164,7 +1156,7 @@
       return core.regexpSource(this).replace(/\//g, (m, at, s) => (s[at - 1] === '\\' ? m : '\\/'));
     },
     get flags() {
-      return core.regexpFlags(this).split('').sort().join('');
+      return core.regexpFlags(this);
     },
     [symbolReplace](string, value) {
       const s = `${string}`;
@@ -1219,6 +1211,7 @@
     [symbolSplit](string, limit) {
       const s = `${string}`;
       const max = limit === undefined ? 0xffffffff : limit >>> 0;
+      if (this.exec === builtinExec) return core.regexpSplit(this, s, max);
       const out = [];
       if (max === 0) return out;
       const flags = this.flags;
@@ -1249,6 +1242,7 @@
       return out;
     },
   });
+  const builtinExec = RegExp.prototype.exec;
   for (const [name, letter] of [
     ['global', 'g'],
     ['ignoreCase', 'i'],
@@ -1731,60 +1725,14 @@
   const DAY = 86400000;
   const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const mod = (a, b) => ((a % b) + b) % b;
-  const dayFromYear = (y) =>
-    365 * (y - 1970) + floor((y - 1969) / 4) - floor((y - 1901) / 100) + floor((y - 1601) / 400);
-  const leap = (y) => y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
-  const monthStart = (y, m) =>
-    [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][m] + (m > 1 && leap(y) ? 1 : 0);
-  const yearOf = (t) => {
-    const day = floor(t / DAY);
-    let y = floor(day / 365.2425) + 1970;
-    while (dayFromYear(y) > day) y--;
-    while (dayFromYear(y + 1) <= day) y++;
-    return y;
-  };
   // [year, month, date, hours, minutes, seconds, milliseconds, weekday]
-  const parts = (t) => {
-    const y = yearOf(t);
-    const day = floor(t / DAY) - dayFromYear(y);
-    let m = 11;
-    while (monthStart(y, m) > day) m--;
-    const time = mod(t, DAY);
-    return [
-      y,
-      m,
-      day - monthStart(y, m) + 1,
-      floor(time / 3600000),
-      floor(time / 60000) % 60,
-      floor(time / 1000) % 60,
-      time % 1000,
-      mod(floor(t / DAY) + 4, 7),
-    ];
-  };
+  const dateField = core.dateField;
+  const parts = (t) => [0, 1, 2, 3, 4, 5, 6, 7].map((at) => dateField(t, at));
+  const make = core.dateMake;
   const finite = (v) => v - v === 0;
-  const make = (year, month, date, hours, minutes, seconds, ms) => {
-    if (!(finite(year) && finite(month) && finite(date) && finite(hours + minutes + seconds + ms))) return NaN;
-    const y = toInteger(year) + floor(toInteger(month) / 12);
-    const m = mod(toInteger(month), 12);
-    const day = dayFromYear(y) + monthStart(y, m) + toInteger(date) - 1;
-    return (
-      day * DAY +
-      (toInteger(hours) * 3600000 + toInteger(minutes) * 60000 + toInteger(seconds) * 1000 + toInteger(ms))
-    );
-  };
   const clip = (t) => (finite(t) && t <= 8.64e15 && t >= -8.64e15 ? toInteger(t) + 0 : NaN);
-  const offset = (t) => core.zoneOffset(t) * 60000;
-  const toLocal = (t) => t + offset(t);
-  // the earlier instant when a local time happens twice, the one after the gap when it never does
-  const toUtc = (local) => {
-    if (!finite(local)) return NaN;
-    const before = offset(local - DAY);
-    const after = offset(local + DAY);
-    if (offset(local - before) === before) return local - before;
-    if (offset(local - after) === after) return local - after;
-    return local - before;
-  };
+  const toLocal = core.toLocal;
+  const toUtc = core.toUtc;
   const fields = (args) => {
     const n = [];
     for (let i = 0; i < 7; i++) n.push(i < args.length ? +args[i] : i === 2 ? 1 : 0);
@@ -1880,7 +1828,7 @@
   const getter = (at, utc) =>
     function () {
       const t = time(this);
-      return t !== t ? NaN : parts(utc ? t : toLocal(t))[at];
+      return t !== t ? NaN : dateField(utc ? t : toLocal(t), at);
     };
   // a setter takes its own field and those after it in the same group (date or time)
   const setter = (at, count, utc) =>

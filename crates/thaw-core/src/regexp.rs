@@ -1,11 +1,13 @@
 //! A compiled regular expression in a heap cell. `RegExp` itself is in the prelude.
 
+use std::rc::Rc;
+
 use crate::heap::{CellType, Heap};
 use crate::value::Value;
 use crate::{Runtime, REGEXP};
 
 pub(crate) struct Regexp {
-    pub(crate) regex: regress::Regex,
+    pub(crate) regex: Rc<regress::Regex>,
     pub(crate) source: Vec<u16>,
     pub(crate) flags: String,
 }
@@ -24,8 +26,20 @@ impl Runtime {
     // ponytail: a surrogate alone in a pattern compiles as U+FFFD, and a character beyond U+FFFF in a pattern
     // without `u` as one character, not two; split them when a program matches such text
     pub(crate) fn regexp(&mut self, source: Vec<u16>, flags: String) -> Result<Value, String> {
-        let regex = regress::Regex::with_flags(&String::from_utf16_lossy(&source), flags.as_str())
-            .map_err(|e| e.to_string())?;
+        // a literal is evaluated again and again: compile each pattern once
+        // ponytail: never emptied; bound it if a program builds patterns without end
+        let key = (source, flags);
+        let regex = match self.patterns.get(&key) {
+            Some(regex) => regex.clone(),
+            None => {
+                let text = String::from_utf16_lossy(&key.0);
+                let regex = regress::Regex::with_flags(&text, key.1.as_str());
+                let regex = Rc::new(regex.map_err(|e| e.to_string())?);
+                self.patterns.insert(key.clone(), regex.clone());
+                regex
+            }
+        };
+        let (source, flags) = key;
         let p = self.heap.alloc(REGEXP, 8).as_ptr();
         let data = Box::new(Regexp {
             regex,

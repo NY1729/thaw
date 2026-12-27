@@ -2,6 +2,7 @@
 //! sees them. A value a native makes and keeps across another allocation stays in a local (the stack is scanned),
 //! never in a `Vec`.
 
+use crate::date;
 use crate::interp::index_of;
 use crate::interp::{Vm, R};
 use crate::object::{object, Class, ACCESSOR, FIXED, FROZEN, HIDDEN, NOT_EXTENSIBLE, READONLY};
@@ -428,19 +429,56 @@ unsafe fn regexp_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a regexp::Regexp> {
     found.ok_or_else(|| vm.error("TypeError", "Receiver is not a RegExp"))
 }
 
-#[cfg(unix)]
-fn local_offset(ms: f64) -> Option<f64> {
-    let seconds = (ms / 1000.0).floor() as libc::time_t;
-    // SAFETY: both pointers are to locals; `localtime_r` fills `parts` or returns null.
-    unsafe {
-        let mut parts: libc::tm = std::mem::zeroed();
-        (!libc::localtime_r(&seconds, &mut parts).is_null()).then(|| parts.tm_gmtoff as f64 / 60.0)
+unsafe fn offset(vm: &mut Vm, t: f64) -> R<f64> {
+    date::offset_minutes(t).ok_or_else(|| vm.error("Error", "unsupported: local time here"))
+}
+
+fn find(re: &regexp::Regexp, text: &[u16], from: usize) -> Option<regress::Match> {
+    if re.flags.contains(['u', 'v']) {
+        re.regex.find_from_utf16(text, from).next()
+    } else {
+        re.regex.find_from_ucs2(text, from).next()
     }
 }
 
-#[cfg(not(unix))]
-fn local_offset(_: f64) -> Option<f64> {
-    None
+/// The position after `at`, past a whole code point for a unicode expression.
+fn advance(re: &regexp::Regexp, text: &[u16], at: usize) -> usize {
+    let pair = re.flags.contains(['u', 'v'])
+        && text.get(at).is_some_and(|c| (0xd800..0xdc00).contains(c))
+        && text
+            .get(at + 1)
+            .is_some_and(|c| (0xdc00..0xe000).contains(c));
+    at + 1 + usize::from(pair)
+}
+
+/// The match and its groups.
+unsafe fn captures(vm: &mut Vm, text: &[u16], m: &regress::Match) -> R<Value> {
+    let out = vm.array(m.captures.len() + 1);
+    for range in m.groups() {
+        let part = match range {
+            Some(r) => vm.rt.string(&text[r]),
+            None => Value::UNDEFINED,
+        };
+        vm.push(out, part)?;
+    }
+    Ok(out)
+}
+
+/// The named groups, or undefined.
+unsafe fn groups(vm: &mut Vm, text: &[u16], m: &regress::Match) -> Value {
+    let mut groups = Value::UNDEFINED;
+    for (name, range) in m.named_groups() {
+        if groups == Value::UNDEFINED {
+            groups = vm.rt.object(Value::NULL, 4);
+        }
+        let part = match range {
+            Some(r) => vm.rt.string(&text[r]),
+            None => Value::UNDEFINED,
+        };
+        let key = vm.rt.atom(name);
+        vm.rt.set(groups, key, part);
+    }
+    groups
 }
 
 /// The collection that the first argument is.
@@ -833,10 +871,138 @@ natives! {
     // the minutes local time is ahead of UTC at the instant given in milliseconds
     Core "zoneOffset" |vm, _, _, args| {
         let t = number(vm, args, 0)?;
-        match local_offset(t) {
-            Some(minutes) => Ok(Value::number(minutes)),
-            None => Err(vm.error("Error", "unsupported: local time here")),
+        Ok(Value::number(offset(vm, t)?))
+    },
+    Core "toLocal" |vm, _, _, args| {
+        let t = number(vm, args, 0)?;
+        Ok(Value::number(t + offset(vm, t)? * 60_000.0))
+    },
+    // the earlier instant when a local time happens twice, the one after the gap when it never does
+    Core "toUtc" |vm, _, _, args| {
+        let local = number(vm, args, 0)?;
+        if !local.is_finite() {
+            return Ok(Value::number(f64::NAN));
         }
+        let before = offset(vm, local - 86_400_000.0)? * 60_000.0;
+        let after = offset(vm, local + 86_400_000.0)? * 60_000.0;
+        let t = if offset(vm, local - before)? * 60_000.0 == before {
+            local - before
+        } else if offset(vm, local - after)? * 60_000.0 == after {
+            local - after
+        } else {
+            local - before
+        };
+        Ok(Value::number(t))
+    },
+    Core "dateField" |vm, _, _, args| {
+        let (t, at) = (number(vm, args, 0)?, number(vm, args, 1)? as usize);
+        Ok(Value::number(date::parts(t)[at.min(7)]))
+    },
+    Core "dateMake" |vm, _, _, args| {
+        let mut fields = [0.0; 7];
+        for (i, field) in fields.iter_mut().enumerate() {
+            *field = number(vm, args, i)?;
+        }
+        Ok(Value::number(date::make(fields)))
+    },
+    // every match, each `[start, captures, groups]`
+    Core "regexpAll" |vm, _, _, args| {
+        let re = regexp_of(vm, args)?;
+        let s = vm.to_string(arg(args, 1))?;
+        let text = units(s);
+        let out = vm.array(0);
+        let mut from = 0;
+        while let Some(m) = find(re, text, from) {
+            if re.flags.contains('y') && m.start() != from {
+                break;
+            }
+            let captures = captures(vm, text, &m)?;
+            let groups = groups(vm, text, &m);
+            let found = vm.array(3);
+            for part in [Value::number(m.start() as f64), captures, groups] {
+                vm.push(found, part)?;
+            }
+            vm.push(out, found)?;
+            from = if m.end() == m.start() { advance(re, text, m.end()) } else { m.end() };
+            if from > text.len() {
+                break;
+            }
+        }
+        std::hint::black_box(s);
+        Ok(out)
+    },
+    Core "regexpSplit" |vm, _, _, args| {
+        let re = regexp_of(vm, args)?;
+        let s = vm.to_string(arg(args, 1))?;
+        let max = number(vm, args, 2)? as usize;
+        let text = units(s);
+        let out = vm.array(0);
+        if max == 0 {
+            return Ok(out);
+        }
+        if text.is_empty() {
+            if find(re, text, 0).is_none() {
+                vm.push(out, s)?;
+            }
+            return Ok(out);
+        }
+        let (mut done, mut from) = (0, 0);
+        while from < text.len() {
+            let Some(m) = find(re, text, from).filter(|m| m.start() < text.len()) else { break };
+            if m.end() == done {
+                from = advance(re, text, m.start());
+                continue;
+            }
+            let part = vm.rt.string(&text[done..m.start()]);
+            vm.push(out, part)?;
+            for range in m.groups().skip(1) {
+                if (object(out).length as usize) < max {
+                    let part = match range {
+                        Some(r) => vm.rt.string(&text[r]),
+                        None => Value::UNDEFINED,
+                    };
+                    vm.push(out, part)?;
+                }
+            }
+            if object(out).length as usize >= max {
+                return Ok(out);
+            }
+            done = m.end();
+            from = if m.end() == m.start() { advance(re, text, m.end()) } else { m.end() };
+        }
+        let part = vm.rt.string(&text[done..]);
+        vm.push(out, part)?;
+        std::hint::black_box(s);
+        Ok(out)
+    },
+    Core "stringSplit" |vm, _, _, args| {
+        let s = vm.to_string(arg(args, 0))?;
+        let separator = vm.to_string(arg(args, 1))?;
+        let max = number(vm, args, 2)? as usize;
+        let (text, separator) = (units(s), units(separator));
+        let out = vm.array(0);
+        let mut done = 0;
+        while (object(out).length as usize) < max {
+            let next = match separator.len() {
+                // every code unit on its own
+                0 => (done < text.len()).then_some(done + 1),
+                n => text[done..].windows(n).position(|w| w == separator).map(|at| done + at),
+            };
+            let (end, after) = match next {
+                Some(at) if separator.is_empty() => (at, at),
+                Some(at) => (at, at + separator.len()),
+                None if separator.is_empty() => break,
+                None => (text.len(), text.len() + 1),
+            };
+            let part = vm.rt.string(&text[done..end]);
+            vm.push(out, part)?;
+            if after > text.len() {
+                break;
+            }
+            done = after;
+        }
+        std::hint::black_box(s);
+        Ok(out)
     },
     // make `o` an `ArrayBuffer` of so many bytes
     Core "bytesNew" |vm, _, _, args| {
@@ -905,13 +1071,16 @@ natives! {
         }
         let source = vm.to_string(arg(args, 1))?;
         let flags = vm.to_string(arg(args, 2))?;
-        let flags = ops::text(flags);
+        let mut letters: Vec<char> = ops::text(flags).chars().collect();
+        let given: String = letters.iter().collect();
+        letters.sort_unstable();
+        let flags: String = letters.into_iter().collect();
         if flags.contains('d') {
             return Err(vm.error("Error", "unsupported: the `d` flag"));
         }
         let distinct = flags.chars().enumerate().all(|(i, c)| "gimsuvy".contains(c) && !flags[..i].contains(c));
         if !distinct || flags.contains('u') && flags.contains('v') {
-            let message = format!("Invalid flags supplied to RegExp constructor '{flags}'");
+            let message = format!("Invalid flags supplied to RegExp constructor '{given}'");
             return Err(vm.error("SyntaxError", &message));
         }
         match vm.rt.regexp(units(source).to_vec(), flags.clone()) {
@@ -929,7 +1098,7 @@ natives! {
     },
     Core "regexpFlags" |vm, _, _, args| {
         let flags = &regexp_of(vm, args)?.flags;
-        Ok(vm.string(flags))
+        Ok(vm.rt.atom(flags))
     },
     // the first match at or after the index (only at it when sticky): `[start, end, captures, groups]`
     Core "regexpExec" |vm, _, _, args| {
@@ -937,35 +1106,12 @@ natives! {
         let s = vm.to_string(arg(args, 1))?;
         let from = number(vm, args, 2)? as usize;
         let text = units(s);
-        let found = if re.flags.contains(['u', 'v']) {
-            re.regex.find_from_utf16(text, from).next()
-        } else {
-            re.regex.find_from_ucs2(text, from).next()
-        };
         // ponytail: a sticky match scans on before it is rejected
-        let Some(m) = found.filter(|m| !re.flags.contains('y') || m.start() == from) else {
+        let Some(m) = find(re, text, from).filter(|m| !re.flags.contains('y') || m.start() == from) else {
             return Ok(Value::NULL);
         };
-        let captures = vm.array(m.captures.len() + 1);
-        for range in m.groups() {
-            let part = match range {
-                Some(r) => vm.rt.string(&text[r]),
-                None => Value::UNDEFINED,
-            };
-            vm.push(captures, part)?;
-        }
-        let mut groups = Value::UNDEFINED;
-        for (name, range) in m.named_groups() {
-            if groups == Value::UNDEFINED {
-                groups = vm.rt.object(Value::NULL, 4);
-            }
-            let part = match range {
-                Some(r) => vm.rt.string(&text[r]),
-                None => Value::UNDEFINED,
-            };
-            let key = vm.rt.atom(name);
-            vm.rt.set(groups, key, part);
-        }
+        let captures = captures(vm, text, &m)?;
+        let groups = groups(vm, text, &m);
         let out = vm.array(4);
         for part in [Value::number(m.start() as f64), Value::number(m.end() as f64), captures, groups] {
             vm.push(out, part)?;
@@ -1180,13 +1326,22 @@ natives! {
         Ok(vm.rt.string(unit.as_slice()))
     },
     StringProto "indexOf" |vm, _, this, args| {
+        if ops::nullish(this) {
+            return Err(vm.error("TypeError", "String.prototype.indexOf called on null or undefined"));
+        }
         let s = vm.to_string(this)?;
         let needle = vm.to_string(arg(args, 0))?;
-        if args.len() > 1 {
-            return Err(vm.error("Error", "unsupported: indexOf from an index"));
-        }
+        let from = match arg(args, 1) {
+            Value::UNDEFINED => 0.0,
+            v => vm.to_number(v)?,
+        };
         let (hay, needle) = (units(s), units(needle));
-        let at = if needle.is_empty() { Some(0) } else { hay.windows(needle.len()).position(|w| w == needle) };
+        // NaN and negative starts are 0
+        let from = (from.max(0.0) as usize).min(hay.len());
+        let at = match needle.len() {
+            0 => Some(from),
+            n => hay[from..].windows(n).position(|w| w == needle).map(|i| from + i),
+        };
         Ok(Value::number(at.map_or(-1.0, |i| i as f64)))
     },
     StringProto "slice" |vm, _, this, args| {

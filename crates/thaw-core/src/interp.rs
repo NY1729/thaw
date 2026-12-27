@@ -1194,6 +1194,15 @@ impl Vm {
                 return Ok(v);
             }
         }
+        // a character of a string, without making a key of the index
+        if let Some(n) = i.as_int().filter(|_| is_string(o)) {
+            if let Some(&unit) = usize::try_from(n).ok().and_then(|n| units(o).get(n)) {
+                return Ok(match unit {
+                    0..=255 => self.rt.atom_units(&[unit]),
+                    _ => self.rt.string(&[unit]),
+                });
+            }
+        }
         if nullish(o) {
             let what = if o == Value::NULL {
                 "null"
@@ -1354,6 +1363,11 @@ impl Vm {
             B::In => {
                 if self.class(b).is_none() {
                     return Err(self.type_error("Cannot use 'in' operator on a non-object"));
+                }
+                // an element an array has, without making a key of the index
+                let element = a.as_int().filter(|_| self.class(b) == Some(Class::Array));
+                if element.is_some_and(|i| i >= 0 && (i as u32) < object(b).length) {
+                    return Ok(Value::TRUE);
                 }
                 let key = self.property_key(a)?;
                 let array = self.class(b) == Some(Class::Array)
