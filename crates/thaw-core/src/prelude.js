@@ -698,6 +698,55 @@
     random: core.random,
   });
 
+  // `Object`, `Array` and `Boolean` as functions, with what the VM had put on the plain objects of those names
+  const promote = (name, constructor, prototype) => {
+    const holder = name === 'Object' ? Object : Array;
+    const members = core.ownKeys(holder, false);
+    for (let i = 0; i < members.length; i++) install(constructor, { [members[i]]: holder[members[i]] });
+    install(constructor, { prototype: prototype });
+    install(prototype, { constructor: constructor });
+    core.global(name, constructor);
+  };
+  promote(
+    'Object',
+    function Object(...value) {
+      const v = value[0];
+      if (v === null || v === undefined) return {};
+      if (typeof v === 'object' || typeof v === 'function') return v;
+      throw new Error('unsupported: wrapper objects');
+    },
+    core.objectProto,
+  );
+  promote(
+    'Array',
+    function Array(...items) {
+      if (this !== undefined && core.getPrototypeOf(this) !== core.arrayProto) {
+        throw new Error('unsupported: extending Array');
+      }
+      if (items.length !== 1 || typeof items[0] !== 'number') return items;
+      // ponytail: the elements are `undefined`, not holes, so `map` and `forEach` visit them
+      const out = [];
+      out.length = items[0];
+      return out;
+    },
+    core.arrayProto,
+  );
+  function Boolean(...value) {
+    if (this !== undefined) throw new Error('unsupported: wrapper objects');
+    return !!value[0];
+  }
+  install(core.booleanProto, {
+    constructor: Boolean,
+    toString() {
+      return this ? 'true' : 'false';
+    },
+    valueOf() {
+      return this;
+    },
+  });
+  install(Boolean, { prototype: core.booleanProto });
+  core.global('Boolean', Boolean);
+
   // Symbol; method syntax, so `new Symbol()` throws
   const { Symbol } = {
     Symbol(...description) {

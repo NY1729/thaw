@@ -698,6 +698,7 @@ natives! {
             None if is_string(v) => vm.string_proto,
             None if v.is_number() => vm.number_proto,
             None if is_symbol(v) => vm.symbol_proto,
+            None if v.as_bool().is_some() => vm.boolean_proto,
             None if ops::nullish(v) => {
                 return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
             }
@@ -934,7 +935,10 @@ pub(crate) fn install(vm: &mut Vm) {
             ("functionProto", vm.function_proto),
             ("stringProto", vm.string_proto),
             ("numberProto", vm.number_proto),
+            ("arrayProto", vm.array_proto),
+            ("objectProto", vm.object_proto),
             ("symbolProto", vm.symbol_proto),
+            ("booleanProto", vm.boolean_proto),
             ("iterator", vm.iterator_symbol),
         ] {
             let key = vm.rt.atom(name);

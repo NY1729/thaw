@@ -199,6 +199,7 @@ pub(crate) struct Vm {
     pub string_proto: Value,
     pub number_proto: Value,
     pub symbol_proto: Value,
+    pub boolean_proto: Value,
     pub iterator_symbol: Value,
     seed: u64,
     pub error_proto: Value,
@@ -302,6 +303,7 @@ impl Vm {
             string_proto: pin(rt.object(object_proto, 8)),
             number_proto: pin(rt.object(object_proto, 4)),
             symbol_proto: pin(rt.object(object_proto, 4)),
+            boolean_proto: pin(rt.object(object_proto, 4)),
             iterator_symbol: {
                 let description = rt.atom("Symbol.iterator");
                 pin(rt.symbol(description))
@@ -658,6 +660,7 @@ impl Vm {
             }
             None if o.is_number() => self.number_proto,
             None if is_symbol(o) => self.symbol_proto,
+            None if o.as_bool().is_some() => self.boolean_proto,
             None if nullish(o) => {
                 let what = if o == Value::NULL {
                     "null"
