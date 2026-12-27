@@ -544,10 +544,11 @@ impl<'a> FnLowerer<'a> {
         };
         // An `any` value (`common.mustCall(fn)`, a wrapper returned as `any`) is a dynamic callable: bind it once
         // and forward the promise arguments to it through a dynamic call.
-        if self.infer_expr_type(&callback)? == HirType::Json {
+        let callback_type = self.infer_expr_type(&callback)?;
+        if matches!(callback_type, HirType::Json | HirType::JsValue) {
             let name = format!("__thaw_promise_dynamic_{}", self.next_binding);
             self.next_binding += 1;
-            self.scope.insert(name.clone(), HirType::Json);
+            self.scope.insert(name.clone(), callback_type.clone());
             let forwarder = call_forwarder(
                 swc_ecma_ast::Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(name.clone().into(), swc_common::DUMMY_SP)),
                 parameter_types.len(),
@@ -558,7 +559,7 @@ impl<'a> FnLowerer<'a> {
             let ty = self.infer_expr_type(&lowered)?;
             let binder = HirExpr::Lambda(
                 Vec::new(),
-                vec![HirParam { name, ty: HirType::Json }],
+                vec![HirParam { name, ty: callback_type }],
                 ty,
                 Box::new(HirExpr::Block(vec![HirStmt::Return(Some(lowered))])),
             );

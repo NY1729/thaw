@@ -1,0 +1,5 @@
+{
+  "name": "any callee, any promise callback and array methods on a binding used before declaration",
+  "expect": "matched",
+  "source": "function calls(): void { const fns: any[] = []; fns.push((x: number) => console.log('shifted', x)); fns.shift()!(1); try { const none: any[] = []; none.shift()!(); } catch (e: any) { console.log(e instanceof TypeError); } }\nfunction mutate(): number { q.push(1, 2); return q.filter((v: number) => v > 0).length; }\nconst q: any = JSON.parse('[0]');\ncalls();\nconsole.log(mutate(), JSON.stringify(q));\nconst wrap: any = ((f: any) => f)((v: number) => console.log('then', v));\nPromise.resolve(3).then(wrap);\n"
+}

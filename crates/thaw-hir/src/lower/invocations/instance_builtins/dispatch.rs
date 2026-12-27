@@ -356,6 +356,29 @@ impl<'a> FnLowerer<'a> {
             Err(error) if self.json_receiver_candidate(&member.obj) => self
                 .lower_json_dynamic_method_call(member, property.sym.as_ref(), call)
                 .map_err(|_| error),
+            // A receiver that only lowers to `any` (a binding used before its declaration: `rs.push()` in its own `read`)
+            // was not seen as `any` above: retry as `(rs as any)`, which takes the run-time array-or-method path.
+            Err(error) if !matches!(member.obj.as_ref(), Expr::TsAs(_)) => {
+                let is_any = self
+                    .lower_required_member_receiver(&member.obj, property.sym.as_ref())
+                    .and_then(|receiver| self.infer_expr_type(&receiver))
+                    == Ok(HirType::Json);
+                if !is_any {
+                    return Err(error);
+                }
+                let mut forced = member.clone();
+                forced.obj = Box::new(Expr::TsAs(swc_ecma_ast::TsAsExpr {
+                    span: member.span,
+                    expr: member.obj.clone(),
+                    type_ann: Box::new(swc_ecma_ast::TsType::TsKeywordType(swc_ecma_ast::TsKeywordType {
+                        span: member.span,
+                        kind: swc_ecma_ast::TsKeywordTypeKind::TsAnyKeyword,
+                    })),
+                }));
+                let mut forced_call = call.clone();
+                forced_call.callee = Callee::Expr(Box::new(Expr::Member(forced.clone())));
+                self.lower_native_instance_builtin(&forced, property, &forced_call).map_err(|_| error)
+            }
             result => result,
         }
     }
