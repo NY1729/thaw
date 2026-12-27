@@ -746,11 +746,24 @@ Socket.prototype.setTimeout = function(msecs, callback) {
   if (callback !== undefined) __thawValidateFunction(callback, 'callback');
   return setTimeoutWithoutValidation.apply(this, arguments);
 };
-Socket.prototype.write = function(chunk) { __thawValidateChunk(chunk); return writeWithoutValidation.apply(this, arguments); };
+Socket.prototype.write = function(chunk, encoding) { __thawValidateChunk(chunk); if (encoding === 'buffer' && typeof chunk === 'string') { var wrong = new TypeError('Second argument must be a buffer'); __thawCode(wrong, 'ERR_INVALID_ARG_TYPE'); throw wrong; } return writeWithoutValidation.apply(this, arguments); };
+// Node's `Server.listen` rejections for a first argument that names neither a port, a path nor a handle.
+function validateListenTarget(first, options) {
+  if (typeof first !== 'boolean' && (first === null || typeof first !== 'object')) return;
+  if (typeof options.port === 'number' || typeof options.port === 'string' || options.port === null) return;
+  if (options.port === undefined && 'port' in options) return;
+  if (options._handle || options.handle || (typeof options.fd === 'number' && options.fd >= 0)) return;
+  if (typeof options.path === 'string' && options.path) {
+    if (options.path.charCodeAt(0) === 0 && (options.readableAll || options.writableAll)) throw new Error('can not set readableAll or writableAllt to true when path is abstract unix socket');
+    return;
+  }
+  throw __thawArgValue('options', options, 'port' in options || 'path' in options ? 'is invalid' : 'must have the property "port" or "path"');
+}
 Server.prototype.listen = function() {
   var options = netArgs(arguments).options;
-  if (!isPipePath(arguments) && options.path === undefined && (typeof options.port === 'number' || typeof options.port === 'string')) __thawValidatePort(options.port, 'options.port');
+  if (((arguments[0] !== null && typeof arguments[0] === 'object') || (!isPipePath(arguments) && options.path === undefined)) && (typeof options.port === 'number' || typeof options.port === 'string')) __thawValidatePort(options.port, 'options.port');
   __thawValidateAbortSignal(options.signal, 'options.signal');
+  validateListenTarget(arguments[0], options);
   var result = listenWithoutValidation.apply(this, arguments), server = this, signal = options.signal;
   if (this._address) this._connectionKey = (this._address.family === 'IPv6' ? '6' : '4') + ':' + this._address.address + ':' + Number(options.port || 0);
   if (signal) {

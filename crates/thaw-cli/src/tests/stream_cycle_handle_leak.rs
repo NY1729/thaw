@@ -1,14 +1,20 @@
 // A construct/use/drop loop over a thaw-js stream must not grow the realm handle table or the process RSS with the
 // cycle count: 2000 and 8000 cycles must end with (about) the same number of live handles. The loops hop through
 // `setImmediate` (an event-loop turn per cycle), so the arena can reset between cycles.
-fn stream_cycle_run(cycles: usize, body: &str, imports: &str) -> (usize, usize) {
+// How much dead-but-not-yet-reclaimed memory a trace line counts depends on where the last threshold-driven arena reset
+// and collection happened to fall, and on what stale stack words kept at a mid-drain reset. `settle` moves the reading
+// to a fixed point: each turn allocates past the reset threshold, so the turn boundary (no compiled frame on the stack)
+// runs an exact reset, and `__thaw_gc` then unpins dead wrappers and releases what that reset reclaimed.
+const SETTLE: &str = "let settlePad = '';\nfunction settle(turns: number): void {\n  if (turns === 0) return;\n  for (let k = 0; k < 500000; k++) settlePad = 'pad' + k;\n  setTimeout(() => { (globalThis as any).__thaw_gc(); settle(turns - 1); }, 1);\n}\n";
+
+fn stream_cycle_run(cycles: usize, body: &str, imports: &str, after: &str) -> (usize, usize) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("thaw-cli-stream_cycle-{}-{unique}-{cycles}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("main.ts");
     let source = format!(
-        "{imports}\nlet done = 0;\nfunction round(i: number): void {{\n  if (i === {cycles}) {{ console.log('cycles', done); return; }}\n{body}\n}}\nround(0);\n"
+        "{imports}\nlet done = 0;\nfunction round(i: number): void {{\n  if (i === {cycles}) {{ console.log('cycles', done); return; }}\n{body}\n}}\nround(0);\n{after}"
     );
     std::fs::write(&entry, source).unwrap();
     let output = dir.join("app");
@@ -31,8 +37,8 @@ fn stream_cycle_run(cycles: usize, body: &str, imports: &str) -> (usize, usize) 
 }
 
 fn assert_cycles_are_flat(body: &str, imports: &str) {
-    let (small_handles, small_rss) = stream_cycle_run(2000, body, imports);
-    let (large_handles, large_rss) = stream_cycle_run(8000, body, imports);
+    let (small_handles, small_rss) = stream_cycle_run(2000, body, imports, "");
+    let (large_handles, large_rss) = stream_cycle_run(8000, body, imports, "");
     assert!(
         // a Json callback argument (the chunk) is reclaimed by the next arena reset, so the count saw-tooths by a few
         // hundred; a leak is tens of thousands at 8000 cycles
@@ -131,9 +137,9 @@ fn aot_subclass_listener_still_fires_after_its_registration_lease_is_released() 
 // (Json parameters the body only reads, the object-literal method's receiver payload) are released at callback exit.
 // Only the handle count is asserted: the JS objects of the finished streams stay reachable from the engine's native
 // roots for the length of such a drain (about 25 objects per cycle), which shows in the RSS.
-fn assert_handles_are_flat(body: &str, imports: &str) {
-    let (small_handles, _) = stream_cycle_run(2000, body, imports);
-    let (large_handles, _) = stream_cycle_run(8000, body, imports);
+fn assert_handles_are_flat(body: &str, imports: &str, after: &str) {
+    let (small_handles, _) = stream_cycle_run(2000, body, imports, after);
+    let (large_handles, _) = stream_cycle_run(8000, body, imports, after);
     assert!(
         large_handles <= small_handles + 1000,
         "live handles grow with the cycle count: {small_handles} at 2000 cycles, {large_handles} at 8000"
@@ -145,6 +151,7 @@ fn transform_cycles_driven_from_the_end_callback_do_not_leak_handles() {
     assert_handles_are_flat(
         &format!("  const t = new Transform({TRANSFORM_OPTIONS});\n  t.on('data', () => {{}});\n  t.on('end', () => {{ done++; round(i + 1); }});\n  t.end('abc');"),
         "import { Transform } from 'node:stream';",
+        "",
     );
 }
 
@@ -222,7 +229,7 @@ fn local_js_base_class_dropped_with_instances_kept_stays_usable() {
 fn local_js_base_class_kept_with_instances_dropped_stays_usable() {
     let live_objects = |per_class: usize| {
         let body = format!(
-            "for (let i = 0; i < 2000; i++) {{ const A = make('x' + i); kept.push(A); for (let j = 0; j < {per_class}; j++) {{ const t = new A(); if (!(t instanceof A)) bad++; }} }}\nconst first = new kept[0](), last = new kept[1999](); if (!(last instanceof kept[1999]) || last instanceof kept[0] || !(first instanceof kept[0])) bad++;\n// a full collection while the classes are still held: what it keeps is retained, not merely not yet collected\nsetTimeout(() => (globalThis as any).__thaw_gc(), 50);"
+            "{SETTLE}for (let i = 0; i < 2000; i++) {{ const A = make('x' + i); kept.push(A); for (let j = 0; j < {per_class}; j++) {{ const t = new A(); if (!(t instanceof A)) bad++; }} }}\nconst first = new kept[0](), last = new kept[1999](); if (!(last instanceof kept[1999]) || last instanceof kept[0] || !(first instanceof kept[0])) bad++;\n// full resets and collections while the classes are still held: what they keep is retained, not merely not yet collected\nsetTimeout(() => settle(4), 50);"
         );
         trace_field(&local_class_trace(&body, 2000), "obj live=")
     };
@@ -252,10 +259,14 @@ fn collection_releases_handles_of_instances_the_arena_reclaimed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// Each instance's JS base object is held until an arena reset reclaims the instance, so a count read in mid-drain
+// depends on where the last reset fell: it is read after the drain has settled (see `SETTLE`), when only what is held
+// for good is left.
 #[test]
 fn transform_subclass_cycles_driven_from_the_end_callback_do_not_leak_handles() {
     assert_handles_are_flat(
         "  const t = new Echo();\n  t.on('data', () => {});\n  t.on('end', () => { done++; sum += t.total; round(i + 1); });\n  t.end('abc');",
         "import { Transform } from 'node:stream';\nclass Echo extends Transform {\n  total: number = 0;\n  _transform(chunk: any, enc: string, cb: (e?: Error | null, d?: any) => void): void {\n    this.total += chunk.length;\n    cb(null, chunk);\n  }\n}\nlet sum = 0;",
+        &format!("{SETTLE}setTimeout(() => settle(4), 1);\n"),
     );
 }

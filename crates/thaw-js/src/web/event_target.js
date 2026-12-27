@@ -29,6 +29,11 @@
   if (typeof globalThis.Event !== 'function') {
     globalThis.Event = class Event {
       constructor(type, options = {}) {
+        if (arguments.length === 0) {
+          const error = new TypeError('The "type" argument must be specified');
+          error.code = 'ERR_MISSING_ARGS';
+          throw error;
+        }
         apply(weakMapSet, eventState, [this, {
           type: String(type), bubbles: Boolean(options.bubbles), cancelable: Boolean(options.cancelable),
           composed: Boolean(options.composed), timeStamp: typeof performance === 'object' && performance !== null ? performance.now() : Date.now(),
@@ -153,8 +158,8 @@
           signal = options.signal;
         }
         let signalState;
-        if (signal != null) {
-          signalState = eventListenerSignalBridge && eventListenerSignalBridge.stateOf(signal);
+        if (signal !== undefined) {
+          signalState = signal !== null && eventListenerSignalBridge && eventListenerSignalBridge.stateOf(signal);
           if (!signalState) throw new TypeError('signal must be an AbortSignal');
           if (signalState.aborted) return;
         }
