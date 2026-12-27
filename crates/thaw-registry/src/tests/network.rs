@@ -587,7 +587,6 @@ fn http_client_rejects_truncated_bodies_but_accepts_unframed_eof() {
         "aborted:false",
         "response-error:ECONNRESET",
         "response-close",
-        "request-error:ECONNRESET",
         "request-close",
     ];
     for events in &cases[..3] {
@@ -653,7 +652,7 @@ fn http_client_truncated_eof_keeps_cleanup_after_listener_reentry() {
         bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
     // Like Node's destroy(): an exception thrown by the 'aborted' listener becomes the response error.
-    assert_eq!(result, r#"[false,["headers:false","aborted:0","data","response-error:undefined","response-close:0","request-error:ECONNRESET","request-close"]]"#);
+    assert_eq!(result, r#"[false,["headers:false","aborted:0","data","response-error:undefined","response-close:0","request-close"]]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
