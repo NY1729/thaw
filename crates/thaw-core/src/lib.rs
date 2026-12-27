@@ -14,7 +14,8 @@ mod interp;
 mod jit;
 pub mod object;
 mod ops;
-pub mod string;
+pub mod regexp;
+mod string;
 mod table;
 pub mod value;
 
@@ -57,10 +58,11 @@ pub(crate) const ENV: u8 = 4;
 pub(crate) const CLOSURE: u8 = 5;
 pub(crate) const SYMBOL: u8 = 6;
 pub(crate) const TABLE: u8 = 7;
+pub(crate) const REGEXP: u8 = 8;
 
 pub use interp::{run_script, Outcome};
 
-static TYPES: [CellType; 8] = [
+static TYPES: [CellType; 9] = [
     string::TYPE,
     object::SHAPE_TYPE,
     object::OBJECT_TYPE,
@@ -69,6 +71,7 @@ static TYPES: [CellType; 8] = [
     interp::CLOSURE_TYPE,
     string::SYMBOL_TYPE,
     table::TYPE,
+    regexp::TYPE,
 ];
 
 /// One realm's heap and the tables rooted in it.

@@ -200,6 +200,8 @@ pub(crate) struct Vm {
     pub number_proto: Value,
     pub symbol_proto: Value,
     pub boolean_proto: Value,
+    /// What makes the value of a regular expression literal; the prelude sets it.
+    pub regexp_factory: Value,
     pub iterator_symbol: Value,
     seed: u64,
     pub error_proto: Value,
@@ -293,6 +295,7 @@ impl Vm {
         };
         let mut vm = Vm {
             names,
+            regexp_factory: Value::UNDEFINED,
             native_new_target: Value::EMPTY,
             jit,
             depth: 0,
@@ -1709,6 +1712,13 @@ impl Vm {
                 }
             }
             Op::Iterable { d, s } => reg!(d) = self.iterable(reg!(s))?,
+            Op::Regexp { d, source, flags } => {
+                let args = [
+                    code.constants[source as usize],
+                    code.constants[flags as usize],
+                ];
+                reg!(d) = self.call(self.regexp_factory, Value::UNDEFINED, &args)?;
+            }
             Op::Iterator { d, s } => {
                 let v = reg!(s);
                 reg!(d) = if self.class(v) == Some(Class::Array) || is_string(v) {

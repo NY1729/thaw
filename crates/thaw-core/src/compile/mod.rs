@@ -256,6 +256,12 @@ pub(crate) enum Op {
         s: Reg,
     },
     /// An array of the enumerable string keys of `s` and its prototypes.
+    /// A regular expression literal: its source and flags are constants.
+    Regexp {
+        d: Reg,
+        source: u16,
+        flags: u16,
+    },
     /// What a `for`-`of` steps over: an array, or an iterator object.
     Iterator {
         d: Reg,

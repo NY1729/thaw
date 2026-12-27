@@ -29,7 +29,6 @@ fn what_is_not_compiled_yet_says_so() {
         "async function f() {}",
         "function* g() {}",
         "[1, , 2];",
-        "let re = /a/;",
     ] {
         let got = thaw_core::run_script(source, false, true);
         assert!(

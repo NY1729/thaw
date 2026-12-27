@@ -506,7 +506,11 @@ impl<'a> Compiler<'a> {
                 Lit::Null(_) => {
                     self.emit(Op::Null { d });
                 }
-                _ => return unsupported("bigint, regexp or JSX literal"),
+                Lit::Regex(r) => {
+                    let (source, flags) = (self.key(&r.exp)?, self.key(&r.flags)?);
+                    self.emit(Op::Regexp { d, source, flags });
+                }
+                _ => return unsupported("bigint or JSX literal"),
             },
             Expr::Ident(i) => self.read(&i.sym, d)?,
             Expr::This(_) => self.read_this(d)?,

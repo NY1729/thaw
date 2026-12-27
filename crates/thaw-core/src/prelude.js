@@ -9,6 +9,11 @@
   const fromCharCode = core.fromCharCode;
   const hasOwn = core.hasOwn;
   const iterator = core.iterator;
+  const symbolMatch = core.symbol('Symbol.match');
+  const symbolMatchAll = core.symbol('Symbol.matchAll');
+  const symbolReplace = core.symbol('Symbol.replace');
+  const symbolSearch = core.symbol('Symbol.search');
+  const symbolSplit = core.symbol('Symbol.split');
 
   const toObject = (v) => {
     if (v === null || v === undefined) throw new TypeError('Cannot convert undefined or null to object');
@@ -479,20 +484,63 @@
   const plain = (pattern) => {
     if (typeof pattern === 'object' && pattern !== null) throw new Error('unsupported: a pattern object');
   };
-  const replacement = (value, match, at, s) => {
-    if (typeof value === 'function') return String(value(match, at, s));
-    if (value.includes('$')) throw new Error('unsupported: $ in a replacement string');
-    return value;
+  const replacement = (value, match, at, s, captures, groups) => {
+    if (typeof value === 'function') {
+      const args = [match, ...captures, at, s];
+      if (groups !== undefined) args.push(groups);
+      return String(value(...args));
+    }
+    if (!value.includes('$')) return value;
+    let out = '';
+    for (let i = 0; i < value.length; i++) {
+      const c = value[i];
+      const next = value[i + 1];
+      if (c !== '$' || next === undefined) {
+        out += c;
+        continue;
+      }
+      if (next === '$') out += '$';
+      else if (next === '&') out += match;
+      else if (next === '`') out += s.slice(0, at);
+      else if (next === "'") out += s.slice(at + match.length);
+      else if (next >= '0' && next <= '9') {
+        // two digits when there is such a group, else one
+        let n = +next;
+        let used = 1;
+        const after = value[i + 2];
+        if (after >= '0' && after <= '9' && n * 10 + +after >= 1 && n * 10 + +after <= captures.length) {
+          n = n * 10 + +after;
+          used = 2;
+        }
+        if (n < 1 || n > captures.length) {
+          out += c;
+          continue;
+        }
+        if (captures[n - 1] !== undefined) out += captures[n - 1];
+        i += used;
+        continue;
+      } else if (next === '<' && groups !== undefined && value.indexOf('>', i) !== -1) {
+        const end = value.indexOf('>', i);
+        const group = groups[value.slice(i + 2, end)];
+        if (group !== undefined) out += group;
+        i = end;
+        continue;
+      } else {
+        out += c;
+        continue;
+      }
+      i++;
+    }
+    return out;
   };
   const replace = (s, pattern, value, all) => {
-    plain(pattern);
     const p = String(pattern);
     const v = typeof value === 'function' ? value : String(value);
     let out = '';
     let done = 0;
     let at = s.indexOf(p);
     while (at !== -1) {
-      out += s.slice(done, at) + replacement(v, p, at, s);
+      out += s.slice(done, at) + replacement(v, p, at, s, [], undefined);
       done = at + p.length;
       if (!all) break;
       at = s.indexOf(p, p === '' ? at + 1 : done);
@@ -613,7 +661,9 @@
       return this;
     },
     split(separator, limit) {
-      plain(separator);
+      if (separator !== null && separator !== undefined && separator[symbolSplit] !== undefined) {
+        return separator[symbolSplit](thisString(this), limit);
+      }
       const s = thisString(this);
       const max = limit === undefined ? 0xffffffff : limit >>> 0;
       const out = [];
@@ -634,10 +684,39 @@
       return out;
     },
     replace(pattern, value) {
+      if (pattern !== null && pattern !== undefined && pattern[symbolReplace] !== undefined) {
+        return pattern[symbolReplace](thisString(this), value);
+      }
       return replace(thisString(this), pattern, value, false);
     },
     replaceAll(pattern, value) {
+      if (pattern !== null && pattern !== undefined && pattern[symbolReplace] !== undefined) {
+        if (pattern instanceof RegExp && !pattern.flags.includes('g')) {
+          throw new TypeError('replaceAll must be called with a global RegExp');
+        }
+        return pattern[symbolReplace](thisString(this), value);
+      }
       return replace(thisString(this), pattern, value, true);
+    },
+    match(pattern) {
+      const s = thisString(this);
+      if (pattern !== null && pattern !== undefined && pattern[symbolMatch] !== undefined) return pattern[symbolMatch](s);
+      return new RegExp(pattern)[symbolMatch](s);
+    },
+    matchAll(pattern) {
+      const s = thisString(this);
+      if (pattern !== null && pattern !== undefined && pattern[symbolMatchAll] !== undefined) {
+        if (pattern instanceof RegExp && !pattern.flags.includes('g')) {
+          throw new TypeError('String.prototype.matchAll called with a non-global RegExp argument');
+        }
+        return pattern[symbolMatchAll](s);
+      }
+      return new RegExp(pattern, 'g')[symbolMatchAll](s);
+    },
+    search(pattern) {
+      const s = thisString(this);
+      if (pattern !== null && pattern !== undefined && pattern[symbolSearch] !== undefined) return pattern[symbolSearch](s);
+      return new RegExp(pattern)[symbolSearch](s);
     },
   });
   install(String, { prototype: core.stringProto, fromCharCode: fromCharCode });
@@ -758,6 +837,11 @@
   install(Symbol, {
     prototype: core.symbolProto,
     iterator: iterator,
+    match: symbolMatch,
+    matchAll: symbolMatchAll,
+    replace: symbolReplace,
+    search: symbolSearch,
+    split: symbolSplit,
     asyncIterator: core.symbol('Symbol.asyncIterator'),
     for(key) {
       const k = `${key}`;
@@ -988,6 +1072,183 @@
     }
   }
   core.global('WeakSet', WeakSet);
+
+  // RegExp: the matching is native, the rest is here
+  function RegExp(...args) {
+    const pattern = args[0];
+    let flags = args[1];
+    const is = pattern !== null && typeof pattern === 'object' && pattern[symbolMatch] !== undefined;
+    if (this === undefined && is && flags === undefined && pattern.constructor === RegExp) return pattern;
+    const o = this === undefined ? Object.create(RegExp.prototype) : this;
+    let source = pattern === undefined ? '' : pattern;
+    if (pattern instanceof RegExp) {
+      source = core.regexpSource(pattern);
+      if (flags === undefined) flags = core.regexpFlags(pattern);
+    }
+    source = String(source);
+    core.regexpNew(o, source === '' ? '(?:)' : source, flags === undefined ? '' : flags);
+    core.defineProperty(o, 'lastIndex', { value: 0, writable: true });
+    return o;
+  }
+  const next = (s, i, unicode) => {
+    if (!unicode || i + 1 >= s.length) return i + 1;
+    const c = s.charCodeAt(i);
+    const d = s.charCodeAt(i + 1);
+    return c >= 0xd800 && c < 0xdc00 && d >= 0xdc00 && d < 0xe000 ? i + 2 : i + 1;
+  };
+  const unicodeFlags = (flags) => flags.includes('u') || flags.includes('v');
+  // every match of a global expression, or the first one of another
+  const matches = (re, s) => {
+    const flags = String(re.flags);
+    if (!flags.includes('g')) {
+      const m = re.exec(s);
+      return m === null ? [] : [m];
+    }
+    re.lastIndex = 0;
+    const out = [];
+    for (let m = re.exec(s); m !== null; m = re.exec(s)) {
+      out.push(m);
+      if (String(m[0]) === '') re.lastIndex = next(s, toLength(re.lastIndex), unicodeFlags(flags));
+    }
+    return out;
+  };
+  const flag = (letter) =>
+    Object.getOwnPropertyDescriptor(
+      {
+        get f() {
+          return core.regexpFlags(this).includes(letter);
+        },
+      },
+      'f',
+    ).get;
+  install(RegExp.prototype, {
+    exec(string) {
+      const flags = core.regexpFlags(this);
+      const s = `${string}`;
+      const tracked = flags.includes('g') || flags.includes('y');
+      let last = toLength(this.lastIndex);
+      if (!tracked) last = 0;
+      const found = last > s.length ? null : core.regexpExec(this, s, last);
+      if (found === null) {
+        if (tracked) this.lastIndex = 0;
+        return null;
+      }
+      if (tracked) this.lastIndex = found[1];
+      const out = found[2];
+      out.index = found[0];
+      out.input = s;
+      out.groups = found[3];
+      return out;
+    },
+    test(string) {
+      return this.exec(string) !== null;
+    },
+    toString() {
+      return '/' + this.source + '/' + this.flags;
+    },
+    get source() {
+      return core.regexpSource(this).replace(/\//g, (m, at, s) => (s[at - 1] === '\\' ? m : '\\/'));
+    },
+    get flags() {
+      return core.regexpFlags(this).split('').sort().join('');
+    },
+    [symbolReplace](string, value) {
+      const s = `${string}`;
+      const v = typeof value === 'function' ? value : String(value);
+      const found = matches(this, s);
+      let out = '';
+      let done = 0;
+      for (let i = 0; i < found.length; i++) {
+        const m = found[i];
+        const match = String(m[0]);
+        const at = m.index;
+        const captures = [];
+        for (let j = 1; j < m.length; j++) captures.push(m[j]);
+        const text = replacement(v, match, at, s, captures, m.groups);
+        if (at >= done) {
+          out += s.slice(done, at) + text;
+          done = at + match.length;
+        }
+      }
+      return out + s.slice(done);
+    },
+    [symbolMatch](string) {
+      const s = `${string}`;
+      if (!this.flags.includes('g')) return this.exec(s);
+      const found = matches(this, s);
+      return found.length === 0 ? null : found.map((m) => String(m[0]));
+    },
+    [symbolMatchAll](string) {
+      const s = `${string}`;
+      const flags = this.flags;
+      const re = new RegExp(this, flags);
+      re.lastIndex = this.lastIndex;
+      let done = false;
+      return makeIterator(() => {
+        const m = done ? null : re.exec(s);
+        if (m === null) {
+          done = true;
+          return { value: undefined, done: true };
+        }
+        if (!flags.includes('g')) done = true;
+        else if (String(m[0]) === '') re.lastIndex = next(s, toLength(re.lastIndex), unicodeFlags(flags));
+        return { value: m, done: false };
+      });
+    },
+    [symbolSearch](string) {
+      const previous = this.lastIndex;
+      this.lastIndex = 0;
+      const m = this.exec(`${string}`);
+      this.lastIndex = previous;
+      return m === null ? -1 : m.index;
+    },
+    [symbolSplit](string, limit) {
+      const s = `${string}`;
+      const max = limit === undefined ? 0xffffffff : limit >>> 0;
+      const out = [];
+      if (max === 0) return out;
+      const flags = this.flags;
+      const re = new RegExp(this, flags.includes('y') ? flags : flags + 'y');
+      if (s.length === 0) {
+        if (re.exec(s) === null) out.push(s);
+        return out;
+      }
+      let done = 0;
+      let at = 0;
+      while (at < s.length) {
+        re.lastIndex = at;
+        const m = re.exec(s);
+        const end = m === null ? 0 : re.lastIndex < s.length ? re.lastIndex : s.length;
+        if (m === null || end === done) {
+          at = next(s, at, unicodeFlags(flags));
+          continue;
+        }
+        out.push(s.slice(done, at));
+        if (out.length === max) return out;
+        for (let j = 1; j < m.length; j++) {
+          out.push(m[j]);
+          if (out.length === max) return out;
+        }
+        done = at = end;
+      }
+      out.push(s.slice(done));
+      return out;
+    },
+  });
+  for (const [name, letter] of [
+    ['global', 'g'],
+    ['ignoreCase', 'i'],
+    ['multiline', 'm'],
+    ['dotAll', 's'],
+    ['unicode', 'u'],
+    ['unicodeSets', 'v'],
+    ['sticky', 'y'],
+  ]) {
+    core.defineProperty(RegExp.prototype, name, { get: flag(letter), configurable: true });
+  }
+  install(RegExp.prototype, { constructor: RegExp });
+  core.global('RegExp', RegExp);
+  core.regexpFactory((source, flags) => new RegExp(source, flags));
 
   // JSON
   const hex = '0123456789abcdef';

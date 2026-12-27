@@ -6,6 +6,7 @@ use crate::interp::index_of;
 use crate::interp::{Vm, R};
 use crate::object::{object, Class, ACCESSOR, FIXED, FROZEN, HIDDEN, NOT_EXTENSIBLE, READONLY};
 use crate::ops;
+use crate::regexp;
 use crate::string::{description, is_string, is_symbol, key_units, units};
 use crate::table;
 
@@ -417,6 +418,15 @@ unsafe fn length_of(vm: &mut Vm, o: Value) -> usize {
     }
 }
 
+unsafe fn regexp_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a regexp::Regexp> {
+    let o = arg(args, 0);
+    let found = match vm.class(o) {
+        Some(Class::Plain) => regexp::of(object(o).internal),
+        _ => None,
+    };
+    found.ok_or_else(|| vm.error("TypeError", "Receiver is not a RegExp"))
+}
+
 /// The collection that the first argument is.
 unsafe fn table_of<'a>(vm: &mut Vm, args: &[Value]) -> R<&'a mut table::Table> {
     let o = arg(args, 0);
@@ -475,6 +485,12 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
     let parts = match vm.class(v) {
         None => return Ok(vm.describe(v)),
         Some(Class::Array) if depth < 2 => {
+            if !vm.rt.enumerable(v).is_empty() {
+                return Err(vm.error(
+                    "Error",
+                    "unsupported: console.log of an array with named properties",
+                ));
+            }
             let mut parts = Vec::new();
             for i in 0..vm.elements(v).len() {
                 let e = vm.elements(v)[i];
@@ -483,6 +499,10 @@ unsafe fn inspect(vm: &mut Vm, v: Value, depth: u32) -> R<String> {
             (parts, '[', ']')
         }
         Some(Class::Plain) if depth < 2 => {
+            if let Some(re) = regexp::of(object(v).internal) {
+                let source = String::from_utf16_lossy(&re.source);
+                return Ok(format!("/{source}/{}", re.flags));
+            }
             if table::of(object(v).internal).is_some() {
                 return Err(vm.error("Error", "unsupported: console.log of a collection"));
             }
@@ -690,6 +710,87 @@ natives! {
             }
         }
         Ok(Value::bool(is))
+    },
+    Core "regexpFactory" |vm, _, _, args| {
+        vm.regexp_factory = arg(args, 0);
+        // SAFETY: a function just made by the prelude, kept for as long as the runtime
+        crate::heap::Heap::retain(vm.regexp_factory.as_cell().expect("a function"));
+        Ok(Value::UNDEFINED)
+    },
+    Core "regexpNew" |vm, _, _, args| {
+        let o = arg(args, 0);
+        if vm.class(o) != Some(Class::Plain) {
+            return Err(vm.error("TypeError", "not a regular expression"));
+        }
+        let source = vm.to_string(arg(args, 1))?;
+        let flags = vm.to_string(arg(args, 2))?;
+        let flags = ops::text(flags);
+        if flags.contains('d') {
+            return Err(vm.error("Error", "unsupported: the `d` flag"));
+        }
+        let distinct = flags.chars().enumerate().all(|(i, c)| "gimsuvy".contains(c) && !flags[..i].contains(c));
+        if !distinct || flags.contains('u') && flags.contains('v') {
+            let message = format!("Invalid flags supplied to RegExp constructor '{flags}'");
+            return Err(vm.error("SyntaxError", &message));
+        }
+        match vm.rt.regexp(units(source).to_vec(), flags.clone()) {
+            Ok(cell) => object(o).internal = cell,
+            Err(e) => {
+                let message = format!("Invalid regular expression: /{}/{flags}: {e}", ops::text(source));
+                return Err(vm.error("SyntaxError", &message));
+            }
+        }
+        Ok(Value::UNDEFINED)
+    },
+    Core "regexpSource" |vm, _, _, args| {
+        let source = &regexp_of(vm, args)?.source;
+        Ok(vm.rt.string(source))
+    },
+    Core "regexpFlags" |vm, _, _, args| {
+        let flags = &regexp_of(vm, args)?.flags;
+        Ok(vm.string(flags))
+    },
+    // the first match at or after the index (only at it when sticky): `[start, end, captures, groups]`
+    Core "regexpExec" |vm, _, _, args| {
+        let re = regexp_of(vm, args)?;
+        let s = vm.to_string(arg(args, 1))?;
+        let from = number(vm, args, 2)? as usize;
+        let text = units(s);
+        let found = if re.flags.contains(['u', 'v']) {
+            re.regex.find_from_utf16(text, from).next()
+        } else {
+            re.regex.find_from_ucs2(text, from).next()
+        };
+        // ponytail: a sticky match scans on before it is rejected
+        let Some(m) = found.filter(|m| !re.flags.contains('y') || m.start() == from) else {
+            return Ok(Value::NULL);
+        };
+        let captures = vm.array(m.captures.len() + 1);
+        for range in m.groups() {
+            let part = match range {
+                Some(r) => vm.rt.string(&text[r]),
+                None => Value::UNDEFINED,
+            };
+            vm.push(captures, part)?;
+        }
+        let mut groups = Value::UNDEFINED;
+        for (name, range) in m.named_groups() {
+            if groups == Value::UNDEFINED {
+                groups = vm.rt.object(Value::NULL, 4);
+            }
+            let part = match range {
+                Some(r) => vm.rt.string(&text[r]),
+                None => Value::UNDEFINED,
+            };
+            let key = vm.rt.atom(name);
+            vm.rt.set(groups, key, part);
+        }
+        let out = vm.array(4);
+        for part in [Value::number(m.start() as f64), Value::number(m.end() as f64), captures, groups] {
+            vm.push(out, part)?;
+        }
+        std::hint::black_box((s, captures, groups));
+        Ok(out)
     },
     Core "getPrototypeOf" |vm, _, _, args| {
         let v = arg(args, 0);
