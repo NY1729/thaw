@@ -156,6 +156,18 @@ pub(crate) mod helpers {
         };
         vm.pc = at + 1;
         let (base, result) = (frame.base + base as usize, frame.base + d as usize);
+        // a native function needs none of what `enter` sets up
+        let callee = vm.rt.heap.regs[base];
+        if vm.class(callee) == Some(Class::Native) && !matches!(object(callee).length, CALL | APPLY)
+        {
+            return match vm.native(callee, base, argc as usize, result, Value::EMPTY) {
+                Ok(()) => Then::new(0),
+                Err(thrown) => {
+                    vm.thrown = Some(thrown);
+                    Then::new(1)
+                }
+            };
+        }
         match vm.enter(base, argc as usize, result, Value::EMPTY) {
             Ok(true) => switch(vm),
             Ok(false) => Then::new(0),
@@ -1746,18 +1758,7 @@ impl Vm {
                 self.enter(base, argc, result, new_target)
             }
             Some(Class::Native) => {
-                let native = crate::builtins::NATIVES[object(callee).length as usize];
-                let this = self.rt.heap.regs[base + 1];
-                let top = self.rt.heap.top;
-                self.rt.heap.top = top.max(base + 2 + argc);
-                // the slice stays valid: the register file never moves
-                let args =
-                    std::slice::from_raw_parts(self.rt.heap.regs.as_ptr().add(base + 2), argc);
-                let outer = std::mem::replace(&mut self.native_new_target, new_target);
-                let value = native(self, callee, this, args);
-                self.native_new_target = outer;
-                self.rt.heap.top = top;
-                self.rt.heap.regs[result] = value?;
+                self.native(callee, base, argc, result, new_target)?;
                 Ok(false)
             }
             _ => {
@@ -1765,6 +1766,30 @@ impl Vm {
                 Err(self.type_error(&format!("{what} is not a function")))
             }
         }
+    }
+
+    /// Run the native function `callee` on the call block at `base`.
+    #[inline]
+    unsafe fn native(
+        &mut self,
+        callee: Value,
+        base: usize,
+        argc: usize,
+        result: usize,
+        new_target: Value,
+    ) -> R<()> {
+        let native = crate::builtins::NATIVES[object(callee).length as usize];
+        let this = self.rt.heap.regs[base + 1];
+        let top = self.rt.heap.top;
+        self.rt.heap.top = top.max(base + 2 + argc);
+        // the slice stays valid: the register file never moves
+        let args = std::slice::from_raw_parts(self.rt.heap.regs.as_ptr().add(base + 2), argc);
+        let outer = std::mem::replace(&mut self.native_new_target, new_target);
+        let value = native(self, callee, this, args);
+        self.native_new_target = outer;
+        self.rt.heap.top = top;
+        self.rt.heap.regs[result] = value?;
+        Ok(())
     }
 
     /// An array of the `count` registers from `from`.
