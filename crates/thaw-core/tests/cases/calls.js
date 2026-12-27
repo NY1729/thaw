@@ -40,3 +40,9 @@ function make(i) {
 }
 for (let i = 0; i < 50; i++) keep.push(make(i));
 console.log(keep.reduce((s, f) => s + f(), 0));
+
+// reads the compiled code does itself, and the ones it leaves
+const list = [1, 'two', 3.5];
+for (const v of [list, 'héllo', { length: 7 }, new Uint8Array(3), (a, b) => 0]) console.log(v.length);
+for (const i of [0, 2, 3, -1, 1.5, '1', 'length']) console.log(list[i], 'ab'[i]);
+for (const n of [0, -0, 5, -5, 2.5, -2147483648, 2147483647, '7', NaN]) console.log(Object.is(-n, -0), -n, +n);
