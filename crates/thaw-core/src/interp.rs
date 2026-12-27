@@ -216,6 +216,11 @@ pub(crate) mod helpers {
         u32::from(crate::ops::strict_equals(a, b))
     }
 
+    /// Two strings joined, or `EMPTY` for the helper to report that they are too long.
+    pub(crate) unsafe extern "sysv64" fn concat_bits(vm: *mut Vm, a: Value, b: Value) -> Value {
+        (*vm).rt.concat(a, b).unwrap_or(Value::EMPTY)
+    }
+
     pub(crate) unsafe extern "sysv64" fn type_of_bits(vm: *mut Vm, v: Value) -> Value {
         let vm = &*vm;
         vm.names.types[vm.type_index(v)]
@@ -1412,15 +1417,10 @@ impl Vm {
         if is_string(a) || is_string(b) {
             let a = self.to_string(a)?;
             let b = self.to_string(b)?;
-            // ponytail: concatenation copies; ropes when the string benches say so
-            let mut joined = units(a).to_vec();
-            joined.extend_from_slice(units(b));
-            if joined.len() > 1 << 28 {
-                return Err(self.error("RangeError", "Invalid string length"));
-            }
-            let r = self.rt.string(&joined);
-            std::hint::black_box((a, b));
-            return Ok(r);
+            return match self.rt.concat(a, b) {
+                Some(joined) => Ok(joined),
+                None => Err(self.error("RangeError", "Invalid string length")),
+            };
         }
         Ok(Value::number(self.to_number(a)? + self.to_number(b)?))
     }

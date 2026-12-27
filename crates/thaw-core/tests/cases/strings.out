@@ -24,3 +24,27 @@ s 2 null 1,2
 HI!
 changed
 undefined
+11,true,false
+1a,false,true
+11,true,false
+1null,false,true
+1undefined,false,true
+1,false,true
+11,true,false
+11,true,false
+1a,false,true
+11,true,false
+1null,false,true
+1undefined,false,true
+1,false,true
+11,true,false
+undefined
+undefined
+undefined
+undefined
+1
+2
+undefined
+undefined
+780 39 18
+8192 bab
