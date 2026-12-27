@@ -1151,11 +1151,12 @@
       return out;
     },
     test(string) {
-      const flags = core.regexpFlags(this);
-      if (this.exec === builtinExec && !flags.includes('g') && !flags.includes('y')) {
-        return core.regexpTest(this, `${string}`);
+      const s = `${string}`;
+      if (this.exec === builtinExec) {
+        const found = core.regexpTest(this, s);
+        if (found !== null) return found;
       }
-      return this.exec(string) !== null;
+      return this.exec(s) !== null;
     },
     toString() {
       return '/' + this.source + '/' + this.flags;
@@ -1188,7 +1189,12 @@
     },
     [symbolMatch](string) {
       const s = `${string}`;
-      if (!this.flags.includes('g')) return this.exec(s);
+      const flags = this.flags;
+      if (!flags.includes('g')) return this.exec(s);
+      if (this.exec === builtinExec && !flags.includes('y')) {
+        this.lastIndex = 0;
+        return core.regexpMatch(this, s);
+      }
       const found = matches(this, s);
       return found.length === 0 ? null : found.map((m) => String(m[0]));
     },
@@ -1839,12 +1845,17 @@
   const toLocal = core.toLocal;
   const toUtc = core.toUtc;
   const fields = (args) => {
-    const n = [];
-    for (let i = 0; i < 7; i++) n.push(i < args.length ? +args[i] : i === 2 ? 1 : 0);
-    let year = n[0];
+    const n = args.length;
+    let year = n > 0 ? +args[0] : 0;
+    const month = n > 1 ? +args[1] : 0;
+    const date = n > 2 ? +args[2] : 1;
+    const hours = n > 3 ? +args[3] : 0;
+    const minutes = n > 4 ? +args[4] : 0;
+    const seconds = n > 5 ? +args[5] : 0;
+    const ms = n > 6 ? +args[6] : 0;
     const whole = toInteger(year);
     if (year === year && whole >= 0 && whole <= 99) year = 1900 + whole;
-    return make(year, n[1], n[2], n[3], n[4], n[5], n[6]);
+    return make(year, month, date, hours, minutes, seconds, ms);
   };
   const padded = (n, width) => {
     let s = `${n < 0 ? -n : n}`;

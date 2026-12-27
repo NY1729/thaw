@@ -973,6 +973,24 @@ natives! {
         std::hint::black_box(s);
         Ok(out)
     },
+    // the text of every match of a global expression, or null
+    Core "regexpMatch" |vm, _, _, args| {
+        let re = regexp_of(vm, args)?;
+        let s = vm.to_string(arg(args, 1))?;
+        let text = units(s);
+        let out = vm.array(0);
+        let mut from = 0;
+        while let Some(m) = find(re, text, from) {
+            let part = vm.rt.string(&text[m.range()]);
+            vm.push(out, part)?;
+            from = if m.end() == m.start() { advance(re, text, m.end()) } else { m.end() };
+            if from > text.len() {
+                break;
+            }
+        }
+        std::hint::black_box(s);
+        Ok(if object(out).length == 0 { Value::NULL } else { out })
+    },
     Core "regexpSplit" |vm, _, _, args| {
         let re = regexp_of(vm, args)?;
         let s = vm.to_string(arg(args, 1))?;
@@ -1124,10 +1142,12 @@ natives! {
         let flags = &regexp_of(vm, args)?.flags;
         Ok(vm.rt.atom(flags))
     },
-    // the first match at or after the index (only at it when sticky): `[start, end, captures, groups]`
-    // whether an expression that keeps no `lastIndex` matches anywhere
+    // whether an expression that keeps no `lastIndex` matches anywhere, or null for one that keeps it
     Core "regexpTest" |vm, _, _, args| {
         let re = regexp_of(vm, args)?;
+        if re.flags.contains(['g', 'y']) {
+            return Ok(Value::NULL);
+        }
         let s = vm.to_string(arg(args, 1))?;
         let found = find(re, units(s), 0).is_some();
         std::hint::black_box(s);
@@ -1158,6 +1178,7 @@ natives! {
         std::hint::black_box((s, pattern));
         Ok(vm.rt.string(&out))
     },
+    // the first match at or after the index (only at it when sticky): `[start, end, captures, groups]`
     Core "regexpExec" |vm, _, _, args| {
         let re = regexp_of(vm, args)?;
         let s = vm.to_string(arg(args, 1))?;
