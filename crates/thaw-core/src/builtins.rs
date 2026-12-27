@@ -1178,7 +1178,7 @@ natives! {
         std::hint::black_box((s, pattern));
         Ok(vm.rt.string(&out))
     },
-    // the first match at or after the index (only at it when sticky): `[start, end, captures, groups]`
+    // what `exec` gives for the first match at or after the index (only at it when sticky)
     Core "regexpExec" |vm, _, _, args| {
         let re = regexp_of(vm, args)?;
         let s = vm.to_string(arg(args, 1))?;
@@ -1190,12 +1190,15 @@ natives! {
         };
         let captures = captures(vm, text, &m)?;
         let groups = groups(vm, text, &m);
-        let out = vm.array(4);
-        for part in [Value::number(m.start() as f64), Value::number(m.end() as f64), captures, groups] {
-            vm.push(out, part)?;
+        for (key, value) in [
+            (vm.names.index, Value::int(m.start() as i32)),
+            (vm.names.input, s),
+            (vm.names.groups, groups),
+        ] {
+            vm.rt.set(captures, key, value);
         }
         std::hint::black_box((s, captures, groups));
-        Ok(out)
+        Ok(captures)
     },
     Core "getPrototypeOf" |vm, _, _, args| {
         let v = arg(args, 0);

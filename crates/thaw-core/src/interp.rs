@@ -412,6 +412,9 @@ const TYPES: [&str; 7] = [
 /// Atoms the VM looks up itself.
 #[derive(Clone, Copy)]
 pub(crate) struct Names {
+    pub index: Value,
+    pub input: Value,
+    pub groups: Value,
     pub last_index: Value,
     /// The atoms `typeof` gives, as in [`TYPES`].
     pub types: [Value; 7],
@@ -481,6 +484,9 @@ impl Vm {
     fn new(mut rt: Runtime, jit: Option<u32>) -> Vm {
         let object_proto = pin(rt.object(Value::NULL, 8));
         let names = Names {
+            index: rt.atom("index"),
+            input: rt.atom("input"),
+            groups: rt.atom("groups"),
             last_index: rt.atom("lastIndex"),
             types: TYPES.map(|name| rt.atom(name)),
             prototype: rt.atom("prototype"),
@@ -1180,8 +1186,7 @@ impl Vm {
             _ => 0,
         };
         for i in 0..count {
-            let text: Vec<u16> = i.to_string().encode_utf16().collect();
-            indices.push((i, self.rt.atom_units(&text)));
+            indices.push((i, self.rt.index_atom(i as u32)));
         }
         if self.class(o).is_some() {
             for key in self.rt.enumerable(o) {
@@ -1223,15 +1228,25 @@ impl Vm {
         if nullish(from) {
             return Ok(());
         }
-        let mut keys = self.own_keys(from);
-        if self.class(from).is_some() {
-            keys.extend(
-                self.rt
-                    .enumerable(from)
-                    .into_iter()
-                    .filter(|&k| is_symbol(k)),
-            );
-        }
+        // an ordinary object with neither symbols nor indices has its keys in order already
+        let ordinary = (self.class(from) == Some(Class::Plain))
+            .then(|| self.rt.enumerable(from))
+            .filter(|keys| {
+                keys.iter()
+                    .all(|&k| !is_symbol(k) && index_of(units(k)).is_none())
+            });
+        let keys = ordinary.unwrap_or_else(|| {
+            let mut keys = self.own_keys(from);
+            if self.class(from).is_some() {
+                keys.extend(
+                    self.rt
+                        .enumerable(from)
+                        .into_iter()
+                        .filter(|&k| is_symbol(k)),
+                );
+            }
+            keys
+        });
         // the symbols are only in `from` and this `Vec`, which the collector does not see
         // ponytail: a getter that deletes a later symbol key and collects would free it
         for key in keys {

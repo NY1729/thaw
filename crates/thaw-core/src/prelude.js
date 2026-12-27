@@ -1138,16 +1138,8 @@
       const tracked = flags.includes('g') || flags.includes('y');
       let last = toLength(this.lastIndex);
       if (!tracked) last = 0;
-      const found = last > s.length ? null : core.regexpExec(this, s, last);
-      if (found === null) {
-        if (tracked) this.lastIndex = 0;
-        return null;
-      }
-      if (tracked) this.lastIndex = found[1];
-      const out = found[2];
-      out.index = found[0];
-      out.input = s;
-      out.groups = found[3];
+      const out = last > s.length ? null : core.regexpExec(this, s, last);
+      if (tracked) this.lastIndex = out === null ? 0 : out.index + out[0].length;
       return out;
     },
     test(string) {
