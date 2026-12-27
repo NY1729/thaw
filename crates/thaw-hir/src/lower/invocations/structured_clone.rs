@@ -198,7 +198,7 @@ impl<'a> FnLowerer<'a> {
                     Vec::new(),
                     value_type.clone(),
                     Box::new(HirExpr::Block(vec![HirStmt::Throw(HirExpr::Lit(HirLit::Str(
-                        "\u{1}DataCloneError\u{1}function could not be cloned.\u{5}{\"code\":25}"
+                        "\u{1}\u{1e}DataCloneError\u{1f}DOMException\u{1f}Error\u{1}function could not be cloned.\u{5}{\"code\":25}"
                             .into(),
                     )))])),
                 )),

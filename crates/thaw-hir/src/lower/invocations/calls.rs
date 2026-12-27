@@ -4739,7 +4739,7 @@ impl<'a> FnLowerer<'a> {
             };
             // `atob`/`btoa` reject bad input with a DOMException-shaped error.
             let failure = if matches!(callee_name.as_str(), "atob" | "btoa") {
-                "\u{1}InvalidCharacterError\u{1}Invalid character\u{5}{\"code\":5}"
+                "\u{1}\u{1e}InvalidCharacterError\u{1f}DOMException\u{1f}Error\u{1}Invalid character\u{5}{\"code\":5}"
             } else {
                 "\u{1}URIError\u{1}URI malformed"
             };
