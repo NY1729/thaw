@@ -526,6 +526,12 @@ impl<'a> FnLowerer<'a> {
                             signature,
                             &types,
                         );
+                        // ponytail: a generic function with `this` is not adapted here.
+                        if signature.uses_this {
+                            return Err(format!(
+                                "generic function `{name}` with `this` cannot be passed as a callback"
+                            ));
+                        }
                         return Ok(HirExpr::FunctionRef(
                             specialized,
                             parameter_types.to_vec(),
@@ -537,7 +543,7 @@ impl<'a> FnLowerer<'a> {
                     } else {
                         signature.ret.clone()
                     };
-                    HirExpr::FunctionRef(name, signature.params.clone(), ret)
+                    self.function_ref_value(name, signature.params.clone(), ret)
                 }
             }
             _ => self.lower_expr(expr)?,
@@ -738,12 +744,17 @@ impl<'a> FnLowerer<'a> {
     ) -> Result<HirExpr, String> {
         let original = self.infer_expr_type(&callback)?;
         // A receiver-taking callback keeps its own `this` ABI; the caller supplies the receiver.
-        if let HirType::FunctionWithThis(_, visible) = &original {
-            if matches!(visible.as_ref(), HirType::Function(fixed, _) if fixed == supplied) {
-                return Ok(callback);
+        // Another arity is adapted like any callback, and the adapter's call leaves `this` undefined.
+        let shape = match &original {
+            HirType::FunctionWithThis(_, visible) => {
+                if matches!(visible.as_ref(), HirType::Function(fixed, _) if fixed == supplied) {
+                    return Ok(callback);
+                }
+                visible.as_ref().clone()
             }
-        }
-        let (fixed, rest, ret) = match &original {
+            other => other.clone(),
+        };
+        let (fixed, rest, ret) = match &shape {
             HirType::Function(fixed, ret) => {
                 let rest = if let HirExpr::FunctionRef(symbol, _, _) = &callback {
                     self.signatures.get(symbol).and_then(|signature| signature.native_rest.clone())

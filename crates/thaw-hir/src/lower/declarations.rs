@@ -1020,6 +1020,9 @@ fn lower_fn_decl(
     lowerer.async_return = func.is_async && !func.is_generator;
     seed_global_scope(&mut lowerer, global_types, immutable_globals);
     if let Some(this_type) = this_type {
+        if let HirType::NonArrowReceiver(receiver) = &this_type {
+            lowerer.active_non_arrow_this = Some(("__thaw_this".into(), receiver.as_ref().clone()));
+        }
         lowerer.scope.insert("__thaw_this".into(), this_type);
         lowerer
             .bindings

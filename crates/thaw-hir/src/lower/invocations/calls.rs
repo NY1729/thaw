@@ -5207,6 +5207,9 @@ impl<'a> FnLowerer<'a> {
         {
             let mut bare = call.clone();
             bare.args.clear();
+            // Not the written expression: an `any` annotation on it applies to the `.on(..)` result,
+            // and a snapshot of the bare server would lose the listener's arguments.
+            bare.span = swc_common::DUMMY_SP;
             let mut listening = call.clone();
             listening.callee = Callee::Expr(Box::new(Expr::Member(MemberExpr {
                 span: call.span,
