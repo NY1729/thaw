@@ -2480,6 +2480,10 @@ fn to_key(ptr: *const c_char) -> Vec<u8> {
 }
 
 fn canonical_key(bytes: &[u8]) -> Vec<u8> {
+    // ASCII is already canonical: skip the UTF-16 round trip (the common key)
+    if bytes.is_ascii() {
+        return bytes.to_vec();
+    }
     wtf8_encode_utf16(&wtf8_decode_utf16(bytes))
 }
 
