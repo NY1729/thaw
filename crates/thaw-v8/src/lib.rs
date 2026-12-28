@@ -2,6 +2,7 @@
 //! for primitives and JSON). Every other symbol of the ABI aborts naming itself (`abi.rs`).
 
 mod abi;
+mod bridge;
 mod host;
 // shared with thaw-js: neither file names an engine type
 #[path = "../../thaw-js/src/hexcodec.rs"]
@@ -21,20 +22,36 @@ mod tls {
     }
 }
 
-use std::cell::RefCell;
-use std::mem::ManuallyDrop;
 use std::sync::Once;
 
-/// One isolate and context per thread.
+/// One isolate and context per thread. Never disposed: tearing V8 down from a thread-local destructor at process
+/// exit is not safe.
 struct Runtime {
-    // Never disposed: tearing V8 down from a thread-local destructor at process exit is not safe.
-    isolate: ManuallyDrop<v8::OwnedIsolate>,
-    context: ManuallyDrop<v8::Global<v8::Context>>,
-    call: ManuallyDrop<v8::Global<v8::Function>>,
+    isolate: *mut v8::OwnedIsolate,
+    context: v8::Global<v8::Context>,
+    bridge: v8::Global<v8::Object>,
 }
 
 thread_local! {
-    static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+    static RUNTIME: std::cell::OnceCell<&'static Runtime> = const { std::cell::OnceCell::new() };
+}
+
+/// This thread's runtime, built on first use.
+fn runtime() -> &'static Runtime {
+    RUNTIME.with(|cell| *cell.get_or_init(|| Box::leak(Box::new(Runtime::new()))))
+}
+
+/// Runs `work` in this thread's context. Reentrant: compiled code calls back into the engine from inside an engine
+/// call (a callback), and each level gets its own handle scope on the same isolate.
+fn enter<T>(work: impl FnOnce(&mut v8::PinScope, &'static Runtime) -> T) -> T {
+    let runtime = runtime();
+    // SAFETY: the isolate belongs to this thread and is never dropped. V8 handle scopes nest, and each level is
+    // dropped before the one that called it continues.
+    let isolate: &mut v8::OwnedIsolate = unsafe { &mut *runtime.isolate };
+    v8::scope!(let handles, &mut **isolate);
+    let context = v8::Local::new(handles, &runtime.context);
+    let scope = &mut v8::ContextScope::new(handles, context);
+    work(scope, runtime)
 }
 
 impl Runtime {
@@ -46,22 +63,20 @@ impl Runtime {
         });
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
-        let (context, call) = {
+        let (context, bridge) = {
             v8::scope!(let handles, &mut isolate);
             let context = v8::Context::new(handles, Default::default());
             let scope = &mut v8::ContextScope::new(handles, context);
             host::install(scope);
-            let call = run(scope, include_str!("../js/wire.js")).expect("wire.js");
-            let call = v8::Local::<v8::Function>::try_from(call).expect("wire.js is a function");
-            (
-                v8::Global::new(scope, context),
-                v8::Global::new(scope, call),
-            )
+            bridge::install(scope);
+            let api = run(scope, include_str!("../js/bridge.js")).expect("bridge.js");
+            let api = v8::Local::<v8::Object>::try_from(api).expect("bridge.js is an object");
+            (v8::Global::new(scope, context), v8::Global::new(scope, api))
         };
         Self {
-            isolate: ManuallyDrop::new(isolate),
-            context: ManuallyDrop::new(context),
-            call: ManuallyDrop::new(call),
+            isolate: Box::into_raw(Box::new(isolate)),
+            context,
+            bridge,
         }
     }
 }
@@ -92,22 +107,11 @@ fn thrown(scope: &mut v8::PinScope, exception: Option<v8::Local<v8::Value>>) -> 
     framed.unwrap_or_else(|| exception.to_rust_string_lossy(scope))
 }
 
-/// Runs `work` in this thread's context. Not reentrant: S0 has no host functions that call back into compiled code.
-fn with_runtime<T>(
-    work: impl FnOnce(&mut v8::PinScope, &v8::Global<v8::Function>) -> Option<T>,
-) -> Result<T, String> {
-    RUNTIME.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        let Runtime {
-            isolate,
-            context,
-            call,
-        } = cell.get_or_insert_with(Runtime::new);
-        v8::scope!(let handles, &mut **isolate);
-        let context = v8::Local::new(handles, &**context);
-        let scope = &mut v8::ContextScope::new(handles, context);
+/// [`enter`] for work that may throw: the exception becomes the error text compiled code receives.
+fn with_runtime<T>(work: impl FnOnce(&mut v8::PinScope) -> Option<T>) -> Result<T, String> {
+    enter(|scope, _| {
         v8::tc_scope!(let scope, scope);
-        match work(scope, call) {
+        match work(scope) {
             Some(value) => Ok(value),
             None => {
                 let exception = scope.exception();
@@ -118,35 +122,20 @@ fn with_runtime<T>(
 }
 
 fn load(source: &str) -> Result<(), String> {
-    with_runtime(|scope, _| run(scope, source).map(drop))
+    with_runtime(|scope| run(scope, source).map(drop))
 }
 
+#[cfg(test)]
 fn call(name: &str, wire: &str) -> Result<String, String> {
-    with_runtime(|scope, call| {
-        let call = v8::Local::new(scope, call);
-        let name = v8::String::new(scope, name)?;
-        let wire = v8::String::new(scope, wire)?;
-        let receiver = v8::undefined(scope);
-        let result = call.call(scope, receiver.into(), &[name.into(), wire.into()])?;
-        Some(result.to_rust_string_lossy(scope))
-    })
+    bridge::text(
+        "callByName",
+        &[bridge::Arg::Text(name), bridge::Arg::Text(wire)],
+    )
 }
 
 /// Runs this thread's pending jobs and timers to the end; the exit status.
 fn run_event_loop() -> i32 {
-    RUNTIME.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        let Some(Runtime {
-            isolate, context, ..
-        }) = cell.as_mut()
-        else {
-            return 0;
-        };
-        v8::scope!(let handles, &mut **isolate);
-        let context = v8::Local::new(handles, &**context);
-        let scope = &mut v8::ContextScope::new(handles, context);
-        host::run_loop(scope)
-    })
+    enter(|scope, _| host::run_loop(scope))
 }
 
 #[cfg(test)]
@@ -162,6 +151,36 @@ mod tests {
         );
         let error = super::call("missing", r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap_err();
         assert_eq!(error, "\u{1}TypeError\u{1}missing is not a function");
+    }
+
+    #[test]
+    fn a_native_called_from_a_script_can_call_back_into_the_engine() {
+        super::load("globalThis.outer = () => { let n = 0; for (let i = 0; i < 100; i++) n += __nested(i); return n; }; globalThis.inner = (i) => i * 2;").unwrap();
+        super::enter(|scope, _| {
+            let nested = v8::Function::new(
+                scope,
+                |s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut r: v8::ReturnValue| {
+                    let i = a.get(0).number_value(s).unwrap();
+                    let wire = format!(r#"{{"root":{{"r":0}},"nodes":[{{"a":[{{"v":{i}}}]}}]}}"#);
+                    let out = super::call("inner", &wire).unwrap();
+                    let value: f64 = out
+                        .strip_prefix(r#"{"root":{"v":"#)
+                        .unwrap()
+                        .split('}')
+                        .next()
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    r.set_double(value);
+                },
+            )
+            .unwrap();
+            let key = v8::String::new(scope, "__nested").unwrap();
+            let global = scope.get_current_context().global(scope);
+            global.set(scope, key.into(), nested.into());
+        });
+        let out = super::call("outer", r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap();
+        assert!(out.starts_with(r#"{"root":{"v":9900}"#), "{out}");
     }
 
     #[test]

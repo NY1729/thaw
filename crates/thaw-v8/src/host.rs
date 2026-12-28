@@ -300,6 +300,11 @@ pub(crate) fn install(scope: Scope) {
             "url.js",
             embedded(thaw_js!("url.rs"), "const URL_PRELUDE").to_string(),
         ),
+        // the helpers compiled dynamic-value code calls by name
+        (
+            "dynamic.js",
+            embedded(thaw_js!("sysio.rs"), "const DYNAMIC_HELPERS").to_string(),
+        ),
     ];
     for (name, source) in sources {
         v8::tc_scope!(let tc, scope);
@@ -321,12 +326,47 @@ pub(crate) fn install(scope: Scope) {
 pub(crate) fn pending() -> bool {
     TIMERS.with(|t| t.borrow().by_id.values().any(|t| t.refed))
         || WATCHES.with(|w| w.borrow().1.iter().any(|w| w.refed))
+        || crate::bridge::pending_native()
 }
 
 /// Records an uncaught error: it is printed and ends the loop with status 1.
 fn uncaught(text: &str) {
     eprintln!("Uncaught {text}");
     EXIT.set(Some(1));
+}
+
+/// Runs the queued `process.nextTick` callbacks; whether there were any.
+pub(crate) fn run_ticks(scope: Scope) -> bool {
+    v8::tc_scope!(let tc, scope);
+    let global = tc.get_current_context().global(tc);
+    let key = v8::String::new(tc, "__thaw_run_ticks").unwrap();
+    let Some(run) = global
+        .get(tc, key.into())
+        .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
+    else {
+        return false;
+    };
+    match run.call(tc, global.into(), &[]) {
+        Some(ran) => ran.boolean_value(tc),
+        None => {
+            let why = tc
+                .stack_trace()
+                .or_else(|| tc.exception())
+                .map(|e| e.to_rust_string_lossy(tc));
+            uncaught(&why.unwrap_or_default());
+            false
+        }
+    }
+}
+
+/// Runs microtasks and the ticks they queue until both are empty.
+pub(crate) fn drain(scope: Scope) {
+    loop {
+        scope.perform_microtask_checkpoint();
+        if !run_ticks(scope) {
+            break;
+        }
+    }
 }
 
 /// Calls one loop callback, then drains its microtasks.
@@ -342,7 +382,7 @@ fn turn(scope: Scope, run: &v8::Global<v8::Function>) {
             .map(|e| e.to_rust_string_lossy(tc));
         uncaught(&why.unwrap_or_default());
     }
-    tc.perform_microtask_checkpoint();
+    drain(tc);
 }
 
 /// Sleeps until a watched fd is readable or `timeout` passes (`None`: until an fd is), and returns the ready watches'
@@ -403,23 +443,38 @@ fn due_timer() -> Option<v8::Global<v8::Function>> {
     })
 }
 
-/// Runs timers and socket callbacks until none that is ref'd remains. Returns the exit status.
-pub(crate) fn run_loop(scope: Scope) -> i32 {
+/// One round of the loop: the ready sockets, then one due timer (so sockets are polled between timers). `false`
+/// when nothing ref'd is left or an error ended the program.
+pub(crate) fn loop_turn(scope: Scope) -> bool {
+    // script jobs queue native continuations and those settle script promises: until all queues are empty
     loop {
-        scope.perform_microtask_checkpoint();
-        if let Some(status) = EXIT.take() {
-            return status;
-        }
-        if !pending() {
-            return 0;
-        }
-        let next = TIMERS.with(|t| t.borrow().order.keys().next().map(|k| k.0));
-        for run in wait_io(next.map(|due| due.saturating_duration_since(Instant::now()))) {
-            turn(scope, &run);
-        }
-        // one timer a turn, so sockets are polled between timers
-        if let Some(run) = due_timer() {
-            turn(scope, &run);
+        drain(scope);
+        if crate::bridge::run_native() == 0 {
+            break;
         }
     }
+    if EXIT.get().is_some() || !pending() {
+        return false;
+    }
+    let next = TIMERS.with(|t| t.borrow().order.keys().next().map(|k| k.0));
+    let mut wait = next.map(|due| due.saturating_duration_since(Instant::now()));
+    // native work (its own timers and sockets) is not in this poll: look again shortly
+    if crate::bridge::pending_native() {
+        wait = Some(wait.map_or(Duration::from_millis(1), |w| {
+            w.min(Duration::from_millis(1))
+        }));
+    }
+    for run in wait_io(wait) {
+        turn(scope, &run);
+    }
+    if let Some(run) = due_timer() {
+        turn(scope, &run);
+    }
+    true
+}
+
+/// Runs timers and socket callbacks until none that is ref'd remains. Returns the exit status.
+pub(crate) fn run_loop(scope: Scope) -> i32 {
+    while loop_turn(scope) {}
+    EXIT.take().unwrap_or(0)
 }

@@ -34,13 +34,26 @@ const inspect = (v, seen, top) => {
 };
 const line = (fd) => (...args) => __write(fd, args.map((a) => inspect(a, new Set(), true)).join(' ') + '\n');
 globalThis.console = { log: line(1), info: line(1), debug: line(1), error: line(2), warn: line(2), trace: line(2) };
+// Ticks have their own queue, not V8's: compiled code may wait synchronously inside a microtask, where V8 runs no
+// further microtask, and the loop it turns must still deliver what streams queued with `nextTick`.
+{
+// a block: scripts share the global lexical scope
+const ticks = [];
+globalThis.__thaw_run_ticks = () => {
+  let ran = false;
+  while (ticks.length) { const [f, args] = ticks.shift(); ran = true; f(...args); }
+  return ran;
+};
+// drained by the host only (never from inside a microtask), after the pending microtasks
+const nextTick = (f, ...args) => { ticks.push([f, args]); };
 globalThis.process = {
   env: {}, argv: ['thaw'], versions: { node: '22.0.0' }, version: 'v22.0.0', platform: 'linux', arch: 'x64', execArgv: [],
-  exitCode: undefined, exit: (code) => __exit(code ?? process.exitCode ?? 0), nextTick: (f, ...args) => queueMicrotask(() => f(...args)),
+  exitCode: undefined, exit: (code) => __exit(code ?? process.exitCode ?? 0), nextTick,
   on() { return this; }, once() { return this; }, off() { return this; }, emit: () => false, listeners: () => [], listenerCount: () => 0,
   emitWarning() {}, cwd: () => '/',
   stdout: { write: (s) => (__write(1, String(s)), true) }, stderr: { write: (s) => (__write(2, String(s)), true) },
 };
+}
 // internals thaw-js's preludes reach for
 globalThis.__thaw_set_timeout_ref = (f, delay, refed) => { const t = setTimeout(f, delay); if (!refed) t.unref(); return t; };
 globalThis.__thaw_set_timer_ref = (t, refed) => { if (t) { if (refed) t.ref(); else t.unref(); } };
@@ -52,3 +65,18 @@ globalThis.__thaw_ta_nsub = function (start, end) {
 };
 globalThis.__thaw_brand = (v) => Object.prototype.toString.call(v).slice(8, -1);
 globalThis.__thaw_node_code = (error, code) => { error.code = code; return error; };
+
+// the header-text natives of thaw-js's web/http_native.rs, in script; a null parse takes node:http's own path
+globalThis.__thaw_http_parse_head = () => null;
+globalThis.__thaw_http_head = (status, message, map, names) => {
+  const lines = [];
+  for (const key in map) {
+    const v = map[key];
+    if (Array.isArray(v)) for (const item of v) lines.push(names[key] + ': ' + item);
+    else lines.push(names[key] + ': ' + v);
+  }
+  return 'HTTP/1.1 ' + status + ' ' + message + '\r\n' + lines.join('\r\n') + '\r\n\r\n';
+};
+globalThis.__thaw_http_has = (map, name) => Object.prototype.hasOwnProperty.call(map, String(name).toLowerCase());
+globalThis.__thaw_http_token = (s) => typeof s === 'string' && /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(s);
+globalThis.__thaw_http_value_ok = (s) => typeof s === 'string' && /^[\t\x20-\x7e\x80-\xff]*$/.test(s);
