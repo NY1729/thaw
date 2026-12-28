@@ -1258,6 +1258,7 @@ fn lower_function_statements(
             .values()
             .any(|finalizer| generator_statements_emit_value(finalizer, &values));
         let mut generator_body = Vec::new();
+        let mut iteration_locals = Vec::new();
         let state = "__thaw_generator_state".to_string();
         let mut close_generator = HirStmt::Expr(HirExpr::Assign(
             "__thaw_generator_initialized".into(),
@@ -1269,7 +1270,7 @@ fn lower_function_statements(
             HirExpr::Var(error.clone()),
             HirType::Json,
         )?;
-        if let Some((entry, locals, state_machine)) =
+        if let Some((entry, locals, state_machine, per_iteration)) =
             lower_generator_state_machine(
                 &lowered_generator_body,
                 &lowerer.generator_finalizers,
@@ -1312,6 +1313,7 @@ fn lower_function_statements(
                 HirExpr::Lit(HirLit::F64(entry as f64)),
             ));
             generator_body = state_machine;
+            iteration_locals = per_iteration;
         } else {
             let initialized = "__thaw_generator_initialized".to_string();
             lowerer.scope.insert(initialized.clone(), HirType::Bool);
@@ -1457,6 +1459,13 @@ fn lower_function_statements(
                     advance,
                 ];
             }
+        }
+        if async_generator && generator_suspends && !iteration_locals.is_empty() {
+            generator_body.insert(0, HirStmt::Expr(HirExpr::Lit(HirLit::Str(format!(
+                "{}{}",
+                crate::ITERATION_BINDINGS_MARK,
+                iteration_locals.join("\u{1f}"),
+            )))));
         }
         let generator_body = HirExpr::Block(generator_body);
         let mut referenced = BTreeSet::new();

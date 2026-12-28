@@ -170,6 +170,9 @@ impl<'ctx> HirCompiler<'ctx> {
                 );
                 self.variable_hir_types
                     .insert(param.name.clone(), param.ty.clone());
+                if !self.iteration_captures.contains(&param.name) {
+                    self.arena_variables.insert(param.name.clone());
+                }
                 continue;
             }
             let (slot, _) = self.variables.get(&param.name).copied().ok_or_else(|| {
@@ -898,6 +901,11 @@ impl<'ctx> HirCompiler<'ctx> {
             self.variables
                 .insert(name.clone(), (cell, self.basic_type(ty)?));
             self.variable_hir_types.insert(name.clone(), ty.clone());
+            // A capture already is a shared arena cell: a closure made in one state must not
+            // "promote" it into a private copy that the other states never see.
+            if !self.iteration_captures.contains(name) {
+                self.arena_variables.insert(name.clone());
+            }
         }
         Ok(())
     }
