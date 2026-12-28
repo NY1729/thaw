@@ -18,6 +18,10 @@ pub fn number_to_string(n: f64) -> String {
     if n.is_infinite() {
         return "Infinity".into();
     }
+    // every integer below 2^53 is exact, and most numbers that become strings are such
+    if n.fract() == 0.0 && n < 9_007_199_254_740_992.0 {
+        return (n as u64).to_string();
+    }
     // Rust's `{:e}` gives the shortest digits that read back
     let e = format!("{n:e}");
     let (mantissa, exponent) = e.split_once('e').expect("scientific notation");

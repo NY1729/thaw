@@ -58,3 +58,4 @@ var proto = [1]; Object.create(proto); proto.push(2); console.log(proto.length, 
 var joined = ["num", "ber"].join(""), long = "x".repeat(70);
 for (var i = 0; i < 20; i++) var same = [typeof i === "number", joined === "number", "number" !== joined, "a" === "b", "a" !== "b", joined == typeof i, long === "x".repeat(70), "ab" === "a" + "b", "1" === 1, null === "null"].join();
 console.log(same);
+console.log([0, -0, 1, -1, 1023, 1024, 1023.5, -1024, 4294967296, 9007199254740991, 9007199254740992, 9007199254740994, 1e21, 1e20, -1e21, 0.1 + 0.2, NaN, Infinity].map(n => String(n) + "|" + ("" + n).length).join(), String(5) === "5", ({ 7: "a" })[String(7)]);
