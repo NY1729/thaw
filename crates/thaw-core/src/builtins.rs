@@ -993,9 +993,13 @@ natives! {
         };
         Ok(Value::number(t))
     },
-    Core "dateField" |vm, _, _, args| {
-        let (t, at) = (number(vm, args, 0)?, number(vm, args, 1)? as usize);
-        Ok(Value::number(date::parts(t)[at.min(7)]))
+    // every field of a time value, as a new array
+    Core "dateParts" |vm, _, _, args| {
+        let parts = date::parts(number(vm, args, 0)?).map(Value::number);
+        let list = vm.array(parts.len());
+        object(list).length = parts.len() as u32;
+        vm.elements(list).copy_from_slice(&parts);
+        Ok(list)
     },
     Core "dateMake" |vm, _, _, args| {
         let mut fields = [0.0; 7];
