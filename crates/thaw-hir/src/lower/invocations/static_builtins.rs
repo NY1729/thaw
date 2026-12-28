@@ -7044,36 +7044,51 @@ impl<'a> FnLowerer<'a> {
                         };
                         let value = value.clone();
                         let ty = self.infer_expr_type(&value)?;
-                        // `Json` (e.g. js-yaml's `.nan`/`.inf` tags,
-                        // classified `Json` via `load(): unknown`, see
-                        // `[[project_npm_interop_gaps_19]]`) decodes to a
-                        // real `f64` through the same `JsonAsNumber`
-                        // intrinsic `json_narrowings`' typeof-narrowing
-                        // already uses -- `thaw_json_as_number` now
-                        // recognizes the `$__thaw_non_finite$` sentinel
-                        // `__thaw_json_safe_stringify` emits for a real
-                        // `NaN`/`Infinity`, so this reaches the exact same
-                        // native predicate the `F64` arm below already
-                        // calls, rather than needing its own logic.
-                        let value = if ty == HirType::Json {
-                            HirExpr::JsonAsNumber(Box::new(value))
-                        } else {
-                            value
+                        let predicate = match property.sym.as_ref() {
+                            "isNaN" => "__thaw_number_is_nan",
+                            "isFinite" => "__thaw_number_is_finite",
+                            "isInteger" => "__thaw_number_is_integer",
+                            "isSafeInteger" => "__thaw_number_is_safe_integer",
+                            _ => unreachable!(),
                         };
-                        if ty == HirType::F64 || ty == HirType::Json {
+                        if ty == HirType::F64 {
                             let result = HirExpr::Call(
-                                Box::new(HirExpr::Var(
-                                    match property.sym.as_ref() {
-                                        "isNaN" => "__thaw_number_is_nan",
-                                        "isFinite" => "__thaw_number_is_finite",
-                                        "isInteger" => "__thaw_number_is_integer",
-                                        "isSafeInteger" => "__thaw_number_is_safe_integer",
-                                        _ => unreachable!(),
-                                    }
-                                    .to_string(),
-                                )),
+                                Box::new(HirExpr::Var(predicate.to_string())),
                                 vec![value],
                             );
+                            return self.wrap_call_argument_bindings(result, &bindings);
+                        }
+                        // A dynamic value answers only for a real number: `Number.isInteger("5")` is false. A
+                        // live JavaScript value is read as `any` first.
+                        if matches!(ty, HirType::Json | HirType::JsValue) {
+                            let value = if ty == HirType::JsValue {
+                                self.coerce_to_declared(&HirType::Json, value)?
+                            } else {
+                                value
+                            };
+                            let name = format!("__thaw_number_predicate_{}", self.next_binding);
+                            self.next_binding += 1;
+                            self.scope.insert(name.clone(), HirType::Json);
+                            let bound = HirExpr::Var(name.clone());
+                            // Every predicate is `false` for Infinity, so a non-number is read as that.
+                            let number = HirExpr::Conditional(
+                                Box::new(HirExpr::BinOp(
+                                    BinOp::EqEqEq,
+                                    Box::new(HirExpr::Call(
+                                        Box::new(HirExpr::Var("__thaw_json_typeof".into())),
+                                        vec![bound.clone()],
+                                    )),
+                                    Box::new(HirExpr::Lit(HirLit::Str("number".into()))),
+                                )),
+                                Box::new(HirExpr::JsonAsNumber(Box::new(bound))),
+                                Box::new(HirExpr::Lit(HirLit::F64(f64::INFINITY))),
+                                HirType::F64,
+                            );
+                            let result = HirExpr::Call(
+                                Box::new(HirExpr::Var(predicate.to_string())),
+                                vec![number],
+                            );
+                            bindings.push((name, HirType::Json, value));
                             return self.wrap_call_argument_bindings(result, &bindings);
                         }
                         if ty == HirType::Optional(Box::new(HirType::F64)) {

@@ -2795,9 +2795,12 @@ impl Interp {
         put(&p, "version", Value::str("v22.23.1"));
         put(&p, "platform", Value::str(crate::sysio::platform()));
         put(&p, "arch", Value::str(crate::sysio::arch()));
-        // node-gyp / bindings read `process.config.variables` and `target_defaults` (empty, as a build-free runtime)
+        // node-gyp / bindings read `process.config.variables` and `target_defaults`; only the ABI number
+        // (`versions.modules`) is real, as a build-free runtime
         let config = self.plain();
-        put(&config, "variables", Value::Object(self.plain()));
+        let variables = self.plain();
+        put(&variables, "node_module_version", Value::Number(127.0));
+        put(&config, "variables", Value::Object(variables));
         put(&config, "target_defaults", Value::Object(self.plain()));
         put(&p, "config", Value::Object(config));
         put(&p, "pid", Value::Number(std::process::id() as f64));

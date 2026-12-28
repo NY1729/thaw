@@ -1,0 +1,5 @@
+{
+  "name": "querystring.parse instanceof/maxKeys, Number predicates on any and an iterator's Symbol.iterator behave as Node",
+  "expect": "matched",
+  "source": "import * as qs from \"node:querystring\"; const params = new URLSearchParams(\"a=b&c=d\"); const keys = params.keys(); function main(): void { const a = qs.parse(\"a=1&b=2&c=3\"); console.log(a instanceof Object, JSON.parse(\"{}\") instanceof Object); for (const maxKeys of [2, 0, NaN, Infinity]) console.log(Object.keys(qs.parse(\"a=1&b=2&c=3\", \"&\", \"=\", { maxKeys })).length); const o = JSON.parse(\"{\\\"s\\\":\\\"5\\\",\\\"n\\\":5}\"); console.log(Number.isInteger(o.s), Number.isFinite(o.s), Number.isInteger(o.n), Number.isInteger(process.config.variables.node_module_version)); console.log(Object.keys(qs.parse(\"a=1&b=2&c=3\", undefined, undefined, { maxKeys: 2 })).length); console.log(Object.keys(qs.parse(\"a=1&b=2\", null, null)).length); console.log(keys[Symbol.iterator]() === keys); console.log(keys.next()); }"
+}

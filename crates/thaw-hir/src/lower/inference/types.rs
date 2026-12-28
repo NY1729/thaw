@@ -2834,7 +2834,7 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::Json, value, "JSON null check operand")?;
                         return Ok(HirType::Bool);
                     }
-                    "__thaw_json_is_object_like" => {
+                    "__thaw_json_is_object_like" | "__thaw_json_instanceof_object" => {
                         let [value] = args.as_slice() else {
                             return Err("JSON object check expects one operand".into());
                         };
