@@ -822,6 +822,12 @@ impl<'a> Compiler<'a> {
                 self.patch(end, to);
             }
             Expr::Unary(u) => match u.op {
+                // `-1` is a constant
+                UnaryOp::Minus if matches!(&*u.arg, Expr::Lit(Lit::Num(_))) => {
+                    if let Expr::Lit(Lit::Num(n)) = &*u.arg {
+                        self.number(-n.value, d);
+                    }
+                }
                 UnaryOp::Delete => {
                     let Expr::Member(m) = &*u.arg else {
                         return unsupported("delete of a non-member");

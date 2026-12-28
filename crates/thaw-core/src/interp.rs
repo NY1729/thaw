@@ -156,6 +156,18 @@ pub(crate) mod helpers {
         };
         vm.pc = at + 1;
         let (base, result) = (frame.base + base as usize, frame.base + d as usize);
+        // a native function needs none of what `enter` sets up
+        let callee = vm.rt.heap.regs[base];
+        if vm.class(callee) == Some(Class::Native) && !matches!(object(callee).length, CALL | APPLY)
+        {
+            return match vm.native(callee, base, argc as usize, result, Value::EMPTY) {
+                Ok(()) => Then::new(0),
+                Err(thrown) => {
+                    vm.thrown = Some(thrown);
+                    Then::new(1)
+                }
+            };
+        }
         match vm.enter(base, argc as usize, result, Value::EMPTY) {
             Ok(true) => switch(vm),
             Ok(false) => Then::new(0),
@@ -219,6 +231,72 @@ pub(crate) mod helpers {
     /// Two strings joined, or `EMPTY` for the helper to report that they are too long.
     pub(crate) unsafe extern "sysv64" fn concat_bits(vm: *mut Vm, a: Value, b: Value) -> Value {
         (*vm).rt.concat(a, b).unwrap_or(Value::EMPTY)
+    }
+
+    // Allocations, which throw nothing: what they are given is in registers, so it survives a collection.
+
+    pub(crate) unsafe extern "sysv64" fn object_bits(vm: *mut Vm, size: usize) -> Value {
+        let vm = &mut *vm;
+        vm.rt.object(vm.object_proto, size)
+    }
+
+    pub(crate) unsafe extern "sysv64" fn array_bits(vm: *mut Vm, size: usize) -> Value {
+        (*vm).array(size)
+    }
+
+    pub(crate) unsafe extern "sysv64" fn environment_bits(
+        vm: *mut Vm,
+        parent: Value,
+        size: usize,
+    ) -> Value {
+        (*vm).environment(parent, size)
+    }
+
+    pub(crate) unsafe extern "sysv64" fn closure_bits(
+        vm: *mut Vm,
+        function: usize,
+        env: Value,
+    ) -> Value {
+        (*vm).closure(function, env)
+    }
+
+    /// An element of an array literal; nonzero leaves it to the helper to throw.
+    pub(crate) unsafe extern "sysv64" fn push_bits(vm: *mut Vm, a: Value, v: Value) -> u32 {
+        u32::from((*vm).push(a, v).is_err())
+    }
+
+    /// `o[i]` for instruction `at`; `EMPTY` when it threw.
+    pub(crate) unsafe extern "sysv64" fn get_element_bits(
+        vm: *mut Vm,
+        at: usize,
+        o: Value,
+        i: Value,
+    ) -> Value {
+        let vm = &mut *vm;
+        vm.pc = at + 1;
+        vm.get_element(o, i).unwrap_or_else(|thrown| {
+            vm.thrown = Some(thrown);
+            Value::EMPTY
+        })
+    }
+
+    /// `o[i] = v` for instruction `at`; nonzero when it threw.
+    pub(crate) unsafe extern "sysv64" fn set_element_bits(
+        vm: *mut Vm,
+        at: usize,
+        o: Value,
+        i: Value,
+        v: Value,
+    ) -> u32 {
+        let vm = &mut *vm;
+        vm.pc = at + 1;
+        match vm.set_element(o, i, v) {
+            Ok(()) => 0,
+            Err(thrown) => {
+                vm.thrown = Some(thrown);
+                1
+            }
+        }
     }
 
     pub(crate) unsafe extern "sysv64" fn type_of_bits(vm: *mut Vm, v: Value) -> Value {
@@ -412,6 +490,9 @@ const TYPES: [&str; 7] = [
 /// Atoms the VM looks up itself.
 #[derive(Clone, Copy)]
 pub(crate) struct Names {
+    pub index: Value,
+    pub input: Value,
+    pub groups: Value,
     pub last_index: Value,
     /// The atoms `typeof` gives, as in [`TYPES`].
     pub types: [Value; 7],
@@ -481,6 +562,9 @@ impl Vm {
     fn new(mut rt: Runtime, jit: Option<u32>) -> Vm {
         let object_proto = pin(rt.object(Value::NULL, 8));
         let names = Names {
+            index: rt.atom("index"),
+            input: rt.atom("input"),
+            groups: rt.atom("groups"),
             last_index: rt.atom("lastIndex"),
             types: TYPES.map(|name| rt.atom(name)),
             prototype: rt.atom("prototype"),
@@ -1180,8 +1264,7 @@ impl Vm {
             _ => 0,
         };
         for i in 0..count {
-            let text: Vec<u16> = i.to_string().encode_utf16().collect();
-            indices.push((i, self.rt.atom_units(&text)));
+            indices.push((i, self.rt.index_atom(i as u32)));
         }
         if self.class(o).is_some() {
             for key in self.rt.enumerable(o) {
@@ -1223,15 +1306,25 @@ impl Vm {
         if nullish(from) {
             return Ok(());
         }
-        let mut keys = self.own_keys(from);
-        if self.class(from).is_some() {
-            keys.extend(
-                self.rt
-                    .enumerable(from)
-                    .into_iter()
-                    .filter(|&k| is_symbol(k)),
-            );
-        }
+        // an ordinary object with neither symbols nor indices has its keys in order already
+        let ordinary = (self.class(from) == Some(Class::Plain))
+            .then(|| self.rt.enumerable(from))
+            .filter(|keys| {
+                keys.iter()
+                    .all(|&k| !is_symbol(k) && index_of(units(k)).is_none())
+            });
+        let keys = ordinary.unwrap_or_else(|| {
+            let mut keys = self.own_keys(from);
+            if self.class(from).is_some() {
+                keys.extend(
+                    self.rt
+                        .enumerable(from)
+                        .into_iter()
+                        .filter(|&k| is_symbol(k)),
+                );
+            }
+            keys
+        });
         // the symbols are only in `from` and this `Vec`, which the collector does not see
         // ponytail: a getter that deletes a later symbol key and collects would free it
         for key in keys {
@@ -1665,18 +1758,7 @@ impl Vm {
                 self.enter(base, argc, result, new_target)
             }
             Some(Class::Native) => {
-                let native = crate::builtins::NATIVES[object(callee).length as usize];
-                let this = self.rt.heap.regs[base + 1];
-                let top = self.rt.heap.top;
-                self.rt.heap.top = top.max(base + 2 + argc);
-                // the slice stays valid: the register file never moves
-                let args =
-                    std::slice::from_raw_parts(self.rt.heap.regs.as_ptr().add(base + 2), argc);
-                let outer = std::mem::replace(&mut self.native_new_target, new_target);
-                let value = native(self, callee, this, args);
-                self.native_new_target = outer;
-                self.rt.heap.top = top;
-                self.rt.heap.regs[result] = value?;
+                self.native(callee, base, argc, result, new_target)?;
                 Ok(false)
             }
             _ => {
@@ -1684,6 +1766,30 @@ impl Vm {
                 Err(self.type_error(&format!("{what} is not a function")))
             }
         }
+    }
+
+    /// Run the native function `callee` on the call block at `base`.
+    #[inline]
+    unsafe fn native(
+        &mut self,
+        callee: Value,
+        base: usize,
+        argc: usize,
+        result: usize,
+        new_target: Value,
+    ) -> R<()> {
+        let native = crate::builtins::NATIVES[object(callee).length as usize];
+        let this = self.rt.heap.regs[base + 1];
+        let top = self.rt.heap.top;
+        self.rt.heap.top = top.max(base + 2 + argc);
+        // the slice stays valid: the register file never moves
+        let args = std::slice::from_raw_parts(self.rt.heap.regs.as_ptr().add(base + 2), argc);
+        let outer = std::mem::replace(&mut self.native_new_target, new_target);
+        let value = native(self, callee, this, args);
+        self.native_new_target = outer;
+        self.rt.heap.top = top;
+        self.rt.heap.regs[result] = value?;
+        Ok(())
     }
 
     /// An array of the `count` registers from `from`.

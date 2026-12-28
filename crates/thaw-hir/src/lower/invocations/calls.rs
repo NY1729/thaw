@@ -2828,9 +2828,13 @@ impl<'a> FnLowerer<'a> {
             if matches!(callee_ty, HirType::JsValue | HirType::Dynamic) {
                 return self.lower_dynamic_value_call_on(callee, &call.args);
             }
-            // A call-result callee lowered as `Json` (un-hinted dynamic method
-            // snapshot) is dynamically callable like the identifier `Json` path.
-            if callee_ty == HirType::Json && matches!(callee_expr.as_ref(), Expr::Call(_)) {
+            // Any other `any` callee (`fns.shift()()`, a `const` wrapper called from a function declared above
+            // it) is dynamically callable like the identifier `Json` path.
+            if callee_ty == HirType::Json
+                || matches!(&callee_ty, HirType::Optional(inner) if **inner == HirType::Json)
+            {
+                // `Optional(Json)` (`fns.shift()()`) goes through `Json`, where `undefined` still throws when called.
+                let callee = self.coerce_to_declared(&HirType::Json, callee)?;
                 let callee = self.coerce_to_declared(&HirType::JsValue, callee)?;
                 return self.lower_dynamic_value_call_on(callee, &call.args);
             }

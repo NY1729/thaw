@@ -1,0 +1,5 @@
+{
+  "name": "an async callback keeps its any arguments after an await",
+  "expect": "matched",
+  "source": "import { Duplex } from 'node:stream';\nimport { EventEmitter } from 'node:events';\nclass Slow extends Duplex {\n  _read() {}\n  _write(chunk: any, encoding: any, callback: any) { callback(); }\n  async _final(callback: any) {\n    await new Promise<void>((done) => setTimeout(done, 5));\n    console.log('final');\n    callback();\n  }\n}\nasync function main(): Promise<void> {\n  await new Promise<void>((done) => {\n    const duplex = new Slow();\n    duplex.on('finish', () => { console.log('finish'); done(); });\n    duplex.end('x');\n  });\n  await new Promise<void>((done) => {\n    const emitter = new EventEmitter();\n    emitter.on('run', async (callback: any) => {\n      await new Promise<void>((later) => setTimeout(later, 5));\n      callback();\n    });\n    emitter.emit('run', () => { console.log('emitted'); done(); });\n  });\n}\n"
+}

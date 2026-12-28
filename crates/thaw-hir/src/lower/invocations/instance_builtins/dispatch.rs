@@ -812,7 +812,10 @@ impl<'a> FnLowerer<'a> {
             "sort" | "reverse" | "fill" | "copyWithin" | "flat" | "flatMap" | "toSorted" | "toReversed"
                 | "toSpliced" | "with" | "findLast" | "findLastIndex"
         );
-        if !self.json_receiver_candidate(&member.obj)
+        // `this` can peek as something narrower than what it lowers to (`any` in a function assigned to an
+        // object property); the lowered type is checked below.
+        if !matches!(member.obj.as_ref(), Expr::This(_))
+            && !self.json_receiver_candidate(&member.obj)
             && (!array_only || self.peek_type_without_lowering(&member.obj).is_some())
         {
             return Ok(None);

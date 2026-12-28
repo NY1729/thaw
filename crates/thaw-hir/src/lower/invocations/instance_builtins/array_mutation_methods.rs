@@ -1355,6 +1355,9 @@ impl<'a> FnLowerer<'a> {
                     if receiver_type == HirType::Json && matches!(member.obj.as_ref(), Expr::This(_)) {
                         return self.lower_json_dynamic_method_call_with_receiver(receiver, member.span, property.sym.as_ref(), &call.args);
                     }
+                    if receiver_type == HirType::JsValue {
+                        return self.lower_dynamic_value_method_call(&member.obj, property.sym.as_ref(), &call.args, None);
+                    }
                     let element_types = match &receiver_type {
                         HirType::Array(element) => vec![element.as_ref().clone()],
                         HirType::Union(members) if members.iter().all(|member| matches!(member, HirType::Array(_))) => members.iter().map(|member| {

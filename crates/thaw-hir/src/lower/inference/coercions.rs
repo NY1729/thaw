@@ -2169,6 +2169,19 @@ impl<'a> FnLowerer<'a> {
             if matches!(actual, HirType::I64 | HirType::BigInt) {
                 return self.wrap_native_value_as_json(value, actual);
             }
+            // A declared `function f(this: any)` stored behind `any` takes the call site's `this`.
+            let this_function = match &value {
+                HirExpr::TypedClosure(_, inner) => inner.as_ref(),
+                other => other,
+            };
+            if let HirExpr::FunctionRef(symbol, physical, ret) = this_function {
+                if self.signatures.get(symbol).is_some_and(|signature| signature.uses_this)
+                    && physical.first() == Some(&HirType::Json)
+                {
+                    let closure = self.this_function_value(symbol.clone(), physical, ret.clone());
+                    return self.coerce_to_declared(&HirType::Json, closure);
+                }
+            }
             if matches!(&actual, HirType::Function(_, _) | HirType::CallableFunction(..) | HirType::FunctionWithThis(_, _)) {
                 // `registerNativeCallback`'s own inferred type is always
                 // `HirType::JsValue` (`inference/types.rs`'s hardcoded
