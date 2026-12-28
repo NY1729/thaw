@@ -10,3 +10,6 @@ console.log(s.includes("l"), s.includes("h", 1), s.startsWith("he"), s.startsWit
 console.log("abc".includes("", 9), "abc".startsWith("", 9), "abc".endsWith("", -1), "abc".startsWith("c", "2"), "abc".startsWith("a", "-3"), "abc".endsWith("a", 1.9), "abc".endsWith("c", NaN), "abc".includes("a", NaN), "undefined!".includes(), "xx".endsWith("xxx"));
 for (var f of [() => String.prototype.includes.call(null, "a"), () => "a".startsWith(Symbol("x"))]) try { f(); } catch (e) { console.log(e.name); }
 console.log(["includes", "startsWith", "endsWith"].map(k => String.prototype[k].name + String.prototype[k].length).join());
+var seen = []; [1, 2].forEach(function (x) { seen.push(this === undefined || this === globalThis, x); });
+[3].map(function (x, i, a) { "use strict"; seen.push(this, i, a.length); }); [4].filter(function () { "use strict"; seen.push(this); }, null); [5].some(function () { seen.push(this.tag); }, { tag: "t" });
+console.log(seen.join());
