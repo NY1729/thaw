@@ -795,25 +795,94 @@ impl<'a> FnLowerer<'a> {
                     HirExpr::Var(record.clone()), fields, false, true, false,
                 );
                 self.alias_native_arrays = outer;
+                let view_name = format!("{symbol}_view");
+                self.scope.insert(view_name.clone(), HirType::Json);
+                // A method returning its own receiver later hands JS this same view back.
+                let registered = HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_register_native_identity".into())),
+                    vec![HirExpr::Var(record.clone()), HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_json_from_consumed_dynamic".into())),
+                        vec![view?],
+                    )],
+                );
+                let mut body = vec![HirStmt::Let(view_name.clone(), HirType::Json, registered)];
+                if let Some(register) = self.shim_request_registrar(&record, fields)? {
+                    body.push(HirStmt::Expr(HirExpr::JsonSet(
+                        Box::new(HirExpr::Var(view_name.clone())),
+                        Box::new(HirExpr::Lit(HirLit::Str("__thaw_onRequest".into()))),
+                        Box::new(register),
+                        HirType::Json,
+                        false,
+                    )));
+                }
+                body.push(HirStmt::Return(Some(HirExpr::Var(view_name))));
                 let function = HirFunction {
                     name: symbol.clone(),
-                    params: vec![HirParam { name: record.clone(), ty }],
+                    params: vec![HirParam { name: record, ty }],
                     ret: HirType::Json,
                     is_async: false,
-                    // A method returning its own receiver later hands JS this same view back.
-                    body: vec![HirStmt::Return(Some(HirExpr::Call(
-                        Box::new(HirExpr::Var("__thaw_register_native_identity".into())),
-                        vec![HirExpr::Var(record), HirExpr::Call(
-                            Box::new(HirExpr::Var("__thaw_json_from_consumed_dynamic".into())),
-                            vec![view?],
-                        )],
-                    )))],
+                    body,
                 };
                 SHIM_VIEWS.with(|views| views.borrow_mut().insert(layout, (symbol.clone(), Some(function))));
                 symbol
             }
         };
         Ok(HirExpr::Call(Box::new(HirExpr::Var(symbol)), vec![value]))
+    }
+
+    /// A server view's `__thaw_onRequest(event, listener)`: the dynamic `on('request' | 'checkContinue' |
+    /// 'checkExpectation', listener)`. It is built here, not declared on the `Server` record, so that only programs
+    /// that hold a server as `any` carry the request and response types in it.
+    fn shim_request_registrar(&mut self, record: &str, fields: &[(Symbol, HirType)]) -> Result<Option<HirExpr>, String> {
+        let Some((field, handle_type)) = fields.iter().find(|(name, _)| name == "__thaw_setNumberOption") else {
+            return Ok(None);
+        };
+        let listener_type = |name: &str, index: usize| {
+            self.signatures.get(name).and_then(|signature| signature.params.get(index).cloned())
+        };
+        let (Some(request), Some(expect)) =
+            (listener_type("__thaw_serverOnRequest", 1), listener_type("__thaw_serverOnExpect", 2))
+        else {
+            return Ok(None);
+        };
+        let [handle, event, listener] = ["handle", "event", "listener"].map(|part| format!("{record}_{part}"));
+        self.scope.insert(handle.clone(), handle_type.clone());
+        self.scope.insert(event.clone(), HirType::Str);
+        self.scope.insert(listener.clone(), HirType::Json);
+        let call = |name: &str, arguments: Vec<HirExpr>| {
+            HirStmt::Expr(HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments))
+        };
+        let is_event = |name: &str| HirExpr::BinOp(
+            BinOp::EqEqEq,
+            Box::new(HirExpr::Var(event.clone())),
+            Box::new(HirExpr::Lit(HirLit::Str(name.into()))),
+        );
+        let mut dispatch = vec![];
+        let typed = self.coerce_to_declared(&request, HirExpr::Var(listener.clone()))?;
+        dispatch.push(call("__thaw_serverOnRequest", vec![HirExpr::Var(handle.clone()), typed]));
+        for (name, is_continue) in [("checkExpectation", false), ("checkContinue", true)] {
+            let typed = self.coerce_to_declared(&expect, HirExpr::Var(listener.clone()))?;
+            let registered = call("__thaw_serverOnExpect", vec![
+                HirExpr::Var(handle.clone()), HirExpr::Lit(HirLit::Bool(is_continue)), typed,
+            ]);
+            dispatch = vec![HirStmt::If(is_event(name), vec![registered], dispatch)];
+        }
+        dispatch.push(HirStmt::Return(None));
+        let register = HirExpr::Lambda(
+            vec![HirParam { name: handle.clone(), ty: handle_type.clone() }],
+            vec![HirParam { name: event, ty: HirType::Str }, HirParam { name: listener, ty: HirType::Json }],
+            HirType::Void,
+            Box::new(HirExpr::Block(dispatch)),
+        );
+        let read = HirExpr::PropAccess(
+            Box::new(HirExpr::Var(record.to_string())), HirType::Object(fields.to_vec()), field.clone(),
+        );
+        let register = self.wrap_call_argument_bindings(register, &[(handle, handle_type.clone(), read)])?;
+        let registered_type = HirType::Function(vec![HirType::Str, HirType::Json], Box::new(HirType::Void));
+        let name = format!("{record}_register");
+        self.scope.insert(name.clone(), registered_type.clone());
+        let value = self.coerce_to_declared(&HirType::Json, HirExpr::Var(name.clone()))?;
+        Ok(Some(self.wrap_call_argument_bindings(value, &[(name, registered_type, register)])?))
     }
 
     /// A listener of a native shim event that takes `any`: convert its record arguments here, where they become
