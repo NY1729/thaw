@@ -1,0 +1,366 @@
+//! The globals of a host program: thaw-js's own JavaScript for the web APIs (included from its sources, not
+//! copied), the natives under them written for V8, timers and the event loop.
+//! ponytail: no sockets, file system or `fetch` transport yet.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+struct Timer {
+    due: Instant,
+    every: Option<Duration>,
+    refed: bool,
+    run: v8::Global<v8::Function>,
+}
+
+#[derive(Default)]
+struct Timers {
+    next: u32,
+    by_id: HashMap<u32, Timer>,
+    // (due, id): timers due at the same instant run in creation order
+    order: BTreeMap<(Instant, u32), ()>,
+}
+
+thread_local! {
+    static TIMERS: RefCell<Timers> = RefCell::default();
+    /// Set by `process.exit` and by an uncaught error.
+    static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+type Scope<'a, 'b, 'c> = &'a mut v8::PinScope<'b, 'c>;
+
+fn num(scope: Scope, args: &v8::FunctionCallbackArguments, i: i32) -> u32 {
+    args.get(i).number_value(scope).unwrap_or(0.0) as u32
+}
+
+fn ret(scope: Scope, rv: &mut v8::ReturnValue, text: &str) {
+    rv.set(v8::String::new(scope, text).unwrap().into());
+}
+
+fn bytes_of(value: v8::Local<v8::Value>) -> Vec<u8> {
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).expect("bytes");
+    let mut out = vec![0; view.byte_length()];
+    view.copy_contents(&mut out);
+    out
+}
+
+/// `(typed array, start, end)` arguments as the bytes they select.
+fn window(scope: Scope, args: &v8::FunctionCallbackArguments) -> Vec<u8> {
+    let mut bytes = bytes_of(args.get(0));
+    let start = (num(scope, args, 1) as usize).min(bytes.len());
+    let end = (num(scope, args, 2) as usize).min(bytes.len());
+    bytes.truncate(end.max(start));
+    bytes.split_off(start)
+}
+
+fn ret_bytes(scope: Scope, rv: &mut v8::ReturnValue, bytes: Vec<u8>) {
+    let len = bytes.len();
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    rv.set(v8::Uint8Array::new(scope, buffer, 0, len).unwrap().into());
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const D: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|b| [D[(b >> 4) as usize] as char, D[(b & 15) as usize] as char])
+        .collect()
+}
+
+macro_rules! natives {
+    ($scope:ident, $global:ident, $($name:literal => |$s:ident, $a:ident, $r:ident| $body:block)*) => {$({
+        let f = v8::Function::new($scope, |$s: &mut v8::PinScope, $a: v8::FunctionCallbackArguments, mut $r: v8::ReturnValue| {
+            let _ = (&$s, &$a, &mut $r);
+            $body
+        }).unwrap();
+        let key = v8::String::new($scope, $name).unwrap();
+        $global.set($scope, key.into(), f.into());
+    })*};
+}
+
+/// The text between `r#"` and `"#` after `name` in a thaw-js Rust source.
+fn embedded<'a>(source: &'a str, name: &str) -> &'a str {
+    let after = &source[source.find(name).expect(name)..];
+    let body = &after[after.find("r#\"").expect(name) + 3..];
+    &body[..body.find("\"#;").expect(name)]
+}
+
+macro_rules! thaw_js {
+    ($file:literal) => {
+        include_str!(concat!("../../thaw-js/src/", $file))
+    };
+}
+
+/// Runs every prelude, in thaw-js's install order.
+pub(crate) fn install(scope: Scope) {
+    let global = scope.get_current_context().global(scope);
+    natives!(scope, global,
+        // thaw-js's buffer.rs natives, for its Buffer prelude (buffer.js, unchanged)
+        "__thaw_utf8_encode" => |s, a, r| {
+            let text = a.get(0).to_rust_string_lossy(s).into_bytes();
+            ret_bytes(s, &mut r, text);
+        }
+        "__thaw_utf8_decode" => |s, a, r| {
+            let bytes = bytes_of(a.get(0));
+            let start = (num(s, &a, 1) as usize).min(bytes.len());
+            let end = if a.get(2).is_undefined() { bytes.len() } else { (num(s, &a, 2) as usize).min(bytes.len()) };
+            let slice = &bytes[start..end.max(start)];
+            if a.get(3).boolean_value(s) && std::str::from_utf8(slice).is_err() {
+                return;
+            }
+            ret(s, &mut r, &String::from_utf8_lossy(slice));
+        }
+        "__thaw_utf8_tail" => |s, a, r| {
+            let bytes = bytes_of(a.get(0));
+            let tail = (1..=3.min(bytes.len())).find(|&k| matches!(std::str::from_utf8(&bytes[bytes.len() - k..]), Err(e) if e.valid_up_to() == 0 && e.error_len().is_none()));
+            r.set_double(tail.unwrap_or(0) as f64);
+        }
+        "__thaw_hex_encode" => |s, a, r| {
+            let text = hex(&window(s, &a));
+            ret(s, &mut r, &text);
+        }
+        "__thaw_hex_decode" => |s, a, r| {
+            let text = a.get(0).to_rust_string_lossy(s);
+            let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+            let bytes = text.as_bytes().chunks_exact(2).map_while(|p| Some(digit(p[0])? * 16 + digit(p[1])?)).collect();
+            ret_bytes(s, &mut r, bytes);
+        }
+        "__thaw_latin1_decode" => |s, a, r| {
+            let mut bytes = window(s, &a);
+            if a.get(3).boolean_value(s) {
+                bytes.iter_mut().for_each(|b| *b &= 0x7f);
+            }
+            let text = v8::String::new_from_one_byte(s, &bytes, v8::NewStringType::Normal).unwrap();
+            r.set(text.into());
+        }
+        "__thaw_b64_encode" => |s, a, r| {
+            const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let bytes = window(s, &a);
+            let url = a.get(3).boolean_value(s);
+            let table = if url { URL } else { STD };
+            let mut out = String::new();
+            for c in bytes.chunks(3) {
+                let n = u32::from(c[0]) << 16 | u32::from(*c.get(1).unwrap_or(&0)) << 8 | u32::from(*c.get(2).unwrap_or(&0));
+                for k in 0..4 {
+                    if k <= c.len() { out.push(table[(n >> (18 - 6 * k) & 63) as usize] as char); } else if !url { out.push('='); }
+                }
+            }
+            ret(s, &mut r, &out);
+        }
+        "__thaw_b64_decode" => |s, a, r| {
+            let text = a.get(0).to_rust_string_lossy(s);
+            let (mut acc, mut bits, mut out) = (0u32, 0u32, Vec::new());
+            for c in text.chars() {
+                let v = match c {
+                    'A'..='Z' => c as u32 - 'A' as u32,
+                    'a'..='z' => c as u32 - 'a' as u32 + 26,
+                    '0'..='9' => c as u32 - '0' as u32 + 52,
+                    '+' | '-' => 62,
+                    '/' | '_' => 63,
+                    '=' => break,
+                    _ => continue,
+                };
+                acc = acc << 6 | v;
+                bits += 6;
+                if bits >= 8 { bits -= 8; out.push((acc >> bits & 255) as u8); }
+            }
+            ret_bytes(s, &mut r, out);
+        }
+        "__thaw_bytes_find" => |s, a, r| {
+            let hay = bytes_of(a.get(0));
+            let needle = if a.get(1).is_array_buffer_view() { bytes_of(a.get(1)) } else { vec![a.get(1).number_value(s).unwrap_or(0.0) as i64 as u8] };
+            let from = a.get(2).number_value(s).unwrap_or(f64::NAN);
+            let last = a.get(3).boolean_value(s);
+            let found = (needle.len() <= hay.len()).then(|| {
+                let max = hay.len() - needle.len();
+                let hit = |i: &usize| hay[*i..*i + needle.len()] == needle[..];
+                if last {
+                    let from = if from.is_nan() { max as f64 } else { from.floor() };
+                    (from >= 0.0).then(|| (0..=(from as usize).min(max)).rev().find(hit)).flatten()
+                } else {
+                    let from = if from.is_nan() { 0.0 } else { from.floor().max(0.0) };
+                    (from <= max as f64).then(|| (from as usize..=max).find(hit)).flatten()
+                }
+            }).flatten();
+            r.set_double(found.map_or(-1.0, |i| i as f64));
+        }
+        "__thaw_bytes_cmp" => |s, a, r| {
+            let (x, y) = (bytes_of(a.get(0)), bytes_of(a.get(1)));
+            let (ts, te, ss, se) = (num(s, &a, 2) as usize, num(s, &a, 3) as usize, num(s, &a, 4) as usize, num(s, &a, 5) as usize);
+            let (sl, tl) = (se.saturating_sub(ss), te.saturating_sub(ts));
+            let n = sl.min(tl).min(x.len().saturating_sub(ss)).min(y.len().saturating_sub(ts));
+            let order = match x[ss.min(x.len())..][..n].cmp(&y[ts.min(y.len())..][..n]) { std::cmp::Ordering::Equal => sl.cmp(&tl), o => o };
+            r.set_double(order as i8 as f64);
+        }
+        "__timer_add" => |s, a, r| {
+            let Ok(f) = v8::Local::<v8::Function>::try_from(a.get(0)) else { return };
+            let run = v8::Global::new(s, f);
+            let delay = Duration::from_millis(u64::from(num(s, &a, 1).max(1)));
+            let every = a.get(2).boolean_value(s).then_some(delay);
+            let id = TIMERS.with(|t| {
+                let t = &mut *t.borrow_mut();
+                t.next += 1;
+                let due = Instant::now() + delay;
+                t.order.insert((due, t.next), ());
+                t.by_id.insert(t.next, Timer { due, every, refed: true, run });
+                t.next
+            });
+            r.set_double(f64::from(id));
+        }
+        "__timer_remove" => |s, a, r| {
+            let id = num(s, &a, 0);
+            TIMERS.with(|t| {
+                let t = &mut *t.borrow_mut();
+                if let Some(timer) = t.by_id.remove(&id) {
+                    t.order.remove(&(timer.due, id));
+                }
+            });
+        }
+        "__timer_ref" => |s, a, r| {
+            let (id, refed) = (num(s, &a, 0), a.get(1).boolean_value(s));
+            TIMERS.with(|t| if let Some(timer) = t.borrow_mut().by_id.get_mut(&id) { timer.refed = refed });
+        }
+        "__thaw_url_parse" => |s, a, r| {
+            let input = a.get(0).to_rust_string_lossy(s);
+            let base = match a.get(1) {
+                v if v.is_undefined() => None,
+                v => match url::Url::parse(&v.to_rust_string_lossy(s)) {
+                    Ok(base) => Some(base),
+                    Err(_) => return,
+                },
+            };
+            let Ok(u) = url::Url::options().base_url(base.as_ref()).parse(&input) else { return };
+            let text = |s: &mut v8::PinScope<'_, '_>, t: &str| -> v8::Global<v8::Value> {
+                let v: v8::Local<v8::Value> = v8::String::new(s, t).unwrap().into();
+                v8::Global::new(s, v)
+            };
+            let mut items = vec![Some(u.scheme().to_string()), Some(u.username().to_string()), Some(u.password().unwrap_or("").to_string())];
+            items.push((u.has_host() || u.scheme() == "file").then(|| u.host_str().unwrap_or("").to_string()));
+            items.push(Some(u.port().map_or(String::new(), |p| p.to_string())));
+            let tail = [u.cannot_be_a_base().then(|| u.path().to_string()), u.query().map(str::to_string), u.fragment().map(str::to_string)];
+            items.push(None);
+            items.extend(tail);
+            let out = v8::Array::new(s, items.len() as i32);
+            for (i, item) in items.iter().enumerate() {
+                let value: v8::Local<v8::Value> = match item {
+                    Some(t) => { let g = text(s, t); v8::Local::new(s, g) }
+                    None => v8::null(s).into(),
+                };
+                out.set_index(s, i as u32, value);
+            }
+            if !u.cannot_be_a_base() {
+                let segments: Vec<v8::Local<v8::Value>> = u.path_segments().map_or(vec![], |p| p.map(|p| v8::String::new(s, p).unwrap().into()).collect());
+                let segments = v8::Array::new_with_elements(s, &segments);
+                out.set_index(s, 5, segments.into());
+            }
+            r.set(out.into());
+        }
+        "__write" => |s, a, r| {
+            let text = a.get(1).to_rust_string_lossy(s);
+            // flushed per call: compiled code writes to the same descriptors
+            if num(s, &a, 0) == 2 {
+                let _ = std::io::stderr().write_all(text.as_bytes());
+            } else {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+            }
+        }
+        "__exit" => |s, a, r| {
+            let code = a.get(0).number_value(s).unwrap_or(0.0) as i32;
+            let _ = std::io::stdout().flush();
+            std::process::exit(code);
+        }
+    );
+    let wrapped = |source: &str| format!("(function () {{\n{source}\n}})();");
+    let sources = [
+        ("base.js", include_str!("../js/base.js").to_string()),
+        (
+            "buffer.js",
+            embedded(thaw_js!("buffer.rs"), "const BUFFER_PRELUDE").to_string(),
+        ),
+        (
+            "dom_exception.js",
+            thaw_js!("web/dom_exception.js").to_string(),
+        ),
+        ("event_target.js", wrapped(thaw_js!("web/event_target.js"))),
+        ("abort.js", thaw_js!("web/abort.js").to_string()),
+        ("blob.js", thaw_js!("web/blob.js").to_string()),
+        ("headers.js", include_str!("../js/headers.js").to_string()),
+        ("fetch.js", wrapped(thaw_js!("web/fetch.js"))),
+        ("streams.js", thaw_js!("web/streams.js").to_string()),
+        (
+            "url.js",
+            embedded(thaw_js!("url.rs"), "const URL_PRELUDE").to_string(),
+        ),
+    ];
+    for (name, source) in sources {
+        v8::tc_scope!(let tc, scope);
+        let code = v8::String::new(tc, &source).unwrap();
+        if v8::Script::compile(tc, code, None)
+            .and_then(|s| s.run(tc))
+            .is_none()
+        {
+            let why = tc
+                .stack_trace()
+                .or_else(|| tc.exception())
+                .map(|e| e.to_rust_string_lossy(tc));
+            panic!("thaw-v8: {name}: {}", why.unwrap_or_default());
+        }
+    }
+}
+
+/// Whether a ref'd timer is still waiting.
+pub(crate) fn pending() -> bool {
+    TIMERS.with(|t| t.borrow().by_id.values().any(|t| t.refed))
+}
+
+/// Records an uncaught error: it is printed and ends the loop with status 1.
+fn uncaught(text: &str) {
+    eprintln!("Uncaught {text}");
+    EXIT.set(Some(1));
+}
+
+/// Runs timers (and the microtasks each one leaves) until no ref'd timer remains. Returns the exit status.
+pub(crate) fn run_loop(scope: Scope) -> i32 {
+    loop {
+        scope.perform_microtask_checkpoint();
+        if let Some(status) = EXIT.take() {
+            return status;
+        }
+        if !pending() {
+            return 0;
+        }
+        let Some((due, id)) = TIMERS.with(|t| t.borrow().order.keys().next().copied()) else {
+            return 0;
+        };
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        let run = TIMERS.with(|t| {
+            let t = &mut *t.borrow_mut();
+            t.order.remove(&(due, id));
+            let timer = t.by_id.get_mut(&id)?;
+            Some(match timer.every {
+                Some(every) => {
+                    timer.due = Instant::now() + every;
+                    t.order.insert((timer.due, id), ());
+                    timer.run.clone()
+                }
+                None => t.by_id.remove(&id)?.run,
+            })
+        });
+        let Some(run) = run else { continue };
+        v8::scope!(let turn, scope);
+        v8::tc_scope!(let tc, turn);
+        let run = v8::Local::new(tc, &run);
+        let this = v8::undefined(tc).into();
+        if run.call(tc, this, &[]).is_none() {
+            let why = tc
+                .stack_trace()
+                .or_else(|| tc.exception())
+                .map(|e| e.to_rust_string_lossy(tc));
+            uncaught(&why.unwrap_or_default());
+        }
+    }
+}

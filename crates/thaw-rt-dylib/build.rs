@@ -51,7 +51,8 @@ fn main() {
         dirs.extend(["thaw-js", "thaw-parser", "thaw-node-builtins"]);
     }
     if std::env::var_os("CARGO_FEATURE_V8").is_some() {
-        dirs.push("thaw-v8");
+        // thaw-v8 includes thaw-js's preludes
+        dirs.extend(["thaw-v8", "thaw-js"]);
     }
     if intl {
         dirs.extend(["thaw-intl", "thaw-icu-data"]);

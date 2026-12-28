@@ -127,11 +127,10 @@ pub extern "C" fn thaw_tjs_engine_id() -> u8 {
 #[no_mangle]
 pub extern "C" fn thaw_tjs_register_host_symbols(_table: *const std::ffi::c_void, _count: usize) {}
 
-/// No timers or I/O yet: only the pending microtasks run.
+/// Jobs and timers; no I/O yet.
 #[no_mangle]
 pub extern "C" fn thaw_tjs_run_event_loop() -> i32 {
-    crate::checkpoint();
-    0
+    crate::run_event_loop()
 }
 
 /// -1: an ordinary start, not `-e` or a script file.

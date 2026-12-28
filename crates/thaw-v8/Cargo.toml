@@ -13,3 +13,4 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 v8 = "=158.1.0"
 thaw-arena = { path = "../thaw-arena" }
+url = "2.5.8"

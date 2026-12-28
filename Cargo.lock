@@ -3731,6 +3731,7 @@ name = "thaw-v8"
 version = "0.1.0"
 dependencies = [
  "thaw-arena",
+ "url",
  "v8",
 ]
 

@@ -2,6 +2,7 @@
 //! for primitives and JSON). Every other symbol of the ABI aborts naming itself (`abi.rs`).
 
 mod abi;
+mod host;
 
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
@@ -32,6 +33,7 @@ impl Runtime {
             v8::scope!(let handles, &mut isolate);
             let context = v8::Context::new(handles, Default::default());
             let scope = &mut v8::ContextScope::new(handles, context);
+            host::install(scope);
             let call = run(scope, include_str!("../js/wire.js")).expect("wire.js");
             let call = v8::Local::<v8::Function>::try_from(call).expect("wire.js is a function");
             (
@@ -113,12 +115,21 @@ fn call(name: &str, wire: &str) -> Result<String, String> {
     })
 }
 
-fn checkpoint() {
+/// Runs this thread's pending jobs and timers to the end; the exit status.
+fn run_event_loop() -> i32 {
     RUNTIME.with(|cell| {
-        if let Some(runtime) = cell.borrow_mut().as_mut() {
-            runtime.isolate.perform_microtask_checkpoint();
-        }
-    });
+        let mut cell = cell.borrow_mut();
+        let Some(Runtime {
+            isolate, context, ..
+        }) = cell.as_mut()
+        else {
+            return 0;
+        };
+        v8::scope!(let handles, &mut **isolate);
+        let context = v8::Local::new(handles, &**context);
+        let scope = &mut v8::ContextScope::new(handles, context);
+        host::run_loop(scope)
+    })
 }
 
 #[cfg(test)]
@@ -134,5 +145,29 @@ mod tests {
         );
         let error = super::call("missing", r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap_err();
         assert_eq!(error, "\u{1}TypeError\u{1}missing is not a function");
+    }
+
+    #[test]
+    fn web_globals_and_timers_behave_as_in_node() {
+        super::load(include_str!("../tests/globals.js")).unwrap();
+        assert_eq!(super::run_event_loop(), 0);
+        let out = super::call("report", r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap();
+        let expected = include_str!("../tests/globals.expected").trim_end();
+        let got: serde_free::Text = serde_free::root_string(&out);
+        assert_eq!(got.0, expected);
+    }
+
+    /// The one string a wire result holds, without a JSON crate.
+    mod serde_free {
+        pub struct Text(pub String);
+        pub fn root_string(wire: &str) -> Text {
+            let body = wire.strip_prefix(r#"{"root":{"v":""#).expect(wire);
+            let body = &body[..body.find(r#""},"nodes""#).expect(wire)];
+            Text(
+                body.replace("\\n", "\n")
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\"),
+            )
+        }
     }
 }
