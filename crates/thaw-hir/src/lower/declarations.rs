@@ -1253,6 +1253,7 @@ fn lower_function_statements(
             );
         }
         let generator_suspends = lowered_generator_body.iter().any(stmt_contains_await);
+        let snapshots = crate::snapshot_bindings(&lowered_generator_body);
         let preserves_return = lowerer
             .generator_finalizers
             .values()
@@ -1311,7 +1312,18 @@ fn lower_function_statements(
                 HirType::F64,
                 HirExpr::Lit(HirLit::F64(entry as f64)),
             ));
-            generator_body = state_machine;
+            // The state machine hoists loop-body locals into one cell each; tell codegen
+            // which of them a closure must copy.
+            if !snapshots.is_empty() {
+                generator_body.push(HirStmt::Expr(HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_snapshot_captures".into())),
+                    snapshots
+                        .into_iter()
+                        .map(|name| HirExpr::Lit(HirLit::Str(name)))
+                        .collect(),
+                )));
+            }
+            generator_body.extend(state_machine);
         } else {
             let initialized = "__thaw_generator_initialized".to_string();
             lowerer.scope.insert(initialized.clone(), HirType::Bool);

@@ -26,6 +26,10 @@ impl<'ctx> HirCompiler<'ctx> {
         let ramp = self.module.get_function(&symbol).unwrap();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let escaping = thaw_hir::closure_captured_names_escaping(&func.body);
+        let outer_snapshots = std::mem::replace(
+            &mut self.snapshot_captures,
+            thaw_hir::snapshot_bindings(&func.body).into_iter().collect(),
+        );
         let resume_ty = self
             .context
             .void_type()
@@ -484,6 +488,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 Some(resume_result),
             )?;
         }
+        self.snapshot_captures = outer_snapshots;
         Ok(())
     }
 

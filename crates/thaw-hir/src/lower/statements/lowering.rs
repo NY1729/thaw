@@ -2884,6 +2884,11 @@ impl<'a> FnLowerer<'a> {
                             ),
                         ]);
                     }
+                    if let swc_ecma_ast::ForHead::VarDecl(head) = &for_of.left {
+                        if head.kind == VarDeclKind::Var {
+                            body.extend(self.var_binding_marker(std::slice::from_ref(head.as_ref())));
+                        }
+                    }
                     body.extend(item_stmts);
                     body.extend(self.lower_loop_body(&for_of.body)?);
                     body = self.lower_using_scope(body, iteration_disposals, iteration_using_flags, vec![0])?;
@@ -3235,7 +3240,13 @@ impl<'a> FnLowerer<'a> {
                             Box::new(HirExpr::Lit(HirLit::F64(1.0))),
                         )),
                     );
-                    let mut body = vec![binding_stmt];
+                    let mut body = Vec::new();
+                    if let ForHead::VarDecl(head) = &for_in.left {
+                        if head.kind == VarDeclKind::Var {
+                            body.extend(self.var_binding_marker(std::slice::from_ref(head.as_ref())));
+                        }
+                    }
+                    body.push(binding_stmt);
                     let loop_body = self.lower_loop_body(&for_in.body)?;
                     if matches!(object_type, HirType::Json | HirType::Dictionary(_)) {
                         // A key deleted before it is reached is not visited.

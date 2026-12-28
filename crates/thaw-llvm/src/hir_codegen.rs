@@ -512,6 +512,8 @@ pub struct HirCompiler<'ctx> {
     /// own enumerable properties Node shows (no `message`, `name` only when it was assigned).
     encoding_stringify_errors: bool,
     arena_variables: HashSet<String>,
+    /// Loop-body variables a closure copies instead of sharing (`thaw_hir::snapshot_bindings`).
+    snapshot_captures: HashSet<String>,
     /// Only prepromoted JsValue cells have a pending first-capture retain.
     /// Key by the exact LLVM cell value so branch/function map swaps need no mirror.
     pending_js_capture_claims: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
@@ -955,6 +957,7 @@ impl<'ctx> HirCompiler<'ctx> {
             encoding_stringify_errors: false,
             encoding_class_instance_fields: false,
             arena_variables: HashSet::new(),
+            snapshot_captures: HashSet::new(),
             pending_js_capture_claims: HashMap::new(),
             captured_names: None,
             function_body_text: String::new(),

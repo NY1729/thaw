@@ -2043,11 +2043,47 @@ impl<'a> FnLowerer<'a> {
         self.loop_depth += 1;
         self.source_break_depths.push(self.loop_depth);
         self.source_continue_depths.push(self.loop_depth);
-        let result = self.lower_body(stmt);
+        let result = self.lower_body(stmt).map(|mut body| {
+            #[derive(Default)]
+            struct Vars(Vec<swc_ecma_ast::VarDecl>);
+            impl Visit for Vars {
+                fn visit_var_decl(&mut self, declaration: &swc_ecma_ast::VarDecl) {
+                    if declaration.kind == VarDeclKind::Var {
+                        self.0.push(declaration.clone());
+                    }
+                }
+                fn visit_function(&mut self, _: &swc_ecma_ast::Function) {}
+                fn visit_arrow_expr(&mut self, _: &swc_ecma_ast::ArrowExpr) {}
+            }
+            let mut vars = Vars::default();
+            stmt.visit_with(&mut vars);
+            if let Some(marker) = self.var_binding_marker(&vars.0) {
+                body.insert(0, marker);
+            }
+            body
+        });
         self.source_continue_depths.pop();
         self.source_break_depths.pop();
         self.loop_depth -= 1;
         result
+    }
+
+    /// `var` is one binding for the whole function, so closures must not copy it per iteration
+    /// (see `thaw_hir::snapshot_bindings`, which reads this marker).
+    fn var_binding_marker(&self, declarations: &[swc_ecma_ast::VarDecl]) -> Option<HirStmt> {
+        let mut names = Vec::new();
+        for declarator in declarations.iter().flat_map(|declaration| &declaration.decls) {
+            Self::collect_pattern_bindings(&declarator.name, &mut names);
+        }
+        (!names.is_empty()).then(|| {
+            HirStmt::Expr(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_var_bindings".into())),
+                names
+                    .iter()
+                    .map(|name| HirExpr::Lit(HirLit::Str(self.resolve_binding(name))))
+                    .collect(),
+            ))
+        })
     }
 
     fn lower_body_with_optional_narrowing(
