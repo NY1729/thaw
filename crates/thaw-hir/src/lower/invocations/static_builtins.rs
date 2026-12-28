@@ -7238,6 +7238,23 @@ impl<'a> FnLowerer<'a> {
                         }
                         return self.wrap_call_argument_bindings(result, &bindings);
                     }
+                    // An array of unknown length: convert element by element and join.
+                    if object.sym == *"String"
+                        && matches!(property.sym.as_ref(), "fromCharCode" | "fromCodePoint")
+                        && call.args.iter().any(|argument| argument.spread.is_some()
+                            && !matches!(argument.expr.as_ref(), Expr::Array(_))
+                            && !matches!(self.peek_type_without_lowering(&argument.expr), Some(HirType::Tuple(_))))
+                    {
+                        let source = format!(
+                            "((__thaw_units: any) => __thaw_units.map((__thaw_unit: any) => String.{}(__thaw_unit)).join(\"\"));",
+                            property.sym
+                        );
+                        let units = Expr::Array(swc_ecma_ast::ArrayLit {
+                            span: call.span,
+                            elems: call.args.iter().cloned().map(Some).collect(),
+                        });
+                        return self.lower_snippet_call(&source, call, units);
+                    }
                     if object.sym == *"String" && property.sym == *"fromCharCode" {
                         let (arguments, bindings) =
                             self.lower_native_spread_values(&call.args, "String.fromCharCode")?;
