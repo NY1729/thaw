@@ -124,7 +124,7 @@ pub(crate) fn install(scope: Scope) {
         "__thaw_hex_decode" => |s, a, r| {
             let text = a.get(0).to_rust_string_lossy(s);
             let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-            let bytes = text.as_bytes().chunks_exact(2).map_while(|p| Some(digit(p[0])? * 16 + digit(p[1])?)).collect();
+            let bytes = text.as_bytes().as_chunks::<2>().0.iter().map_while(|p| Some(digit(p[0])? * 16 + digit(p[1])?)).collect();
             ret_bytes(s, &mut r, bytes);
         }
         "__thaw_latin1_decode" => |s, a, r| {
