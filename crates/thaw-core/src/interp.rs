@@ -653,7 +653,10 @@ impl Vm {
                 .iter()
                 .map(|c| match c {
                     Constant::Number(n) => Value::number(*n),
-                    Constant::String(u) => pin(self.rt.string(u)),
+                    // short literals are what code compares and looks up: an atom is told apart by its address
+                    // ponytail: long ones stay plain, the atom table would hold a second copy
+                    Constant::String(u) if u.len() > 64 => pin(self.rt.string(u)),
+                    Constant::String(u) => self.rt.atom_units(u),
                     Constant::Atom(u) => self.rt.atom_units(u),
                 })
                 .collect();

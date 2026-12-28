@@ -54,3 +54,7 @@ var frozen = Object.create(mid); Object.setPrototypeOf(mid, Object.freeze({ p: "
 console.log(add(Object.create(mid)), add(frozen));
 // an array others inherit from still grows
 var proto = [1]; Object.create(proto); proto.push(2); console.log(proto.length, Object.isFrozen(proto), Object.isExtensible(proto));
+// literals, joined strings and typeof results compare by content, however each was made
+var joined = ["num", "ber"].join(""), long = "x".repeat(70);
+for (var i = 0; i < 20; i++) var same = [typeof i === "number", joined === "number", "number" !== joined, "a" === "b", "a" !== "b", joined == typeof i, long === "x".repeat(70), "ab" === "a" + "b", "1" === 1, null === "null"].join();
+console.log(same);

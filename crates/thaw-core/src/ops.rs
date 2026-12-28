@@ -1,5 +1,6 @@
 //! Conversions and operators that need no interpreter: everything here is defined on primitives.
 
+use crate::heap::Heap;
 use crate::string::{is_string, units};
 use crate::value::Value;
 
@@ -115,7 +116,13 @@ pub fn strict_equals(a: Value, b: Value) -> bool {
         return x == y;
     }
     // SAFETY: live strings.
-    a == b || (is_string(a) && is_string(b) && unsafe { units(a) == units(b) })
+    // two atoms with different addresses differ
+    let atom = |v: Value| unsafe { Heap::flag(v.as_cell().expect("a string is a cell")) };
+    a == b
+        || (is_string(a)
+            && is_string(b)
+            && !(atom(a) && atom(b))
+            && unsafe { units(a) == units(b) })
 }
 
 pub fn to_int32(n: f64) -> i32 {

@@ -452,6 +452,21 @@ pub(crate) fn compile(
                     ; jbe >no
                     ; cmp rcx, 0xf
                     ; jbe >no
+                    // two atoms (strings with the flag set) at different addresses differ
+                    ; mov rdx, QWORD NOT_CELL as i64
+                    ; test rax, rdx
+                    ; jnz >numbers
+                    ; test rcx, rdx
+                    ; jnz >numbers
+                    ; cmp BYTE [rax - 8], STRING as i8
+                    ; jne >numbers
+                    ; cmp BYTE [rcx - 8], STRING as i8
+                    ; jne >numbers
+                    ; cmp BYTE [rax - 5], 0
+                    ; je >numbers
+                    ; cmp BYTE [rcx - 5], 0
+                    ; jne >no
+                    ; numbers:
                 );
                 ints!(x, y, slow);
                 dynasm!(a
