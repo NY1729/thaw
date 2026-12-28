@@ -1431,7 +1431,6 @@ fn build_with_native_mode_routed(
         }
     }
     if v8 {
-        let js = compiler.uses_thaw_js();
         let unsupported = if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             Some("targets other than Linux x86-64".to_string())
         } else if lib_mode.is_some() {
