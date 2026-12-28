@@ -9,3 +9,11 @@ for (var i = 0; i < 40; i++) try { get(bag, "d"); } catch (e) { if (i == 39) con
 for (var i = 0; i < 40; i++) try { set(Object.freeze([1]), 0, 2); get(null, 0); } catch (e) { if (i == 39) console.log(e.name); }
 function deep(n) { var o = { get x() { return n ? deep(n - 1)["x"] : n; } }; return o; }
 console.log(deep(50)["x"]);
+// push from compiled code: growing, frozen, not an array, the value it returns
+var list = [], last; for (var i = 0; i < 40; i++) last = list.push(i);
+console.log(last, list.length, list[39], list.join().length);
+var like = { length: 1, push: Array.prototype.push }, frozen = Object.freeze([1]), threw = 0;
+for (var i = 0; i < 20; i++) { try { frozen.push(2); } catch (e) { threw++; } }
+var mine = { push: function (v) { return "mine " + v; } };
+for (var i = 0; i < 20; i++) var r = [mine.push(i), list.push(), list.push(1, 2)];
+console.log(threw, frozen.length, r.join(), list.length);

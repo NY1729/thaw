@@ -744,10 +744,19 @@ unsafe fn class_prefix(vm: &mut Vm, v: Value) -> R<String> {
 /// `call` and `apply` rearrange the registers of the call: [`Vm`] does that itself.
 pub(crate) const CALL: u32 = 0;
 pub(crate) const APPLY: u32 = 1;
+/// `Array.prototype.push`, which compiled code does itself where the array has room.
+pub(crate) const PUSH: u32 = 2;
 
 natives! {
     Core "call" |_, _, _, _| unreachable!("handled by the call"),
     Core "apply" |_, _, _, _| unreachable!("handled by the call"),
+    ArrayProto "push" |vm, _, this, args| {
+        let a = array_this(vm, this)?;
+        for &v in args {
+            vm.push(a, v)?;
+        }
+        Ok(Value::number(object(a).length as f64))
+    },
     Core "install" |vm, _, _, args| {
         let (target, members) = (arg(args, 0), arg(args, 1));
         for key in vm.rt.enumerable(members) {
@@ -1426,13 +1435,6 @@ natives! {
         Ok(vm.rt.object(proto, 4))
     },
     Array "isArray" |vm, _, _, args| Ok(Value::bool(vm.class(arg(args, 0)) == Some(Class::Array))),
-    ArrayProto "push" |vm, _, this, args| {
-        let a = array_this(vm, this)?;
-        for &v in args {
-            vm.push(a, v)?;
-        }
-        Ok(Value::number(object(a).length as f64))
-    },
     ArrayProto "pop" |vm, _, this, _| {
         let a = array_this(vm, this)?;
         let Some(&last) = vm.elements(a).last() else { return Ok(Value::UNDEFINED) };

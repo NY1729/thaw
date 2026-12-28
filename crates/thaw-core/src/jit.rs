@@ -10,6 +10,7 @@ use dynasmrt::{
 
 use std::cell::Cell;
 
+use crate::builtins::PUSH;
 use crate::cache::Cache;
 use crate::compile::{Binary, Op, Unary};
 use crate::interp::helpers::{
@@ -19,8 +20,8 @@ use crate::interp::helpers::{
 };
 use crate::interp::{layout, Vm};
 use crate::object::{
-    Class, CAPACITY_OFFSET, CLASS_OFFSET, INLINE_OFFSET, INTERNAL_OFFSET, LENGTH_OFFSET,
-    OVERFLOW_OFFSET,
+    Class, CAPACITY_OFFSET, CLASS_OFFSET, FLAGS_OFFSET, FROZEN, INLINE_OFFSET, INTERNAL_OFFSET,
+    LENGTH_OFFSET, NOT_EXTENSIBLE, OVERFLOW_OFFSET,
 };
 use crate::string::key_units;
 use crate::value::{Value, DOUBLE_OFFSET, NAN_BITS, NOT_CELL};
@@ -932,6 +933,51 @@ pub(crate) fn compile(
             // push the frame here for a function that only binds its parameters
             Op::Call { d, base, argc } => {
                 let next_pc = at as i32 + 1;
+                // `a.push(v)` into an array with room
+                if argc == 1 {
+                    dynasm!(a
+                        ; .arch x64
+                        ; mov rdx, QWORD NOT_CELL as i64
+                        ; mov rax, [rbx + r(base)]
+                        ; test rax, rdx
+                        ; jnz >call
+                        ; test rax, rax
+                        ; jz >call
+                        ; cmp BYTE [rax - 8], OBJECT as i8
+                        ; jne >call
+                        ; cmp BYTE [rax + CLASS_OFFSET], Class::Native as i8
+                        ; jne >call
+                        ; cmp DWORD [rax + LENGTH_OFFSET], PUSH as i32
+                        ; jne >call
+                        ; mov rcx, [rbx + r(base) + 8]
+                        ; test rcx, rdx
+                        ; jnz >call
+                        ; test rcx, rcx
+                        ; jz >call
+                        ; cmp BYTE [rcx - 8], OBJECT as i8
+                        ; jne >call
+                        ; cmp BYTE [rcx + CLASS_OFFSET], Class::Array as i8
+                        ; jne >call
+                        ; test BYTE [rcx + FLAGS_OFFSET], (NOT_EXTENSIBLE | FROZEN) as i8
+                        ; jnz >call
+                        ; mov rsi, [rcx + INTERNAL_OFFSET]
+                        ; test rsi, rsi
+                        ; jz >call
+                        ; mov edx, [rcx + LENGTH_OFFSET]
+                        // the elements: their capacity, then the values
+                        ; cmp rdx, [rsi]
+                        ; jae >call
+                        ; mov rdi, [rbx + r(base) + 16]
+                        ; mov [rsi + rdx * 8 + 8], rdi
+                        ; inc edx
+                        ; mov [rcx + LENGTH_OFFSET], edx
+                        ; mov rax, QWORD int_tag
+                        ; or rax, rdx
+                        ; mov [rbx + r(d)], rax
+                        ; jmp =>next
+                        ; call:
+                    );
+                }
                 dynasm!(a
                     ; .arch x64
                     ; mov rax, [rbx + r(base)]

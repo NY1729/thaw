@@ -1806,10 +1806,9 @@ impl Vm {
     /// An array of the `count` registers from `from`.
     unsafe fn gather(&mut self, from: usize, count: usize) -> R<Value> {
         let list = self.array(count);
-        for i in 0..count {
-            let v = self.rt.heap.regs[from + i];
-            self.push(list, v)?;
-        }
+        object(list).length = count as u32;
+        self.elements(list)
+            .copy_from_slice(&self.rt.heap.regs[from..from + count]);
         Ok(list)
     }
 
