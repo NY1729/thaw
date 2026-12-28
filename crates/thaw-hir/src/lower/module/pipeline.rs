@@ -39,7 +39,7 @@ thread_local! {
     /// leak into this one.
     /// The `any` view of each native shim record layout: its function name, and the function once lowered.
     static SHIM_VIEWS: RefCell<std::collections::BTreeMap<String, (Symbol, Option<HirFunction>)>> =
-        RefCell::new(std::collections::BTreeMap::new());
+        const { RefCell::new(std::collections::BTreeMap::new()) };
     static DECORATOR_CLASS_TOKENS: RefCell<HashMap<String, Symbol>> =
         RefCell::new(HashMap::new());
     // Original private names map to physical slots; ordinary public fields
