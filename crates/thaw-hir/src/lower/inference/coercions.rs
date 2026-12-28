@@ -776,6 +776,176 @@ impl<'a> FnLowerer<'a> {
 
     /// `coerce_to_declared` for a user-visible `any` slot (declaration or assignment): a native
     /// array stored there stays a live view of the array instead of becoming a copy.
+    /// A native shim record held as `any`: the live record itself. The view of each layout is one function, as
+    /// a record reaches its neighbours (request -> socket, server -> listener arguments) and inlining every
+    /// site would multiply them.
+    fn shim_view(&mut self, value: HirExpr, fields: &[(Symbol, HirType)]) -> Result<HirExpr, String> {
+        let layout = crate::native_object_layout_token(fields);
+        let known = SHIM_VIEWS.with(|views| views.borrow().get(&layout).map(|(name, _)| name.clone()));
+        let symbol = match known {
+            Some(symbol) => symbol,
+            None => {
+                let symbol = format!("__thaw_shim_view_{}", SHIM_VIEWS.with(|views| views.borrow().len()));
+                SHIM_VIEWS.with(|views| views.borrow_mut().insert(layout.clone(), (symbol.clone(), None)));
+                let record = format!("{symbol}_record");
+                let ty = HirType::Object(fields.to_vec());
+                self.scope.insert(record.clone(), ty.clone());
+                let outer = std::mem::replace(&mut self.alias_native_arrays, true);
+                let view = self.lower_fixed_object_as_dynamic_accessor_object(
+                    HirExpr::Var(record.clone()), fields, false, true, false,
+                );
+                self.alias_native_arrays = outer;
+                let view_name = format!("{symbol}_view");
+                self.scope.insert(view_name.clone(), HirType::Json);
+                // A method returning its own receiver later hands JS this same view back.
+                let registered = HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_register_native_identity".into())),
+                    vec![HirExpr::Var(record.clone()), HirExpr::Call(
+                        Box::new(HirExpr::Var("__thaw_json_from_consumed_dynamic".into())),
+                        vec![view?],
+                    )],
+                );
+                let mut body = vec![HirStmt::Let(view_name.clone(), HirType::Json, registered)];
+                if let Some(register) = self.shim_request_registrar(&record, fields)? {
+                    body.push(HirStmt::Expr(HirExpr::JsonSet(
+                        Box::new(HirExpr::Var(view_name.clone())),
+                        Box::new(HirExpr::Lit(HirLit::Str("__thaw_onRequest".into()))),
+                        Box::new(register),
+                        HirType::Json,
+                        false,
+                    )));
+                }
+                body.push(HirStmt::Return(Some(HirExpr::Var(view_name))));
+                let function = HirFunction {
+                    name: symbol.clone(),
+                    params: vec![HirParam { name: record, ty }],
+                    ret: HirType::Json,
+                    is_async: false,
+                    body,
+                };
+                SHIM_VIEWS.with(|views| views.borrow_mut().insert(layout, (symbol.clone(), Some(function))));
+                symbol
+            }
+        };
+        Ok(HirExpr::Call(Box::new(HirExpr::Var(symbol)), vec![value]))
+    }
+
+    /// A server view's `__thaw_onRequest(event, listener)`: the dynamic `on('request' | 'checkContinue' |
+    /// 'checkExpectation', listener)`. It is built here, not declared on the `Server` record, so that only programs
+    /// that hold a server as `any` carry the request and response types in it.
+    fn shim_request_registrar(&mut self, record: &str, fields: &[(Symbol, HirType)]) -> Result<Option<HirExpr>, String> {
+        let Some((field, handle_type)) = fields.iter().find(|(name, _)| name == "__thaw_setNumberOption") else {
+            return Ok(None);
+        };
+        let listener_type = |name: &str, index: usize| {
+            self.signatures.get(name).and_then(|signature| signature.params.get(index).cloned())
+        };
+        let (Some(request), Some(expect)) =
+            (listener_type("__thaw_serverOnRequest", 1), listener_type("__thaw_serverOnExpect", 2))
+        else {
+            return Ok(None);
+        };
+        let [handle, event, listener] = ["handle", "event", "listener"].map(|part| format!("{record}_{part}"));
+        self.scope.insert(handle.clone(), handle_type.clone());
+        self.scope.insert(event.clone(), HirType::Str);
+        self.scope.insert(listener.clone(), HirType::Json);
+        let call = |name: &str, arguments: Vec<HirExpr>| {
+            HirStmt::Expr(HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments))
+        };
+        let is_event = |name: &str| HirExpr::BinOp(
+            BinOp::EqEqEq,
+            Box::new(HirExpr::Var(event.clone())),
+            Box::new(HirExpr::Lit(HirLit::Str(name.into()))),
+        );
+        let mut dispatch = vec![];
+        let typed = self.coerce_to_declared(&request, HirExpr::Var(listener.clone()))?;
+        dispatch.push(call("__thaw_serverOnRequest", vec![HirExpr::Var(handle.clone()), typed]));
+        for (name, is_continue) in [("checkExpectation", false), ("checkContinue", true)] {
+            let typed = self.coerce_to_declared(&expect, HirExpr::Var(listener.clone()))?;
+            let registered = call("__thaw_serverOnExpect", vec![
+                HirExpr::Var(handle.clone()), HirExpr::Lit(HirLit::Bool(is_continue)), typed,
+            ]);
+            dispatch = vec![HirStmt::If(is_event(name), vec![registered], dispatch)];
+        }
+        dispatch.push(HirStmt::Return(None));
+        let register = HirExpr::Lambda(
+            vec![HirParam { name: handle.clone(), ty: handle_type.clone() }],
+            vec![HirParam { name: event, ty: HirType::Str }, HirParam { name: listener, ty: HirType::Json }],
+            HirType::Void,
+            Box::new(HirExpr::Block(dispatch)),
+        );
+        let read = HirExpr::PropAccess(
+            Box::new(HirExpr::Var(record.to_string())), HirType::Object(fields.to_vec()), field.clone(),
+        );
+        let register = self.wrap_call_argument_bindings(register, &[(handle, handle_type.clone(), read)])?;
+        let registered_type = HirType::Function(vec![HirType::Str, HirType::Json], Box::new(HirType::Void));
+        let name = format!("{record}_register");
+        self.scope.insert(name.clone(), registered_type.clone());
+        let value = self.coerce_to_declared(&HirType::Json, HirExpr::Var(name.clone()))?;
+        Ok(Some(self.wrap_call_argument_bindings(value, &[(name, registered_type, register)])?))
+    }
+
+    /// A listener of a native shim event that takes `any`: convert its record arguments here, where they become
+    /// live views, instead of in the callback adapter, which would copy their members.
+    fn adapt_dynamic_listener(&mut self, function: HirExpr, params: &[HirType], ret: &HirType) -> Result<HirExpr, String> {
+        let id = self.next_binding;
+        self.next_binding += 1;
+        let listener = format!("__thaw_shim_listener_{id}");
+        let dynamic = HirType::Function(vec![HirType::Json; params.len()], Box::new(ret.clone()));
+        self.scope.insert(listener.clone(), dynamic.clone());
+        let mut natives = Vec::new();
+        let mut arguments = Vec::new();
+        for (index, ty) in params.iter().enumerate() {
+            let name = format!("__thaw_shim_argument_{id}_{index}");
+            self.scope.insert(name.clone(), ty.clone());
+            arguments.push(self.coerce_to_declared(&HirType::Json, HirExpr::Var(name.clone()))?);
+            natives.push(HirParam { name, ty: ty.clone() });
+        }
+        let adapter = HirExpr::Lambda(
+            vec![HirParam { name: listener.clone(), ty: dynamic.clone() }],
+            natives,
+            ret.clone(),
+            Box::new(HirExpr::Call(Box::new(HirExpr::Var(listener.clone())), arguments)),
+        );
+        self.wrap_call_argument_bindings(adapter, &[(listener, dynamic, function)])
+    }
+
+    /// A native shim method as `any` calls it: a listener parameter that receives records takes `any` here and is
+    /// adapted to the native signature (see `adapt_dynamic_listener`).
+    fn adapt_native_shim_method(&mut self, method: HirExpr, params: &[HirType], ret: &HirType) -> Result<(HirExpr, HirType), String> {
+        let id = self.next_binding;
+        self.next_binding += 1;
+        let bound = format!("__thaw_shim_method_{id}");
+        let native = HirType::Function(params.to_vec(), Box::new(ret.clone()));
+        self.scope.insert(bound.clone(), native.clone());
+        let mut exposed = Vec::new();
+        let mut arguments = Vec::new();
+        for (index, ty) in params.iter().enumerate() {
+            let name = format!("__thaw_shim_parameter_{id}_{index}");
+            let (ty, argument) = match ty {
+                HirType::Function(records, result) if takes_native_shim_record(ty) => {
+                    let dynamic = HirType::Function(vec![HirType::Json; records.len()], result.clone());
+                    self.scope.insert(name.clone(), dynamic.clone());
+                    (dynamic, self.adapt_dynamic_listener(HirExpr::Var(name.clone()), records, result)?)
+                }
+                _ => {
+                    self.scope.insert(name.clone(), ty.clone());
+                    (ty.clone(), HirExpr::Var(name.clone()))
+                }
+            };
+            arguments.push(argument);
+            exposed.push(HirParam { name, ty });
+        }
+        let exposed_type = HirType::Function(exposed.iter().map(|param| param.ty.clone()).collect(), Box::new(ret.clone()));
+        let adapter = HirExpr::Lambda(
+            vec![HirParam { name: bound.clone(), ty: native.clone() }],
+            exposed,
+            ret.clone(),
+            Box::new(HirExpr::Call(Box::new(HirExpr::Var(bound.clone())), arguments)),
+        );
+        Ok((self.wrap_call_argument_bindings(adapter, &[(bound, native, method)])?, exposed_type))
+    }
+
     pub(in crate::lower) fn coerce_to_declared_aliasing(&mut self, declared: &HirType, value: HirExpr) -> Result<HirExpr, String> {
         // Restore (not clear): an assignment nested inside another aliasing coercion must not
         // switch off the outer one.
@@ -1582,6 +1752,12 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     value
                 };
+                if let HirType::Function(params, ret) = declared {
+                    if takes_native_shim_record(declared) {
+                        let dynamic = HirType::Function(vec![HirType::Json; params.len()], ret.clone());
+                        return self.adapt_dynamic_listener(HirExpr::JsonAsNative(Box::new(json), dynamic), params, ret);
+                    }
+                }
                 return Ok(HirExpr::JsonAsNative(Box::new(json), declared.clone()));
             }
         }
@@ -2487,6 +2663,9 @@ impl<'a> FnLowerer<'a> {
               }
             }
             if let HirType::Object(fields) = &actual {
+                if is_native_shim_record(fields) {
+                    return self.shim_view(value, fields);
+                }
                 // A plain fixed object crossing into Json can be borrowed by
                 // a dynamic caller. Project field operations over the source
                 // arena pointer and let the existing JsValue-to-Json wrapper
@@ -3299,4 +3478,18 @@ impl<'a> FnLowerer<'a> {
         );
         Ok(Some(HirExpr::Call(Box::new(adapter), vec![value.clone()])))
     }
+}
+
+/// A `node:http` record built by thaw-std (server, request, response, socket). Its data fields change under the
+/// program's feet, so an `any` slot must see the record itself rather than a copy of its members.
+pub(in crate::lower) fn is_native_shim_record(fields: &[(Symbol, HirType)]) -> bool {
+    fields.iter().any(|(name, _)| {
+        matches!(name.as_str(), "__thaw_setNumberOption" | "__thaw_writeHead" | "__thaw_endNow" | "__thaw_body")
+    })
+}
+
+/// A listener type whose arguments include a native shim record.
+fn takes_native_shim_record(ty: &HirType) -> bool {
+    matches!(ty, HirType::Function(params, _)
+        if params.iter().any(|param| matches!(param, HirType::Object(fields) if is_native_shim_record(fields))))
 }

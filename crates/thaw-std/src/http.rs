@@ -6988,15 +6988,34 @@ unsafe extern "C" fn server_listener_count(
 ) -> f64 {
     let closure = &*(environment as *const NativeClosure);
     let event = string_from_ptr(event);
-    SERVER_EVENTS
-        .lock()
-        .map(|table| {
+    let owner = closure.context as usize;
+    let state = &*(closure.context as *const ServerState);
+    let count = |listeners: &Mutex<Vec<EventListener>>| listeners.lock().unwrap().len();
+    // ponytail: the `createServer(listener)` argument is not counted; it needs telling apart from the
+    // compiler's stand-in for an absent one.
+    let registered = match event.as_str() {
+        "listening" => count(&state.listening_listeners),
+        "close" => count(&state.close_listeners),
+        "timeout" => count(&state.timeout_listeners),
+        "error" => count(&state.error_listeners),
+        "request" => extra_request_listeners(owner).len(),
+        "checkContinue" => expect_listeners(owner, true).len(),
+        "checkExpectation" => expect_listeners(owner, false).len(),
+        "upgrade" | "connect" => UPGRADE_LISTENERS.lock().map_or(0, |table| {
             table
                 .iter()
-                .filter(|(owner, name, _, _)| *owner == closure.context as usize && *name == event)
+                .filter(|(at, connect, _)| *at == owner && *connect == (event == "connect"))
                 .count()
-        })
-        .unwrap_or(0) as f64
+        }),
+        _ => 0,
+    };
+    let generic = SERVER_EVENTS.lock().map_or(0, |table| {
+        table
+            .iter()
+            .filter(|(at, name, _, _)| *at == owner && *name == event)
+            .count()
+    });
+    (registered + generic) as f64
 }
 
 unsafe extern "C" fn server_on_error(

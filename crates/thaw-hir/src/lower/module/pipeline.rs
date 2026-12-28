@@ -37,6 +37,9 @@ thread_local! {
     /// recursive entry point for a whole compilation) so no stale entry
     /// from an earlier, unrelated compilation on the same thread can
     /// leak into this one.
+    /// The `any` view of each native shim record layout: its function name, and the function once lowered.
+    static SHIM_VIEWS: RefCell<std::collections::BTreeMap<String, (Symbol, Option<HirFunction>)>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
     static DECORATOR_CLASS_TOKENS: RefCell<HashMap<String, Symbol>> =
         RefCell::new(HashMap::new());
     // Original private names map to physical slots; ordinary public fields
@@ -277,6 +280,7 @@ fn explain_class_capture(module: &Module, message: String) -> String {
 
 fn lower_module_once(module: &Module) -> Result<HirProgram, String> {
     DECORATOR_CLASS_TOKENS.with(|tokens| tokens.borrow_mut().clear());
+    SHIM_VIEWS.with(|views| views.borrow_mut().clear());
     DECORATED_CLASS_NAMES.with(|names| names.borrow_mut().clear());
     PRIVATE_CLASS_SLOTS.with(|slots| slots.borrow_mut().clear());
     PROGRAM_DELETES_STACK.with(|flag| flag.set(module_deletes_stack(module)));
@@ -3346,6 +3350,8 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
             }
         }
     }
+
+    specialized.extend(SHIM_VIEWS.with(|views| std::mem::take(&mut *views.borrow_mut())).into_values().filter_map(|(_, view)| view));
 
     Ok(HirProgram {
         globals,
