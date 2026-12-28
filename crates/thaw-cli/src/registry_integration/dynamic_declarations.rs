@@ -1951,7 +1951,7 @@ fn typed_dynamic_arity_dispatch_declaration(
             .enumerate()
             .filter(|(index, (_, ty))| {
                 required_params + index + 1 == arity
-                    || !matches!(ty.as_str(), "any" | "unknown" | "Json" | "JsValue")
+                    || !matches!(ty.as_str(), "any" | "unknown" | "Json")
             })
             .map(|(_, slot)| slot)
             .collect::<Vec<_>>();
