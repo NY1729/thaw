@@ -9577,6 +9577,35 @@ pub unsafe extern "C" fn thaw_json_index_get_mut(value: *mut Value, index: f64) 
     &mut items[index]
 }
 
+/// `object[key]` for a plain object's own numeric field, without boxing the value: NaN for everything else
+/// (absent, not a number, a wrapper or other receiver), and the caller takes the general path.
+#[no_mangle]
+pub extern "C" fn thaw_json_own_number(value: *const Value, key: *const c_char) -> f64 {
+    let Some(value @ Value::Object(_)) = (unsafe { value.as_ref() }) else {
+        return f64::NAN;
+    };
+    // SAFETY: compiled code passes a NUL-terminated key.
+    let bytes = unsafe { CStr::from_ptr(key) }.to_bytes();
+    // `thaw_json_get` answers these before it looks at fields
+    if matches!(bytes, b"length" | b"size") || is_branded_wrapper(value) {
+        return f64::NAN;
+    }
+    let canonical;
+    let key = if bytes.is_ascii() {
+        bytes
+    } else {
+        canonical = canonical_key(bytes);
+        &canonical
+    };
+    let Some(fields) = value.as_object() else {
+        return f64::NAN;
+    };
+    match fields.get(key) {
+        Some(field @ Value::Number(_)) => json_to_number(field),
+        _ => f64::NAN,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_as_number(value: *mut Value) -> f64 {
     let value = unsafe { &*value };
@@ -20521,5 +20550,28 @@ fn half_bits_to_f64(bits: u16) -> f64 {
         31 if mantissa == 0.0 => f64::INFINITY,
         31 => f64::NAN,
         _ => (1.0 + mantissa / 1024.0) * 2f64.powi(exponent - 15),
+    }
+}
+
+#[cfg(test)]
+mod own_number_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_own_numeric_field_of_a_plain_object_is_answered() {
+        let object = leak(serde_json_object_for_test());
+        let read = |key: &str| {
+            let key = std::ffi::CString::new(key).unwrap();
+            thaw_json_own_number(object, key.as_ptr())
+        };
+        assert_eq!(read("a"), 2.0);
+        assert!(read("text").is_nan() && read("missing").is_nan() && read("length").is_nan());
+        unsafe { thaw_json_destroy(object) };
+    }
+
+    fn serde_json_object_for_test() -> Value {
+        let text = c"{\"a\":2,\"text\":\"x\",\"length\":5}";
+        let parsed = thaw_json_parse(text.as_ptr());
+        unsafe { consume_owned_json_value(parsed) }
     }
 }
