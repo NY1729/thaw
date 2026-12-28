@@ -9,6 +9,28 @@
 /// real trigger: `const x: any = cond ? 1 : "str";`, a ternary/ if-else
 /// naturally inferring a union of its branch types, assigned to an
 /// `any`-typed slot.
+/// Types `JSON.stringify` can write straight from native fields: objects of numbers, strings, booleans,
+/// arrays of those and nested such objects. Names are identifiers, so they need no escaping or reordering.
+fn direct_json_type(ty: &HirType) -> bool {
+    match ty {
+        HirType::F64 | HirType::Str | HirType::Bool => true,
+        HirType::Array(element) => matches!(**element, HirType::F64 | HirType::Str | HirType::Bool),
+        HirType::Object(fields) => {
+            !fields.is_empty()
+                && fields.len() <= 32
+                && fields.iter().all(|(name, field)| {
+                    !name.starts_with("__thaw")
+                        && name != "toJSON"
+                        && name != "__proto__"
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                        && name.starts_with(|c: char| !c.is_ascii_digit())
+                        && direct_json_type(field)
+                })
+        }
+        _ => false,
+    }
+}
+
 fn json_convertible_native_type(ty: &HirType) -> bool {
     matches!(
         ty,
@@ -103,6 +125,51 @@ fn json_has_borrowed_handle(value: HirExpr) -> HirExpr {
 }
 
 impl<'a> FnLowerer<'a> {
+    /// The JSON text of `value`, of a `direct_json_type` (reads of a bound variable, so repeatable).
+    fn direct_json_text(&mut self, value: HirExpr, ty: &HirType) -> Result<HirExpr, String> {
+        let call = |name: &str, args: Vec<HirExpr>| HirExpr::Call(Box::new(HirExpr::Var(name.into())), args);
+        let text = |s: &str| HirExpr::Lit(HirLit::Str(s.into()));
+        Ok(match ty {
+            HirType::F64 => {
+                // NaN and Infinity are `null`: only a finite number minus itself is zero
+                let finite = HirExpr::BinOp(
+                    BinOp::EqEqEq,
+                    Box::new(HirExpr::BinOp(BinOp::Sub, Box::new(value.clone()), Box::new(value.clone()))),
+                    Box::new(HirExpr::Lit(HirLit::F64(0.0))),
+                );
+                HirExpr::Conditional(
+                    Box::new(finite),
+                    Box::new(call("__thaw_number_to_string", vec![value])),
+                    Box::new(text("null")),
+                    HirType::Str,
+                )
+            }
+            HirType::Bool => HirExpr::Conditional(
+                Box::new(value),
+                Box::new(text("true")),
+                Box::new(text("false")),
+                HirType::Str,
+            ),
+            HirType::Str => call("__thaw_json_quote", vec![value]),
+            HirType::Object(fields) => {
+                let mut result = text("{");
+                for (index, (name, field_ty)) in fields.iter().enumerate() {
+                    let comma = if index == 0 { "" } else { "," };
+                    let read = HirExpr::PropAccess(Box::new(value.clone()), ty.clone(), name.clone());
+                    let field = self.direct_json_text(read, field_ty)?;
+                    result = call("__thaw_string_concat", vec![result, text(&format!("{comma}\"{name}\":"))]);
+                    result = call("__thaw_string_concat", vec![result, field]);
+                }
+                call("__thaw_string_concat", vec![result, text("}")])
+            }
+            // arrays (holes, `toJSON` on the prototype) go through the general conversion
+            _ => {
+                let json = self.coerce_to_declared(&HirType::Json, value)?;
+                call("JSON.stringify", vec![json])
+            }
+        })
+    }
+
     /// Builds the `__thawNativeIterator` protocol object (next/return/throw
     /// lambdas over the generator producer `source`).  `dynamic_any` makes the
     /// object a plain `any` view of the generator: `next(v)` takes the resume
@@ -4304,11 +4371,48 @@ impl<'a> FnLowerer<'a> {
                         } else if value_type == crate::caught_exception_carrier_type() {
                             self.caught_carrier_as_json(value)?
                         } else if json_convertible_native_type(&value_type) {
-                            let wrapped = self.wrap_native_value_as_json(value, value_type.clone())?;
-                            HirExpr::Call(
+                            // written straight from the fields while no object has accessors, descriptor flags,
+                            // integrity state or deleted fields; otherwise the general conversion
+                            let direct = (arguments.len() == 1
+                                && matches!(value_type, HirType::Object(_))
+                                && direct_json_type(&value_type))
+                            .then(|| {
+                                let name = format!("__thaw_json_direct_{}", self.next_binding);
+                                self.next_binding += 1;
+                                self.scope.insert(name.clone(), value_type.clone());
+                                name
+                            });
+                            let source = direct
+                                .as_ref()
+                                .map_or_else(|| value.clone(), |name| HirExpr::Var(name.clone()));
+                            let wrapped = self.wrap_native_value_as_json(source.clone(), value_type.clone())?;
+                            let general = HirExpr::Call(
                                 Box::new(HirExpr::Var("__thaw_json_stringify_scope".into())),
                                 vec![wrapped],
-                            )
+                            );
+                            match direct {
+                                None => general,
+                                Some(name) => {
+                                    // `general` is the string-producing call the code below would make
+                                    let general = HirExpr::Call(
+                                        Box::new(HirExpr::Var("JSON.stringify".into())),
+                                        vec![general],
+                                    );
+                                    let direct = self.direct_json_text(source, &value_type)?;
+                                    let chosen = HirExpr::Conditional(
+                                        Box::new(HirExpr::Call(
+                                            Box::new(HirExpr::Var("__thaw_json_meta_unused".into())),
+                                            Vec::new(),
+                                        )),
+                                        Box::new(direct),
+                                        Box::new(general),
+                                        HirType::Str,
+                                    );
+                                    let mut bindings = bindings.clone();
+                                    bindings.push((name, value_type.clone(), value));
+                                    return self.wrap_call_argument_bindings(chosen, &bindings);
+                                }
+                            }
                         } else if matches!(
                             value_type,
                             HirType::Function(..) | HirType::CallableFunction(..) | HirType::FunctionWithThis(..)

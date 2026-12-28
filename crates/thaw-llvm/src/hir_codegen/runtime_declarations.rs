@@ -700,6 +700,7 @@ impl<'ctx> HirCompiler<'ctx> {
             Some(Linkage::External),
         );
         // `JSON.stringify` of a value `thaw_json_is_plain_tree` accepted (pure data, written without a copy).
+        self.module.add_function("thaw_json_quote", json_stringify_type, Some(Linkage::External));
         self.module.add_function(
             "thaw_json_stringify_plain",
             json_stringify_type,

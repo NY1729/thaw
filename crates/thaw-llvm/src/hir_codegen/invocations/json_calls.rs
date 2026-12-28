@@ -1259,6 +1259,18 @@ impl<'ctx> HirCompiler<'ctx> {
                     .ok_or_else(|| "thaw_json_array_slice returned no value".to_string())?;
                 return self.compile_check_json_host_error(result, Some("thaw_json_destroy"));
             }
+            "__thaw_json_quote" => {
+                let result = self.compile_single_arg_call("thaw_json_quote", args, "JSON quote")?;
+                return self.adopt_owned_string(result);
+            }
+            "__thaw_json_meta_unused" => {
+                let used = self.object_meta_used()?;
+                return self
+                    .builder
+                    .build_not(used, "object_meta_unused")
+                    .map(Into::into)
+                    .map_err(|error| error.to_string());
+            }
             "__thaw_json_own_number" => {
                 let [value, key] = args else {
                     return Err("own number read expects two operands".to_string());
