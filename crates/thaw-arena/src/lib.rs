@@ -113,6 +113,7 @@ impl std::hash::Hasher for AddrHasher {
 }
 
 type AddrSet = HashSet<usize, std::hash::BuildHasherDefault<AddrHasher>>;
+type AddrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<AddrHasher>>;
 
 /// Capacity of the pending-record buffer kept across resets (24 bytes each).
 const RETAINED_PENDING_RECORDS: usize = 128 * 1024;
@@ -135,7 +136,7 @@ thread_local! {
     static NEXT_ALLOCATION_ID: Cell<u64> = const { Cell::new(0) };
     static ROOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static RECLAIMED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
-    static REFERENCES: RefCell<BTreeMap<usize, Vec<usize>>> = const { RefCell::new(BTreeMap::new()) };
+    static REFERENCES: RefCell<AddrMap<Vec<usize>>> = RefCell::new(AddrMap::default());
     /// Side edges owned by a specific allocation incarnation. Keys include
     /// the byte-address node so multiple cell fields in one allocation remain
     /// independent when a bump address is reused.
@@ -990,7 +991,12 @@ pub fn snapshot_native_graph() -> Result<NativeGraphSnapshot, SnapshotError> {
     let mut references = REFERENCES.with(|references| {
         references
             .try_borrow()
-            .map(|references| references.clone())
+            .map(|references| {
+                references
+                    .iter()
+                    .map(|(&owner, children)| (owner, children.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            })
             .map_err(|_| SnapshotError::BorrowConflict)
     })?;
     ALLOCATION_REFERENCES.with(|edges| {
@@ -1861,10 +1867,10 @@ fn reset_inner() {
             .unwrap_or(0);
         let (refs_lo, refs_hi) = REFERENCES.with(|references| {
             let references = references.borrow();
-            match (references.keys().next(), references.keys().next_back()) {
-                (Some(&lo), Some(&hi)) => (lo, hi),
-                _ => (usize::MAX, 0),
-            }
+            // unordered: one pass for the range (the reset is linear in the table anyway)
+            references
+                .keys()
+                .fold((usize::MAX, 0), |(lo, hi), &key| (lo.min(key), hi.max(key)))
         });
         let mut pending = roots
             .iter()
