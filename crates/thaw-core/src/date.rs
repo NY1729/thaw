@@ -18,7 +18,9 @@ fn days_to_month(year: i64, month: i64) -> i64 {
 
 /// `[year, month, date, hours, minutes, seconds, milliseconds, weekday]` of a finite time value.
 pub(crate) fn parts(t: f64) -> [f64; 8] {
-    let day = (t / DAY).floor() as i64;
+    // a time value is a whole number of milliseconds: integers are cheaper than `fmod`
+    let ms = t.floor() as i64;
+    let day = ms.div_euclid(DAY as i64);
     let z = day + 719_468;
     let era = z.div_euclid(146_097);
     let of_era = z.rem_euclid(146_097);
@@ -28,7 +30,7 @@ pub(crate) fn parts(t: f64) -> [f64; 8] {
     let date = day_of_year - (153 * m + 2) / 5 + 1;
     let month = if m < 10 { m + 2 } else { m - 10 };
     let year = year_of_era + era * 400 + i64::from(month < 2);
-    let time = t.rem_euclid(DAY) as i64;
+    let time = ms.rem_euclid(DAY as i64);
     [
         year as f64,
         month as f64,

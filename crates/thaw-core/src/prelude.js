@@ -1086,10 +1086,14 @@
     if (plainExec(re)) {
       const found = core.regexpAll(re, s);
       for (let i = 0; i < found.length; i++) {
-        const m = found[i][1];
-        m.index = found[i][0];
+        const m = found[i];
+        const n = m.length - 2;
+        const index = m[n];
+        const groups = m[n + 1];
+        m.length = n;
+        m.index = index;
         m.input = s;
-        m.groups = found[i][2];
+        m.groups = groups;
         out.push(m);
       }
       return out;
@@ -1140,7 +1144,7 @@
       const s = `${string}`;
       const v = typeof value === 'function' ? value : String(value);
       const flags = this.flags;
-      // the built-in global search: take each match as the native code gives it, `[index, captures, groups]`
+      // the built-in global search: take each match as the native code gives it, the captures then `index` and `groups`
       if (this.exec === builtinExec && flags.includes('g') && !flags.includes('y')) {
         this.lastIndex = 0;
         const all = core.regexpAll(this, s);
@@ -1148,14 +1152,14 @@
         let done = 0;
         for (let i = 0; i < all.length; i++) {
           const found = all[i];
-          const at = found[0];
-          const captures = found[1];
-          const match = captures[0];
-          const groups = found[2];
+          const n = found.length - 2;
+          const at = found[n];
+          const match = found[0];
+          const groups = found[n + 1];
           const put =
-            typeof v === 'function' && captures.length === 1 && groups === undefined
+            typeof v === 'function' && n === 1 && groups === undefined
               ? String(v(match, at, s))
-              : replacement(v, match, at, s, captures.slice(1), groups);
+              : replacement(v, match, at, s, found.slice(1, n), groups);
           out += s.slice(done, at) + put;
           done = at + match.length;
         }
