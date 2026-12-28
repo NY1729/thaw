@@ -6416,6 +6416,9 @@ struct Server {
     on_connection: *const NativeClosure,
     /// `on('clientError', (error, socket) => ...)`: the same `server_on`, typed with both parameters.
     on_client_error: *const NativeClosure,
+    /// `on('request' | 'checkContinue' | 'checkExpectation', listener)` reached through `any`: `server_on_request`,
+    /// typed with the `(request, response)` parameters.
+    on_request: *const NativeClosure,
 }
 
 #[repr(C)]
@@ -6988,15 +6991,34 @@ unsafe extern "C" fn server_listener_count(
 ) -> f64 {
     let closure = &*(environment as *const NativeClosure);
     let event = string_from_ptr(event);
-    SERVER_EVENTS
-        .lock()
-        .map(|table| {
+    let owner = closure.context as usize;
+    let state = &*(closure.context as *const ServerState);
+    let count = |listeners: &Mutex<Vec<EventListener>>| listeners.lock().unwrap().len();
+    // ponytail: the `createServer(listener)` argument is not counted; it needs telling apart from the
+    // compiler's stand-in for an absent one.
+    let registered = match event.as_str() {
+        "listening" => count(&state.listening_listeners),
+        "close" => count(&state.close_listeners),
+        "timeout" => count(&state.timeout_listeners),
+        "error" => count(&state.error_listeners),
+        "request" => extra_request_listeners(owner).len(),
+        "checkContinue" => expect_listeners(owner, true).len(),
+        "checkExpectation" => expect_listeners(owner, false).len(),
+        "upgrade" | "connect" => UPGRADE_LISTENERS.lock().map_or(0, |table| {
             table
                 .iter()
-                .filter(|(owner, name, _, _)| *owner == closure.context as usize && *name == event)
+                .filter(|(at, connect, _)| *at == owner && *connect == (event == "connect"))
                 .count()
-        })
-        .unwrap_or(0) as f64
+        }),
+        _ => 0,
+    };
+    let generic = SERVER_EVENTS.lock().map_or(0, |table| {
+        table
+            .iter()
+            .filter(|(at, name, _, _)| *at == owner && *name == event)
+            .count()
+    });
+    (registered + generic) as f64
 }
 
 unsafe extern "C" fn server_on_error(
@@ -7117,6 +7139,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
     let listen_path_with_callback = extra(server_listen_path_with_callback as *const c_void);
     let on_connection = extra(server_on as *const c_void);
     let on_client_error = extra(server_on as *const c_void);
+    let on_request = extra(server_on_request as *const c_void);
     let server = Box::into_raw(Box::new(Server {
         listen,
         listen_with_callback,
@@ -7157,6 +7180,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         listen_path_with_callback,
         on_connection,
         on_client_error,
+        on_request,
     }));
     unsafe { (*state).record.store(server as usize, Ordering::Release) };
     // The server record is never freed (it lives as long as the program), but its address must count as an owner.
@@ -7195,6 +7219,7 @@ pub extern "C" fn createServer(callback: *const c_void) -> *const c_void {
         listen_path_with_callback as *mut NativeClosure,
         on_connection as *mut NativeClosure,
         on_client_error as *mut NativeClosure,
+        on_request as *mut NativeClosure,
     ] {
         thaw_arena::replace_reference(closure as usize, 0, state_address);
     }
@@ -7258,6 +7283,18 @@ pub unsafe extern "C" fn __thaw_serverOnRequest(
         table.push((closure.context as usize, callback as usize));
     }
     server_record(state)
+}
+
+unsafe extern "C" fn server_on_request(
+    environment: *const c_void,
+    event: *const c_char,
+    callback: *const c_void,
+) -> *const c_void {
+    match string_from_ptr(event).as_str() {
+        "checkContinue" => __thaw_serverOnExpect(environment, true, callback),
+        "checkExpectation" => __thaw_serverOnExpect(environment, false, callback),
+        _ => __thaw_serverOnRequest(environment, callback),
+    }
 }
 
 /// `shouldUpgradeCallback` of each server created with an options object, keyed by `ServerState` address.

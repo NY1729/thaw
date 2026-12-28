@@ -4179,6 +4179,24 @@ fn native_server_overload(
         });
     }
     let is_function = |index: usize| matches!(args.get(index), Some(v) if v.is_callable());
+    if matches!(name, "on" | "addListener")
+        && args.len() == 2
+        && is_function(1)
+        && matches!(&args[0], Value::Str(_))
+        && matches!(
+            &*it.to_str(&args[0]).to_string(),
+            "request" | "checkContinue" | "checkExpectation"
+        )
+    {
+        let field = it.get(this, "__thaw_onRequest").ok()?;
+        if !field.is_callable() {
+            return None;
+        }
+        // Node calls a listener with the server as `this`; the native dispatch has none to give.
+        let bind = it.get(&args[1], "bind").ok()?;
+        args[1] = it.call(&bind, &args[1], std::slice::from_ref(this)).ok()?;
+        return Some(field);
+    }
     let target = match name {
         "listen" if args.len() >= 3 && is_function(2) => "__thaw_listenWithHostCallback",
         // a non-numeric string is a unix socket path

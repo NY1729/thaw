@@ -5857,6 +5857,11 @@ impl<'a> FnLowerer<'a> {
             read = self.lower_native_collection_as_dynamic_view(read, &read_type)?;
             read_type = HirType::JsValue;
         }
+        if let HirType::Function(params, ret) = &read_type {
+            if params.iter().any(takes_native_shim_record) {
+                (read, read_type) = self.adapt_native_shim_method(read, &params.clone(), &ret.clone())?;
+            }
+        }
         let original_read_type = read_type.clone();
         let (adapted_read, adapted_type) = self.adapt_callable_result_for_live_projection(
             read, read_type.clone(),

@@ -3248,6 +3248,10 @@ impl FnLowerer<'_> {
                         HirStmt::Let(target_name, target.clone(), HirExpr::TypedClosure(target, Box::new(HirExpr::ObjectLit(values)))),
                         HirStmt::Return(Some(HirExpr::Conditional(Box::new(authentic), Box::new(projected), Box::new(plain), HirType::Json))),
                     ])
+                } else if is_native_shim_record(fields) {
+                    // A native shim record (`http` Server, request, response, socket): a member copy would go stale
+                    // (`listening`, `headersSent`) and drop later writes, so `any` sees the record itself.
+                    self.coerce_to_declared_aliasing(&HirType::Json, current)?
                 } else {
                     let mut values = Vec::new();
                     for (field, ty) in fields {
