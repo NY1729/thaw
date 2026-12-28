@@ -924,11 +924,26 @@ pub(crate) fn compile(
                     ; je =>target
                 );
             }
-            Op::JumpNotNullish { to, .. }
-            | Op::JumpNullish { to, .. }
-            | Op::JumpNotUndefined { to, .. } => {
-                call!(Some(labels[to as usize]))
+            // null and undefined differ in one bit
+            Op::JumpNullish { c, to } | Op::JumpNotNullish { c, to } => {
+                let target = labels[to as usize];
+                dynasm!(a
+                    ; .arch x64
+                    ; mov rax, [rbx + r(c)]
+                    ; or rax, 8
+                    ; cmp rax, Value::UNDEFINED.bits() as i32
+                );
+                if matches!(op, Op::JumpNullish { .. }) {
+                    dynasm!(a ; .arch x64 ; je =>target);
+                } else {
+                    dynasm!(a ; .arch x64 ; jne =>target);
+                }
             }
+            Op::JumpNotUndefined { c, to } => dynasm!(a
+                ; .arch x64
+                ; cmp QWORD [rbx + r(c)], Value::UNDEFINED.bits() as i32
+                ; jne =>labels[to as usize]
+            ),
             Op::Next { .. } => call!(Some(labels[at + 2])),
             // push the frame here for a function that only binds its parameters
             Op::Call { d, base, argc } => {

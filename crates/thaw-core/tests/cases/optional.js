@@ -13,3 +13,7 @@ console.log(["includes", "startsWith", "endsWith"].map(k => String.prototype[k].
 var seen = []; [1, 2].forEach(function (x) { seen.push(this === undefined || this === globalThis, x); });
 [3].map(function (x, i, a) { "use strict"; seen.push(this, i, a.length); }); [4].filter(function () { "use strict"; seen.push(this); }, null); [5].some(function () { seen.push(this.tag); }, { tag: "t" });
 console.log(seen.join());
+// `??`, `?.` and parameter defaults from compiled code
+function pick(v, d = "d") { return [v ?? "n", v?.length, d].join(); }
+for (var i = 0; i < 20; i++) var got = [null, undefined, 0, "", false, "ab", NaN].map((v) => pick(v, v)).join(";");
+console.log(got);
