@@ -777,10 +777,20 @@ natives! {
             return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
         }
         let key = vm.property_key(arg(args, 0))?;
+        // one lookup, never the list of all the keys
         let found = match vm.class(this) {
             Some(Class::Typed) if index_of(key_units(key)).is_some() => vm.own_keys(this).contains(&key),
-            Some(Class::Array) | None if key_units(key) == LENGTH => vm.class(this).is_some() || is_string(this),
-            _ => vm.own_keys(this).contains(&key) || (vm.class(this).is_some() && vm.rt.own(this, key).is_some()),
+            Some(Class::Array) => {
+                key_units(key) == LENGTH
+                    || index_of(key_units(key)).is_some_and(|i| i < object(this).length as usize)
+                    || vm.rt.own(this, key).is_some()
+            }
+            Some(_) => vm.rt.own(this, key).is_some(),
+            None => {
+                is_string(this)
+                    && (key_units(key) == LENGTH
+                        || index_of(key_units(key)).is_some_and(|i| i < units(this).len()))
+            }
         };
         Ok(Value::bool(found))
     },
