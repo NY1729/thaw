@@ -995,7 +995,7 @@ natives! {
         }
         Ok(Value::number(date::make(fields)))
     },
-    // every match, each `[start, captures, groups]`
+    // every match, each the whole match and its captures, then `start` and `groups`
     Core "regexpAll" |vm, _, _, args| {
         let re = regexp_of(vm, args)?;
         let s = vm.to_string(arg(args, 1))?;
@@ -1008,11 +1008,10 @@ natives! {
             }
             let captures = captures(vm, text, &m)?;
             let groups = groups(vm, text, &m);
-            let found = vm.array(3);
-            for part in [Value::number(m.start() as f64), captures, groups] {
-                vm.push(found, part)?;
+            for part in [Value::number(m.start() as f64), groups] {
+                vm.push(captures, part)?;
             }
-            vm.push(out, found)?;
+            vm.push(out, captures)?;
             from = if m.end() == m.start() { advance(re, text, m.end()) } else { m.end() };
             if from > text.len() {
                 break;

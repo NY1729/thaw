@@ -10,3 +10,7 @@ a,a true
 0,1,2,b,a 4 z,y
 hellO wOrld a<114>b<234> 1a2b a11 -a-b-c- undefinedundefined abab
 1 2 -1 3 4 -1 a-bXc a--b--c
+1a 2b a1:a:0:5:a b2:b:3:5:b aaaaaa a1a3
+3,k1,k,1,0,k,k1 k2;3,k2,k,2,3,k,k1 k2 0,1,2,index,input,groups
+1,2,b,a x,y 0
+1969.11.31.23.59.999.3 1970.0.1.0.0.0.4 1969.11.30.23.59.999.2 2023.10.14.22.20.123.2 -1.0.1.0.0.0.5

@@ -312,42 +312,49 @@ impl Heap {
         }
     }
 
+    /// Free what was not marked, in one pass: a finalizer sees only its own cell.
     fn sweep(&mut self) {
-        let mut freed = Vec::new();
         let mut live = 0;
-        self.each_cell(|h| unsafe {
-            let size = |h: *mut Header| match (*h).class {
-                LARGE => 0,
-                c => CLASSES[c as usize],
-            };
-            match (*h).state {
-                MARKED => {
-                    (*h).state = LIVE;
-                    live += size(h);
-                }
-                LIVE => freed.push(h),
-                _ => {}
+        let types = self.types;
+        // SAFETY: an unmarked live cell is unreachable; it is finalized once and then free.
+        let finalize = |h: *mut Header| unsafe {
+            if let Some(finalize) = types[(*h).kind as usize].finalize {
+                finalize(h.cast::<u8>().add(HEADER));
             }
-        });
-        for h in freed {
-            // SAFETY: an unmarked live cell is unreachable; it is finalized once and then free.
-            unsafe {
-                if let Some(finalize) = self.types[(*h).kind as usize].finalize {
-                    finalize(h.cast::<u8>().add(HEADER));
-                }
-                (*h).state = FREE;
-                match (*h).class {
-                    LARGE => {
-                        let size = self
-                            .large
-                            .remove(&(h as usize))
-                            .expect("a large cell is listed");
-                        dealloc(h.cast(), Self::large_layout(size));
+            (*h).state = FREE;
+        };
+        for (&base, &class) in &self.blocks {
+            let size = CLASSES[class as usize];
+            let free = &mut self.free[class as usize];
+            for i in 0..BLOCK / size {
+                let h = (base + i * size) as *mut Header;
+                // SAFETY: cell `i` of a block of this class.
+                match unsafe { (*h).state } {
+                    MARKED => {
+                        unsafe { (*h).state = LIVE };
+                        live += size;
                     }
-                    c => self.free[c as usize].push(NonNull::new_unchecked(h)),
+                    LIVE => {
+                        finalize(h);
+                        // SAFETY: a cell of a block is not null.
+                        free.push(unsafe { NonNull::new_unchecked(h) });
+                    }
+                    _ => {}
                 }
             }
         }
+        self.large.retain(|&p, &mut size| {
+            let h = p as *mut Header;
+            // SAFETY: a listed large cell is allocated.
+            if unsafe { (*h).state } == MARKED {
+                unsafe { (*h).state = LIVE };
+                return true;
+            }
+            finalize(h);
+            // SAFETY: allocated with this layout, and unlisted now.
+            unsafe { dealloc(h.cast(), Self::large_layout(size)) };
+            false
+        });
         self.live_bytes = live + self.large.values().sum::<usize>();
     }
 }

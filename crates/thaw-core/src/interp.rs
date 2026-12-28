@@ -1262,6 +1262,17 @@ impl Vm {
 
     /// The own enumerable string keys of `o` in property order: indices ascending, then the rest as added.
     pub unsafe fn own_keys(&mut self, o: Value) -> Vec<Value> {
+        // an ordinary object without index keys is its shape's list as it is
+        if self
+            .class(o)
+            .is_some_and(|c| !matches!(c, Class::Array | Class::Typed))
+        {
+            let mut keys = self.rt.enumerable(o);
+            keys.retain(|&k| !is_symbol(k));
+            if keys.iter().all(|&k| index_of(units(k)).is_none()) {
+                return keys;
+            }
+        }
         let mut named = Vec::new();
         let mut indices: Vec<(usize, Value)> = Vec::new();
         let count = match self.class(o) {
