@@ -96,27 +96,6 @@ impl<'ctx> HirCompiler<'ctx> {
                 .map_err(|error| error.to_string())
     }
 
-    /// A fresh cell holding the current value of a snapshot capture.
-    fn snapshot_capture_cell(
-        &mut self,
-        capture: &HirParam,
-        cell: PointerValue<'ctx>,
-    ) -> Result<PointerValue<'ctx>, String> {
-        let ty = self.basic_type(&capture.ty)?;
-        let mut value = self
-            .builder
-            .build_load(ty, cell, "snapshot_value")
-            .map_err(|error| error.to_string())?;
-        if capture.ty == HirType::Json {
-            value = self.share_captured_json(&self.builder, value)?;
-        }
-        let snapshot = self.build_arena_cell(&self.builder, ty, &capture.name)?;
-        self.builder
-            .build_store(snapshot, value)
-            .map_err(|error| error.to_string())?;
-        Ok(snapshot)
-    }
-
     fn prepromote_variable_to_arena_cell(
         &mut self,
         name: &str,
@@ -452,7 +431,7 @@ impl<'ctx> HirCompiler<'ctx> {
             )
             .map_err(|error| error.to_string())?;
         for (index, capture) in captures.iter().enumerate() {
-            let (mut variable_cell, _) = self
+            let (variable_cell, _) = self
                 .variables
                 .get(&capture.name)
                 .copied()
@@ -463,9 +442,6 @@ impl<'ctx> HirCompiler<'ctx> {
                     .build_in_bounds_gep(self.context.i8_type(), closure, &[offset], "capture_slot")
                     .map_err(|error| error.to_string())?
             };
-            if self.snapshot_captures.contains(&capture.name) {
-                variable_cell = self.snapshot_capture_cell(capture, variable_cell)?;
-            }
             self.builder
                 .build_store(slot, variable_cell)
                 .map_err(|error| error.to_string())?;
@@ -537,7 +513,9 @@ impl<'ctx> HirCompiler<'ctx> {
         let environment = adapter.get_first_param().unwrap().into_pointer_value();
         let i64_type = self.context.i64_type();
         let mut arguments = Vec::with_capacity(captures.len() + params.len());
-        for (index, _) in captures.iter().enumerate() {
+        let mut boxed = std::collections::BTreeSet::new();
+        thaw_hir::declared_fresh_bindings(&lifted.body, &mut boxed);
+        for (index, capture) in captures.iter().enumerate() {
             let offset = i64_type.const_int(CLOSURE_CAPTURE_BASE + index as u64 * 8, false);
             let capture_slot = unsafe {
                 self.builder
@@ -549,6 +527,10 @@ impl<'ctx> HirCompiler<'ctx> {
                     )
                     .map_err(|error| error.to_string())?
             };
+            if boxed.contains(&capture.name) {
+                arguments.push(capture_slot.into());
+                continue;
+            }
             let cell = self
                 .builder
                 .build_load(
@@ -2257,10 +2239,13 @@ impl<'ctx> HirCompiler<'ctx> {
         let saved_catch_native_text = std::mem::take(&mut self.catch_native_text);
         let saved_variable_hir_types = std::mem::take(&mut self.variable_hir_types);
         let saved_arena_variables = std::mem::replace(&mut self.arena_variables, arena_captures);
-        let saved_snapshot_captures = self.snapshot_captures.clone();
         let result = (|| -> Result<(), String> {
             let entry = self.context.append_basic_block(function, "entry");
             self.builder.position_at_end(entry);
+            let mut boxed = std::collections::BTreeSet::new();
+            if let HirExpr::Block(statements) = body {
+                thaw_hir::declared_fresh_bindings(statements, &mut boxed);
+            }
             let environment = function
                 .get_first_param()
                 .ok_or("closure function is missing its environment")?
@@ -2294,6 +2279,9 @@ impl<'ctx> HirCompiler<'ctx> {
                     .insert(capture.name.clone(), (variable_cell, ty));
                 self.variable_hir_types
                     .insert(capture.name.clone(), capture.ty.clone());
+                if boxed.contains(&capture.name) {
+                    self.bind_boxed_capture(&capture.name, capture_slot, &capture.ty)?;
+                }
             }
             for (value, param) in function.get_param_iter().skip(1).zip(params) {
                 let ty = self.basic_type(&param.ty)?;
@@ -2381,7 +2369,6 @@ impl<'ctx> HirCompiler<'ctx> {
         self.catch_native_text = saved_catch_native_text;
         self.variable_hir_types = saved_variable_hir_types;
         self.arena_variables = saved_arena_variables;
-        self.snapshot_captures = saved_snapshot_captures;
         self.builder.position_at_end(parent_block);
         result?;
         if let Some(key) = dedupe_key {

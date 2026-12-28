@@ -26,10 +26,13 @@ impl<'ctx> HirCompiler<'ctx> {
         let ramp = self.module.get_function(&symbol).unwrap();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let escaping = thaw_hir::closure_captured_names_escaping(&func.body);
-        let outer_snapshots = std::mem::replace(
-            &mut self.snapshot_captures,
-            thaw_hir::snapshot_bindings(&func.body).into_iter().collect(),
+        let outer_fresh = std::mem::replace(
+            &mut self.fresh_bindings,
+            thaw_hir::fresh_cell_bindings(&func.body).into_iter().collect(),
         );
+        // Captures whose frame field holds the address of the closure's capture slot, not the cell.
+        let mut boxed = std::collections::BTreeSet::new();
+        thaw_hir::declared_fresh_bindings(&func.body, &mut boxed);
         let resume_ty = self
             .context
             .void_type()
@@ -127,7 +130,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .build_store(waiting_slot, ptr_ty.const_null())
             .map_err(|e| e.to_string())?;
         for (index, (name, ty)) in plan.locals.iter().enumerate() {
-            if name.starts_with("@@thaw_for_iteration_") {
+            if self.is_fresh_binding(name) {
                 let slot = self.async_frame_field(
                     frame,
                     self.async_local_offset(plan, index)?,
@@ -175,7 +178,9 @@ impl<'ctx> HirCompiler<'ctx> {
                 );
                 self.variable_hir_types
                     .insert(param.name.clone(), param.ty.clone());
-                if !escaping.contains(&param.name) {
+                if boxed.contains(&param.name) {
+                    self.bind_boxed_capture(&param.name, param_value.into_pointer_value(), &param.ty)?;
+                } else if !escaping.contains(&param.name) {
                     self.arena_variables.insert(param.name.clone());
                 }
                 continue;
@@ -475,7 +480,7 @@ impl<'ctx> HirCompiler<'ctx> {
             self.loop_scopes.clear();
             self.loop_promotion_scopes.clear();
             self.seed_global_variables();
-            self.bind_async_frame_captures(resume_frame, plan, &escaping)?;
+            self.bind_async_frame_captures(resume_frame, plan, &escaping, &boxed)?;
             self.bind_async_frame_locals(resume_frame, plan)?;
             self.emit_async_segment(
                 &segments[index + 1],
@@ -488,7 +493,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 Some(resume_result),
             )?;
         }
-        self.snapshot_captures = outer_snapshots;
+        self.fresh_bindings = outer_fresh;
         Ok(())
     }
 
@@ -519,6 +524,14 @@ impl<'ctx> HirCompiler<'ctx> {
                     .build_load(llvm_ty, result_ptr, &format!("awaited_{name}"))
                     .map_err(|e| e.to_string())?
             };
+            // Resuming is the declaration of a fresh binding, so it takes a new cell.
+            if let Some(frame_slot) = self.for_iteration_frame_slots.get(name).copied() {
+                let cell = self.build_arena_cell(&self.builder, llvm_ty, name)?;
+                self.builder
+                    .build_store(frame_slot, cell)
+                    .map_err(|e| e.to_string())?;
+                self.variables.insert(name.clone(), (cell, llvm_ty));
+            }
             let (slot, _) = self
                 .variables
                 .get(name)
@@ -809,7 +822,7 @@ impl<'ctx> HirCompiler<'ctx> {
             )?;
             self.async_frame_cells.insert(slot);
             self.async_frame_slot_owners.insert(slot, frame);
-            if name.starts_with("@@thaw_for_iteration_") {
+            if self.is_fresh_binding(name) {
                 let cell = self.builder.build_load(
                     self.context.ptr_type(AddressSpace::default()), slot,
                     &format!("current_{name}"),
@@ -866,7 +879,8 @@ impl<'ctx> HirCompiler<'ctx> {
         self.variables.insert(name.to_string(), (cell, llvm_ty));
         self.variable_hir_types.insert(name.to_string(), ty.clone());
         self.arena_variables.insert(name.to_string());
-        if *ty == HirType::JsValue {
+        // A copy of another binding's handle needs its own reference.
+        if *ty == HirType::JsValue && matches!(expression, HirExpr::Var(_)) {
             self.js_mark_handles_used();
             self.builder.build_call(
                 self.module.get_function("thaw_tjs_retain_handle").unwrap(),
@@ -887,11 +901,44 @@ impl<'ctx> HirCompiler<'ctx> {
         Ok(())
     }
 
+    fn is_fresh_binding(&self, name: &str) -> bool {
+        name.starts_with("@@thaw_for_iteration_") || self.fresh_bindings.contains(name)
+    }
+
+    /// `slot` stores the pointer to `name`'s current cell and outlives this call.
+    pub(super) fn bind_boxed_capture(
+        &mut self,
+        name: &str,
+        slot: PointerValue<'ctx>,
+        ty: &HirType,
+    ) -> Result<(), String> {
+        self.for_iteration_frame_slots.insert(name.to_string(), slot);
+        self.arena_variables.insert(name.to_string());
+        self.reload_for_iteration_cell(name, ty)
+    }
+
+    /// A declaration inside a branch or loop rebinds a fresh cell there only; code that follows
+    /// reads the current cell pointer from its slot again.
+    pub(super) fn reload_fresh_cells(&mut self) -> Result<(), String> {
+        if self.for_iteration_frame_slots.is_empty() {
+            return Ok(());
+        }
+        let mut names: Vec<_> = self.for_iteration_frame_slots.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            if let Some(ty) = self.variable_hir_types.get(&name).cloned() {
+                self.reload_for_iteration_cell(&name, &ty)?;
+            }
+        }
+        Ok(())
+    }
+
     fn bind_async_frame_captures(
         &mut self,
         frame: PointerValue<'ctx>,
         plan: &FrameAsyncPlan,
         escaping: &std::collections::BTreeSet<String>,
+        boxed: &std::collections::BTreeSet<String>,
     ) -> Result<(), String> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         for (index, (name, ty)) in plan.captures.iter().enumerate() {
@@ -911,7 +958,9 @@ impl<'ctx> HirCompiler<'ctx> {
             // A capture already is a shared arena cell. Without an escaping closure that wants a
             // copy of it, an immediately called lambda must not "promote" it into a private cell
             // that the other states never see.
-            if !escaping.contains(name) {
+            if boxed.contains(name) {
+                self.bind_boxed_capture(name, cell, ty)?;
+            } else if !escaping.contains(name) {
                 self.arena_variables.insert(name.clone());
             }
         }
@@ -1203,6 +1252,9 @@ impl<'ctx> HirCompiler<'ctx> {
             }
             self.finish_async_try_escape(try_escape, completion)?;
             self.finish_async_guarded_stmt(&synchronous_catch, frame, plan)?;
+            if matches!(stmt, HirStmt::If(..) | HirStmt::While(..) | HirStmt::Try(..)) {
+                self.reload_fresh_cells()?;
+            }
             Ok(AsyncBlockExit::Continue)
             })();
             self.replace_catch_context(saved_catches);

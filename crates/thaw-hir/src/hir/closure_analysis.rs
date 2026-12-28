@@ -36,21 +36,13 @@ thread_local! {
     static BINDINGS: std::cell::RefCell<Option<BindingTracker>> = const { std::cell::RefCell::new(None) };
 }
 
-#[derive(Default)]
-struct LoopNames {
-    declared: BTreeSet<Symbol>,
-    captured: BTreeSet<Symbol>,
-    assigned: BTreeSet<Symbol>,
-}
-
-/// State of [`snapshot_bindings`], fed by the capture walk below in source order.
+/// State of [`fresh_cell_bindings`], fed by the capture walk below in source order.
 #[derive(Default)]
 struct BindingTracker {
-    loops: Vec<LoopNames>,
-    lambdas: usize,
+    loops: usize,
     captured: BTreeSet<Symbol>,
     candidates: BTreeSet<Symbol>,
-    written: BTreeSet<Symbol>,
+    shared: BTreeSet<Symbol>,
 }
 
 fn track(event: impl FnOnce(&mut BindingTracker)) {
@@ -61,22 +53,10 @@ fn track(event: impl FnOnce(&mut BindingTracker)) {
     });
 }
 
-fn track_assign(name: &str) {
-    track(|t| {
-        if t.lambdas > 0 || t.captured.contains(name) {
-            t.written.insert(name.to_string());
-        }
-        if let Some(inner) = t.loops.last_mut() {
-            inner.assigned.insert(name.to_string());
-        }
-    });
-}
-
-/// Variables declared in a loop body that no code writes once a closure has captured them, so a
-/// closure can take its own copy of the value: that is the per-iteration binding JavaScript gives,
-/// where thaw otherwise has one cell (async frame slot, generator local) for every iteration.
-// ponytail: a binding written after the capture stays shared; it needs a real cell per iteration.
-pub fn snapshot_bindings(body: &[HirStmt]) -> BTreeSet<Symbol> {
+/// Variables declared in a loop body that a closure captures. JavaScript gives each iteration its
+/// own binding, so codegen allocates a fresh cell at every declaration where it would otherwise
+/// keep one (async frame slot, generator local) for all of them. `var` stays one binding.
+pub fn fresh_cell_bindings(body: &[HirStmt]) -> BTreeSet<Symbol> {
     BINDINGS.with(|tracker| *tracker.borrow_mut() = Some(BindingTracker::default()));
     let deep = DEEP.with(|deep| deep.replace(true));
     let mut names = BTreeSet::new();
@@ -87,7 +67,33 @@ pub fn snapshot_bindings(body: &[HirStmt]) -> BTreeSet<Symbol> {
     let tracker = BINDINGS
         .with(|tracker| tracker.borrow_mut().take())
         .unwrap_or_default();
-    &tracker.candidates - &tracker.written
+    &(&tracker.candidates & &tracker.captured) - &tracker.shared
+}
+
+/// The names a generator body marks as getting a fresh cell per declaration (see the generator
+/// lowering), found in its statements without entering closures.
+pub fn declared_fresh_bindings(body: &[HirStmt], names: &mut BTreeSet<Symbol>) {
+    for stmt in body {
+        match stmt {
+            HirStmt::Expr(HirExpr::Call(callee, args)) => {
+                if matches!(callee.as_ref(), HirExpr::Var(name) if name == "__thaw_fresh_bindings")
+                {
+                    names.extend(args.iter().filter_map(|arg| match arg {
+                        HirExpr::Lit(HirLit::Str(name)) => Some(name.clone()),
+                        _ => None,
+                    }));
+                }
+            }
+            HirStmt::If(_, first, second) | HirStmt::Try(first, _, second, _) => {
+                declared_fresh_bindings(first, names);
+                declared_fresh_bindings(second, names);
+            }
+            HirStmt::While(_, body) | HirStmt::Finally(body, _) => {
+                declared_fresh_bindings(body, names);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Every name any closure anywhere in `program` captures, descending into
@@ -144,27 +150,17 @@ fn collect_closure_captures_expr(expr: &HirExpr, names: &mut BTreeSet<Symbol>) {
         HirExpr::Lambda(captures, _, _, body) => {
             names.extend(captures.iter().map(|capture| capture.name.clone()));
             track(|t| {
-                for capture in captures {
-                    t.captured.insert(capture.name.clone());
-                    if let Some(inner) = t.loops.last_mut() {
-                        inner.captured.insert(capture.name.clone());
-                    }
-                }
+                t.captured
+                    .extend(captures.iter().map(|capture| capture.name.clone()));
             });
             if DEEP.with(std::cell::Cell::get) {
-                track(|t| t.lambdas += 1);
                 collect_closure_captures_expr(body, names);
-                track(|t| t.lambdas -= 1);
             }
         }
-        HirExpr::Var(_) => {}
-        HirExpr::PostfixUpdate(name, _) => track_assign(name),
+        HirExpr::Var(_) | HirExpr::PostfixUpdate(_, _) => {}
         HirExpr::NonArrowThis { payload, .. } => collect_closure_captures_expr(payload, names),
         HirExpr::NonArrowReceiverPack { value, .. } => collect_closure_captures_expr(value, names),
-        HirExpr::Assign(name, value) => {
-            collect_closure_captures_expr(value, names);
-            track_assign(name);
-        }
+        HirExpr::Assign(_, value) => collect_closure_captures_expr(value, names),
         HirExpr::BinOp(_, left, right)
         | HirExpr::EvalThen(left, right)
         | HirExpr::UnionMemberIsEqual(left, right, _, _)
@@ -193,7 +189,7 @@ fn collect_closure_captures_expr(expr: &HirExpr, names: &mut BTreeSet<Symbol>) {
                 for arg in args {
                     if let HirExpr::Lit(HirLit::Str(name)) = arg {
                         track(|t| {
-                            t.written.insert(name.clone());
+                            t.shared.insert(name.clone());
                         });
                     }
                 }
@@ -328,29 +324,15 @@ fn collect_closure_captures_expr(expr: &HirExpr, names: &mut BTreeSet<Symbol>) {
 fn collect_closure_captures_stmt(stmt: &HirStmt, names: &mut BTreeSet<Symbol>) {
     match stmt {
         HirStmt::Expr(expr) | HirStmt::Throw(expr) => collect_closure_captures_expr(expr, names),
-        HirStmt::Let(name, ty, expr) => {
+        HirStmt::Let(name, _, expr) => {
             collect_closure_captures_expr(expr, names);
             track(|t| {
                 // Declared after a capture: the closure wants the later value.
                 if t.captured.contains(name) {
-                    t.written.insert(name.clone());
+                    t.shared.insert(name.clone());
                 }
-                // Types whose value is the whole binding (arrays and handles are not copied).
-                let copyable = matches!(
-                    ty,
-                    HirType::F64
-                        | HirType::I64
-                        | HirType::Bool
-                        | HirType::Str
-                        | HirType::Json
-                        | HirType::Object(_)
-                        | HirType::Function(..)
-                );
-                if let Some(inner) = t.loops.last_mut() {
-                    inner.declared.insert(name.clone());
-                    if copyable {
-                        t.candidates.insert(name.clone());
-                    }
+                if t.loops > 0 {
+                    t.candidates.insert(name.clone());
                 }
             });
         }
@@ -365,27 +347,12 @@ fn collect_closure_captures_stmt(stmt: &HirStmt, names: &mut BTreeSet<Symbol>) {
             }
         }
         HirStmt::While(cond, body) => {
-            track(|t| t.loops.push(LoopNames::default()));
+            track(|t| t.loops += 1);
             collect_closure_captures_expr(cond, names);
             for stmt in body {
                 collect_closure_captures_stmt(stmt, names);
             }
-            track(|t| {
-                let done = t.loops.pop().unwrap_or_default();
-                // An outer variable both written and captured inside the loop: the next
-                // iteration writes it after this one's closure exists.
-                t.written.extend(
-                    done.captured
-                        .intersection(&done.assigned)
-                        .filter(|name| !done.declared.contains(*name))
-                        .cloned(),
-                );
-                if let Some(outer) = t.loops.last_mut() {
-                    outer.declared.extend(done.declared);
-                    outer.captured.extend(done.captured);
-                    outer.assigned.extend(done.assigned);
-                }
-            });
+            track(|t| t.loops -= 1);
         }
         HirStmt::Finally(body, _) => {
             for stmt in body {

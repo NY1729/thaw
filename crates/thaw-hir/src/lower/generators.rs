@@ -26,6 +26,8 @@ struct GeneratorStateMachine<'a> {
     finalizers: &'a HashMap<Symbol, Vec<HirStmt>>,
     blocks: Vec<GeneratorBlock>,
     locals: Vec<HirStmt>,
+    /// Locals whose declaration stays one, so codegen gives it a fresh cell each time.
+    fresh: BTreeSet<Symbol>,
 }
 
 impl<'a> GeneratorStateMachine<'a> {
@@ -35,6 +37,7 @@ impl<'a> GeneratorStateMachine<'a> {
             finalizers,
             blocks: Vec::new(),
             locals: Vec::new(),
+            fresh: BTreeSet::new(),
         }
     }
 
@@ -95,11 +98,13 @@ impl<'a> GeneratorStateMachine<'a> {
                     ty.clone(),
                     generator_placeholder(ty)?,
                 ));
+                let store = if self.fresh.contains(name) {
+                    HirStmt::Let(name.clone(), ty.clone(), value.clone())
+                } else {
+                    HirStmt::Expr(HirExpr::Assign(name.clone(), Box::new(value.clone())))
+                };
                 Some(self.block(
-                    vec![HirStmt::Expr(HirExpr::Assign(
-                        name.clone(),
-                        Box::new(value.clone()),
-                    ))],
+                    vec![store],
                     GeneratorTerm::Next(continuation),
                     handler,
                     cancel_target,
@@ -458,8 +463,10 @@ fn lower_generator_state_machine(
     pending_control: &str,
     suspends: bool,
     forced_return: &str,
+    fresh: &BTreeSet<Symbol>,
 ) -> Option<(usize, Vec<HirStmt>, Vec<HirStmt>)> {
     let mut machine = GeneratorStateMachine::new(values, finalizers);
+    machine.fresh = fresh.clone();
     let done = machine.block(Vec::new(), GeneratorTerm::Done, None, 0);
     let entry = machine.sequence(statements, done, None, None, None, done)?;
     let delegates = suspends && machine.blocks.iter().any(|block| block.forwards_control);

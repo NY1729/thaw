@@ -297,6 +297,7 @@ impl<'ctx> HirCompiler<'ctx> {
     fn compile_block(&mut self, stmts: &[HirStmt]) -> Result<bool, String> {
         let entry_map = self.stack_promise_slots.clone();
         let entry_slots = self.stack_promise_slots.keys().copied().collect::<HashSet<_>>();
+        self.reload_fresh_cells()?;
         for (index, stmt) in stmts.iter().enumerate() {
             match self.compile_stmt(stmt) {
                 Ok(true) => return Ok(true),
@@ -305,6 +306,9 @@ impl<'ctx> HirCompiler<'ctx> {
                     self.stack_promise_slots = entry_map;
                     return Err(error);
                 }
+            }
+            if matches!(stmt, HirStmt::If(..) | HirStmt::While(..) | HirStmt::Try(..)) {
+                self.reload_fresh_cells()?;
             }
             // A local declared inside a loop body and captured by a closure later in the body gets
             // a fresh arena cell per iteration, allocated where it is promoted. Promoting lazily at
@@ -995,6 +999,61 @@ impl<'ctx> HirCompiler<'ctx> {
         result
     }
 
+    /// `var` is one binding for the whole function: give a captured one declared inside this loop
+    /// its cell before the loop, or each iteration's closure would take its own.
+    fn preallocate_captured_vars(&mut self, cond: &HirExpr, body: &[HirStmt]) -> Result<(), String> {
+        fn scan<'a>(
+            stmts: &'a [HirStmt],
+            vars: &mut std::collections::BTreeSet<&'a str>,
+            types: &mut std::collections::BTreeMap<&'a str, &'a HirType>,
+        ) {
+            for stmt in stmts {
+                match stmt {
+                    HirStmt::Expr(HirExpr::Call(callee, args)) => {
+                        if matches!(callee.as_ref(), HirExpr::Var(name) if name == "__thaw_var_bindings") {
+                            vars.extend(args.iter().filter_map(|arg| match arg {
+                                HirExpr::Lit(HirLit::Str(name)) => Some(name.as_str()),
+                                _ => None,
+                            }));
+                        }
+                    }
+                    HirStmt::Let(name, ty, _) => {
+                        types.insert(name, ty);
+                    }
+                    HirStmt::If(_, first, second) | HirStmt::Try(first, _, second, _) => {
+                        scan(first, vars, types);
+                        scan(second, vars, types);
+                    }
+                    HirStmt::While(_, body) | HirStmt::Finally(body, _) => scan(body, vars, types),
+                    _ => {}
+                }
+            }
+        }
+        let (mut vars, mut types) = Default::default();
+        scan(body, &mut vars, &mut types);
+        if vars.is_empty() {
+            return Ok(());
+        }
+        for name in thaw_hir::closure_captured_names_in_while(cond, body) {
+            let (true, Some(hir_ty)) = (vars.contains(name.as_str()), types.get(name.as_str()))
+            else {
+                continue;
+            };
+            if self.variables.contains_key(&name) || self.global_variables.contains_key(&name) {
+                continue;
+            }
+            let ty = self.basic_type(hir_ty)?;
+            let cell = self.allocate_arena_cell(ty, &name)?;
+            self.builder
+                .build_store(cell, ty.const_zero())
+                .map_err(|error| error.to_string())?;
+            self.variables.insert(name.clone(), (cell, ty));
+            self.variable_hir_types.insert(name.clone(), (*hir_ty).clone());
+            self.arena_variables.insert(name);
+        }
+        Ok(())
+    }
+
     fn compile_while_inner(&mut self, cond: &HirExpr, body: &[HirStmt]) -> Result<bool, String> {
         let function = self.current_function();
 
@@ -1029,6 +1088,7 @@ impl<'ctx> HirCompiler<'ctx> {
             };
             self.prepromote_variable_to_arena_cell(&name, &hir_ty)?;
         }
+        self.preallocate_captured_vars(cond, body)?;
 
         // A checked native Promise capture can split the incoming block
         // into retain-failed and retain-ready successors. Later loop
@@ -1098,6 +1158,7 @@ impl<'ctx> HirCompiler<'ctx> {
         }
 
         self.builder.position_at_end(header_bb);
+        self.reload_fresh_cells()?;
         let poll_index = self.emit_arena_poll()?;
         if self.worker_stop_polls {
             self.emit_worker_stop_poll()?;

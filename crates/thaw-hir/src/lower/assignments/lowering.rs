@@ -2024,6 +2024,11 @@ impl<'a> FnLowerer<'a> {
                 rhs
             };
             if assign.op == AssignOp::AddAssign
+                && current_type == HirType::F64
+                && matches!(self.infer_expr_type(&rhs)?, HirType::Json | HirType::JsValue)
+            {
+                self.lower_add_into_number(current, rhs)?
+            } else if assign.op == AssignOp::AddAssign
                 && self.infer_expr_type(&rhs)? == HirType::JsValue
                 && (current_type == HirType::Json
                     || current_type == HirType::Optional(Box::new(HirType::Json)))

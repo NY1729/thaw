@@ -1252,8 +1252,11 @@ fn lower_function_statements(
                 input_type.clone(),
             );
         }
-        let generator_suspends = lowered_generator_body.iter().any(stmt_contains_await);
-        let snapshots = crate::snapshot_bindings(&lowered_generator_body);
+        let fresh = crate::fresh_cell_bindings(&lowered_generator_body);
+        // A fresh cell outlives one `next()` only where the producer's capture slots do: an async
+        // generator then needs the suspending form, whose producer is the closure itself.
+        let generator_suspends = lowered_generator_body.iter().any(stmt_contains_await)
+            || (async_generator && !fresh.is_empty());
         let preserves_return = lowerer
             .generator_finalizers
             .values()
@@ -1285,6 +1288,7 @@ fn lower_function_statements(
                 &pending_control,
                 generator_suspends,
                 &forced_return,
+                &fresh,
             )
         {
             close_generator = HirStmt::Expr(HirExpr::Assign(
@@ -1313,11 +1317,11 @@ fn lower_function_statements(
                 HirExpr::Lit(HirLit::F64(entry as f64)),
             ));
             // The state machine hoists loop-body locals into one cell each; tell codegen
-            // which of them a closure must copy.
-            if !snapshots.is_empty() {
+            // which of them get a new one at every declaration.
+            if !fresh.is_empty() {
                 generator_body.push(HirStmt::Expr(HirExpr::Call(
-                    Box::new(HirExpr::Var("__thaw_snapshot_captures".into())),
-                    snapshots
+                    Box::new(HirExpr::Var("__thaw_fresh_bindings".into())),
+                    fresh
                         .into_iter()
                         .map(|name| HirExpr::Lit(HirLit::Str(name)))
                         .collect(),
