@@ -47,6 +47,76 @@ impl<'ctx> HirCompiler<'ctx> {
         self.promote_variable_to_arena_cell_with_mode(name, hir_ty, false)
     }
 
+    fn share_captured_json(
+        &self,
+        builder: &inkwell::builder::Builder<'ctx>,
+        value: BasicValueEnum<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        // A captured Json box can outlive its owner: native callbacks
+            // destroy their decoded argument boxes as soon as the callback
+            // returns, while a closure created inside it (a timer, an event
+            // listener) keeps reading the variable later. Give the closure its
+            // own box that shares the same containers and let the arena
+            // reachability graph free it once nothing refers to it.
+            let shared = builder
+                .build_call(
+                    self.module.get_function("thaw_json_share").unwrap(),
+                    &[value.into()],
+                    "captured_json_share",
+                )
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("thaw_json_share returned no value")?;
+            let rooted = builder
+                .build_call(
+                    self.module
+                        .get_function("thaw_json_track_arena_owned_root")
+                        .unwrap(),
+                    &[shared.into()],
+                    "captured_json_root",
+                )
+                .map_err(|error| error.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("thaw_json_track_arena_owned_root returned no value")?
+                .into_pointer_value();
+            // A failed root destroys the shared box and reports a host error;
+            // keep the original pointer so the capture still has a valid box.
+            let failed = builder
+                .build_is_null(rooted, "captured_json_root_failed")
+                .map_err(|error| error.to_string())?;
+            builder
+                .build_select(
+                    failed,
+                    value.into_pointer_value(),
+                    rooted,
+                    "captured_json_value",
+                )
+                .map_err(|error| error.to_string())
+    }
+
+    /// A fresh cell holding the current value of a snapshot capture.
+    fn snapshot_capture_cell(
+        &mut self,
+        capture: &HirParam,
+        cell: PointerValue<'ctx>,
+    ) -> Result<PointerValue<'ctx>, String> {
+        let ty = self.basic_type(&capture.ty)?;
+        let mut value = self
+            .builder
+            .build_load(ty, cell, "snapshot_value")
+            .map_err(|error| error.to_string())?;
+        if capture.ty == HirType::Json {
+            value = self.share_captured_json(&self.builder, value)?;
+        }
+        let snapshot = self.build_arena_cell(&self.builder, ty, &capture.name)?;
+        self.builder
+            .build_store(snapshot, value)
+            .map_err(|error| error.to_string())?;
+        Ok(snapshot)
+    }
+
     fn prepromote_variable_to_arena_cell(
         &mut self,
         name: &str,
@@ -101,48 +171,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .build_load(ty, variable_cell, "captured_stack_value")
             .map_err(|error| error.to_string())?;
         if *hir_ty == HirType::Json {
-            // A captured Json box can outlive its owner: native callbacks
-            // destroy their decoded argument boxes as soon as the callback
-            // returns, while a closure created inside it (a timer, an event
-            // listener) keeps reading the variable later. Give the closure its
-            // own box that shares the same containers and let the arena
-            // reachability graph free it once nothing refers to it.
-            let shared = builder
-                .build_call(
-                    self.module.get_function("thaw_json_share").unwrap(),
-                    &[value.into()],
-                    "captured_json_share",
-                )
-                .map_err(|error| error.to_string())?
-                .try_as_basic_value()
-                .basic()
-                .ok_or("thaw_json_share returned no value")?;
-            let rooted = builder
-                .build_call(
-                    self.module
-                        .get_function("thaw_json_track_arena_owned_root")
-                        .unwrap(),
-                    &[shared.into()],
-                    "captured_json_root",
-                )
-                .map_err(|error| error.to_string())?
-                .try_as_basic_value()
-                .basic()
-                .ok_or("thaw_json_track_arena_owned_root returned no value")?
-                .into_pointer_value();
-            // A failed root destroys the shared box and reports a host error;
-            // keep the original pointer so the capture still has a valid box.
-            let failed = builder
-                .build_is_null(rooted, "captured_json_root_failed")
-                .map_err(|error| error.to_string())?;
-            value = builder
-                .build_select(
-                    failed,
-                    value.into_pointer_value(),
-                    rooted,
-                    "captured_json_value",
-                )
-                .map_err(|error| error.to_string())?;
+            value = self.share_captured_json(builder, value)?;
         }
         if defer_js_retain && *hir_ty == HirType::JsValue {
             // The condition may be this function's first thaw-js operation.
@@ -423,7 +452,7 @@ impl<'ctx> HirCompiler<'ctx> {
             )
             .map_err(|error| error.to_string())?;
         for (index, capture) in captures.iter().enumerate() {
-            let (variable_cell, _) = self
+            let (mut variable_cell, _) = self
                 .variables
                 .get(&capture.name)
                 .copied()
@@ -434,6 +463,9 @@ impl<'ctx> HirCompiler<'ctx> {
                     .build_in_bounds_gep(self.context.i8_type(), closure, &[offset], "capture_slot")
                     .map_err(|error| error.to_string())?
             };
+            if self.snapshot_captures.contains(&capture.name) {
+                variable_cell = self.snapshot_capture_cell(capture, variable_cell)?;
+            }
             self.builder
                 .build_store(slot, variable_cell)
                 .map_err(|error| error.to_string())?;
@@ -2225,6 +2257,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let saved_catch_native_text = std::mem::take(&mut self.catch_native_text);
         let saved_variable_hir_types = std::mem::take(&mut self.variable_hir_types);
         let saved_arena_variables = std::mem::replace(&mut self.arena_variables, arena_captures);
+        let saved_snapshot_captures = self.snapshot_captures.clone();
         let result = (|| -> Result<(), String> {
             let entry = self.context.append_basic_block(function, "entry");
             self.builder.position_at_end(entry);
@@ -2348,6 +2381,7 @@ impl<'ctx> HirCompiler<'ctx> {
         self.catch_native_text = saved_catch_native_text;
         self.variable_hir_types = saved_variable_hir_types;
         self.arena_variables = saved_arena_variables;
+        self.snapshot_captures = saved_snapshot_captures;
         self.builder.position_at_end(parent_block);
         result?;
         if let Some(key) = dedupe_key {

@@ -1,0 +1,5 @@
+{
+  "name": "closures made in loops of async functions and generators keep their own binding",
+  "expect": "matched",
+  "source": "async function* src() { yield \"x\"; yield \"y\"; }\nfunction* steps() {\n  const fs: (() => number)[] = [];\n  for (let i = 0; i < 3; i++) { fs.push(() => i); yield i; }\n  for (const v of [7, 8]) { const w = v * 10; fs.push(() => v + w); yield v; }\n  for (var u of [1, 2]) { fs.push(() => u); yield u; }\n  console.log(fs.map((h) => h()).join(\",\"));\n}\nasync function main() {\n  const stored: (() => any)[] = [];\n  for await (const c of src()) { stored.push(() => c); }\n  console.log(stored.map((g) => g()).join(\",\"));\n  const fs: (() => number)[] = [];\n  for (const x of [1, 2, 3]) { const y = x * 10; await null; fs.push(() => y + x); }\n  let k = 0;\n  while (k < 2) { const w = k; fs.push(() => w); await null; k++; }\n  for (let i = 0; i < 3; i++) { await null; fs.push(() => i); }\n  console.log(fs.map((h) => h()).join(\",\"));\n  for (const s of steps()) {}\n}\n"
+}
