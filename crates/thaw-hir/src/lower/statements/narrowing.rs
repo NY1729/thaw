@@ -2069,7 +2069,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// `var` is one binding for the whole function, so closures must not copy it per iteration
-    /// (see `thaw_hir::snapshot_bindings`, which reads this marker).
+    /// (see `thaw_hir::fresh_cell_bindings`, which reads this marker).
     fn var_binding_marker(&self, declarations: &[swc_ecma_ast::VarDecl]) -> Option<HirStmt> {
         let mut names = Vec::new();
         for declarator in declarations.iter().flat_map(|declaration| &declaration.decls) {

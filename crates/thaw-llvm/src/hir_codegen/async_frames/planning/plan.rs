@@ -903,9 +903,13 @@ impl<'ctx> HirCompiler<'ctx> {
         for stmt in segments.iter().flat_map(|segment| &segment.stmts) {
             self.collect_async_frame_locals(stmt, &mut locals)?;
         }
+        // A generator producer re-declares a captured binding to give it a fresh cell.
+        let captured = |name: &String| captures.iter().any(|(capture, _)| capture == name);
+        locals.retain(|(name, _)| !captured(name));
         for (name, ty) in segments
             .iter()
             .filter_map(|segment| segment.resume_target.as_ref())
+            .filter(|(name, _)| !captured(name))
         {
             if locals.iter().any(|(existing, _)| existing == name) {
                 return Err(format!("duplicate async frame local `{name}`"));

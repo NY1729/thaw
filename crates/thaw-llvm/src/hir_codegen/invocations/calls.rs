@@ -36,14 +36,9 @@ impl<'ctx> HirCompiler<'ctx> {
         }
 
         match name.as_str() {
-            // Read by `thaw_hir::snapshot_bindings`; nothing to do at run time.
-            "__thaw_var_bindings" => return Ok(self.context.i64_type().const_zero().into()),
-            "__thaw_snapshot_captures" => {
-                self.snapshot_captures.extend(args.iter().filter_map(|arg| match arg {
-                    HirExpr::Lit(HirLit::Str(name)) => Some(name.clone()),
-                    _ => None,
-                }));
-                return Ok(self.context.i64_type().const_zero().into());
+            // Markers read by `thaw_hir`'s closure analysis; nothing to do at run time.
+            "__thaw_var_bindings" | "__thaw_fresh_bindings" => {
+                return Ok(self.context.i64_type().const_zero().into())
             }
             "@@thaw_async_caught_carrier" | "@@thaw_caught_exception_from_tuple" => {
                 let [text, owner, native, tag, number, bigint, boolean] = args else {

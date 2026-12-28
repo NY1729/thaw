@@ -4881,6 +4881,39 @@ impl<'a> FnLowerer<'a> {
     /// JS realm. Both operands stay in their original graph positions: the
     /// mixed-call ABI appends separate handle arguments after JSON arguments,
     /// which would reverse ToPrimitive order for a live left operand.
+    /// `number += any`: the sum may be a string (`0 + "x"`), which a number binding cannot hold.
+    /// Throw then, rather than store the `NaN` a numeric coercion would make of it.
+    fn lower_add_into_number(&mut self, lhs: HirExpr, rhs: HirExpr) -> Result<HirExpr, String> {
+        let sum = if self.infer_expr_type(&rhs)? == HirType::JsValue {
+            self.lower_add_with_live_json(lhs, rhs)?
+        } else {
+            self.lower_add_with_to_primitive(lhs, rhs)?
+        };
+        let sum = self.coerce_to_declared(&HirType::Json, sum)?;
+        let name = format!("__thaw_add_number_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), HirType::Json);
+        let is_number = HirExpr::BinOp(
+            BinOp::EqEqEq,
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_json_typeof".into())),
+                vec![HirExpr::Var(name.clone())],
+            )),
+            Box::new(HirExpr::Lit(HirLit::Str("number".into()))),
+        );
+        let number = self.coerce_primitive_to_number(HirExpr::Var(name.clone()))?;
+        let checked = HirExpr::Block(vec![
+            HirStmt::If(
+                is_number,
+                vec![HirStmt::Return(Some(number))],
+                vec![HirStmt::Throw(HirExpr::Lit(HirLit::Str(
+                    "`+=` made a string, which a `number` variable cannot hold".into(),
+                )))],
+            ),
+        ]);
+        self.wrap_call_argument_bindings(checked, &[(name, HirType::Json, sum)])
+    }
+
     fn lower_add_with_live_json(&mut self, lhs: HirExpr, rhs: HirExpr) -> Result<HirExpr, String> {
         let lhs_ty = self.infer_expr_type(&lhs)?;
         let rhs_ty = self.infer_expr_type(&rhs)?;
