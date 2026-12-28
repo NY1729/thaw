@@ -3,6 +3,7 @@
 
 mod abi;
 mod bridge;
+mod handles;
 mod host;
 // shared with thaw-js: neither file names an engine type
 #[path = "../../thaw-js/src/hexcodec.rs"]

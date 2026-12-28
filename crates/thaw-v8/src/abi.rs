@@ -160,20 +160,12 @@ pub unsafe extern "C" fn thaw_tjs_get_global(name: *const c_char) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn thaw_tjs_retain_handle(handle: i64) -> u8 {
-    u8::from(
-        bridge::call("retain", &[Arg::Num(handle as f64)], |s, v| {
-            v.boolean_value(s)
-        }) == Ok(true),
-    )
+    u8::from(crate::handles::retain(handle as u64))
 }
 
 #[no_mangle]
 pub extern "C" fn thaw_tjs_release_handle(handle: i64) -> u8 {
-    u8::from(
-        bridge::call("release", &[Arg::Num(handle as f64)], |s, v| {
-            v.boolean_value(s)
-        }) == Ok(true),
-    )
+    u8::from(crate::handles::release(handle as u64))
 }
 
 #[no_mangle]

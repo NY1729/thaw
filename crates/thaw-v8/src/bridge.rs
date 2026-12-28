@@ -104,7 +104,8 @@ pub(crate) fn call<T>(
             }
         };
         DEPTH.set(DEPTH.get() - 1);
-        if DEPTH.get() == 0 {
+        // reclaiming a slot queues nothing
+        if DEPTH.get() == 0 && name != "reclaim" {
             crate::host::drain(tc);
         }
         out
@@ -402,6 +403,10 @@ pub(crate) fn install(scope: &mut v8::PinScope) {
                 v8::PromiseState::Rejected => 2,
             });
             r.set_int32(state.unwrap_or(1));
+        }
+        "__handle_chunk" => |s, a, r| {
+            let index = a.get(0).number_value(s).unwrap_or(0.0) as usize;
+            r.set(crate::handles::chunk_buffer(s, index).into());
         }
         "__promise_result" => |s, a, r| {
             if let Ok(p) = v8::Local::<v8::Promise>::try_from(a.get(0)) {

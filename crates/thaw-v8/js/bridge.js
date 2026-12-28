@@ -7,43 +7,53 @@
 
   // ----- handles: id = generation * 2^32 + slot + 1; one live id per object; 0 is undefined -----
   const slots = [], free = [], ids = new Map(), deferred = [];
+  // [generation, references] per slot, in memory Rust also counts in (handles.rs): most retains and releases never
+  // enter V8.
+  const chunks = [];
+  const counts = (index) => chunks[index >>> 16] || (chunks[index >>> 16] = new Uint32Array(__handle_chunk(index >>> 16)));
   const isRef = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function' || typeof v === 'symbol';
   const slotOf = (id) => {
-    const slot = slots[(id % 0x100000000) - 1];
+    const index = (id % 0x100000000) - 1, slot = slots[index];
     if (!slot) throw new Error(`invalid JavaScript handle ${id}: released or never allocated`);
-    return slot.gen === Math.floor(id / 0x100000000) && slot.refs > 0 ? slot : null;
+    const c = counts(index), at = (index & 0xffff) * 2;
+    return c[at] === Math.floor(id / 0x100000000) && c[at + 1] > 0 ? slot : null;
   };
+  const addRef = (index, by) => counts(index)[(index & 0xffff) * 2 + 1] += by;
   const store = (value) => {
     if (isRef(value)) {
       const id = ids.get(value);
-      if (id !== undefined) { slotOf(id).refs++; return id; }
+      if (id !== undefined) { slotOf(id); addRef((id % 0x100000000) - 1, 1); return id; }
     }
     let index = free.pop();
-    if (index === undefined) { index = slots.length; slots.push({ gen: 0, refs: 0, value: undefined }); }
-    const slot = slots[index];
-    slot.refs = 1;
-    slot.value = value;
-    const id = slot.gen * 0x100000000 + index + 1;
+    if (index === undefined) { index = slots.length; slots.push({ value: undefined }); }
+    slots[index].value = value;
+    const c = counts(index), at = (index & 0xffff) * 2;
+    c[at + 1] = 1;
+    const id = c[at] * 0x100000000 + index + 1;
     if (isRef(value)) ids.set(value, id);
     return id;
   };
   const value = (id) => (id === 0 ? undefined : slotOf(id)?.value);
-  const retain = (id) => { const slot = id && slotOf(id); if (slot) slot.refs++; return !!slot; };
+  // the last reference is gone (handles.rs counted it down, or `release` below)
+  const reclaim = (index) => {
+    const slot = slots[index];
+    ids.delete(slot.value);
+    slot.value = undefined;
+    counts(index)[(index & 0xffff) * 2]++;
+    free.push(index);
+  };
   const release = (id) => {
-    const slot = id && slotOf(id);
-    if (!slot) return false;
-    if (--slot.refs === 0) {
-      ids.delete(slot.value);
-      slot.value = undefined;
-      slot.gen++;
-      free.push((id % 0x100000000) - 1);
-    }
+    if (!id || !slotOf(id)) return false;
+    const index = (id % 0x100000000) - 1;
+    addRef(index, -1);
+    if (counts(index)[(index & 0xffff) * 2 + 1] === 0) reclaim(index);
     return true;
   };
   const releaseAll = () => {
     let count = 0;
     slots.forEach((slot, index) => {
-      if (slot.refs > 0) { count++; slot.refs = 1; release(slot.gen * 0x100000000 + index + 1); }
+      const c = counts(index), at = (index & 0xffff) * 2;
+      if (c[at + 1] > 0) { count++; c[at + 1] = 0; reclaim(index); }
     });
     return count;
   };
@@ -528,7 +538,7 @@
 
   // ----- the interface bridge.rs calls; each throws, and `describe` frames it -----
   return {
-    describe, classCall, store, retain, release, releaseAll, register, callback, query, enumerate, callTyped,
+    describe, classCall, store, reclaim, release, releaseAll, register, callback, query, enumerate, callTyped,
     callByName: (name, wire) => {
       const [f, self] = walk(globalThis, name.split('.'));
       if (typeof f !== 'function') throw new TypeError(name + ' is not a function');

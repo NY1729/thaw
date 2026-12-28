@@ -1,0 +1,87 @@
+//! Reference counts of the script-side handle table (`js/bridge.js`), shared with it: retaining, and releasing all
+//! but the last reference, only touch memory here. An id is `generation * 2^32 + slot + 1`.
+
+use std::cell::{Cell, RefCell};
+
+/// Slots per chunk; chunks are allocated as the table grows and never move.
+const SLOTS: usize = 1 << 16;
+
+type Chunk = [[Cell<u32>; 2]; SLOTS];
+
+thread_local! {
+    static CHUNKS: RefCell<Vec<&'static Chunk>> = RefCell::default();
+}
+
+/// The `[generation, references]` words of chunk `index`, as an `ArrayBuffer` over the same memory.
+pub(crate) fn chunk_buffer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    index: usize,
+) -> v8::Local<'s, v8::ArrayBuffer> {
+    let chunk = CHUNKS.with(|chunks| {
+        let mut chunks = chunks.borrow_mut();
+        while chunks.len() <= index {
+            // leaked: the buffer handed to the isolate points into it
+            chunks.push(Box::leak(Box::new(std::array::from_fn(|_| {
+                Default::default()
+            }))));
+        }
+        chunks[index]
+    });
+    unsafe extern "C" fn keep(_: *mut std::ffi::c_void, _: usize, _: *mut std::ffi::c_void) {}
+    // SAFETY: the chunk lives for the rest of the process, so there is nothing to delete; `Cell` allows the writes.
+    let store = unsafe {
+        v8::ArrayBuffer::new_backing_store_from_ptr(
+            std::ptr::from_ref(chunk).cast_mut().cast(),
+            std::mem::size_of::<Chunk>(),
+            keep,
+            std::ptr::null_mut(),
+        )
+    };
+    v8::ArrayBuffer::with_backing_store(scope, &store.make_shared())
+}
+
+/// Calls `with` on the live slot of `id`: its index and counts.
+fn live<T>(id: u64, with: impl FnOnce(usize, &[Cell<u32>; 2]) -> T) -> Option<T> {
+    let index = (id as u32).checked_sub(1)? as usize;
+    let chunk = CHUNKS.with(|chunks| chunks.borrow().get(index / SLOTS).copied())?;
+    let slot = &chunk[index % SLOTS];
+    (slot[0].get() == (id >> 32) as u32 && slot[1].get() > 0).then(|| with(index, slot))
+}
+
+pub(crate) fn retain(id: u64) -> bool {
+    live(id, |_, slot| slot[1].set(slot[1].get() + 1)).is_some()
+}
+
+pub(crate) fn release(id: u64) -> bool {
+    let last = live(id, |index, slot| {
+        let left = slot[1].get() - 1;
+        slot[1].set(left);
+        (left == 0).then_some(index)
+    });
+    if let Some(Some(index)) = last {
+        let _ = crate::bridge::number("reclaim", &[crate::bridge::Arg::Num(index as f64)]);
+    }
+    last.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bridge::{number, Arg};
+
+    #[test]
+    fn counts_are_shared_with_the_script_table() {
+        let store = || number("store", &[Arg::Text("v")]).unwrap() as u64;
+        let id = store();
+        assert!(super::retain(id));
+        assert!(super::release(id));
+        assert!(super::release(id), "the last reference");
+        assert!(!super::release(id) && !super::retain(id));
+        // the slot is reused under a new generation
+        let next = store();
+        assert_eq!(next as u32, id as u32);
+        assert_ne!(next, id);
+        // released by the script, seen here
+        assert_eq!(number("release", &[Arg::Num(next as f64)]), Ok(1.0));
+        assert!(!super::retain(next));
+    }
+}
