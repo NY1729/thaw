@@ -1262,37 +1262,30 @@ impl Vm {
 
     /// The own enumerable string keys of `o` in property order: indices ascending, then the rest as added.
     pub unsafe fn own_keys(&mut self, o: Value) -> Vec<Value> {
-        // an ordinary object without index keys is its shape's list as it is
-        if self
-            .class(o)
-            .is_some_and(|c| !matches!(c, Class::Array | Class::Typed))
-        {
-            let mut keys = self.rt.enumerable(o);
-            keys.retain(|&k| !is_symbol(k));
-            if keys.iter().all(|&k| index_of(units(k)).is_none()) {
-                return keys;
-            }
-        }
-        let mut named = Vec::new();
-        let mut indices: Vec<(usize, Value)> = Vec::new();
+        let mut shaped = match self.class(o) {
+            Some(_) => self.rt.enumerable(o),
+            None => Vec::new(),
+        };
+        shaped.retain(|&k| !is_symbol(k));
         let count = match self.class(o) {
             Some(Class::Array) => object(o).length as usize,
             Some(Class::Typed) => self.typed(o).map_or(0, |v| v.length),
             None if is_string(o) => units(o).len(),
             _ => 0,
         };
+        // without index keys, the shape's list is the answer as it is
+        if count == 0 && shaped.iter().all(|&k| index_of(units(k)).is_none()) {
+            return shaped;
+        }
+        let mut named = Vec::new();
+        let mut indices: Vec<(usize, Value)> = Vec::new();
         for i in 0..count {
             indices.push((i, self.rt.index_atom(i as u32)));
         }
-        if self.class(o).is_some() {
-            for key in self.rt.enumerable(o) {
-                if is_symbol(key) {
-                    continue;
-                }
-                match index_of(units(key)) {
-                    Some(i) => indices.push((i, key)),
-                    None => named.push(key),
-                }
+        for key in shaped {
+            match index_of(units(key)) {
+                Some(i) => indices.push((i, key)),
+                None => named.push(key),
             }
         }
         indices.sort_by_key(|&(i, _)| i);
