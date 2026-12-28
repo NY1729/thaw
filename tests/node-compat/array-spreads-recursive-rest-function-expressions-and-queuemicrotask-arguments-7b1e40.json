@@ -1,0 +1,5 @@
+{
+  "name": "array spreads of unknown length, recursive rest function expressions and queueMicrotask arguments",
+  "expect": "matched",
+  "source": "function main(): void {\n  const self = function join(...args: any[]): any { return args.length > 3 ? args.join() : join(1, 2, 3, 4); };\n  console.log(self('a'));\n  const obj = { p: 'o', f(x: any) { return this.p + x; } };\n  const orig = obj.f;\n  const forward = (...args: any[]) => orig.call(obj, ...args);\n  console.log(forward(1));\n  const codes = Array.from({ length: 3 }, (_, i) => 97 + i);\n  console.log(String.fromCharCode(...codes), String.fromCharCode(65, ...codes), String.fromCodePoint(...codes));\n  for (const value of [undefined, null, 0, 'x = 5'] as any[]) {\n    try { queueMicrotask(value); } catch (e: any) { console.log(e.code, e.name); }\n  }\n  const order: string[] = [];\n  queueMicrotask(function () { order.push('first'); }, 'ignored');\n  queueMicrotask(() => console.log(order.join()));\n}\n"
+}

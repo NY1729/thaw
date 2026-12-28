@@ -4794,11 +4794,29 @@ impl<'a> FnLowerer<'a> {
         }
 
         if callee_name == "queueMicrotask" {
-            let [callback] = call.args.as_slice() else {
-                return Err("`queueMicrotask` expects exactly one callback".into());
+            // Extra arguments are ignored; only side-effect-free ones are dropped here.
+            let callback = match call.args.split_first() {
+                Some((callback, extra)) if extra.iter().all(|argument| argument.spread.is_none()
+                    && matches!(argument.expr.as_ref(), Expr::Lit(_) | Expr::Ident(_))) => callback.clone(),
+                None => swc_ecma_ast::ExprOrSpread {
+                    spread: None,
+                    expr: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span))),
+                },
+                _ => return Err("`queueMicrotask` does not support extra arguments with side effects".into()),
             };
             if callback.spread.is_some() {
                 return Err("`queueMicrotask` does not support a spread callback".into());
+            }
+            // Not statically a function: check at run time, as Node does.
+            if self.peek_type_without_lowering(&callback.expr).is_some_and(|ty| !matches!(ty,
+                HirType::Function(..) | HirType::CallableFunction(..) | HirType::FunctionWithThis(..)
+                    | HirType::OverloadedFunction(..) | HirType::Dynamic))
+            {
+                let source = "((__thaw_callback: any) => { if (typeof __thaw_callback !== \"function\") { \
+                    const __thaw_failure: any = new TypeError('The \"callback\" argument must be of type function.'); \
+                    __thaw_failure.code = \"ERR_INVALID_ARG_TYPE\"; throw __thaw_failure; } \
+                    queueMicrotask(() => { __thaw_callback(); }); });";
+                return self.lower_snippet_call(source, call, *callback.expr);
             }
             let callback = self.lower_promise_callback(&callback.expr, &[], None)?;
             let HirType::Function(_, callback_output) = self.infer_expr_type(&callback)? else {

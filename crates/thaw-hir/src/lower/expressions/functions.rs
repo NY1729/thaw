@@ -452,10 +452,21 @@ impl<'a> FnLowerer<'a> {
                     return Err("recursive local function values need a return annotation or an outer function type".to_string())
                 }
             };
-            HirType::Function(params, Box::new(result))
+            // `function f(...xs)` calling itself: the self type keeps the rest parameter.
+            match (params.split_last(), arrow.params.last()) {
+                (Some((HirType::Array(element), fixed)), Some(Pat::Rest(_))) => HirType::CallableFunction(
+                    fixed.to_vec(), HirOptionalMask::default(), Some(element.clone()), Box::new(result),
+                ),
+                _ => HirType::Function(params, Box::new(result)),
+            }
         };
-        let HirType::Function(params, ret) = &ty else {
-            return Err("recursive named function expression needs a function type".into());
+        let (params, ret) = match &ty {
+            HirType::Function(params, ret) => (params.clone(), ret),
+            HirType::CallableFunction(params, _, rest, ret) => (
+                params.iter().cloned().chain(rest.iter().map(|element| HirType::Array(element.clone()))).collect(),
+                ret,
+            ),
+            _ => return Err("recursive named function expression needs a function type".into()),
         };
         let hir_name = self.bind_decl_local(outer_name, ty.clone(), immutable);
         let saved_internal = (internal != outer_name)
@@ -467,7 +478,7 @@ impl<'a> FnLowerer<'a> {
                 .or_default()
                 .push(hir_name.clone());
         }
-        let lowered = self.lower_function_expression(expression, Some((params, Some(ret))));
+        let lowered = self.lower_function_expression(expression, Some((&params, Some(ret))));
         if internal != outer_name {
             if let Some(saved) = saved_internal {
                 self.bindings.insert(internal, saved);
