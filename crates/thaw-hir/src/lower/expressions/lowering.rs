@@ -3667,15 +3667,11 @@ impl<'a> FnLowerer<'a> {
                             self.lower_add_with_to_primitive(lhs, rhs)?
                         }
                     }
+                    // A live value (`any` holding a function's result) on either side: only the runtime types decide between concatenation and
+                    // addition, so JS's own `+` runs.
                     BinaryOp::Add
-                        if (self.infer_expr_type(&lhs)? == HirType::JsValue
-                            && (self.infer_expr_type(&rhs)? == HirType::Json
-                                || self.infer_expr_type(&rhs)?
-                                    == HirType::Optional(Box::new(HirType::Json))))
-                            || (self.infer_expr_type(&rhs)? == HirType::JsValue
-                                && (self.infer_expr_type(&lhs)? == HirType::Json
-                                    || self.infer_expr_type(&lhs)?
-                                        == HirType::Optional(Box::new(HirType::Json)))) =>
+                        if self.infer_expr_type(&lhs)? == HirType::JsValue
+                            || self.infer_expr_type(&rhs)? == HirType::JsValue =>
                     {
                         self.lower_add_with_live_json(lhs, rhs)?
                     }
@@ -3744,27 +3740,6 @@ impl<'a> FnLowerer<'a> {
                             lower_bin_op(other)?,
                             Box::new(self.coerce_primitive_to_number(lhs)?),
                             Box::new(self.coerce_primitive_to_number(rhs)?),
-                        )
-                    }
-                    BinaryOp::Add
-                        if self.infer_expr_type(&lhs)? == HirType::JsValue
-                            && self.infer_expr_type(&rhs)? == HirType::JsValue =>
-                    {
-                        // Both operands are live handles: let JS itself pick
-                        // between numeric addition, string concatenation, and
-                        // BigInt addition (which a compiled `String(x) +
-                        // String(y)` would get wrong for a BigInt).
-                        let callable = HirExpr::Call(
-                            Box::new(HirExpr::Var("getDynamicValue".into())),
-                            vec![HirExpr::Lit(HirLit::Str(crate::compiler_helpers::DYNAMIC_ADD.into()))],
-                        );
-                        let empty_arguments = self.wrap_native_value_as_json(
-                            HirExpr::ArrayLit(Vec::new()),
-                            HirType::Array(Box::new(HirType::Json)),
-                        )?;
-                        HirExpr::Call(
-                            Box::new(HirExpr::Var("callDynamicValueMixedHandle".into())),
-                            vec![callable, empty_arguments, HirExpr::ArrayLit(vec![lhs, rhs])],
                         )
                     }
                     BinaryOp::Add

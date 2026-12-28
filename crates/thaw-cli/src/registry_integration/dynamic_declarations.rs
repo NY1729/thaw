@@ -1875,10 +1875,24 @@ fn typed_dynamic_arity_dispatch_declaration(
     napi: bool,
     ret_hir_type: &thaw_hir::HirType,
 ) -> Option<(String, String)> {
+    // A primitive optional slot with later arguments after it is declared `Json`, so an explicit
+    // `undefined` there is forwarded and does not drop them.
+    let forwards_undefined = |index: usize, arity: usize| {
+        index >= required_params
+            && index + 1 < arity
+            && matches!(
+                params[index].1.trim_end_matches(" | null"),
+                "string" | "number" | "boolean" | "any" | "unknown" | "Json"
+            )
+    };
     let render_params = |arity: usize| {
         params[..arity]
             .iter()
-            .map(|(name, ty)| format!("{name}: {ty}"))
+            .enumerate()
+            .map(|(index, (name, ty))| {
+                let ty = if forwards_undefined(index, arity) { "Json" } else { ty };
+                format!("{name}: {ty}")
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -1944,16 +1958,10 @@ fn typed_dynamic_arity_dispatch_declaration(
         // unnarrowed into this arity's own fixed (non-optional) parameter
         // slot, a type mismatch this codebase's own arity-checked calls
         // don't tolerate.
-        // An earlier `any`-like slot needs no guard: it forwards `undefined` itself, and guarding it dropped
-        // every later argument (`parse(text, undefined, undefined, options)`).
-        let optional_slots = params[required_params..arity]
-            .iter()
-            .enumerate()
-            .filter(|(index, (_, ty))| {
-                required_params + index + 1 == arity
-                    || !matches!(ty.as_str(), "any" | "unknown" | "Json")
-            })
-            .map(|(_, slot)| slot)
+        // A slot declared `Json` above needs no guard: it forwards `undefined` itself.
+        let optional_slots = (required_params..arity)
+            .filter(|index| !forwards_undefined(*index, arity))
+            .map(|index| &params[index])
             .collect::<Vec<_>>();
         // A slot whose declared type does not itself name `null` (`Json`, `any`, `JsValue`, a plain
         // `T`) must keep an explicit `null` argument: loose `!=` would drop it into the shorter arity, so

@@ -1,0 +1,5 @@
+{
+  "name": "plus on a value any-call results picks concatenation or addition at run time, and undefined keeps later querystring arguments",
+  "expect": "matched",
+  "source": "import * as qs from \"node:querystring\";\nfunction main() {\n  const f: any = () => \"x\"; const g: any = () => 2; const big: any = () => 5n;\n  const n = 1;\n  console.log(f() + n, n + f(), f() + \"a\", f() + f(), g() + g(), big() + big());\n  console.log(g() + 1, typeof (g() + 1), g() + true, g() + null, g() + undefined, f() + [1, 2]);\n  const o: any = { s: \"q\", g: () => \"y\" };\n  console.log(o.s + n, o.g() + n);\n  let u: any = 1; u += f(); console.log(u);\n  let total = 0; for (let i = 0; i < 3; i++) total = total + g(); console.log(total.toFixed(1));\n  console.log(qs.stringify({ a: [1, 2], b: \"c d\" }, undefined, undefined, { encodeURIComponent: (s: string) => \"_\" + s }));\n  console.log(qs.stringify({ a: \"1\", b: \"2\" }, undefined, \":\"));\n  console.log(qs.stringify({ a: \"1\", b: \"2\" }, \";\", undefined));\n}\n"
+}
