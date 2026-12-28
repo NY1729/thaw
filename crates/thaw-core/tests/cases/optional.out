@@ -8,3 +8,4 @@ TypeError
 TypeError
 includes1,startsWith1,endsWith1
 true,1,true,2,,0,1,,t
+n,,;n,,d;0,,0;,0,;false,,false;ab,2,ab;NaN,,NaN

@@ -17,3 +17,8 @@ for (var i = 0; i < 20; i++) { try { frozen.push(2); } catch (e) { threw++; } }
 var mine = { push: function (v) { return "mine " + v; } };
 for (var i = 0; i < 20; i++) var r = [mine.push(i), list.push(), list.push(1, 2)];
 console.log(threw, frozen.length, r.join(), list.length);
+// `charCodeAt` and `Math.floor` from compiled code
+function code(s, i) { return s.charCodeAt(i); }
+var floor = Math.floor;
+for (var r = 0; r < 20; r++) var seen = [[..."abc"].map((c, i) => code("abc", i)), [-1, 3, 1.7, NaN, "1"].map((i) => code("abc", i)), [3, -3, 3.7, -3.2, -0, 0.5, -0.5, NaN, Infinity, 2 ** 40 + 0.5, "4.5", null].map((x) => { var y = floor(x); return Object.is(y, -0) ? "-0" : y; }), [code({ charCodeAt: () => "own" }, 0), String.prototype.charCodeAt.call(123, 1)]].join(";");
+console.log(seen);

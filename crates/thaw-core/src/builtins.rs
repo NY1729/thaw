@@ -746,6 +746,9 @@ pub(crate) const CALL: u32 = 0;
 pub(crate) const APPLY: u32 = 1;
 /// `Array.prototype.push`, which compiled code does itself where the array has room.
 pub(crate) const PUSH: u32 = 2;
+/// Likewise `String.prototype.charCodeAt` of a string at an index in it, and `Math.floor`.
+pub(crate) const CHAR_CODE_AT: u32 = 3;
+pub(crate) const FLOOR: u32 = 4;
 
 natives! {
     Core "call" |_, _, _, _| unreachable!("handled by the call"),
@@ -757,6 +760,14 @@ natives! {
         }
         Ok(Value::number(object(a).length as f64))
     },
+    StringProto "charCodeAt" |vm, _, this, args| {
+        let s = vm.to_string(this)?;
+        let i = number(vm, args, 0)?;
+        let i = if i.is_nan() { 0.0 } else { i.trunc() };
+        let unit = (i >= 0.0).then(|| units(s).get(i as usize).copied()).flatten();
+        Ok(unit.map_or(Value::number(f64::NAN), |u| Value::int(u as i32)))
+    },
+    Math "floor" |vm, _, _, args| math(vm, args, f64::floor),
     Core "install" |vm, _, _, args| {
         let (target, members) = (arg(args, 0), arg(args, 1));
         for key in vm.rt.enumerable(members) {
@@ -777,10 +788,20 @@ natives! {
             return Err(vm.error("TypeError", "Cannot convert undefined or null to object"));
         }
         let key = vm.property_key(arg(args, 0))?;
+        // one lookup, never the list of all the keys
         let found = match vm.class(this) {
             Some(Class::Typed) if index_of(key_units(key)).is_some() => vm.own_keys(this).contains(&key),
-            Some(Class::Array) | None if key_units(key) == LENGTH => vm.class(this).is_some() || is_string(this),
-            _ => vm.own_keys(this).contains(&key) || (vm.class(this).is_some() && vm.rt.own(this, key).is_some()),
+            Some(Class::Array) => {
+                key_units(key) == LENGTH
+                    || index_of(key_units(key)).is_some_and(|i| i < object(this).length as usize)
+                    || vm.rt.own(this, key).is_some()
+            }
+            Some(_) => vm.rt.own(this, key).is_some(),
+            None => {
+                is_string(this)
+                    && (key_units(key) == LENGTH
+                        || index_of(key_units(key)).is_some_and(|i| i < units(this).len()))
+            }
         };
         Ok(Value::bool(found))
     },
@@ -993,9 +1014,13 @@ natives! {
         };
         Ok(Value::number(t))
     },
-    Core "dateField" |vm, _, _, args| {
-        let (t, at) = (number(vm, args, 0)?, number(vm, args, 1)? as usize);
-        Ok(Value::number(date::parts(t)[at.min(7)]))
+    // every field of a time value, as a new array
+    Core "dateParts" |vm, _, _, args| {
+        let parts = date::parts(number(vm, args, 0)?).map(Value::number);
+        let list = vm.array(parts.len());
+        object(list).length = parts.len() as u32;
+        vm.elements(list).copy_from_slice(&parts);
+        Ok(list)
     },
     Core "dateMake" |vm, _, _, args| {
         let mut fields = [0.0; 7];
@@ -1399,7 +1424,6 @@ natives! {
     ErrorProto "toString" |vm, _, this, _| error_to_string(vm, this),
     ObjectProto "valueOf" |_, _, this, _| Ok(this),
     ArrayProto "toString" |vm, _, this, _| join(vm, this, &[]),
-    Math "floor" |vm, _, _, args| math(vm, args, f64::floor),
     Math "ceil" |vm, _, _, args| math(vm, args, f64::ceil),
     Math "abs" |vm, _, _, args| math(vm, args, f64::abs),
     Math "sqrt" |vm, _, _, args| math(vm, args, f64::sqrt),
@@ -1443,13 +1467,6 @@ natives! {
         Ok(last)
     },
     ArrayProto "join" |vm, _, this, args| join(vm, this, args),
-    StringProto "charCodeAt" |vm, _, this, args| {
-        let s = vm.to_string(this)?;
-        let i = number(vm, args, 0)?;
-        let i = if i.is_nan() { 0.0 } else { i.trunc() };
-        let unit = (i >= 0.0).then(|| units(s).get(i as usize).copied()).flatten();
-        Ok(unit.map_or(Value::number(f64::NAN), |u| Value::int(u as i32)))
-    },
     StringProto "charAt" |vm, _, this, args| {
         let s = vm.to_string(this)?;
         let i = number(vm, args, 0)?;
