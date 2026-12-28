@@ -359,7 +359,12 @@ fn collect_closure_captures_stmt(stmt: &HirStmt, names: &mut BTreeSet<Symbol>) {
                 collect_closure_captures_stmt(stmt, names);
             }
         }
-        HirStmt::Try(body, _, catch_body, _) => {
+        HirStmt::Try(body, catch_name, catch_body, _) => {
+            // A catch binding is written by the throw itself, not by a declaration that could
+            // give it a new cell.
+            track(|t| {
+                t.shared.insert(catch_name.clone());
+            });
             for stmt in body {
                 collect_closure_captures_stmt(stmt, names);
             }
