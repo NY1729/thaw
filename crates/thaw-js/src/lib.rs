@@ -88,6 +88,7 @@ mod napi_props;
 mod napi_symbols;
 mod napi_weak;
 mod net;
+mod net_bindings;
 #[cfg(feature = "node-crypto")]
 mod node_crypto;
 #[cfg(not(feature = "node-crypto"))]
@@ -2556,7 +2557,7 @@ impl Interp {
             crate::mem_trace::mem_trace_report("install-ipc");
             napi_bridge::install(&mut it);
             crate::mem_trace::mem_trace_report("napi_bridge");
-            net::install(&mut it);
+            net_bindings::install(&mut it);
             crate::mem_trace::mem_trace_report("net");
             worker::install(&mut it);
             crate::mem_trace::mem_trace_report("worker");

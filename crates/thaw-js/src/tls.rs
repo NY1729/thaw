@@ -19,6 +19,7 @@ use rustls::{
 };
 
 use crate::net::*;
+use crate::net_bindings::{n, s};
 use crate::zlib::{hex_decode, hex_encode};
 use crate::*;
 

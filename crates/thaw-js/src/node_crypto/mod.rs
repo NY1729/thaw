@@ -8,7 +8,7 @@ mod kdf;
 #[cfg(test)]
 mod tests;
 
-use crate::net::{n, s};
+use crate::net_bindings::{n, s};
 use crate::zlib::{hex_decode, hex_encode};
 use crate::*;
 use asym::{

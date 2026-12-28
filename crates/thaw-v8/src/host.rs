@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+use crate::sockets::WATCHES;
+
 struct Timer {
     due: Instant,
     every: Option<Duration>,
@@ -28,13 +30,13 @@ thread_local! {
     static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
 }
 
-type Scope<'a, 'b, 'c> = &'a mut v8::PinScope<'b, 'c>;
+pub(crate) type Scope<'a, 'b, 'c> = &'a mut v8::PinScope<'b, 'c>;
 
-fn num(scope: Scope, args: &v8::FunctionCallbackArguments, i: i32) -> u32 {
+pub(crate) fn num(scope: Scope, args: &v8::FunctionCallbackArguments, i: i32) -> u32 {
     args.get(i).number_value(scope).unwrap_or(0.0) as u32
 }
 
-fn ret(scope: Scope, rv: &mut v8::ReturnValue, text: &str) {
+pub(crate) fn ret(scope: Scope, rv: &mut v8::ReturnValue, text: &str) {
     rv.set(v8::String::new(scope, text).unwrap().into());
 }
 
@@ -79,6 +81,8 @@ macro_rules! natives {
         $global.set($scope, key.into(), f.into());
     })*};
 }
+
+pub(crate) use natives;
 
 /// The text between `r#"` and `"#` after `name` in a thaw-js Rust source.
 fn embedded<'a>(source: &'a str, name: &str) -> &'a str {
@@ -274,6 +278,7 @@ pub(crate) fn install(scope: Scope) {
             std::process::exit(code);
         }
     );
+    crate::sockets::install(scope);
     let wrapped = |source: &str| format!("(function () {{\n{source}\n}})();");
     let sources = [
         ("base.js", include_str!("../js/base.js").to_string()),
@@ -312,9 +317,10 @@ pub(crate) fn install(scope: Scope) {
     }
 }
 
-/// Whether a ref'd timer is still waiting.
+/// Whether a ref'd timer or socket is still waiting.
 pub(crate) fn pending() -> bool {
     TIMERS.with(|t| t.borrow().by_id.values().any(|t| t.refed))
+        || WATCHES.with(|w| w.borrow().1.iter().any(|w| w.refed))
 }
 
 /// Records an uncaught error: it is printed and ends the loop with status 1.
@@ -323,7 +329,81 @@ fn uncaught(text: &str) {
     EXIT.set(Some(1));
 }
 
-/// Runs timers (and the microtasks each one leaves) until no ref'd timer remains. Returns the exit status.
+/// Calls one loop callback, then drains its microtasks.
+fn turn(scope: Scope, run: &v8::Global<v8::Function>) {
+    v8::scope!(let turn, scope);
+    v8::tc_scope!(let tc, turn);
+    let run = v8::Local::new(tc, run);
+    let this = v8::undefined(tc).into();
+    if run.call(tc, this, &[]).is_none() {
+        let why = tc
+            .stack_trace()
+            .or_else(|| tc.exception())
+            .map(|e| e.to_rust_string_lossy(tc));
+        uncaught(&why.unwrap_or_default());
+    }
+    tc.perform_microtask_checkpoint();
+}
+
+/// Sleeps until a watched fd is readable or `timeout` passes (`None`: until an fd is), and returns the ready watches'
+/// callbacks. A watch runs once.
+fn wait_io(timeout: Option<Duration>) -> Vec<v8::Global<v8::Function>> {
+    let mut fds: Vec<libc::pollfd> = WATCHES.with(|w| {
+        w.borrow()
+            .1
+            .iter()
+            .map(|w| libc::pollfd {
+                fd: w.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect()
+    });
+    if fds.is_empty() {
+        std::thread::sleep(timeout.unwrap_or_default());
+        return Vec::new();
+    }
+    // rounded up: poll must not return before the timer is due
+    let ms = timeout.map_or(-1, |t| {
+        t.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+    });
+    // SAFETY: `fds` is a live array of its length.
+    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } <= 0 {
+        return Vec::new();
+    }
+    WATCHES.with(|w| {
+        let watches = &mut w.borrow_mut().1;
+        let mut ready = fds.iter();
+        let (run, keep): (Vec<_>, Vec<_>) = std::mem::take(watches)
+            .into_iter()
+            .partition(|_| ready.next().is_some_and(|fd| fd.revents != 0));
+        *watches = keep;
+        run.into_iter().map(|w| w.run).collect()
+    })
+}
+
+/// The next due timer's callback, re-armed first if it repeats.
+fn due_timer() -> Option<v8::Global<v8::Function>> {
+    TIMERS.with(|t| {
+        let t = &mut *t.borrow_mut();
+        let (due, id) = t.order.keys().next().copied()?;
+        if due > Instant::now() {
+            return None;
+        }
+        t.order.remove(&(due, id));
+        let timer = t.by_id.get_mut(&id)?;
+        match timer.every {
+            Some(every) => {
+                timer.due = Instant::now() + every;
+                t.order.insert((timer.due, id), ());
+                Some(timer.run.clone())
+            }
+            None => Some(t.by_id.remove(&id)?.run),
+        }
+    })
+}
+
+/// Runs timers and socket callbacks until none that is ref'd remains. Returns the exit status.
 pub(crate) fn run_loop(scope: Scope) -> i32 {
     loop {
         scope.perform_microtask_checkpoint();
@@ -333,34 +413,13 @@ pub(crate) fn run_loop(scope: Scope) -> i32 {
         if !pending() {
             return 0;
         }
-        let Some((due, id)) = TIMERS.with(|t| t.borrow().order.keys().next().copied()) else {
-            return 0;
-        };
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        let run = TIMERS.with(|t| {
-            let t = &mut *t.borrow_mut();
-            t.order.remove(&(due, id));
-            let timer = t.by_id.get_mut(&id)?;
-            Some(match timer.every {
-                Some(every) => {
-                    timer.due = Instant::now() + every;
-                    t.order.insert((timer.due, id), ());
-                    timer.run.clone()
-                }
-                None => t.by_id.remove(&id)?.run,
-            })
-        });
-        let Some(run) = run else { continue };
-        v8::scope!(let turn, scope);
-        v8::tc_scope!(let tc, turn);
-        let run = v8::Local::new(tc, &run);
-        let this = v8::undefined(tc).into();
-        if run.call(tc, this, &[]).is_none() {
-            let why = tc
-                .stack_trace()
-                .or_else(|| tc.exception())
-                .map(|e| e.to_rust_string_lossy(tc));
-            uncaught(&why.unwrap_or_default());
+        let next = TIMERS.with(|t| t.borrow().order.keys().next().map(|k| k.0));
+        for run in wait_io(next.map(|due| due.saturating_duration_since(Instant::now()))) {
+            turn(scope, &run);
+        }
+        // one timer a turn, so sockets are polled between timers
+        if let Some(run) = due_timer() {
+            turn(scope, &run);
         }
     }
 }

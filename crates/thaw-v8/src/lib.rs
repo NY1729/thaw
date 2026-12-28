@@ -3,6 +3,23 @@
 
 mod abi;
 mod host;
+// shared with thaw-js: neither file names an engine type
+#[path = "../../thaw-js/src/hexcodec.rs"]
+#[allow(dead_code)]
+mod hexcodec;
+#[path = "../../thaw-js/src/net.rs"]
+#[allow(dead_code)]
+mod net;
+mod sockets;
+mod zlib {
+    pub(crate) use crate::hexcodec::{hex_decode, hex_encode};
+}
+/// What `net.rs` asks of TLS when the build has none.
+mod tls {
+    pub(crate) fn socket_option(_: u32, _: &str, _: bool, _: u32) -> Option<std::io::Result<()>> {
+        None
+    }
+}
 
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
