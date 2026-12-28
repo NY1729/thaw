@@ -1,0 +1,5 @@
+{
+  "name": "class extends http.Agent keeps instanceof, overrides and super; net and http Server bases build",
+  "expect": "matched",
+  "source": "import http from 'node:http';\nimport { Server } from 'node:net';\nlet created = 0;\nclass Pool extends http.Agent {\n  createConnection(options: any, cb: any): any { created++; return super.createConnection(options, cb); }\n  getName(options: any): string { return 'pool:' + super.getName(options); }\n}\nclass Tcp extends Server {}\nclass Web extends http.Server {}\nfunction main(): void {\n  const agent = new Pool({ keepAlive: false });\n  console.log(agent instanceof http.Agent, agent instanceof Pool, agent.getName({ host: 'h', port: 1 }));\n  console.log(new Tcp() instanceof Server, new Web() instanceof http.Server);\n  const server = http.createServer((req: any, res: any) => res.end('hi'));\n  server.listen(0, () => {\n    http.get({ agent: agent, port: server.address().port }, (res: any) => {\n      res.resume();\n      res.on('end', () => { console.log('created', created); server.close(); });\n    });\n  });\n}\n"
+}

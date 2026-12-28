@@ -2525,7 +2525,10 @@ impl<'a> FnLowerer<'a> {
                     // result, so it crosses as a live accessor projection (a getter runs per read).
                     let has_accessor = fields.iter().any(|(name, _)|
                         name.starts_with("__thaw_getter_") || name.starts_with("__thaw_setter_"));
-                    if !live && !has_accessor {
+                    // `{ agent: subclassInstance }`: the field must cross as its JS base instance, not as data.
+                    // ponytail: direct fields only; deeper nesting still snapshots.
+                    let has_base_field = fields.iter().any(|(_, ty)| has_js_base(ty));
+                    if !live && !has_accessor && !has_base_field {
                         return self.wrap_native_value_as_json(value, actual.clone());
                     }
                     let projected = self.lower_fixed_object_as_dynamic_accessor_object(value, fields, false, live, false)?;

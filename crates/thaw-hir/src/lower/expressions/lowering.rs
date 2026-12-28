@@ -2920,10 +2920,13 @@ impl<'a> FnLowerer<'a> {
                         self.signatures.get(&class_constructor_symbol(name)).is_some_and(|signature| !signature.is_extern)
                     }) {
                         if let HirType::Object(fields) = &value_type {
+                            // `http.Agent` arrives as the module's constructor symbol: compare its full key.
+                            let key = crate::lower::imported_class_key(class.sym.as_ref());
                             let answer = fields.first()
                                 .and_then(|(marker, _)| marker.strip_prefix("__thaw_class_identity_\u{1e}"))
-                                .is_some_and(|chain| chain.split('\u{1f}').any(|entry| {
-                                    entry.rsplit_once("::").is_some_and(|(_, simple)| simple == class.sym.as_ref())
+                                .is_some_and(|chain| chain.split('\u{1f}').any(|entry| match &key {
+                                    Some(key) => entry == key,
+                                    None => entry.rsplit_once("::").is_some_and(|(_, simple)| simple == class.sym.as_ref()),
                                 }));
                             if !answer {
                                 // an ancestor of the base (`Readable` for a `Transform` subclass): the realm knows the chain
