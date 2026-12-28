@@ -538,6 +538,15 @@ fn is_plain_value_expr(expr: &HirExpr) -> bool {
         HirExpr::TypedIndex(array, index, _) => {
             is_plain_value_expr(array) && is_plain_value_expr(index)
         }
+        // Json reads and conversions: runtime calls with their own error checks, no control flow of the body's.
+        HirExpr::JsonAsNumber(inner)
+        | HirExpr::JsonAsString(inner)
+        | HirExpr::JsonAsBool(inner)
+        | HirExpr::JsonGet(inner, _)
+        | HirExpr::TypedClosure(_, inner) => is_plain_value_expr(inner),
+        HirExpr::JsonKey(object, key) | HirExpr::JsonIndex(object, key) => {
+            is_plain_value_expr(object) && is_plain_value_expr(key)
+        }
         // Compound field/element writes (`b[i].vx -= e`) bind their receiver in an IIFE.
         HirExpr::PropAssign(object, _, _, value) => {
             is_plain_value_expr(object) && is_plain_value_expr(value)
