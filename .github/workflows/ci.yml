@@ -241,8 +241,9 @@ jobs:
           cp -r crates/thaw-v8/tests/package "$RUNNER_TEMP/package"
           gzip -n -k "$RUNNER_TEMP/package/thaw_modules/probe/bundle.js"
           thaw_bin="$PWD/$thaw"
-          (cd "$RUNNER_TEMP/package" && $thaw_bin build probe.ts -o probe --engine=v8)
-          test "$(timeout 30 "$RUNNER_TEMP/package/probe")" = 42
+          (cd "$RUNNER_TEMP/package" && $thaw_bin build probe.ts -o probe --engine=v8 2> build.log)
+          grep -F '1 callback(s) run as JavaScript' "$RUNNER_TEMP/package/build.log"
+          test "$(timeout 30 "$RUNNER_TEMP/package/probe")" = "$(printf '42\n21')"
           # the deployed form: the runtime library beside the program, the build cache out of reach
           mkdir "$RUNNER_TEMP/bundle"
           $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/bundle/smoke" --engine=v8 --bundle

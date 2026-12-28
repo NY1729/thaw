@@ -20,6 +20,11 @@ thaw-hir = { version = "0.1.0", path = "../thaw-hir" }
 thaw-llvm = { version = "0.1.0", path = "../thaw-llvm" }
 thaw-parser = { version = "0.1.0", path = "../thaw-parser" }
 thaw-registry = { version = "0.1.0", path = "../thaw-registry" }
+swc_common = "26.0.0"
+swc_ecma_ast = "29.0.0"
+swc_ecma_codegen = "32"
+swc_ecma_transforms_base = "49"
+swc_ecma_transforms_typescript = "55"
 swc_ecma_visit = "29.0.0"
 serde_json = "1"
 # `intl`, `wasm`: the eligibility scan must see the same `Intl` / `WebAssembly` globals a program built with the feature runs on.
