@@ -54,6 +54,13 @@ const CLASS_BASE_GLOBAL_PREFIX: &str = "__thaw_class_base_";
 /// `value::<global>`: the base key of a class whose base is that constant's value, not a `<pkg>::<Class>` export.
 const VALUE_BASE_KEY_PREFIX: &str = "value::";
 
+fn hex_text(hex: &str) -> Option<String> {
+    let bytes = (0..hex.len() / 2)
+        .map(|index| u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// The base constructor handle named by a JS-base key.
 fn js_base_value(key: &str) -> HirExpr {
     match key.strip_prefix(VALUE_BASE_KEY_PREFIX) {
@@ -90,6 +97,14 @@ fn hoist_class_base_values(module: &mut Module) {
     for mut item in std::mem::take(&mut module.body) {
         if let ModuleItem::Stmt(Stmt::Decl(Decl::Class(declaration))) = &mut item {
             if let Some(base) = &mut declaration.class.super_class {
+                // A module class that only exists as a value wrapper (`net.Server`): the base is the live class,
+                // read by the `module::Class` key in the wrapper's name.
+                if let Some(key) = match base.as_ref() {
+                    Expr::Ident(ident) => ident.sym.strip_prefix("__thaw_typed_wrapper_tjs_").and_then(hex_text),
+                    _ => None,
+                } {
+                    **base = capture_snippet_expr(&format!("getDynamicValue({key:?})"));
+                }
                 let value_base = match base.as_ref() {
                     Expr::Ident(ident) => {
                         let name = ident.sym.as_ref();

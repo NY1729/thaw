@@ -157,3 +157,15 @@ fn js_base_instanceof_an_imported_ancestor_asks_the_realm() {
     let main = js_base_dump(&program, "main");
     assert!(main.contains("__thaw_instanceof_dynamic_value_by_name") && main.contains("Readable"), "{main}");
 }
+
+#[test]
+fn js_base_super_method_call_runs_the_base_prototype_method() {
+    // Not `this.__thaw_base.push(..)`: that dispatches back to the override and recurses.
+    let base = js_base_ctor("stream::Transform");
+    let program = lower(&format!(
+        r#"class T extends {base} {{ push(x: any): boolean {{ return super.push(x); }} }}
+        function main(): void {{ new T(); }}"#
+    ));
+    let method = js_base_dump(&program, &class_method_symbol("T", "push"));
+    assert!(method.contains("prototype"), "{method}");
+}
