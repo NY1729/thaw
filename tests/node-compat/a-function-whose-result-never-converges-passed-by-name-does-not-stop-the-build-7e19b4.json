@@ -1,0 +1,6 @@
+{
+  "name": "a function whose result never converges, passed by name, does not stop the build",
+  "expect": "matched",
+  "javascript": true,
+  "source": "import http from 'node:http';\nimport net from 'node:net';\n\nfunction get(fn) { return Promise.resolve(typeof fn); }\n\nconst server = http.createServer(function(req, res) {}).listen(0, '127.0.0.1', async () => {\n    console.log(await get(createConnection));\n    console.log(await get(createConnectionAsync));\n    console.log(await get(createConnectionBoth1));\n    console.log(await get(createConnectionBoth2));\n    server.close();\n  });\nfunction createConnection() { return net.createConnection(server.address().port, '127.0.0.1'); }\nfunction createConnectionAsync(options, cb) {}\nfunction createConnectionBoth1(options, cb) {\n    const socket = net.createConnection(server.address().port, '127.0.0.1');\n    return socket;\n  }\nfunction createConnectionBoth2(options, cb) {\n    const socket = net.createConnection(server.address().port, '127.0.0.1');\n    cb(null, socket);\n    return socket;\n  }\nfunction main() {}\nmain();\n"
+}

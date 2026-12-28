@@ -1558,7 +1558,12 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
                 } else if assertion_function {
                     HirType::Void
                 } else if func.return_type.is_none() && !is_extern {
-                    HirType::Dynamic
+                    // Nothing to infer without a `return <value>`: known up front, so `test(run)` inside
+                    // `run` does not pin a parameter to `Function([], Dynamic)`.
+                    match &func.body {
+                        Some(body) if !func.is_async && !crate::lower::function_body_returns_a_value(body) => HirType::Void,
+                        _ => HirType::Dynamic,
+                    }
                 } else {
                     lower_fn_return_type(
                         func.is_async,
@@ -2881,13 +2886,6 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
                     // A generator whose yield type has not converged yet (`numbers(3)` before `numbers` is
                     // inferred) would pin the parameter to `Generator<Dynamic>` for good; wait for a later round.
                     if hir_type_mentions_generator(&actual) && hir_type_contains_dynamic(&actual) {
-                        continue;
-                    }
-                    // Likewise a function passed by name before its own signature has converged (`test(run)`
-                    // inside `run`): `Function([], Dynamic)` would reach codegen.
-                    if matches!(actual, HirType::Function(..) | HirType::CallableFunction(..))
-                        && hir_type_contains_dynamic(&actual)
-                    {
                         continue;
                     }
                     let is_extern = signatures[&callee].is_extern;
