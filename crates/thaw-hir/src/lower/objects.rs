@@ -2626,19 +2626,26 @@ impl<'a> FnLowerer<'a> {
             // absent state of an `Optional`, same as a missing key.
             HirType::Optional(payload) => {
                 let none = || HirStmt::Return(Some(HirExpr::OptionalNone(payload.as_ref().clone())));
+                // read once: each `raw` is a lookup that boxes the value
+                let value_name = format!("__thaw_dictionary_value_{}", self.next_binding);
+                self.next_binding += 1;
+                let value = HirExpr::Var(value_name.clone());
                 HirExpr::Block(vec![HirStmt::If(
                     has_own,
-                    vec![HirStmt::If(
-                        HirExpr::Call(
-                            Box::new(HirExpr::Var("__thaw_json_is_undefined".into())),
-                            vec![raw.clone()],
+                    vec![
+                        HirStmt::Let(value_name, HirType::Json, raw),
+                        HirStmt::If(
+                            HirExpr::Call(
+                                Box::new(HirExpr::Var("__thaw_json_is_undefined".into())),
+                                vec![value.clone()],
+                            ),
+                            vec![none()],
+                            vec![HirStmt::Return(Some(HirExpr::OptionalSome(
+                                Box::new(Self::dictionary_value_from_json(value, payload)?),
+                                payload.as_ref().clone(),
+                            )))],
                         ),
-                        vec![none()],
-                        vec![HirStmt::Return(Some(HirExpr::OptionalSome(
-                            Box::new(Self::dictionary_value_from_json(raw, payload)?),
-                            payload.as_ref().clone(),
-                        )))],
-                    )],
+                    ],
                     vec![none()],
                 )])
             }
