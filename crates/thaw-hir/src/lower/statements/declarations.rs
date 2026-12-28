@@ -1294,7 +1294,7 @@ impl<'a> FnLowerer<'a> {
                                 } else {
                                     signature.ret.clone()
                                 };
-                                HirExpr::FunctionRef(source, signature.params.clone(), ret)
+                                self.function_ref_value(source, signature.params.clone(), ret)
                             }
                         }
                     }

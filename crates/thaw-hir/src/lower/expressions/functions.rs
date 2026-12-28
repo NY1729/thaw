@@ -56,12 +56,26 @@ impl<'a> FnLowerer<'a> {
         Ok(name_function_value(closure, name, expression.function.is_async, expression.function.is_generator))
     }
 
-    /// A declared `function f(this: any, ...)` as a dynamic value is the same receiver-taking closure a
-    /// function expression is, so the call site's `this` reaches it.
-    // ponytail: each store is a new closure (`o.f === o.g` for one `f` is false); cache per symbol if needed.
-    // `this: any` only: a typed receiver would need a native object the dynamic one is not.
-    fn this_function_value(&mut self, symbol: Symbol, physical: &[HirType], ret: HirType) -> HirExpr {
-        let receiver = physical[0].clone();
+    /// The value of a bare reference to a declared function. One with a `this` parameter is the same
+    /// receiver-taking closure a function expression is, so the call site's `this` reaches it and the
+    /// arguments are not shifted into the receiver. It aliases the plain `FunctionRef`, so every
+    /// reference to one function compares identical.
+    pub(in crate::lower) fn function_ref_value(
+        &self,
+        symbol: Symbol,
+        physical: Vec<HirType>,
+        ret: HirType,
+    ) -> HirExpr {
+        let plain = HirExpr::FunctionRef(symbol.clone(), physical.clone(), ret.clone());
+        if !self.signatures.get(&symbol).is_some_and(|signature| signature.uses_this) {
+            return plain;
+        }
+        // A typed receiver has a variant reading `this` from the tagged receiver itself.
+        let variant = receiver_variant_symbol(&symbol);
+        let (target, receiver) = match self.signatures.get(&variant).map(|variant| &variant.params[0]) {
+            Some(HirType::NonArrowReceiver(receiver)) => (variant.clone(), receiver.as_ref().clone()),
+            _ => (symbol.clone(), physical[0].clone()),
+        };
         // The name `infer_expr_type` recognises as the receiver parameter.
         let this_name = "__thaw_this".to_string();
         let mut params = vec![HirParam {
@@ -72,24 +86,56 @@ impl<'a> FnLowerer<'a> {
             name: format!("__thaw_function_argument_{index}"),
             ty: ty.clone(),
         }));
-        let mut arguments = vec![HirExpr::NonArrowThis {
-            payload: Box::new(HirExpr::Var(this_name)),
-            declared: receiver,
-            access: NonArrowThisAccess::Value,
+        let mut arguments = vec![if target == symbol {
+            HirExpr::NonArrowThis {
+                payload: Box::new(HirExpr::Var(this_name)),
+                access: if receiver == HirType::Json {
+                    NonArrowThisAccess::Value
+                } else {
+                    NonArrowThisAccess::TypedValue
+                },
+                declared: receiver.clone(),
+            }
+        } else {
+            HirExpr::Var(this_name)
         }];
         arguments.extend(params[1..].iter().map(|param| HirExpr::Var(param.name.clone())));
-        let call = HirExpr::Call(Box::new(HirExpr::Var(symbol)), arguments);
+        let call = HirExpr::Call(Box::new(HirExpr::Var(target)), arguments);
         let body = if ret == HirType::Void {
             vec![HirStmt::Expr(call), HirStmt::Return(None)]
         } else {
             vec![HirStmt::Return(Some(call))]
         };
-        HirExpr::NonArrowFunction(Box::new(HirExpr::Lambda(
+        // Optional and rest parameters keep their callable shape when the ABI is unchanged.
+        let visible = match self.logical_function_ref_type(&symbol, &physical, &ret) {
+            HirType::CallableFunction(fixed, optional, rest, ret)
+                if fixed[1..] == physical[1..fixed.len()] =>
+            {
+                let optional = HirOptionalMask::from_bools(
+                    &(1..fixed.len()).map(|index| optional.contains(index)).collect::<Vec<_>>(),
+                );
+                HirType::CallableFunction(fixed[1..].to_vec(), optional, rest, ret)
+            }
+            _ => HirType::Function(physical[1..].to_vec(), Box::new(ret.clone())),
+        };
+        let closure = HirExpr::NonArrowFunction(Box::new(HirExpr::Lambda(
             Vec::new(),
             params,
             ret,
             Box::new(HirExpr::Block(body)),
-        )))
+        )));
+        // Named here: a new closure would otherwise take the name of the binding it is stored in.
+        let display = symbol.strip_prefix("__thawmod").and_then(|rest| rest.split_once('_'))
+            .map_or(symbol.as_str(), |(_, name)| name);
+        let is_async = self.signatures.get(&symbol).is_some_and(|signature| signature.is_async);
+        let closure = name_function_value(closure, Some(display.to_string()), is_async, false);
+        HirExpr::TypedClosure(
+            HirType::FunctionWithThis(Box::new(receiver), Box::new(visible)),
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_closure_alias".into())),
+                vec![closure, plain],
+            )),
+        )
     }
 
     fn function_expression_receiver_type(

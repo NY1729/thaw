@@ -3144,6 +3144,35 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
         ));
     }
 
+    // A function with a typed `this` also gets a body that reads `this` from whatever receiver it is
+    // handed (as a function expression does), for use as a value on a dynamic object.
+    let mut receiver_variants = Vec::new();
+    for fn_decl in &fn_decls {
+        let name = fn_decl.ident.sym.to_string();
+        let mut signature = signatures[&name].clone();
+        if fn_decl.function.this_param.is_none()
+            || !signature.generic_type_params.is_empty()
+            || !matches!(signature.params[0], HirType::Object(_))
+        {
+            continue;
+        }
+        // The dynamic receiver the same function expression would take.
+        signature.params[0] = HirType::NonArrowReceiver(Box::new(HirType::Json));
+        let variant = receiver_variant_symbol(&name);
+        signatures.insert(variant.clone(), signature);
+        let mut renamed = (*fn_decl).clone();
+        renamed.ident.sym = variant.clone().into();
+        match lower_fn_decl(
+            &renamed, &signatures, &interfaces, &generic_interfaces, &enum_values,
+            &enum_reverse_values, &global_types, &immutable_globals, None,
+        ) {
+            Ok(function) => receiver_variants.push(function),
+            // ponytail: a body using `this` as a whole typed value keeps the native receiver only.
+            Err(_) => {
+                signatures.remove(&variant);
+            }
+        }
+    }
     let mut globals = lower_global_decls(
         &global_decls,
         &global_types,
@@ -3270,6 +3299,8 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
         )?);
     }
     specialized.extend(inherited_class_functions);
+    // Last: nothing may find a source function by position behind these.
+    specialized.extend(receiver_variants);
     let mut pending = generic_instantiations
         .iter()
         .flat_map(|(name, instances)| instances.iter().cloned().map(|types| (name.clone(), types)))

@@ -571,21 +571,8 @@ impl<'a> FnLowerer<'a> {
             return Ok(None);
         }
         if operation_name == "bind" {
-            let mut args = vec![swc_ecma_ast::ExprOrSpread {
-                spread: None,
-                expr: Box::new(Expr::Lit(Lit::Bool(swc_ecma_ast::Bool {
-                    span: call.span,
-                    value: false,
-                }))),
-            }];
-            args.extend_from_slice(&call.args);
-            return self.lower_function_bind(&CallExpr {
-                span: call.span,
-                ctxt: call.ctxt,
-                callee: call.callee.clone(),
-                args,
-                type_args: call.type_args.clone(),
-            });
+            // The function's value already takes its receiver, as a function expression does.
+            return self.lower_function_bind(call);
         }
         let Some((this_argument, supplied)) = call.args.split_first() else {
             return Err(format!("function `{symbol}.{operation_name}` expects a thisArg"));

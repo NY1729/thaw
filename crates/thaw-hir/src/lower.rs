@@ -402,6 +402,11 @@ impl Visit for ThisUseCollector {
     }
 }
 
+/// The symbol of the dynamic-receiver body of a declared function with a typed `this`.
+fn receiver_variant_symbol(name: &str) -> Symbol {
+    format!("{name}__thaw_receiver")
+}
+
 fn function_uses_this(function: &swc_ecma_ast::Function) -> bool {
     let mut collector = ThisUseCollector::default();
     function.visit_with(&mut collector);
