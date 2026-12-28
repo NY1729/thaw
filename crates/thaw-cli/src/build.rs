@@ -1394,10 +1394,19 @@ fn build_with_native_mode_routed(
     // one arena) when the program uses the JS engine. Default features only; napi and
     // runtime features fall back to the static archives, with a notice.
     let needs_intl = runtime_features.contains("intl") || compiler.uses_intl();
-    let other_features = runtime_features.iter().any(|f| *f != "intl");
     let forced_variant = RT_VARIANT_OVERRIDE.with(std::cell::Cell::get);
     // V8 is ~50 MB: a V8 program links it as a shared library unless `--static` asks otherwise.
     let v8 = v8_engine()?;
+    // V8 builds have none of thaw-js's optional groups (TLS, brotli, ...) yet; a program that only carries the
+    // code, as most servers do, still runs, and one that calls it fails there.
+    if v8 && compiler.uses_thaw_js() {
+        let missing: Vec<&str> = runtime_features.iter().copied().filter(|f| *f != "intl").collect();
+        if !missing.is_empty() {
+            eprintln!("thaw: --engine=v8: not available yet, calls into them will fail: {}", missing.join(", "));
+        }
+        runtime_features.retain(|f| *f == "intl");
+    }
+    let other_features = runtime_features.iter().any(|f| *f != "intl");
     let shared_rt = shared_rt || (v8 && compiler.uses_thaw_js() && !static_link);
     let rt_variant = if shared_rt && !static_link && !uses_napi && lib_mode.is_none() {
         shared_rt_variant(needs_intl, other_features, forced_variant)?
@@ -1422,15 +1431,12 @@ fn build_with_native_mode_routed(
         }
     }
     if v8 {
-        let js = compiler.uses_thaw_js();
         let unsupported = if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             Some("targets other than Linux x86-64".to_string())
         } else if lib_mode.is_some() {
             Some("`thaw lib`".to_string())
         } else if uses_napi {
             Some("native addons".to_string())
-        } else if js && !runtime_features.is_empty() {
-            Some(format!("the runtime features {runtime_features:?}"))
         } else {
             None
         };
