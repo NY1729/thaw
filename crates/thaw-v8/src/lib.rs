@@ -1,0 +1,173 @@
+//! V8 backend of the `thaw_tjs_*` C ABI that compiled programs link (stage S0: `loadScript` and `callDynamic`
+//! for primitives and JSON). Every other symbol of the ABI aborts naming itself (`abi.rs`).
+
+mod abi;
+mod host;
+
+use std::cell::RefCell;
+use std::mem::ManuallyDrop;
+use std::sync::Once;
+
+/// One isolate and context per thread.
+struct Runtime {
+    // Never disposed: tearing V8 down from a thread-local destructor at process exit is not safe.
+    isolate: ManuallyDrop<v8::OwnedIsolate>,
+    context: ManuallyDrop<v8::Global<v8::Context>>,
+    call: ManuallyDrop<v8::Global<v8::Function>>,
+}
+
+thread_local! {
+    static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+}
+
+impl Runtime {
+    fn new() -> Self {
+        static PLATFORM: Once = Once::new();
+        PLATFORM.call_once(|| {
+            v8::V8::initialize_platform(v8::new_default_platform(0, false).make_shared());
+            v8::V8::initialize();
+        });
+        let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        let (context, call) = {
+            v8::scope!(let handles, &mut isolate);
+            let context = v8::Context::new(handles, Default::default());
+            let scope = &mut v8::ContextScope::new(handles, context);
+            host::install(scope);
+            let call = run(scope, include_str!("../js/wire.js")).expect("wire.js");
+            let call = v8::Local::<v8::Function>::try_from(call).expect("wire.js is a function");
+            (
+                v8::Global::new(scope, context),
+                v8::Global::new(scope, call),
+            )
+        };
+        Self {
+            isolate: ManuallyDrop::new(isolate),
+            context: ManuallyDrop::new(context),
+            call: ManuallyDrop::new(call),
+        }
+    }
+}
+
+fn run<'s>(scope: &mut v8::PinScope<'s, '_>, source: &str) -> Option<v8::Local<'s, v8::Value>> {
+    let source = v8::String::new(scope, source)?;
+    v8::Script::compile(scope, source, None)?.run(scope)
+}
+
+/// The error text compiled code receives: `\u{1}name\u{1}message` (its framing of a thrown `Error`) for an
+/// object with a string `message`, else `String(exception)`.
+fn thrown(scope: &mut v8::PinScope, exception: Option<v8::Local<v8::Value>>) -> String {
+    let Some(exception) = exception else {
+        return "JavaScript execution failed".into();
+    };
+    let framed = v8::Local::<v8::Object>::try_from(exception)
+        .ok()
+        .and_then(|object| {
+            let field = &mut |name: &str| {
+                let key = v8::String::new(scope, name)?;
+                let value = object.get(scope, key.into())?;
+                value.is_string().then(|| value.to_rust_string_lossy(scope))
+            };
+            let message = field("message")?;
+            let name = field("name").unwrap_or_else(|| "Error".into());
+            Some(format!("\u{1}{name}\u{1}{message}"))
+        });
+    framed.unwrap_or_else(|| exception.to_rust_string_lossy(scope))
+}
+
+/// Runs `work` in this thread's context. Not reentrant: S0 has no host functions that call back into compiled code.
+fn with_runtime<T>(
+    work: impl FnOnce(&mut v8::PinScope, &v8::Global<v8::Function>) -> Option<T>,
+) -> Result<T, String> {
+    RUNTIME.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let Runtime {
+            isolate,
+            context,
+            call,
+        } = cell.get_or_insert_with(Runtime::new);
+        v8::scope!(let handles, &mut **isolate);
+        let context = v8::Local::new(handles, &**context);
+        let scope = &mut v8::ContextScope::new(handles, context);
+        v8::tc_scope!(let scope, scope);
+        match work(scope, call) {
+            Some(value) => Ok(value),
+            None => {
+                let exception = scope.exception();
+                Err(thrown(scope, exception))
+            }
+        }
+    })
+}
+
+fn load(source: &str) -> Result<(), String> {
+    with_runtime(|scope, _| run(scope, source).map(drop))
+}
+
+fn call(name: &str, wire: &str) -> Result<String, String> {
+    with_runtime(|scope, call| {
+        let call = v8::Local::new(scope, call);
+        let name = v8::String::new(scope, name)?;
+        let wire = v8::String::new(scope, wire)?;
+        let receiver = v8::undefined(scope);
+        let result = call.call(scope, receiver.into(), &[name.into(), wire.into()])?;
+        Some(result.to_rust_string_lossy(scope))
+    })
+}
+
+/// Runs this thread's pending jobs and timers to the end; the exit status.
+fn run_event_loop() -> i32 {
+    RUNTIME.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let Some(Runtime {
+            isolate, context, ..
+        }) = cell.as_mut()
+        else {
+            return 0;
+        };
+        v8::scope!(let handles, &mut **isolate);
+        let context = v8::Local::new(handles, &**context);
+        let scope = &mut v8::ContextScope::new(handles, context);
+        host::run_loop(scope)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn loads_a_script_and_calls_it_with_primitives_and_json() {
+        super::load("globalThis.lib = { add(a, b) { return { sum: a + b.n, list: b.list, self: this === lib }; } };")
+            .unwrap();
+        let wire = r#"{"root":{"r":0},"nodes":[{"a":[{"v":1},{"r":1}]},{"o":[["n",{"v":2},7],["list",{"r":2},7]]},{"a":[{"v":"x"},{"nf":"NaN"}]}]}"#;
+        assert_eq!(
+            super::call("lib.add", wire).unwrap(),
+            r#"{"root":{"r":0},"nodes":[{"o":[["sum",{"v":3},7],["list",{"r":1},7],["self",{"v":true},7]]},{"a":[{"v":"x"},{"nf":"NaN"}]}],"leases":[],"napiLeases":[]}"#
+        );
+        let error = super::call("missing", r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap_err();
+        assert_eq!(error, "\u{1}TypeError\u{1}missing is not a function");
+    }
+
+    #[test]
+    fn web_globals_and_timers_behave_as_in_node() {
+        super::load(include_str!("../tests/globals.js")).unwrap();
+        assert_eq!(super::run_event_loop(), 0);
+        let out = super::call("report", r#"{"root":{"r":0},"nodes":[{"a":[]}]}"#).unwrap();
+        let expected = include_str!("../tests/globals.expected").trim_end();
+        let got: serde_free::Text = serde_free::root_string(&out);
+        assert_eq!(got.0, expected);
+    }
+
+    /// The one string a wire result holds, without a JSON crate.
+    mod serde_free {
+        pub struct Text(pub String);
+        pub fn root_string(wire: &str) -> Text {
+            let body = wire.strip_prefix(r#"{"root":{"v":""#).expect(wire);
+            let body = &body[..body.find(r#""},"nodes""#).expect(wire)];
+            Text(
+                body.replace("\\n", "\n")
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\"),
+            )
+        }
+    }
+}

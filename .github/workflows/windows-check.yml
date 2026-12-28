@@ -93,7 +93,7 @@ jobs:
       - name: cargo check
         run: |
           set -o pipefail
-          cargo check --workspace --all-targets --keep-going --message-format short 2>&1 | tee check.log
+          cargo check --workspace --exclude thaw-v8 --all-targets --keep-going --message-format short 2>&1 | tee check.log
       - name: Summarize errors
         if: always()
         run: |

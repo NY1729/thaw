@@ -139,7 +139,7 @@ jobs:
           echo "LD_LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
       - name: Run clippy
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --exclude thaw-v8 --all-targets -- -D warnings
       - name: Collect diagnostics
         if: always()
         run: |
@@ -161,6 +161,94 @@ jobs:
           name: diagnostics-clippy-${{ strategy.job-index }}
           path: ${{ runner.temp }}/diagnostics
           if-no-files-found: ignore
+
+  # The experimental V8 backend (`thaw build --engine=v8`), the only job that needs the prebuilt V8 archive; every
+  # `--workspace` command elsewhere excludes thaw-v8. The archive is the official rusty_v8 release asset for the
+  # `v8` version pinned in crates/thaw-v8/Cargo.toml.
+  thaw-v8:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      RUSTY_V8_ARCHIVE: ${{ github.workspace }}/.rusty-v8/librusty_v8.a.gz
+      V8_URL: https://github.com/denoland/rusty_v8/releases/download/v158.1.0/librusty_v8_release_x86_64-unknown-linux-gnu.a.gz
+      V8_SHA256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust components
+        run: rustup component add clippy
+      - name: Cache the V8 archive
+        uses: actions/cache@v4
+        with:
+          path: .rusty-v8
+          key: rusty-v8-c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
+      - name: Fetch and verify the V8 archive
+        run: |
+          mkdir -p .rusty-v8
+          [[ -f "$RUSTY_V8_ARCHIVE" ]] || curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors -o "$RUSTY_V8_ARCHIVE" "$V8_URL"
+          echo "$V8_SHA256  $RUSTY_V8_ARCHIVE" | sha256sum -c -
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: thaw-v8-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**') }}
+          restore-keys: |
+            thaw-v8-${{ runner.os }}-
+      - name: Restore LLVM 22 cache
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm-22
+          key: llvm-22.1.8-Linux-X64-df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384
+      - name: Install LLVM 22
+        env:
+          LLVM_ASSET: LLVM-22.1.8-Linux-X64.tar.xz
+          LLVM_SHA256: df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384
+        run: |
+          prefix="$HOME/llvm-22"
+          if [[ ! -x "$prefix/bin/llvm-config" ]]; then
+            # Extract into a scratch directory and move it into place, so an
+            # interrupted download or extraction never leaves a partial tree
+            # that the cache would then save.
+            work=$(mktemp -d "$HOME/llvm-install.XXXXXX")
+            curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 600 \
+              -o "$work/llvm.tar.xz" "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/$LLVM_ASSET"
+            echo "$LLVM_SHA256  $work/llvm.tar.xz" | sha256sum -c -
+            mkdir "$work/extract"
+            tar -xJf "$work/llvm.tar.xz" -C "$work/extract" --strip-components=1
+            rm -f "$work/llvm.tar.xz"
+            rm -rf "$prefix"
+            mv "$work/extract" "$prefix"
+            rm -rf "$work"
+          fi
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
+      - name: Clippy and unit tests
+        run: |
+          cargo clippy --release -p thaw-v8 --all-targets -- -D warnings
+          cargo test --release -p thaw-v8
+      - name: Build and run a program on V8
+        run: |
+          cargo build --release -p thaw-cli
+          thaw=target/release/thaw
+          $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/smoke" --engine=v8
+          "$RUNNER_TEMP/smoke" | diff crates/thaw-v8/tests/smoke.expected -
+          # the deployed form: the runtime library beside the program, the build cache out of reach
+          mkdir "$RUNNER_TEMP/bundle"
+          $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/bundle/smoke" --engine=v8 --bundle
+          test -f "$RUNNER_TEMP/bundle/libthaw_rt_v8.so.1"
+          "$RUNNER_TEMP/bundle/smoke" | diff crates/thaw-v8/tests/smoke.expected -
+          # unsupported combinations are refused, not silently built on another engine
+          if THAW_ENGINE=nope $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/rejected" 2> "$RUNNER_TEMP/rejected.log"; then exit 1; fi
+          grep -F -e 'unknown engine' "$RUNNER_TEMP/rejected.log"
+          {
+            echo "program: $(stat -c %s "$RUNNER_TEMP/smoke") bytes"
+            echo "libthaw_v8.a: $(stat -c %s target/release/libthaw_v8.a) bytes"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   node-compat:
     strategy:
@@ -637,7 +725,7 @@ jobs:
           restore-keys: |
             thaw-runtime-${{ runner.os }}-
       - name: Run tests
-        run: cargo test --workspace --exclude thaw-cli --exclude thaw-llvm --exclude thaw-registry --exclude thaw-js
+        run: cargo test --workspace --exclude thaw-cli --exclude thaw-llvm --exclude thaw-registry --exclude thaw-js --exclude thaw-v8
       - name: Collect diagnostics
         if: always()
         run: |

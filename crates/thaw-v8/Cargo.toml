@@ -1,0 +1,16 @@
+[package]
+name = "thaw-v8"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Experimental V8 backend of the thaw_tjs_* C ABI (`thaw build --engine=v8`)"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+# Not a default member of the workspace: building it needs the pinned rusty_v8 archive.
+# The V8 sandbox stays off (compiled code shares Buffer memory with JS).
+[dependencies]
+v8 = "=158.1.0"
+thaw-arena = { path = "../thaw-arena" }
+url = "2.5.8"
