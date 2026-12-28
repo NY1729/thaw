@@ -3240,7 +3240,13 @@ impl<'a> FnLowerer<'a> {
                             Box::new(HirExpr::Lit(HirLit::F64(1.0))),
                         )),
                     );
-                    let mut body = vec![binding_stmt];
+                    let mut body = Vec::new();
+                    if let ForHead::VarDecl(head) = &for_in.left {
+                        if head.kind == VarDeclKind::Var {
+                            body.extend(self.var_binding_marker(std::slice::from_ref(head.as_ref())));
+                        }
+                    }
+                    body.push(binding_stmt);
                     let loop_body = self.lower_loop_body(&for_in.body)?;
                     if matches!(object_type, HirType::Json | HirType::Dictionary(_)) {
                         // A key deleted before it is reached is not visited.
