@@ -10,7 +10,7 @@ use dynasmrt::{
 
 use std::cell::Cell;
 
-use crate::builtins::PUSH;
+use crate::builtins::{CHAR_CODE_AT, FLOOR, PUSH};
 use crate::cache::Cache;
 use crate::compile::{Binary, Op, Unary};
 use crate::interp::helpers::{
@@ -948,7 +948,7 @@ pub(crate) fn compile(
             // push the frame here for a function that only binds its parameters
             Op::Call { d, base, argc } => {
                 let next_pc = at as i32 + 1;
-                // `a.push(v)` into an array with room
+                // `a.push(v)` into an array with room, `s.charCodeAt(i)` inside the string, `Math.floor(x)`
                 if argc == 1 {
                     dynasm!(a
                         ; .arch x64
@@ -962,7 +962,12 @@ pub(crate) fn compile(
                         ; jne >call
                         ; cmp BYTE [rax + CLASS_OFFSET], Class::Native as i8
                         ; jne >call
-                        ; cmp DWORD [rax + LENGTH_OFFSET], PUSH as i32
+                        ; mov ecx, [rax + LENGTH_OFFSET]
+                        ; cmp ecx, CHAR_CODE_AT as i32
+                        ; je >unit
+                        ; cmp ecx, FLOOR as i32
+                        ; je >floor
+                        ; cmp ecx, PUSH as i32
                         ; jne >call
                         ; mov rcx, [rbx + r(base) + 8]
                         ; test rcx, rdx
@@ -990,6 +995,48 @@ pub(crate) fn compile(
                         ; or rax, rdx
                         ; mov [rbx + r(d)], rax
                         ; jmp =>next
+                        ; unit:
+                        ; mov rcx, [rbx + r(base) + 8]
+                        ; test rcx, rdx
+                        ; jnz >call
+                        ; cmp rcx, 0xf
+                        ; jbe >call
+                        ; cmp BYTE [rcx - 8], STRING as i8
+                        ; jne >call
+                        ; mov rax, [rbx + r(base) + 16]
+                        ; mov rdx, rax
+                        ; shr rdx, 48
+                        ; cmp edx, tag
+                        ; jne >call
+                        // a negative index is a huge one unsigned
+                        ; mov edx, eax
+                        ; cmp rdx, [rcx]
+                        ; jae >call
+                        ; movzx eax, WORD [rcx + rdx * 2 + 8]
+                        ; mov rdx, QWORD int_tag
+                        ; or rax, rdx
+                        ; mov [rbx + r(d)], rax
+                        ; jmp =>next
+                        ; floor:
+                        ; mov rax, [rbx + r(base) + 16]
+                        ; mov rdx, rax
+                        ; shr rdx, 48
+                        ; cmp edx, tag
+                        ; jne >fraction
+                        ; mov [rbx + r(d)], rax
+                        ; jmp =>next
+                        ; fraction:
+                        ; sub edx, 2
+                        ; cmp edx, 0xfffc
+                        ; jae >call
+                        ; mov rdx, QWORD DOUBLE_OFFSET as i64
+                        ; sub rax, rdx
+                        ; movq xmm0, rax
+                        ; roundsd xmm0, xmm0, 1
+                    );
+                    number(&mut a, r(d), next);
+                    dynasm!(a
+                        ; .arch x64
                         ; call:
                     );
                 }

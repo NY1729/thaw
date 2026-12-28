@@ -746,6 +746,9 @@ pub(crate) const CALL: u32 = 0;
 pub(crate) const APPLY: u32 = 1;
 /// `Array.prototype.push`, which compiled code does itself where the array has room.
 pub(crate) const PUSH: u32 = 2;
+/// Likewise `String.prototype.charCodeAt` of a string at an index in it, and `Math.floor`.
+pub(crate) const CHAR_CODE_AT: u32 = 3;
+pub(crate) const FLOOR: u32 = 4;
 
 natives! {
     Core "call" |_, _, _, _| unreachable!("handled by the call"),
@@ -757,6 +760,14 @@ natives! {
         }
         Ok(Value::number(object(a).length as f64))
     },
+    StringProto "charCodeAt" |vm, _, this, args| {
+        let s = vm.to_string(this)?;
+        let i = number(vm, args, 0)?;
+        let i = if i.is_nan() { 0.0 } else { i.trunc() };
+        let unit = (i >= 0.0).then(|| units(s).get(i as usize).copied()).flatten();
+        Ok(unit.map_or(Value::number(f64::NAN), |u| Value::int(u as i32)))
+    },
+    Math "floor" |vm, _, _, args| math(vm, args, f64::floor),
     Core "install" |vm, _, _, args| {
         let (target, members) = (arg(args, 0), arg(args, 1));
         for key in vm.rt.enumerable(members) {
@@ -1413,7 +1424,6 @@ natives! {
     ErrorProto "toString" |vm, _, this, _| error_to_string(vm, this),
     ObjectProto "valueOf" |_, _, this, _| Ok(this),
     ArrayProto "toString" |vm, _, this, _| join(vm, this, &[]),
-    Math "floor" |vm, _, _, args| math(vm, args, f64::floor),
     Math "ceil" |vm, _, _, args| math(vm, args, f64::ceil),
     Math "abs" |vm, _, _, args| math(vm, args, f64::abs),
     Math "sqrt" |vm, _, _, args| math(vm, args, f64::sqrt),
@@ -1457,13 +1467,6 @@ natives! {
         Ok(last)
     },
     ArrayProto "join" |vm, _, this, args| join(vm, this, args),
-    StringProto "charCodeAt" |vm, _, this, args| {
-        let s = vm.to_string(this)?;
-        let i = number(vm, args, 0)?;
-        let i = if i.is_nan() { 0.0 } else { i.trunc() };
-        let unit = (i >= 0.0).then(|| units(s).get(i as usize).copied()).flatten();
-        Ok(unit.map_or(Value::number(f64::NAN), |u| Value::int(u as i32)))
-    },
     StringProto "charAt" |vm, _, this, args| {
         let s = vm.to_string(this)?;
         let i = number(vm, args, 0)?;
