@@ -1,0 +1,8 @@
+a|b|c:1,2:a|b|c :: 
+|:x:\n|
+me! \d+3\s true
+hi true own null
+0 3 b 2
+[object Number] [object String] [object Null] [object Undefined] [object Array] [object Object]
+[object Function] [object RegExp] [object Error] [object Map] [object Promise] [object Boolean]
+[object Object] own

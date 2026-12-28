@@ -260,6 +260,11 @@ impl<'a> FnLowerer<'a> {
             _ => None,
         };
         let encoding = self.buffer_encoding_argument(encoding, to_text)?;
+        // A non-string literal stringifies to one (`toString(null)` names the encoding "null").
+        let literal = literal.or_else(|| match &encoding {
+            HirExpr::Lit(HirLit::Str(text)) => Some(text.clone()),
+            _ => None,
+        });
         let Some(text) = literal.as_ref() else {
             if matches!(encoding, HirExpr::Lit(_)) {
                 return Ok(encoding);
@@ -991,7 +996,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// `throw new RangeError(<parts>)` carrying a Node `code`.
-    fn bytes_range_throw(parts: Vec<HirExpr>, code: &str) -> HirExpr {
+    pub(in crate::lower) fn bytes_range_throw(parts: Vec<HirExpr>, code: &str) -> HirExpr {
         Self::bytes_error_throw("RangeError", parts, code)
     }
 
@@ -2158,20 +2163,72 @@ impl<'a> FnLowerer<'a> {
             "`.copy()` target",
         )?;
         let target = self.as_bytes_value(target)?;
-        let offset = |lowerer: &mut Self, index: usize, default: f64| -> Result<HirExpr, String> {
-            match arguments.get(index) {
-                Some(value) => lowerer.coerce_primitive_to_number(value.clone()),
-                None => Ok(HirExpr::Lit(HirLit::F64(default))),
+        // Node's `toInteger` defaults and range checks: an absent or `undefined` offset is its default, a
+        // fraction truncates, and only a value that truncates below zero (or past the source) throws.
+        let mut names = Vec::new();
+        for (index, name) in ["targetStart", "sourceStart", "sourceEnd"].into_iter().enumerate() {
+            let default = if index == 2 {
+                HirExpr::ArrayLen(Box::new(receiver.clone()))
+            } else {
+                HirExpr::Lit(HirLit::F64(0.0))
+            };
+            let value = match arguments.get(index + 1) {
+                Some(value) => {
+                    let ty = self.infer_expr_type(value)?;
+                    let undefined = self.number_format_is_undefined(value.clone(), &ty);
+                    if matches!(undefined, HirExpr::Lit(HirLit::Bool(true))) {
+                        default
+                    } else {
+                        let number = self.coerce_primitive_to_number(value.clone())?;
+                        if matches!(undefined, HirExpr::Lit(HirLit::Bool(false))) {
+                            number
+                        } else {
+                            HirExpr::Conditional(Box::new(undefined), Box::new(default), Box::new(number), HirType::F64)
+                        }
+                    }
+                }
+                None => default,
+            };
+            names.push((name, self.bind_bytes_number("__thaw_bytes_copy_offset", value, &mut bindings)));
+        }
+        let mut checks = Vec::new();
+        if arguments.len() > 1 {
+            for (name, value) in &names {
+                let limit = (*name == "sourceStart").then(|| HirExpr::ArrayLen(Box::new(receiver.clone())));
+                checks.push(Self::bytes_copy_offset_check(name, value, limit));
             }
-        };
-        let target_start = offset(self, 1, 0.0)?;
-        let source_start = offset(self, 2, 0.0)?;
-        let source_end = offset(self, 3, -1.0)?;
-        let result = HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_bytes_copy".to_string())),
-            vec![receiver, target, target_start, source_start, source_end],
-        );
+        }
+        let mut operands = vec![receiver, target];
+        operands.extend(names.into_iter().map(|(_, value)| value));
+        let mut result = HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_copy".to_string())), operands);
+        for check in checks.into_iter().rev() {
+            result = HirExpr::EvalThen(Box::new(check), Box::new(result));
+        }
         self.wrap_call_argument_bindings(result, &bindings)
+    }
+
+    /// `buf.copy`'s check of one offset: `0` when it truncates into range, else `ERR_OUT_OF_RANGE`.
+    fn bytes_copy_offset_check(name: &str, value: &HirExpr, limit: Option<HirExpr>) -> HirExpr {
+        let number = |n: f64| HirExpr::Lit(HirLit::F64(n));
+        let text = |t: String| HirExpr::Lit(HirLit::Str(t));
+        let to_text = |v: &HirExpr| HirExpr::Call(Box::new(HirExpr::Var("__thaw_number_to_string".into())), vec![v.clone()]);
+        let mut range = vec![text(format!("The value of \"{name}\" is out of range. It must be >= 0"))];
+        if let Some(limit) = &limit {
+            range.extend([text(" && <= ".into()), to_text(limit)]);
+        }
+        range.extend([text(". Received ".into()), to_text(value)]);
+        let error = Self::bytes_range_throw(range, "ERR_OUT_OF_RANGE");
+        let branch = |c: HirExpr, t: HirExpr, o: HirExpr| HirExpr::Conditional(Box::new(c), Box::new(t), Box::new(o), HirType::F64);
+        let compare = |op: BinOp, right: HirExpr| HirExpr::BinOp(op, Box::new(value.clone()), Box::new(right));
+        let below = compare(BinOp::LtEq, number(-1.0));
+        let valid = match limit {
+            Some(limit) => {
+                let past = HirExpr::BinOp(BinOp::Add, Box::new(limit), Box::new(number(1.0)));
+                branch(compare(BinOp::GtEq, past), error.clone(), number(0.0))
+            }
+            None => number(0.0),
+        };
+        branch(below, error, valid)
     }
 
     /// Node's `ERR_INVALID_ARG_TYPE` for an argument whose static type can never satisfy `expected` (`None` when it might:

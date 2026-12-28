@@ -25,6 +25,14 @@ impl<'a> FnLowerer<'a> {
     /// alone still reported the parameter's original, un-narrowed type.
     fn peek_type_without_lowering(&self, expr: &Expr) -> Option<HirType> {
         match expr {
+            // A closure read of a binding declared later is `flag ? name : <ReferenceError>`
+            // (`closure_tdz_flags`): its type is the name's.
+            Expr::Cond(cond) if matches!(cond.alt.as_ref(), Expr::Call(call)
+                if matches!(&call.callee, swc_ecma_ast::Callee::Expr(callee)
+                    if matches!(callee.as_ref(), Expr::Ident(name) if name.sym == "@@thaw_tdz_throw"))) =>
+            {
+                self.peek_type_without_lowering(&cond.cons)
+            }
             Expr::Ident(ident) => {
                 let resolved = self.resolve_binding(ident.sym.as_ref());
                 // A union narrowed to one native collection member is that collection.

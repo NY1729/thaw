@@ -233,7 +233,8 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              function promisify(original) {\n\
              \x20\x20if (typeof original !== 'function') throw argTypeError('original', 'of type function', original);\n\
              \x20\x20if (original[promisifyCustom]) { var custom = original[promisifyCustom]; if (typeof custom !== 'function') { var error = new TypeError('util.promisify.custom must be a function'); error.code = 'ERR_INVALID_ARG_TYPE'; throw error; } Object.defineProperty(custom, promisifyCustom, { value: custom, enumerable: false, writable: false, configurable: true }); return custom; }\n\
-             \x20\x20function wrapped() { var self = this; var args = Array.prototype.slice.call(arguments); return new Promise(function(resolve, reject) { args.push(function(error, value) { if (error) reject(error); else resolve(value); }); original.apply(self, args); }); }\n\
+             \x20\x20var names = original[Symbol.for('thaw.util.promisify.args')];\n\
+             \x20\x20function wrapped() { var self = this; var args = Array.prototype.slice.call(arguments); return new Promise(function(resolve, reject) { args.push(function(error, value, second) { if (error) reject(error); else if (names) { var result = {}; result[names[0]] = value; result[names[1]] = second; resolve(result); } else resolve(value); }); original.apply(self, args); }); }\n\
              \x20\x20Object.setPrototypeOf(wrapped, ObjectGetPrototypeOf(original));\n\
              \x20\x20Object.defineProperty(wrapped, promisifyCustom, { value: wrapped, enumerable: false, writable: false, configurable: true }); return wrapped;\n\
              }\n\

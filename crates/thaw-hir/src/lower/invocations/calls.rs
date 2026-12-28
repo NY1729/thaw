@@ -2690,6 +2690,13 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     class_method_symbol(&base_name, &method_name)
                 };
+                // A JS-realm base has a `__thaw_base` slot too, so it goes first: `super.m()` must run the
+                // base prototype's `m`, not `m` on the instance (which is the override again).
+                if !self.class_static_context && !self.signatures.contains_key(&symbol) {
+                    if let Some(forwarded) = self.lower_js_base_super_method_call(member, &method_name, call)? {
+                        return Ok(forwarded);
+                    }
+                }
                 // `super.set(...)` in a class extending `Map`/`Set`: call the
                 // method on the wrapped native collection.
                 if !self.class_static_context && !self.signatures.contains_key(&symbol) {
@@ -2708,11 +2715,6 @@ impl<'a> FnLowerer<'a> {
                         })));
                         let this = Expr::This(swc_ecma_ast::ThisExpr { span: member.span });
                         return self.lower_native_base_forward(&forwarded, &method_name, &this);
-                    }
-                }
-                if !self.class_static_context && !self.signatures.contains_key(&symbol) {
-                    if let Some(forwarded) = self.lower_js_base_super_method_call(member, &method_name, call)? {
-                        return Ok(forwarded);
                     }
                 }
                 let signature = self.signatures.get(&symbol).cloned().ok_or_else(|| {
@@ -2828,9 +2830,13 @@ impl<'a> FnLowerer<'a> {
             if matches!(callee_ty, HirType::JsValue | HirType::Dynamic) {
                 return self.lower_dynamic_value_call_on(callee, &call.args);
             }
-            // A call-result callee lowered as `Json` (un-hinted dynamic method
-            // snapshot) is dynamically callable like the identifier `Json` path.
-            if callee_ty == HirType::Json && matches!(callee_expr.as_ref(), Expr::Call(_)) {
+            // Any other `any` callee (`fns.shift()()`, a `const` wrapper called from a function declared above
+            // it) is dynamically callable like the identifier `Json` path.
+            if callee_ty == HirType::Json
+                || matches!(&callee_ty, HirType::Optional(inner) if **inner == HirType::Json)
+            {
+                // `Optional(Json)` (`fns.shift()()`) goes through `Json`, where `undefined` still throws when called.
+                let callee = self.coerce_to_declared(&HirType::Json, callee)?;
                 let callee = self.coerce_to_declared(&HirType::JsValue, callee)?;
                 return self.lower_dynamic_value_call_on(callee, &call.args);
             }
@@ -4743,7 +4749,7 @@ impl<'a> FnLowerer<'a> {
             };
             // `atob`/`btoa` reject bad input with a DOMException-shaped error.
             let failure = if matches!(callee_name.as_str(), "atob" | "btoa") {
-                "\u{1}InvalidCharacterError\u{1}Invalid character\u{5}{\"code\":5}"
+                "\u{1}\u{1e}InvalidCharacterError\u{1f}DOMException\u{1f}Error\u{1}Invalid character\u{5}{\"code\":5}"
             } else {
                 "\u{1}URIError\u{1}URI malformed"
             };
@@ -4790,11 +4796,29 @@ impl<'a> FnLowerer<'a> {
         }
 
         if callee_name == "queueMicrotask" {
-            let [callback] = call.args.as_slice() else {
-                return Err("`queueMicrotask` expects exactly one callback".into());
+            // Extra arguments are ignored; only side-effect-free ones are dropped here.
+            let callback = match call.args.split_first() {
+                Some((callback, extra)) if extra.iter().all(|argument| argument.spread.is_none()
+                    && matches!(argument.expr.as_ref(), Expr::Lit(_) | Expr::Ident(_))) => callback.clone(),
+                None => swc_ecma_ast::ExprOrSpread {
+                    spread: None,
+                    expr: Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span))),
+                },
+                _ => return Err("`queueMicrotask` does not support extra arguments with side effects".into()),
             };
             if callback.spread.is_some() {
                 return Err("`queueMicrotask` does not support a spread callback".into());
+            }
+            // Not statically a function: check at run time, as Node does.
+            if self.peek_type_without_lowering(&callback.expr).is_some_and(|ty| !matches!(ty,
+                HirType::Function(..) | HirType::CallableFunction(..) | HirType::FunctionWithThis(..)
+                    | HirType::OverloadedFunction(..) | HirType::Dynamic))
+            {
+                let source = "((__thaw_callback: any) => { if (typeof __thaw_callback !== \"function\") { \
+                    const __thaw_failure: any = new TypeError('The \"callback\" argument must be of type function.'); \
+                    __thaw_failure.code = \"ERR_INVALID_ARG_TYPE\"; throw __thaw_failure; } \
+                    queueMicrotask(() => { __thaw_callback(); }); });";
+                return self.lower_snippet_call(source, call, *callback.expr);
             }
             let callback = self.lower_promise_callback(&callback.expr, &[], None)?;
             let HirType::Function(_, callback_output) = self.infer_expr_type(&callback)? else {

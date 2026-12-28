@@ -20,4 +20,4 @@ function EventEmitter(opts) {
   EventEmitter.init.call(this, opts);
 }
 Object.defineProperty(EventEmitter.prototype, kCapture, { value: false, writable: true, enumerable: false });
-EventEmitter.defaultMaxListeners = 10; EventEmitter.captureRejections = false;
+var defaultMaxListeners = 10; Object.defineProperty(EventEmitter, 'defaultMaxListeners', { enumerable: true, configurable: true, get: function() { return defaultMaxListeners; }, set: function(value) { validateNumber(value, 'defaultMaxListeners', 0); defaultMaxListeners = value; } }); EventEmitter.captureRejections = false;

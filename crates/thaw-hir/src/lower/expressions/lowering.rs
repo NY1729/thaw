@@ -2793,7 +2793,7 @@ impl<'a> FnLowerer<'a> {
                         // A thrown `Error` travels as a framed string; its
                         // ancestry is decoded from the frame (an unframed
                         // string is never an instance).
-                        if extends_error_family && !all_arrays {
+                        if (extends_error_family || class.sym == *"DOMException") && !all_arrays {
                             for (index, element) in elements.iter().enumerate() {
                                 if *element != HirType::Str {
                                     continue;
@@ -2845,7 +2845,7 @@ impl<'a> FnLowerer<'a> {
                         return self
                             .wrap_call_argument_bindings(query, &[(name, value_type, value)]);
                     }
-                    if extends_error_family && value_type == HirType::Str {
+                    if (extends_error_family || class.sym == *"DOMException") && value_type == HirType::Str {
                         let name = format!("__thaw_instanceof_text_{}", self.next_binding);
                         self.next_binding += 1;
                         self.scope.insert(name.clone(), value_type.clone());
@@ -2920,10 +2920,13 @@ impl<'a> FnLowerer<'a> {
                         self.signatures.get(&class_constructor_symbol(name)).is_some_and(|signature| !signature.is_extern)
                     }) {
                         if let HirType::Object(fields) = &value_type {
+                            // `http.Agent` arrives as the module's constructor symbol: compare its full key.
+                            let key = crate::lower::imported_class_key(class.sym.as_ref());
                             let answer = fields.first()
                                 .and_then(|(marker, _)| marker.strip_prefix("__thaw_class_identity_\u{1e}"))
-                                .is_some_and(|chain| chain.split('\u{1f}').any(|entry| {
-                                    entry.rsplit_once("::").is_some_and(|(_, simple)| simple == class.sym.as_ref())
+                                .is_some_and(|chain| chain.split('\u{1f}').any(|entry| match &key {
+                                    Some(key) => entry == key,
+                                    None => entry.rsplit_once("::").is_some_and(|(_, simple)| simple == class.sym.as_ref()),
                                 }));
                             if !answer {
                                 // an ancestor of the base (`Readable` for a `Transform` subclass): the realm knows the chain

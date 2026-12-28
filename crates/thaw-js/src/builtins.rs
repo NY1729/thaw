@@ -102,6 +102,9 @@ pub(crate) const PRELUDE: &str = r#"
     var name = O.name, msg = O.message;
     name = name === undefined ? 'Error' : `${name}`;
     msg = msg === undefined ? '' : `${msg}`;
+    // (a `node:vm` context has no such helper)
+    var code = typeof __thaw_node_code_of === 'function' ? __thaw_node_code_of(O) : undefined;
+    if (code !== undefined) name = name + ' [' + code + ']';
     return name === '' ? msg : msg === '' ? name : name + ': ' + msg;
   });
   // default stack is the header and one frame line; with Error.prepareStackTrace set, the frames above ctorOpt are cut

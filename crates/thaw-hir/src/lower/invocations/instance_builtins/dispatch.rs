@@ -165,6 +165,9 @@ impl<'a> FnLowerer<'a> {
         call: &CallExpr,
     ) -> Result<HirExpr, String> {
         self.note_array_callbacks(member, property, call);
+        if let Some(result) = self.lower_own_method_override(member, property, call)? {
+            return Ok(result);
+        }
         // A Json storage slot may still be a live Buffer or another host object.
         // Calling its method through the Json snapshot path loses the receiver's
         // actual `toString` implementation (for example, Buffer's byte decoder).
@@ -809,7 +812,10 @@ impl<'a> FnLowerer<'a> {
             "sort" | "reverse" | "fill" | "copyWithin" | "flat" | "flatMap" | "toSorted" | "toReversed"
                 | "toSpliced" | "with" | "findLast" | "findLastIndex"
         );
-        if !self.json_receiver_candidate(&member.obj)
+        // `this` can peek as something narrower than what it lowers to (`any` in a function assigned to an
+        // object property); the lowered type is checked below.
+        if !matches!(member.obj.as_ref(), Expr::This(_))
+            && !self.json_receiver_candidate(&member.obj)
             && (!array_only || self.peek_type_without_lowering(&member.obj).is_some())
         {
             return Ok(None);
@@ -984,6 +990,84 @@ impl<'a> FnLowerer<'a> {
         Ok(Some(self.wrap_call_argument_bindings(result, &[(receiver_name, HirType::Json, receiver)])?))
     }
 
+    /// An `any` object's own method outranks the builtin of the same name (`{ test: (v) => .. }.test(s)`
+    /// is not `RegExp.test`): call it live when the value has that own property, else lower the builtin.
+    /// The result is `Json`. `None` when the program cannot create such a property (see
+    /// `module_own_method_names`), so other programs keep the typed builtin results.
+    fn lower_own_method_override(
+        &mut self,
+        member: &MemberExpr,
+        property: &swc_ecma_ast::IdentName,
+        call: &CallExpr,
+    ) -> Result<Option<HirExpr>, String> {
+        let name = property.sym.as_ref();
+        if !PROGRAM_OWN_METHODS.with(|names| names.borrow().contains(name))
+            || OWN_METHOD_CHECKED.with(|checked| checked.borrow().contains(&member.span.lo))
+            || !self.json_receiver_candidate(&member.obj)
+        {
+            return Ok(None);
+        }
+        let Ok(receiver) = self.lower_required_member_receiver(&member.obj, name) else {
+            return Ok(None);
+        };
+        if self.infer_expr_type(&receiver)? != HirType::Json {
+            return Ok(None);
+        }
+        let receiver_name = format!("__thaw_own_method_receiver_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(receiver_name.clone(), HirType::Json);
+        // The builtin arm keeps a side-effect free receiver as written, so `lastIndex` and mutations write
+        // back to it; only one that would run twice (`mk().has(k)`) is read from the binding.
+        fn repeatable(expr: &Expr) -> bool {
+            match expr {
+                Expr::Ident(_) | Expr::This(_) | Expr::Lit(_) => true,
+                Expr::Paren(inner) => repeatable(&inner.expr),
+                Expr::TsAs(inner) => repeatable(&inner.expr),
+                Expr::TsNonNull(inner) => repeatable(&inner.expr),
+                Expr::Member(member) => {
+                    repeatable(&member.obj)
+                        && match &member.prop {
+                            MemberProp::Computed(computed) => repeatable(&computed.expr),
+                            _ => true,
+                        }
+                }
+                _ => false,
+            }
+        }
+        let mut builtin_member = member.clone();
+        let mut builtin_call = call.clone();
+        if !repeatable(&member.obj) {
+            *builtin_member.obj =
+                Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(receiver_name.as_str().into(), member.span));
+            builtin_call.callee = Callee::Expr(Box::new(Expr::Member(builtin_member.clone())));
+        }
+        OWN_METHOD_CHECKED.with(|checked| checked.borrow_mut().insert(member.span.lo));
+        let builtin = self
+            .lower_native_instance_builtin(&builtin_member, property, &builtin_call)
+            .and_then(|value| self.coerce_to_declared(&HirType::Json, value));
+        OWN_METHOD_CHECKED.with(|checked| checked.borrow_mut().remove(&member.span.lo));
+        let own = self.lower_json_dynamic_method_call_with_receiver(
+            HirExpr::Var(receiver_name.clone()),
+            member.span,
+            name,
+            &call.args,
+        )?;
+        // A call shape the builtin rejects can only be the object's own method.
+        let result = match builtin {
+            Ok(builtin) => HirExpr::Conditional(
+                Box::new(HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_json_has_own".into())),
+                    vec![HirExpr::Var(receiver_name.clone()), HirExpr::Lit(HirLit::Str(name.to_string()))],
+                )),
+                Box::new(own),
+                Box::new(builtin),
+                HirType::Json,
+            ),
+            Err(_) => own,
+        };
+        Ok(Some(self.wrap_call_argument_bindings(result, &[(receiver_name, HirType::Json, receiver)])?))
+    }
+
     /// `get`/`set`/`add`/`has`/`delete` (and RegExp `test`/`exec`) on an `any` receiver: a branded Json `Map`/`Set` wrapper
     /// takes the native wrapper lowering, but a host-owned collection (a real JS `Map`/`Set` from
     /// an `any` literal field or an npm package) must be called live or the mutation is lost.
@@ -1090,14 +1174,15 @@ impl<'a> FnLowerer<'a> {
             Box::new(HirExpr::Var("__thaw_json_set_prototype".into())),
             vec![HirExpr::Var(json_name.clone()), HirExpr::JsonObjectLit(fields, HirType::Json)],
         );
-        let is_null = HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_json_is_nullish".into())),
+        // Only a match array gets the metadata: an object's own `exec` may answer anything.
+        let is_match = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_json_is_array".into())),
             vec![HirExpr::Var(json_name.clone())],
         );
         let selected = HirExpr::Conditional(
-            Box::new(is_null),
-            Box::new(HirExpr::Var(json_name.clone())),
+            Box::new(is_match),
             Box::new(with_metadata),
+            Box::new(HirExpr::Var(json_name.clone())),
             HirType::Json,
         );
         let json = self.coerce_to_declared(&HirType::Json, HirExpr::Var(name.clone()))?;

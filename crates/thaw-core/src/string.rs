@@ -36,12 +36,42 @@ impl Runtime {
         Value::cell(p)
     }
 
+    /// `a` followed by `b`, or nothing if that is longer than a string may be.
+    ///
+    /// # Safety
+    /// `a` and `b` are live strings of this runtime.
+    pub(crate) unsafe fn concat(&mut self, a: Value, b: Value) -> Option<Value> {
+        let (x, y) = (units(a), units(b));
+        let len = x.len() + y.len();
+        if len > 1 << 28 {
+            return None;
+        }
+        // ponytail: concatenation copies; ropes when the string benches say so
+        let p = self.heap.alloc(STRING, UNITS + len * 2).as_ptr();
+        p.cast::<usize>().write(len);
+        let to = p.add(UNITS).cast::<u16>();
+        to.copy_from_nonoverlapping(x.as_ptr(), x.len());
+        to.add(x.len())
+            .copy_from_nonoverlapping(y.as_ptr(), y.len());
+        std::hint::black_box((a, b));
+        Some(Value::cell(p))
+    }
+
     pub(crate) fn symbol(&mut self, description: Value) -> Value {
-        let p = self.heap.alloc(SYMBOL, 8).as_ptr();
-        // SAFETY: the cell holds one word.
+        // the second word, zero unless set, marks a private name
+        let p = self.heap.alloc(SYMBOL, 16).as_ptr();
+        // SAFETY: the cell holds two words.
         unsafe { p.cast::<Value>().write(description) };
         std::hint::black_box(description);
         Value::cell(p)
+    }
+
+    /// The key of a class's `#name`: a symbol that reflection does not show.
+    pub(crate) fn private_name(&mut self, description: Value) -> Value {
+        let v = self.symbol(description);
+        // SAFETY: the symbol cell just made.
+        unsafe { v.as_cell().expect("a cell").add(8).write(1) };
+        v
     }
 
     /// The one string cell of this text that property keys use. Atoms live as long as the runtime.
@@ -57,9 +87,44 @@ impl Runtime {
         }
         let atom = self.string(units);
         // SAFETY: a cell just allocated; the atom table is not scanned, so the table holds a handle.
-        unsafe { crate::heap::Heap::retain(atom.as_cell().expect("a string is a cell")) };
+        unsafe {
+            let p = atom.as_cell().expect("a string is a cell");
+            crate::heap::Heap::retain(p);
+            crate::heap::Heap::set_flag(p);
+        }
         self.atoms.insert(units.into(), atom);
         atom
+    }
+}
+
+impl Runtime {
+    /// The atom of a string's text.
+    ///
+    /// # Safety
+    /// `s` is a live string of this runtime.
+    pub(crate) unsafe fn atom_of(&mut self, s: Value) -> Value {
+        if crate::heap::Heap::flag(s.as_cell().expect("a string is a cell")) {
+            return s;
+        }
+        let atom = self.atom_units(units(s));
+        std::hint::black_box(s);
+        atom
+    }
+
+    /// The atom of a non-negative integer, as a property key.
+    pub(crate) fn index_atom(&mut self, n: u32) -> Value {
+        match self.indices.get(n as usize) {
+            Some(&atom) if atom != Value::EMPTY => atom,
+            _ => {
+                let atom = self.atom(&n.to_string());
+                if n < 1024 {
+                    let len = self.indices.len().max(n as usize + 1);
+                    self.indices.resize(len, Value::EMPTY);
+                    self.indices[n as usize] = atom;
+                }
+                atom
+            }
+        }
     }
 }
 
@@ -104,4 +169,9 @@ pub(crate) unsafe fn description(v: Value) -> Value {
         .expect("a symbol is a cell")
         .cast::<Value>()
         .read()
+}
+
+pub(crate) fn is_private(v: Value) -> bool {
+    // SAFETY: a symbol has two words.
+    is_symbol(v) && unsafe { v.as_cell().expect("a cell").add(8).read() != 0 }
 }

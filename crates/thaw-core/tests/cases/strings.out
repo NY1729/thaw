@@ -1,0 +1,55 @@
+string:truefalse
+string:truefalse
+string:falsetrue
+number:falsetrue
+number:falsetrue
+boolean:falsetrue
+undefined:falsetrue
+object:falsetrue
+object:falsetrue
+function:falsetrue
+symbol:falsetrue
+false true true false false
+1
+0
+2
+9
+1
+0
+2
+9
+s 2 null 1,2
+19
+120 false
+HI!
+changed
+undefined
+11,true,false
+1a,false,true
+11,true,false
+1null,false,true
+1undefined,false,true
+1,false,true
+11,true,false
+11,true,false
+1a,false,true
+11,true,false
+1null,false,true
+1undefined,false,true
+1,false,true
+11,true,false
+undefined
+undefined
+undefined
+undefined
+1
+2
+undefined
+undefined
+780 39 18
+8192 bab
+1,1,set,ro,1,other
+frozen frozen
+2 false true
+true,true,false,false,true,true,true,true,false,false
+0|1,0|1,1|1,-1|2,1023|4,1024|4,1023.5|6,-1024|5,4294967296|10,9007199254740991|16,9007199254740992|16,9007199254740994|16,1e+21|5,100000000000000000000|21,-1e+21|6,0.30000000000000004|19,NaN|3,Infinity|8 true a

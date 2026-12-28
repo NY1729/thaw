@@ -3,8 +3,8 @@
 //! checks that no accessor or prototype change (`Runtime::epoch`) happened since, as either could bring a setter.
 
 use crate::heap::Heap;
-use crate::object::{object, Class, ACCESSOR};
-use crate::string::units;
+use crate::object::{object, Class, ACCESSOR, READONLY};
+use crate::string::{is_string, units};
 use crate::value::Value;
 use crate::Runtime;
 
@@ -29,6 +29,9 @@ impl Cache {
     pub const HOLDER: i32 = std::mem::offset_of!(Cache, holder) as i32;
     pub const SLOT: i32 = std::mem::offset_of!(Cache, slot) as i32;
     pub const EPOCH: i32 = std::mem::offset_of!(Cache, epoch) as i32;
+
+    /// The `shape` of a cache whose receivers are strings; no shape is null.
+    pub const STRING_RECEIVER: Value = Value::NULL;
 
     pub const EMPTY: Cache = Cache {
         shape: Value::EMPTY,
@@ -61,6 +64,10 @@ impl Runtime {
     /// `o.key` as cached. `o` is any live value.
     #[inline]
     pub(crate) unsafe fn cached_get(&self, o: Value, c: Cache) -> Option<Value> {
+        if c.shape == Cache::STRING_RECEIVER && is_string(o) {
+            return (self.shape_of(c.holder) == c.next)
+                .then(|| *self.slot(c.holder, c.slot as usize));
+        }
         if !self.is_object(o) || self.shape_of(o) != c.shape {
             return None;
         }
@@ -116,6 +123,24 @@ impl Runtime {
         })
     }
 
+    /// A cache for reading `key` of a string, whose prototype is `proto`. `length` and indices are the string's own.
+    pub(crate) unsafe fn string_cache(&self, proto: Value, key: Value) -> Option<Cache> {
+        let name = units(key);
+        if name == [108, 101, 110, 103, 116, 104]
+            || name.first().is_some_and(|&u| (48..58).contains(&u))
+        {
+            return None;
+        }
+        let (slot, attrs) = self.find(proto, key)?;
+        (attrs & ACCESSOR == 0).then(|| Cache {
+            shape: Cache::STRING_RECEIVER,
+            next: self.shape_of(proto),
+            holder: proto,
+            slot: slot as u32,
+            epoch: 0,
+        })
+    }
+
     /// A cache for the store of `o.key` just made on an object that had the shape `before`.
     pub(crate) unsafe fn store_cache(&self, o: Value, key: Value, before: Value) -> Option<Cache> {
         let (slot, attrs) = self.find(o, key)?;
@@ -127,7 +152,7 @@ impl Runtime {
             slot: slot as u32,
             epoch: self.epoch,
         };
-        if attrs & ACCESSOR != 0 {
+        if attrs & (ACCESSOR | READONLY) != 0 {
             return None;
         }
         if now != before {
@@ -135,7 +160,7 @@ impl Runtime {
             let setter = proto.as_cell().is_some()
                 && self
                     .lookup(proto, key)
-                    .is_some_and(|(_, a)| a & ACCESSOR != 0);
+                    .is_some_and(|(_, a)| a & (ACCESSOR | READONLY) != 0);
             if setter || self.is_dictionary(o) || !self.appended(before, now) {
                 return None;
             }

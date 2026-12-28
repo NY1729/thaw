@@ -2265,7 +2265,7 @@ fn installed_package_inlines_a_node_builtin_class_used_as_a_namespace_qualified_
         "{declarations}"
     );
     assert!(
-        declarations.contains("class Readable") && declarations.contains("read(size?: number): Json"),
+        declarations.contains("class Readable") && declarations.contains("read(size?: number): JsValue"),
         "{declarations}"
     );
     // `Parser`'s own `extends stream.Transform` clause is untouched --

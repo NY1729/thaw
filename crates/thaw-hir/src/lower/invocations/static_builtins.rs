@@ -1236,6 +1236,73 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// `Buffer.from(bytes, byteOffset?, length?)`, with Node's coercions (a `NaN` offset is 0, a `NaN` or negative
+    /// length is 0) and `ERR_BUFFER_OUT_OF_BOUNDS` checks. A `NaN` length operand means "to the end".
+    #[inline(never)]
+    fn lower_buffer_from_byte_value(
+        &mut self,
+        source: HirExpr,
+        arguments: &[HirExpr],
+        mut bindings: Vec<LoweredBinding>,
+    ) -> Result<HirExpr, String> {
+        let number = |n: f64| HirExpr::Lit(HirLit::F64(n));
+        let bind = |this: &mut Self, ty: HirType, value: HirExpr, bindings: &mut Vec<LoweredBinding>| {
+            let name = format!("__thaw_buffer_from_{}", this.next_binding);
+            this.next_binding += 1;
+            this.scope.insert(name.clone(), ty.clone());
+            bindings.push((name.clone(), ty, value));
+            HirExpr::Var(name)
+        };
+        let source = bind(self, HirType::Bytes, source, &mut bindings);
+        let mut operands = vec![source.clone()];
+        let mut checks = Vec::new();
+        for (position, name) in [(1, "offset"), (2, "length")] {
+            let absent = if position == 1 { 0.0 } else { f64::NAN };
+            let Some(argument) = arguments.get(position) else {
+                operands.push(number(absent));
+                continue;
+            };
+            let ty = self.infer_expr_type(argument)?;
+            let undefined = self.number_format_is_undefined(argument.clone(), &ty);
+            if matches!(undefined, HirExpr::Lit(HirLit::Bool(true))) {
+                operands.push(number(absent));
+                continue;
+            }
+            let raw = self.coerce_primitive_to_number(argument.clone())?;
+            let raw = bind(self, HirType::F64, raw, &mut bindings);
+            let is_number = HirExpr::BinOp(BinOp::EqEqEq, Box::new(raw.clone()), Box::new(raw.clone()));
+            let mut value = HirExpr::Conditional(Box::new(is_number), Box::new(raw), Box::new(number(0.0)), HirType::F64);
+            if position == 2 {
+                value = HirExpr::Call(Box::new(HirExpr::Var("__thaw_math_max".into())), vec![value, number(0.0)]);
+                if !matches!(undefined, HirExpr::Lit(HirLit::Bool(false))) {
+                    value = HirExpr::Conditional(Box::new(undefined), Box::new(number(absent)), Box::new(value), HirType::F64);
+                }
+            }
+            let value = bind(self, HirType::F64, value, &mut bindings);
+            let mut available = HirExpr::ArrayLen(Box::new(source.clone()));
+            if position == 2 {
+                available = HirExpr::BinOp(BinOp::Sub, Box::new(available), Box::new(operands[1].clone()));
+            }
+            let error = Self::bytes_range_throw(
+                vec![HirExpr::Lit(HirLit::Str(format!("\"{name}\" is outside of buffer bounds")))],
+                "ERR_BUFFER_OUT_OF_BOUNDS",
+            );
+            checks.push(HirExpr::Conditional(
+                Box::new(HirExpr::BinOp(BinOp::Gt, Box::new(value.clone()), Box::new(available))),
+                Box::new(error),
+                Box::new(number(0.0)),
+                HirType::F64,
+            ));
+            operands.push(value);
+        }
+        operands.push(number(1.0));
+        let mut result = HirExpr::Call(Box::new(HirExpr::Var("__thaw_bytes_from_buffer_like".into())), operands);
+        for check in checks.into_iter().rev() {
+            result = HirExpr::EvalThen(Box::new(check), Box::new(result));
+        }
+        self.wrap_call_argument_bindings(result, &bindings)
+    }
+
     fn lower_static_builtin_call(
         &mut self,
         object: &swc_ecma_ast::Ident,
@@ -3613,21 +3680,7 @@ impl<'a> FnLowerer<'a> {
                             if self.infer_expr_type_inner(&source)?.is_bytes() {
                                 // `Buffer.from(arrayBuffer, byteOffset?, length?)` shares the
                                 // `ArrayBuffer`'s memory; `Buffer.from(buffer)` copies.
-                                let mut operands = vec![source];
-                                for position in 1..=2 {
-                                    operands.push(match arguments.get(position) {
-                                        Some(value) => self.coerce_primitive_to_number(value.clone())?,
-                                        None => HirExpr::Lit(HirLit::F64(f64::NAN)),
-                                    });
-                                }
-                                operands.push(HirExpr::Lit(HirLit::F64(1.0)));
-                                return self.wrap_call_argument_bindings(
-                                    HirExpr::Call(
-                                        Box::new(HirExpr::Var("__thaw_bytes_from_buffer_like".to_string())),
-                                        operands,
-                                    ),
-                                    &bindings,
-                                );
+                                return self.lower_buffer_from_byte_value(source, &arguments, bindings);
                             }
                             return self.wrap_call_argument_bindings(
                                 HirExpr::Call(
@@ -7184,6 +7237,23 @@ impl<'a> FnLowerer<'a> {
                             );
                         }
                         return self.wrap_call_argument_bindings(result, &bindings);
+                    }
+                    // An array of unknown length: convert element by element and join.
+                    if object.sym == *"String"
+                        && matches!(property.sym.as_ref(), "fromCharCode" | "fromCodePoint")
+                        && call.args.iter().any(|argument| argument.spread.is_some()
+                            && !matches!(argument.expr.as_ref(), Expr::Array(_))
+                            && !matches!(self.peek_type_without_lowering(&argument.expr), Some(HirType::Tuple(_))))
+                    {
+                        let source = format!(
+                            "((__thaw_units: any) => __thaw_units.map((__thaw_unit: any) => String.{}(__thaw_unit)).join(\"\"));",
+                            property.sym
+                        );
+                        let units = Expr::Array(swc_ecma_ast::ArrayLit {
+                            span: call.span,
+                            elems: call.args.iter().cloned().map(Some).collect(),
+                        });
+                        return self.lower_snippet_call(&source, call, units);
                     }
                     if object.sym == *"String" && property.sym == *"fromCharCode" {
                         let (arguments, bindings) =

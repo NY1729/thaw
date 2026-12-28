@@ -8,13 +8,17 @@
 mod builtins;
 mod cache;
 mod compile;
+mod date;
 pub mod heap;
 mod interp;
 #[cfg(target_arch = "x86_64")]
 mod jit;
 pub mod object;
 mod ops;
+mod regexp;
 pub mod string;
+mod table;
+mod typed;
 pub mod value;
 
 use std::collections::HashMap;
@@ -28,8 +32,17 @@ impl Hasher for Fx {
     fn finish(&self) -> u64 {
         self.0
     }
+    // a word at a time: the text of every computed property key passes here
     fn write(&mut self, bytes: &[u8]) {
-        bytes.iter().for_each(|&b| self.write_u64(b as u64));
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.write_u64(u64::from_ne_bytes(*w));
+        }
+        if !rest.is_empty() {
+            let mut last = [0; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_ne_bytes(last));
+        }
     }
     fn write_u64(&mut self, n: u64) {
         self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
@@ -55,10 +68,15 @@ pub(crate) const SLOTS: u8 = 3;
 pub(crate) const ENV: u8 = 4;
 pub(crate) const CLOSURE: u8 = 5;
 pub(crate) const SYMBOL: u8 = 6;
+pub(crate) const TABLE: u8 = 7;
+pub(crate) const REGEXP: u8 = 8;
+pub(crate) const GENERATOR: u8 = 9;
+pub(crate) const BYTES: u8 = 10;
+pub(crate) const VIEW: u8 = 11;
 
 pub use interp::{run_script, Outcome};
 
-static TYPES: [CellType; 7] = [
+static TYPES: [CellType; 12] = [
     string::TYPE,
     object::SHAPE_TYPE,
     object::OBJECT_TYPE,
@@ -66,12 +84,23 @@ static TYPES: [CellType; 7] = [
     interp::ENV_TYPE,
     interp::CLOSURE_TYPE,
     string::SYMBOL_TYPE,
+    table::TYPE,
+    regexp::TYPE,
+    interp::GENERATOR_TYPE,
+    typed::BYTES_TYPE,
+    typed::VIEW_TYPE,
 ];
 
 /// One realm's heap and the tables rooted in it.
 pub struct Runtime {
     pub heap: Heap,
+    /// Compiled regular expressions by source and flags.
+    patterns: Map<(Vec<u16>, String), std::rc::Rc<regexp::Regexp>>,
+    /// The same by the constants of a literal, which are atoms: an evaluation allocates nothing but its object.
+    pub(crate) literals: Map<(u64, u64), std::rc::Rc<regexp::Regexp>>,
     atoms: Map<Box<[u16]>, Value>,
+    /// The atoms of small integers, or empty.
+    indices: Vec<Value>,
     /// Empty shapes, by prototype word.
     roots: Map<u64, Value>,
     /// Counts the changes that can bring a setter to a prototype chain.
@@ -84,6 +113,9 @@ impl Runtime {
         Runtime {
             heap: Heap::new(&TYPES),
             atoms: Map::default(),
+            indices: Vec::new(),
+            patterns: Default::default(),
+            literals: Map::default(),
             roots: Map::default(),
             epoch: 0,
         }
@@ -96,9 +128,15 @@ impl Runtime {
         let mut rt = Runtime {
             heap,
             atoms: Map::default(),
+            indices: Vec::new(),
+            patterns: Default::default(),
+            literals: Map::default(),
             roots: Map::default(),
             epoch: 0,
         };
         Heap::enter(&mut rt, |rt| &mut rt.heap, f)
     }
 }
+
+/// How often the interpreter runs a function before compiling it.
+pub const HOT: u32 = 8;

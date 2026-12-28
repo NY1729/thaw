@@ -6,6 +6,7 @@
 //! Every call here needs live arguments: the caller keeps them on the stack (or retained).
 
 use crate::heap::{CellType, Heap, Tracer};
+use crate::string::is_private;
 use crate::value::Value;
 use crate::{Map, Runtime, OBJECT, SHAPE, SLOTS};
 
@@ -16,6 +17,18 @@ const MAX_SHAPED: usize = 128;
 pub(crate) const HIDDEN: u8 = 1;
 /// The slot holds a two-element array cell `[getter, setter]`.
 pub(crate) const ACCESSOR: u8 = 2;
+/// Assignment does not change it.
+pub(crate) const READONLY: u8 = 4;
+/// Neither deleted nor redefined.
+pub(crate) const FIXED: u8 = 8;
+
+/// [`Object::flags`]: no property can be added.
+pub(crate) const NOT_EXTENSIBLE: u8 = 1;
+/// [`Object::flags`]: an array's elements cannot be written either.
+pub(crate) const FROZEN: u8 = 2;
+/// Something inherits from this object: a setter or a read-only property that appears on it invalidates the cached
+/// additions of properties.
+const PROTOTYPE: u8 = 4;
 
 struct Shape {
     proto: Value,
@@ -24,8 +37,10 @@ struct Shape {
     keys: Vec<Value>,
     /// `HIDDEN` and `ACCESSOR` bits, one byte per key.
     attrs: Vec<u8>,
-    transitions: Map<u64, Value>,
+    transitions: Map<(u64, u8), Value>,
     dictionary: bool,
+    /// Searches made, then where each key is: a shape's keys never change.
+    index: (std::cell::Cell<u8>, std::cell::OnceCell<Map<u64, u32>>),
 }
 
 pub(crate) const SHAPE_TYPE: CellType = CellType {
@@ -70,6 +85,8 @@ pub(crate) enum Class {
     /// `length` is the index of the native.
     Native,
     Error,
+    /// A typed array: `internal` holds its view.
+    Typed,
 }
 
 /// Object payload, then the inline slots.
@@ -81,12 +98,18 @@ pub(crate) struct Object {
     pub(crate) length: u32,
     capacity: u16,
     pub(crate) class: Class,
+    pub(crate) flags: u8,
 }
 
 const INLINE: usize = std::mem::size_of::<Object>();
 
 /// Offsets native code reads a property by; the shape is the first word.
 pub(crate) const INLINE_OFFSET: i32 = INLINE as i32;
+pub(crate) const OVERFLOW_OFFSET: i32 = std::mem::offset_of!(Object, overflow) as i32;
+pub(crate) const INTERNAL_OFFSET: i32 = std::mem::offset_of!(Object, internal) as i32;
+pub(crate) const FLAGS_OFFSET: i32 = std::mem::offset_of!(Object, flags) as i32;
+pub(crate) const LENGTH_OFFSET: i32 = std::mem::offset_of!(Object, length) as i32;
+pub(crate) const CLASS_OFFSET: i32 = std::mem::offset_of!(Object, class) as i32;
 pub(crate) const CAPACITY_OFFSET: i32 = std::mem::offset_of!(Object, capacity) as i32;
 
 pub(crate) const OBJECT_TYPE: CellType = CellType {
@@ -137,12 +160,29 @@ unsafe fn slot(o: Value, i: usize) -> *mut Value {
 
 /// `o`'s own slot index of the atom `key`.
 unsafe fn index(o: Value, key: Value) -> Option<usize> {
-    shape(object(o).shape).keys.iter().position(|&k| k == key)
+    let s = shape(object(o).shape);
+    let scan = || s.keys.iter().position(|&k| k == key);
+    // a map pays for itself only for many keys searched again and again: one that an object passes through while
+    // it is filled is searched once or twice
+    let (searches, map) = &s.index;
+    if s.keys.len() <= 8 {
+        return scan();
+    }
+    if map.get().is_none() && searches.get() < 8 {
+        searches.set(searches.get() + 1);
+        return scan();
+    }
+    let map = map.get_or_init(|| (0..).zip(&s.keys).map(|(i, k)| (k.bits(), i)).collect());
+    map.get(&key.bits()).map(|&i| i as usize)
 }
 
 impl Runtime {
     fn shape(&mut self, data: Shape) -> Value {
         // the caller keeps what `data` points at alive: the allocation may collect before `data` is in a cell
+        if self.is_object(data.proto) {
+            // SAFETY: the caller keeps the prototype alive.
+            unsafe { object(data.proto).flags |= PROTOTYPE };
+        }
         let p = self.heap.alloc(SHAPE, 8).as_ptr();
         // SAFETY: the zeroed cell holds one pointer.
         unsafe { p.cast::<*mut Shape>().write(Box::into_raw(Box::new(data))) };
@@ -160,6 +200,7 @@ impl Runtime {
                     attrs: Vec::new(),
                     transitions: Map::default(),
                     dictionary: false,
+                    index: Default::default(),
                 });
                 // SAFETY: a cell just allocated; the table is not scanned.
                 // ponytail: a prototype with objects stays alive as long as the runtime; weak roots when GC gets them
@@ -178,6 +219,7 @@ impl Runtime {
                 length: 0,
                 capacity: capacity as u16,
                 class: Class::Plain,
+                flags: 0,
             })
         };
         Value::cell(p)
@@ -213,8 +255,8 @@ impl Runtime {
     /// # Safety
     /// As for [`Runtime::set`].
     pub(crate) unsafe fn define(&mut self, o: Value, key: Value, value: Value, attrs: u8) {
-        if attrs & ACCESSOR != 0 {
-            self.epoch += 1;
+        if attrs & (ACCESSOR | READONLY) != 0 {
+            self.invalidate(o);
         }
         match index(o, key) {
             Some(i) if shape(object(o).shape).attrs[i] == attrs => *slot(o, i) = value,
@@ -233,8 +275,7 @@ impl Runtime {
     unsafe fn append(&mut self, o: Value, key: Value, value: Value, attrs: u8) {
         let from = object(o).shape;
         let count = shape(from).keys.len();
-        // cells are 8-byte aligned, so the attributes fit below the key's address
-        let edge = key.bits() | attrs as u64;
+        let edge = (key.bits(), attrs);
         let to = match shape(from).transitions.get(&edge) {
             Some(&to) => to,
             None => {
@@ -251,6 +292,7 @@ impl Runtime {
                     attrs: all,
                     transitions: Map::default(),
                     dictionary,
+                    index: Default::default(),
                 });
                 if !dictionary {
                     shape(from).transitions.insert(edge, to);
@@ -273,6 +315,7 @@ impl Runtime {
             attrs,
             transitions: Map::default(),
             dictionary: true,
+            index: Default::default(),
         })
     }
 
@@ -316,11 +359,18 @@ impl Runtime {
     /// # Safety
     /// `o` is a live object and `proto` a live object or null.
     pub(crate) unsafe fn set_proto(&mut self, o: Value, proto: Value) {
-        self.epoch += 1;
+        self.invalidate(o);
         let old = shape(object(o).shape);
         let (keys, attrs) = (old.keys.clone(), old.attrs.clone());
         object(o).shape = self.dictionary(proto, keys, attrs);
         std::hint::black_box((o, proto));
+    }
+
+    /// `o` changes in a way that its heirs' caches cannot see from their own shapes.
+    unsafe fn invalidate(&mut self, o: Value) {
+        if object(o).flags & PROTOTYPE != 0 {
+            self.epoch += 1;
+        }
     }
 
     pub(crate) fn is_object(&self, v: Value) -> bool {
@@ -394,6 +444,39 @@ impl Runtime {
         }
         *slot(o, count - 1) = Value::EMPTY;
         object(o).shape = new;
+        std::hint::black_box(o);
+    }
+
+    /// Every own key, hidden ones too, in insertion order.
+    ///
+    /// # Safety
+    /// `o` is a live object of this runtime.
+    pub(crate) unsafe fn keys(&self, o: Value) -> Vec<Value> {
+        shape(object(o).shape).keys.clone()
+    }
+
+    /// Stop additions to `o`, and give each own property the attributes `add` (`READONLY` not to accessors).
+    ///
+    /// # Safety
+    /// `o` is a live object of this runtime.
+    pub(crate) unsafe fn restrict(&mut self, o: Value, add: u8) {
+        self.invalidate(o);
+        let old = shape(object(o).shape);
+        let (proto, keys, mut attrs) = (old.proto, old.keys.clone(), old.attrs.clone());
+        for (a, &k) in attrs.iter_mut().zip(&keys) {
+            // a private field stays as it is in a frozen object
+            if is_private(k) {
+                continue;
+            }
+            *a |= if *a & ACCESSOR != 0 {
+                add & !READONLY
+            } else {
+                add
+            };
+        }
+        // a shape of its own: no cache can hold a way to add to it
+        object(o).shape = self.dictionary(proto, keys, attrs);
+        object(o).flags |= NOT_EXTENSIBLE;
         std::hint::black_box(o);
     }
 

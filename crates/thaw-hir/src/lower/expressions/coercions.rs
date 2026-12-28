@@ -5843,6 +5843,10 @@ impl<'a> FnLowerer<'a> {
         class_name: &str,
         value: HirExpr,
     ) -> Result<HirExpr, String> {
+        // A module class reached through its namespace (`net.Socket`) is the typed wrapper whose name encodes
+        // `module::Class`: the realm matches the class by its simple name.
+        let decoded = module_class_simple_name(class_name);
+        let class_name = decoded.as_deref().unwrap_or(class_name);
         let callable = HirExpr::Call(
             Box::new(HirExpr::Var("getDynamicValue".into())),
             vec![HirExpr::Lit(HirLit::Str(
