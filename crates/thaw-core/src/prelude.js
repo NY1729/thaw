@@ -102,14 +102,14 @@
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      for (let i = 0; i < n; i++) if (i in o) f.call(self, o[i], i, o);
+      for (let i = 0; i < n; i++) if (i in o) (self === undefined ? f(o[i], i, o) : f.call(self, o[i], i, o));
     },
     map(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
       const out = [];
-      for (let i = 0; i < n; i++) out.push(f.call(self, o[i], i, o));
+      for (let i = 0; i < n; i++) out.push((self === undefined ? f(o[i], i, o) : f.call(self, o[i], i, o)));
       return out;
     },
     filter(f, self = undefined) {
@@ -120,7 +120,7 @@
       for (let i = 0; i < n; i++) {
         if (i in o) {
           const v = o[i];
-          if (f.call(self, v, i, o)) out.push(v);
+          if ((self === undefined ? f(v, i, o) : f.call(self, v, i, o))) out.push(v);
         }
       }
       return out;
@@ -129,14 +129,14 @@
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      for (let i = 0; i < n; i++) if (i in o && f.call(self, o[i], i, o)) return true;
+      for (let i = 0; i < n; i++) if (i in o && (self === undefined ? f(o[i], i, o) : f.call(self, o[i], i, o))) return true;
       return false;
     },
     every(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      for (let i = 0; i < n; i++) if (i in o && !f.call(self, o[i], i, o)) return false;
+      for (let i = 0; i < n; i++) if (i in o && !(self === undefined ? f(o[i], i, o) : f.call(self, o[i], i, o))) return false;
       return true;
     },
     find(f, self = undefined) {
@@ -145,14 +145,14 @@
       callable(f);
       for (let i = 0; i < n; i++) {
         const v = o[i];
-        if (f.call(self, v, i, o)) return v;
+        if ((self === undefined ? f(v, i, o) : f.call(self, v, i, o))) return v;
       }
     },
     findIndex(f, self = undefined) {
       const o = toObject(this);
       const n = toLength(o.length);
       callable(f);
-      for (let i = 0; i < n; i++) if (f.call(self, o[i], i, o)) return i;
+      for (let i = 0; i < n; i++) if ((self === undefined ? f(o[i], i, o) : f.call(self, o[i], i, o))) return i;
       return -1;
     },
     findLast(f, self = undefined) {
@@ -160,13 +160,13 @@
       callable(f);
       for (let i = toLength(o.length) - 1; i >= 0; i--) {
         const v = o[i];
-        if (f.call(self, v, i, o)) return v;
+        if ((self === undefined ? f(v, i, o) : f.call(self, v, i, o))) return v;
       }
     },
     findLastIndex(f, self = undefined) {
       const o = toObject(this);
       callable(f);
-      for (let i = toLength(o.length) - 1; i >= 0; i--) if (f.call(self, o[i], i, o)) return i;
+      for (let i = toLength(o.length) - 1; i >= 0; i--) if ((self === undefined ? f(o[i], i, o) : f.call(self, o[i], i, o))) return i;
       return -1;
     },
     reduce(f, ...rest) {
