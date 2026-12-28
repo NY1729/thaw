@@ -1505,3 +1505,37 @@ fn storage_resolves_mutually_recursive_interfaces_lazily() {
     );
     assert_eq!(storage_allocations(&source), vec![true]);
 }
+
+/// A part of a stored type means what it meant where the annotation was written, also when it is read under
+/// a redeclaration of the same alias name.
+#[test]
+fn storage_resolves_stored_types_in_their_own_alias_scope() {
+    // `list` stays native although `P` and `Q` are `any` where it is read
+    let native = r#"
+        function main(): void {
+            type Q = number[];
+            type P = { q: Q };
+            const holder: { p: P; all: Map<string, P> } = { p: { q: [] }, all: new Map<string, P>() };
+            {
+                type P = any;
+                type Q = any;
+                const member = holder.p.q;
+                const mapped = holder.all.get("a").q;
+            }
+        }
+    "#;
+    // and stays dynamic when only the redeclaration is native
+    let dynamic = r#"
+        function main(): void {
+            type P = any;
+            const holder: { p: P } = { p: [] };
+            {
+                type P = number[];
+                const member = holder.p;
+                member.push([]);
+            }
+        }
+    "#;
+    assert_eq!(storage_allocations(native), vec![false, false, false]);
+    assert_eq!(storage_allocations(dynamic), vec![true, true, true]);
+}
