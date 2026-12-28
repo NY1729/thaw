@@ -1490,3 +1490,18 @@ fn storage_array_from_array_source_stays_dynamic_when_result_is_dynamic() {
         vec![true]
     );
 }
+
+/// Full expansion of mutually referring interfaces is factorial in their number (this would not finish).
+#[test]
+fn storage_resolves_mutually_recursive_interfaces_lazily() {
+    let interfaces: String = (0..14)
+        .map(|i| {
+            let fields: String = (0..14).map(|j| format!("f{j}: T{j}; ")).collect();
+            format!("interface T{i} {{ {fields} list: number[] }}\n")
+        })
+        .collect();
+    let source = format!(
+        "{interfaces} function main(): void {{ const node: T0 = JSON.parse('{{}}'); const all: any = []; all.push(node.f1.f2.list); }}"
+    );
+    assert_eq!(storage_allocations(&source), vec![true]);
+}

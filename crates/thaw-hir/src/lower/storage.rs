@@ -391,30 +391,23 @@ impl StorageGraph {
         self.aliases.pop();
         self.class_types.pop();
     }
+    /// Resolves aliases and interfaces at the head of `source` only: a reader that descends into a member,
+    /// element or type argument resolves that part itself. Expanding the whole tree up front is exponential in
+    /// mutually referring interfaces (`node:http` needed 2.9 GB).
     fn resolve_annotation(&self, source: &TsType) -> Box<TsType> {
-        struct Resolve<'g> { graph: &'g StorageGraph, active: HashSet<(u32, u32)> }
-        impl VisitMut for Resolve<'_> {
-            fn visit_mut_ts_type(&mut self, ty: &mut TsType) {
-                if let TsType::TsTypeRef(reference) = ty {
-                    if let swc_ecma_ast::TsEntityName::Ident(name) = &reference.type_name {
-                        if let Some((span, parameters, target)) = self.graph.aliases.iter().rev().find_map(|scope| scope.get(name.sym.as_ref())) {
-                            let key = storage_key(*span);
-                            if !self.active.insert(key) { return; }
-                            let substitutions = parameters.iter().cloned().zip(reference.type_params.iter().flat_map(|args| args.params.iter().cloned())).collect();
-                            let mut target = target.clone();
-                            target.visit_mut_with(&mut GenericClassTypeSubstituter::new(&substitutions));
-                            target.visit_mut_with(self);
-                            *ty = *target;
-                            self.active.remove(&key);
-                            return;
-                        }
-                    }
-                }
-                ty.visit_mut_children_with(self);
-            }
-        }
         let mut resolved = Box::new(source.clone());
-        resolved.visit_mut_with(&mut Resolve { graph: self, active: HashSet::new() });
+        let mut active = HashSet::new();
+        while let TsType::TsTypeRef(reference) = resolved.as_ref() {
+            let swc_ecma_ast::TsEntityName::Ident(name) = &reference.type_name else { break };
+            let Some((span, parameters, target)) = self.aliases.iter().rev().find_map(|scope| scope.get(name.sym.as_ref())) else { break };
+            if !active.insert(storage_key(*span)) { break; }
+            let substitutions: HashMap<_, _> = parameters.iter().cloned().zip(reference.type_params.iter().flat_map(|args| args.params.iter().cloned())).collect();
+            let mut target = target.clone();
+            if !substitutions.is_empty() {
+                target.visit_mut_with(&mut GenericClassTypeSubstituter::new(&substitutions));
+            }
+            resolved = target;
+        }
         resolved
     }
 
@@ -510,10 +503,10 @@ impl StorageGraph {
                         object.members.iter().find_map(|property| {
                             let swc_ecma_ast::TsTypeElement::TsPropertySignature(property) = property else { return None };
                             matches!(property.key.as_ref(), Expr::Ident(key) if key.sym == name.sym)
-                                .then(|| property.type_ann.as_ref().map(|ann| ann.type_ann.clone())).flatten()
+                                .then(|| property.type_ann.as_ref().map(|ann| self.resolve_annotation(&ann.type_ann))).flatten()
                         })
                     }
-                    TsType::TsArrayType(array) if matches!(member.prop, MemberProp::Computed(_)) => Some(array.elem_type.clone()),
+                    TsType::TsArrayType(array) if matches!(member.prop, MemberProp::Computed(_)) => Some(self.resolve_annotation(&array.elem_type)),
                     _ => None,
                 }
             }
@@ -525,7 +518,7 @@ impl StorageGraph {
                 let TsType::TsTypeRef(reference) = owner.as_ref() else { return None };
                 let swc_ecma_ast::TsEntityName::Ident(name) = &reference.type_name else { return None };
                 if matches!(name.sym.as_ref(), "Map" | "WeakMap") && method.sym == "get" {
-                    reference.type_params.as_ref()?.params.get(1).cloned()
+                    reference.type_params.as_ref()?.params.get(1).map(|value| self.resolve_annotation(value))
                 } else { None }
             }
             _ => None,
@@ -1134,16 +1127,20 @@ impl StorageGraph {
         for name in hoists.0 { self.bind(&name); }
     }
 
-    fn connect_annotated_classes(&mut self, span: Span, annotation: &TsType) {
+    // `depth` stops a self-referring union alias (`type A = A | B`).
+    fn connect_annotated_classes(&mut self, span: Span, annotation: &TsType, depth: u8) {
+        if depth > 16 { return; }
+        let annotation = self.resolve_annotation(annotation);
+        let annotation = annotation.as_ref();
         if let Some(class) = self.annotated_class(annotation) { self.link(span, class); }
         match annotation {
             TsType::TsUnionOrIntersectionType(swc_ecma_ast::TsUnionOrIntersectionType::TsUnionType(union)) => {
-                for member in &union.types { self.connect_annotated_classes(span, member); }
+                for member in &union.types { self.connect_annotated_classes(span, member, depth + 1); }
             }
             TsType::TsUnionOrIntersectionType(swc_ecma_ast::TsUnionOrIntersectionType::TsIntersectionType(intersection)) => {
-                for member in &intersection.types { self.connect_annotated_classes(span, member); }
+                for member in &intersection.types { self.connect_annotated_classes(span, member, depth + 1); }
             }
-            TsType::TsParenthesizedType(parenthesized) => self.connect_annotated_classes(span, &parenthesized.type_ann),
+            TsType::TsParenthesizedType(parenthesized) => self.connect_annotated_classes(span, &parenthesized.type_ann, depth + 1),
             _ => {}
         }
     }
@@ -1152,7 +1149,7 @@ impl StorageGraph {
         if let Some(annotation) = annotation {
             let annotation = self.resolve_annotation(&annotation.type_ann);
             if storage_has_any(&annotation) && !self.json_parse_bindings.contains(&storage_key(span)) { self.expose(span); }
-            self.connect_annotated_classes(span, &annotation);
+            self.connect_annotated_classes(span, &annotation, 0);
             self.annotations.insert(storage_key(span), annotation);
         }
     }
