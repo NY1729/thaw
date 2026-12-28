@@ -1,0 +1,6 @@
+{
+  "name": "untyped mutual recursion, returns out of a for await in an async closure and a function-expression upgrade listener",
+  "expect": "matched",
+  "javascript": true,
+  "source": "import { Readable } from 'node:stream';\nimport http from 'node:http';\nlet n = 0;\nfunction again(next) { if (n++ < 2) next(); console.log('again', n); }\nfunction run() { again(run); }\nfunction main() {\n  run();\n  (async () => {\n    const a = await (async () => { for await (const d of Readable.from([1, 2])) { if (d > 1) return 'got ' + d; } })();\n    const b = await (async () => { for await (const d of Readable.from([3])) { return; } return 4; })();\n    console.log(a, b);\n    const server = http.createServer();\n    server.on('upgrade', function (req, socket) {\n      socket.end('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: x\\r\\nConnection: Upgrade\\r\\n\\r\\n');\n      console.log('upgrade', req.url);\n    });\n    server.listen(0, () => {\n      const request = http.request({ port: server.address().port, path: '/u', headers: { Upgrade: 'x', Connection: 'Upgrade' } });\n      request.on('upgrade', (res, socket) => { console.log(res.statusCode); socket.end(); server.close(); });\n      request.end();\n    });\n  })();\n}\nmain();\n"
+}

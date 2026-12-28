@@ -3011,7 +3011,7 @@ impl<'a> FnLowerer<'a> {
                         let mut ret_type = self.ret_type.clone();
                         // A closure whose result type is still being inferred (`Dynamic`) leaves a dynamic
                         // loop through an `any` slot; every value returned from the loop is `any`.
-                        if ret_type == HirType::Dynamic && !self.async_return {
+                        if ret_type == HirType::Dynamic {
                             ret_type = HirType::Json;
                             self.coerce_loop_returns_to_json(&mut statements)?;
                         }
