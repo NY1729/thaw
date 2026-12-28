@@ -2043,6 +2043,18 @@ impl<'a> FnLowerer<'a> {
             .map(Some)
     }
 
+    /// `source` (an arrow expression) applied to `argument`, lowered in place of `call`.
+    fn lower_snippet_call(&mut self, source: &str, call: &CallExpr, argument: Expr) -> Result<HirExpr, String> {
+        let module = thaw_parser::parse_typescript(source)?;
+        let Some(swc_ecma_ast::ModuleItem::Stmt(swc_ecma_ast::Stmt::Expr(statement))) = module.body.first() else {
+            return Err("internal: builtin snippet did not parse".into());
+        };
+        let mut applied = call.clone();
+        applied.callee = Callee::Expr(statement.expr.clone());
+        applied.args = vec![swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(argument) }];
+        self.lower_call(&applied)
+    }
+
     fn lower_function_call_or_apply(&mut self, call: &CallExpr) -> Result<Option<HirExpr>, String> {
         let Callee::Expr(callee) = &call.callee else {
             return Ok(None);
@@ -2120,6 +2132,39 @@ impl<'a> FnLowerer<'a> {
             }
         } else {
             supplied.to_vec()
+        };
+        // `f.call(t, ...args)` / `f.apply(t, args)` with an array of unknown length into fixed
+        // parameters that can all hold `undefined`: pass `args[0]`, `args[1]`, ... instead.
+        // ponytail: elements past the last parameter are dropped (only `arguments` could see them).
+        let forwarded = match forwarded.split_last() {
+            Some((last, leading)) if last.spread.is_some() && rest.is_none() && public_overloads.is_none()
+                && matches!(last.expr.as_ref(), Expr::Ident(_))
+                && matches!(self.peek_type_without_lowering(&last.expr), Some(HirType::Array(_) | HirType::Json))
+                && leading.iter().all(|argument| argument.spread.is_none())
+                && params.iter().skip(leading.len()).all(|ty| matches!(ty,
+                    HirType::Json | HirType::JsValue | HirType::Dynamic | HirType::Optional(_))) =>
+            {
+                let mut expanded = leading.to_vec();
+                expanded.extend((0..params.len().saturating_sub(leading.len())).map(|index| {
+                    swc_ecma_ast::ExprOrSpread {
+                        spread: None,
+                        expr: Box::new(Expr::Member(MemberExpr {
+                            span: call.span,
+                            obj: last.expr.clone(),
+                            prop: MemberProp::Computed(swc_ecma_ast::ComputedPropName {
+                                span: call.span,
+                                expr: Box::new(Expr::Lit(Lit::Num(swc_ecma_ast::Number {
+                                    span: call.span,
+                                    value: index as f64,
+                                    raw: None,
+                                }))),
+                            }),
+                        })),
+                    }
+                }));
+                expanded
+            }
+            _ => forwarded,
         };
         let js_function_value = self
             .validate_js_function_value_arguments(&operation.obj, &forwarded)?;

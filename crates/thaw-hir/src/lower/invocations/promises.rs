@@ -508,7 +508,7 @@ impl<'a> FnLowerer<'a> {
                     };
                     let HirType::Function(_, callback_output) = self.infer_expr_type(&callback)?
                     else {
-                        unreachable!()
+                        return Err("a Promise callback that declares `this` is not supported".into());
                     };
                     let (output, flatten) = match callback_output.as_ref() {
                         HirType::Promise(inner) => (inner.as_ref().clone(), true),
