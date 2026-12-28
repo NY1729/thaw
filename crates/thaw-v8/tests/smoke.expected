@@ -3,3 +3,5 @@
 [2,4]
 "object,object"
 TypeError: boom
+"listening"
+received 4194304 bytes, then eof

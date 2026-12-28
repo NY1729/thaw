@@ -6,7 +6,8 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::time::Duration;
 
-use crate::net::{async_op_start, n, s};
+use crate::net::async_op_start;
+use crate::net_bindings::{n, s};
 use crate::Interp;
 use crate::Value;
 

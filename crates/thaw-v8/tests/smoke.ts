@@ -13,5 +13,33 @@ try {
 } catch (error) {
   console.log(error.name + ": " + error.message);
 }
-// an uncaught JavaScript error ends the program like any other (exit status 1)
-callDynamic("fail", JSON.parse("[]"));
+// sockets: a server and a client in one program, served by the event loop
+loadScript(`
+  globalThis.echo = () => {
+    const port = __thaw_net_listen("127.0.0.1", 0).split(":")[2];
+    const listener = 1, client = Number(__thaw_net_connect("127.0.0.1", Number(port)).split(":")[1]);
+    const read = (handle, then) => {
+      const got = __thaw_net_poll_read(handle);
+      if (got !== "pending") return then(got);
+      __thaw_net_watch("tcp", handle, () => read(handle, then), true);
+    };
+    const accept = () => {
+      const got = __thaw_net_poll_accept(listener);
+      if (got === "err:pending") return void __thaw_net_watch("listener", listener, accept, true);
+      const server = Number(got.split(":")[1]);
+      // larger than a socket buffer: nothing may be lost
+      __thaw_net_write(client, "ab".repeat(4 << 20));
+      __thaw_net_shutdown(client);
+      let bytes = 0;
+      const drain = () => read(server, (chunk) => {
+        if (chunk.startsWith("ok:")) { bytes += (chunk.length - 3) / 2; return drain(); }
+        console.log("received " + bytes + " bytes, then " + chunk);
+        __thaw_net_destroy(server); __thaw_net_destroy(client); __thaw_net_close_listener(listener);
+      });
+      drain();
+    };
+    setTimeout(accept, 0);
+    return "listening";
+  };
+`);
+console.log(JSON.stringify(callDynamic("echo", JSON.parse("[]"))));
