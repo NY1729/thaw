@@ -1832,8 +1832,7 @@
   const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   // [year, month, date, hours, minutes, seconds, milliseconds, weekday]
-  const dateField = core.dateField;
-  const parts = (t) => [0, 1, 2, 3, 4, 5, 6, 7].map((at) => dateField(t, at));
+  const parts = core.dateParts;
   const make = core.dateMake;
   const finite = (v) => v - v === 0;
   const clip = (t) => (finite(t) && t <= 8.64e15 && t >= -8.64e15 ? toInteger(t) + 0 : NaN);
