@@ -56,6 +56,42 @@ impl<'a> FnLowerer<'a> {
         Ok(name_function_value(closure, name, expression.function.is_async, expression.function.is_generator))
     }
 
+    /// A declared `function f(this: any, ...)` as a dynamic value is the same receiver-taking closure a
+    /// function expression is, so the call site's `this` reaches it.
+    // ponytail: each store is a new closure (`o.f === o.g` for one `f` is false); cache per symbol if needed.
+    // `this: any` only: a typed receiver would need a native object the dynamic one is not.
+    fn this_function_value(&mut self, symbol: Symbol, physical: &[HirType], ret: HirType) -> HirExpr {
+        let receiver = physical[0].clone();
+        // The name `infer_expr_type` recognises as the receiver parameter.
+        let this_name = "__thaw_this".to_string();
+        let mut params = vec![HirParam {
+            name: this_name.clone(),
+            ty: HirType::NonArrowReceiver(Box::new(receiver.clone())),
+        }];
+        params.extend(physical[1..].iter().enumerate().map(|(index, ty)| HirParam {
+            name: format!("__thaw_function_argument_{index}"),
+            ty: ty.clone(),
+        }));
+        let mut arguments = vec![HirExpr::NonArrowThis {
+            payload: Box::new(HirExpr::Var(this_name)),
+            declared: receiver,
+            access: NonArrowThisAccess::Value,
+        }];
+        arguments.extend(params[1..].iter().map(|param| HirExpr::Var(param.name.clone())));
+        let call = HirExpr::Call(Box::new(HirExpr::Var(symbol)), arguments);
+        let body = if ret == HirType::Void {
+            vec![HirStmt::Expr(call), HirStmt::Return(None)]
+        } else {
+            vec![HirStmt::Return(Some(call))]
+        };
+        HirExpr::NonArrowFunction(Box::new(HirExpr::Lambda(
+            Vec::new(),
+            params,
+            ret,
+            Box::new(HirExpr::Block(body)),
+        )))
+    }
+
     fn function_expression_receiver_type(
         &self,
         expression: &swc_ecma_ast::FnExpr,

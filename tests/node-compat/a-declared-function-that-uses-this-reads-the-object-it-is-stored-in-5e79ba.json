@@ -1,0 +1,5 @@
+{
+  "name": "a declared function that uses this reads the object it is stored in",
+  "expect": "matched",
+  "source": "function area(this: any): number { return this.w * this.h; }\nfunction add(this: any, n: number): number { return this.w + n; }\nfunction bump(this: any): void { this.w++; }\nasync function main(): Promise<void> {\n  const o: any = { w: 2, h: 3, area, add, bump };\n  o.bump();\n  console.log(o.area(), o.add(1), o.add.call({ w: 10 }, 5));\n}\n"
+}
