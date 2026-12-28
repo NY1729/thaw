@@ -13,3 +13,5 @@ pub use thaw_jit as _jit;
 pub use thaw_js as _js;
 pub use thaw_runtime as _runtime;
 pub use thaw_std as _std;
+#[cfg(feature = "v8")]
+pub use thaw_v8 as _v8;

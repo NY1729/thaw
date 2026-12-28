@@ -96,7 +96,7 @@ fn shared_rt_default_off_manifest_is_unchanged() {
 fn shared_rt_c_abi_v1_links_and_runs_from_c() {
     let dir = std::env::temp_dir().join(format!("thaw-cli-shared-rt-c-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let lib = build_rt_shared_library(false, RtVariant::Base).unwrap();
+    let lib = build_rt_shared_library(None, RtVariant::Base).unwrap();
     std::fs::write(
         dir.join("abi.c"),
         "#include <stdint.h>\n\
@@ -503,8 +503,8 @@ fn shared_rt_intl_program_links_the_intl_image() {
 #[test]
 #[cfg(target_os = "linux")]
 fn shared_rt_variants_have_distinct_abi_hashes_and_sonames() {
-    let base = build_rt_shared_library(false, RtVariant::Base).unwrap();
-    let intl = build_rt_shared_library(false, RtVariant::Intl).unwrap();
+    let base = build_rt_shared_library(None, RtVariant::Base).unwrap();
+    let intl = build_rt_shared_library(None, RtVariant::Intl).unwrap();
     assert_ne!(base.parent(), intl.parent(), "per-variant ABI hash directory");
     assert!(base.ends_with("libthaw_rt.so.1") && intl.ends_with("libthaw_rt_intl.so.1"));
     let size = |p: &Path| std::fs::metadata(p).unwrap().len();

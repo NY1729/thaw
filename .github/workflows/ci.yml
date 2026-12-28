@@ -237,9 +237,14 @@ jobs:
           thaw=target/release/thaw
           $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/smoke" --engine=v8
           "$RUNNER_TEMP/smoke" | diff crates/thaw-v8/tests/smoke.expected -
+          # the deployed form: the runtime library beside the program, the build cache out of reach
+          mkdir "$RUNNER_TEMP/bundle"
+          $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/bundle/smoke" --engine=v8 --bundle
+          test -f "$RUNNER_TEMP/bundle/libthaw_rt_v8.so.1"
+          "$RUNNER_TEMP/bundle/smoke" | diff crates/thaw-v8/tests/smoke.expected -
           # unsupported combinations are refused, not silently built on another engine
-          if $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/rejected" --engine=v8 --shared-rt 2> "$RUNNER_TEMP/rejected.log"; then exit 1; fi
-          grep -F -e '--engine=v8 does not support --shared-rt' "$RUNNER_TEMP/rejected.log"
+          if $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/rejected" --engine=nope 2> "$RUNNER_TEMP/rejected.log"; then exit 1; fi
+          grep -F -e 'unknown engine' "$RUNNER_TEMP/rejected.log"
           {
             echo "program: $(stat -c %s "$RUNNER_TEMP/smoke") bytes"
             echo "libthaw_v8.a: $(stat -c %s target/release/libthaw_v8.a) bytes"

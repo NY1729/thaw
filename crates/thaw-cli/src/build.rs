@@ -1396,6 +1396,9 @@ fn build_with_native_mode_routed(
     let needs_intl = runtime_features.contains("intl") || compiler.uses_intl();
     let other_features = runtime_features.iter().any(|f| *f != "intl");
     let forced_variant = RT_VARIANT_OVERRIDE.with(std::cell::Cell::get);
+    // V8 is ~50 MB: a V8 program links it as a shared library unless `--static` asks otherwise.
+    let v8 = v8_engine()?;
+    let shared_rt = shared_rt || (v8 && compiler.uses_thaw_js() && !static_link);
     let rt_variant = if shared_rt && !static_link && !uses_napi && lib_mode.is_none() {
         shared_rt_variant(needs_intl, other_features, forced_variant)?
     } else {
@@ -1418,7 +1421,6 @@ fn build_with_native_mode_routed(
             manifest["shared_rt_variant"] = serde_json::json!("intl");
         }
     }
-    let v8 = v8_engine()?;
     if v8 {
         let js = compiler.uses_thaw_js();
         let unsupported = if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -1427,8 +1429,6 @@ fn build_with_native_mode_routed(
             Some("`thaw lib`".to_string())
         } else if uses_napi {
             Some("native addons".to_string())
-        } else if js && shared_rt {
-            Some("--shared-rt".to_string())
         } else if js && !runtime_features.is_empty() {
             Some(format!("the runtime features {runtime_features:?}"))
         } else {
@@ -1471,7 +1471,7 @@ fn build_with_native_mode_routed(
     // thaw-js backs `loadScript`/`callDynamic` (docs/design/bridge.md
     // section 7). It is built and
     // linked only when LLVM found a call into that host.
-    let shared_rt_lib = rt_variant.map(|variant| build_rt_shared_library(shared_rt_js, variant)).transpose()?;
+    let shared_rt_lib = rt_variant.map(|variant| build_rt_shared_library(shared_rt_js.then_some(if v8 { "v8" } else { "thaw-js" }), variant)).transpose()?;
     let static_rt_libs = match shared_rt_lib {
         Some(_) => None,
         None => {
@@ -1582,6 +1582,10 @@ fn build_with_native_mode_routed(
         if cfg!(windows) {
             linker.args(windows_shared_rt_link_args(rt_lib, &scratch.path)?);
         } else {
+            // a copy beside the program (`THAW_BUNDLE_RT`, or deployed by hand) wins over the build cache
+            if v8 && cfg!(target_os = "linux") {
+                linker.arg("-Wl,-rpath,$ORIGIN");
+            }
             linker.arg(rt_lib).arg(format!(
                 "-Wl,-rpath,{}",
                 rt_lib.parent().unwrap_or(Path::new("/")).display()
@@ -1713,6 +1717,12 @@ fn build_with_native_mode_routed(
     publish_build_artifacts(&scratch, output, external_native_dirs.as_ref())?;
 
     // `--bundle` (Windows): ship the shared runtime DLL beside the program so it also runs without the per-user copy.
+    if v8 && std::env::var_os("THAW_BUNDLE_RT").is_some() {
+        if let Some(rt_lib) = &shared_rt_lib {
+            let target = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).join(rt_lib.file_name().unwrap_or_default());
+            std::fs::copy(rt_lib, &target).map_err(|e| format!("failed to copy `{}` next to the program: {e}", rt_lib.display()))?;
+        }
+    }
     if cfg!(windows) && std::env::var_os("THAW_BUNDLE_RT").is_some() {
         if let Some(rt_lib) = &shared_rt_lib {
             let dll = rt_lib.with_extension("dll");
@@ -2748,14 +2758,11 @@ fn cargo_build_staticlib(
 
 /// `--shared-rt`: the core runtime as `libthaw_rt.so.1` (crate `thaw-rt-dylib`), copied into
 /// `thaw-libs/cache/<fingerprint>/shared/<rt_abi_hash>/` so the program can `rpath` it.
-fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf, String> {
+fn build_rt_shared_library(engine: Option<&str>, variant: RtVariant) -> Result<PathBuf, String> {
     // The crate is a staticlib: rustc's own cdylib version script would export every
     // `#[no_mangle]` symbol of the dependencies, so the shared object is linked here, with
     // `thaw_rt.map` as the only version script.
-    let mut features = Vec::new();
-    if with_js {
-        features.push("thaw-js");
-    }
+    let mut features = Vec::from_iter(engine);
     if variant == RtVariant::Intl {
         features.push("intl");
     }
@@ -2775,7 +2782,12 @@ fn build_rt_shared_library(with_js: bool, variant: RtVariant) -> Result<PathBuf,
     if cfg!(windows) {
         return build_rt_dll(&archive, &dir, variant, &abi_hash);
     }
-    let soname = variant.soname();
+    // the V8 image has the same C ABI but must never be picked up in place of the thaw-js one
+    let soname = match engine {
+        Some("v8") => variant.soname().replacen("libthaw_rt", "libthaw_rt_v8", 1),
+        _ => variant.soname().to_string(),
+    };
+    let soname = soname.as_str();
     let lib = dir.join(soname);
     if !lib.is_file() {
         std::fs::create_dir_all(&dir)

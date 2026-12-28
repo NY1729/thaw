@@ -34,6 +34,8 @@ fn main() {
         println!("cargo:rerun-if-changed=exports-js.txt");
         hasher.update(b"variant=js;engine=thaw-js\n");
         hasher.update(std::fs::read(manifest_dir.join("exports-js.txt")).unwrap());
+    } else if std::env::var_os("CARGO_FEATURE_V8").is_some() {
+        hasher.update(b"variant=js;engine=v8\n");
     } else {
         hasher.update(b"variant=core;engine=none\n");
     }
@@ -47,6 +49,9 @@ fn main() {
     let mut dirs = vec!["thaw-arena", "thaw-jit", "thaw-runtime", "thaw-std"];
     if js {
         dirs.extend(["thaw-js", "thaw-parser", "thaw-node-builtins"]);
+    }
+    if std::env::var_os("CARGO_FEATURE_V8").is_some() {
+        dirs.push("thaw-v8");
     }
     if intl {
         dirs.extend(["thaw-intl", "thaw-icu-data"]);
