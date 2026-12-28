@@ -1021,7 +1021,15 @@ impl<'ctx> HirCompiler<'ctx> {
         let in_range = self.builder.build_and(in_range, r_nonzero, "rem_in_range_nz").map_err(err)?;
         // Safe operands so the conversions are never out of range.
         let l_safe = self.builder.build_select(in_range, lhs, float.const_zero(), "rem_l_safe").map_err(err)?.into_float_value();
-        let r_safe = self.builder.build_select(in_range, rhs, float.const_float(1.0), "rem_r_safe").map_err(err)?.into_float_value();
+        // A constant integer divisor is passed through unselected, so LLVM replaces the division with a multiply.
+        let constant_divisor = rhs
+            .get_constant()
+            .is_some_and(|(r, _)| r != 0.0 && r.fract() == 0.0 && r.abs() < 9_223_372_036_854_775_808.0);
+        let r_safe = if constant_divisor {
+            rhs
+        } else {
+            self.builder.build_select(in_range, rhs, float.const_float(1.0), "rem_r_safe").map_err(err)?.into_float_value()
+        };
         let li = self.builder.build_float_to_signed_int(l_safe, i64_type, "rem_li").map_err(err)?;
         let ri = self.builder.build_float_to_signed_int(r_safe, i64_type, "rem_ri").map_err(err)?;
         let l_back = self.builder.build_signed_int_to_float(li, float, "rem_l_back").map_err(err)?;
