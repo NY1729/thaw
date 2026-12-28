@@ -44,8 +44,6 @@ pub use lower::platform_globals;
 /// Prefix of the string marker `mark_user_function` puts at the start of a source-written
 /// function's body (followed by `\u{1}line\u{1}col\u{1}via\u{1}name\u{1}file`, the via/name empty when anonymous).
 pub const USER_FN_MARK: &str = "\u{1}thaw_user_fn";
-/// First statement of a suspending async generator producer: the captures that are fresh per loop iteration.
-pub const ITERATION_BINDINGS_MARK: &str = "\u{1}thaw_iteration_bindings";
 
 pub const UNSET_NUMBER_BITS: u64 = 0x7FF8_0000_0000_5E7D;
 

@@ -26,8 +26,6 @@ struct GeneratorStateMachine<'a> {
     finalizers: &'a HashMap<Symbol, Vec<HirStmt>>,
     blocks: Vec<GeneratorBlock>,
     locals: Vec<HirStmt>,
-    loop_depth: u32,
-    iteration_locals: Vec<Symbol>,
 }
 
 impl<'a> GeneratorStateMachine<'a> {
@@ -37,8 +35,6 @@ impl<'a> GeneratorStateMachine<'a> {
             finalizers,
             blocks: Vec::new(),
             locals: Vec::new(),
-            loop_depth: 0,
-            iteration_locals: Vec::new(),
         }
     }
 
@@ -99,9 +95,6 @@ impl<'a> GeneratorStateMachine<'a> {
                     ty.clone(),
                     generator_placeholder(ty)?,
                 ));
-                if self.loop_depth > 0 {
-                    self.iteration_locals.push(name.clone());
-                }
                 Some(self.block(
                     vec![HirStmt::Expr(HirExpr::Assign(
                         name.clone(),
@@ -148,7 +141,6 @@ impl<'a> GeneratorStateMachine<'a> {
                     handler.clone(),
                     cancel_target,
                 );
-                self.loop_depth += 1;
                 let body_entry = self.sequence(
                     body,
                     condition_id,
@@ -156,9 +148,7 @@ impl<'a> GeneratorStateMachine<'a> {
                     Some(condition_id),
                     handler.clone(),
                     cancel_target,
-                );
-                self.loop_depth -= 1;
-                let body_entry = body_entry?;
+                )?;
                 self.blocks[condition_id].term =
                     GeneratorTerm::Branch(condition.clone(), body_entry, continuation);
                 if forwards_control {
@@ -468,7 +458,7 @@ fn lower_generator_state_machine(
     pending_control: &str,
     suspends: bool,
     forced_return: &str,
-) -> Option<(usize, Vec<HirStmt>, Vec<HirStmt>, Vec<Symbol>)> {
+) -> Option<(usize, Vec<HirStmt>, Vec<HirStmt>)> {
     let mut machine = GeneratorStateMachine::new(values, finalizers);
     let done = machine.block(Vec::new(), GeneratorTerm::Done, None, 0);
     let entry = machine.sequence(statements, done, None, None, None, done)?;
@@ -619,12 +609,6 @@ fn lower_generator_state_machine(
             Vec::new(),
         ));
     }
-    // A loop-body binding that is never written again is one value per iteration: a closure may copy it.
-    let source = format!("{statements:?}");
-    let mut iteration_locals = machine.iteration_locals;
-    iteration_locals.retain(|name| {
-        !source.contains(&format!("Assign({name:?}")) && !source.contains(&format!("PostfixUpdate({name:?}"))
-    });
     Some((
         entry,
         machine.locals,
@@ -779,7 +763,6 @@ fn lower_generator_state_machine(
             dispatch,
             ),
         ],
-        iteration_locals,
     ))
 }
 

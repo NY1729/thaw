@@ -1,0 +1,5 @@
+{
+  "name": "async generator over any: operators and compound assignment keep their values",
+  "expect": "matched",
+  "source": "async function* double(source: any) { for await (const chunk of source) yield chunk + chunk }\nasync function* collect(source: any): AsyncGenerator<any> { let text = \"\"; let total: any = 0; for await (const chunk of source) { text += chunk; total = total + chunk; yield chunk } yield text; yield total }\nfunction* joined(source: any) { let text = \"\"; for (const chunk of source) { text += chunk } return text }\nasync function main() {\n  const make: any = joined\n  console.log(make([\"a\", \"b\"]).next())\n  for await (const v of double(JSON.parse('[\"z\",2]'))) console.log(v)\n  for await (const v of collect(JSON.parse('[\"a\",\"b\"]'))) console.log(v)\n}"
+}

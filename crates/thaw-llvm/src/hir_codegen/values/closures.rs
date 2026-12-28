@@ -67,8 +67,6 @@ impl<'ctx> HirCompiler<'ctx> {
         let stack_promise_flag = self.stack_promise_slots.get(&variable_cell).copied();
         let frame_backed = self.async_frame_cells.contains(&variable_cell);
         if self.arena_variables.contains(name)
-            // Only `allocate_lambda_environment` copies these, without rebinding the variable.
-            || self.iteration_captures.contains(name)
             || self.global_variables.contains_key(name)
             || frame_backed
         {
@@ -329,31 +327,8 @@ impl<'ctx> HirCompiler<'ctx> {
         this_adapter: FunctionValue<'ctx>,
         captures: &[HirParam],
     ) -> Result<PointerValue<'ctx>, String> {
-        let mut copied = Vec::new();
         for capture in captures {
-            let name = &capture.name;
-            if self.iteration_captures.contains(name) && !self.arena_variables.contains(name) {
-                let Some(original) = self.variables.get(name).copied() else {
-                    continue;
-                };
-                // An empty promotion scope places the copy here, not at a loop preheader.
-                let here = LoopPromotionScope {
-                    preheader: self.builder.get_insert_block().ok_or("closure outside a function")?,
-                    variables: HashSet::new(),
-                    catches: CatchContext { scopes: self.catch_stack.clone() },
-                    stack_promise_slots: HashMap::new(),
-                    outer_loops: Vec::new(),
-                };
-                let scopes = std::mem::replace(&mut self.loop_promotion_scopes, vec![here]);
-                self.iteration_captures.remove(name);
-                let promoted = self.promote_variable_to_arena_cell(name, &capture.ty);
-                self.iteration_captures.insert(name.clone());
-                self.loop_promotion_scopes = scopes;
-                promoted?;
-                copied.push((name.clone(), original));
-            } else {
-                self.promote_variable_to_arena_cell(name, &capture.ty)?;
-            }
+            self.promote_variable_to_arena_cell(&capture.name, &capture.ty)?;
         }
         for capture in captures {
             let (cell, ty) = self
@@ -463,11 +438,6 @@ impl<'ctx> HirCompiler<'ctx> {
                 .build_store(slot, variable_cell)
                 .map_err(|error| error.to_string())?;
         }
-        // The variable itself stays where every other block of this function reads it.
-        for (name, original) in copied {
-            self.variables.insert(name.clone(), original);
-            self.arena_variables.remove(&name);
-        }
         Ok(closure)
     }
 
@@ -509,16 +479,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let saved_catch_native_text = std::mem::take(&mut self.catch_native_text);
         let saved_variable_hir_types = std::mem::take(&mut self.variable_hir_types);
         let saved_arena_variables = std::mem::take(&mut self.arena_variables);
-        let iteration_captures = match lifted.body.first() {
-            Some(HirStmt::Expr(HirExpr::Lit(HirLit::Str(text)))) => text
-                .strip_prefix(thaw_hir::ITERATION_BINDINGS_MARK)
-                .map(|names| names.split('\u{1f}').map(str::to_string).collect())
-                .unwrap_or_default(),
-            _ => HashSet::new(),
-        };
-        let saved_iteration_captures = std::mem::replace(&mut self.iteration_captures, iteration_captures);
         let compiled = self.compile_function_body(&lifted);
-        self.iteration_captures = saved_iteration_captures;
         self.variables = saved_variables;
         self.replace_codegen_scope_context(saved_scope_context);
         self.for_iteration_frame_slots = saved_for_iteration_frame_slots;
@@ -2254,9 +2215,7 @@ impl<'ctx> HirCompiler<'ctx> {
             .ok_or("lambda must be emitted inside a function")?;
         let arena_captures = captures
             .iter()
-            .filter(|capture| {
-                self.arena_variables.contains(&capture.name) || self.iteration_captures.contains(&capture.name)
-            })
+            .filter(|capture| self.arena_variables.contains(&capture.name))
             .map(|capture| capture.name.clone())
             .collect::<HashSet<_>>();
 
