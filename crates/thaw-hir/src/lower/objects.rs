@@ -2666,6 +2666,45 @@ impl<'a> FnLowerer<'a> {
                 Self::dictionary_value_from_json(raw, element)?,
             ))]),
         };
+        // A stored number is returned straight from the object; NaN means "take the general path".
+        let number = match element {
+            HirType::F64 => Some(false),
+            HirType::Optional(payload) if **payload == HirType::F64 => Some(true),
+            _ => None,
+        };
+        let body = match number {
+            None => body,
+            Some(optional) => {
+                let peek_name = format!("__thaw_dictionary_number_{}", self.next_binding);
+                self.next_binding += 1;
+                let peek = HirExpr::Var(peek_name.clone());
+                let found = if optional {
+                    HirExpr::OptionalSome(Box::new(peek.clone()), HirType::F64)
+                } else {
+                    peek.clone()
+                };
+                let HirExpr::Block(general) = body else {
+                    unreachable!("number elements build a block")
+                };
+                let mut statements = vec![
+                    HirStmt::Let(
+                        peek_name,
+                        HirType::F64,
+                        HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_json_own_number".into())),
+                            vec![HirExpr::Var(object_name.clone()), HirExpr::Var(key_name.clone())],
+                        ),
+                    ),
+                    HirStmt::If(
+                        HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek)),
+                        vec![HirStmt::Return(Some(found))],
+                        Vec::new(),
+                    ),
+                ];
+                statements.extend(general);
+                HirExpr::Block(statements)
+            }
+        };
         Ok(HirExpr::Call(
             Box::new(HirExpr::Lambda(
                 Vec::new(),

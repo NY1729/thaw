@@ -1259,6 +1259,24 @@ impl<'ctx> HirCompiler<'ctx> {
                     .ok_or_else(|| "thaw_json_array_slice returned no value".to_string())?;
                 return self.compile_check_json_host_error(result, Some("thaw_json_destroy"));
             }
+            "__thaw_json_own_number" => {
+                let [value, key] = args else {
+                    return Err("own number read expects two operands".to_string());
+                };
+                let value = self.compile_expr(value)?;
+                let key = self.compile_expr(key)?;
+                return self
+                    .builder
+                    .build_call(
+                        self.module.get_function("thaw_json_own_number").unwrap(),
+                        &[value.into(), key.into()],
+                        "json_own_number",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "thaw_json_own_number returned no value".to_string());
+            }
             "__thaw_json_has_own" | "__thaw_json_property_is_enumerable" => {
                 let predicate = if name == "__thaw_json_property_is_enumerable" {
                     "thaw_json_property_is_enumerable"
