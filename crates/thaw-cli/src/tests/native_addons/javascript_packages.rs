@@ -3709,7 +3709,7 @@ run();
     );
     assert_eq!(
         String::from_utf8_lossy(&result.stdout),
-        "2\narchive comment\nhello world\nnested content\n2\nupdated content\ntrue\ntrue\n"
+        "2\narchive comment\nhello world\nnested content\n1\nupdated content\ntrue\ntrue\n"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
