@@ -32,6 +32,7 @@ pub fn closure_captured_names_in_while(cond: &HirExpr, body: &[HirStmt]) -> BTre
 
 thread_local! {
     static DEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SKIP_CALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Every name any closure anywhere in `program` captures, descending into
@@ -47,6 +48,18 @@ pub fn closure_captured_names_deep(program: &HirProgram) -> BTreeSet<Symbol> {
 /// Each closure's `captures` already lists everything its nested closures reference.
 pub fn closure_captured_names_by_real_closures(program: &HirProgram) -> BTreeSet<Symbol> {
     captured_names_in_program(program, false)
+}
+
+/// Names captured by closures that may outlive the expression creating them: a lambda that is
+/// called right where it is written (and is not async) is left out, its body still walked.
+pub fn closure_captured_names_escaping(body: &[HirStmt]) -> BTreeSet<Symbol> {
+    SKIP_CALLED.with(|skip| skip.set(true));
+    let mut names = BTreeSet::new();
+    for stmt in body {
+        collect_closure_captures_stmt(stmt, &mut names);
+    }
+    SKIP_CALLED.with(|skip| skip.set(false));
+    names
 }
 
 fn captured_names_in_program(program: &HirProgram, deep_mode: bool) -> BTreeSet<Symbol> {
@@ -110,8 +123,11 @@ fn collect_closure_captures_expr(expr: &HirExpr, names: &mut BTreeSet<Symbol>) {
             match callee.as_ref() {
                 // Codegen compiles this lambda in place, so it creates no closure and its
                 // captured locals need no shared (arena) storage.
-                HirExpr::Lambda(_, _, _, body)
-                    if !DEEP.with(std::cell::Cell::get) && is_inlinable_iife(callee, args) =>
+                HirExpr::Lambda(_, _, ret, body)
+                    if !DEEP.with(std::cell::Cell::get)
+                        && (is_inlinable_iife(callee, args)
+                            || (SKIP_CALLED.with(std::cell::Cell::get)
+                                && !matches!(ret, HirType::Promise(_)))) =>
                 {
                     collect_closure_captures_expr(body, names);
                 }

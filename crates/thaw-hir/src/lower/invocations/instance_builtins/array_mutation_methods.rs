@@ -260,7 +260,11 @@ impl<'a> FnLowerer<'a> {
                         (HirType::Union(members), _) => (
                             HirExpr::UnionInject(
                                 Box::new(HirExpr::Lit(HirLit::Undefined)),
-                                members.len() - 1,
+                                // Not necessarily last: a generator that yields nothing has `undefined` first.
+                                members
+                                    .iter()
+                                    .position(|member| member == &HirType::Undefined)
+                                    .expect("generator result union has an undefined member"),
                                 members.clone(),
                             ),
                             if return_union_members.is_some() {

@@ -25,6 +25,7 @@ impl<'ctx> HirCompiler<'ctx> {
         let symbol = Self::llvm_symbol_for(&func.name);
         let ramp = self.module.get_function(&symbol).unwrap();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let escaping = thaw_hir::closure_captured_names_escaping(&func.body);
         let resume_ty = self
             .context
             .void_type()
@@ -170,6 +171,9 @@ impl<'ctx> HirCompiler<'ctx> {
                 );
                 self.variable_hir_types
                     .insert(param.name.clone(), param.ty.clone());
+                if !escaping.contains(&param.name) {
+                    self.arena_variables.insert(param.name.clone());
+                }
                 continue;
             }
             let (slot, _) = self.variables.get(&param.name).copied().ok_or_else(|| {
@@ -467,7 +471,7 @@ impl<'ctx> HirCompiler<'ctx> {
             self.loop_scopes.clear();
             self.loop_promotion_scopes.clear();
             self.seed_global_variables();
-            self.bind_async_frame_captures(resume_frame, plan)?;
+            self.bind_async_frame_captures(resume_frame, plan, &escaping)?;
             self.bind_async_frame_locals(resume_frame, plan)?;
             self.emit_async_segment(
                 &segments[index + 1],
@@ -882,6 +886,7 @@ impl<'ctx> HirCompiler<'ctx> {
         &mut self,
         frame: PointerValue<'ctx>,
         plan: &FrameAsyncPlan,
+        escaping: &std::collections::BTreeSet<String>,
     ) -> Result<(), String> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         for (index, (name, ty)) in plan.captures.iter().enumerate() {
@@ -898,6 +903,12 @@ impl<'ctx> HirCompiler<'ctx> {
             self.variables
                 .insert(name.clone(), (cell, self.basic_type(ty)?));
             self.variable_hir_types.insert(name.clone(), ty.clone());
+            // A capture already is a shared arena cell. Without an escaping closure that wants a
+            // copy of it, an immediately called lambda must not "promote" it into a private cell
+            // that the other states never see.
+            if !escaping.contains(name) {
+                self.arena_variables.insert(name.clone());
+            }
         }
         Ok(())
     }
