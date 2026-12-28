@@ -4379,6 +4379,27 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
     }
     fn wrap(callback: Expr, span: swc_common::Span) -> Option<Box<Expr>> {
         match callback {
+            // `function (req, socket, head) {..}` that needs no `this` of its own is the same as an arrow.
+            Expr::Fn(FnExpr { ident: None, function })
+                if !function.is_async
+                    && !function.is_generator
+                    && !crate::lower::function_uses_this(&function)
+                    && !function_references_arguments(&function) =>
+            {
+                wrap(
+                    Expr::Arrow(ArrowExpr {
+                        span,
+                        ctxt: Default::default(),
+                        params: function.params.into_iter().map(|param| param.pat).collect(),
+                        body: Box::new(ArrowFunctionBody::FunctionBody(function.body?)),
+                        is_async: false,
+                        is_generator: false,
+                        type_params: None,
+                        return_type: None,
+                    }),
+                    span,
+                )
+            }
             Expr::Arrow(mut arrow) => {
                 if arrow.is_async || arrow.params.len() < 2 {
                     return Some(Box::new(Expr::Arrow(arrow)));

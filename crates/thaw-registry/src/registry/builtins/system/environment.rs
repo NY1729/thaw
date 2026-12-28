@@ -19,7 +19,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
         ),
         "module" => Some(
             "var builtinModules = __thaw_bundle_builtin_names.slice(); var builtinSet = new Set(builtinModules);\n\
-             function isBuiltin(name) { var value = String(name); return builtinSet.has(value.replace(/^node:/, '')); }\n\
+             function isBuiltin(name) { return typeof name === 'string' && ['test', 'test/reporters', 'sea', 'sqlite'].indexOf(name) < 0 && builtinSet.has(name.replace(/^node:/, '')); }\n\
              function createRequire(filename) { var makeRequire = typeof __thaw_bundle_create_require === 'function' ? __thaw_bundle_create_require : globalThis.__thaw_bundle_create_require; if (typeof makeRequire !== 'function') throw new Error('createRequire is only available inside a Thaw bundle'); return makeRequire(filename); }\n\
              var moduleParents = new WeakMap(); function Module(id, parent) { if (!(this instanceof Module)) return new Module(id, parent); id = id === undefined ? '' : String(id); var slash = id.lastIndexOf('/'); this.id = id; this.path = slash < 0 ? '.' : slash === 0 ? '/' : id.slice(0, slash); this.exports = {}; this.filename = null; this.loaded = false; this.children = []; moduleParents.set(this, parent || undefined); if (parent && parent.children) parent.children.push(this); }
              Object.defineProperty(Module.prototype, 'parent', { get: function() { return moduleParents.get(this); }, set: function(value) { moduleParents.set(this, value); }, configurable: true });\n\

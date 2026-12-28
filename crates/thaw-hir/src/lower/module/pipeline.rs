@@ -2883,6 +2883,13 @@ fn lower_normalized_module(module: &Module) -> Result<HirProgram, String> {
                     if hir_type_mentions_generator(&actual) && hir_type_contains_dynamic(&actual) {
                         continue;
                     }
+                    // Likewise a function passed by name before its own signature has converged (`test(run)`
+                    // inside `run`): `Function([], Dynamic)` would reach codegen.
+                    if matches!(actual, HirType::Function(..) | HirType::CallableFunction(..))
+                        && hir_type_contains_dynamic(&actual)
+                    {
+                        continue;
+                    }
                     let is_extern = signatures[&callee].is_extern;
                     let preserves_json_boundary = is_extern
                         || callee.starts_with("__thaw_typed_wrapper_");
