@@ -3641,7 +3641,8 @@ fn registry_add_reads_writes_and_rebuilds_real_zip_archives_with_adm_zip_when_en
     }
     let dir = std::env::temp_dir().join(format!("thaw-cli-auto-js-adm-zip-{}", std::process::id()));
     let registry = dir.join("modules");
-    thaw_registry::add(&registry, "adm-zip").unwrap();
+    // pinned: 0.6.x reported 2 entries after `deleteFile`; 0.7.1 reports 1, as on Node
+    thaw_registry::add(&registry, "adm-zip@0.7.1").unwrap();
     let source = dir.join("main.ts");
     let output = dir.join("app");
     std::fs::create_dir_all(&dir).unwrap();
@@ -3709,7 +3710,7 @@ run();
     );
     assert_eq!(
         String::from_utf8_lossy(&result.stdout),
-        "2\narchive comment\nhello world\nnested content\n2\nupdated content\ntrue\ntrue\n"
+        "2\narchive comment\nhello world\nnested content\n1\nupdated content\ntrue\ntrue\n"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
