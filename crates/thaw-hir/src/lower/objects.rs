@@ -2630,24 +2630,22 @@ impl<'a> FnLowerer<'a> {
                 let value_name = format!("__thaw_dictionary_value_{}", self.next_binding);
                 self.next_binding += 1;
                 let value = HirExpr::Var(value_name.clone());
-                HirExpr::Block(vec![HirStmt::If(
-                    has_own,
-                    vec![
-                        HirStmt::Let(value_name, HirType::Json, raw),
-                        HirStmt::If(
-                            HirExpr::Call(
-                                Box::new(HirExpr::Var("__thaw_json_is_undefined".into())),
-                                vec![value.clone()],
-                            ),
-                            vec![none()],
-                            vec![HirStmt::Return(Some(HirExpr::OptionalSome(
-                                Box::new(Self::dictionary_value_from_json(value, payload)?),
-                                payload.as_ref().clone(),
-                            )))],
+                HirExpr::Block(vec![
+                    HirStmt::If(has_own, Vec::new(), vec![none()]),
+                    HirStmt::Let(value_name, HirType::Json, raw),
+                    HirStmt::If(
+                        HirExpr::Call(
+                            Box::new(HirExpr::Var("__thaw_json_is_undefined".into())),
+                            vec![value.clone()],
                         ),
-                    ],
-                    vec![none()],
-                )])
+                        vec![none()],
+                        Vec::new(),
+                    ),
+                    HirStmt::Return(Some(HirExpr::OptionalSome(
+                        Box::new(Self::dictionary_value_from_json(value, payload)?),
+                        payload.as_ref().clone(),
+                    ))),
+                ])
             }
             HirType::Nullable(payload) => {
                 Self::lower_nullable_dictionary_value(raw, payload, false)?

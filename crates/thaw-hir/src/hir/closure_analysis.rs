@@ -417,8 +417,14 @@ pub enum IifeExit {
 /// An immediately-invoked lambda body that is straight-line apart from early exits: guards
 /// `if (c) return x;` / `if (c) throw e;` in order, then the final value.
 pub struct IifePlan {
-    pub guards: Vec<(HirExpr, IifeExit)>,
+    pub steps: Vec<IifeStep>,
     pub value: HirExpr,
+}
+
+pub enum IifeStep {
+    /// A compiler-generated (`__thaw*`) local.
+    Let(Symbol, HirType, HirExpr),
+    Guard(HirExpr, IifeExit),
 }
 
 /// The shape of `body` as an [`IifePlan`]: a plain expression, or a block of early-exit guards
@@ -426,7 +432,7 @@ pub struct IifePlan {
 pub fn iife_body_plan(body: &HirExpr) -> Option<IifePlan> {
     let HirExpr::Block(statements) = body else {
         return Some(IifePlan {
-            guards: Vec::new(),
+            steps: Vec::new(),
             value: body.clone(),
         });
     };
@@ -434,10 +440,18 @@ pub fn iife_body_plan(body: &HirExpr) -> Option<IifePlan> {
         return None;
     };
     let mut plan = IifePlan {
-        guards: Vec::new(),
+        steps: Vec::new(),
         value: value.clone(),
     };
     for guard in guards {
+        if let HirStmt::Let(name, ty, value) = guard {
+            if !name.starts_with("__thaw") || matches!(ty, HirType::Promise(_)) {
+                return None;
+            }
+            plan.steps
+                .push(IifeStep::Let(name.clone(), ty.clone(), value.clone()));
+            continue;
+        }
         let HirStmt::If(test, then, otherwise) = guard else {
             return None;
         };
@@ -460,7 +474,7 @@ pub fn iife_body_plan(body: &HirExpr) -> Option<IifePlan> {
             [HirStmt::Throw(thrown)] => IifeExit::Throw(thrown.clone()),
             _ => return None,
         };
-        plan.guards.push((test, exit));
+        plan.steps.push(IifeStep::Guard(test, exit));
     }
     Some(plan)
 }
@@ -494,13 +508,16 @@ pub fn is_inlinable_iife(callee: &HirExpr, args: &[HirExpr]) -> bool {
         && params.iter().all(|param| compiler_name(&param.name) && !has_promise(&param.ty))
         && iife_body_plan(body).is_some_and(|plan| {
             is_plain_value_expr(&plan.value)
-                && plan.guards.iter().all(|(test, exit)| {
-                    is_plain_value_expr(test)
-                        && match exit {
-                            IifeExit::Return(value) | IifeExit::Throw(value) => {
-                                is_plain_value_expr(value)
+                && plan.steps.iter().all(|step| match step {
+                    IifeStep::Let(_, _, value) => is_plain_value_expr(value),
+                    IifeStep::Guard(test, exit) => {
+                        is_plain_value_expr(test)
+                            && match exit {
+                                IifeExit::Return(value) | IifeExit::Throw(value) => {
+                                    is_plain_value_expr(value)
+                                }
                             }
-                        }
+                    }
                 })
         })
 }
@@ -603,5 +620,22 @@ mod thaw_remaining_traversals_closure_controls {
             closure_captured_names_in_while(&lambda, &[]),
             ["declared_capture".to_string()].into_iter().collect()
         );
+    }
+}
+
+#[cfg(test)]
+mod iife_plan_tests {
+    use super::*;
+
+    #[test]
+    fn compiler_locals_are_steps_and_user_locals_keep_the_closure() {
+        let body = |name: &str| {
+            HirExpr::Block(vec![
+                HirStmt::Let(name.into(), HirType::Bool, HirExpr::Lit(HirLit::Bool(true))),
+                HirStmt::Return(Some(HirExpr::Var(name.into()))),
+            ])
+        };
+        assert_eq!(iife_body_plan(&body("__thaw_x")).unwrap().steps.len(), 1);
+        assert!(iife_body_plan(&body("x")).is_none());
     }
 }

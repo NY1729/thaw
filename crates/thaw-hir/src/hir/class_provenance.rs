@@ -101,8 +101,8 @@ fn provenance(expr: &HirExpr, env: &Env, sums: &Summaries) -> Option<Classes> {
                 HirExpr::Lambda(..) => {
                     let (inner, plan) = iife_scope(callee, args, env, sums)?;
                     let mut result = provenance(&plan.value, &inner, sums);
-                    for (_, exit) in &plan.guards {
-                        if let IifeExit::Return(value) = exit {
+                    for step in &plan.steps {
+                        if let IifeStep::Guard(_, IifeExit::Return(value)) = step {
                             result = meet(result, provenance(value, &inner, sums));
                         }
                     }

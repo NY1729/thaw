@@ -124,14 +124,24 @@ impl<'ctx> HirCompiler<'ctx> {
         ret: &HirType,
         plan: &thaw_hir::IifePlan,
     ) -> Result<BasicValueEnum<'ctx>, String> {
-        if plan.guards.is_empty() {
+        if plan.steps.is_empty() {
             return self.compile_expr(&plan.value);
         }
         let ty = self.basic_type(ret)?;
         let slot = self.allocate_variable_cell(ty, "iife_result")?;
         let function = self.current_function();
         let done = self.context.append_basic_block(function, "iife_done");
-        for (test, exit) in &plan.guards {
+        let mut declared = Vec::new();
+        for step in &plan.steps {
+            let (test, exit) = match step {
+                thaw_hir::IifeStep::Guard(test, exit) => (test, exit),
+                // the ordinary statement, so the local gets the same ownership handling
+                thaw_hir::IifeStep::Let(name, ty, value) => {
+                    declared.push((name, self.variables.get(name).copied(), self.variable_hir_types.get(name).cloned()));
+                    self.compile_stmt(&thaw_hir::HirStmt::Let(name.clone(), ty.clone(), value.clone()))?;
+                    continue;
+                }
+            };
             let test = self.compile_expr(test)?.into_int_value();
             let exit_block = self.context.append_basic_block(function, "iife_exit");
             let next = self.context.append_basic_block(function, "iife_next");
@@ -156,6 +166,16 @@ impl<'ctx> HirCompiler<'ctx> {
         let value = self.compile_expr(&plan.value)?;
         self.builder.build_store(slot, value).map_err(|error| error.to_string())?;
         self.builder.build_unconditional_branch(done).map_err(|error| error.to_string())?;
+        for (name, variable, hir_type) in declared.into_iter().rev() {
+            match variable {
+                Some(variable) => self.variables.insert(name.clone(), variable),
+                None => self.variables.remove(name),
+            };
+            match hir_type {
+                Some(hir_type) => self.variable_hir_types.insert(name.clone(), hir_type),
+                None => self.variable_hir_types.remove(name),
+            };
+        }
         self.builder.position_at_end(done);
         self.builder.build_load(ty, slot, "iife_value").map_err(|error| error.to_string())
     }
