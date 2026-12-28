@@ -243,7 +243,7 @@ jobs:
           test -f "$RUNNER_TEMP/bundle/libthaw_rt_v8.so.1"
           "$RUNNER_TEMP/bundle/smoke" | diff crates/thaw-v8/tests/smoke.expected -
           # unsupported combinations are refused, not silently built on another engine
-          if $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/rejected" --engine=nope 2> "$RUNNER_TEMP/rejected.log"; then exit 1; fi
+          if THAW_ENGINE=nope $thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/rejected" 2> "$RUNNER_TEMP/rejected.log"; then exit 1; fi
           grep -F -e 'unknown engine' "$RUNNER_TEMP/rejected.log"
           {
             echo "program: $(stat -c %s "$RUNNER_TEMP/smoke") bytes"
