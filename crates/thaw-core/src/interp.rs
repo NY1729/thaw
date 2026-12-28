@@ -653,7 +653,10 @@ impl Vm {
                 .iter()
                 .map(|c| match c {
                     Constant::Number(n) => Value::number(*n),
-                    Constant::String(u) => pin(self.rt.string(u)),
+                    // short literals are what code compares and looks up: an atom is told apart by its address
+                    // ponytail: long ones stay plain, the atom table would hold a second copy
+                    Constant::String(u) if u.len() > 64 => pin(self.rt.string(u)),
+                    Constant::String(u) => self.rt.atom_units(u),
                     Constant::Atom(u) => self.rt.atom_units(u),
                 })
                 .collect();
@@ -921,6 +924,10 @@ impl Vm {
             return Ok(v);
         }
         if let Some(n) = v.as_number() {
+            // the atoms of small indices are kept: nothing to format or allocate
+            if (0.0..1024.0).contains(&n) && n.fract() == 0.0 {
+                return Ok(self.rt.index_atom(n as u32));
+            }
             let s = ops::number_to_string(n);
             return Ok(self.string(&s));
         }

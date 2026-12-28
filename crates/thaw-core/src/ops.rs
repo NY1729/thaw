@@ -1,5 +1,6 @@
 //! Conversions and operators that need no interpreter: everything here is defined on primitives.
 
+use crate::heap::Heap;
 use crate::string::{is_string, units};
 use crate::value::Value;
 
@@ -16,6 +17,10 @@ pub fn number_to_string(n: f64) -> String {
     }
     if n.is_infinite() {
         return "Infinity".into();
+    }
+    // every integer below 2^53 is exact, and most numbers that become strings are such
+    if n.fract() == 0.0 && n < 9_007_199_254_740_992.0 {
+        return (n as u64).to_string();
     }
     // Rust's `{:e}` gives the shortest digits that read back
     let e = format!("{n:e}");
@@ -115,7 +120,13 @@ pub fn strict_equals(a: Value, b: Value) -> bool {
         return x == y;
     }
     // SAFETY: live strings.
-    a == b || (is_string(a) && is_string(b) && unsafe { units(a) == units(b) })
+    // two atoms with different addresses differ
+    let atom = |v: Value| unsafe { Heap::flag(v.as_cell().expect("a string is a cell")) };
+    a == b
+        || (is_string(a)
+            && is_string(b)
+            && !(atom(a) && atom(b))
+            && unsafe { units(a) == units(b) })
 }
 
 pub fn to_int32(n: f64) -> i32 {
