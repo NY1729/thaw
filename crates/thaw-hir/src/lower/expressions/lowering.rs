@@ -2183,7 +2183,7 @@ impl<'a> FnLowerer<'a> {
                                 if class.sym == *"Object" && !self.signatures.contains_key(&class_constructor_symbol("Object")) {
                                     let value = self.lower_expr(&bin.left)?;
                                     return Ok(HirExpr::Call(
-                                        Box::new(HirExpr::Var("__thaw_json_is_object_like".to_string())),
+                                        Box::new(HirExpr::Var("__thaw_json_instanceof_object".to_string())),
                                         vec![value],
                                     ));
                                 }

@@ -786,7 +786,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map_err(|error| error.to_string());
             }
             // `x instanceof Object` of an `any` value: an object, array or function (not null or a primitive).
-            "__thaw_json_is_object_like" => {
+            "__thaw_json_is_object_like" | "__thaw_json_instanceof_object" => {
                 let [value] = args else {
                     return Err("`instanceof Object` expects one operand".to_string());
                 };
@@ -794,7 +794,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 let result = self
                     .builder
                     .build_call(
-                        self.module.get_function("thaw_json_is_object_like").unwrap(),
+                        self.module.get_function(name.trim_start_matches("__")).unwrap(),
                         &[value.into()],
                         "json_is_object_like",
                     )

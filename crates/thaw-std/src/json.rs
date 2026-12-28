@@ -11515,6 +11515,22 @@ pub unsafe extern "C" fn thaw_json_is_nullish(value: *const Value) -> u8 {
     (matches!(value, Value::Null) || is_napi_undefined(value)).into()
 }
 
+/// `value instanceof Object`: as [`thaw_json_is_object_like`], but an `Object.create(null)` object (a
+/// `querystring.parse` result) has no `Object.prototype` in its chain.
+///
+/// # Safety
+/// `value` must be null or point to a valid JSON `Value`.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_json_instanceof_object(value: *const Value) -> u8 {
+    if let Some(Value::Object(fields)) = unsafe { value.as_ref() } {
+        let identity = Rc::as_ptr(fields) as usize;
+        if PROTOTYPES.with(|table| table.borrow().get(&identity).is_some_and(Value::is_null)) {
+            return 0;
+        }
+    }
+    unsafe { thaw_json_is_object_like(value) }
+}
+
 #[no_mangle]
 /// # Safety
 /// `value` must be null or point to a valid JSON `Value`.

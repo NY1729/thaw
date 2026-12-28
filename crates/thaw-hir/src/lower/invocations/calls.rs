@@ -7235,6 +7235,34 @@ impl<'a> FnLowerer<'a> {
         self.wrap_call_argument_bindings(result, &argument_bindings)
     }
 
+    /// `obj[Symbol.x]()` as an ordinary computed method call, which keeps `this`.
+    fn lower_symbol_method_call(
+        &mut self,
+        member: &MemberExpr,
+        symbol: &str,
+        call: &CallExpr,
+    ) -> Result<HirExpr, String> {
+        let synthetic = CallExpr {
+            span: call.span,
+            ctxt: call.ctxt,
+            callee: Callee::Expr(Box::new(Expr::Member(MemberExpr {
+                span: call.span,
+                obj: member.obj.clone(),
+                prop: MemberProp::Computed(ComputedPropName {
+                    span: call.span,
+                    expr: Box::new(Expr::Lit(swc_ecma_ast::Lit::Str(swc_ecma_ast::Str {
+                        span: call.span,
+                        value: well_known_symbol_key(symbol).into(),
+                        raw: None,
+                    }))),
+                }),
+            }))),
+            args: Vec::new(),
+            type_args: None,
+        };
+        self.lower_call(&synthetic)
+    }
+
     /// Lowers `obj[Symbol.x](...)` for the well-known symbols thaw models
     /// natively (`Symbol.iterator` and `Symbol.toPrimitive`).
     fn lower_well_known_symbol_call(
@@ -7250,6 +7278,10 @@ impl<'a> FnLowerer<'a> {
                 }
                 let receiver = self.lower_expr(&member.obj)?;
                 let receiver_type = self.infer_expr_type(&receiver)?;
+                // A live JavaScript value runs its own method: an iterator returns itself, not a wrapper.
+                if receiver_type == HirType::JsValue {
+                    return self.lower_symbol_method_call(member, symbol, call);
+                }
                 if let HirType::Union(members) = &receiver_type {
                     if members
                         .iter()
@@ -7323,6 +7355,19 @@ impl<'a> FnLowerer<'a> {
                     ));
                     let lowered = self.lower_expr(&Expr::Call(from));
                     let lowered = lowered.and_then(|from| self.coerce_to_declared(&HirType::Json, from));
+                    // A live JavaScript object runs its own method (an iterator returns itself).
+                    let handle = format!("__thaw_iter_handle_{}", self.next_binding);
+                    self.next_binding += 1;
+                    self.scope.insert(handle.clone(), HirType::JsValue);
+                    let mut own = member.clone();
+                    *own.obj = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(handle.as_str().into(), call.span));
+                    let own = self.lower_symbol_method_call(&own, symbol, call)
+                        .and_then(|own| self.coerce_to_declared(&HirType::Json, own))
+                        .and_then(|own| {
+                            let value = self.coerce_to_declared(&HirType::JsValue, HirExpr::Var(param.clone()))?;
+                            self.wrap_call_argument_bindings(own, &[(handle.clone(), HirType::JsValue, value)])
+                        });
+                    self.scope.remove(&handle);
                     self.scope.remove(&param);
                     return Ok(HirExpr::Call(
                         Box::new(HirExpr::Lambda(
@@ -7335,8 +7380,16 @@ impl<'a> FnLowerer<'a> {
                                         Box::new(HirExpr::Var("__thaw_json_is_native_iterator".into())),
                                         vec![HirExpr::Var(param.clone())],
                                     )),
-                                    Box::new(HirExpr::Var(param)),
-                                    Box::new(lowered?),
+                                    Box::new(HirExpr::Var(param.clone())),
+                                    Box::new(HirExpr::Conditional(
+                                        Box::new(HirExpr::Call(
+                                            Box::new(HirExpr::Var("__thaw_json_is_live_iterable".into())),
+                                            vec![HirExpr::Var(param)],
+                                        )),
+                                        Box::new(own?),
+                                        Box::new(lowered?),
+                                        HirType::Json,
+                                    )),
                                     HirType::Json,
                                 ),
                             ))])),
@@ -7361,25 +7414,7 @@ impl<'a> FnLowerer<'a> {
                         return Ok(receiver);
                     }
                 }
-                let synthetic = CallExpr {
-                    span: call.span,
-                    ctxt: call.ctxt,
-                    callee: Callee::Expr(Box::new(Expr::Member(MemberExpr {
-                        span: call.span,
-                        obj: member.obj.clone(),
-                        prop: MemberProp::Computed(ComputedPropName {
-                            span: call.span,
-                            expr: Box::new(Expr::Lit(swc_ecma_ast::Lit::Str(swc_ecma_ast::Str {
-                                span: call.span,
-                                value: well_known_symbol_key(symbol).into(),
-                                raw: None,
-                            }))),
-                        }),
-                    }))),
-                    args: Vec::new(),
-                    type_args: None,
-                };
-                self.lower_call(&synthetic)
+                self.lower_symbol_method_call(member, symbol, call)
             }
             "toPrimitive" => {
                 let receiver = self.lower_expr(&member.obj)?;

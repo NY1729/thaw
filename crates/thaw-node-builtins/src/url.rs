@@ -80,8 +80,8 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20return value === null || value === undefined ? '' : (typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean' ? String(value) : '');\n\
              }\n\
              function stringify(object, separator, assignment, options) {\n\
-             \x20\x20separator = separator === undefined ? '&' : String(separator);\n\
-             \x20\x20assignment = assignment === undefined ? '=' : String(assignment);\n\
+             \x20\x20separator = separator ? String(separator) : '&';\n\
+             \x20\x20assignment = assignment ? String(assignment) : '=';\n\
              \x20\x20var encoder = options && typeof options.encodeURIComponent === 'function' ? options.encodeURIComponent : escape;\n\
              \x20\x20if (object === null || typeof object !== 'object') return '';\n\
              \x20\x20var fields = [];\n\
@@ -96,11 +96,11 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20var result = Object.create(null);\n\
              \x20\x20if (typeof text !== 'string' || text.length === 0) return result;\n\
              \x20\x20var source = text;\n\
-             \x20\x20separator = separator === undefined ? '&' : String(separator);\n\
-             \x20\x20assignment = assignment === undefined ? '=' : String(assignment);\n\
+             \x20\x20separator = separator ? String(separator) : '&';\n\
+             \x20\x20assignment = assignment ? String(assignment) : '=';\n\
              \x20\x20var decoder = options && typeof options.decodeURIComponent === 'function' ? options.decodeURIComponent : unescape, customDecoder = decoder !== unescape;\n\
              \x20\x20function decodePart(value) { var source = String(value).replace(/\\+/g, customDecoder ? '%20' : ' '); try { return decoder(source); } catch (_) { return unescape(source, true); } }\n\
-             \x20\x20var maxKeys = options && options.maxKeys !== undefined ? Number(options.maxKeys) : 1000;\n\
+             \x20\x20var maxKeys = options && typeof options.maxKeys === 'number' ? options.maxKeys : 1000;\n\
              \x20\x20var fields = source === '' ? [] : source.split(separator);\n\
              \x20\x20if (maxKeys > 0) fields = fields.slice(0, maxKeys);\n\
              \x20\x20fields.forEach(function(field) {\n\

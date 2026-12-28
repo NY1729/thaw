@@ -1944,7 +1944,17 @@ fn typed_dynamic_arity_dispatch_declaration(
         // unnarrowed into this arity's own fixed (non-optional) parameter
         // slot, a type mismatch this codebase's own arity-checked calls
         // don't tolerate.
-        let optional_slots = &params[required_params..arity];
+        // An earlier `any`-like slot needs no guard: it forwards `undefined` itself, and guarding it dropped
+        // every later argument (`parse(text, undefined, undefined, options)`).
+        let optional_slots = params[required_params..arity]
+            .iter()
+            .enumerate()
+            .filter(|(index, (_, ty))| {
+                required_params + index + 1 == arity
+                    || !matches!(ty.as_str(), "any" | "unknown" | "Json")
+            })
+            .map(|(_, slot)| slot)
+            .collect::<Vec<_>>();
         // A slot whose declared type does not itself name `null` (`Json`, `any`, `JsValue`, a plain
         // `T`) must keep an explicit `null` argument: loose `!=` would drop it into the shorter arity, so
         // the callee sees `undefined` instead of `null` (`crypto.randomUUID(null)` must throw).
@@ -1959,7 +1969,7 @@ fn typed_dynamic_arity_dispatch_declaration(
             .join(", ");
         let call = call_and_return(format!("{base_symbol}__arity_{arity}({arguments})"));
         declarations.push_str(&format!("    {call}\n"));
-        for _ in optional_slots {
+        for _ in &optional_slots {
             declarations.push_str("    }\n");
         }
     }
