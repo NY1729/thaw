@@ -1295,6 +1295,16 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map(Into::into)
                     .map_err(|error| error.to_string());
             }
+            "__thaw_json_release" => {
+                let [value] = args else {
+                    return Err("releasing a JSON value expects one operand".to_string());
+                };
+                let value = self.compile_expr(value)?;
+                self.builder
+                    .build_call(self.module.get_function("thaw_json_destroy").unwrap(), &[value.into()], "")
+                    .map_err(|error| error.to_string())?;
+                return Ok(self.context.i8_type().const_zero().into());
+            }
             "__thaw_json_own_number" | "__thaw_json_field_length" | "__thaw_json_element_number" => {
                 let operands = args
                     .iter()

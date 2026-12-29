@@ -2815,6 +2815,7 @@ impl<'a> FnLowerer<'a> {
                     }
                     "__thaw_json_own_number" | "__thaw_json_peek_number" | "__thaw_json_field_length"
                     | "__thaw_json_element_number" => return Ok(HirType::F64),
+                    "__thaw_json_release" => return Ok(HirType::Void),
                     "__thaw_json_quote" | "__thaw_json_scalar_array" => return Ok(HirType::Str),
                     "__thaw_json_meta_unused" => return Ok(HirType::Bool),
                     "__thaw_json_has_own" | "__thaw_json_property_is_enumerable" | "__thaw_json_has"

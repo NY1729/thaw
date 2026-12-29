@@ -676,3 +676,36 @@ fn a_number_index_of_an_any_object_finds_its_js_key() {
         "a\na\nb\nc\nd\nundefined\nCannot read properties of undefined (reading '1.5')\n"
     );
 }
+
+/// `const x = any[i]` only read from is released at the end of its block; whatever it gave out stays valid.
+#[test]
+fn values_read_from_a_released_element_stay_valid() {
+    let source = r#"
+        let kept: any = null;
+        let self_: any = null;
+        function main(): void {
+            const items: any = JSON.parse('[{"a":1,"o":{"b":"x"}},{"a":2,"o":{"b":"y"}},{"a":3,"o":{"b":"z"}}]');
+            const names: any[] = [];
+            let s = 0;
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                it.a = it.a + 10;
+                s += it.a;
+                names.push(it.o);
+                kept = it.o.b;
+                if (i === 1) continue;
+                console.log(it.a, it.o.b);
+            }
+            for (let i = 0; i < items.length; i++) { const it = items[i]; self_ = it; }
+            for (let i = 0; i < items.length; i++) { const it = items[i]; names.push(() => it.a); }
+            for (let i = 0; i < 2000; i++) { const it = items[i % 3]; s += it.a; }
+            for (let i = 1; i < 2; i++) { function read() { return it.a; } const it = items[i]; names.push(read); }
+            console.log(names[names.length - 1]());
+            console.log(s, kept, self_.a, names[0].b, names[5](), JSON.stringify(items[0]));
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "values_read_from_a_released_element_stay_valid"),
+        "11 x\n13 z\n12\n24035 z 13 x 13 {\"a\":11,\"o\":{\"b\":\"x\"}}\n"
+    );
+}
