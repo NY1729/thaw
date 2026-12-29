@@ -596,19 +596,24 @@ impl<'a> FnLowerer<'a> {
             .map(|value| self.coerce_to_declared(&HirType::Json, value))
             .collect::<Result<Vec<_>, String>>()?;
         let inner = self.coerce_to_declared(&HirType::Json, HirExpr::ArrayLit(laundered))?;
-        let args = self.coerce_to_declared(&HirType::Json, HirExpr::ArrayLit(vec![inner]))?;
+        Ok(Some(self.dynamic_promise_combinator(method, inner)?))
+    }
+
+    /// `Promise.<method>(value)` run by the engine, for a `value` only known at run time.
+    pub(in crate::lower) fn dynamic_promise_combinator(&mut self, method: &str, value: HirExpr) -> Result<HirExpr, String> {
+        let args = self.coerce_to_declared(&HirType::Json, HirExpr::ArrayLit(vec![value]))?;
         let promise_global = HirExpr::Call(
             Box::new(HirExpr::Var("getDynamicValue".to_string())),
             vec![HirExpr::Lit(HirLit::Str(crate::compiler_helpers::GLOBAL_PROMISE.into()))],
         );
-        Ok(Some(HirExpr::Call(
+        Ok(HirExpr::Call(
             Box::new(HirExpr::Var("callDynamicMethod".to_string())),
             vec![
                 promise_global,
                 HirExpr::Lit(HirLit::Str(method.to_string())),
                 args,
             ],
-        )))
+        ))
     }
 
     /// `await x` where `x` is `Json`/`any`: a value with a callable `then`

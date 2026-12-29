@@ -232,7 +232,28 @@ impl<'a> FnLowerer<'a> {
         value: HirExpr,
         combinator: &str,
     ) -> Result<HirExpr, String> {
-        let value = self.project_native_base(value)?;
+        let mut value = self.project_native_base(value)?;
+        match self.infer_expr_type(&value)? {
+            // Unknown iterability: the engine resolves it, or rejects with its `TypeError`.
+            HirType::Json => {
+                let dynamic = self.dynamic_promise_combinator(combinator, value)?;
+                // Adopted as a native promise, so `.then` on the result works.
+                let name = format!("__thaw_promise_combined_{}", self.next_binding);
+                self.next_binding += 1;
+                self.scope.insert(name.clone(), HirType::Json);
+                let ident = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                    name.as_str().into(),
+                    swc_common::DUMMY_SP,
+                ));
+                let adopted = self.lower_call(&Self::promise_resolve_call(swc_common::DUMMY_SP, &ident))?;
+                return self.wrap_call_argument_bindings(adopted, &[(name, HirType::Json, dynamic)]);
+            }
+            // An `any[]`: each element goes through `Promise.resolve`, as the JS combinator does.
+            HirType::Array(element) if *element == HirType::Json => {
+                value = self.resolve_dynamic_elements(value)?;
+            }
+            _ => {}
+        }
         match self.infer_expr_type(&value)? {
             HirType::Array(element) => {
                 let HirType::Promise(resolved) = *element else {
@@ -451,6 +472,27 @@ impl<'a> FnLowerer<'a> {
                 "`Promise.{combinator}` expects an array of promises, got {other:?}"
             )),
         }
+    }
+
+    /// `any` / `any[]` to `Promise<any>[]`, one `Promise.resolve` per element.
+    fn resolve_dynamic_elements(&mut self, value: HirExpr) -> Result<HirExpr, String> {
+        let array_type = HirType::Array(Box::new(HirType::Json));
+        let name = format!("__thaw_promise_element_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), HirType::Json);
+        let ident = Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+            name.as_str().into(),
+            swc_common::DUMMY_SP,
+        ));
+        let resolved = self.lower_call(&Self::promise_resolve_call(swc_common::DUMMY_SP, &ident))?;
+        let resolved_type = self.infer_expr_type(&resolved)?;
+        let callback = HirExpr::Lambda(
+            Vec::new(),
+            vec![HirParam { name, ty: HirType::Json }],
+            resolved_type,
+            Box::new(resolved),
+        );
+        self.lower_array_map(value, array_type, HirType::Json, HirType::Json, callback, None)
     }
 
     fn lower_parse_call(&mut self, call: &CallExpr, parse_int: bool) -> Result<HirExpr, String> {

@@ -1216,10 +1216,11 @@ impl<'a> FnLowerer<'a> {
                     };
                     let (arguments, spread_bindings) =
                         self.lower_native_spread_array_values(&call.args, "Array.fill")?;
-                    if !(1..=3).contains(&arguments.len()) {
-                        return Err("native `.fill()` expects one to three arguments".into());
+                    if arguments.len() > 3 {
+                        return Err("native `.fill()` expects at most three arguments".into());
                     }
-                    let value = arguments[0].clone();
+                    // `Array(n).fill()` fills with `undefined`.
+                    let value = arguments.first().cloned().unwrap_or(HirExpr::Lit(HirLit::Undefined));
                     for element in &element_types {
                         self.coerce_array_insert_value(value.clone(), element).map_err(|error| {
                             format!("`.fill()` value is not safe for every array union member: {error}")

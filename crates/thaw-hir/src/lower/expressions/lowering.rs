@@ -4899,6 +4899,17 @@ impl<'a> FnLowerer<'a> {
             }
 
             Expr::Arrow(arrow) => self.lower_arrow(arrow),
+            // `(function read() { .. read .. })` anywhere but a declaration: bind the name in a scope of
+            // its own, `(() => { const read = function read() {..}; return read; })()`.
+            Expr::Fn(function)
+                if function.function.type_params.is_none()
+                    && !function.function.is_async
+                    && !function.function.is_generator
+                    && named_function_is_recursive(function) =>
+            {
+                let wrapper = self_binding_wrapper(function);
+                self.lower_expr(&wrapper)
+            }
             Expr::Fn(function) => self.lower_function_expression(function, None),
 
             Expr::Array(array_lit) => {

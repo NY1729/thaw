@@ -944,6 +944,47 @@ fn function_expression_as_arrow(
     })
 }
 
+/// `(() => { const NAME = <function>; return NAME; })()`.
+fn self_binding_wrapper(function: &swc_ecma_ast::FnExpr) -> Expr {
+    use swc_ecma_ast as ast;
+    // Not the function's own span: span-keyed metadata would apply to the wrapper.
+    let span = swc_common::DUMMY_SP;
+    let name = function.ident.clone().expect("named function expression");
+    let declare = ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl {
+        span,
+        ctxt: Default::default(),
+        kind: ast::VarDeclKind::Const,
+        declare: false,
+        decls: vec![ast::VarDeclarator {
+            span,
+            name: Pat::Ident(name.clone().into()),
+            init: Some(Box::new(Expr::Fn(function.clone()))),
+            definite: false,
+        }],
+    })));
+    let give = ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(Expr::Ident(name))) });
+    let wrapper = Expr::Arrow(ast::ArrowExpr {
+        span,
+        ctxt: Default::default(),
+        params: Vec::new(),
+        body: Box::new(ArrowFunctionBody::FunctionBody(ast::FunctionBody {
+            span,
+            stmts: vec![declare, give],
+        })),
+        is_async: false,
+        is_generator: false,
+        type_params: None,
+        return_type: None,
+    });
+    Expr::Call(ast::CallExpr {
+        span,
+        ctxt: Default::default(),
+        callee: Callee::Expr(Box::new(Expr::Paren(ast::ParenExpr { span, expr: Box::new(wrapper) }))),
+        args: Vec::new(),
+        type_args: None,
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InferredGenericReturn {
     Parameter(usize),
