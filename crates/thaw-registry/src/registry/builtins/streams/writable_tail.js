@@ -29,9 +29,11 @@ var __streamsPrimordials = (function() {
 })();
 // The `Stream` base of the ported classes: the registry's own event system (hoisted `Stream`), without its lifecycle fields.
 // Node's Writable seeds `this._events` and may register listeners (addAbortSignal) before calling `Stream.call(this)`: keep them.
-function NodeLegacyStream() { var seeded = this._events, events = Object.create(null); if (seeded) Object.keys(seeded).forEach(function(name) { if (seeded[name] !== undefined) events[name] = seeded[name]; }); this._events = events; }
+function NodeLegacyStream() { var seeded = this._events, events = Object.create(null); if (seeded) Object.keys(seeded).forEach(function(name) { events[name] = seeded[name]; }); this._events = events; }
 NodeLegacyStream.prototype = Object.create(Stream.prototype);
 NodeLegacyStream.prototype.constructor = NodeLegacyStream;
+// Node's legacy `Stream` lists only the events that have listeners: the classes seed empty slots to fix their order.
+NodeLegacyStream.prototype.eventNames = function eventNames() { var events = this._events; return Reflect.ownKeys(events).filter(function(key) { var entry = events[key]; return typeof entry === 'function' || (Array.isArray(entry) && entry.length > 0); }); };
 var __streamsInternals = (function() {
   function nodeError(Base, code, message) { var error = new Base(message); error.code = code; try { Object.defineProperty(error, '\u0000node', { value: '1' }); } catch (e) {} return error; }
   function make(Base, code, message) { return function() { return nodeError(Base, code, message.apply(null, arguments)); }; }
@@ -69,7 +71,7 @@ var __streamsInternals = (function() {
     ERR_STREAM_NULL_VALUES: make(TypeError, 'ERR_STREAM_NULL_VALUES', function() { return 'May not write null values to stream'; }),
     ERR_STREAM_PREMATURE_CLOSE: make(Error, 'ERR_STREAM_PREMATURE_CLOSE', function() { return 'Premature close'; }),
     ERR_STREAM_WRITE_AFTER_END: make(Error, 'ERR_STREAM_WRITE_AFTER_END', function() { return 'write after end'; }),
-    ERR_UNKNOWN_ENCODING: make(TypeError, 'ERR_UNKNOWN_ENCODING', function(encoding) { return 'Unknown encoding: ' + encoding; }),
+    ERR_UNKNOWN_ENCODING: make(TypeError, 'ERR_UNKNOWN_ENCODING', function(encoding) { return 'Unknown encoding: ' + (encoding !== null && typeof encoding === 'object' ? __thawInspectShort(encoding, 0) : encoding); }),
     ERR_OUT_OF_RANGE: function(name, range, value) { return __thawOutOfRange(name, range, value); },
     ERR_MISSING_ARGS: function() {
       var args = Array.prototype.slice.call(arguments).map(function(arg) { return Array.isArray(arg) ? '(' + arg.map(function(a) { return '"' + a + '"'; }).join(' or ') + ')' : '"' + arg + '"'; }), text;

@@ -523,7 +523,17 @@ type TraceHook = fn(usize, &mut Vec<usize>);
 
 thread_local! {
     static TRACE_HOOKS: RefCell<Vec<TraceHook>> = const { RefCell::new(Vec::new()) };
+    static PRE_RESET_HOOKS: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
     static ERROR_IDS_TAKEN: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn register_pre_reset_hook(hook: fn()) {
+    PRE_RESET_HOOKS.with(|hooks| {
+        let mut hooks = hooks.borrow_mut();
+        if !hooks.contains(&hook) {
+            hooks.push(hook);
+        }
+    });
 }
 
 pub fn register_trace_hook(hook: TraceHook) {
@@ -1796,6 +1806,10 @@ fn reset_inner() {
     let Some(_reset_guard) = ResetGuard::acquire() else {
         return;
     };
+    // owners that register their allocations lazily do so before anything is marked
+    for hook in PRE_RESET_HOOKS.with(|hooks| hooks.borrow().clone()) {
+        hook();
+    }
     // (the string cache is pruned by a metadata reset hook once the arena has been reset; see `string_cache::prune`)
     let since = BYTES_SINCE_RESET.with(|bytes| bytes.replace(0)) as u64;
     stats::RESETS.with(|c| c.set(c.get() + 1));

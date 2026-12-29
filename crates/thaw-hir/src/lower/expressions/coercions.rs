@@ -4299,7 +4299,7 @@ impl<'a> FnLowerer<'a> {
 
     /// `+` with a dynamic operand: an object-like operand takes the JS engine
     /// default-hint `+`; otherwise the native ToPrimitive path (unchanged).
-    pub(super) fn lower_add_json_guarded(
+    fn lower_add_json_general(
         &mut self,
         lhs: HirExpr,
         rhs: HirExpr,
@@ -4983,6 +4983,63 @@ impl<'a> FnLowerer<'a> {
             result,
             &[(lhs_name, HirType::F64, lhs), (rhs_name, HirType::Json, bound)],
         )
+    }
+
+    /// `any + any`: two stored numbers are added directly. The right operand must be a variable or a field read
+    /// of one, so that reading it early or twice cannot be observed; everything else takes the general `+`.
+    pub(super) fn lower_add_json_guarded(
+        &mut self,
+        lhs: HirExpr,
+        rhs: HirExpr,
+        guaranteed_string: bool,
+    ) -> Result<HirExpr, String> {
+        if guaranteed_string
+            || self.infer_expr_type(&lhs)? != HirType::Json
+            || self.infer_expr_type(&rhs)? != HirType::Json
+        {
+            return self.lower_add_json_general(lhs, rhs, guaranteed_string);
+        }
+        let right = match Self::peekable_read(&rhs) {
+            Some((HirExpr::Var(name), peek, key, _)) => {
+                Some((peek, vec![HirExpr::Var(name), HirExpr::Lit(HirLit::Str(key))]))
+            }
+            None if matches!(rhs, HirExpr::Var(_)) => Some(("__thaw_json_peek_number", vec![rhs.clone()])),
+            _ => None,
+        };
+        let Some((right_peek, right_arguments)) = right else {
+            return self.lower_add_json_general(lhs, rhs, false);
+        };
+        let name = format!("__thaw_add_stored_lhs_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), HirType::Json);
+        let receiver = HirExpr::Var(name.clone());
+        let (bound, left_peek, left_arguments, left) = match Self::peekable_read(&lhs) {
+            Some((object, peek, key, guards)) => {
+                let read = guards
+                    .into_iter()
+                    .fold(receiver.clone(), |read, guard| HirExpr::Call(Box::new(guard), vec![read]));
+                (object, peek, vec![receiver, HirExpr::Lit(HirLit::Str(key))], read)
+            }
+            None => (lhs, "__thaw_json_peek_number", vec![receiver.clone()], receiver),
+        };
+        let peek = |name: &str, arguments| HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments);
+        // a NaN peek (not a stored number) makes the sum NaN; so does `Infinity + -Infinity`, which the
+        // general `+` then answers the same way
+        let sum = HirExpr::BinOp(
+            BinOp::Add,
+            Box::new(peek(left_peek, left_arguments)),
+            Box::new(peek(right_peek, right_arguments)),
+        );
+        let fast = self.coerce_to_declared(&HirType::Json, sum.clone())?;
+        let general = self.lower_add_json_general(left, rhs, false)?;
+        let general = self.coerce_to_declared(&HirType::Json, general)?;
+        let result = HirExpr::Conditional(
+            Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(sum.clone()), Box::new(sum))),
+            Box::new(fast),
+            Box::new(general),
+            HirType::Json,
+        );
+        self.wrap_call_argument_bindings(result, &[(name, HirType::Json, bound)])
     }
 
     /// A guarded field read whose number can be peeked without boxing it: `(object, peek, key, guards)`. Applying
