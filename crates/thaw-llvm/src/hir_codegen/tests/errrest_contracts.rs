@@ -490,3 +490,22 @@ function main(): void {
         "0 31 100002 0\n0 31 4827328166 1001\n315 889475911 113723580402340 10000\n21 963 86874611265488 3003\n0 1 100002 0\n0 1 100002 0\n545003 578286493 201162782556646 100000000\n925573 315\n45 40 46.5 49 48 -2 NaN 30\nInfinity Infinity -Infinity 0.25\n"
     );
 }
+
+/// A read out of a native `JSON.parse` result shares it: writes through the local reach the parsed value.
+#[test]
+fn a_local_read_out_of_a_parse_result_stays_shared() {
+    let source = r#"function main(): void {
+  const items: any = JSON.parse("[{\"id\":1,\"tags\":[\"a\"],\"o\":{\"n\":2}},{\"id\":2,\"tags\":[],\"o\":{\"n\":3}}]");
+  const it = items[0]; const tags: any = it.tags; let o = it.o;
+  it.id = 10; tags.push("b"); o.n = 7; console.log(items[0].id, items[0].tags.length, items[0].o.n, it === items[0], tags === it.tags);
+  o = items[1].o; o.n += 1; console.log(items[1].o.n, JSON.stringify(items));
+  const t = it.toString; console.log(typeof t, it.hasOwnProperty("id"), typeof it.constructor, String(it), Object.keys(it).join(), Array.isArray(tags));
+  const miss = items[5]; console.log(miss, typeof miss);
+  for (const x of items) { x.id++; } console.log(items[0].id, items[1].id, tags.map((v: any) => v + "!").join(), items);
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "a_local_read_out_of_a_parse_result_stays_shared"),
+        "10 2 7 true true\n4 [{\"id\":10,\"tags\":[\"a\",\"b\"],\"o\":{\"n\":7}},{\"id\":2,\"tags\":[],\"o\":{\"n\":4}}]\nfunction true function [object Object] id,tags,o true\nundefined undefined\n11 3 a!,b! [\n  { id: 11, tags: [ 'a', 'b' ], o: { n: 7 } },\n  { id: 3, tags: [], o: { n: 4 } }\n]\n"
+    );
+}
