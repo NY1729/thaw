@@ -468,3 +468,25 @@ fn number_of_an_any_field_matches_node() {
         "10 16 0 7 NaN 1 true -5\n8 1\nCannot read properties of undefined (reading 'x')\n"
     );
 }
+
+/// The integer form of a loop must give the node results, at and outside its entry conditions.
+#[test]
+fn integer_loops_match_node_at_their_limits() {
+    let source = r#"function a(n: number): number { let h = 0; for (let i = 0; i < n; i++) { h = (h + i * 7) % 1000003; } return h; }
+function inclusive(n: number): number { let h = 1; for (let i = 0; i <= n; i += 2) { h = (h * 31 + i) % 1000000007; } return h; }
+function two(n: number): number { let x = 1; let y = 2; for (let i = 0; i < n; i++) { x = (x * 48271 + y) % 2147483647; y = (y + x * x) % 65521; } return x * 100000 + y; }
+function start(h: number, i0: number, n: number): number { let k = h; let i = i0; while (i < n) { k = (k + i) % 97; i++; } return k; }
+function signed(h: number, n: number): number { let k = h; for (let i = 0; i < n; i++) { k = (k + i * 0) % 5; } return 1 / k; }
+function after(n: number): number { let h = 0; let i = 0; for (i = 0; i < n; i++) { h = (h + 1) % 10; } return i * 1000 + h; }
+function main(): void {
+  for (const n of [0, 1, 10, 2.5, -3, NaN, 100000]) console.log(a(n), inclusive(n), two(n), after(n));
+  console.log(inclusive(7), a(3000000));
+  console.log(start(0, 0, 10), start(-5, 0, 10), start(1.5, 0, 10), start(96, 0.5, 10), start(200, 3, 10), start(5, -4, 3), start(NaN, 0, 3), start(0, 2 ** 53 - 2, 2 ** 53 - 1));
+  console.log(signed(-0, 3), signed(0, 3), signed(-0, 0), signed(4, 2));
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "integer_loops_match_node_at_their_limits"),
+        "0 31 100002 0\n0 31 4827328166 1001\n315 889475911 113723580402340 10000\n21 963 86874611265488 3003\n0 1 100002 0\n0 1 100002 0\n545003 578286493 201162782556646 100000000\n925573 315\n45 40 46.5 49 48 -2 NaN 30\nInfinity Infinity -Infinity 0.25\n"
+    );
+}
