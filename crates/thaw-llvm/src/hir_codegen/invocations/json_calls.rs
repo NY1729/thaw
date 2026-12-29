@@ -1284,6 +1284,9 @@ impl<'ctx> HirCompiler<'ctx> {
                     .ok_or("thaw_json_scalar_array returned no value")?;
                 return self.adopt_owned_string(result);
             }
+            "__thaw_json_peek_number" => {
+                return self.compile_single_arg_call("thaw_json_peek_number", args, "JSON number peek");
+            }
             "__thaw_json_meta_unused" => {
                 let used = self.object_meta_used()?;
                 return self
