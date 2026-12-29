@@ -62,7 +62,8 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
         )),
         "querystring" => Some(
             "function escape(value) { if (typeof value !== 'string') value = typeof value === 'object' ? String(value) : value + ''; try { return encodeURIComponent(value); } catch (_) { return escapeSurrogates(value); } }\n\
-             function escapeSurrogates(value) { var out = ''; for (var i = 0; i < value.length; i++) { var code = value.charCodeAt(i), part = value[i]; if (code >= 0xD800 && code <= 0xDFFF) { if (++i >= value.length) { var error = new URIError('URI malformed'); error.code = 'ERR_INVALID_URI'; throw error; } part = String.fromCodePoint(0x10000 + (((code & 0x3ff) << 10) | (value.charCodeAt(i) & 0x3ff))); } out += encodeURIComponent(part); } return out; }\n\
+             function __thawCode(error, code) { error.code = code; Object.defineProperty(error, '\\u0000node', { value: '1' }); return code; }\n\
+             function escapeSurrogates(value) { var out = ''; for (var i = 0; i < value.length; i++) { var code = value.charCodeAt(i), part = value[i]; if (code >= 0xD800 && code <= 0xDFFF) { if (++i >= value.length) { var error = new URIError('URI malformed'); __thawCode(error, 'ERR_INVALID_URI'); throw error; } part = String.fromCodePoint(0x10000 + (((code & 0x3ff) << 10) | (value.charCodeAt(i) & 0x3ff))); } out += encodeURIComponent(part); } return out; }\n\
              function unescape(value, decodeSpaces) {\n\
              \x20\x20var source = String(value);\n\
              \x20\x20try { return decodeURIComponent(source); } catch (_) {\n\
