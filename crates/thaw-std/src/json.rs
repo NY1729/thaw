@@ -9688,6 +9688,26 @@ pub extern "C" fn thaw_json_own_number(value: *const Value, key: *const c_char) 
     }
 }
 
+/// `value[index][key]` of an array, as `thaw_json_own_number` reads it from the element: NaN for everything
+/// else.
+#[no_mangle]
+pub extern "C" fn thaw_json_element_number(
+    value: *const Value,
+    index: f64,
+    key: *const c_char,
+) -> f64 {
+    let Some(Value::Array(items)) = (unsafe { value.as_ref() }) else {
+        return f64::NAN;
+    };
+    if !(index >= 0.0 && index.fract() == 0.0) {
+        return f64::NAN;
+    }
+    // `as` saturates, so an index past any array just misses
+    shared_array_ref(items)
+        .get(index as usize)
+        .map_or(f64::NAN, |element| thaw_json_own_number(element, key))
+}
+
 /// `value[key].length` when `value` is a plain object whose field is a stored string or array, else NaN.
 #[no_mangle]
 pub extern "C" fn thaw_json_field_length(value: *const Value, key: *const c_char) -> f64 {
