@@ -115,6 +115,42 @@ impl std::hash::Hasher for AddrHasher {
 type AddrSet = HashSet<usize, std::hash::BuildHasherDefault<AddrHasher>>;
 type AddrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<AddrHasher>>;
 
+/// The addresses one owner refers to, in insertion order. Most owners have one (a JSON root token, its box),
+/// which is held inline: no allocation per boxed value.
+#[derive(Default)]
+struct Edges {
+    /// 0 when there are none.
+    first: usize,
+    rest: Vec<usize>,
+}
+
+impl Edges {
+    fn replace(&mut self, previous: usize, next: usize) {
+        if self.first == previous {
+            self.first = if self.rest.is_empty() {
+                0
+            } else {
+                self.rest.remove(0)
+            };
+        } else if let Some(index) = self.rest.iter().position(|&child| child == previous) {
+            self.rest.remove(index);
+        }
+        if next == 0 {
+        } else if self.first == 0 {
+            self.first = next;
+        } else {
+            self.rest.push(next);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        (self.first != 0)
+            .then_some(self.first)
+            .into_iter()
+            .chain(self.rest.iter().copied())
+    }
+}
+
 /// Capacity of the pending-record buffer kept across resets (24 bytes each).
 const RETAINED_PENDING_RECORDS: usize = 128 * 1024;
 
@@ -136,7 +172,7 @@ thread_local! {
     static NEXT_ALLOCATION_ID: Cell<u64> = const { Cell::new(0) };
     static ROOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static RECLAIMED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
-    static REFERENCES: RefCell<AddrMap<Vec<usize>>> = RefCell::new(AddrMap::default());
+    static REFERENCES: RefCell<AddrMap<Edges>> = RefCell::new(AddrMap::default());
     /// Side edges owned by a specific allocation incarnation. Keys include
     /// the byte-address node so multiple cell fields in one allocation remain
     /// independent when a bump address is reused.
@@ -455,13 +491,7 @@ pub fn replace_reference(owner: usize, previous: usize, next: usize) {
     }
     REFERENCES.with(|references| {
         let mut references = references.borrow_mut();
-        let children = references.entry(owner).or_default();
-        if let Some(index) = children.iter().position(|&child| child == previous) {
-            children.remove(index);
-        }
-        if next != 0 {
-            children.push(next);
-        }
+        references.entry(owner).or_default().replace(previous, next);
     });
 }
 
@@ -1004,7 +1034,7 @@ pub fn snapshot_native_graph() -> Result<NativeGraphSnapshot, SnapshotError> {
             .map(|references| {
                 references
                     .iter()
-                    .map(|(&owner, children)| (owner, children.clone()))
+                    .map(|(&owner, children)| (owner, children.iter().collect::<Vec<_>>()))
                     .collect::<BTreeMap<_, _>>()
             })
             .map_err(|_| SnapshotError::BorrowConflict)
@@ -1934,7 +1964,7 @@ fn reset_inner() {
                     }
                     REFERENCES.with(|references| {
                         if let Some(children) = references.borrow().get(&pointer) {
-                            pending.extend(children);
+                            pending.extend(children.iter());
                         }
                     });
                     if let Some((base, record)) = found {
