@@ -29,9 +29,11 @@ var __streamsPrimordials = (function() {
 })();
 // The `Stream` base of the ported classes: the registry's own event system (hoisted `Stream`), without its lifecycle fields.
 // Node's Writable seeds `this._events` and may register listeners (addAbortSignal) before calling `Stream.call(this)`: keep them.
-function NodeLegacyStream() { var seeded = this._events, events = Object.create(null); if (seeded) Object.keys(seeded).forEach(function(name) { if (seeded[name] !== undefined) events[name] = seeded[name]; }); this._events = events; }
+function NodeLegacyStream() { var seeded = this._events, events = Object.create(null); if (seeded) Object.keys(seeded).forEach(function(name) { events[name] = seeded[name]; }); this._events = events; }
 NodeLegacyStream.prototype = Object.create(Stream.prototype);
 NodeLegacyStream.prototype.constructor = NodeLegacyStream;
+// Node's legacy `Stream` lists only the events that have listeners: the classes seed empty slots to fix their order.
+NodeLegacyStream.prototype.eventNames = function eventNames() { var events = this._events; return Reflect.ownKeys(events).filter(function(key) { var entry = events[key]; return typeof entry === 'function' || (Array.isArray(entry) && entry.length > 0); }); };
 var __streamsInternals = (function() {
   function nodeError(Base, code, message) { var error = new Base(message); error.code = code; try { Object.defineProperty(error, '\u0000node', { value: '1' }); } catch (e) {} return error; }
   function make(Base, code, message) { return function() { return nodeError(Base, code, message.apply(null, arguments)); }; }
