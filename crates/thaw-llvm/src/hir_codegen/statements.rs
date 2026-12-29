@@ -992,7 +992,9 @@ impl<'ctx> HirCompiler<'ctx> {
 
     fn compile_while(&mut self, cond: &HirExpr, body: &[HirStmt]) -> Result<bool, String> {
         let registered = self.register_string_appends(cond, body)?;
-        let result = self.compile_while_inner(cond, body);
+        let result = self
+            .compile_int_loop(cond, body, |compiler| compiler.compile_while_inner(cond, body))
+            .unwrap_or_else(|| self.compile_while_inner(cond, body));
         for cell in registered {
             self.string_append_states.remove(&cell);
         }

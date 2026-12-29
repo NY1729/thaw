@@ -883,6 +883,11 @@ fn build_with_thaw_js_routing_inner(
     }
 }
 
+thread_local! {
+    /// The entry source rewritten by `v8_callbacks`, for the build that follows.
+    static V8_CALLBACK_SOURCE: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_with_native_mode_routed(
     input: &Path,
@@ -933,8 +938,29 @@ fn build_with_native_mode_routed(
         }
     }
     phase_mark("start");
-    let user_source = std::fs::read_to_string(input)
-        .map_err(|e| format!("failed to read `{}`: {e}", input.display()))?;
+    let (user_source, moved) = match V8_CALLBACK_SOURCE.take() {
+        Some(source) => (source, true),
+        None => (
+            std::fs::read_to_string(input).map_err(|e| format!("failed to read `{}`: {e}", input.display()))?,
+            false,
+        ),
+    };
+    // `--engine=v8`: self-contained callbacks of npm packages run as JavaScript (`v8_callbacks`).
+    if !moved && lib_mode.is_none() && v8_engine()? && std::env::var("THAW_V8_JS_CALLBACKS").as_deref() != Ok("0") {
+        if let Some((source, _package)) = crate::v8_callbacks::prepare(&user_source, registry_dir) {
+            V8_CALLBACK_SOURCE.set(Some(source));
+            let built = build_with_native_mode_routed(
+                input, output, extra_links, bridge_dts, ffi_metadata, registry_dir, use_packages, static_link, assets,
+                embed_native_addons, install_missing, icu4c, shared_rt, lib_mode,
+            );
+            V8_CALLBACK_SOURCE.set(None);
+            match built {
+                Ok(()) => return Ok(()),
+                // the program as written decides whether there is an error
+                Err(error) => eprintln!("thaw: compiling the callbacks instead: {error}"),
+            }
+        }
+    }
     // A program that spawns itself as a worker thread runs `node:worker_threads` natively.
     let (user_source, _native_workers) = match crate::native_workers::install(input, &user_source) {
         Some((source, guard)) => (source, Some(guard)),
@@ -1621,6 +1647,13 @@ fn build_with_native_mode_routed(
         linker.arg("-static").arg("-Wl,--no-dynamic-linker");
     }
     linker.arg(&obj_path);
+    #[cfg(target_os = "linux")]
+    if let Some(library) = shared_rt_lib.as_ref().filter(|_| v8 && shared_rt_js) {
+        if let Some(cache) = crate::v8_code_cache::object(library, compiler.thaw_js_bundles(), &scratch.path) {
+            linker.arg(cache);
+            phase_mark("v8-code-cache");
+        }
+    }
     // thaw-jit is not linked here: libthaw_rt.so carries it (one copy of thaw-arena for all).
     if let Some(rt_lib) = &shared_rt_lib {
         if cfg!(windows) {

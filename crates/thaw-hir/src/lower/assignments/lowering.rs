@@ -1962,6 +1962,7 @@ impl<'a> FnLowerer<'a> {
             } else {
                 rhs
             };
+            let rhs = self.coerce_assigned_value(&current_type, rhs)?;
             let rhs = self.coerce_to_declared(&current_type, rhs)?;
             let current_name = format!("__thaw_logical_assign_current_{}", self.next_binding);
             self.next_binding += 1;
@@ -2126,6 +2127,24 @@ impl<'a> FnLowerer<'a> {
         // declared shape, same as a `let`/call-argument assignment --
         // needed now that a field can itself be an object (`p.corner =
         // { y: 2, x: 1 }`), not just a plain variable.
+        let slot = match &target {
+            Target::Var(name) => self.scope.get(name).cloned(),
+            Target::Prop(_, HirType::Object(fields), field) => fields
+                .iter()
+                .find(|(n, _)| n == field)
+                .map(|(_, ty)| ty.clone()),
+            Target::Index(array, _) => match self.infer_expr_type(array)? {
+                HirType::Array(element) => Some(*element),
+                _ => None,
+            },
+            Target::Dictionary(_, _, element) => Some(element.clone()),
+            _ => None,
+        };
+        let value = match slot {
+            Some(slot) => self.coerce_assigned_value(&slot, value)?,
+            None => value,
+        };
+
         let value = match &target {
             Target::Var(name) => match self.scope.get(name).cloned() {
                 Some(ty) if assign.op == AssignOp::Assign
@@ -2375,6 +2394,7 @@ impl<'a> FnLowerer<'a> {
                 // instead of duplicating it, a pure superset of `coerce_to_
                 // declared` (every other declared type, or a non-Optional
                 // source, behaves identically to before).
+                let value = self.coerce_assigned_value(&expected, value)?;
                 let value = self.coerce_primitive_array_argument(value, &expected)?;
                 self.invalidate_destructured_union_correlation(&name);
                 self.record_binding_write(&name);

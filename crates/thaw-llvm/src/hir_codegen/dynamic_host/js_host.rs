@@ -86,6 +86,9 @@ impl<'ctx> HirCompiler<'ctx> {
         let [name, source] = args else {
             return Err("loadThawJs expects a package name and a bundle source".to_string());
         };
+        if let (HirExpr::Lit(HirLit::Str(name)), HirExpr::Lit(HirLit::Str(source))) = (name, source) {
+            self.thaw_js_bundles.push((name.to_string(), source.to_string()));
+        }
         let name = self.compile_expr(name)?;
         let source = self.compile_expr(source)?;
         let loaded = self

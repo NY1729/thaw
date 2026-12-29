@@ -229,6 +229,14 @@ impl<'a> FnLowerer<'a> {
 
     fn truthiness_expr(&self, value: HirExpr, ty: &HirType) -> Result<HirExpr, String> {
         let false_lit = || HirExpr::Lit(HirLit::Bool(false));
+        // A type whose truthiness is fixed still has to evaluate the operand (`if (makeObj())`).
+        let constant = |value: HirExpr, truthy: bool| {
+            let truthy = HirExpr::Lit(HirLit::Bool(truthy));
+            match value {
+                HirExpr::Var(_) | HirExpr::Lit(_) => truthy,
+                value => HirExpr::EvalThen(Box::new(value), Box::new(truthy)),
+            }
+        };
         match ty {
             HirType::Bool => Ok(value),
             // `if (x--)`, `if (next())`: the number is tested for zero and for NaN, so a value with side effects
@@ -304,7 +312,7 @@ impl<'a> FnLowerer<'a> {
                     value,
                 ],
             )))),
-            HirType::Null | HirType::Undefined => Ok(false_lit()),
+            HirType::Null | HirType::Undefined => Ok(constant(value, false)),
             // Only ever seen here for a still-unresolved generic type
             // parameter placeholder during signature analysis, never a
             // real runtime value inside a fully-lowered statement body --
@@ -322,7 +330,7 @@ impl<'a> FnLowerer<'a> {
             | HirType::Set(_)
             | HirType::WeakMap(..)
             | HirType::WeakSet(_)
-            | HirType::Promise(_) => Ok(HirExpr::Lit(HirLit::Bool(true))),
+            | HirType::Promise(_) => Ok(constant(value, true)),
             HirType::Function(_, _) | HirType::CallableFunction(..) => Ok(HirExpr::BinOp(
                 BinOp::EqEqEq,
                 Box::new(Self::function_pointer_is_undefined(value, ty)),
@@ -3861,6 +3869,38 @@ impl<'a> FnLowerer<'a> {
         self.coerce_primitive_to_number_impl(value, true)
     }
 
+    /// `ToNumber` of an `any`. A number field of an object is read straight from it, without boxing it.
+    fn json_to_number_expr(&mut self, value: HirExpr) -> Result<HirExpr, String> {
+        let read = match &value {
+            HirExpr::Call(callee, arguments) => match (callee.as_ref(), arguments.as_slice()) {
+                (HirExpr::Lambda(captures, params, _, body), [object]) if captures.is_empty() => {
+                    Self::guarded_read_field(params, body)
+                        .map(|field| (object.clone(), field, callee.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((object, field, guard)) = read else {
+            return Ok(HirExpr::JsonAsNumber(Box::new(value)));
+        };
+        let name = format!("__thaw_field_number_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), HirType::Json);
+        let receiver = HirExpr::Var(name.clone());
+        let peek = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_json_own_number".into())),
+            vec![receiver.clone(), HirExpr::Lit(HirLit::Str(field))],
+        );
+        let result = HirExpr::Conditional(
+            Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek.clone()))),
+            Box::new(peek),
+            Box::new(HirExpr::JsonAsNumber(Box::new(HirExpr::Call(guard, vec![receiver])))),
+            HirType::F64,
+        );
+        self.wrap_call_argument_bindings(result, &[(name, HirType::Json, object)])
+    }
+
     fn coerce_primitive_to_number_impl(
         &mut self,
         value: HirExpr,
@@ -3894,7 +3934,7 @@ impl<'a> FnLowerer<'a> {
                 Box::new(HirExpr::Var("__thaw_string_to_number".to_string())),
                 vec![HirExpr::TypedClosure(HirType::Str, Box::new(value))],
             )),
-            HirType::Json => Ok(HirExpr::JsonAsNumber(Box::new(value))),
+            HirType::Json => self.json_to_number_expr(value),
             HirType::JsValue => self.dynamic_value_to_number(value, crate::compiler_helpers::UNARY_PLUS),
             HirType::Object(fields) => {
                 // Only the private Date layout follows Date valueOf
@@ -4318,8 +4358,32 @@ impl<'a> FnLowerer<'a> {
         } else {
             HirType::Json
         };
-        let result =
-            HirExpr::Conditional(Box::new(guard), Box::new(live), Box::new(native), result_ty);
+        let mut result =
+            HirExpr::Conditional(Box::new(guard), Box::new(live), Box::new(native), result_ty.clone());
+        // `number + any` holding a number: add directly, skipping the `typeof` tests and string forms
+        let number_and_json = match (&lhs_ty, &rhs_ty) {
+            (HirType::F64, HirType::Json) => Some((&lhs_name, &rhs_name)),
+            (HirType::Json, HirType::F64) => Some((&rhs_name, &lhs_name)),
+            _ => None,
+        };
+        if let Some((number, json)) = number_and_json.filter(|_| !guaranteed_string) {
+            let peek = HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_json_peek_number".into())),
+                vec![HirExpr::Var(json.clone())],
+            );
+            let sum = HirExpr::BinOp(
+                BinOp::Add,
+                Box::new(HirExpr::Var(number.clone())),
+                Box::new(peek.clone()),
+            );
+            let sum = self.coerce_to_declared(&HirType::Json, sum)?;
+            result = HirExpr::Conditional(
+                Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek))),
+                Box::new(sum),
+                Box::new(result),
+                result_ty,
+            );
+        }
         self.wrap_call_argument_bindings(
             result,
             &[(lhs_name, lhs_ty, lhs), (rhs_name, rhs_ty, rhs)],
@@ -4884,6 +4948,67 @@ impl<'a> FnLowerer<'a> {
     /// `number += any`: the sum may be a string (`0 + "x"`), which a number binding cannot hold.
     /// Throw then, rather than store the `NaN` a numeric coercion would make of it.
     fn lower_add_into_number(&mut self, lhs: HirExpr, rhs: HirExpr) -> Result<HirExpr, String> {
+        if self.infer_expr_type(&rhs)? != HirType::Json {
+            return self.lower_add_into_number_general(lhs, rhs);
+        }
+        // a stored number is added directly, without a boxed sum or a `typeof` test. A field read is peeked in
+        // its object, so no box is made for the value either.
+        let lhs_name = format!("__thaw_add_number_lhs_{}", self.next_binding);
+        self.next_binding += 1;
+        let rhs_name = format!("__thaw_add_number_rhs_{}", self.next_binding);
+        self.next_binding += 1;
+        // `object.field` (bare, or in its null/undefined guard): `(object, field, the read over a new object)`
+        let read = match &rhs {
+            HirExpr::JsonGet(object, field) => Some(((**object).clone(), field.clone(), None)),
+            HirExpr::Call(callee, arguments) => match (callee.as_ref(), arguments.as_slice()) {
+                (HirExpr::Lambda(captures, params, _, body), [object]) if captures.is_empty() => {
+                    Self::guarded_read_field(params, body)
+                        .map(|field| (object.clone(), field, Some(callee.clone())))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        self.scope.insert(lhs_name.clone(), HirType::F64);
+        self.scope.insert(rhs_name.clone(), HirType::Json);
+        let (left, right) = (HirExpr::Var(lhs_name.clone()), HirExpr::Var(rhs_name.clone()));
+        let peek = |name: &str, arguments| HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments);
+        let (bound, peek, value) = match read {
+            Some((object, field, guard)) => {
+                let key = HirExpr::Lit(HirLit::Str(field.clone()));
+                let value = match guard {
+                    Some(callee) => HirExpr::Call(callee, vec![right.clone()]),
+                    None => HirExpr::JsonGet(Box::new(right.clone()), field),
+                };
+                (object, peek("__thaw_json_own_number", vec![right, key]), value)
+            }
+            None => (rhs, peek("__thaw_json_peek_number", vec![right.clone()]), right),
+        };
+        let general = self.lower_add_into_number_general(left.clone(), value)?;
+        let result = HirExpr::Conditional(
+            Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek.clone()))),
+            Box::new(HirExpr::BinOp(BinOp::Add, Box::new(left), Box::new(peek))),
+            Box::new(general),
+            HirType::F64,
+        );
+        self.wrap_call_argument_bindings(
+            result,
+            &[(lhs_name, HirType::F64, lhs), (rhs_name, HirType::Json, bound)],
+        )
+    }
+
+    /// The field a `JsonGet` behind its null/undefined guard reads from the guard's one parameter.
+    fn guarded_read_field(params: &[HirParam], body: &HirExpr) -> Option<String> {
+        let ([param], HirExpr::Block(statements)) = (params, body) else {
+            return None;
+        };
+        let [HirStmt::If(..), HirStmt::Return(Some(HirExpr::JsonGet(object, field)))] = statements.as_slice() else {
+            return None;
+        };
+        matches!(object.as_ref(), HirExpr::Var(name) if *name == param.name).then(|| field.clone())
+    }
+
+    fn lower_add_into_number_general(&mut self, lhs: HirExpr, rhs: HirExpr) -> Result<HirExpr, String> {
         let sum = if self.infer_expr_type(&rhs)? == HirType::JsValue {
             self.lower_add_with_live_json(lhs, rhs)?
         } else {
@@ -4912,6 +5037,68 @@ impl<'a> FnLowerer<'a> {
             ),
         ]);
         self.wrap_call_argument_bindings(checked, &[(name, HirType::Json, sum)])
+    }
+
+    /// An assignment of an `any` value to a `number` binding, field or element (`t = f()`, `t = t + f()`):
+    /// JavaScript stores the value itself, so a string, boolean, object or function throws here instead
+    /// of becoming the `NaN` (or `1`) a numeric coercion makes of it. A string that already is the number's
+    /// own spelling (`"72"`, what a `number` parameter handed an `any` argument holds) still converts.
+    // ponytail: `undefined`/`null` still become `NaN`/`0`; keeping them needs a wider slot type.
+    fn coerce_assigned_value(&mut self, slot: &HirType, value: HirExpr) -> Result<HirExpr, String> {
+        if *slot != HirType::F64
+            || !matches!(self.infer_expr_type(&value)?, HirType::Json | HirType::JsValue)
+        {
+            return Ok(value);
+        }
+        let value = self.coerce_to_declared(&HirType::Json, value)?;
+        let name = format!("__thaw_assign_number_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(name.clone(), HirType::Json);
+        let stored = HirExpr::Var(name.clone());
+        let kind_is = |kind: &str| {
+            HirExpr::BinOp(
+                BinOp::EqEqEq,
+                Box::new(HirExpr::Call(
+                    Box::new(HirExpr::Var("__thaw_json_typeof".into())),
+                    vec![stored.clone()],
+                )),
+                Box::new(HirExpr::Lit(HirLit::Str(kind.into()))),
+            )
+        };
+        let number = self.coerce_primitive_to_number(stored.clone())?;
+        let accept = || vec![HirStmt::Return(Some(number.clone()))];
+        let falsy = HirExpr::BinOp(
+            BinOp::EqEqEq,
+            Box::new(HirExpr::JsonAsBool(Box::new(stored.clone()))),
+            Box::new(HirExpr::Lit(HirLit::Bool(false))),
+        );
+        let spelled_as_number = HirExpr::BinOp(
+            BinOp::EqEqEq,
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_number_to_string".into())),
+                vec![number.clone()],
+            )),
+            Box::new(HirExpr::JsonAsString(Box::new(stored.clone()))),
+        );
+        let checked = HirExpr::Block(vec![
+            HirStmt::If(kind_is("number"), accept(), Vec::new()),
+            HirStmt::If(
+                kind_is("string"),
+                vec![HirStmt::If(spelled_as_number, accept(), Vec::new())],
+                Vec::new(),
+            ),
+            HirStmt::If(kind_is("undefined"), accept(), Vec::new()),
+            // `null` is the only falsy object.
+            HirStmt::If(
+                falsy,
+                vec![HirStmt::If(kind_is("object"), accept(), Vec::new())],
+                Vec::new(),
+            ),
+            HirStmt::Throw(HirExpr::Lit(HirLit::Str(
+                "a `number` variable cannot hold the assigned non-number value".into(),
+            ))),
+        ]);
+        self.wrap_call_argument_bindings(checked, &[(name, HirType::Json, value)])
     }
 
     fn lower_add_with_live_json(&mut self, lhs: HirExpr, rhs: HirExpr) -> Result<HirExpr, String> {

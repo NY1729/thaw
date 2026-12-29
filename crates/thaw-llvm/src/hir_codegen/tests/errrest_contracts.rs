@@ -422,3 +422,90 @@ fn json_stringify_direct_fields_match_node() {
         "{\"z\":null,\"nz\":0,\"s\":\"q\\\"\\n\\ud800\",\"t\":false,\"nest\":{\"k\":0.1},\"holes\":[1,null,3],\"sa\":[\"a\",\"\"],\"flags\":[true],\"big\":[null]}\n"
     );
 }
+
+#[test]
+fn number_plus_any_holding_a_number_or_not_matches_node() {
+    let source = r#"function main(): void {
+  const o: any = JSON.parse("{\"n\":5,\"s\":\"x\",\"u\":null,\"b\":true,\"f\":0.1}");
+  let t = 1; t += o.n; t += o.u; t += o.b; t += o.f; console.log(t);
+  console.log(2 + o.n, o.n + 2, 2 + o.s, o.s + 2, 1 + o.missing, o.u + 1, 0.2 + o.f);
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "number_plus_any_holding_a_number_or_not_matches_node"),
+        "7.1\n7 7 2x x2 NaN 1 0.30000000000000004\n"
+    );
+}
+
+#[test]
+fn number_plus_equals_any_field_matches_node() {
+    let source = r#"function main(): void {
+  const o: any = JSON.parse("{\"n\":5,\"u\":null,\"length\":7,\"size\":2}");
+  let t = 0; t += o.n; t += o.length; t += o.size; t += o.u; console.log(t);
+  let m = 0; m += o.missing; console.log(m);
+  const g: any = {}; let calls = 0; Object.defineProperty(g, "v", { get() { calls++; return 9; } });
+  let w = 0; w += g.v; w += g.v; console.log(w, calls);
+  const nul: any = null; let z = 0; try { z += nul.x; } catch (e) { console.log("threw", z); }
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "number_plus_equals_any_field_matches_node"),
+        "14\nNaN\n18 2\nthrew 0\n"
+    );
+}
+
+#[test]
+fn number_of_an_any_field_matches_node() {
+    let source = r#"function main(): void {
+  const o: any = JSON.parse("{\"n\":5,\"s\":\"8\",\"u\":null,\"length\":7,\"o\":{\"k\":2}}");
+  console.log(o.n * 2, o.s * 2, o.u * 2, o.length * 1, o.missing * 1, o.o.k - 1, o.n > 3, -o.n);
+  const g: any = {}; let gets = 0; Object.defineProperty(g, "v", { get() { gets++; return 9; } }); console.log(g.v - 1, gets);
+  const nul: any = undefined; try { console.log(nul.x * 1); } catch (e) { console.log((e as Error).message); }
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "number_of_an_any_field_matches_node"),
+        "10 16 0 7 NaN 1 true -5\n8 1\nCannot read properties of undefined (reading 'x')\n"
+    );
+}
+
+/// The integer form of a loop must give the node results, at and outside its entry conditions.
+#[test]
+fn integer_loops_match_node_at_their_limits() {
+    let source = r#"function a(n: number): number { let h = 0; for (let i = 0; i < n; i++) { h = (h + i * 7) % 1000003; } return h; }
+function inclusive(n: number): number { let h = 1; for (let i = 0; i <= n; i += 2) { h = (h * 31 + i) % 1000000007; } return h; }
+function two(n: number): number { let x = 1; let y = 2; for (let i = 0; i < n; i++) { x = (x * 48271 + y) % 2147483647; y = (y + x * x) % 65521; } return x * 100000 + y; }
+function start(h: number, i0: number, n: number): number { let k = h; let i = i0; while (i < n) { k = (k + i) % 97; i++; } return k; }
+function signed(h: number, n: number): number { let k = h; for (let i = 0; i < n; i++) { k = (k + i * 0) % 5; } return 1 / k; }
+function after(n: number): number { let h = 0; let i = 0; for (i = 0; i < n; i++) { h = (h + 1) % 10; } return i * 1000 + h; }
+function main(): void {
+  for (const n of [0, 1, 10, 2.5, -3, NaN, 100000]) console.log(a(n), inclusive(n), two(n), after(n));
+  console.log(inclusive(7), a(3000000));
+  console.log(start(0, 0, 10), start(-5, 0, 10), start(1.5, 0, 10), start(96, 0.5, 10), start(200, 3, 10), start(5, -4, 3), start(NaN, 0, 3), start(0, 2 ** 53 - 2, 2 ** 53 - 1));
+  console.log(signed(-0, 3), signed(0, 3), signed(-0, 0), signed(4, 2));
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "integer_loops_match_node_at_their_limits"),
+        "0 31 100002 0\n0 31 4827328166 1001\n315 889475911 113723580402340 10000\n21 963 86874611265488 3003\n0 1 100002 0\n0 1 100002 0\n545003 578286493 201162782556646 100000000\n925573 315\n45 40 46.5 49 48 -2 NaN 30\nInfinity Infinity -Infinity 0.25\n"
+    );
+}
+
+/// A read out of a native `JSON.parse` result shares it: writes through the local reach the parsed value.
+#[test]
+fn a_local_read_out_of_a_parse_result_stays_shared() {
+    let source = r#"function main(): void {
+  const items: any = JSON.parse("[{\"id\":1,\"tags\":[\"a\"],\"o\":{\"n\":2}},{\"id\":2,\"tags\":[],\"o\":{\"n\":3}}]");
+  const it = items[0]; const tags: any = it.tags; let o = it.o;
+  it.id = 10; tags.push("b"); o.n = 7; console.log(items[0].id, items[0].tags.length, items[0].o.n, it === items[0], tags === it.tags);
+  o = items[1].o; o.n += 1; console.log(items[1].o.n, JSON.stringify(items));
+  const t = it.toString; console.log(typeof t, it.hasOwnProperty("id"), typeof it.constructor, String(it), Object.keys(it).join(), Array.isArray(tags));
+  const miss = items[5]; console.log(miss, typeof miss);
+  for (const x of items) { x.id++; } console.log(items[0].id, items[1].id, tags.map((v: any) => v + "!").join(), items);
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "a_local_read_out_of_a_parse_result_stays_shared"),
+        "10 2 7 true true\n4 [{\"id\":10,\"tags\":[\"a\",\"b\"],\"o\":{\"n\":7}},{\"id\":2,\"tags\":[],\"o\":{\"n\":4}}]\nfunction true function [object Object] id,tags,o true\nundefined undefined\n11 3 a!,b! [\n  { id: 11, tags: [ 'a', 'b' ], o: { n: 7 } },\n  { id: 3, tags: [], o: { n: 4 } }\n]\n"
+    );
+}

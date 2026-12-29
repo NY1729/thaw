@@ -3573,9 +3573,26 @@ impl<'a> FnLowerer<'a> {
                             &source_name, crate::caught_exception_carrier_type(),
                         );
                         self.catch_bindings.insert(catch_name.clone());
-                        let catch_body = self.lower_stmts(&handler.body.stmts)?;
+                        let mut catch_body = self.lower_stmts(&handler.body.stmts)?;
                         self.bindings = saved;
-                        (catch_name, catch_body)
+                        // The throw writes the `Try` name itself, so one cell would serve every
+                        // iteration of a loop. A captured binding is declared from it instead,
+                        // which gets the per-iteration cell any other `let` does.
+                        let captured = crate::closure_captured_names_in_while(
+                            &HirExpr::Lit(HirLit::Bool(true)), &catch_body,
+                        );
+                        if self.loop_depth > 0 && captured.contains(&catch_name) {
+                            let carrier = crate::caught_exception_carrier_type();
+                            let thrown = self.bind_local(
+                                &format!("{catch_name}__thaw_thrown"), carrier.clone(),
+                            );
+                            catch_body.insert(0, HirStmt::Let(
+                                catch_name, carrier, HirExpr::Var(thrown.clone()),
+                            ));
+                            (thrown, catch_body)
+                        } else {
+                            (catch_name, catch_body)
+                        }
                     }
                     None => {
                         let mut name = "__thaw_finally_exception".to_string();

@@ -537,6 +537,7 @@ pub struct HirCompiler<'ctx> {
     /// Set while compiling the hot half of a split class initializer: the entry already branched to the cold half when
     /// object metadata is in use, so the per-field accessor and descriptor lookups are skipped.
     assume_meta_unused: bool,
+    thaw_js_bundles: Vec<(String, String)>,
     /// The cold half's name while its hot half is being compiled (the entry calls it when metadata is in use).
     split_initializer: Option<String>,
     /// Loop-local string variable cell -> its `[owned, len, cap]` append state.
@@ -967,6 +968,7 @@ impl<'ctx> HirCompiler<'ctx> {
             js_promotion_retain_flags: HashMap::new(),
             real_closure_names: std::collections::BTreeSet::new(),
             assume_meta_unused: false,
+            thaw_js_bundles: Vec::new(),
             split_initializer: None,
             string_append_states: HashMap::new(),
             async_frame_cells: HashSet::new(),
@@ -1286,6 +1288,11 @@ impl<'ctx> HirCompiler<'ctx> {
 
     pub fn set_jit_aot(&mut self, enabled: Option<bool>) {
         self.jit_aot = enabled;
+    }
+
+    /// `(package, bundle source)` of every `loadThawJs` whose arguments are literals.
+    pub fn thaw_js_bundles(&self) -> &[(String, String)] {
+        &self.thaw_js_bundles
     }
 
     pub fn uses_thaw_js(&self) -> bool {
@@ -3267,6 +3274,7 @@ define i64 @bits(i64 %x) {
     }
 }
 
+mod int_loops;
 #[cfg(test)]
 mod tests;
 mod win_abi;

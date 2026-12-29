@@ -1,0 +1,5 @@
+{
+  "name": "a number variable assigned a string from any throws",
+  "expect": "unsupported",
+  "source": "const f: any = () => \"x\";\nfunction main() {\n  let t = 0;\n  t = t + f();\n  console.log(t);\n}\n"
+}

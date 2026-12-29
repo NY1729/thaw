@@ -11,6 +11,9 @@ mod napi_win;
 mod native_workers;
 mod progress;
 mod rt_dll;
+mod v8_callbacks;
+#[cfg(target_os = "linux")]
+mod v8_code_cache;
 // thaw-js calls thaw-std symbols that MSVC's linker wants defined even in this (non-program) binary.
 #[cfg(windows)]
 #[path = "../../thaw-js/src/win_link_stubs.rs"]
