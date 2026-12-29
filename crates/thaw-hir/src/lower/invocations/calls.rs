@@ -130,20 +130,6 @@ impl<'a> FnLowerer<'a> {
         self.wrap_call_argument_bindings(call, &[(name, warn_type, warn)])
     }
 
-    /// Whether an argument that is not a function literal has a dynamic (`any`) type.
-    fn is_dynamic_argument(&mut self, expr: &Expr) -> bool {
-        if matches!(expr, Expr::Arrow(_) | Expr::Fn(_) | Expr::Object(_) | Expr::Lit(_)) {
-            return false;
-        }
-        let ty = self.peek_type_without_lowering(expr).or_else(|| {
-            let saved_next = self.next_binding;
-            let lowered = self.lower_expr(expr).ok().and_then(|value| self.infer_expr_type(&value).ok());
-            self.next_binding = saved_next;
-            lowered
-        });
-        matches!(ty, Some(HirType::Json | HirType::JsValue))
-    }
-
     fn class_to_json_method(&self, ty: &HirType) -> bool {
         class_name_from_type(ty).is_some_and(|class| {
             self.signatures
@@ -5185,28 +5171,42 @@ impl<'a> FnLowerer<'a> {
             return self.lower_error_options(tagged, options, options_type);
         }
 
-        // `createServer(common.mustCall(fn))`: the native server can hand a dynamic listener only a copy of the
-        // declared record members (no `pipe`, `_events`, `rawTrailers`, ...), so it gets the JS server instead.
+        // `createServer(common.mustCall((req, res) => ..))`: the native server hands a wrapped listener a copy of the
+        // declared record members, so a listener that uses any other member (`req.pipe`, `res._writeRaw`) gets the
+        // JS server. A bare listener like that fails to build instead, and the CLI retries with `js_http_server`.
         if callee_name == "createServer"
-            && matches!(call.args.len(), 1 | 2)
+            && call.args.len() <= 2
             && call.args.iter().all(|arg| arg.spread.is_none())
-            && self.signatures.get(&callee_name).is_some_and(|signature| {
-                matches!(signature.params.as_slice(), [HirType::Function(params, _)] if params.len() == 2
-                    && matches!(&params[0], HirType::Object(fields) if fields.iter().any(|(name, _)| name == "__thaw_bodyHex")))
-            })
-            && self.is_dynamic_argument(&call.args[call.args.len() - 1].expr)
-            && self.signatures.contains_key(JS_CREATE_SERVER)
         {
-            let mut routed = call.clone();
-            routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
-                JS_CREATE_SERVER.into(),
-                call.span,
-            ))));
-            if routed.args.len() == 1 {
-                let undefined = swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span);
-                routed.args.push(swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(undefined)) });
+            if let Some([HirType::Function(params, _)]) = self.signatures.get(&callee_name).map(|s| s.params.as_slice()) {
+                if let [HirType::Object(request), HirType::Object(response)] = params.as_slice() {
+                    if request.iter().any(|(name, _)| name == "__thaw_bodyHex") {
+                        let needs_js = crate::lower::js_http_server()
+                            || call.args.last().is_some_and(|last| {
+                                wrapped_listener_leaves_records(&last.expr, [request, response])
+                            });
+                        if needs_js
+                            && !crate::lower::UPGRADE_LISTENER_REWRITTEN.with(std::cell::Cell::get)
+                            && self.signatures.contains_key(JS_CREATE_SERVER)
+                        {
+                            let mut routed = call.clone();
+                            routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                                JS_CREATE_SERVER.into(),
+                                call.span,
+                            ))));
+                            while routed.args.len() < 2 {
+                                let undefined = swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span);
+                                routed.args.push(swc_ecma_ast::ExprOrSpread {
+                                    spread: None,
+                                    expr: Box::new(Expr::Ident(undefined)),
+                                });
+                            }
+                            return self.lower_call(&routed);
+                        }
+                        crate::lower::NATIVE_HTTP_SERVER_USED.with(|used| used.set(true));
+                    }
+                }
             }
-            return self.lower_call(&routed);
         }
 
         // `http.createServer()` without a listener: the request handler is optional in Node.
@@ -8238,6 +8238,45 @@ impl<'a> FnLowerer<'a> {
         *rewritten.args[0].expr = Expr::Arrow(wrapper);
         self.lower_call_unread(&rewritten).map(Some)
     }
+}
+
+/// Whether `wrapper(listener, ..)`'s listener literal reads a member its request/response record does not
+/// declare.
+// ponytail: by parameter name, ignoring shadowing; a false hit only picks the (complete) JS server.
+fn wrapped_listener_leaves_records(wrapper: &Expr, records: [&Vec<(String, HirType)>; 2]) -> bool {
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Uses<'a> {
+        params: Vec<(String, &'a Vec<(String, HirType)>)>,
+        found: bool,
+    }
+    impl Visit for Uses<'_> {
+        fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+            member.visit_children_with(self);
+            let (Expr::Ident(object), swc_ecma_ast::MemberProp::Ident(property)) = (member.obj.as_ref(), &member.prop)
+            else {
+                return;
+            };
+            self.found |= self.params.iter().any(|(name, fields)| {
+                object.sym.as_ref() == name && !fields.iter().any(|(field, _)| field == property.sym.as_ref())
+            });
+        }
+    }
+    let Expr::Call(wrapper) = wrapper else { return false };
+    wrapper.args.iter().any(|argument| {
+        let patterns: Vec<&swc_ecma_ast::Pat> = match argument.expr.as_ref() {
+            Expr::Arrow(arrow) => arrow.params.iter().collect(),
+            Expr::Fn(function) => function.function.params.iter().map(|param| &param.pat).collect(),
+            _ => return false,
+        };
+        let params = patterns
+            .iter()
+            .zip(records)
+            .filter_map(|(pattern, fields)| Some((pattern.as_ident()?.id.sym.to_string(), fields)))
+            .collect();
+        let mut uses = Uses { params, found: false };
+        argument.expr.visit_with(&mut uses);
+        uses.found
+    })
 }
 
 /// The JS implementation of `node:http` `createServer` (`node:http::__thaw_jsCreateServer`, hex).

@@ -748,8 +748,46 @@ fn building_library() -> bool {
     LIB_BUILD_ACTIVE.with(std::cell::Cell::get)
 }
 
+/// Builds with the native `node:http` server, and once more with the JS server when that fails.
 #[allow(clippy::too_many_arguments)]
 fn build_with_thaw_js_routing_shared(
+    input: &Path,
+    output: &Path,
+    extra_links: &[PathBuf],
+    bridge_dts: &[PathBuf],
+    ffi_metadata: &[PathBuf],
+    registry_dir: &Path,
+    use_packages: &[String],
+    static_link: bool,
+    assets: Option<&Path>,
+    embed_native_addons: bool,
+    install_missing: bool,
+    icu4c: bool,
+    shared_rt: bool,
+    lib_mode: Option<&LibBuildMode>,
+) -> Result<(), String> {
+    let build = || {
+        build_with_native_timers_retry(
+            input, output, extra_links, bridge_dts, ffi_metadata, registry_dir, use_packages,
+            static_link, assets, embed_native_addons, install_missing, icu4c, shared_rt, lib_mode,
+        )
+    };
+    thaw_hir::take_native_http_server_used();
+    let native = build();
+    let Err(error) = native else { return Ok(()) };
+    if lib_mode.is_some() || !thaw_hir::take_native_http_server_used() {
+        return Err(error);
+    }
+    thaw_hir::set_js_http_server(true);
+    let routed = build();
+    thaw_hir::set_js_http_server(false);
+    let reason = error.strip_prefix("unsupported on thaw-js: ").unwrap_or(&error);
+    // The first error is the one that names the program's problem.
+    routed.map(|()| eprintln!("note: node:http server rebuilt on the JS server: {reason}")).map_err(|_| error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_with_native_timers_retry(
     input: &Path,
     output: &Path,
     extra_links: &[PathBuf],

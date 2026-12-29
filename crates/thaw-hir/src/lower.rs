@@ -74,6 +74,29 @@ pub fn set_native_timers(enabled: bool) {
     NATIVE_TIMERS.with(|flag| flag.set(enabled));
 }
 
+thread_local! {
+    static JS_HTTP_SERVER: Cell<bool> = const { Cell::new(false) };
+    static NATIVE_HTTP_SERVER_USED: Cell<bool> = const { Cell::new(false) };
+    /// The module being lowered has an `upgrade`/`connect` listener rewritten for the native server
+    /// (`rewrite_native_upgrade_listeners`), so its servers must stay native.
+    static UPGRADE_LISTENER_REWRITTEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Lower every `node:http` `createServer` to the JS server. The CLI's retry for a program the native
+/// server cannot express (a missing member of its request/response records).
+pub fn set_js_http_server(enabled: bool) {
+    JS_HTTP_SERVER.with(|flag| flag.set(enabled));
+}
+
+pub(crate) fn js_http_server() -> bool {
+    JS_HTTP_SERVER.with(Cell::get)
+}
+
+/// Whether the last lowerings since this was last asked built a native `node:http` server.
+pub fn take_native_http_server_used() -> bool {
+    NATIVE_HTTP_SERVER_USED.with(|flag| flag.replace(false))
+}
+
 pub(crate) fn native_timers() -> bool {
     NATIVE_TIMERS.with(Cell::get)
 }
