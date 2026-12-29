@@ -947,7 +947,8 @@ fn function_expression_as_arrow(
 /// `(() => { const NAME = <function>; return NAME; })()`.
 fn self_binding_wrapper(function: &swc_ecma_ast::FnExpr) -> Expr {
     use swc_ecma_ast as ast;
-    let span = function.function.span;
+    // Not the function's own span: span-keyed metadata would apply to the wrapper.
+    let span = swc_common::DUMMY_SP;
     let name = function.ident.clone().expect("named function expression");
     let declare = ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl {
         span,

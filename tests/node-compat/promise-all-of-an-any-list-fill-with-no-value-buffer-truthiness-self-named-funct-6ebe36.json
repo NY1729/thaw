@@ -1,0 +1,6 @@
+{
+  "name": "promise all of an any list, fill with no value, buffer truthiness, self-named function expressions and a retyped let",
+  "expect": "matched",
+  "javascript": true,
+  "source": "async function twice(x) { return x * 2; }\nlet joined = [\"a\", \"b\"];\njoined = joined.join(\"-\");\nfunction run(cb) { cb(); }\nfunction scenario() {\n  const b = Buffer.from([1]);\n  console.log(b ? \"truthy\" : \"falsy\", !b);\n  console.log(Array(3).fill(), joined);\n  let k = 0;\n  run(function again() { if (++k < 3) run(again); else console.log(\"again\", k); });\n  console.log((function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); })(5));\n  let data = [\"x\", \"y\"];\n  data = data.join(\"+\");\n  console.log(data);\n  const list = JSON.parse(\"[1]\");\n  list.push(twice(4));\n  Promise.all(list).then((r) => console.log(r));\n  const pending = [];\n  for (let i = 0; i < 3; i++) pending.push(twice(i));\n  Promise.all(pending).then((r) => console.log(r));\n}\nscenario();\nfunction main() {}\nmain();\n"
+}

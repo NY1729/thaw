@@ -6472,6 +6472,28 @@ fn js_mixed_literals_used_as_arrays_and_empty_reduce_seeds_are_any_arrays() {
 }
 
 #[test]
+fn js_variables_that_change_kind_are_any() {
+    let module = thaw_parser::parse_typescript(
+        r#"
+        let joined = ["a"];
+        joined = joined.join("-");
+        function main(): void {
+            let data = ["x"];
+            data = data.join("+");
+            console.log(joined, data);
+        }
+        "#,
+    )
+    .expect("parse error");
+    crate::set_implicit_any(true);
+    let result = lower_module(&module);
+    crate::set_implicit_any(false);
+    result.expect("lowers as any");
+    // Typed TypeScript keeps the array type.
+    assert!(lower_module(&module).is_err());
+}
+
+#[test]
 fn an_any_use_of_a_native_record_method_result_keeps_the_record_native() {
     let program = lower(
         r#"
