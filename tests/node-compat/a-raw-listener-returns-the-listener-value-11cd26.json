@@ -1,0 +1,5 @@
+{
+  "name": "a raw listener returns the listener value",
+  "expect": "matched",
+  "source": "import { EventEmitter } from \"node:events\";\nfunction main() {\n  const e = new EventEmitter();\n  e.on(\"foo\", () => 42);\n  e.once(\"bar\", () => \"seven\");\n  console.log(e.rawListeners(\"foo\")[0](), e.listeners(\"foo\")[0]());\n  const raw: any = e.rawListeners(\"bar\")[0];\n  console.log(raw(), e.listenerCount(\"bar\"));\n}\n"
+}

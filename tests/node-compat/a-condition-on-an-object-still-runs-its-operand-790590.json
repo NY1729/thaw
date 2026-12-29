@@ -1,0 +1,5 @@
+{
+  "name": "a condition on an object still runs its operand",
+  "expect": "matched",
+  "source": "let n = 0;\nfunction obj(): { a: number } { n++; return { a: 1 }; }\nfunction arr(): number[] { n++; return [1]; }\nfunction und(): undefined { n++; return undefined; }\nfunction main() {\n  if (obj()) {}\n  let i = 0;\n  while (arr()) { if (++i > 2) break; }\n  const a = obj() && 5;\n  const b = obj() || null;\n  const c = arr() ? 1 : 2;\n  console.log(a, b!.a, c, !obj(), Boolean(arr()), !und(), n);\n}\n"
+}

@@ -1,0 +1,5 @@
+{
+  "name": "a catch binding captured in a loop is one per iteration",
+  "expect": "matched",
+  "source": "async function main() {\n  const fs: (() => string)[] = [];\n  for (let i = 0; i < 3; i++) {\n    try { await Promise.reject(new Error(\"b\" + i)); }\n    catch (e: any) { fs.push(() => e.message); }\n  }\n  console.log(fs.map(f => f()).join(\",\"));\n}\n"
+}
