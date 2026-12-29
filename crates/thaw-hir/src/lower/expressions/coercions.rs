@@ -5042,13 +5042,37 @@ impl<'a> FnLowerer<'a> {
         self.scope.insert(lhs_name.clone(), HirType::F64);
         let left = HirExpr::Var(lhs_name.clone());
         let general = self.lower_add_into_number_general(left.clone(), rhs)?;
+        // a `const` cannot change while the right side runs, so it is passed, not captured: a capture makes a
+        // shared, rooted copy of a Json box, even one only the slow path reads
+        let mut referenced = BTreeSet::new();
+        collect_referenced_bindings(&general, &mut referenced);
+        collect_referenced_bindings(&sum, &mut referenced);
+        let mut params = vec![HirParam { name: lhs_name.clone(), ty: HirType::F64 }];
+        let mut captures = Vec::new();
+        for name in referenced.into_iter().filter(|name| *name != lhs_name) {
+            let Some(ty) = self.scope.get(&name).cloned() else {
+                continue;
+            };
+            let param = HirParam { name: name.clone(), ty };
+            if param.ty == HirType::Json && self.immutable_bindings.contains(&name) {
+                params.push(param);
+            } else {
+                captures.push(param);
+            }
+        }
+        let mut arguments: Vec<_> = params.iter().map(|param| HirExpr::Var(param.name.clone())).collect();
+        let lambda = |body, arguments| {
+            let lambda = HirExpr::Lambda(captures.clone(), params.clone(), HirType::F64, Box::new(body));
+            HirExpr::Call(Box::new(lambda), arguments)
+        };
         let result = HirExpr::Conditional(
             Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(sum.clone()), Box::new(sum.clone()))),
             Box::new(HirExpr::BinOp(BinOp::Add, Box::new(left), Box::new(sum))),
-            Box::new(general),
+            Box::new(lambda(general, arguments.clone())),
             HirType::F64,
         );
-        self.wrap_call_argument_bindings(result, &[(lhs_name, HirType::F64, lhs)])
+        arguments[0] = lhs;
+        Ok(lambda(result, arguments))
     }
 
     /// The number a `lower_add_json_guarded` result would have when all its operands are stored numbers: an

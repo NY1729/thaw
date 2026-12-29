@@ -645,3 +645,17 @@ fn adding_a_chain_of_fields_into_a_number_matches_node() {
         "0 104\n1 102\n2 TypeError\n3 105\n4 NaN\n2\n105 1\n7 1000\n"
     );
 }
+
+#[test]
+fn adding_fields_of_a_const_any_passes_it_to_the_sum() {
+    let source = r#"
+        const top: any = JSON.parse('{"a":10,"b":20}');
+        function main(): void {
+            let t = 0; t += top.a + top.b; console.log(t);
+            const items: any = JSON.parse('[{"a":1,"n":"xy"},{"a":null,"n":"x"},{"n":[]}]');
+            let s = 0;
+            for (let i = 0; i < 3; i++) { const it = items[i]; s += it.a + it.n.length; console.log(s, it.a); }
+        }
+    "#;
+    assert_eq!(compile_and_run(source, "adding_fields_of_a_const_any_passes_it_to_the_sum"), "30\n3 1\n4 null\nNaN undefined\n");
+}
