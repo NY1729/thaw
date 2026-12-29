@@ -5061,7 +5061,15 @@ impl<'a> FnLowerer<'a> {
         {
             return Ok(value);
         }
-        let value = self.coerce_to_declared(&HirType::Json, value)?;
+        // Read a live handle as the `number` conversion always has: wrapped as JSON it can be an engine
+        // marker object (inside a thaw-js call's arguments) rather than the value it holds.
+        let value = match value {
+            HirExpr::JsValueAsJson(handle) => HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![*handle]),
+            value if self.infer_expr_type(&value)? == HirType::JsValue => {
+                HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![value])
+            }
+            value => value,
+        };
         // A number field of an object is read straight from it; only a non-number takes the check.
         if let Some((object, peek_name, field, guards)) = Self::peekable_read(&value) {
             let name = format!("__thaw_field_number_{}", self.next_binding);
