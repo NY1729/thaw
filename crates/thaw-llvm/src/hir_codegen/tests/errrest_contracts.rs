@@ -525,3 +525,21 @@ function main(): void {
         "49950000 NaN 0\n"
     );
 }
+
+/// The length of a field of an `any` is read from the object, and every other kind of value as before.
+#[test]
+fn length_of_a_field_of_an_any_matches_node() {
+    let source = r####"function main(): void {
+  const o: any = JSON.parse("{\"s\":\"ab\",\"u\":\"😀é\",\"e\":\"\",\"a\":[1,2,3],\"o\":{\"length\":9},\"n\":5,\"b\":true,\"z\":null,\"nl\":\"\\n\\n\",\"é\":\"xyz\",\"length\":\"four\",\"size\":\"q\"}");
+  let t = 0; t += o.s.length; t += o.u.length; t += o.e.length; t += o.a.length; t += o.o.length; t += o.nl.length; t += o["é"].length; t += o.length.length; t += o.size.length; console.log(t);
+  console.log(o.s.length * 1, o.n.length * 1, o.b.length * 1, o.missing?.length * 1, o.a.length - 1, o.u.length * 2);
+  const u: any = undefined; for (const f of [() => u.a.length * 1, () => o.z.length * 1, () => o.missing.length * 1]) { try { console.log(f()); } catch (e) { console.log((e as Error).message); } }
+  const g: any = {}; let gets = 0; Object.defineProperty(g, "v", { get() { gets++; return "hey"; } }); console.log(g.v.length * 1, gets);
+  const x: any = {}; x.s = Symbol("abc"); x.d = new Date(0); x.m = new Map(); x.f = (a: any, b: any) => 1; console.log(x.s.length * 1, x.d.length * 1, x.m.length * 1, x.f.length * 1);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "length_of_a_field_of_an_any_matches_node"),
+        "27\n2 NaN NaN NaN 2 6\nCannot read properties of undefined (reading 'a')\nCannot read properties of null (reading 'length')\nCannot read properties of undefined (reading 'length')\n3 1\nNaN NaN NaN 2\n"
+    );
+}

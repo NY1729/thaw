@@ -1295,7 +1295,7 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map(Into::into)
                     .map_err(|error| error.to_string());
             }
-            "__thaw_json_own_number" => {
+            "__thaw_json_own_number" | "__thaw_json_field_length" => {
                 let [value, key] = args else {
                     return Err("own number read expects two operands".to_string());
                 };
@@ -1304,7 +1304,7 @@ impl<'ctx> HirCompiler<'ctx> {
                 return self
                     .builder
                     .build_call(
-                        self.module.get_function("thaw_json_own_number").unwrap(),
+                        self.module.get_function(&name[2..]).unwrap(),
                         &[value.into(), key.into()],
                         "json_own_number",
                     )

@@ -2637,7 +2637,7 @@ fn http_server_survives_a_connection_reset_after_a_keep_alive_request() {
 }
 
 #[test]
-fn http_server_does_not_answer_an_empty_fresh_connection_with_408() {
+fn http_server_answers_an_empty_fresh_connection_with_408_like_node() {
     let dir = temp_registry("builtin_http_server_fresh_no_408");
     fs::write(dir.join("index.js"), r#"var http = require('node:http'), EventEmitter = require('node:events'); module.exports = function() {
       return new Promise(function(resolve) {
@@ -2645,7 +2645,7 @@ fn http_server_does_not_answer_an_empty_fresh_connection_with_408() {
         network.createServer = function(options, callback) { accept = callback; return network; };
         socket.write = function(chunk) { written.push(String(chunk)); return true; };
         socket.end = function(chunk) { written.push(String(chunk)); };
-        socket.destroy = function() { socket.destroyed = true; };
+        socket.destroy = function() { socket.destroyed = true; }; socket.writable = true;
         var server = http.createServer({ _transport: network, headersTimeout: 50, requestTimeout: 50, connectionsCheckingInterval: 20 });
         accept(socket);
         setTimeout(function() { resolve([written, Boolean(socket.destroyed)]); }, 400);
@@ -2654,7 +2654,7 @@ fn http_server_does_not_answer_an_empty_fresh_connection_with_408() {
     let empty_node_modules = temp_registry("builtin_http_server_fresh_no_408_modules");
     let (bundle, _, _, _) = bundle_commonjs_package(&empty_node_modules, "pkg", &dir, "index.js").unwrap();
     let result = run_js(&bundle);
-    assert_eq!(result, "[[],false]");
+    assert_eq!(result, r#"[["HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n"],true]"#);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_node_modules);
 }
