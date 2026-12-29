@@ -564,3 +564,25 @@ fn adding_two_stored_numbers_matches_node() {
         "3.5 1x x1 1 2 11,2 2 NaN 3 5.5\nNaN Infinity -0 -Infinity number string\n101\n8 1\n2 8 3 2\nCannot read properties of undefined (reading 'a')\nCannot read properties of undefined (reading 'a')\nCannot read properties of null (reading 'x')\n"
     );
 }
+
+/// The general `+` behind the stored-number fast path takes its operands as arguments and reads the same values.
+#[test]
+fn adding_beyond_two_stored_numbers_matches_node() {
+    let source = r####"function main(): void {
+  const o: any = JSON.parse("{\"a\":1,\"s\":\"x\",\"n\":null,\"name\":\"ab\",\"d\":{\"id\":\"7\"}}");
+  const rows: any = JSON.parse("[{\"id\":1},{\"id\":\"2\"},{\"id\":null},{}]");
+  let any: any = o.a;
+  for (let i = 0; i < rows.length; i++) any = any + rows[i].id;
+  console.log(any, o.s + o.d.id, o.s + o.name.length, o.a + o.s, o.s + o.n, o.a + o.missing);
+  const v: any = o.s; const w: any = o.d;
+  console.log(o.a + v, v + v, o.a + w, w + o.a);
+  let n = 0; for (let i = 0; i < 3; i++) n += rows[i].id === "2" ? 0 : o.name.length; console.log(n);
+  let m = 10; m += o.a; m += o.n; const k: any = o.a; m += k; console.log(m);
+  const u: any = undefined; try { console.log(o.s + u.id); } catch (e) { console.log((e as Error).message); }
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "adding_beyond_two_stored_numbers_matches_node"),
+        "22nullundefined x7 x2 1x xnull NaN\n1x xx 1[object Object] [object Object]1\n4\n12\nCannot read properties of undefined (reading 'id')\n"
+    );
+}
