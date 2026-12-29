@@ -1609,6 +1609,13 @@ fn build_with_native_mode_routed(
         linker.arg("-static").arg("-Wl,--no-dynamic-linker");
     }
     linker.arg(&obj_path);
+    #[cfg(target_os = "linux")]
+    if let Some(library) = shared_rt_lib.as_ref().filter(|_| v8 && shared_rt_js) {
+        if let Some(cache) = crate::v8_code_cache::object(library, compiler.thaw_js_bundles(), &scratch.path) {
+            linker.arg(cache);
+            phase_mark("v8-code-cache");
+        }
+    }
     // thaw-jit is not linked here: libthaw_rt.so carries it (one copy of thaw-arena for all).
     if let Some(rt_lib) = &shared_rt_lib {
         if cfg!(windows) {
