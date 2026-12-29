@@ -402,7 +402,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
                          active = state; fresh = false; request._bodyReadGate = updateGate; request._bodyResume = consume;
                          var most = server.maxRequestsPerSocket; if (most > 0) { response._maxRequests = most; if (++served >= most) response._keepAlive = false; }
                          if (state.bodyDone) request.complete = true;
-                         response.on('finish', function() { if (!request._consuming && !request._readableState.resumeScheduled) request._dump(); });
+                         response.on('finish', function() { var body = request._readableState; if (!request._consuming && !body.resumeScheduled && !request.readableDidRead && (body.flowing === null || !request.readableLength)) request._dump(); });
                          response._reuse = function() { if (terminal || active !== state || state.responseReusable) return; state.responseReusable = true; queueMicrotask(consume); };
                          // A handler may block on a nested event loop (an awaited promise), which can deliver the body
                          // through `_bodyResume` -> `consume`; hold off the re-entrancy guard while user code runs.
