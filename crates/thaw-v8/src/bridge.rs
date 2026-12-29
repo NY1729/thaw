@@ -396,6 +396,12 @@ fn settle_watch(index: usize, fulfilled: bool, text: &str) {
 pub(crate) fn install(scope: &mut v8::PinScope) {
     let global = scope.get_current_context().global(scope);
     natives!(scope, global,
+        "__compile_package" => |s, a, r| {
+            let (name, bundle) = (a.get(0).to_rust_string_lossy(s), a.get(1).to_rust_string_lossy(s));
+            if let Some(factory) = crate::codecache::compile(s, &name, &bundle) {
+                r.set(factory);
+            }
+        }
         "__promise_state" => |s, a, r| {
             let state = v8::Local::<v8::Promise>::try_from(a.get(0)).map(|p| match p.state() {
                 v8::PromiseState::Pending => 0,

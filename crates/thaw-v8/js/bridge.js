@@ -230,7 +230,7 @@
     // there may wait synchronously, which inside a microtask never ends. Theirs goes to the host's tick queue.
     // ponytail: so it runs after pending promise jobs, not among them.
     const later = (f) => process.nextTick(f);
-    new Function('module', 'exports', 'queueMicrotask', bundle + '\n//# sourceURL=' + name)(module, module.exports, later);
+    __compile_package(name, bundle)(module, module.exports, later);
     awaited(module.exports?.__thaw_module_ready);
     packages.set(name, module.exports);
   };

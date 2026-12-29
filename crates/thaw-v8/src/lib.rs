@@ -3,6 +3,7 @@
 
 mod abi;
 mod bridge;
+mod codecache;
 mod handles;
 mod host;
 mod preludes;
