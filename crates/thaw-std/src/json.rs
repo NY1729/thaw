@@ -11285,6 +11285,24 @@ pub unsafe extern "C" fn thaw_json_stringify_plain(value: *const Value) -> *cons
     CString::new(output).unwrap_or_default().into_raw()
 }
 
+/// `JSON.stringify` of a string: its quoted, escaped JSON text.
+///
+/// # Safety
+/// `value` must be a string built by compiled code.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_json_quote(value: *const c_char) -> *const c_char {
+    // an Error is carried as a string and serializes as its own properties: convert it as a stored field is
+    // SAFETY: the caller's contract.
+    if unsafe { *value } == 1 {
+        return thaw_json_stringify_public(&mut string_value(value));
+    }
+    // SAFETY: the caller's contract; the string's registered length keeps embedded NULs.
+    let bytes = unsafe { thaw_arena::NativeStr::from_ptr(value) }.to_bytes();
+    let mut output = Vec::new();
+    write_plain(&utf8_or_wtf8(bytes.to_vec()), &mut output);
+    CString::new(output).unwrap_or_default().into_raw()
+}
+
 /// Native array presence uses null for dense arrays and a `[length][state...]`
 /// mask otherwise. State zero is a hole; states one and two are present.
 fn native_array_slot_present(presence: *const u8, index: usize) -> bool {
