@@ -883,6 +883,8 @@ impl<'a> FnLowerer<'a> {
             // `o[key](..)` on an `any` object with a string key is a method call (keeps `this`).
             Ok(HirType::Json) if self.computed_key_type(&computed.expr) == Some(HirType::Str) => return Ok(None),
             Ok(HirType::Json) => HirType::Json,
+            // An array that lives in the JavaScript realm (`emitter.rawListeners(name)`).
+            Ok(HirType::JsValue) if matches!(computed.expr.as_ref(), Expr::Lit(Lit::Num(_))) => HirType::JsValue,
             Ok(HirType::Dictionary(element)) => *element,
             _ => return Ok(None),
         };
@@ -892,7 +894,12 @@ impl<'a> FnLowerer<'a> {
         ) {
             return Ok(None);
         }
-        let value = self.lower_expr(callee)?;
+        self.call_bound_element(member, call).map(Some)
+    }
+
+    /// Reads `array[i]` into a temporary and calls that.
+    fn call_bound_element(&mut self, member: &MemberExpr, call: &CallExpr) -> Result<HirExpr, String> {
+        let value = self.lower_expr(&Expr::Member(member.clone()))?;
         let ty = self.infer_expr_type(&value)?;
         let name = format!("__thaw_element_callee_{}", self.next_binding);
         self.next_binding += 1;
@@ -903,7 +910,7 @@ impl<'a> FnLowerer<'a> {
             member.span,
         ))));
         let lowered = self.lower_call_unread(&routed)?;
-        Ok(Some(self.wrap_call_argument_bindings(lowered, &[(name, ty, value)])?))
+        self.wrap_call_argument_bindings(lowered, &[(name, ty, value)])
     }
 
     /// `names.map(makeHeader("foo"))`: an array method whose callback is a call expression returning a function the
@@ -1658,6 +1665,13 @@ impl<'a> FnLowerer<'a> {
         member: &MemberExpr,
         call: &CallExpr,
     ) -> Result<Option<HirExpr>, String> {
+        // `emitter.rawListeners(name)[0]()`: an element call whose array is not a plain binding.
+        if let MemberProp::Computed(computed) = &member.prop {
+            if !matches!(computed.expr.as_ref(), Expr::Lit(Lit::Num(_))) {
+                return Ok(None);
+            }
+            return self.call_bound_element(member, call).map(Some);
+        }
         let MemberProp::Ident(property) = &member.prop else {
             return Ok(None);
         };
@@ -5773,7 +5787,22 @@ impl<'a> FnLowerer<'a> {
                     argument.expr.as_ref(),
                     Expr::Arrow(_) | Expr::Fn(_) | Expr::Ident(_)
                 ) {
-                    self.lower_promise_callback(&argument.expr, &params, ret.as_ref())?
+                    let kept = if ret == Some(HirType::Void)
+                        && signature.as_ref().is_some_and(|signature| signature.is_extern)
+                        && matches!(dynamic_symbol(&callee_name), Some((DynamicBackend::ThawJs, _)))
+                    {
+                        self.lower_listener_keeping_result(
+                            &argument.expr,
+                            &params,
+                            param_types.as_mut().and_then(|slots| slots.get_mut(index)),
+                        )
+                    } else {
+                        None
+                    };
+                    match kept {
+                        Some(value) => value,
+                        None => self.lower_promise_callback(&argument.expr, &params, ret.as_ref())?,
+                    }
                 } else {
                     self.lower_expr(&argument.expr)?
                 }

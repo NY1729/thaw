@@ -378,6 +378,34 @@ impl<'a> FnLowerer<'a> {
         result
     }
 
+    /// A JavaScript-realm `=> void` slot still hands the result to whoever calls the stored function
+    /// (`emitter.rawListeners(name)[0]()`), so a callback returning data keeps its own return type.
+    fn lower_listener_keeping_result(
+        &mut self,
+        expr: &Expr,
+        parameter_types: &[HirType],
+        slot: Option<&mut HirType>,
+    ) -> Option<HirExpr> {
+        let slot = slot?;
+        let value = self.lower_promise_callback(expr, parameter_types, None).ok()?;
+        let HirType::Function(_, result) = self.infer_expr_type(&value).ok()? else {
+            return None;
+        };
+        if !matches!(
+            *result,
+            HirType::F64 | HirType::Str | HirType::Bool | HirType::Json | HirType::JsValue
+        ) {
+            return None;
+        }
+        match slot {
+            HirType::Function(_, declared) | HirType::CallableFunction(.., declared) => {
+                *declared = result;
+            }
+            _ => return None,
+        }
+        Some(value)
+    }
+
     fn lower_promise_callback(
         &mut self,
         expr: &Expr,

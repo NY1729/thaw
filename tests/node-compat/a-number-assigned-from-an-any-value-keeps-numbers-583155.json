@@ -1,0 +1,5 @@
+{
+  "name": "a number assigned from an any value keeps numbers",
+  "expect": "matched",
+  "source": "const f: any = () => 5;\nfunction main() {\n  let t = 0; t = f(); t = t + f();\n  const o = { n: 0 }; o.n = f();\n  console.log(t + 1, o.n + 1);\n}\n"
+}
