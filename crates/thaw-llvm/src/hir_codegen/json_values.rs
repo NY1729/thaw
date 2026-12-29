@@ -586,18 +586,9 @@ impl<'ctx> HirCompiler<'ctx> {
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let obj_val = self.compile_expr(obj)?;
         let idx_val = self.compile_expr(index)?.into_float_value();
-        let key = self
-            .builder
-            .build_call(
-                self.module.get_function("thaw_number_to_string").unwrap(),
-                &[idx_val.into()],
-                "json_index_key",
-            )
-            .map_err(|error| error.to_string())?
-            .try_as_basic_value()
-            .basic()
-            .ok_or("thaw_number_to_string returned no value")?;
-        self.compile_guard_json_nullish_access(obj_val, key.into_pointer_value(), false)?;
+        // no key text unless the receiver is `null`/`undefined` (the runtime makes its own for an object)
+        self.compile_guard_json_non_nullish_with(obj_val, "", Some((idx_val.into(), false)))?;
+        let key = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
         let index_fn = self.module.get_function("thaw_json_index").unwrap();
         let call = self
             .builder

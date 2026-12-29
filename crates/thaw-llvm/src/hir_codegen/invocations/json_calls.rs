@@ -1708,14 +1708,15 @@ impl<'ctx> HirCompiler<'ctx> {
         key: PointerValue<'ctx>,
         setting: bool,
     ) -> Result<(), String> {
-        self.compile_guard_json_non_nullish_with(value, "", Some((key, setting)))
+        self.compile_guard_json_non_nullish_with(value, "", Some((key.into(), setting)))
     }
 
     fn compile_guard_json_non_nullish_with(
         &mut self,
         value: BasicValueEnum<'ctx>,
         message: &str,
-        access: Option<(PointerValue<'ctx>, bool)>,
+        // the key is its text, or a number to make the text of
+        access: Option<(BasicValueEnum<'ctx>, bool)>,
     ) -> Result<(), String> {
         let nullish = self.builder.build_call(
             self.module.get_function("thaw_json_is_nullish").unwrap(),
@@ -1733,6 +1734,15 @@ impl<'ctx> HirCompiler<'ctx> {
         self.builder.position_at_end(invalid);
         match access {
             Some((key, setting)) => {
+                let key = if key.is_float_value() {
+                    self.builder.build_call(
+                        self.module.get_function("thaw_number_to_string").unwrap(),
+                        &[key.into()], "json_index_key",
+                    ).map_err(|error| error.to_string())?.try_as_basic_value().basic()
+                        .ok_or("thaw_number_to_string returned no value")?
+                } else {
+                    key
+                };
                 let text = self.builder.build_call(
                     self.module.get_function("thaw_json_nullish_access_message").unwrap(),
                     &[value.into(), key.into(), self.context.i8_type().const_int(u64::from(setting), false).into()],
