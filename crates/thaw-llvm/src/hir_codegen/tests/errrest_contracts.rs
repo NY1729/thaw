@@ -453,3 +453,18 @@ fn number_plus_equals_any_field_matches_node() {
         "14\nNaN\n18 2\nthrew 0\n"
     );
 }
+
+#[test]
+fn number_of_an_any_field_matches_node() {
+    let source = r#"function main(): void {
+  const o: any = JSON.parse("{\"n\":5,\"s\":\"8\",\"u\":null,\"length\":7,\"o\":{\"k\":2}}");
+  console.log(o.n * 2, o.s * 2, o.u * 2, o.length * 1, o.missing * 1, o.o.k - 1, o.n > 3, -o.n);
+  const g: any = {}; let gets = 0; Object.defineProperty(g, "v", { get() { gets++; return 9; } }); console.log(g.v - 1, gets);
+  const nul: any = undefined; try { console.log(nul.x * 1); } catch (e) { console.log((e as Error).message); }
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "number_of_an_any_field_matches_node"),
+        "10 16 0 7 NaN 1 true -5\n8 1\nCannot read properties of undefined (reading 'x')\n"
+    );
+}
