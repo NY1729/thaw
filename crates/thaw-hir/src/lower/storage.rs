@@ -619,7 +619,7 @@ impl StorageGraph {
     fn annotated_value(&mut self, annotation: &TsType, value: &Expr) {
         let annotation = self.resolve_annotation(annotation);
         if storage_has_any(&annotation) {
-            if !self.is_json_parse_call(value) { self.expose(value.span()); }
+            if !self.is_json_parse_call(value) && !self.rooted_in_json_parse(value) { self.expose(value.span()); }
             return;
         }
         match (annotation.as_ref(), value) {
@@ -1354,16 +1354,14 @@ impl Visit for StorageGraph {
                     if let Some(function) = self.source_callable(init) { self.source_functions.insert(storage_key(binding.id.span), function); }
                 }
                 if binding.type_ann.as_ref().is_some_and(|ann| storage_has_any(&self.resolve_annotation(&ann.type_ann)))
-                    && self.is_json_parse_call(init)
+                    && (self.is_json_parse_call(init) || self.rooted_in_json_parse(init))
                 {
                     self.json_parse_bindings.insert(storage_key(binding.id.span));
                 }
                 if let Some(annotation) = &binding.type_ann { self.annotated_value(&annotation.type_ann, init); }
                 else if let Some(annotation) = self.source_annotation(init) {
-                    // an alias of an `any` JSON.parse binding is the same native value
-                    let alias_of_parse = matches!(init.as_ref(), Expr::Ident(name)
-                        if self.lookup(name.sym.as_ref()).is_some_and(|(span, _)| self.json_parse_bindings.contains(&storage_key(span))));
-                    if alias_of_parse { self.json_parse_bindings.insert(storage_key(binding.id.span)); }
+                    // an alias of an `any` JSON.parse binding, or a read out of one, is the same native value
+                    if self.rooted_in_json_parse(init) { self.json_parse_bindings.insert(storage_key(binding.id.span)); }
                     else if storage_has_any(&annotation) { self.expose(binding.id.span); }
                     self.annotations.insert(storage_key(binding.id.span), annotation); }
             }
