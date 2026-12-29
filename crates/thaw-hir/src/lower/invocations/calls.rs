@@ -5185,6 +5185,44 @@ impl<'a> FnLowerer<'a> {
             return self.lower_error_options(tagged, options, options_type);
         }
 
+        // `createServer(common.mustCall((req, res) => ..))`: the native server hands a wrapped listener a copy of the
+        // declared record members, so a listener that uses any other member (`req.pipe`, `res._writeRaw`) gets the
+        // JS server. A bare listener like that fails to build instead, and the CLI retries with `js_http_server`.
+        if callee_name == "createServer"
+            && call.args.len() <= 2
+            && call.args.iter().all(|arg| arg.spread.is_none())
+        {
+            if let Some([HirType::Function(params, _)]) = self.signatures.get(&callee_name).map(|s| s.params.as_slice()) {
+                if let [HirType::Object(request), HirType::Object(response)] = params.as_slice() {
+                    if request.iter().any(|(name, _)| name == "__thaw_bodyHex") {
+                        let needs_js = crate::lower::js_http_server()
+                            || call.args.last().is_some_and(|last| {
+                                wrapped_listener_leaves_records(&last.expr, [request, response])
+                            });
+                        if needs_js
+                            && !crate::lower::UPGRADE_LISTENER_REWRITTEN.with(std::cell::Cell::get)
+                            && self.signatures.contains_key(JS_CREATE_SERVER)
+                        {
+                            let mut routed = call.clone();
+                            routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                                JS_CREATE_SERVER.into(),
+                                call.span,
+                            ))));
+                            while routed.args.len() < 2 {
+                                let undefined = swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span);
+                                routed.args.push(swc_ecma_ast::ExprOrSpread {
+                                    spread: None,
+                                    expr: Box::new(Expr::Ident(undefined)),
+                                });
+                            }
+                            return self.lower_call(&routed);
+                        }
+                        crate::lower::NATIVE_HTTP_SERVER_USED.with(|used| used.set(true));
+                    }
+                }
+            }
+        }
+
         // `http.createServer()` without a listener: the request handler is optional in Node.
         if callee_name == "createServer"
             && call.args.is_empty()
@@ -8230,6 +8268,48 @@ impl<'a> FnLowerer<'a> {
         self.lower_call_unread(&rewritten).map(Some)
     }
 }
+
+/// Whether `wrapper(listener, ..)`'s listener literal reads a member its request/response record does not
+/// declare.
+// ponytail: by parameter name, ignoring shadowing; a false hit only picks the (complete) JS server.
+fn wrapped_listener_leaves_records(wrapper: &Expr, records: [&Vec<(String, HirType)>; 2]) -> bool {
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Uses<'a> {
+        params: Vec<(String, &'a Vec<(String, HirType)>)>,
+        found: bool,
+    }
+    impl Visit for Uses<'_> {
+        fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+            member.visit_children_with(self);
+            let (Expr::Ident(object), swc_ecma_ast::MemberProp::Ident(property)) = (member.obj.as_ref(), &member.prop)
+            else {
+                return;
+            };
+            self.found |= self.params.iter().any(|(name, fields)| {
+                object.sym.as_ref() == name && !fields.iter().any(|(field, _)| field == property.sym.as_ref())
+            });
+        }
+    }
+    let Expr::Call(wrapper) = wrapper else { return false };
+    wrapper.args.iter().any(|argument| {
+        let patterns: Vec<&swc_ecma_ast::Pat> = match argument.expr.as_ref() {
+            Expr::Arrow(arrow) => arrow.params.iter().collect(),
+            Expr::Fn(function) => function.function.params.iter().map(|param| &param.pat).collect(),
+            _ => return false,
+        };
+        let params = patterns
+            .iter()
+            .zip(records)
+            .filter_map(|(pattern, fields)| Some((pattern.as_ident()?.id.sym.to_string(), fields)))
+            .collect();
+        let mut uses = Uses { params, found: false };
+        argument.expr.visit_with(&mut uses);
+        uses.found
+    })
+}
+
+/// The JS implementation of `node:http` `createServer` (`node:http::__thaw_jsCreateServer`, hex).
+const JS_CREATE_SERVER: &str = "__thaw_typed_tjs_6e6f64653a687474703a3a5f5f746861775f6a73437265617465536572766572";
 
 /// `recv.on(.., function () { this })`: the call with the callback's `this` replaced by `recv` (a plain
 /// identifier/`this` path, so evaluating it again is side-effect free). `None` when nothing applies.

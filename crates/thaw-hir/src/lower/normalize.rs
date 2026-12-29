@@ -4334,6 +4334,7 @@ pub fn widen_empty_object_fields(module: &Module) -> Module {
 /// server hands the listener `(request, fd, head)`, so the user's socket parameter becomes
 /// `const socket = __thaw_adopt_socket(fd)` (a thaw-js `net.Socket`) and the call goes to `__thaw_onUpgrade`.
 pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
+    crate::lower::UPGRADE_LISTENER_REWRITTEN.with(|flag| flag.set(false));
     use std::collections::HashSet;
     use swc_ecma_ast::*;
     use swc_ecma_visit::{VisitMut, VisitMutWith};
@@ -4495,6 +4496,7 @@ pub fn rewrite_native_upgrade_listeners(module: &Module) -> Module {
                 Some(wrapped) => {
                     call.args[1].expr = wrapped;
                     prop.sym = "__thaw_onUpgrade".into();
+                    crate::lower::UPGRADE_LISTENER_REWRITTEN.with(|flag| flag.set(true));
                     if computed {
                         let binder = Expr::Arrow(ArrowExpr {
                             span,
