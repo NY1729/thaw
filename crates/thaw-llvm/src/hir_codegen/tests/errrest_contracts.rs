@@ -510,6 +510,22 @@ fn a_local_read_out_of_a_parse_result_stays_shared() {
     );
 }
 
+/// A loop that only reads a `number[]`, also out of range, needs no allocation poll.
+#[test]
+fn summing_a_number_array_keeps_its_results() {
+    let source = r#"function sum(a: number[], n: number): number { let s = 0; for (let i = 0; i < n; i++) s += a[i]; return s; }
+function main(): void {
+  const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+  let total = 0; for (let k = 0; k < 100; k++) total += sum(a, a.length);
+  console.log(total, sum(a, 1001), sum(a, 0));
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "summing_a_number_array_keeps_its_results"),
+        "49950000 NaN 0\n"
+    );
+}
+
 /// The length of a field of an `any` is read from the object, and every other kind of value as before.
 #[test]
 fn length_of_a_field_of_an_any_matches_node() {
