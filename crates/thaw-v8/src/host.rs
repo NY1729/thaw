@@ -84,20 +84,7 @@ macro_rules! natives {
 
 pub(crate) use natives;
 
-/// The text between `r#"` and `"#` after `name` in a thaw-js Rust source.
-fn embedded<'a>(source: &'a str, name: &str) -> &'a str {
-    let after = &source[source.find(name).expect(name)..];
-    let body = &after[after.find("r#\"").expect(name) + 3..];
-    &body[..body.find("\"#;").expect(name)]
-}
-
-macro_rules! thaw_js {
-    ($file:literal) => {
-        include_str!(concat!("../../thaw-js/src/", $file))
-    };
-}
-
-/// Runs every prelude, in thaw-js's install order.
+/// Registers the natives the preludes (preludes.rs) and the bridge call.
 pub(crate) fn install(scope: Scope) {
     let global = scope.get_current_context().global(scope);
     natives!(scope, global,
@@ -279,47 +266,6 @@ pub(crate) fn install(scope: Scope) {
         }
     );
     crate::sockets::install(scope);
-    let wrapped = |source: &str| format!("(function () {{\n{source}\n}})();");
-    let sources = [
-        ("base.js", include_str!("../js/base.js").to_string()),
-        (
-            "buffer.js",
-            embedded(thaw_js!("buffer.rs"), "const BUFFER_PRELUDE").to_string(),
-        ),
-        (
-            "dom_exception.js",
-            thaw_js!("web/dom_exception.js").to_string(),
-        ),
-        ("event_target.js", wrapped(thaw_js!("web/event_target.js"))),
-        ("abort.js", thaw_js!("web/abort.js").to_string()),
-        ("blob.js", thaw_js!("web/blob.js").to_string()),
-        ("headers.js", include_str!("../js/headers.js").to_string()),
-        ("fetch.js", wrapped(thaw_js!("web/fetch.js"))),
-        ("streams.js", thaw_js!("web/streams.js").to_string()),
-        (
-            "url.js",
-            embedded(thaw_js!("url.rs"), "const URL_PRELUDE").to_string(),
-        ),
-        // the helpers compiled dynamic-value code calls by name
-        (
-            "dynamic.js",
-            embedded(thaw_js!("sysio.rs"), "const DYNAMIC_HELPERS").to_string(),
-        ),
-    ];
-    for (name, source) in sources {
-        v8::tc_scope!(let tc, scope);
-        let code = v8::String::new(tc, &source).unwrap();
-        if v8::Script::compile(tc, code, None)
-            .and_then(|s| s.run(tc))
-            .is_none()
-        {
-            let why = tc
-                .stack_trace()
-                .or_else(|| tc.exception())
-                .map(|e| e.to_rust_string_lossy(tc));
-            panic!("thaw-v8: {name}: {}", why.unwrap_or_default());
-        }
-    }
 }
 
 /// Whether a ref'd timer or socket is still waiting.
