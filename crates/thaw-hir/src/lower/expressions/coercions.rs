@@ -4924,7 +4924,8 @@ impl<'a> FnLowerer<'a> {
 
     /// An assignment of an `any` value to a `number` binding, field or element (`t = f()`, `t = t + f()`):
     /// JavaScript stores the value itself, so a string, boolean, object or function throws here instead
-    /// of becoming the `NaN` (or `1`) a numeric coercion makes of it.
+    /// of becoming the `NaN` (or `1`) a numeric coercion makes of it. A string that already is the number's
+    /// own spelling (`"72"`, what a `number` parameter handed an `any` argument holds) still converts.
     // ponytail: `undefined`/`null` still become `NaN`/`0`; keeping them needs a wider slot type.
     fn coerce_assigned_value(&mut self, slot: &HirType, value: HirExpr) -> Result<HirExpr, String> {
         if *slot != HirType::F64
@@ -4954,8 +4955,21 @@ impl<'a> FnLowerer<'a> {
             Box::new(HirExpr::JsonAsBool(Box::new(stored.clone()))),
             Box::new(HirExpr::Lit(HirLit::Bool(false))),
         );
+        let spelled_as_number = HirExpr::BinOp(
+            BinOp::EqEqEq,
+            Box::new(HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_number_to_string".into())),
+                vec![number.clone()],
+            )),
+            Box::new(HirExpr::JsonAsString(Box::new(stored.clone()))),
+        );
         let checked = HirExpr::Block(vec![
             HirStmt::If(kind_is("number"), accept(), Vec::new()),
+            HirStmt::If(
+                kind_is("string"),
+                vec![HirStmt::If(spelled_as_number, accept(), Vec::new())],
+                Vec::new(),
+            ),
             HirStmt::If(kind_is("undefined"), accept(), Vec::new()),
             // `null` is the only falsy object.
             HirStmt::If(
