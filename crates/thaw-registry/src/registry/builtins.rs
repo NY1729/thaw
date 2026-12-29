@@ -52,6 +52,20 @@ const NODE_BUILTIN_MODULES_JSON: &str = r#"["_http_agent","_http_client","_http_
 /// Node's `Name [ERR_X]: message` (only runtime-created errors carry it, a user error with an `ERR_` code does not).
 const ERROR_CODE_HELPER: &str = "\nfunction __thawCode(error, code) { error.code = code; try { Object.defineProperty(error, '\\u0000node', { value: '1' }); } catch (e) {} return code; }\n";
 
+/// The engine's bundle `queueMicrotask` drops a thrown error (the program exits 1 and prints nothing), so the
+/// builtins' own microtasks rethrow from a tick, which reports it as uncaught.
+// ponytail: fix in the engines' queueMicrotask and drop this; a user's own queued job in an npm bundle still has it.
+const MICROTASK_HELPER: &str = "\nfunction __thawMicrotask(job) { queueMicrotask(function() { try { job(); } catch (error) { process.nextTick(function() { throw error; }); } }); }\n";
+
+fn report_microtask_errors(source: &'static str) -> &'static str {
+    if !source.contains("queueMicrotask(") {
+        return source;
+    }
+    let mut text = source.replace("queueMicrotask(", "__thawMicrotask(");
+    text.push_str(MICROTASK_HELPER);
+    Box::leak(text.into_boxed_str())
+}
+
 /// Rewrites the strictly simple form `IDENT.code = 'ERR_X'` (also `"ERR_X"`, spaces optional) into
 /// `__thawCode(IDENT, 'ERR_X')`, so every runtime-created Node error is flagged. A computed or member-chain target
 /// (`a.b.code = ...`, `a[0].code = ...`) and a non-literal code are left alone: they are the hand-converted sites
@@ -65,6 +79,11 @@ fn builtin_module_source(name: &str) -> Option<&'static str> {
         std::sync::OnceLock::new();
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     *cache.entry(name.to_string()).or_insert_with(|| {
+        builtin_module_source_uncached(name).map(report_microtask_errors)
+    })
+}
+
+fn builtin_module_source_uncached(name: &str) -> Option<&'static str> {
         let base = builtin_module_source_base(name)?;
         // Simple `X.code = 'ERR_Y'` sites of the registry's own sources go through `__thawCode`. Node's verbatim
         // sources (`thaw_node_builtins`, hash-pinned in tests) are left alone: they build their own NodeErrors.
@@ -110,7 +129,6 @@ fn builtin_module_source(name: &str) -> Option<&'static str> {
             text.push_str(ERROR_CODE_HELPER);
         }
         Some(Box::leak(text.into_boxed_str()))
-    })
 }
 
 fn builtin_module_source_base(name: &str) -> Option<&'static str> {
