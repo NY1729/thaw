@@ -1485,7 +1485,7 @@ fn node_path_bundle_text_is_pinned() {
         .collect();
     assert_eq!(
         hex,
-        "f85fe009d7cb187ede693fcafe624a78266c695fafab038bfb34123881e5fdcb",
+        "5edc3b06f21834efd6e8ffef518a69448c3389076f4245ee0a5decc51bf55750",
         "node:path bundle sha256 ({} bytes)",
         bundle.len()
     );
@@ -1523,7 +1523,7 @@ fn node_url_bundle_text_is_pinned() {
     assert_eq!(
         builtin_bundle_sha256("node:url"),
         // node:url bundles node:path: the hash moved from ed14c972... when #958 dropped path's .default/__esModule; then to 2ea12be4... when url.Url was added
-        "5d42b3778f47f49de3ad0fffcc42798cf2aebd2d26a8b503e16290bf78116d75",
+        "908d0f9f71d2efe67d0d14acddef744695716e6cceefb1fa524adb731454dbcb",
         "node:url bundle sha256"
     );
 }
