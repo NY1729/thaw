@@ -2,5 +2,5 @@
   "name": "a numeric computed read of this inside a function expression",
   "expect": "matched",
   "javascript": true,
-  "source": "function main() {\n  const g = function (k) { return this[0] + this[k]; };\n  console.log(g.call({ 0: \"a\", 1: \"b\" }, 1));\n  const o = {};\n  o[0] = 5;\n  o.f = function () { const n = 0; return this[n] * 2; };\n  console.log(o.f());\n}\n"
+  "source": "function scenario() {\n  const g = function (k) { return this[0] + this[k]; };\n  console.log(g.call({ 0: \"a\", 1: \"b\" }, 1));\n  const o = {};\n  o[0] = 5;\n  o.f = function () { const n = 0; return this[n] * 2; };\n  console.log(o.f());\n}\nscenario();\nfunction main() {}\nmain();\n"
 }

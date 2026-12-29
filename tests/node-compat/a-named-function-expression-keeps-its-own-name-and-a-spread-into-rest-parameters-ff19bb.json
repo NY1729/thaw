@@ -2,5 +2,5 @@
   "name": "a named function expression keeps its own name and a spread into rest parameters keeps every argument",
   "expect": "matched",
   "javascript": true,
-  "source": "function all(...a) { return JSON.stringify(a); }\nfunction main() {\n  const h = function k() {};\n  console.log(h.name, h);\n  const x = [7, 8];\n  console.log(all(...x, 3), all(1, ...x), all(...x, ...x));\n  const s = function sum(acc, ...rest) {\n    if (rest.length === 0) return acc;\n    const [first, ...more] = rest;\n    return sum(acc + first, ...more);\n  };\n  const grow = function g(...a) { return a.length > 3 ? a.length : g(...a, 1); };\n  console.log(s(0, 1, 2, 3), s.name, grow(0));\n}\n"
+  "source": "function all(...a) { return JSON.stringify(a); }\nfunction scenario() {\n  const h = function k() {};\n  console.log(h.name, h);\n  const x = [7, 8];\n  console.log(all(...x, 3), all(1, ...x), all(...x, ...x));\n  const s = function sum(acc, ...rest) {\n    if (rest.length === 0) return acc;\n    const [first, ...more] = rest;\n    return sum(acc + first, ...more);\n  };\n  const grow = function g(...a) { return a.length > 3 ? a.length : g(...a, 1); };\n  console.log(s(0, 1, 2, 3), s.name, grow(0));\n}\nscenario();\nfunction main() {}\nmain();\n"
 }

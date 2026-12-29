@@ -5578,10 +5578,17 @@ impl<'a> FnLowerer<'a> {
                 let (params, _, rest, _) = local_function.as_ref().filter(|_| signature.is_none())?;
                 rest.is_some().then(|| params.len() - 1)
             });
+        // Statically sized (tuple) spreads are expanded in place below; only an unsized one needs packing.
         if let Some(fixed) = rest_start.filter(|fixed| {
             call.args.len() > fixed + 1
                 && call.args[..*fixed].iter().all(|arg| arg.spread.is_none())
-                && call.args[*fixed..].iter().any(|arg| arg.spread.is_some())
+                && call.args[*fixed..].iter().any(|arg| {
+                    arg.spread.is_some()
+                        && self
+                            .lower_expr(&arg.expr)
+                            .and_then(|value| self.infer_expr_type(&value))
+                            .is_ok_and(|ty| matches!(ty, HirType::Array(_) | HirType::Json))
+                })
         }) {
             let span = call.args[fixed].expr.span();
             let mut packed = call.clone();
