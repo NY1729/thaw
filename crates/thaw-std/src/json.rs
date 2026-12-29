@@ -11285,21 +11285,81 @@ pub unsafe extern "C" fn thaw_json_stringify_plain(value: *const Value) -> *cons
     CString::new(output).unwrap_or_default().into_raw()
 }
 
+/// Appends the JSON text of a compiled string.
+///
+/// # Safety
+/// `value` must be a string built by compiled code.
+unsafe fn write_native_string(value: *const c_char, out: &mut Vec<u8>) {
+    // an Error is carried as a string and serializes as its own properties: convert it as a stored field is
+    // SAFETY: the caller's contract.
+    if unsafe { *value } == 1 {
+        let text = thaw_json_stringify_public(&mut string_value(value));
+        // SAFETY: a NUL-terminated result of the line above.
+        out.extend_from_slice(unsafe { CStr::from_ptr(text) }.to_bytes());
+        return;
+    }
+    // SAFETY: the caller's contract; the string's registered length keeps embedded NULs.
+    let bytes = unsafe { thaw_arena::NativeStr::from_ptr(value) }.to_bytes();
+    write_plain(&utf8_or_wtf8(bytes.to_vec()), out);
+}
+
 /// `JSON.stringify` of a string: its quoted, escaped JSON text.
 ///
 /// # Safety
 /// `value` must be a string built by compiled code.
 #[no_mangle]
 pub unsafe extern "C" fn thaw_json_quote(value: *const c_char) -> *const c_char {
-    // an Error is carried as a string and serializes as its own properties: convert it as a stored field is
-    // SAFETY: the caller's contract.
-    if unsafe { *value } == 1 {
-        return thaw_json_stringify_public(&mut string_value(value));
-    }
-    // SAFETY: the caller's contract; the string's registered length keeps embedded NULs.
-    let bytes = unsafe { thaw_arena::NativeStr::from_ptr(value) }.to_bytes();
     let mut output = Vec::new();
-    write_plain(&utf8_or_wtf8(bytes.to_vec()), &mut output);
+    // SAFETY: the caller's contract.
+    unsafe { write_native_string(value, &mut output) };
+    CString::new(output).unwrap_or_default().into_raw()
+}
+
+/// `JSON.stringify` of a native `number[]` (kind 0), `string[]` (1) or `boolean[]` (2); holes are `null`.
+///
+/// # Safety
+/// `array` is a compiled array's data (length, then 8-byte slots of the kind) and `presence` its mask or null.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_json_scalar_array(
+    array: *const u8,
+    presence: *const u8,
+    kind: f64,
+) -> *const c_char {
+    let mut output = vec![b'['];
+    // SAFETY: the caller's contract, here and for the slots below.
+    let length = unsafe { array.cast::<u64>().read() as usize };
+    for index in 0..length {
+        if index != 0 {
+            output.push(b',');
+        }
+        let slot = unsafe { array.add(8 + index * 8) };
+        if !native_array_slot_present(presence, index) {
+            output.extend_from_slice(b"null");
+        } else if kind == 0.0 {
+            let number = unsafe { slot.cast::<f64>().read_unaligned() };
+            // NaN and Infinity are `null`
+            let value = if number.is_finite() {
+                number_value(number)
+            } else {
+                Value::Null
+            };
+            write_plain(&value, &mut output);
+        } else if kind == 1.0 {
+            let text = unsafe { slot.cast::<*const c_char>().read_unaligned() };
+            if text.is_null() {
+                output.extend_from_slice(b"null");
+            } else {
+                unsafe { write_native_string(text, &mut output) };
+            }
+        } else {
+            output.extend_from_slice(if unsafe { slot.read() } != 0 {
+                b"true"
+            } else {
+                b"false"
+            });
+        }
+    }
+    output.push(b']');
     CString::new(output).unwrap_or_default().into_raw()
 }
 

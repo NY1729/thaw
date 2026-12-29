@@ -408,3 +408,17 @@ function main(): void {
          map CodeErr true\n"
     );
 }
+
+#[test]
+fn json_stringify_direct_fields_match_node() {
+    let source = r#"function main(): void {
+  const holes = [1, , 3];
+  const v = { z: NaN, nz: -0, s: "q\"\n\ud800", t: false, nest: { k: 0.1 }, holes, sa: ["a", ""], flags: [true], big: [1e300 * 1e10] };
+  console.log(JSON.stringify(v));
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "json_stringify_direct_fields_match_node"),
+        "{\"z\":null,\"nz\":0,\"s\":\"q\\\"\\n\\ud800\",\"t\":false,\"nest\":{\"k\":0.1},\"holes\":[1,null,3],\"sa\":[\"a\",\"\"],\"flags\":[true],\"big\":[null]}\n"
+    );
+}

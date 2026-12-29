@@ -1263,6 +1263,27 @@ impl<'ctx> HirCompiler<'ctx> {
                 let result = self.compile_single_arg_call("thaw_json_quote", args, "JSON quote")?;
                 return self.adopt_owned_string(result);
             }
+            "__thaw_json_scalar_array" => {
+                let [array, kind] = args else {
+                    return Err("JSON scalar array expects an array and a kind".to_string());
+                };
+                let handle = self.compile_expr(array)?.into_pointer_value();
+                let data = self.compile_array_data(handle)?;
+                let presence = self.compile_array_presence(handle)?;
+                let kind = self.compile_expr(kind)?;
+                let result = self
+                    .builder
+                    .build_call(
+                        self.module.get_function("thaw_json_scalar_array").unwrap(),
+                        &[data.into(), presence.into(), kind.into()],
+                        "json_scalar_array",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("thaw_json_scalar_array returned no value")?;
+                return self.adopt_owned_string(result);
+            }
             "__thaw_json_meta_unused" => {
                 let used = self.object_meta_used()?;
                 return self
