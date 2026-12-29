@@ -130,6 +130,20 @@ impl<'a> FnLowerer<'a> {
         self.wrap_call_argument_bindings(call, &[(name, warn_type, warn)])
     }
 
+    /// Whether an argument that is not a function literal has a dynamic (`any`) type.
+    fn is_dynamic_argument(&mut self, expr: &Expr) -> bool {
+        if matches!(expr, Expr::Arrow(_) | Expr::Fn(_) | Expr::Object(_) | Expr::Lit(_)) {
+            return false;
+        }
+        let ty = self.peek_type_without_lowering(expr).or_else(|| {
+            let saved_next = self.next_binding;
+            let lowered = self.lower_expr(expr).ok().and_then(|value| self.infer_expr_type(&value).ok());
+            self.next_binding = saved_next;
+            lowered
+        });
+        matches!(ty, Some(HirType::Json | HirType::JsValue))
+    }
+
     fn class_to_json_method(&self, ty: &HirType) -> bool {
         class_name_from_type(ty).is_some_and(|class| {
             self.signatures
@@ -5171,6 +5185,30 @@ impl<'a> FnLowerer<'a> {
             return self.lower_error_options(tagged, options, options_type);
         }
 
+        // `createServer(common.mustCall(fn))`: the native server can hand a dynamic listener only a copy of the
+        // declared record members (no `pipe`, `_events`, `rawTrailers`, ...), so it gets the JS server instead.
+        if callee_name == "createServer"
+            && matches!(call.args.len(), 1 | 2)
+            && call.args.iter().all(|arg| arg.spread.is_none())
+            && self.signatures.get(&callee_name).is_some_and(|signature| {
+                matches!(signature.params.as_slice(), [HirType::Function(params, _)] if params.len() == 2
+                    && matches!(&params[0], HirType::Object(fields) if fields.iter().any(|(name, _)| name == "__thaw_bodyHex")))
+            })
+            && self.is_dynamic_argument(&call.args[call.args.len() - 1].expr)
+            && self.signatures.contains_key(JS_CREATE_SERVER)
+        {
+            let mut routed = call.clone();
+            routed.callee = Callee::Expr(Box::new(Expr::Ident(swc_ecma_ast::Ident::new_no_ctxt(
+                JS_CREATE_SERVER.into(),
+                call.span,
+            ))));
+            if routed.args.len() == 1 {
+                let undefined = swc_ecma_ast::Ident::new_no_ctxt("undefined".into(), call.span);
+                routed.args.push(swc_ecma_ast::ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(undefined)) });
+            }
+            return self.lower_call(&routed);
+        }
+
         // `http.createServer()` without a listener: the request handler is optional in Node.
         if callee_name == "createServer"
             && call.args.is_empty()
@@ -8201,6 +8239,9 @@ impl<'a> FnLowerer<'a> {
         self.lower_call_unread(&rewritten).map(Some)
     }
 }
+
+/// The JS implementation of `node:http` `createServer` (`node:http::__thaw_jsCreateServer`, hex).
+const JS_CREATE_SERVER: &str = "__thaw_typed_tjs_6e6f64653a687474703a3a5f5f746861775f6a73437265617465536572766572";
 
 /// `recv.on(.., function () { this })`: the call with the callback's `this` replaced by `recv` (a plain
 /// identifier/`this` path, so evaluating it again is side-effect free). `None` when nothing applies.
