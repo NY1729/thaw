@@ -2669,18 +2669,27 @@ fn http_response_framing_keeps_pipelined_messages_aligned() {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     let client = std::thread::spawn(move || {
-        let mut stream = loop {
-            match TcpStream::connect(("127.0.0.1", port)) {
-                Ok(stream) => break stream,
-                Err(_) => std::thread::sleep(Duration::from_millis(2)),
+        let pipeline = |paths: &[(&str, &str)]| {
+            let mut stream = loop {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(stream) => break stream,
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut requests = Vec::new();
+            for (method, path) in paths {
+                requests.extend_from_slice(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes());
             }
+            stream.write_all(&requests).unwrap();
+            stream
         };
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut requests = Vec::new();
-        for (method, path) in [("GET", "/explicit"), ("GET", "/empty"), ("HEAD", "/head"), ("GET", "/204"), ("GET", "/204-framed"), ("GET", "/304"), ("GET", "/205-buffered"), ("GET", "/205-streamed"), ("GET", "/205-explicit"), ("GET", "/last")] {
-            requests.extend_from_slice(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes());
-        }
-        stream.write_all(&requests).unwrap();
+        let closed = |stream: &mut TcpStream| {
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).unwrap();
+            assert!(rest.is_empty(), "{rest:?}");
+        };
+        let mut stream = pipeline(&[("GET", "/explicit"), ("GET", "/empty"), ("HEAD", "/head"), ("GET", "/204"), ("GET", "/204-framed")]);
         fn read_head(stream: &mut TcpStream) -> String {
             let mut head = Vec::new();
             while !head.ends_with(b"\r\n\r\n") {
@@ -2709,9 +2718,15 @@ fn http_response_framing_keeps_pipelined_messages_aligned() {
         assert!(invalid_no_content.starts_with("HTTP/1.1 204 No Content\r\n"), "{invalid_no_content}");
         assert!(!invalid_no_content.contains("Content-Length:"), "{invalid_no_content}");
         assert!(!invalid_no_content.contains("Transfer-Encoding:"), "{invalid_no_content}");
+        assert!(invalid_no_content.contains("Connection: close\r\n"), "{invalid_no_content}");
+        closed(&mut stream);
+        let mut stream = pipeline(&[("GET", "/304")]);
         let not_modified = read_head(&mut stream);
         assert!(not_modified.starts_with("HTTP/1.1 304 Not Modified\r\n"), "{not_modified}");
         assert!(not_modified.contains("Transfer-Encoding: chunked\r\n"), "{not_modified}");
+        assert!(not_modified.contains("Connection: close\r\n"), "{not_modified}");
+        closed(&mut stream);
+        let mut stream = pipeline(&[("GET", "/205-buffered"), ("GET", "/205-streamed"), ("GET", "/205-explicit"), ("GET", "/last")]);
         for _ in 0..3 {
             let reset = read_head(&mut stream);
             assert!(reset.starts_with("HTTP/1.1 205 Reset Content\r\n"), "{reset}");
