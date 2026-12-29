@@ -82,7 +82,10 @@ impl<'ctx> HirCompiler<'ctx> {
                         };
                         callee.is_none_or(|callee| {
                             let name = callee.get_name().to_string_lossy();
-                            name != "thaw_arena_poll" && !name.starts_with("llvm.")
+                            // these only read: the out-of-range arm of an inline `number[]` read
+                            name != "thaw_arena_poll"
+                                && name != "thaw_array_read_ptr_num"
+                                && !name.starts_with("llvm.")
                         })
                     })
             });

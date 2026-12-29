@@ -509,3 +509,19 @@ fn a_local_read_out_of_a_parse_result_stays_shared() {
         "10 2 7 true true\n4 [{\"id\":10,\"tags\":[\"a\",\"b\"],\"o\":{\"n\":7}},{\"id\":2,\"tags\":[],\"o\":{\"n\":4}}]\nfunction true function [object Object] id,tags,o true\nundefined undefined\n11 3 a!,b! [\n  { id: 11, tags: [ 'a', 'b' ], o: { n: 7 } },\n  { id: 3, tags: [], o: { n: 4 } }\n]\n"
     );
 }
+
+/// A loop that only reads a `number[]`, also out of range, needs no allocation poll.
+#[test]
+fn summing_a_number_array_keeps_its_results() {
+    let source = r#"function sum(a: number[], n: number): number { let s = 0; for (let i = 0; i < n; i++) s += a[i]; return s; }
+function main(): void {
+  const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+  let total = 0; for (let k = 0; k < 100; k++) total += sum(a, a.length);
+  console.log(total, sum(a, 1001), sum(a, 0));
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "summing_a_number_array_keeps_its_results"),
+        "49950000 NaN 0\n"
+    );
+}
