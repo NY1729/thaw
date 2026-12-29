@@ -9416,13 +9416,16 @@ fn string_index_value(value: &Value, index: usize) -> Option<Value> {
 #[no_mangle]
 pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_char) -> *mut Value {
     let value = unsafe { &*value };
-    if let Value::Host(lease) = value {
-        let key = if key.is_null() {
-            index.to_string().into_bytes()
+    // a compiled `value[index]` passes no key: only an object or a host value needs the text of the index
+    let key = || {
+        if key.is_null() {
+            js_number_text(index).into_bytes()
         } else {
             to_key(key)
-        };
-        return track_typed_decode_child(leak(host_get_property(lease, &key)));
+        }
+    };
+    if let Value::Host(lease) = value {
+        return track_typed_decode_child(leak(host_get_property(lease, &key())));
     }
     let valid_index =
         index.is_finite() && index >= 0.0 && index <= (u32::MAX - 1) as f64 && index.fract() == 0.0;
@@ -9450,9 +9453,7 @@ pub extern "C" fn thaw_json_index(value: *mut Value, index: f64, key: *const c_c
         Value::Object(_) if valid_index && json_array_or_buffer_data(value).is_some() => {
             json_array_or_buffer_data(value).and_then(|items| items.get(index as usize).cloned())
         }
-        Value::Object(fields) => shared_object_ref(fields)
-            .get(to_key(key).as_slice())
-            .cloned(),
+        Value::Object(fields) => shared_object_ref(fields).get(key().as_slice()).cloned(),
         _ if valid_index => string_index_value(value, index as usize),
         _ => None,
     }

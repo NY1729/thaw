@@ -659,3 +659,20 @@ fn adding_fields_of_a_const_any_passes_it_to_the_sum() {
     "#;
     assert_eq!(compile_and_run(source, "adding_fields_of_a_const_any_passes_it_to_the_sum"), "30\n3 1\n4 null\nNaN undefined\n");
 }
+
+#[test]
+fn a_number_index_of_an_any_object_finds_its_js_key() {
+    let source = r#"
+        function main(): void {
+            const o: any = JSON.parse('{"0":"a","1.5":"b","-1":"c","1e+21":"d"}');
+            const keys = [0, -0, 1.5, -1, 1e21, 2];
+            for (let i = 0; i < keys.length; i++) console.log(o[keys[i]]);
+            const none: any = undefined;
+            try { console.log(none[1.5]); } catch (e) { console.log((e as Error).message); }
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "a_number_index_of_an_any_object_finds_its_js_key"),
+        "a\na\nb\nc\nd\nundefined\nCannot read properties of undefined (reading '1.5')\n"
+    );
+}
