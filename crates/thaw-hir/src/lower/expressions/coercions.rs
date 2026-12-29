@@ -4919,19 +4919,40 @@ impl<'a> FnLowerer<'a> {
         if self.infer_expr_type(&rhs)? != HirType::Json {
             return self.lower_add_into_number_general(lhs, rhs);
         }
-        // a stored number is added directly, without a boxed sum or a `typeof` test
+        // a stored number is added directly, without a boxed sum or a `typeof` test. A field read is peeked in
+        // its object, so no box is made for the value either.
         let lhs_name = format!("__thaw_add_number_lhs_{}", self.next_binding);
         self.next_binding += 1;
         let rhs_name = format!("__thaw_add_number_rhs_{}", self.next_binding);
         self.next_binding += 1;
+        // `object.field` (bare, or in its null/undefined guard): `(object, field, the read over a new object)`
+        let read = match &rhs {
+            HirExpr::JsonGet(object, field) => Some(((**object).clone(), field.clone(), None)),
+            HirExpr::Call(callee, arguments) => match (callee.as_ref(), arguments.as_slice()) {
+                (HirExpr::Lambda(captures, params, _, body), [object]) if captures.is_empty() => {
+                    Self::guarded_read_field(params, body)
+                        .map(|field| (object.clone(), field, Some(callee.clone())))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         self.scope.insert(lhs_name.clone(), HirType::F64);
         self.scope.insert(rhs_name.clone(), HirType::Json);
         let (left, right) = (HirExpr::Var(lhs_name.clone()), HirExpr::Var(rhs_name.clone()));
-        let peek = HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_json_peek_number".into())),
-            vec![right.clone()],
-        );
-        let general = self.lower_add_into_number_general(left.clone(), right)?;
+        let peek = |name: &str, arguments| HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments);
+        let (bound, peek, value) = match read {
+            Some((object, field, guard)) => {
+                let key = HirExpr::Lit(HirLit::Str(field.clone()));
+                let value = match guard {
+                    Some(callee) => HirExpr::Call(callee, vec![right.clone()]),
+                    None => HirExpr::JsonGet(Box::new(right.clone()), field),
+                };
+                (object, peek("__thaw_json_own_number", vec![right, key]), value)
+            }
+            None => (rhs, peek("__thaw_json_peek_number", vec![right.clone()]), right),
+        };
+        let general = self.lower_add_into_number_general(left.clone(), value)?;
         let result = HirExpr::Conditional(
             Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek.clone()))),
             Box::new(HirExpr::BinOp(BinOp::Add, Box::new(left), Box::new(peek))),
@@ -4940,8 +4961,19 @@ impl<'a> FnLowerer<'a> {
         );
         self.wrap_call_argument_bindings(
             result,
-            &[(lhs_name, HirType::F64, lhs), (rhs_name, HirType::Json, rhs)],
+            &[(lhs_name, HirType::F64, lhs), (rhs_name, HirType::Json, bound)],
         )
+    }
+
+    /// The field a `JsonGet` behind its null/undefined guard reads from the guard's one parameter.
+    fn guarded_read_field(params: &[HirParam], body: &HirExpr) -> Option<String> {
+        let ([param], HirExpr::Block(statements)) = (params, body) else {
+            return None;
+        };
+        let [HirStmt::If(..), HirStmt::Return(Some(HirExpr::JsonGet(object, field)))] = statements.as_slice() else {
+            return None;
+        };
+        matches!(object.as_ref(), HirExpr::Var(name) if *name == param.name).then(|| field.clone())
     }
 
     fn lower_add_into_number_general(&mut self, lhs: HirExpr, rhs: HirExpr) -> Result<HirExpr, String> {

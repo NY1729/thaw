@@ -436,3 +436,20 @@ fn number_plus_any_holding_a_number_or_not_matches_node() {
         "7.1\n7 7 2x x2 NaN 1 0.30000000000000004\n"
     );
 }
+
+#[test]
+fn number_plus_equals_any_field_matches_node() {
+    let source = r#"function main(): void {
+  const o: any = JSON.parse("{\"n\":5,\"u\":null,\"length\":7,\"size\":2}");
+  let t = 0; t += o.n; t += o.length; t += o.size; t += o.u; console.log(t);
+  let m = 0; m += o.missing; console.log(m);
+  const g: any = {}; let calls = 0; Object.defineProperty(g, "v", { get() { calls++; return 9; } });
+  let w = 0; w += g.v; w += g.v; console.log(w, calls);
+  const nul: any = null; let z = 0; try { z += nul.x; } catch (e) { console.log("threw", z); }
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "number_plus_equals_any_field_matches_node"),
+        "14\nNaN\n18 2\nthrew 0\n"
+    );
+}
