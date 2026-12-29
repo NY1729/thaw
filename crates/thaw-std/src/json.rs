@@ -9837,6 +9837,10 @@ pub unsafe extern "C" fn thaw_json_as_bigint_decimal(value: *const Value) -> *co
 /// reads as `NaN`, matching real `Number(undefined)` -- so a missing key
 /// is neither `== 0` nor usable in arithmetic, exactly like real JS.
 fn json_to_number(value: &Value) -> f64 {
+    // the common case, ahead of the tests for the wrapper objects
+    if let Value::Number(number) = value {
+        return number.as_f64().unwrap_or(0.0);
+    }
     if let Some(number) = non_finite_number(value) {
         return number;
     }
