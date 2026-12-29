@@ -371,7 +371,7 @@ impl<'a> FnLowerer<'a> {
                 if let Some(init) = &declarator.init {
                     let value = self.lower_expr(init)?;
                     let declared = self.scope.get(&owned).cloned().ok_or("unknown `var` binding")?;
-                    let value = self.coerce_to_declared(&declared, value)?;
+                    let value = self.coerce_to_declared_aliasing(&declared, value)?;
                     self.record_binding_write(&owned);
                     statements.push(HirStmt::Expr(HirExpr::Assign(owned, Box::new(value))));
                 }

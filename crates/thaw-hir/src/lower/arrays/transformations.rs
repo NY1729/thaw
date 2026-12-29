@@ -155,7 +155,10 @@ impl<'a> FnLowerer<'a> {
             (HirType::Str, HirType::Optional(payload)) if **payload == HirType::Str => {
                 self.coerce_primitive_to_string(value)
             }
-            _ => self.coerce_to_declared(declared, value),
+            _ => {
+                let value = self.coerce_assigned_value(declared, value)?;
+                self.coerce_to_declared(declared, value)
+            }
         }
     }
 

@@ -947,6 +947,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(in crate::lower) fn coerce_to_declared_aliasing(&mut self, declared: &HirType, value: HirExpr) -> Result<HirExpr, String> {
+        let value = self.coerce_assigned_value(declared, value)?;
         // Restore (not clear): an assignment nested inside another aliasing coercion must not
         // switch off the outer one.
         let outer = std::mem::replace(&mut self.alias_native_arrays, Self::type_holds_any(declared));

@@ -723,7 +723,7 @@ impl<'a> FnLowerer<'a> {
                             }
                         });
                         if contains_await(&expression) {
-                            expression = lowerer.coerce_to_declared(&resolved, expression)?;
+                            expression = lowerer.coerce_to_declared_aliasing(&resolved, expression)?;
                             inferred = HirType::Promise(Box::new(resolved));
                         } else {
                             let assimilates = matches!(
@@ -731,7 +731,7 @@ impl<'a> FnLowerer<'a> {
                                 HirType::Promise(inner) if inner.as_ref() == &resolved
                             );
                             if !assimilates {
-                                expression = lowerer.coerce_to_declared(&resolved, expression)?;
+                                expression = lowerer.coerce_to_declared_aliasing(&resolved, expression)?;
                             }
                             let resolve_type = HirType::Function(
                                 vec![if assimilates {
@@ -776,7 +776,7 @@ impl<'a> FnLowerer<'a> {
                             inferred = HirType::Promise(Box::new(resolved));
                         }
                     } else if let Some(expected) = &declared_return {
-                        expression = lowerer.coerce_to_declared(expected, expression)?;
+                        expression = lowerer.coerce_to_declared_aliasing(expected, expression)?;
                         inferred = lowerer.infer_expr_type_inner(&expression)?;
                     }
                     let body = if prefix.is_empty() {
