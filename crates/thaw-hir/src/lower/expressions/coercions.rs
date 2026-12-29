@@ -330,7 +330,9 @@ impl<'a> FnLowerer<'a> {
             | HirType::Set(_)
             | HirType::WeakMap(..)
             | HirType::WeakSet(_)
-            | HirType::Promise(_) => Ok(constant(value, true)),
+            | HirType::Promise(_)
+            | HirType::Bytes
+            | HirType::TypedArray(_) => Ok(constant(value, true)),
             HirType::Function(_, _) | HirType::CallableFunction(..) => Ok(HirExpr::BinOp(
                 BinOp::EqEqEq,
                 Box::new(Self::function_pointer_is_undefined(value, ty)),

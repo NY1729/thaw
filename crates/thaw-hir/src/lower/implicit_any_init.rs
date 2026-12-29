@@ -2,9 +2,13 @@
 
 /// Unannotated initializers whose first value says nothing about the later ones: `[]` is an
 /// `any[]`, and a `let`/`var` starting as `null`/`undefined` is `any` (a later assignment widens it).
-fn implicit_any_initializer_type(kind: VarDeclKind, init: &Expr) -> Option<HirType> {
+fn implicit_any_initializer_type(name: &str, kind: VarDeclKind, init: &Expr) -> Option<HirType> {
     if !implicit_any() {
         return None;
+    }
+    // `let data = [..]; data = data.join()`: a variable that changes kind is `any`.
+    if kind != VarDeclKind::Const && RETYPED.with(|names| names.borrow().contains(name)) {
+        return Some(HirType::Json);
     }
     match init {
         // `const r = await fetch(url)`: the realm's `Response`, a live handle (`r.status`, `await r.json()`).
