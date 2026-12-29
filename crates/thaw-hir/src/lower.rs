@@ -47,6 +47,25 @@ thread_local! {
     static USED_AS_ARRAY: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
 }
 
+thread_local! {
+    static USER_SOURCE_RANGES: RefCell<Option<Vec<(u32, u32)>>> = const { RefCell::new(None) };
+}
+
+/// The source ranges of the user's own modules. Slots declared anywhere else (bundled builtins, packages)
+/// keep their lenient `any` conversion. Unset, all source counts as the user's.
+pub fn set_user_source_ranges(ranges: Vec<(u32, u32)>) {
+    USER_SOURCE_RANGES.with(|set| *set.borrow_mut() = Some(ranges));
+}
+
+pub(crate) fn is_user_source(position: u32) -> bool {
+    position != 0
+        && USER_SOURCE_RANGES.with(|set| {
+            set.borrow()
+                .as_ref()
+                .is_none_or(|ranges| ranges.iter().any(|(lo, hi)| (*lo..*hi).contains(&position)))
+        })
+}
+
 /// JavaScript programs have no annotations: a parameter, class field or call-site conflict that
 /// inference cannot resolve is `any` (`Json`) instead of a build error, as TypeScript's
 /// `noImplicitAny` would require. Set by the CLI for `.js`/`.mjs`/`.cjs` entries.

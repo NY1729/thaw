@@ -5147,18 +5147,60 @@ impl<'a> FnLowerer<'a> {
         self.wrap_call_argument_bindings(checked, &[(name, HirType::Json, sum)])
     }
 
-    /// An assignment of an `any` value to a `number` binding, field or element (`t = f()`, `t = t + f()`):
+    /// An `any` value flowing into a `number` slot (declaration, assignment, argument or return):
     /// JavaScript stores the value itself, so a string, boolean, object or function throws here instead
     /// of becoming the `NaN` (or `1`) a numeric coercion makes of it. A string that already is the number's
     /// own spelling (`"72"`, what a `number` parameter handed an `any` argument holds) still converts.
     // ponytail: `undefined`/`null` still become `NaN`/`0`; keeping them needs a wider slot type.
-    fn coerce_assigned_value(&mut self, slot: &HirType, value: HirExpr) -> Result<HirExpr, String> {
+    pub(in crate::lower) fn coerce_assigned_value(&mut self, slot: &HirType, value: HirExpr) -> Result<HirExpr, String> {
         if *slot != HirType::F64
             || !matches!(self.infer_expr_type(&value)?, HirType::Json | HirType::JsValue)
         {
             return Ok(value);
         }
-        let value = self.coerce_to_declared(&HirType::Json, value)?;
+        // Read a live handle as the `number` conversion always has: wrapped as JSON it can be an engine
+        // marker object (inside a thaw-js call's arguments) rather than the value it holds.
+        let value = match value {
+            HirExpr::JsValueAsJson(handle) => HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![*handle]),
+            value if self.infer_expr_type(&value)? == HirType::JsValue => {
+                HirExpr::Call(Box::new(HirExpr::Var("readDynamicValue".into())), vec![value])
+            }
+            value => value,
+        };
+        // A number field of an object is read straight from it; only a non-number takes the check.
+        if let Some((object, peek_name, field, guards)) = Self::peekable_read(&value) {
+            let name = format!("__thaw_field_number_{}", self.next_binding);
+            self.next_binding += 1;
+            self.scope.insert(name.clone(), HirType::Json);
+            let receiver = HirExpr::Var(name.clone());
+            let peek = HirExpr::Call(
+                Box::new(HirExpr::Var(peek_name.into())),
+                vec![receiver.clone(), HirExpr::Lit(HirLit::Str(field))],
+            );
+            let read = guards.into_iter().fold(receiver, |read, guard| HirExpr::Call(Box::new(guard), vec![read]));
+            let checked = self.checked_number(read)?;
+            let result = HirExpr::Conditional(
+                Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek.clone()))),
+                Box::new(peek),
+                Box::new(checked),
+                HirType::F64,
+            );
+            return self.wrap_call_argument_bindings(result, &[(name, HirType::Json, object)]);
+        }
+        self.checked_number(value)
+    }
+
+    /// `coerce_assigned_value` for a slot whose declaration is at `position`: only the user's own
+    /// declarations are checked.
+    pub(in crate::lower) fn coerce_user_value(&mut self, slot: &HirType, value: HirExpr, position: swc_common::BytePos) -> Result<HirExpr, String> {
+        if !crate::lower::is_user_source(position.0) {
+            return Ok(value);
+        }
+        self.coerce_assigned_value(slot, value)
+    }
+
+    /// The `number` an `any` holds, or a run-time error when it holds something else.
+    fn checked_number(&mut self, value: HirExpr) -> Result<HirExpr, String> {
         let name = format!("__thaw_assign_number_{}", self.next_binding);
         self.next_binding += 1;
         self.scope.insert(name.clone(), HirType::Json);
@@ -5203,7 +5245,7 @@ impl<'a> FnLowerer<'a> {
                 Vec::new(),
             ),
             HirStmt::Throw(HirExpr::Lit(HirLit::Str(
-                "a `number` variable cannot hold the assigned non-number value".into(),
+                "a `number` slot cannot hold a non-number `any` value".into(),
             ))),
         ]);
         self.wrap_call_argument_bindings(checked, &[(name, HirType::Json, value)])

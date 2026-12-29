@@ -406,7 +406,10 @@ impl<'a> FnLowerer<'a> {
         arguments
             .into_iter()
             .zip(expected)
-            .map(|(value, expected)| self.coerce_primitive_array_argument(value, expected))
+            .map(|(value, expected)| {
+                let value = self.coerce_user_value(expected, value, swc_common::BytePos(signature.source_range.0))?;
+                self.coerce_primitive_array_argument(value, expected)
+            })
             .collect()
     }
 

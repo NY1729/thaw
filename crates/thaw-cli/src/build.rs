@@ -1284,6 +1284,10 @@ fn build_with_native_mode_routed(
             &external_module_indices,
             &transform,
         )?;
+        thaw_hir::set_user_source_ranges(module.body.iter().map(|item| {
+            let span = thaw_parser::common::Spanned::span(item);
+            (span.lo.0, span.hi.0)
+        }).collect());
         if !shim_source.is_empty() {
             let (mut shim, shim_source_map) = thaw_parser::parse_typescript_with_shared_source_map_named(
                 &shim_source,

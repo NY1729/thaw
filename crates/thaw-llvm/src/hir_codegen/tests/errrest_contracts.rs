@@ -587,6 +587,24 @@ fn adding_beyond_two_stored_numbers_matches_node() {
     );
 }
 
+/// `value.length` of an array or a string in an `any` is read without a box, and every other kind as before.
+#[test]
+fn length_of_an_any_array_or_string_matches_node() {
+    let source = r####"function main(): void {
+  const a: any = JSON.parse("[1,2,3]"); const s: any = JSON.parse("\"😀é\""); const e: any = JSON.parse("[\"\",[],{\"length\":7},{},5,true,null]");
+  let n = 0; for (let i = 0; i < a.length; i++) n += a.length; console.log(n, a.length < 4, s.length * 2, a.length - a.length);
+  for (let i = 0; i < 6; i++) { const v: any = e[i]; console.log(v.length * 1, v.length === 0); }
+  a.push(4); a[9] = 1; console.log(a.length * 1); a.length = 2; console.log(a.length * 1, a.length + 1);
+  const u: any = e[6]; try { console.log(u.length * 1); } catch (x) { console.log((x as Error).message); }
+  const y: any = {}; y.s = Symbol("abc"); console.log(y.s.length * 1);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "length_of_an_any_array_or_string_matches_node"),
+        "9 true 6 0\n0 true\n0 true\n7 false\nNaN false\nNaN false\nNaN false\n10\n2 3\nCannot read properties of null (reading 'length')\nNaN\n"
+    );
+}
+
 /// `number += array[index].field` peeks in the array, and reads everything else as before.
 #[test]
 fn adding_a_field_of_an_array_element_matches_node() {

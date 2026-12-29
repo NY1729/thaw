@@ -722,6 +722,7 @@ impl<'a> FnLowerer<'a> {
                                 inferred.clone()
                             }
                         });
+                        expression = lowerer.coerce_user_value(&resolved, expression, arrow.span.lo)?;
                         if contains_await(&expression) {
                             expression = lowerer.coerce_to_declared(&resolved, expression)?;
                             inferred = HirType::Promise(Box::new(resolved));
@@ -776,6 +777,7 @@ impl<'a> FnLowerer<'a> {
                             inferred = HirType::Promise(Box::new(resolved));
                         }
                     } else if let Some(expected) = &declared_return {
+                        expression = lowerer.coerce_user_value(expected, expression, arrow.span.lo)?;
                         expression = lowerer.coerce_to_declared(expected, expression)?;
                         inferred = lowerer.infer_expr_type_inner(&expression)?;
                     }
