@@ -51,5 +51,5 @@ pub use lower::{
     hir_expr_contains_await, jit_calls_requiring_dynamic_storage, lower_module,
     lower_module_with_source_map, normalize_top_level_destructuring, note_js_class_value_alias,
     reorder_class_fields_by_definition, set_implicit_any, set_native_timers,
-    set_shared_env_program, LowerDiagnostic, SourceRange,
+    set_shared_env_program, set_user_source_ranges, LowerDiagnostic, SourceRange,
 };

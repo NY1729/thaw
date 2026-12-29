@@ -6621,6 +6621,12 @@ impl<'a> FnLowerer<'a> {
                             && signature.as_ref().is_some_and(|sig| !sig.is_extern);
                         let promoted_typed_callback = matches!(value, HirExpr::FunctionRef(..))
                             && typed_callback_storage_return_matches(&actual, declared);
+                        // Only a `number` the user declared is checked; builtins and packages convert.
+                        let value = match signature.as_ref() {
+                            Some(callee) if user_function => self.coerce_user_value(
+                                declared, value, swc_common::BytePos(callee.source_range.0))?,
+                            _ => value,
+                        };
                         if promoted_typed_callback
                             && matches!(value, HirExpr::FunctionRef(..) | HirExpr::Var(_))
                         {

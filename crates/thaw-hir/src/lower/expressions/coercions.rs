@@ -5093,6 +5093,15 @@ impl<'a> FnLowerer<'a> {
         self.checked_number(value)
     }
 
+    /// `coerce_assigned_value` for a slot whose declaration is at `position`: only the user's own
+    /// declarations are checked.
+    pub(in crate::lower) fn coerce_user_value(&mut self, slot: &HirType, value: HirExpr, position: swc_common::BytePos) -> Result<HirExpr, String> {
+        if !crate::lower::is_user_source(position.0) {
+            return Ok(value);
+        }
+        self.coerce_assigned_value(slot, value)
+    }
+
     /// The `number` an `any` holds, or a run-time error when it holds something else.
     fn checked_number(&mut self, value: HirExpr) -> Result<HirExpr, String> {
         let name = format!("__thaw_assign_number_{}", self.next_binding);

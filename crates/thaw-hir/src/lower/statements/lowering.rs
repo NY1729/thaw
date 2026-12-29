@@ -1686,6 +1686,7 @@ impl<'a> FnLowerer<'a> {
                             let strict = matches!(&value, HirExpr::Var(name)
                                 if self.strict_nullable_bindings.contains(name));
                             let ret_type = self.ret_type.clone();
+                            let value = self.coerce_user_value(&ret_type, value, ret.span.lo)?;
                             Some(if strict {
                                 self.coerce_to_declared(&ret_type, value)?
                             } else {
