@@ -527,3 +527,24 @@ fn length_of_a_field_of_an_any_matches_node() {
         "27\n2 NaN NaN NaN 2 6\nCannot read properties of undefined (reading 'a')\nCannot read properties of null (reading 'length')\nCannot read properties of undefined (reading 'length')\n3 1\nNaN NaN NaN 2\n"
     );
 }
+
+/// `any + any` of two stored numbers is added directly, in the same observable order as before.
+#[test]
+fn adding_two_stored_numbers_matches_node() {
+    let source = r####"function main(): void {
+  const o: any = JSON.parse("{\"a\":1,\"b\":2.5,\"s\":\"x\",\"n\":null,\"t\":true,\"arr\":[1,2],\"o\":{\"k\":1},\"name\":\"ab\",\"inf\":1e999,\"z\":-0}");
+  console.log(o.a + o.b, o.a + o.s, o.s + o.a, o.a + o.n, o.a + o.t, o.a + o.arr, o.a + o.o.k, o.a + o.missing, o.a + o.name.length, o.a + o.b + o.arr.length);
+  console.log(o.inf + -o.inf, o.inf + o.a, o.z + o.z, 1 / (o.z + o.z), typeof (o.a + o.b), typeof (o.a + o.s));
+  let it: any = o; const f = (): any => { it = { a: 100 }; return 1; }; console.log(f() + it.a);
+  it = o; const g: any = {}; let gets = 0; Object.defineProperty(g, "v", { get() { gets++; it = { a: 7 }; return 1; } }); console.log(g.v + it.a, gets);
+  it = o; console.log(g.v + o.a, it.a + g.v, gets, o.a + g.v);
+  const u: any = undefined; for (const h of [() => u.a + o.a, () => o.a + u.a, () => o.n.x + o.a]) { try { console.log(h()); } catch (e) { console.log((e as Error).message); } }
+}
+// 25665
+// 4510
+"####;
+    assert_eq!(
+        compile_and_run(source, "adding_two_stored_numbers_matches_node"),
+        "3.5 1x x1 1 2 11,2 2 NaN 3 5.5\nNaN Infinity -0 -Infinity number string\n101\n8 1\n2 8 3 2\nCannot read properties of undefined (reading 'a')\nCannot read properties of undefined (reading 'a')\nCannot read properties of null (reading 'x')\n"
+    );
+}
