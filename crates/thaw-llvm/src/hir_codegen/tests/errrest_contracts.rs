@@ -623,3 +623,25 @@ fn adding_a_field_of_an_array_element_matches_node() {
         "0 11\n1 12.5\n2 NaN\n3 10\n4 11\n5 10\n6 NaN\n7 NaN\n9\n3\n5 1\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading '0')\n"
     );
 }
+
+/// `number += a + b + c` of an `any` adds stored numbers without boxing a sum, and evaluates everything else.
+#[test]
+fn adding_a_chain_of_fields_into_a_number_matches_node() {
+    let source = r####"function main(): void {
+  const rows: any = JSON.parse("[{\"id\":1,\"name\":\"ab\",\"tags\":[1]},{\"id\":true,\"name\":\"c\",\"tags\":[]},{\"id\":2,\"tags\":[]},{\"id\":null,\"name\":[1,2,3],\"tags\":\"zz\"},{\"name\":\"\",\"tags\":[0]}]");
+  for (let i = 0; i < rows.length; i++) {
+    const it = rows[i]; let n = 100;
+    try { n += it.id + it.name.length + it.tags.length; console.log(i, n); } catch (e) { console.log(i, (e as Error).name); }
+  }
+  let it: any = rows[0]; let m = 0; const bump = (): number => { m = 1000; return 1; };
+  m += it.id + it.id; console.log(m);
+  const g: any = {}; let gets = 0; Object.defineProperty(g, "v", { get() { gets++; it = { id: 50 }; return 5; } });
+  let k = 0; k += g.v + it.id + it.id; console.log(k, gets);
+  const o: any = JSON.parse("{\"a\":1,\"b\":2}"); let t = bump(); t += o.a + o.b + o.a + o.b; console.log(t, m);
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "adding_a_chain_of_fields_into_a_number_matches_node"),
+        "0 104\n1 102\n2 TypeError\n3 105\n4 NaN\n2\n105 1\n7 1000\n"
+    );
+}

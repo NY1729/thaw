@@ -4949,6 +4949,9 @@ impl<'a> FnLowerer<'a> {
         // its object, or in its array for `items[i].field`, so no box is made for the value either.
         let lhs_name = format!("__thaw_add_number_lhs_{}", self.next_binding);
         self.next_binding += 1;
+        if let Some(sum) = Self::stored_sum(&rhs) {
+            return self.lower_add_stored_sum_into_number(lhs_name, lhs, rhs, sum);
+        }
         // `object.field` (bare, or in its null/undefined guard): `(object, peek, field, guards)`
         let read = match &rhs {
             HirExpr::JsonGet(object, field) => {
@@ -5025,6 +5028,64 @@ impl<'a> FnLowerer<'a> {
             Box::new(HirExpr::Lambda(Vec::new(), fast, HirType::F64, Box::new(result))),
             arguments,
         ))
+    }
+
+    /// `number += a.b + c.d.length + ...`: no operand or partial sum is boxed when all are stored numbers. The
+    /// right side is evaluated as written otherwise, so it is captured, not copied.
+    fn lower_add_stored_sum_into_number(
+        &mut self,
+        lhs_name: String,
+        lhs: HirExpr,
+        rhs: HirExpr,
+        sum: HirExpr,
+    ) -> Result<HirExpr, String> {
+        self.scope.insert(lhs_name.clone(), HirType::F64);
+        let left = HirExpr::Var(lhs_name.clone());
+        let general = self.lower_add_into_number_general(left.clone(), rhs)?;
+        let result = HirExpr::Conditional(
+            Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(sum.clone()), Box::new(sum.clone()))),
+            Box::new(HirExpr::BinOp(BinOp::Add, Box::new(left), Box::new(sum))),
+            Box::new(general),
+            HirType::F64,
+        );
+        self.wrap_call_argument_bindings(result, &[(lhs_name, HirType::F64, lhs)])
+    }
+
+    /// The number a `lower_add_json_guarded` result would have when all its operands are stored numbers: an
+    /// expression of peeks only (NaN otherwise), over variables. `None` for every other shape.
+    fn stored_sum(value: &HirExpr) -> Option<HirExpr> {
+        let HirExpr::Call(callee, arguments) = value else {
+            return None;
+        };
+        let (HirExpr::Lambda(_, params, _, body), [bound]) = (callee.as_ref(), arguments.as_slice()) else {
+            return None;
+        };
+        let ([param], HirExpr::Conditional(test, ..)) = (params.as_slice(), body.as_ref()) else {
+            return None;
+        };
+        let HirExpr::BinOp(BinOp::EqEqEq, sum, _) = test.as_ref() else {
+            return None;
+        };
+        let HirExpr::BinOp(BinOp::Add, left, right) = sum.as_ref() else {
+            return None;
+        };
+        if !param.name.starts_with("__thaw_add_stored_lhs_") {
+            return None;
+        }
+        let HirExpr::Call(peek, operands) = left.as_ref() else {
+            return None;
+        };
+        let left = match bound {
+            HirExpr::Var(_) => {
+                let mut operands = operands.clone();
+                operands[0] = bound.clone();
+                HirExpr::Call(peek.clone(), operands)
+            }
+            // a nested sum, which the left peek reads as a plain value
+            _ if operands.len() == 1 => Self::stored_sum(bound)?,
+            _ => return None,
+        };
+        Some(HirExpr::BinOp(BinOp::Add, Box::new(left), right.clone()))
     }
 
     /// `any + any`: two stored numbers are added directly. The right operand must be a variable or a field read
