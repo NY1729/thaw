@@ -8749,6 +8749,15 @@ fn console_format(args: &[Value]) -> String {
 /// Decodes WTF-8 bytes to UTF-16 code units, preserving lone surrogates
 /// (a compact copy of the runtime codec -- `thaw-std` cannot reach
 /// `thaw-runtime`'s private helpers).
+fn utf16_length(bytes: &[u8]) -> usize {
+    // ASCII has one unit a byte: nothing to decode or allocate
+    if bytes.is_ascii() {
+        bytes.len()
+    } else {
+        wtf8_decode_utf16(bytes).len()
+    }
+}
+
 fn wtf8_decode_utf16(bytes: &[u8]) -> Vec<u16> {
     let continuation = |byte: u8| byte & 0xC0 == 0x80;
     let mut units = Vec::with_capacity(bytes.len());
@@ -9242,11 +9251,11 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
     // `.length` of a string value (a plain decoded `any` string) counts UTF-16 code units.
     if key.as_slice() == b"length" {
         if let Value::String(text) = value {
-            let units = wtf8_decode_utf16(text.as_bytes()).len() as u64;
+            let units = utf16_length(text.as_bytes()) as u64;
             return track_typed_decode_child(leak(Value::Number(units.into())));
         }
         if let Value::Wtf8(bytes) = value {
-            let units = wtf8_decode_utf16(bytes).len() as u64;
+            let units = utf16_length(bytes) as u64;
             return track_typed_decode_child(leak(Value::Number(units.into())));
         }
     }
@@ -9665,7 +9674,7 @@ pub extern "C" fn thaw_json_own_number(value: *const Value, key: *const c_char) 
         Some(Value::String(text))
             if bytes == b"length" && text.as_bytes().first().is_none_or(|byte| *byte >= b' ') =>
         {
-            return wtf8_decode_utf16(text.as_bytes()).len() as f64;
+            return utf16_length(text.as_bytes()) as f64;
         }
         _ => return f64::NAN,
     };
@@ -9733,7 +9742,7 @@ pub extern "C" fn thaw_json_field_length(value: *const Value, key: *const c_char
     match value.as_object().and_then(|fields| fields.get(key)) {
         // a leading control byte marks a symbol or another wire value, not a string
         Some(Value::String(text)) if text.as_bytes().first().is_none_or(|byte| *byte >= b' ') => {
-            wtf8_decode_utf16(text.as_bytes()).len() as f64
+            utf16_length(text.as_bytes()) as f64
         }
         Some(Value::Array(items)) => shared_array_ref(items).len() as f64,
         _ => f64::NAN,
@@ -12460,8 +12469,7 @@ pub unsafe extern "C" fn thaw_json_property_is_enumerable(
                 .is_some_and(|index| (index as usize) < text.encode_utf16().count()),
         ),
         Some(Value::Wtf8(bytes)) => u8::from(
-            array_index_key(&key)
-                .is_some_and(|index| (index as usize) < wtf8_decode_utf16(bytes).len()),
+            array_index_key(&key).is_some_and(|index| (index as usize) < utf16_length(bytes)),
         ),
         Some(value) => json_has_own_value(value, &key).into(),
         None => 0,
