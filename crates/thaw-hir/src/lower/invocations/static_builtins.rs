@@ -162,11 +162,15 @@ impl<'a> FnLowerer<'a> {
                 }
                 call("__thaw_string_concat", vec![result, text("}")])
             }
-            // arrays (holes, `toJSON` on the prototype) go through the general conversion
-            _ => {
-                let json = self.coerce_to_declared(&HirType::Json, value)?;
-                call("JSON.stringify", vec![json])
+            HirType::Array(element) => {
+                let kind = match **element {
+                    HirType::F64 => 0.0,
+                    HirType::Str => 1.0,
+                    _ => 2.0,
+                };
+                call("__thaw_json_scalar_array", vec![value, HirExpr::Lit(HirLit::F64(kind))])
             }
+            other => return Err(format!("`JSON.stringify` has no direct encoding for {other:?}")),
         })
     }
 

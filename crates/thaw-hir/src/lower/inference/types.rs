@@ -2814,7 +2814,7 @@ impl<'a> FnLowerer<'a> {
                         return Ok(HirType::Json);
                     }
                     "__thaw_json_own_number" => return Ok(HirType::F64),
-                    "__thaw_json_quote" => return Ok(HirType::Str),
+                    "__thaw_json_quote" | "__thaw_json_scalar_array" => return Ok(HirType::Str),
                     "__thaw_json_meta_unused" => return Ok(HirType::Bool),
                     "__thaw_json_has_own" | "__thaw_json_property_is_enumerable" | "__thaw_json_has"
                     | "__thaw_json_object_delete_reflect" => {
