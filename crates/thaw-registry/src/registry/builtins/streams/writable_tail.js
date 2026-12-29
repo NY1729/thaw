@@ -69,7 +69,7 @@ var __streamsInternals = (function() {
     ERR_STREAM_NULL_VALUES: make(TypeError, 'ERR_STREAM_NULL_VALUES', function() { return 'May not write null values to stream'; }),
     ERR_STREAM_PREMATURE_CLOSE: make(Error, 'ERR_STREAM_PREMATURE_CLOSE', function() { return 'Premature close'; }),
     ERR_STREAM_WRITE_AFTER_END: make(Error, 'ERR_STREAM_WRITE_AFTER_END', function() { return 'write after end'; }),
-    ERR_UNKNOWN_ENCODING: make(TypeError, 'ERR_UNKNOWN_ENCODING', function(encoding) { return 'Unknown encoding: ' + encoding; }),
+    ERR_UNKNOWN_ENCODING: make(TypeError, 'ERR_UNKNOWN_ENCODING', function(encoding) { return 'Unknown encoding: ' + (encoding !== null && typeof encoding === 'object' ? __thawInspectShort(encoding, 0) : encoding); }),
     ERR_OUT_OF_RANGE: function(name, range, value) { return __thawOutOfRange(name, range, value); },
     ERR_MISSING_ARGS: function() {
       var args = Array.prototype.slice.call(arguments).map(function(arg) { return Array.isArray(arg) ? '(' + arg.map(function(a) { return '"' + a + '"'; }).join(' or ') + ')' : '"' + arg + '"'; }), text;
