@@ -3871,17 +3871,7 @@ impl<'a> FnLowerer<'a> {
 
     /// `ToNumber` of an `any`. A number field of an object is read straight from it, without boxing it.
     fn json_to_number_expr(&mut self, value: HirExpr) -> Result<HirExpr, String> {
-        let read = match &value {
-            HirExpr::Call(callee, arguments) => match (callee.as_ref(), arguments.as_slice()) {
-                (HirExpr::Lambda(captures, params, _, body), [object]) if captures.is_empty() => {
-                    Self::guarded_read_field(params, body)
-                        .map(|field| (object.clone(), field, callee.clone()))
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some((object, field, guard)) = read else {
+        let Some((object, peek_name, field, guards)) = Self::peekable_read(&value) else {
             return Ok(HirExpr::JsonAsNumber(Box::new(value)));
         };
         let name = format!("__thaw_field_number_{}", self.next_binding);
@@ -3889,13 +3879,15 @@ impl<'a> FnLowerer<'a> {
         self.scope.insert(name.clone(), HirType::Json);
         let receiver = HirExpr::Var(name.clone());
         let peek = HirExpr::Call(
-            Box::new(HirExpr::Var("__thaw_json_own_number".into())),
+            Box::new(HirExpr::Var(peek_name.into())),
             vec![receiver.clone(), HirExpr::Lit(HirLit::Str(field))],
         );
         let result = HirExpr::Conditional(
             Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek.clone()))),
             Box::new(peek),
-            Box::new(HirExpr::JsonAsNumber(Box::new(HirExpr::Call(guard, vec![receiver])))),
+            Box::new(HirExpr::JsonAsNumber(Box::new(
+                guards.into_iter().fold(receiver, |read, guard| HirExpr::Call(Box::new(guard), vec![read])),
+            ))),
             HirType::F64,
         );
         self.wrap_call_argument_bindings(result, &[(name, HirType::Json, object)])
@@ -4957,30 +4949,26 @@ impl<'a> FnLowerer<'a> {
         self.next_binding += 1;
         let rhs_name = format!("__thaw_add_number_rhs_{}", self.next_binding);
         self.next_binding += 1;
-        // `object.field` (bare, or in its null/undefined guard): `(object, field, the read over a new object)`
+        // `object.field` (bare, or in its null/undefined guard): `(object, peek, key, guards)`
         let read = match &rhs {
-            HirExpr::JsonGet(object, field) => Some(((**object).clone(), field.clone(), None)),
-            HirExpr::Call(callee, arguments) => match (callee.as_ref(), arguments.as_slice()) {
-                (HirExpr::Lambda(captures, params, _, body), [object]) if captures.is_empty() => {
-                    Self::guarded_read_field(params, body)
-                        .map(|field| (object.clone(), field, Some(callee.clone())))
-                }
-                _ => None,
-            },
-            _ => None,
+            HirExpr::JsonGet(object, field) => {
+                Some(((**object).clone(), "__thaw_json_own_number", field.clone(), Vec::new()))
+            }
+            _ => Self::peekable_read(&rhs),
         };
         self.scope.insert(lhs_name.clone(), HirType::F64);
         self.scope.insert(rhs_name.clone(), HirType::Json);
         let (left, right) = (HirExpr::Var(lhs_name.clone()), HirExpr::Var(rhs_name.clone()));
         let peek = |name: &str, arguments| HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments);
         let (bound, peek, value) = match read {
-            Some((object, field, guard)) => {
+            Some((object, peek_name, field, guards)) => {
                 let key = HirExpr::Lit(HirLit::Str(field.clone()));
-                let value = match guard {
-                    Some(callee) => HirExpr::Call(callee, vec![right.clone()]),
-                    None => HirExpr::JsonGet(Box::new(right.clone()), field),
+                let value = if guards.is_empty() {
+                    HirExpr::JsonGet(Box::new(right.clone()), field)
+                } else {
+                    guards.into_iter().fold(right.clone(), |read, guard| HirExpr::Call(Box::new(guard), vec![read]))
                 };
-                (object, peek("__thaw_json_own_number", vec![right, key]), value)
+                (object, peek(peek_name, vec![right, key]), value)
             }
             None => (rhs, peek("__thaw_json_peek_number", vec![right.clone()]), right),
         };
@@ -4995,6 +4983,29 @@ impl<'a> FnLowerer<'a> {
             result,
             &[(lhs_name, HirType::F64, lhs), (rhs_name, HirType::Json, bound)],
         )
+    }
+
+    /// A guarded field read whose number can be peeked without boxing it: `(object, peek, key, guards)`. Applying
+    /// the guards to the object, innermost first, gives the read back. `x.field.length` peeks in `x`.
+    fn peekable_read(value: &HirExpr) -> Option<(HirExpr, &'static str, String, Vec<HirExpr>)> {
+        let guarded = |value: &HirExpr| match value {
+            HirExpr::Call(callee, arguments) => match (callee.as_ref(), arguments.as_slice()) {
+                (HirExpr::Lambda(captures, params, _, body), [object]) if captures.is_empty() => {
+                    Self::guarded_read_field(params, body).map(|field| (object.clone(), field, callee.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let (object, field, guard) = guarded(value)?;
+        if field == "length" {
+            if let Some((outer, inner, inner_guard)) = guarded(&object) {
+                if inner != "length" {
+                    return Some((outer, "__thaw_json_field_length", inner, vec![*inner_guard, *guard]));
+                }
+            }
+        }
+        Some((object, "__thaw_json_own_number", field, vec![*guard]))
     }
 
     /// The field a `JsonGet` behind its null/undefined guard reads from the guard's one parameter.
