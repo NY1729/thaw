@@ -1267,10 +1267,11 @@ pub extern "C" fn thaw_arena_alloc(size: usize, align: usize) -> *mut u8 {
     });
     stats::ALLOCS.with(|c| c.set(c.get() + 1));
     stats::BYTES_TOTAL.with(|c| c.set(c.get() + size as u64));
+    // always zeroed: compiled code declares this `allockind("alloc,zeroed")`
+    if !zeroed {
+        unsafe { pointer.write_bytes(0, size) };
+    }
     if is_tracing() {
-        if !zeroed {
-            unsafe { pointer.write_bytes(0, size) };
-        }
         // 0 marks "identity unavailable" once the serial counter is exhausted.
         let serial = NEXT_ALLOCATION_ID.with(|next| match next.get().checked_add(1) {
             Some(serial) => {
