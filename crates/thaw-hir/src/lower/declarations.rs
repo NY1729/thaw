@@ -828,7 +828,7 @@ fn lower_class_methods(
             // pipeline.rs`'s matching fix), so this is where that
             // deferral finally gets resolved, from the body that was
             // just lowered.
-            lowerer.infer_return_type(&lowered_body)?
+            lowerer.infer_body_return_type(&lowered_body)?
         } else {
             signature.ret.clone()
         };
@@ -919,7 +919,7 @@ fn lower_class_methods(
                 )
                 .and_then(|()| {
                     if unbound_declared_ret == HirType::Dynamic {
-                        unbound.infer_return_type(&unbound_body)
+                        unbound.infer_body_return_type(&unbound_body)
                     } else {
                         Ok(unbound_declared_ret.clone())
                     }
@@ -1089,7 +1089,7 @@ fn lower_fn_decl(
     let ret = if func.is_generator && hir_type_contains_dynamic(&declared_ret) {
         lowerer.ret_type
     } else if declared_ret == HirType::Dynamic {
-        lowerer.infer_return_type(&body)?
+        lowerer.infer_body_return_type(&body)?
     } else {
         declared_ret
     };

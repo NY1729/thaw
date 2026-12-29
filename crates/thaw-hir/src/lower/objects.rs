@@ -3949,6 +3949,8 @@ impl<'a> FnLowerer<'a> {
                                 "JSON index expression must be string or number, got {other:?}"
                             )),
                         };
+                        self.scope.insert(receiver.clone(), HirType::Json);
+                        self.scope.insert(key_name.clone(), key_type.clone());
                         let receiver_var = HirExpr::Var(receiver.clone());
                         let key_var = HirExpr::Var(key_name.clone());
                         let property = if key_type == HirType::Str {
@@ -3985,8 +3987,6 @@ impl<'a> FnLowerer<'a> {
                             )], Vec::new()),
                             HirStmt::Return(Some(read)),
                         ]);
-                        self.scope.insert(receiver.clone(), HirType::Json);
-                        self.scope.insert(key_name.clone(), key_type.clone());
                         self.wrap_call_argument_bindings(
                             result,
                             &[(receiver, HirType::Json, obj), (key_name, key_type, key)],
@@ -4623,7 +4623,8 @@ impl<'a> FnLowerer<'a> {
                             Some((digits, original)) if digits.bytes().all(|byte| byte.is_ascii_digit()) => original,
                             _ => name,
                         };
-                        Ok(HirExpr::Lit(HirLit::Str(name.to_string())))
+                        let own = self.own_function_names.get(&self.resolve_binding(ident.sym.as_ref()));
+                        Ok(HirExpr::Lit(HirLit::Str(own.map_or(name, String::as_str).to_string())))
                     }
                     // Any other static property of a function/class value (`EventEmitter.captureRejections`)
                     // has no compile-time shape: read it through the dynamic property path.

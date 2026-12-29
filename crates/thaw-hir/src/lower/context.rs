@@ -103,6 +103,8 @@ struct FnLowerer<'a> {
     lowering_native_projection_factory: bool,
     conservative_sparse_arrays: HashSet<Symbol>,
     sparse_array_functions: HashSet<Symbol>,
+    /// Bindings declared as `const h = function k() {}`: `h.name` is `k`, not the binding's name.
+    own_function_names: HashMap<Symbol, String>,
     next_binding: usize,
     /// Source names of the `reject` parameters of the `new Promise` executors being lowered, and whether
     /// the innermost one has settled with a typed (non-string) reason.
