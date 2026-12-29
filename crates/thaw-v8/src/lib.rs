@@ -5,6 +5,7 @@ mod abi;
 mod bridge;
 mod handles;
 mod host;
+mod preludes;
 // shared with thaw-js: neither file names an engine type
 #[path = "../../thaw-js/src/hexcodec.rs"]
 #[allow(dead_code)]
@@ -24,6 +25,9 @@ mod tls {
 }
 
 use std::sync::Once;
+
+/// The preludes, already run (build.rs). Empty in a cross build.
+static SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preludes.snapshot"));
 
 /// One isolate and context per thread. Never disposed: tearing V8 down from a thread-local destructor at process
 /// exit is not safe.
@@ -62,7 +66,12 @@ impl Runtime {
             v8::V8::initialize_platform(v8::new_default_platform(0, false).make_shared());
             v8::V8::initialize();
         });
-        let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+        let params = v8::CreateParams::default();
+        let mut isolate = v8::Isolate::new(if SNAPSHOT.is_empty() {
+            params
+        } else {
+            params.snapshot_blob(SNAPSHOT.into())
+        });
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         let (context, bridge) = {
             v8::scope!(let handles, &mut isolate);
@@ -70,7 +79,13 @@ impl Runtime {
             let scope = &mut v8::ContextScope::new(handles, context);
             host::install(scope);
             bridge::install(scope);
-            let api = run(scope, include_str!("../js/bridge.js")).expect("bridge.js");
+            if SNAPSHOT.is_empty() {
+                preludes::run(scope);
+            }
+            let global = context.global(scope);
+            let key = v8::String::new(scope, preludes::BRIDGE).unwrap();
+            let api = global.get(scope, key.into()).expect("bridge.js");
+            global.delete(scope, key.into());
             let api = v8::Local::<v8::Object>::try_from(api).expect("bridge.js is an object");
             (v8::Global::new(scope, context), v8::Global::new(scope, api))
         };
