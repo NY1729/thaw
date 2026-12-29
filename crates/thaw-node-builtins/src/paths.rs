@@ -84,13 +84,22 @@ function winTailNormalize(tail, absolute) {
 }
 function winNormalize(path) {
   path = pathArg(path, 'path'); if (!path) return '.';
-  var root = winScan(path), trailing = /[\\/]$/.test(path), parts = winTailNormalize(root.tail, root.absolute), tail = parts.join('/'), result;
+  var device = /^[\\/]{2}([.?])(?:[\\/]+(?=[^\\/])|$)/.exec(path), root = device && device[0].length < path.length ? { root: '//' + device[1] + '/', absolute: true, tail: path.slice(device[0].length).replace(/\\/g, '/') } : winScan(path), trailing = /[\\/]$/.test(path), parts = winTailNormalize(root.tail, root.absolute), tail = parts.join('/'), result;
   if (root.root) {
     if (root.device && !root.unc && !root.absolute) result = root.device + (tail || '.');
     else result = root.root + tail;
   } else result = tail || '.';
   if (trailing && (result !== '.' || path !== '') && !/[\/]$/.test(result)) result += '/';
+  // Node never lets a relative path normalize into something that reads as a drive-relative or absolute one.
+  if (!root.root && /^[A-Za-z]:|:([\\/]|$)/.test(result) && path.indexOf(':') >= 0) result = './' + result;
   return result.replace(/\//g, '\\');
+}
+function winToNamespacedPath(path) {
+  if (typeof path !== 'string' || path.length === 0) return path;
+  var resolved = winResolve(path).replace(/^(\\\\[?.]\\[^\\]+)\\$/, '$1');
+  if (resolved.length <= 2) return path;
+  if (resolved.slice(0, 2) === '\\\\') { var third = resolved.charAt(2); return third !== '?' && third !== '.' ? '\\\\?\\UNC\\' + resolved.slice(2) : resolved; }
+  return /^[A-Za-z]:\\/.test(resolved) ? '\\\\?\\' + resolved : resolved;
 }
 function winOutput(path) { return String(path).replace(/\//g, '\\'); }
 function winJoin() {
@@ -227,7 +236,7 @@ function winRelative(from, to) {
   if (toPath.charAt(toStart) === '\\') toStart++;
   return toPath.slice(toStart, toEnd);
 }
-var win32 = { resolve: winResolve, join: winJoin, dirname: winDirname, basename: winBasename, extname: winExtname, normalize: winNormalize, relative: winRelative, isAbsolute: winIsAbsolute, parse: winParse, format: function(value) { return formatPath(formatArg(value), '\\'); }, toNamespacedPath: toNamespacedPath, sep: '\\', delimiter: ';' };
+var win32 = { resolve: winResolve, join: winJoin, dirname: winDirname, basename: winBasename, extname: winExtname, normalize: winNormalize, relative: winRelative, isAbsolute: winIsAbsolute, parse: winParse, format: function(value) { return formatPath(formatArg(value), '\\'); }, toNamespacedPath: winToNamespacedPath, sep: '\\', delimiter: ';' };
 // path.matchesGlob: minimatch semantics as Node configures them (no negation/comments, `\` is a separator, dotfiles
 // only match an explicit `.`), for `*`, `**`, `?`, `[...]`, `{a,b}` and the `@ ? + * !` extglobs.
 function braceExpand(pattern) {
@@ -297,7 +306,7 @@ function makeMatchesGlob(windows) {
   };
 }
 posix.matchesGlob = makeMatchesGlob(false); win32.matchesGlob = makeMatchesGlob(true);
-posix._makeLong = toNamespacedPath; win32._makeLong = toNamespacedPath;
+posix._makeLong = toNamespacedPath; win32._makeLong = winToNamespacedPath;
 posix.posix = posix; posix.win32 = win32; win32.posix = posix; win32.win32 = win32;
 module.exports = posix;
 "#,

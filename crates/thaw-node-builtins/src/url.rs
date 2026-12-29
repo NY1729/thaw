@@ -11,11 +11,23 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              }\n\
              function codedError(Ctor, code, message) { var error = new Ctor(message); error.code = code; return error; }\n\
              function argError(name, type, value) { return codedError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The \"' + name + '\" argument must be ' + type + '. Received ' + received(value)); }\n\
-             function pathToFileURL(path) {\n\
+             function encodeFilePart(part) { return encodeURI(part).replace(/#/g, '%23').replace(/[?]/g, '%3F').replace(/~/g, '%7E'); }\n\
+             function pathToFileURL(path, options) {\n\
              \x20\x20if (typeof path !== 'string') throw argError('path', 'of type string', path);\n\
-             \x20\x20var raw = path, value = require('node:path').resolve(raw);\n\
-             \x20\x20if (raw.charAt(raw.length - 1) === '/' && value.charAt(value.length - 1) !== '/') value += '/';\n\
-             \x20\x20var encoded = value.split('/').map(function(part) { return encodeURIComponent(part); }).join('/');\n\
+             \x20\x20var raw = path, windows = !!(options && options.windows), paths = require('node:path'), value;\n\
+             \x20\x20if (windows && raw.slice(0, 4) === '\\\\\\\\?\\\\' && raw.slice(4, 8) !== 'UNC\\\\') raw = raw.slice(4);\n\
+             \x20\x20if (windows && raw.slice(0, 2) === '\\\\\\\\') {\n\
+             \x20\x20\x20\x20var start = raw.slice(0, 8) === '\\\\\\\\?\\\\UNC\\\\' ? 8 : 2, end = raw.indexOf('\\\\', start);\n\
+             \x20\x20\x20\x20if (end === -1) throw codedError(TypeError, 'ERR_INVALID_ARG_VALUE', 'The argument \\'path\\' Missing UNC resource path. Received ' + raw);\n\
+             \x20\x20\x20\x20if (end === 2) throw codedError(TypeError, 'ERR_INVALID_ARG_VALUE', 'The argument \\'path\\' Empty UNC servername. Received ' + raw);\n\
+             \x20\x20\x20\x20var host = domainToASCII(raw.slice(start, end));\n\
+             \x20\x20\x20\x20if (!host) throw codedError(TypeError, 'ERR_INVALID_URL', 'Invalid URL');\n\
+             \x20\x20\x20\x20return new globalThis.URL('file://' + host + raw.slice(end).split('\\\\').map(function(part) { return encodeFilePart(part); }).join('/'));\n\
+             \x20\x20}\n\
+             \x20\x20value = (windows ? paths.win32 : paths).resolve(raw);\n\
+             \x20\x20if (windows) value = '/' + value.replace(/\\\\/g, '/');\n\
+             \x20\x20if ((raw.charAt(raw.length - 1) === '/' || (windows && raw.charAt(raw.length - 1) === '\\\\')) && value.charAt(value.length - 1) !== '/') value += '/';\n\
+             \x20\x20var encoded = value.split('/').map(function(part) { return encodeFilePart(part); }).join('/');\n\
              \x20\x20return new globalThis.URL('file://' + encoded);\n\
              }\n\
              function fileURLToPath(input) {\n\
@@ -24,7 +36,7 @@ pub(super) fn source(name: &str) -> Option<&'static str> {
              \x20\x20var url = input;\n\
              \x20\x20if (url.protocol !== 'file:') throw codedError(TypeError, 'ERR_INVALID_URL_SCHEME', 'The URL must be of scheme file');\n\
              \x20\x20if (url.hostname !== '' && url.hostname !== 'localhost') throw codedError(TypeError, 'ERR_INVALID_FILE_URL_HOST', 'File URL host must be \"localhost\" or empty on linux');\n\
-             \x20\x20if (/%2f/i.test(url.pathname)) throw codedError(TypeError, 'ERR_INVALID_FILE_URL_PATH', 'File URL path must not include encoded / characters');\n\
+             \x20\x20if (/%2f/i.test(url.pathname)) { var encodedError = codedError(TypeError, 'ERR_INVALID_FILE_URL_PATH', 'File URL path must not include encoded / characters'); encodedError.input = url; throw encodedError; }\n\
              \x20\x20return decodeURIComponent(url.pathname);\n\
              }\n\
              function urlToHttpOptions(input) {\n\

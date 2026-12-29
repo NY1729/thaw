@@ -399,7 +399,7 @@ fn too_large(limit: usize) -> io::Error {
 }
 
 fn decompress_bytes_with(format: &str, value: &[u8], options: &ZlibOptions) -> io::Result<Vec<u8>> {
-    use flate2::read::{DeflateDecoder, ZlibDecoder};
+    use flate2::read::ZlibDecoder;
     let mut output = Vec::new();
     // Read one byte past the limit so an exact fit succeeds and an overrun is detected.
     let limit = options
@@ -425,13 +425,8 @@ fn decompress_bytes_with(format: &str, value: &[u8], options: &ZlibOptions) -> i
                 .take(limit)
                 .read_to_end(&mut output)?;
         }
-        "deflateRaw" | "deflate" if !options.dictionary.is_empty() || format == "deflate" => {
+        "deflateRaw" | "deflate" => {
             output = inflate_with_dictionary(format == "deflate", value, options)?;
-        }
-        "deflateRaw" => {
-            DeflateDecoder::new(value)
-                .take(limit)
-                .read_to_end(&mut output)?;
         }
         _ => {
             ZlibDecoder::new(value)
