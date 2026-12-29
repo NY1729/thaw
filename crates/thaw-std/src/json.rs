@@ -9610,6 +9610,18 @@ pub extern "C" fn thaw_json_own_number(value: *const Value, key: *const c_char) 
     }
 }
 
+/// The value when it is a stored number, else NaN (a stored number is never NaN).
+///
+/// # Safety
+/// `value` is null or a live JSON value.
+#[no_mangle]
+pub unsafe extern "C" fn thaw_json_peek_number(value: *const Value) -> f64 {
+    match unsafe { value.as_ref() } {
+        Some(value @ Value::Number(_)) => json_to_number(value),
+        _ => f64::NAN,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn thaw_json_as_number(value: *mut Value) -> f64 {
     let value = unsafe { &*value };

@@ -422,3 +422,17 @@ fn json_stringify_direct_fields_match_node() {
         "{\"z\":null,\"nz\":0,\"s\":\"q\\\"\\n\\ud800\",\"t\":false,\"nest\":{\"k\":0.1},\"holes\":[1,null,3],\"sa\":[\"a\",\"\"],\"flags\":[true],\"big\":[null]}\n"
     );
 }
+
+#[test]
+fn number_plus_any_holding_a_number_or_not_matches_node() {
+    let source = r#"function main(): void {
+  const o: any = JSON.parse("{\"n\":5,\"s\":\"x\",\"u\":null,\"b\":true,\"f\":0.1}");
+  let t = 1; t += o.n; t += o.u; t += o.b; t += o.f; console.log(t);
+  console.log(2 + o.n, o.n + 2, 2 + o.s, o.s + 2, 1 + o.missing, o.u + 1, 0.2 + o.f);
+}
+"#;
+    assert_eq!(
+        compile_and_run(source, "number_plus_any_holding_a_number_or_not_matches_node"),
+        "7.1\n7 7 2x x2 NaN 1 0.30000000000000004\n"
+    );
+}

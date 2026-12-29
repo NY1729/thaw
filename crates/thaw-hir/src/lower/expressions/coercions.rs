@@ -4318,8 +4318,32 @@ impl<'a> FnLowerer<'a> {
         } else {
             HirType::Json
         };
-        let result =
-            HirExpr::Conditional(Box::new(guard), Box::new(live), Box::new(native), result_ty);
+        let mut result =
+            HirExpr::Conditional(Box::new(guard), Box::new(live), Box::new(native), result_ty.clone());
+        // `number + any` holding a number: add directly, skipping the `typeof` tests and string forms
+        let number_and_json = match (&lhs_ty, &rhs_ty) {
+            (HirType::F64, HirType::Json) => Some((&lhs_name, &rhs_name)),
+            (HirType::Json, HirType::F64) => Some((&rhs_name, &lhs_name)),
+            _ => None,
+        };
+        if let Some((number, json)) = number_and_json.filter(|_| !guaranteed_string) {
+            let peek = HirExpr::Call(
+                Box::new(HirExpr::Var("__thaw_json_peek_number".into())),
+                vec![HirExpr::Var(json.clone())],
+            );
+            let sum = HirExpr::BinOp(
+                BinOp::Add,
+                Box::new(HirExpr::Var(number.clone())),
+                Box::new(peek.clone()),
+            );
+            let sum = self.coerce_to_declared(&HirType::Json, sum)?;
+            result = HirExpr::Conditional(
+                Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek))),
+                Box::new(sum),
+                Box::new(result),
+                result_ty,
+            );
+        }
         self.wrap_call_argument_bindings(
             result,
             &[(lhs_name, lhs_ty, lhs), (rhs_name, rhs_ty, rhs)],
@@ -4884,6 +4908,35 @@ impl<'a> FnLowerer<'a> {
     /// `number += any`: the sum may be a string (`0 + "x"`), which a number binding cannot hold.
     /// Throw then, rather than store the `NaN` a numeric coercion would make of it.
     fn lower_add_into_number(&mut self, lhs: HirExpr, rhs: HirExpr) -> Result<HirExpr, String> {
+        if self.infer_expr_type(&rhs)? != HirType::Json {
+            return self.lower_add_into_number_general(lhs, rhs);
+        }
+        // a stored number is added directly, without a boxed sum or a `typeof` test
+        let lhs_name = format!("__thaw_add_number_lhs_{}", self.next_binding);
+        self.next_binding += 1;
+        let rhs_name = format!("__thaw_add_number_rhs_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(lhs_name.clone(), HirType::F64);
+        self.scope.insert(rhs_name.clone(), HirType::Json);
+        let (left, right) = (HirExpr::Var(lhs_name.clone()), HirExpr::Var(rhs_name.clone()));
+        let peek = HirExpr::Call(
+            Box::new(HirExpr::Var("__thaw_json_peek_number".into())),
+            vec![right.clone()],
+        );
+        let general = self.lower_add_into_number_general(left.clone(), right)?;
+        let result = HirExpr::Conditional(
+            Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek.clone()))),
+            Box::new(HirExpr::BinOp(BinOp::Add, Box::new(left), Box::new(peek))),
+            Box::new(general),
+            HirType::F64,
+        );
+        self.wrap_call_argument_bindings(
+            result,
+            &[(lhs_name, HirType::F64, lhs), (rhs_name, HirType::Json, rhs)],
+        )
+    }
+
+    fn lower_add_into_number_general(&mut self, lhs: HirExpr, rhs: HirExpr) -> Result<HirExpr, String> {
         let sum = if self.infer_expr_type(&rhs)? == HirType::JsValue {
             self.lower_add_with_live_json(lhs, rhs)?
         } else {
