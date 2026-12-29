@@ -1,0 +1,5 @@
+{
+  "name": "a number return and declaration read from any keep numbers",
+  "expect": "matched",
+  "source": "function ret(text: string): number { const o: any = JSON.parse(text); return o.v; }\nconst arrow = (o: any): number => o.v;\nfunction main() {\n  const o: any = JSON.parse('{\"v\":5}');\n  const t: number = o.v;\n  console.log(t + 1, ret('{\"v\":2}') + 1, arrow(o) + 1);\n}\n"
+}

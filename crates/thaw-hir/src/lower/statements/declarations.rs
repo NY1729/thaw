@@ -371,6 +371,7 @@ impl<'a> FnLowerer<'a> {
                 if let Some(init) = &declarator.init {
                     let value = self.lower_expr(init)?;
                     let declared = self.scope.get(&owned).cloned().ok_or("unknown `var` binding")?;
+                    let value = self.coerce_user_value(&declared, value, declarator.span.lo)?;
                     let value = self.coerce_to_declared(&declared, value)?;
                     self.record_binding_write(&owned);
                     statements.push(HirStmt::Expr(HirExpr::Assign(owned, Box::new(value))));
@@ -1374,7 +1375,7 @@ impl<'a> FnLowerer<'a> {
                     None => actual_type.clone(),
                 };
                 // A fresh empty `new Map()`/`new Set()` simply takes the widened type.
-                let value = match value {
+                let mut value = match value {
                     HirExpr::TypedClosure(inner_type, allocation)
                         if is_sink_slot(binding.id.span)
                             && matches!(inner_type, HirType::Map(..) | HirType::Set(_))
@@ -1444,6 +1445,9 @@ impl<'a> FnLowerer<'a> {
                     None
                 };
                 let sparse_index = self.is_primitive_array_index(init, &ty);
+                if binding.type_ann.is_some() {
+                    value = self.coerce_user_value(&ty, value, binding.id.span.lo)?;
+                }
                 let mut value = if let Some((payload, _)) = &private_receiver_alias {
                     payload.clone()
                 } else if binding.type_ann.is_some() && sparse_index {

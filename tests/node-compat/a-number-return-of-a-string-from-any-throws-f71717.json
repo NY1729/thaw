@@ -1,0 +1,5 @@
+{
+  "name": "a number return of a string from any throws",
+  "expect": "unsupported",
+  "source": "function ret(text: string): number { const o: any = JSON.parse(text); return o.v; }\nfunction main() {\n  console.log(ret('{\"v\":\"x\"}'));\n}\n"
+}

@@ -188,6 +188,7 @@ fn lower_top_level_initializers(
                     let init = if ty == HirType::Dynamic {
                         init
                     } else {
+                        let init = lowerer.coerce_user_value(&ty, init, swc_common::Spanned::span(init_expr).lo)?;
                         lowerer.coerce_to_declared_aliasing(&ty, init)?
                     };
                     steps.push(HirInitStep::StoreGlobal(name.clone(), init));
@@ -246,6 +247,7 @@ fn lower_top_level_initializers(
                     let init = match property.value.as_deref() {
                         Some(value) => {
                             let init = lowerer.lower_expr(value)?;
+                            let init = lowerer.coerce_user_value(&expected, init, swc_common::Spanned::span(value).lo)?;
                             lowerer.coerce_to_declared_aliasing(&expected, init)?
                         }
                         None => match &expected {
@@ -497,6 +499,7 @@ fn lower_global_decls(
             let init = if ty == HirType::Dynamic {
                 init
             } else {
+                let init = lowerer.coerce_user_value(&ty, init, swc_common::Spanned::span(init_expr).lo)?;
                 lowerer.coerce_to_declared_aliasing(&ty, init)?
             };
             let scope_type = ty.clone();
@@ -577,6 +580,7 @@ fn lower_static_class_globals(
             let init = match property.value.as_deref() {
                 Some(value) => {
                     let init = lowerer.lower_expr(value)?;
+                    let init = lowerer.coerce_user_value(&ty, init, swc_common::Spanned::span(value).lo)?;
                     lowerer.coerce_to_declared_aliasing(&ty, init)?
                 }
                 None => match &ty {
