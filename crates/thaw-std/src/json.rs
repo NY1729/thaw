@@ -9610,6 +9610,37 @@ pub extern "C" fn thaw_json_own_number(value: *const Value, key: *const c_char) 
     }
 }
 
+/// `value[key].length` when `value` is a plain object whose field is a stored string or array, else NaN.
+#[no_mangle]
+pub extern "C" fn thaw_json_field_length(value: *const Value, key: *const c_char) -> f64 {
+    let Some(value @ Value::Object(_)) = (unsafe { value.as_ref() }) else {
+        return f64::NAN;
+    };
+    // SAFETY: compiled code passes a NUL-terminated key.
+    let bytes = unsafe { CStr::from_ptr(key) }.to_bytes();
+    if matches!(bytes, b"length" | b"size")
+        || is_branded_wrapper(value)
+        || error_ref(value).is_some()
+    {
+        return f64::NAN;
+    }
+    let canonical;
+    let key = if bytes.is_ascii() {
+        bytes
+    } else {
+        canonical = canonical_key(bytes);
+        &canonical
+    };
+    match value.as_object().and_then(|fields| fields.get(key)) {
+        // a leading control byte marks a symbol or another wire value, not a string
+        Some(Value::String(text)) if text.as_bytes().first().is_none_or(|byte| *byte >= b' ') => {
+            wtf8_decode_utf16(text.as_bytes()).len() as f64
+        }
+        Some(Value::Array(items)) => shared_array_ref(items).len() as f64,
+        _ => f64::NAN,
+    }
+}
+
 /// The value when it is a stored number, else NaN (a stored number is never NaN).
 ///
 /// # Safety
