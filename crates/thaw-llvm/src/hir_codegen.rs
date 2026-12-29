@@ -3274,6 +3274,7 @@ define i64 @bits(i64 %x) {
     }
 }
 
+mod int_loops;
 #[cfg(test)]
 mod tests;
 mod win_abi;
