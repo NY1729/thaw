@@ -1295,19 +1295,14 @@ impl<'ctx> HirCompiler<'ctx> {
                     .map(Into::into)
                     .map_err(|error| error.to_string());
             }
-            "__thaw_json_own_number" | "__thaw_json_field_length" => {
-                let [value, key] = args else {
-                    return Err("own number read expects two operands".to_string());
-                };
-                let value = self.compile_expr(value)?;
-                let key = self.compile_expr(key)?;
+            "__thaw_json_own_number" | "__thaw_json_field_length" | "__thaw_json_element_number" => {
+                let operands = args
+                    .iter()
+                    .map(|arg| self.compile_expr(arg).map(BasicMetadataValueEnum::from))
+                    .collect::<Result<Vec<_>, _>>()?;
                 return self
                     .builder
-                    .build_call(
-                        self.module.get_function(&name[2..]).unwrap(),
-                        &[value.into(), key.into()],
-                        "json_own_number",
-                    )
+                    .build_call(self.module.get_function(&name[2..]).unwrap(), &operands, "json_own_number")
                     .map_err(|error| error.to_string())?
                     .try_as_basic_value()
                     .basic()

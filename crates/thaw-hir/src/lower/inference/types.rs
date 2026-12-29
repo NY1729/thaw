@@ -2813,7 +2813,8 @@ impl<'a> FnLowerer<'a> {
                         self.expect_type(&HirType::F64, start, "dynamic array rest start")?;
                         return Ok(HirType::Json);
                     }
-                    "__thaw_json_own_number" | "__thaw_json_peek_number" | "__thaw_json_field_length" => return Ok(HirType::F64),
+                    "__thaw_json_own_number" | "__thaw_json_peek_number" | "__thaw_json_field_length"
+                    | "__thaw_json_element_number" => return Ok(HirType::F64),
                     "__thaw_json_quote" | "__thaw_json_scalar_array" => return Ok(HirType::Str),
                     "__thaw_json_meta_unused" => return Ok(HirType::Bool),
                     "__thaw_json_has_own" | "__thaw_json_property_is_enumerable" | "__thaw_json_has"

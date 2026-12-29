@@ -586,3 +586,22 @@ fn adding_beyond_two_stored_numbers_matches_node() {
         "22nullundefined x7 x2 1x xnull NaN\n1x xx 1[object Object] [object Object]1\n4\n12\nCannot read properties of undefined (reading 'id')\n"
     );
 }
+
+/// `number += array[index].field` peeks in the array, and reads everything else as before.
+#[test]
+fn adding_a_field_of_an_array_element_matches_node() {
+    let source = r####"function main(): void {
+  const items: any = JSON.parse("[{\"id\":1},{\"id\":2.5,\"length\":4},{\"name\":\"x\"},{\"id\":false},{\"id\":true},{\"id\":null},[7],\"abc\"]");
+  for (let i = 0; i < items.length; i++) { let n = 10; try { n += items[i].id; console.log(i, n); } catch (e) { console.log(i, "threw"); } }
+  let m = 0; m += items[0].id; m += items[1].length; m += items[6].length; m += items[7].length; console.log(m);
+  const o: any = JSON.parse("{\"0\":{\"id\":3}}"); let k = 0; k += o[0].id; console.log(k);
+  let gets = 0; const g: any = [{}]; Object.defineProperty(g[0], "v", { get() { gets++; return 5; } }); let s = 0; s += g[0].v; console.log(s, gets);
+  for (const at of [1.5, -1, 100, NaN]) { let z = 0; try { z += items[at].id; console.log(z); } catch (e) { console.log((e as Error).message); } }
+  const u: any = undefined; try { let z = 0; z += u[0].id; console.log(z); } catch (e) { console.log((e as Error).message); }
+}
+"####;
+    assert_eq!(
+        compile_and_run(source, "adding_a_field_of_an_array_element_matches_node"),
+        "0 11\n1 12.5\n2 NaN\n3 10\n4 11\n5 10\n6 NaN\n7 NaN\n9\n3\n5 1\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading 'id')\nCannot read properties of undefined (reading '0')\n"
+    );
+}
