@@ -1,0 +1,5 @@
+{
+  "name": "builtin callbacks take async generators, report argument errors like Node and keep stream event order",
+  "expect": "matched",
+  "source": "import { Readable } from \"node:stream\"; import { getMaxListeners } from \"node:events\"; import qs from \"node:querystring\"; function main(): void { console.log(qs.escape(String.fromCharCode(0xD801) + \"test\")); try { qs.escape(String.fromCharCode(0xD801)); } catch (e: any) { console.log(e.name, e.code); } console.log(getMaxListeners(new AbortController().signal)); const s = new Readable(); s.on(\"foo\", () => {}); s.on(\"data\", () => {}); s.on(\"error\", () => {}); console.log(s.eventNames().join()); const upper = Readable.from([\"a\", \"b\"]).compose(async function* (source: any) { for await (const chunk of source) { yield String(chunk).toUpperCase(); } }); upper.on(\"data\", (chunk: any) => console.log(String(chunk))); upper.on(\"end\", () => console.log(\"end\")); }"
+}

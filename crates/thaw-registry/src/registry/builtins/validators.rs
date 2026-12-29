@@ -36,8 +36,16 @@ function __thawArgType(name, expected, value) {
   __thawCode(error, 'ERR_INVALID_ARG_TYPE');
   return error;
 }
+// ponytail: util.inspect for error messages, plain objects and arrays only (requiring node:util would bundle it everywhere).
+function __thawInspectShort(value, depth) {
+  if (typeof value === 'string') return "'" + value + "'";
+  if (typeof value !== 'object' || value === null) return String(value);
+  if (Array.isArray(value)) return depth > 1 ? '[Array]' : value.length ? '[ ' + value.map(function(item) { return __thawInspectShort(item, depth + 1); }).join(', ') + ' ]' : '[]';
+  var keys = Object.keys(value);
+  return depth > 1 ? '[Object]' : keys.length ? '{ ' + keys.map(function(key) { return key + ': ' + __thawInspectShort(value[key], depth + 1); }).join(', ') + ' }' : '{}';
+}
 function __thawArgValue(name, value, reason) {
-  var shown = typeof value === 'string' ? "'" + value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, function(c) { return '\\x' + ('0' + c.charCodeAt(0).toString(16)).slice(-2).toUpperCase(); }) + "'" : typeof value === 'symbol' ? String(value) : typeof value === 'object' && value !== null ? '[object]' : String(value);
+  var shown = typeof value === 'string' ? "'" + value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, function(c) { return '\\x' + ('0' + c.charCodeAt(0).toString(16)).slice(-2).toUpperCase(); }) + "'" : typeof value === 'symbol' ? String(value) : typeof value === 'object' && value !== null ? __thawInspectShort(value, 0) : String(value);
   var error = new TypeError("The " + (name.indexOf('.') < 0 ? "argument '" : "property '") + name + "' " + (reason || 'is invalid') + '. Received ' + shown);
   __thawCode(error, 'ERR_INVALID_ARG_VALUE');
   return error;

@@ -4962,19 +4962,34 @@ impl<'a> FnLowerer<'a> {
         self.scope.insert(rhs_name.clone(), HirType::Json);
         let (left, right) = (HirExpr::Var(lhs_name.clone()), HirExpr::Var(rhs_name.clone()));
         let peek = |name: &str, arguments| HirExpr::Call(Box::new(HirExpr::Var(name.into())), arguments);
+        // the general `+` takes both operands as parameters of one function: capturing `right` would give the
+        // fast path the cost of a shared, rooted box too
+        let slow_lhs = format!("__thaw_add_slow_lhs_{}", self.next_binding);
+        let slow_rhs = format!("__thaw_add_slow_rhs_{}", self.next_binding);
+        self.next_binding += 1;
+        self.scope.insert(slow_lhs.clone(), HirType::F64);
+        self.scope.insert(slow_rhs.clone(), HirType::Json);
+        let slow_right = HirExpr::Var(slow_rhs.clone());
         let (bound, peek, value) = match read {
             Some((object, peek_name, field, guards)) => {
                 let key = HirExpr::Lit(HirLit::Str(field.clone()));
                 let value = if guards.is_empty() {
-                    HirExpr::JsonGet(Box::new(right.clone()), field)
+                    HirExpr::JsonGet(Box::new(slow_right.clone()), field)
                 } else {
-                    guards.into_iter().fold(right.clone(), |read, guard| HirExpr::Call(Box::new(guard), vec![read]))
+                    guards.into_iter().fold(slow_right, |read, guard| HirExpr::Call(Box::new(guard), vec![read]))
                 };
-                (object, peek(peek_name, vec![right, key]), value)
+                (object, peek(peek_name, vec![right.clone(), key]), value)
             }
-            None => (rhs, peek("__thaw_json_peek_number", vec![right.clone()]), right),
+            None => (rhs, peek("__thaw_json_peek_number", vec![right.clone()]), slow_right),
         };
-        let general = self.lower_add_into_number_general(left.clone(), value)?;
+        let general = self.lower_add_into_number_general(HirExpr::Var(slow_lhs.clone()), value)?;
+        let parameters =
+            vec![HirParam { name: slow_lhs, ty: HirType::F64 }, HirParam { name: slow_rhs, ty: HirType::Json }];
+        let general_type = self.infer_expr_type_inner(&general)?;
+        let general = HirExpr::Call(
+            Box::new(HirExpr::Lambda(Vec::new(), parameters, general_type, Box::new(general))),
+            vec![left.clone(), right],
+        );
         let result = HirExpr::Conditional(
             Box::new(HirExpr::BinOp(BinOp::EqEqEq, Box::new(peek.clone()), Box::new(peek.clone()))),
             Box::new(HirExpr::BinOp(BinOp::Add, Box::new(left), Box::new(peek))),
