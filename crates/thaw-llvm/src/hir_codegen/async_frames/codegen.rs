@@ -770,16 +770,28 @@ impl<'ctx> HirCompiler<'ctx> {
                 }
                 return Ok(());
             }
-            if plan.ret != HirType::Void {
-                if plan.returns_on_all_paths {
-                    self.builder
-                        .build_unreachable()
-                        .map_err(|error| error.to_string())?;
-                    return Ok(());
-                }
+            if plan.ret == HirType::Void {
+                self.resolve_async_completion(completion, frame, &plan.ret, ramp)?;
+            } else if plan.returns_on_all_paths {
+                self.builder
+                    .build_unreachable()
+                    .map_err(|error| error.to_string())?;
+            } else if plan.ret == HirType::Json {
+                // Falling off the end of an `any` result is `return undefined` (e.g. a `return` only
+                // inside a `for await` body).
+                let undefined = self.builder.build_call(
+                    self.module.get_function("thaw_json_undefined").unwrap(), &[], "fallthrough_undefined",
+                ).map_err(|error| error.to_string())?
+                    .try_as_basic_value().basic()
+                    .ok_or("thaw_json_undefined returned no value")?;
+                let result_slot = self.async_frame_field(frame, ASYNC_RESULT_OFFSET, "async_result")?;
+                self.builder.build_store(result_slot, undefined).map_err(|error| error.to_string())?;
+                self.resolve_async_completion(
+                    completion, self.async_completion_result(frame, plan)?, &plan.ret, ramp,
+                )?;
+            } else {
                 return Err("value-returning frame-split async function does not return a value on all paths".to_string());
             }
-            self.resolve_async_completion(completion, frame, &plan.ret, ramp)?;
         }
         Ok(())
     }

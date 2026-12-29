@@ -1856,6 +1856,41 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// A finished body's loop and block locals (`for (const v of xs) return v`) left `self.scope` when their
+    /// statements were lowered. Brings them back to type and coerce the returns; hand the result to `self.scope`
+    /// afterwards, so closures built later do not capture them.
+    fn restore_body_locals(&mut self, body: &[HirStmt]) -> HashMap<Symbol, HirType> {
+        fn locals(statements: &[HirStmt], scope: &mut HashMap<Symbol, HirType>) {
+            for statement in statements {
+                match statement {
+                    HirStmt::Let(name, ty, _) => {
+                        scope.entry(name.clone()).or_insert_with(|| ty.clone());
+                    }
+                    HirStmt::If(_, then_body, else_body) => {
+                        locals(then_body, scope);
+                        locals(else_body, scope);
+                    }
+                    HirStmt::While(_, body) | HirStmt::Finally(body, _) => locals(body, scope),
+                    HirStmt::Try(body, _, catch_body, _) => {
+                        locals(body, scope);
+                        locals(catch_body, scope);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let saved = self.scope.clone();
+        locals(body, &mut self.scope);
+        saved
+    }
+
+    fn infer_body_return_type(&mut self, body: &[HirStmt]) -> Result<HirType, String> {
+        let saved = self.restore_body_locals(body);
+        let inferred = self.infer_return_type(body);
+        self.scope = saved;
+        inferred
+    }
+
     fn infer_return_type(&self, body: &[HirStmt]) -> Result<HirType, String> {
         let mut values = Vec::new();
         let mut bare = false;

@@ -1,0 +1,6 @@
+{
+  "name": "a function stored on a plain object or a JSON.parse result is called with that object as this",
+  "expect": "matched",
+  "javascript": true,
+  "source": "function scenario() {\n  const o = {};\n  o.n = 0;\n  o.inc = function () { this.n++; return this; };\n  o.twice = function () { this.inc().inc(); return this.n; };\n  console.log(o.twice(), o.n);\n  const j = JSON.parse(\"{}\");\n  j.f = () => 1;\n  j.g = function () { return this.f() + 1; };\n  console.log(j.f(), j.g());\n}\nscenario();\nfunction main() {}\nmain();\n"
+}

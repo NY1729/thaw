@@ -108,6 +108,7 @@ impl<'a> FnLowerer<'a> {
             lowering_native_projection_factory: false,
             conservative_sparse_arrays: HashSet::new(),
             sparse_array_functions: HashSet::new(),
+            own_function_names: HashMap::new(),
             next_binding: 0,
             executor_rejects: Vec::new(),
             executor_reject_typed: false,

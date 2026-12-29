@@ -1,0 +1,6 @@
+{
+  "name": "return inside for-of and for-await loops of arrows and functions with no return type",
+  "expect": "matched",
+  "javascript": true,
+  "source": "function scenario() {\n  const sync = (xs) => { for (const v of xs) { return v; } };\n  console.log(sync([6]), sync([]));\n  const f = async (xs) => {\n    for await (const v of xs) {\n      if (v > 1) return v;\n    }\n    return 0;\n  };\n  f([1, 2, 3]).then((r) => console.log(r));\n}\nscenario();\nfunction main() {}\nmain();\n"
+}
