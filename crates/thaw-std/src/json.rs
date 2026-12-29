@@ -9581,15 +9581,26 @@ pub unsafe extern "C" fn thaw_json_index_get_mut(value: *mut Value, index: f64) 
     &mut items[index]
 }
 
-/// `object[key]` for a plain object's own numeric field, without boxing the value: NaN for everything else
-/// (absent, not a number, a wrapper or other receiver), and the caller takes the general path.
+/// `value[key]` for a plain object's own numeric field, or the `length` of an array or string, without boxing
+/// it: NaN for everything else (absent, not a number, a wrapper or other receiver), and the caller takes the
+/// general path.
 #[no_mangle]
 pub extern "C" fn thaw_json_own_number(value: *const Value, key: *const c_char) -> f64 {
-    let Some(value @ Value::Object(_)) = (unsafe { value.as_ref() }) else {
-        return f64::NAN;
-    };
     // SAFETY: compiled code passes a NUL-terminated key.
     let bytes = unsafe { CStr::from_ptr(key) }.to_bytes();
+    let value = match unsafe { value.as_ref() } {
+        Some(value @ Value::Object(_)) => value,
+        Some(Value::Array(items)) if bytes == b"length" => {
+            return shared_array_ref(items).len() as f64
+        }
+        // a leading control byte marks a symbol or another wire value, not a string
+        Some(Value::String(text))
+            if bytes == b"length" && text.as_bytes().first().is_none_or(|byte| *byte >= b' ') =>
+        {
+            return wtf8_decode_utf16(text.as_bytes()).len() as f64;
+        }
+        _ => return f64::NAN,
+    };
     // `thaw_json_get` answers these before it looks at fields
     if matches!(bytes, b"length" | b"size") || is_branded_wrapper(value) {
         return f64::NAN;
