@@ -5827,9 +5827,13 @@ impl<'a> FnLowerer<'a> {
                     && Self::fixed_object_supports_live_projection(result_type)
             }
             HirType::Promise(inner) => Self::callback_result_needs_live_projection(inner),
-            // a sync generator object: reified as an iterator-protocol object (see `project_live_callback_result`)
+            // a generator object (sync or async): reified as an iterator-protocol object (see `project_live_callback_result`)
             ty => is_generator_producer_type(ty)
-                && matches!(ty, HirType::Function(_, result) if matches!(result.as_ref(), HirType::Array(_))),
+                && matches!(ty, HirType::Function(_, result) if match result.as_ref() {
+                    HirType::Array(_) => true,
+                    HirType::Promise(inner) => matches!(inner.as_ref(), HirType::Array(_)),
+                    _ => false,
+                }),
         }
     }
 

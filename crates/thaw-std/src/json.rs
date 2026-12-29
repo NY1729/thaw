@@ -2760,6 +2760,10 @@ thread_local! {
     // address while a Host release callback reenters this thread.
     static NEXT_ARENA_OWNED_JSON_ROOT: Cell<u64> = const { Cell::new(0) };
     static ARENA_OWNED_JSON_ROOTS: RefCell<PtrMap<(usize, bool, u64)>> = RefCell::new(PtrMap::default());
+    // Boxes not yet in `ARENA_OWNED_JSON_ROOTS`: most are destroyed by generated code soon after they are made, and
+    // registering one costs an arena token and two tables. They are registered when this list fills, before the
+    // table is read, and before an arena reset.
+    static WAITING_JSON_ROOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static JSON_ROOT_PINS: RefCell<PtrMap<(usize, bool)>> = RefCell::new(PtrMap::default());
     static JSON_ROOT_LEASES: RefCell<HashMap<u64, JsonRootLease>> = RefCell::new(HashMap::new());
     static NEXT_JSON_ROOT_LEASE: Cell<u64> = const { Cell::new(0) };
@@ -2827,8 +2831,7 @@ impl Drop for JsonRootLease {
 /// Keeps a tracked Box<Value> alive independently of tracing arena resets.
 fn exception_json_root_lease(value: *const Value) -> Option<Box<dyn std::any::Any>> {
     let key = value as usize;
-    let token =
-        ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().get(&key).map(|entry| entry.0))?;
+    let token = arena_owned_roots(|roots| roots.borrow().get(&key).map(|entry| entry.0))?;
     JSON_ROOT_PINS.with(|pins| {
         let mut pins = pins.borrow_mut();
         let entry = pins.entry(key).or_insert((0, false));
@@ -2842,8 +2845,7 @@ fn exception_json_root_lease(value: *const Value) -> Option<Box<dyn std::any::An
 
 fn acquire_json_root_lease(value: *const Value) -> Option<JsonRootLease> {
     let key = value as usize;
-    let token =
-        ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().get(&key).map(|entry| entry.0))?;
+    let token = arena_owned_roots(|roots| roots.borrow().get(&key).map(|entry| entry.0))?;
     JSON_ROOT_PINS.with(|pins| {
         let mut pins = pins.borrow_mut();
         let entry = pins.entry(key).or_insert((0, false));
@@ -2869,7 +2871,54 @@ fn publish_json_root_lease(lease: JsonRootLease) -> Option<u64> {
     })
 }
 
+/// How many boxes may wait for registration.
+const WAITING_JSON_ROOT_LIMIT: usize = 8;
+
+fn wait_as_json_root(value: *mut Value) {
+    let oldest = WAITING_JSON_ROOTS.with(|waiting| {
+        let mut waiting = waiting.borrow_mut();
+        if waiting.capacity() == 0 {
+            thaw_arena::register_pre_reset_hook(register_waiting_json_roots);
+        }
+        let oldest = (waiting.len() == WAITING_JSON_ROOT_LIMIT).then(|| waiting.remove(0));
+        waiting.push(value as usize);
+        oldest
+    });
+    if let Some(oldest) = oldest {
+        register_json_root(oldest as *mut Value);
+    }
+}
+
+/// Removes `value` from the waiting boxes; false when it was not one.
+fn take_waiting_json_root(value: *mut Value) -> bool {
+    WAITING_JSON_ROOTS.with(|waiting| {
+        let mut waiting = waiting.borrow_mut();
+        match waiting.iter().rposition(|&found| found == value as usize) {
+            Some(at) => {
+                waiting.remove(at);
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+fn register_waiting_json_roots() {
+    while let Some(oldest) = WAITING_JSON_ROOTS.with(|waiting| waiting.borrow().first().copied()) {
+        register_json_root(oldest as *mut Value);
+    }
+}
+
+/// `ARENA_OWNED_JSON_ROOTS`, with every box in it.
+fn arena_owned_roots<R>(read: impl FnOnce(&RefCell<PtrMap<(usize, bool, u64)>>) -> R) -> R {
+    register_waiting_json_roots();
+    ARENA_OWNED_JSON_ROOTS.with(read)
+}
+
 fn untrack_arena_owned_json_root(value: *mut Value) {
+    if take_waiting_json_root(value) {
+        return;
+    }
     let removed = ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow_mut().remove(&(value as usize)));
     if removed.is_some() {
         thaw_arena::forget_references(value as usize);
@@ -2972,9 +3021,23 @@ fn reset_arena_owned_json_roots(tracing: bool) {
 /// temporary is released when the invocation arena resets.
 #[no_mangle]
 pub extern "C" fn thaw_json_track_arena_owned_root(value: *mut Value) -> *mut Value {
+    // before the first registration there is no reset to register for, so that one is done at once
+    if value.is_null() || !thaw_arena::reclaim_armed() {
+        return register_json_root(value);
+    }
+    let known = WAITING_JSON_ROOTS.with(|waiting| waiting.borrow().contains(&(value as usize)))
+        || ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(value as usize)));
+    if !known {
+        wait_as_json_root(value);
+    }
+    value
+}
+
+fn register_json_root(value: *mut Value) -> *mut Value {
     if value.is_null() {
         return value;
     }
+    take_waiting_json_root(value);
     if ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(value as usize))) {
         return value;
     }
@@ -3013,7 +3076,7 @@ pub extern "C" fn thaw_json_track_arena_owned_root(value: *mut Value) -> *mut Va
 /// A live Json box keeps alive the Errors its strings refer to (see `error_id`).
 fn trace_json_error_refs(owner: usize, pending: &mut Vec<usize>) {
     if !thaw_arena::error_ids_taken()
-        || !ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&owner))
+        || !arena_owned_roots(|roots| roots.borrow().contains_key(&owner))
     {
         return;
     }
@@ -3092,7 +3155,7 @@ fn json_arena_binding_owner_key(
 fn retire_arena_owned_json_root(value: usize, serial: u64) {
     // Never let stale owner metadata request destruction of a new Box that
     // happens to reuse this address.
-    if !ARENA_OWNED_JSON_ROOTS.with(|roots| {
+    if !arena_owned_roots(|roots| {
         roots
             .borrow()
             .get(&value)
@@ -3114,7 +3177,7 @@ fn retire_arena_owned_json_root(value: usize, serial: u64) {
     if pinned {
         return;
     }
-    let removed = ARENA_OWNED_JSON_ROOTS.with(|roots| {
+    let removed = arena_owned_roots(|roots| {
         let mut roots = roots.borrow_mut();
         if roots.get(&value).is_some_and(|entry| entry.2 == serial) {
             roots.remove(&value)
@@ -3189,8 +3252,8 @@ unsafe fn store_json_binding(
             error: thaw_json_take_host_error(),
         };
     }
-    let Some(root_serial) = ARENA_OWNED_JSON_ROOTS
-        .with(|roots| roots.borrow().get(&(tracked as usize)).map(|entry| entry.2))
+    let Some(root_serial) =
+        arena_owned_roots(|roots| roots.borrow().get(&(tracked as usize)).map(|entry| entry.2))
     else {
         set_host_error("Json binding root was not tracked".into());
         unsafe { thaw_json_destroy(tracked) };
@@ -3412,7 +3475,7 @@ pub fn arena_owned_json_root_token(value: *const Value) -> Option<usize> {
     if value.is_null() {
         return None;
     }
-    ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().get(&(value as usize)).map(|entry| entry.0))
+    arena_owned_roots(|roots| roots.borrow().get(&(value as usize)).map(|entry| entry.0))
 }
 
 thread_local! {
@@ -3477,7 +3540,7 @@ fn leak(value: Value) -> *mut Value {
     // Stage 2: every Box handed to generated code is owned by an arena token once resets run,
     // so a Box the compiler could not prove fresh is still freed with its last reference.
     if thaw_arena::reclaim_armed() {
-        return thaw_json_track_arena_owned_root(raw);
+        wait_as_json_root(raw);
     }
     raw
 }
@@ -6900,21 +6963,21 @@ fn callback_exception_packet_keeps_original_js_value_without_reading_it_as_text(
         let packet = thaw_arena::exception::packet(token).unwrap();
         assert_eq!(packet.pending, original as usize);
         assert_eq!(packet.object, original as usize);
-        assert!(
-            ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(original as usize)))
-        );
+        assert!(arena_owned_roots(|roots| roots
+            .borrow()
+            .contains_key(&(original as usize))));
 
         // A reset requests release, but the published packet lease keeps the
         // tracked Box alive until this exact owner is dropped.
         reset_arena_owned_json_roots(false);
-        assert!(
-            ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(original as usize)))
-        );
+        assert!(arena_owned_roots(|roots| roots
+            .borrow()
+            .contains_key(&(original as usize))));
         drop(packet);
         unsafe { thaw_arena::destroy_string(result) };
-        assert!(
-            !ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(original as usize)))
-        );
+        assert!(!arena_owned_roots(|roots| roots
+            .borrow()
+            .contains_key(&(original as usize))));
         unsafe { thaw_arena::destroy_string(native_text) };
     })
     .join()
@@ -7112,15 +7175,15 @@ fn native_snapshot_object_kept_by_captured_catch_cell_survives_real_reset() {
         let observed = thaw_json_get(restored, answer.as_ptr());
         assert_eq!(thaw_json_as_number(observed), 73.0);
         unsafe { thaw_json_destroy(observed) };
-        assert!(
-            ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(restored as usize)))
-        );
+        assert!(arena_owned_roots(|roots| roots
+            .borrow()
+            .contains_key(&(restored as usize))));
 
         drop(capture_root);
         thaw_arena::thaw_arena_reset();
-        assert!(
-            !ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(restored as usize)))
-        );
+        assert!(!arena_owned_roots(|roots| roots
+            .borrow()
+            .contains_key(&(restored as usize))));
     })
     .join()
     .expect("captured catch cell reset control");
@@ -7159,9 +7222,13 @@ fn callback_exception_packet_keeps_tracked_box_until_opaque_pending_owner_drops(
     assert!(matches!(unsafe { &*original }, Value::Null));
     unsafe { thaw_json_destroy(child) };
     reset_arena_owned_json_roots(false);
-    assert!(ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(original as usize))));
+    assert!(arena_owned_roots(|roots| roots
+        .borrow()
+        .contains_key(&(original as usize))));
     unsafe { thaw_arena::destroy_string(result) };
-    assert!(!ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(original as usize))));
+    assert!(!arena_owned_roots(|roots| roots
+        .borrow()
+        .contains_key(&(original as usize))));
     unsafe { thaw_arena::destroy_string(native_text) };
 }
 
@@ -7237,7 +7304,7 @@ pub unsafe extern "C" fn thaw_exception_native_snapshot(id: u64, output: *mut u6
             let bytes =
                 unsafe { thaw_arena::NativeStr::from_ptr(source as *const c_char) }.to_bytes();
             thaw_arena::arena_string(bytes) as usize
-        } else if ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&source)) {
+        } else if arena_owned_roots(|roots| roots.borrow().contains_key(&source)) {
             let clone = unsafe { thaw_json_share(source as *const Value) };
             if clone.is_null() {
                 for clone in clones.drain(..) {
@@ -14522,10 +14589,10 @@ mod tests {
             handle: 5,
             release: factory_test_release,
         };
-        let before = ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().len());
+        let before = arena_owned_roots(|roots| roots.borrow().len());
         let items = host_enumerate_values(&lease, 4);
         assert_eq!(items.len(), 2);
-        let after = ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().len());
+        let after = arena_owned_roots(|roots| roots.borrow().len());
         assert_eq!(before, after, "the consumed root must not stay registered");
         std::mem::forget(lease);
     }
@@ -15844,22 +15911,23 @@ mod tests {
                 unsafe { thaw_map_any_get_ptr(map, key.cast()) },
                 value.cast()
             );
-            assert!(
-                ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(key as usize)))
-            );
-            assert!(
-                ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(value as usize)))
-            );
+            assert!(arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(key as usize))));
+            assert!(arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(value as usize))));
             HOST_RELEASES.with(|count| assert_eq!(count.get(), 0));
 
             drop(map_root);
             thaw_arena::thaw_arena_reset();
             HOST_RELEASES.with(|count| assert_eq!(count.get(), 2));
-            assert!(
-                !ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(key as usize)))
-            );
-            assert!(!ARENA_OWNED_JSON_ROOTS
-                .with(|roots| roots.borrow().contains_key(&(value as usize))));
+            assert!(!arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(key as usize))));
+            assert!(!arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(value as usize))));
         })
         .join()
         .unwrap();
@@ -15928,7 +15996,7 @@ mod tests {
             thaw_arena::thaw_arena_enable_tracing();
             let value = leak(Value::shared_array(vec![Value::Null]));
             assert_eq!(thaw_json_track_arena_owned_root(value), value);
-            let serial = ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow()[&(value as usize)].2);
+            let serial = arena_owned_roots(|roots| roots.borrow()[&(value as usize)].2);
             let lease = thaw_json_root_pin(value);
             assert_ne!(lease, 0);
             retire_arena_owned_json_root(value as usize, serial.wrapping_add(1));
@@ -16200,8 +16268,9 @@ mod tests {
             // address as ownership authority or scheduling any retirement.
             let untracked = Box::into_raw(Box::new(Value::Null));
             assert_eq!(thaw_json_root_pin(untracked), 0);
-            assert!(!ARENA_OWNED_JSON_ROOTS
-                .with(|roots| roots.borrow().contains_key(&(untracked as usize))));
+            assert!(!arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(untracked as usize))));
             unsafe {
                 drop(Box::from_raw(untracked));
             }
@@ -16267,12 +16336,13 @@ mod tests {
             // A terminal reset requests destruction, but the expression guard
             // still owns the dependency and its arena token.
             reset_arena_owned_json_roots(false);
-            assert!(
-                ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(value as usize)))
-            );
+            assert!(arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(value as usize))));
             assert_eq!(thaw_json_root_unpin(pin), 1);
-            assert!(!ARENA_OWNED_JSON_ROOTS
-                .with(|roots| roots.borrow().contains_key(&(value as usize))));
+            assert!(!arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(value as usize))));
         })
         .join()
         .unwrap();
@@ -16349,13 +16419,17 @@ mod tests {
         let value = thaw_json_track_arena_owned_root(leak(Value::Null));
         let lease = exception_json_root_lease(value).expect("tracked root lease");
         reset_arena_owned_json_roots(false);
-        assert!(ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(value as usize))));
+        assert!(arena_owned_roots(|roots| roots
+            .borrow()
+            .contains_key(&(value as usize))));
         unsafe { thaw_json_destroy(value) };
-        assert!(ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(value as usize))));
+        assert!(arena_owned_roots(|roots| roots
+            .borrow()
+            .contains_key(&(value as usize))));
         drop(lease);
-        assert!(
-            !ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(value as usize)))
-        );
+        assert!(!arena_owned_roots(|roots| roots
+            .borrow()
+            .contains_key(&(value as usize))));
     }
 
     thread_local! {
@@ -19395,13 +19469,15 @@ mod tests {
             let root = thaw_arena::ArenaRoot::new(cell as usize);
             thaw_arena::thaw_arena_reset();
             HOST_RELEASES.with(|count| assert_eq!(count.get(), 0));
-            assert!(ARENA_OWNED_JSON_ROOTS
-                .with(|roots| roots.borrow().contains_key(&(receiver as usize))));
+            assert!(arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(receiver as usize))));
             drop(root);
             thaw_arena::thaw_arena_reset();
             HOST_RELEASES.with(|count| assert_eq!(count.get(), 1));
-            assert!(!ARENA_OWNED_JSON_ROOTS
-                .with(|roots| roots.borrow().contains_key(&(receiver as usize))));
+            assert!(!arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(receiver as usize))));
         })
         .join()
         .unwrap();
@@ -19425,7 +19501,9 @@ mod tests {
             let token = NESTED_ARENA_FRESH_TOKEN.with(Cell::get);
             assert_ne!(fresh, 0);
             assert_ne!(token, 0);
-            assert!(ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&fresh)));
+            assert!(arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&fresh)));
             assert!(thaw_arena::contains_allocation(token));
             assert!(NESTED_ARENA_FRESH_FROZEN.with(Cell::get));
             assert!(NESTED_ARENA_FRESH_FROZEN_AFTER.with(Cell::get));
@@ -19442,7 +19520,9 @@ mod tests {
 
             thaw_arena::thaw_arena_reset();
 
-            assert!(!ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&fresh)));
+            assert!(!arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&fresh)));
             assert!(!thaw_arena::contains_allocation(token));
             assert!(!unsafe { thaw_object_state(token as *const u8, 2) });
             assert_eq!(
@@ -19645,8 +19725,9 @@ mod tests {
             assert_eq!(thaw_json_track_arena_owned_root(receiver), receiver);
             let object = thaw_json_object_new();
             unsafe { thaw_json_object_set_json_owned(object, c"receiver".as_ptr(), receiver) };
-            assert!(!ARENA_OWNED_JSON_ROOTS
-                .with(|roots| roots.borrow().contains_key(&(receiver as usize))));
+            assert!(!arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(receiver as usize))));
             HOST_RELEASES.with(|count| assert_eq!(count.get(), 0));
             unsafe { thaw_json_destroy(object) };
             HOST_RELEASES.with(|count| assert_eq!(count.get(), 1));
@@ -19704,14 +19785,15 @@ mod tests {
             thaw_arena::thaw_arena_enable_tracing();
             let value = thaw_json_host_from_borrowed_handle(32);
             assert!(!value.is_null());
-            assert!(
-                ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().contains_key(&(value as usize)))
-            );
+            assert!(arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(value as usize))));
             TYPED_SCOPE_RETAINS.with(|count| assert_eq!(count.get(), 1));
             thaw_arena::thaw_arena_reset();
             HOST_RELEASES.with(|count| assert_eq!(count.get(), 1));
-            assert!(!ARENA_OWNED_JSON_ROOTS
-                .with(|roots| roots.borrow().contains_key(&(value as usize))));
+            assert!(!arena_owned_roots(|roots| roots
+                .borrow()
+                .contains_key(&(value as usize))));
         })
         .join()
         .unwrap();
@@ -19726,13 +19808,13 @@ mod tests {
                 assert!(!array.is_null());
             }
             assert_eq!(
-                ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().len()),
+                arena_owned_roots(|roots| roots.borrow().len()),
                 100,
                 "every fresh array is an arena-owned root"
             );
             thaw_arena::thaw_arena_reset();
             assert_eq!(
-                ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().len()),
+                arena_owned_roots(|roots| roots.borrow().len()),
                 0,
                 "unreachable fresh roots are reclaimed at reset"
             );
@@ -19760,7 +19842,7 @@ mod tests {
             assert_eq!(thaw_json_track_arena_owned_root(second), second);
             thaw_arena::thaw_arena_reset();
             HOST_RELEASES.with(|count| assert_eq!(count.get(), 2));
-            assert!(ARENA_OWNED_JSON_ROOTS.with(|roots| roots.borrow().is_empty()));
+            assert!(arena_owned_roots(|roots| roots.borrow().is_empty()));
         })
         .join()
         .unwrap();
