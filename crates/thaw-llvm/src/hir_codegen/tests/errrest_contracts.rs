@@ -709,3 +709,18 @@ fn values_read_from_a_released_element_stay_valid() {
         "11 x\n13 z\n12\n24035 z 13 x 13 {\"a\":11,\"o\":{\"b\":\"x\"}}\n"
     );
 }
+
+#[test]
+fn the_length_of_an_any_string_counts_utf16_units() {
+    let source = r#"
+        function main(): void {
+            const items: any = JSON.parse('[{"n":""},{"n":"abc"},{"n":"é€"},{"n":"😀a"}]');
+            let s = 0;
+            for (let i = 0; i < items.length; i++) { const it = items[i]; s += it.n.length; console.log(it.n.length, items[i].n["length"], s); }
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "the_length_of_an_any_string_counts_utf16_units"),
+        "0 0 0\n3 3 3\n2 2 5\n3 3 8\n"
+    );
+}
