@@ -13474,7 +13474,7 @@ fn revive_tjs_date_marker(value: &Value) -> Option<Value> {
     }
     let timestamp = match &**fields.get(b"__thaw_tjs_date__".as_slice())? {
         number if number.as_f64().is_some() => number.clone(),
-        Value::String(text) if text == "NaN" => (napi_non_finite_value(f64::NAN)).into(),
+        Value::String(text) if text == "NaN" => napi_non_finite_value(f64::NAN),
         _ => return None,
     };
     let date = brand_internal_value(Value::shared_object(Fields::from([(
