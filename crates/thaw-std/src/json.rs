@@ -5175,7 +5175,12 @@ pub unsafe extern "C" fn thaw_json_destroy(value: *mut Value) {
         // Dropping the last Host/NAPI lease may invoke a reentrant release
         // callback. Destruction is cleanup: preserve the operation's prior
         // Host error and discard any error reported only by that callback.
-        let original_host_error = HOST_ERROR.with(|slot| slot.borrow_mut().take());
+        // A cell something else holds drops nothing, so no callback can run and the host error stays put.
+        // SAFETY: a handle owns one strong reference to its cell; this peeks without taking it
+        let shared =
+            Rc::strong_count(&std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(value) })) > 1;
+        let original_host_error =
+            (!shared).then(|| HOST_ERROR.with(|slot| slot.borrow_mut().take()));
         untrack_typed_decode_child(value);
         untrack_arena_owned_json_root(value);
         JSON_BOXES_DESTROYED.with(|c| c.set(c.get() + 1));
@@ -5189,7 +5194,9 @@ pub unsafe extern "C" fn thaw_json_destroy(value: *mut Value) {
             }
         }
         release_json_box(value);
-        HOST_ERROR.with(|slot| *slot.borrow_mut() = original_host_error);
+        if let Some(original_host_error) = original_host_error {
+            HOST_ERROR.with(|slot| *slot.borrow_mut() = original_host_error);
+        }
     }
 }
 
