@@ -26,6 +26,7 @@ struct Timers {
 }
 
 thread_local! {
+    static STARTED: Instant = Instant::now();
     static TIMERS: RefCell<Timers> = RefCell::default();
     /// Set by `process.exit` and by an uncaught error.
     static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
@@ -87,6 +88,7 @@ pub(crate) use natives;
 
 /// Registers the natives the preludes (preludes.rs) and the bridge call.
 pub(crate) fn install(scope: Scope) {
+    STARTED.with(|_| {});
     let global = scope.get_current_context().global(scope);
     natives!(scope, global,
         // thaw-js's buffer.rs natives, for its Buffer prelude (buffer.js, unchanged)
@@ -287,6 +289,37 @@ pub(crate) fn install(scope: Scope) {
                 }
             }
         }
+        // `[user µs, system µs, maxrss KiB, …]` of `getrusage`, in `process.resourceUsage()`'s order
+        "__thaw_rusage" => |s, a, r| {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let thread = libc::RUSAGE_THREAD;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let thread = libc::RUSAGE_SELF;
+            let who = if a.get(0).boolean_value(s) { thread } else { libc::RUSAGE_SELF };
+            // SAFETY: an all-zero `rusage` is valid, and `getrusage` fills it.
+            let u = unsafe {
+                let mut u: libc::rusage = std::mem::zeroed();
+                libc::getrusage(who, &mut u);
+                u
+            };
+            let micros = |t: libc::timeval| t.tv_sec as f64 * 1e6 + t.tv_usec as f64;
+            let counts = [u.ru_maxrss, u.ru_minflt, u.ru_majflt, u.ru_nswap, u.ru_inblock, u.ru_oublock, u.ru_msgsnd, u.ru_msgrcv, u.ru_nsignals, u.ru_nvcsw, u.ru_nivcsw];
+            let items: Vec<v8::Local<v8::Value>> = [micros(u.ru_utime), micros(u.ru_stime)]
+                .into_iter()
+                .chain(counts.into_iter().map(|n| n as f64))
+                .map(|n| v8::Number::new(s, n).into())
+                .collect();
+            r.set(v8::Array::new_with_elements(s, &items).into());
+        }
+        // `[uid, euid, gid, egid]`
+        "__thaw_ids" => |s, a, r| {
+            // SAFETY: these four only read the process's ids.
+            let ids = unsafe { [libc::getuid(), libc::geteuid(), libc::getgid(), libc::getegid()] };
+            let items: Vec<v8::Local<v8::Value>> = ids.iter().map(|&n| v8::Number::new(s, f64::from(n)).into()).collect();
+            r.set(v8::Array::new_with_elements(s, &items).into());
+        }
+        // seconds since this thread's engine started
+        "__thaw_uptime" => |s, a, r| { r.set_double(STARTED.with(|t| t.elapsed().as_secs_f64())); }
         "__thaw_process_is_tty" => |s, a, r| {
             let fd = a.get(0).number_value(s).unwrap_or(0.0) as i32;
             r.set_bool(os::fd_is_tty(fd));
@@ -324,12 +357,35 @@ pub(crate) fn run_ticks(scope: Scope) -> bool {
     match run.call(tc, global.into(), &[]) {
         Some(ran) => ran.boolean_value(tc),
         None => {
-            let why = tc
-                .stack_trace()
-                .or_else(|| tc.exception())
-                .map(|e| e.to_rust_string_lossy(tc));
-            uncaught(&why.unwrap_or_default());
+            thrown_in_loop(tc);
             false
+        }
+    }
+}
+
+/// A throw out of a loop callback: `uncaughtException` listeners take it, else it ends the program.
+fn thrown_in_loop(tc: &mut v8::PinnedRef<v8::TryCatch<v8::HandleScope>>) {
+    let why = tc
+        .stack_trace()
+        .or_else(|| tc.exception())
+        .map(|e| e.to_rust_string_lossy(tc))
+        .unwrap_or_default();
+    let exception = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+    tc.reset();
+    let global = tc.get_current_context().global(tc);
+    let key = v8::String::new(tc, "__thaw_emit_uncaught").unwrap();
+    let emit = global
+        .get(tc, key.into())
+        .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok());
+    let origin = v8::String::new(tc, "uncaughtException").unwrap();
+    match emit.and_then(|f| f.call(tc, global.into(), &[exception, origin.into()])) {
+        Some(handled) if handled.boolean_value(tc) => {}
+        Some(_) => uncaught(&why),
+        // the listener threw
+        None => {
+            let why = tc.exception().map(|e| e.to_rust_string_lossy(tc));
+            uncaught(&why.unwrap_or_default());
+            EXIT.set(Some(7));
         }
     }
 }
@@ -351,11 +407,7 @@ fn turn(scope: Scope, run: &v8::Global<v8::Function>) {
     let run = v8::Local::new(tc, run);
     let this = v8::undefined(tc).into();
     if run.call(tc, this, &[]).is_none() {
-        let why = tc
-            .stack_trace()
-            .or_else(|| tc.exception())
-            .map(|e| e.to_rust_string_lossy(tc));
-        uncaught(&why.unwrap_or_default());
+        thrown_in_loop(tc);
     }
     drain(tc);
 }
@@ -432,19 +484,24 @@ fn due_timer() -> Option<v8::Global<v8::Function>> {
 /// when nothing ref'd is left or an error ended the program.
 pub(crate) fn loop_turn(scope: Scope) -> bool {
     // script jobs queue native continuations and those settle script promises: until all queues are empty
-    loop {
+    let servers = loop {
         drain(scope);
-        if crate::bridge::run_native() == 0 {
-            break;
+        // compiled `http` servers are served here too: the client they answer may be a script socket
+        let servers = crate::bridge::poll_servers();
+        if crate::bridge::run_native() == 0 && servers & 2 == 0 {
+            break servers & 1 != 0;
         }
-    }
-    if EXIT.get().is_some() || !pending() {
+        if EXIT.get().is_some() || crate::bridge::native_failed() {
+            return false;
+        }
+    };
+    if EXIT.get().is_some() || crate::bridge::native_failed() || !(servers || pending()) {
         return false;
     }
     let next = TIMERS.with(|t| t.borrow().order.keys().next().map(|k| k.0));
     let mut wait = next.map(|due| due.saturating_duration_since(Instant::now()));
     // native work (its own timers and sockets) is not in this poll: look again shortly
-    if crate::bridge::pending_native() {
+    if servers || crate::bridge::pending_native() {
         wait = Some(wait.map_or(Duration::from_millis(1), |w| {
             w.min(Duration::from_millis(1))
         }));
@@ -479,7 +536,7 @@ pub(crate) fn run_loop(scope: Scope) -> i32 {
         std::process::exit(status);
     }
     // compiled code still has work: not the end yet
-    if pending() || crate::bridge::native_work_pending() {
+    if pending() || crate::bridge::native_work_pending() || crate::bridge::native_failed() {
         return 0;
     }
     exit_event(scope)
