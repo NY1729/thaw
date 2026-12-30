@@ -33,8 +33,8 @@ static OWNED_USED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static LENGTHS: RefCell<PtrMap<(usize, bool)>> = RefCell::new(PtrMap::default());
-    static OWNED_EXCEPTIONS: RefCell<HashMap<usize, Rc<crate::exception::ExceptionPacket>>> = RefCell::new(HashMap::new());
-    static NATIVE_ERROR_ALIASES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+    static OWNED_EXCEPTIONS: RefCell<PtrMap<Rc<crate::exception::ExceptionPacket>>> = RefCell::new(PtrMap::default());
+    static NATIVE_ERROR_ALIASES: RefCell<PtrMap<usize>> = RefCell::new(PtrMap::default());
 }
 
 /// Records that the owned string `copy` is a text copy of the framed Error at `identity`. The copy
@@ -126,9 +126,9 @@ fn owned_lengths() -> &'static Mutex<PtrMap<usize>> {
     OWNED.get_or_init(|| Mutex::new(PtrMap::default()))
 }
 
-fn graph_transfers() -> &'static Mutex<HashMap<usize, Vec<u8>>> {
-    static TRANSFERS: OnceLock<Mutex<HashMap<usize, Vec<u8>>>> = OnceLock::new();
-    TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
+fn graph_transfers() -> &'static Mutex<PtrMap<Vec<u8>>> {
+    static TRANSFERS: OnceLock<Mutex<PtrMap<Vec<u8>>>> = OnceLock::new();
+    TRANSFERS.get_or_init(|| Mutex::new(PtrMap::default()))
 }
 
 /// Grants one decoder invocation authority over an owned graph string.
