@@ -130,7 +130,7 @@ pub(super) fn compress(input: &[u8], options: &ZlibOptions, streamed: bool) -> i
 
 /// Runs the parameter and dictionary setup of both directions without doing any work, so an invalid option throws at
 /// call time (the callback API starts its job on another thread, which would report it late).
-pub(super) fn check(operation: &str, options: &ZlibOptions) -> io::Result<()> {
+pub(crate) fn check(operation: &str, options: &ZlibOptions) -> io::Result<()> {
     if operation == "compress" {
         Compressor::new(options).map(|_| ())
     } else {

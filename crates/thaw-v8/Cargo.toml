@@ -10,6 +10,11 @@ crate-type = ["staticlib", "rlib"]
 
 # Not a default member of the workspace: building it needs the pinned rusty_v8 archive.
 # The V8 sandbox stays off (compiled code shares Buffer memory with JS).
+# zstd is always on (V8 builds have no per-program feature gating); the feature exists for thaw-js's `cfg`s.
+[features]
+default = ["zstd"]
+zstd = ["dep:zstd-safe", "zstd-safe/zstdmt"]
+
 [dependencies]
 v8 = "=158.1.0"
 thaw-arena = { path = "../thaw-arena" }
@@ -20,11 +25,12 @@ serde_json = "1"
 # thaw-js's zlib.rs
 flate2 = { version = "1", features = ["zlib-rs"] }
 brotli = "8"
+zstd-safe = { version = "8.3.0", default-features = false, features = ["std"], optional = true }
 
 # for the preludes' startup snapshot
 [build-dependencies]
 v8 = "=158.1.0"
 
-# thaw-js's files included by path gate arms on its features; this crate has none
+# thaw-js's files included by path gate arms on its features; this crate has only `zstd`
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("tls", "zlib", "zstd"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("tls", "zlib"))'] }

@@ -15,7 +15,7 @@ use crate::net::{Table, With};
 
 #[cfg(feature = "zstd")]
 #[path = "zlib/zstd.rs"] // thaw-v8 includes this file by path, where rustfmt would look beside it
-mod zstd;
+pub(crate) mod zstd;
 
 // thaw-js's side of the natives; thaw-v8 includes this file and has its own
 #[cfg(feature = "zlib")]
