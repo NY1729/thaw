@@ -84,7 +84,30 @@ pub extern "C" fn thaw_number_to_console_string(value: f64) -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn thaw_number_to_string(value: f64) -> *const c_char {
-    let text = javascript_number_string(value);
+    // an integer (index, counter, id) is written on the stack, with no `String` in between
+    let mut digits = [0u8; 24];
+    let owned;
+    let text: &[u8] = if value.abs() < 9_007_199_254_740_992.0 && value == value.trunc() {
+        let mut left = (value as i64).unsigned_abs();
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (left % 10) as u8;
+            left /= 10;
+            if left == 0 {
+                break;
+            }
+        }
+        // `-0` prints as "0"
+        if value < 0.0 {
+            at -= 1;
+            digits[at] = b'-';
+        }
+        &digits[at..]
+    } else {
+        owned = javascript_number_string(value);
+        owned.as_bytes()
+    };
     let destination = thaw_arena::thaw_arena_alloc(text.len() + 1, 1);
     if destination.is_null() {
         return std::ptr::null();

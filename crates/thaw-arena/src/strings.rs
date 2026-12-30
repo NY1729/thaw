@@ -351,9 +351,9 @@ pub fn arena_string(bytes: &[u8]) -> *mut c_char {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
             pointer.add(bytes.len()).write(0);
+            // also notes it in the string cache
             thaw_string_register(pointer.cast(), bytes.len());
         }
-        super::string_cache::note(pointer.cast(), bytes.len());
     }
     pointer.cast()
 }
