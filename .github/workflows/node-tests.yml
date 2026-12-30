@@ -116,8 +116,8 @@ jobs:
       - name: Build thaw
         run: |
           cargo build --release -p thaw-cli
-          # Build both V8 runtime images once, before the per-test timeout and address-space limit apply. From
-          # outside the repo, as the tests run: .cargo/config.toml is found by cwd, and other rustflags rebuild.
+          # Build both V8 runtime images once, before the per-test timeout applies. From outside the repo, as the
+          # tests run: .cargo/config.toml is found by cwd, and other rustflags rebuild.
           if [[ "$THAW_ENGINE" == v8 ]]; then
             for variant in base intl; do
               (cd "$RUNNER_TEMP" && THAW_RT_VARIANT=$variant "$GITHUB_WORKSPACE/target/release/thaw" build "$GITHUB_WORKSPACE/crates/thaw-v8/tests/smoke.ts" -o "smoke-$variant")

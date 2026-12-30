@@ -134,7 +134,9 @@ def setup_work(work, tree):
 
 
 def lim():
-    resource.setrlimit(resource.RLIMIT_AS, (RLIMIT_AS, RLIMIT_AS))
+    # V8 reserves far more address space than this and aborts ("CagedHeap reservation"), so no limit for it
+    if os.environ.get('THAW_ENGINE') != 'v8':
+        resource.setrlimit(resource.RLIMIT_AS, (RLIMIT_AS, RLIMIT_AS))
 
 
 def sh(cmd, cwd, timeout, env=None, limit=True):
