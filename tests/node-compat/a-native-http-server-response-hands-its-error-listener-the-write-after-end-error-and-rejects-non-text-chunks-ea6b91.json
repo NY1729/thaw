@@ -1,0 +1,6 @@
+{
+  "name": "a native http server response hands its error listener the write after end error and rejects non-text chunks",
+  "expect": "matched",
+  "javascript": true,
+  "source": "import http from 'node:http';\nfunction main() {\n  const server = http.createServer((req, res) => {\n    res.on('error', (error) => console.log('error', error.code));\n    try { res.write(['x']); console.log('wrote'); } catch (e) { console.log(e.code); }\n    try { res.end(['x']); console.log('ended'); } catch (e) { console.log(e.code); }\n    try { res.writeHead(99); } catch (e) { console.log(e.name, e.code, e.message); }\n    res.end('ok');\n    res.on('finish', () => console.log('finish listener added after end'));\n    console.log(res.write('late'));\n    res.end('again', (error) => console.log('end callback', error.code));\n    server.close();\n  });\n  server.listen(0, () => {\n    http.get({ port: server.address().port }, (res) => {\n      res.on('data', (chunk) => console.log('got', String(chunk)));\n    });\n  });\n}\nmain();\n"
+}
