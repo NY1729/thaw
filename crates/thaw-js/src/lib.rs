@@ -95,6 +95,7 @@ mod node_crypto;
 #[path = "node_crypto_off.rs"]
 mod node_crypto;
 mod numfmt;
+mod os_native;
 mod private_names;
 mod process_env;
 mod process_events;
@@ -109,6 +110,7 @@ mod strict;
 mod symbol_table;
 mod sys;
 mod sysio;
+pub(crate) use sysio::q;
 #[cfg(feature = "temporal")]
 mod temporal;
 #[cfg(not(feature = "temporal"))]

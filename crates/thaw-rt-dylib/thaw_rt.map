@@ -4,6 +4,8 @@
 # Exact names win over the `thaw_*` pattern in GNU ld.
 THAW_RT_ABI_1 {
   global: thaw_*; __thaw_*;
+    # thaw-std's node:http and node:fs entry points have the names programs declare
+    createServer; existsSync; readFileSync; writeFileSync; mkdirSync;
   local: *;
 };
 

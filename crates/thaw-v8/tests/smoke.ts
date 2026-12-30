@@ -1,6 +1,7 @@
 // `thaw build --engine=v8` smoke program (CI job `thaw-v8`): the output must equal smoke.expected.
 loadScript(`
   globalThis.greet = (name, extra) => ({ message: "hello " + name, total: extra.items.reduce((a, b) => a + b, 0) });
+  globalThis.os = () => { const os = JSON.parse(__thaw_os_identity()); return os.platform + "," + (JSON.parse(__thaw_os_info()).totalmem > 0); };
   globalThis.engine = () => typeof process + "," + typeof Atomics;
   globalThis.fail = () => { throw new TypeError("boom"); };
 `);
@@ -8,6 +9,7 @@ console.log(JSON.stringify(callDynamic("greet", JSON.parse('["v8", {"items": [1,
 console.log(JSON.stringify(callDynamic("Math.max", JSON.parse("[4, 9, 2]"))));
 console.log(JSON.stringify(callDynamic("eval", JSON.parse('["[1, 2].map(x => x * 2)"]'))));
 console.log(JSON.stringify(callDynamic("engine", JSON.parse("[]"))));
+console.log(JSON.stringify(callDynamic("os", JSON.parse("[]"))));
 try {
   callDynamic("fail", JSON.parse("[]"));
 } catch (error) {
