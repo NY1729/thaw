@@ -10,6 +10,8 @@ mod host;
 #[path = "../../thaw-js/src/layout.rs"]
 mod layout;
 mod preludes;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod vmem;
 // shared with thaw-js: neither file names an engine type
 #[path = "../../thaw-js/src/hexcodec.rs"]
 #[allow(dead_code)]
