@@ -9179,6 +9179,18 @@ pub extern "C" fn thaw_json_get(value: *mut Value, key: *const c_char) -> *mut V
     if let Value::Host(lease) = value {
         return track_typed_decode_child(leak(host_get_property(lease, key)));
     }
+    // An own field of an ordinary object. Every special case below is for a string (a framed Error is one), a byte
+    // view, a branded wrapper, or a `length` / index key.
+    if let Value::Object(fields) = value {
+        if key != b"length"
+            && !key.first().is_some_and(u8::is_ascii_digit)
+            && !is_branded_wrapper(value)
+        {
+            if let Some(found) = shared_object_ref(fields).get(key) {
+                return track_typed_decode_child(leak(found.clone()));
+            }
+        }
+    }
     // `symbol.description` of a Symbol held in `any` (its wire text).
     if let Value::String(text) = value {
         if key == b"description" && is_symbol_key_wire(text.as_bytes()) {
