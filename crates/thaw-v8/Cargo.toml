@@ -17,11 +17,14 @@ url = "2.5.8"
 libc = "0.2"
 # thaw-js's os_native.rs
 serde_json = "1"
+# thaw-js's zlib.rs
+flate2 = { version = "1", features = ["zlib-rs"] }
+brotli = "8"
 
 # for the preludes' startup snapshot
 [build-dependencies]
 v8 = "=158.1.0"
 
-# thaw-js's net.rs, included by path, gates its TLS arms; this crate has none
+# thaw-js's files included by path gate arms on its features; this crate has none
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("tls"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("tls", "zlib", "zstd"))'] }
