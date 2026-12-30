@@ -7,6 +7,12 @@ name: node-tests
 
 on:
   workflow_dispatch:
+    inputs:
+      engine:
+        description: JS engine the tests are built with
+        type: choice
+        options: [thaw-js, v8]
+        default: thaw-js
   schedule:
     - cron: "23 3 * * *"
 
@@ -37,6 +43,9 @@ jobs:
     needs: shards
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    env:
+      THAW_ENGINE: ${{ inputs.engine || 'thaw-js' }}
+      RUSTY_V8_ARCHIVE: ${{ github.workspace }}/.rusty-v8/librusty_v8.a.gz
     strategy:
       fail-fast: false
       matrix:
@@ -60,9 +69,24 @@ jobs:
             ~/.cargo/git
             target/release
             target/thaw-*
-          key: thaw-runtime-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/thaw-arena/**', 'crates/thaw-icu-data/**', 'crates/thaw-runtime/**', 'crates/thaw-std/**', 'crates/thaw-jit/**', 'crates/thaw-js/**', 'crates/thaw-node-builtins/**', 'crates/thaw-parser/**', 'crates/thaw-intl/**', 'crates/thaw-napi/**') }}
+          key: thaw-runtime${{ inputs.engine == 'v8' && '-v8' || '' }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/thaw-arena/**', 'crates/thaw-icu-data/**', 'crates/thaw-runtime/**', 'crates/thaw-std/**', 'crates/thaw-jit/**', 'crates/thaw-js/**', 'crates/thaw-node-builtins/**', 'crates/thaw-parser/**', 'crates/thaw-intl/**', 'crates/thaw-napi/**') }}
           restore-keys: |
-            thaw-runtime-${{ runner.os }}-
+            thaw-runtime${{ inputs.engine == 'v8' && '-v8' || '' }}-${{ runner.os }}-
+      - name: Cache the V8 archive
+        if: inputs.engine == 'v8'
+        uses: actions/cache@v4
+        with:
+          path: .rusty-v8
+          key: rusty-v8-c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
+      - name: Fetch and verify the V8 archive
+        if: inputs.engine == 'v8'
+        env:
+          V8_URL: https://github.com/denoland/rusty_v8/releases/download/v158.1.0/librusty_v8_release_x86_64-unknown-linux-gnu.a.gz
+          V8_SHA256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
+        run: |
+          mkdir -p .rusty-v8
+          [[ -f "$RUSTY_V8_ARCHIVE" ]] || curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors -o "$RUSTY_V8_ARCHIVE" "$V8_URL"
+          echo "$V8_SHA256  $RUSTY_V8_ARCHIVE" | sha256sum -c -
       - name: Restore LLVM 22 cache
         uses: actions/cache@v4
         with:
@@ -90,7 +114,13 @@ jobs:
           echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
       - name: Build thaw
-        run: cargo build --release -p thaw-cli
+        run: |
+          cargo build --release -p thaw-cli
+          # build the V8 runtime once, outside the per-test build timeout, and fail early if it cannot run
+          if [[ "$THAW_ENGINE" == v8 ]]; then
+            target/release/thaw build crates/thaw-v8/tests/smoke.ts -o "$RUNNER_TEMP/smoke"
+            "$RUNNER_TEMP/smoke" | diff crates/thaw-v8/tests/smoke.expected -
+          fi
       - name: Fetch Node's tests at the pinned commit
         run: bash tools/node-tests/fetch.sh "$RUNNER_TEMP/node-tests-src"
       - name: Run shard
