@@ -724,3 +724,31 @@ fn the_length_of_an_any_string_counts_utf16_units() {
         "0 0 0\n3 3 3\n2 2 5\n3 3 8\n"
     );
 }
+
+/// A `const` field read is released like an element; what was taken from it, and its source, stay valid.
+#[test]
+fn values_read_from_a_released_field_stay_valid() {
+    let source = r#"
+        let kept: any = null;
+        function main(): void {
+            const data: any = JSON.parse('{"user":{"name":"n","tags":["a","b"],"pet":{"age":3}},"list":[1,2]}');
+            const out: any[] = [];
+            let s = 0;
+            for (let i = 0; i < 2000; i++) {
+                const user = data.user;
+                const tags = user.tags;
+                const pet = user.pet;
+                pet.age = pet.age + 1;
+                s += tags.length + pet.age + user.name.length;
+                if (i === 1999) { out.push(tags[1]); out.push(user.pet); kept = pet.age; }
+            }
+            for (let i = 0; i < 3; i++) { const list = data.list; const same = list; out.push(same); }
+            const user = data.user;
+            console.log(s, kept, out[0], out[1].age, out[2].length, user.tags.length, JSON.stringify(data.list));
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(source, "values_read_from_a_released_field_stay_valid"),
+        "2013000 2003 b 2003 2 2 [1,2]\n"
+    );
+}

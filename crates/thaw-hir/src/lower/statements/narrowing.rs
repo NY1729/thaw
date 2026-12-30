@@ -572,7 +572,7 @@ impl<'a> FnLowerer<'a> {
         let saved_native_method_values = self.native_method_values.clone();
         let mut lowered = self.lower_stmts(stmts);
         if let Ok(body) = &mut lowered {
-            self.release_read_only_elements(stmts, body);
+            self.release_read_only_reads(stmts, body);
         }
         self.bindings = saved;
         self.restore_narrowings(saved_narrowings);
@@ -589,9 +589,9 @@ impl<'a> FnLowerer<'a> {
         lowered
     }
 
-    /// `const x = any[i]` whose box never leaves the block (every use reads a property of it) is destroyed at
+    /// `const x = any[i]` or `any.field` whose box never leaves the block (every use reads a property of it) is destroyed at
     /// the block's end instead of staying in the arena until a collection. A block left early keeps it.
-    fn release_read_only_elements(&self, stmts: &[Stmt], body: &mut Vec<HirStmt>) {
+    fn release_read_only_reads(&self, stmts: &[Stmt], body: &mut Vec<HirStmt>) {
         if matches!(
             body.last(),
             Some(HirStmt::Return(_) | HirStmt::Throw(_) | HirStmt::Break | HirStmt::Continue)
@@ -609,10 +609,13 @@ impl<'a> FnLowerer<'a> {
                 continue;
             };
             let name = self.resolve_binding(ident.id.sym.as_ref());
-            let element = body.iter().any(|stmt| {
-                matches!(stmt, HirStmt::Let(found, HirType::Json, HirExpr::JsonIndex(..)) if *found == name)
+            // an element or a field read makes a new box; another name of an existing box must not be released
+            let fresh = body.iter().any(|stmt| {
+                matches!(stmt, HirStmt::Let(found, HirType::Json, read) if *found == name
+                    && (matches!(read, HirExpr::JsonIndex(..) | HirExpr::JsonGet(..))
+                        || Self::peekable_read(read).is_some()))
             });
-            if element && ReadOnlyUses::of(
+            if fresh && ReadOnlyUses::of(
                 ident.id.sym.as_ref(),
                 // earlier statements too: a hoisted function there can read it
                 stmts[..position].iter().chain(&stmts[position + 1..]),
