@@ -690,6 +690,8 @@ pub struct HirCompiler<'ctx> {
     /// Loop back-edges and `catch` entries poll the thread's stop byte (`__thaw_worker_stop`): a program that interrupts
     /// synchronous code of a worker (`process.exit`, `terminate`, `resourceLimits`).
     worker_stop_polls: bool,
+    /// The index the next `while` starts from a non-negative integer literal (see `int_loops`).
+    counted_index: Option<String>,
 }
 
 // Prove that a generated typed thaw-js wrapper returns a newly retained
@@ -1037,6 +1039,7 @@ impl<'ctx> HirCompiler<'ctx> {
             spawns_self_workers: false,
             worker_boot: None,
             worker_stop_polls: false,
+            counted_index: None,
         }
     }
 

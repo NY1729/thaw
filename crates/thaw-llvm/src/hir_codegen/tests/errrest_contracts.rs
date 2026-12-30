@@ -725,6 +725,32 @@ fn the_length_of_an_any_string_counts_utf16_units() {
     );
 }
 
+#[test]
+fn an_array_index_kept_as_an_integer_behaves_like_the_number() {
+    let out = compile_and_run(
+        r#"
+        function main(): void {
+            const a: number[] = [1, 2, 3, 4];
+            let s = 0;
+            for (let i = 0; i < a.length; i++) { s = s * 10 + a[i] + i / 4; }
+            console.log(s);
+            for (let i = 0; i < a.length; i++) { if (i === 1) { continue; } s += i; }
+            console.log(s);
+            let n = 0;
+            for (let i = 0; i < a.length; i++) { i += 1; n = n * 10 + i; }
+            console.log(n);
+            for (let i = 0; i < a.length; i++) { if (a.length < 7) { a.push(i); } n = i; }
+            console.log(n, a.length);
+            let j = 0;
+            for (; j < a.length; j++) { if (j === 2) { break; } }
+            console.log(j);
+        }
+        "#,
+        "integer_array_index",
+    );
+    assert_eq!(out, "1264.75\n1269.75\n13\n6 7\n2\n");
+}
+
 /// A `const` field read is released like an element; what was taken from it, and its source, stay valid.
 #[test]
 fn values_read_from_a_released_field_stay_valid() {

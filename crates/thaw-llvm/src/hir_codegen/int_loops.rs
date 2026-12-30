@@ -142,7 +142,116 @@ fn plan<'a>(cond: &'a HirExpr, body: &'a [HirStmt]) -> Option<Plan<'a>> {
     })
 }
 
+/// The variable a statement starts at a non-negative integer literal.
+pub(super) fn counter_start(statement: &HirStmt) -> Option<String> {
+    let HirStmt::Let(name, HirType::F64, value) = statement else {
+        return None;
+    };
+    constant(value, 1 << 31).map(|_| name.clone())
+}
+
 impl<'ctx> HirCompiler<'ctx> {
+    /// `for (let i = 0; i < a.length; i++)`: the index is kept in an `i32` as well, and the `double` the body reads
+    /// is converted from it at each iteration, so LLVM knows it is an integer and drops the checks of `a[i]`.
+    /// Returns the variable's cell and the integer one. The bound being a length keeps the index within `u32`.
+    pub(super) fn integer_counter(
+        &mut self,
+        cond: &HirExpr,
+        body: &[HirStmt],
+        counter: Option<&str>,
+    ) -> Result<Option<(PointerValue<'ctx>, PointerValue<'ctx>)>, String> {
+        let Some(name) = counter else { return Ok(None) };
+        let HirExpr::BinOp(BinOp::Lt, left, bound) = cond else {
+            return Ok(None);
+        };
+        if self.worker_stop_polls
+            || !matches!(left.as_ref(), HirExpr::Var(left) if left == name)
+            || !matches!(bound.as_ref(), HirExpr::ArrayLen(_))
+        {
+            return Ok(None);
+        }
+        let Some((HirStmt::Expr(HirExpr::PostfixUpdate(updated, BinOp::Add)), rest)) =
+            body.split_last()
+        else {
+            return Ok(None);
+        };
+        let Some((cell, ty)) = self.variables.get(name).copied() else {
+            return Ok(None);
+        };
+        // a captured, global or coroutine-frame index can be written from elsewhere
+        if updated != name
+            || !ty.is_float_type()
+            || self.arena_variables.contains(name)
+            || self.global_variables.contains_key(name)
+            || self.async_frame_cells.contains(&cell)
+        {
+            return Ok(None);
+        }
+        // no other write, and no `continue` (it carries its own copy of the update): the text names every node
+        let text = format!("{rest:?}");
+        if text.contains("Continue")
+            || text.contains(&format!("Assign({name:?}"))
+            || text.contains(&format!("PostfixUpdate({name:?}"))
+        {
+            return Ok(None);
+        }
+        let i32_type = self.context.i32_type();
+        let integer = self.allocate_variable_cell(i32_type.into(), "counted_index")?;
+        let start = self
+            .builder
+            .build_load(self.context.f64_type(), cell, "counted_start")
+            .map_err(|error| error.to_string())?
+            .into_float_value();
+        let start = self
+            .builder
+            .build_float_to_unsigned_int(start, i32_type, "counted_start_int")
+            .map_err(|error| error.to_string())?;
+        self.builder
+            .build_store(integer, start)
+            .map_err(|error| error.to_string())?;
+        Ok(Some((cell, integer)))
+    }
+
+    pub(super) fn advance_integer_counter(
+        &mut self,
+        integer: PointerValue<'ctx>,
+    ) -> Result<(), String> {
+        let i32_type = self.context.i32_type();
+        let value = self
+            .builder
+            .build_load(i32_type, integer, "counted")
+            .map_err(|error| error.to_string())?
+            .into_int_value();
+        let next = self
+            .builder
+            .build_int_add(value, i32_type.const_int(1, false), "counted_next")
+            .map_err(|error| error.to_string())?;
+        self.builder
+            .build_store(integer, next)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub(super) fn publish_integer_counter(
+        &mut self,
+        cell: PointerValue<'ctx>,
+        integer: PointerValue<'ctx>,
+    ) -> Result<(), String> {
+        let value = self
+            .builder
+            .build_load(self.context.i32_type(), integer, "counted")
+            .map_err(|error| error.to_string())?
+            .into_int_value();
+        let value = self
+            .builder
+            .build_unsigned_int_to_float(value, self.context.f64_type(), "counted_index_value")
+            .map_err(|error| error.to_string())?;
+        self.builder
+            .build_store(cell, value)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     /// Compiles the loop as an integer loop guarded at entry, with `general` as the other arm. `None` when the loop
     /// has another shape.
     pub(super) fn compile_int_loop(
