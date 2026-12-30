@@ -2021,7 +2021,7 @@ thread_local! {
     // address (`Rc::as_ptr`, stable across every alias/clone). Values
     // are owned clones so a prototype stays alive while the child does;
     // SharedValue::drop clears its entry before address reuse.
-    static PROTOTYPES: RefCell<HashMap<usize, Value>> = RefCell::new(HashMap::new());
+    static PROTOTYPES: RefCell<PtrMap<Value>> = RefCell::new(PtrMap::default());
     static ARRAY_HOLES: RefCell<HashMap<usize, HashSet<usize>>> = RefCell::new(HashMap::new());
     static ASSIGN_ERROR: Cell<bool> = const { Cell::new(false) };
     static PROTOTYPE_ERROR: Cell<bool> = const { Cell::new(false) };
@@ -2035,8 +2035,8 @@ thread_local! {
     static DATE_IDS: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
     static STRINGIFY_ANCESTORS: RefCell<Vec<(usize, *const Value)>> = const { RefCell::new(Vec::new()) };
     static STRINGIFY_CYCLE_MESSAGE: RefCell<Option<String>> = const { RefCell::new(None) };
-    static WRAPPER_BRANDS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
-    static GRAPH_PLAIN_OBJECTS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    static WRAPPER_BRANDS: RefCell<PtrSet> = RefCell::new(PtrSet::default());
+    static GRAPH_PLAIN_OBJECTS: RefCell<PtrSet> = RefCell::new(PtrSet::default());
     // `hdl` markers decoded without HostOperations: branded so they re-encode
     // as `hdl`, but not a projection of the original handle.
     static DETACHED_HANDLE_MARKERS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
@@ -2754,6 +2754,7 @@ impl std::hash::Hasher for PtrHasher {
 }
 
 pub(crate) type PtrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<PtrHasher>>;
+type PtrSet = HashSet<usize, std::hash::BuildHasherDefault<PtrHasher>>;
 
 thread_local! {
     // The serial distinguishes an old dead root from a new Box reusing its

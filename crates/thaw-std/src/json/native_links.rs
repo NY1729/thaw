@@ -81,7 +81,7 @@ struct Link {
 }
 
 thread_local! {
-    static LINKS: RefCell<HashMap<usize, Vec<Link>>> = RefCell::new(HashMap::new());
+    static LINKS: RefCell<super::PtrMap<Vec<Link>>> = RefCell::new(super::PtrMap::default());
     static LINK_COUNT: Cell<usize> = const { Cell::new(0) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
     // Containers dropped while `LINKS` was borrowed (a pull replaced nested values).
