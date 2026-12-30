@@ -29,6 +29,7 @@ struct Config {
     poison: bool,
 }
 
+#[inline]
 fn config() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
