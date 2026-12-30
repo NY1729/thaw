@@ -34,6 +34,14 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
     let from = &from[..from.find("\n  };\n").expect("iterator_from") + 5];
     let sources = [
         ("base.js", include_str!("../js/base.js").to_string()),
+        // as thaw-js's web/console.rs wraps it: the global `console` is what the file builds
+        (
+            "console.js",
+            format!(
+                "globalThis.console = (function () {{\n{}\nreturn globalConsole;\n}})();",
+                thaw_js!("web/console.js")
+            ),
+        ),
         (
             "buffer.js",
             embedded(thaw_js!("buffer.rs"), "const BUFFER_PRELUDE").to_string(),
@@ -61,6 +69,10 @@ pub(crate) fn run(scope: &mut v8::PinScope) {
         (
             "dynamic_prelude.js",
             thaw_js!("dynamic_prelude.js").to_string(),
+        ),
+        (
+            "process_members.js",
+            thaw_js!("web/process_members.js").to_string(),
         ),
         ("iterators.js", iterators),
         ("iterator_from.js", from.to_string()),

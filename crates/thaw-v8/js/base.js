@@ -12,6 +12,7 @@ class Timeout {
     this.ms = ms > 0 ? ms : 0; this.every = every; this.refed = true; this._destroyed = false;
     this.run = () => {
       this.armed = false;
+      if (this.constructor === Immediate) timers.delete(this);
       try { Reflect.apply(f, this, []); } finally { if (!every && !this.armed) this.destroy(); }
     };
     this.arm();
@@ -57,8 +58,29 @@ const inspect = (v, seen, top) => {
   return items.length ? `${open} ${items.join(', ')} ${close}` : open + close;
 };
 globalThis.__thaw_inspect = (v) => (typeof v === 'bigint' ? `${v}n` : inspect(v, new Set(), true));
-const line = (fd) => (...args) => __write(fd, args.map((a) => inspect(a, new Set(), true)).join(' ') + '\n');
-globalThis.console = { log: line(1), info: line(1), debug: line(1), error: line(2), warn: line(2), trace: line(2) };
+// the one native of thaw-js's web/console.js: `util.format`'s specifiers over the stand-in above
+globalThis.__thaw_console_format = (...args) => {
+  const text = (v) => inspect(v, new Set(), true);
+  let next = 0;
+  let out = '';
+  if (args.length > 1 && typeof args[0] === 'string') {
+    next = 1;
+    out = args[0].replace(/%([%sdifjoOc])/g, (all, spec) => {
+      if (spec === '%') return '%';
+      if (next >= args.length) return all;
+      const v = args[next++];
+      if (spec === 'c') return '';
+      if (spec === 'o' || spec === 'O') return inspect(v, new Set());
+      if (spec === 'j') return JSON.stringify(v);
+      if (spec === 's') return typeof v === 'object' && v !== null ? inspect(v, new Set()) : String(v);
+      if (typeof v === 'bigint') return `${v}n`;
+      const n = typeof v === 'object' || typeof v === 'symbol' ? NaN : spec === 'f' ? parseFloat(v) : Number(v);
+      return text(spec === 'i' ? Math.trunc(n) : n);
+    });
+  }
+  const rest = args.slice(next).map(text);
+  return (next ? [out, ...rest] : rest).join(' ');
+};
 // Ticks have their own queue, not V8's: compiled code may wait synchronously inside a microtask, where V8 runs no
 // further microtask, and the loop it turns must still deliver what streams queued with `nextTick`.
 {
@@ -75,7 +97,30 @@ const nextTick = (f, ...args) => {
   ticks.push([f, args]);
 };
 globalThis.process = {
-  env: {}, argv: ['thaw'], version: 'v22.23.1',
+  // as Node's: values are stored as strings, symbols are refused, and writes reach the real environment, which
+  // compiled code reads
+  env: new Proxy({}, {
+    set: (env, key, value) => {
+      if (typeof key === 'symbol' || typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+      env[key] = `${value}`;
+      __thaw_env_set(key, env[key]);
+      return true;
+    },
+    deleteProperty: (env, key) => {
+      if (typeof key === 'string') __thaw_env_set(key);
+      return delete env[key];
+    },
+  }),
+  release: {
+    name: 'node', lts: 'Jod',
+    sourceUrl: 'https://nodejs.org/download/release/v22.23.1/node-v22.23.1.tar.gz',
+    headersUrl: 'https://nodejs.org/download/release/v22.23.1/node-v22.23.1-headers.tar.gz',
+  },
+  features: {
+    inspector: false, debug: false, uv: true, ipv6: true, tls_alpn: true, tls_sni: true, tls_ocsp: true, tls: true,
+    openssl_is_boringssl: false, cached_builtins: true, require_module: true, typescript: 'strip',
+  },
+  argv: ['thaw'], version: 'v22.23.1',
   // the fields thaw-js reports that Node's test harness reads
   versions: { node: '22.23.1', modules: '127', napi: '10', openssl: '3.5.9', uv: '1.52.1', v8: '12.4.254.21-node.33' },
   config: { variables: { node_module_version: 127 }, target_defaults: {} }, platform: 'linux', arch: 'x64', execArgv: [],
@@ -113,6 +158,31 @@ globalThis.process = {
     getActiveResourcesInfo: () => [...timers].filter((t) => t.refed).map((t) => t.constructor.name),
     _getActiveHandles: () => [], _getActiveRequests: () => [],
   });
+  const memoryUsage = () => {
+    const [rss, heapTotal, heapUsed, external] = __thaw_memory_usage();
+    return { rss, heapTotal, heapUsed, external, arrayBuffers: 0 };
+  };
+  memoryUsage.rss = function rss() { return __thaw_memory_usage()[0]; };
+  process.memoryUsage = memoryUsage;
+  // as thaw-js's: Node's default settings, and a report without stacks or libuv handles
+  const report = {
+    writeReport: () => '',
+    getReport: () => ({
+      header: { reportVersion: 3, event: 'JavaScript API', trigger: 'GetReport', nodejsVersion: process.version, arch: process.arch, platform: process.platform },
+      javascriptStack: { message: 'No stack.', stack: [] }, nativeStack: [], libuv: [], workers: [], sharedObjects: [],
+    }),
+    directory: '', filename: '', compact: false, excludeNetwork: false, signal: 'SIGUSR2', reportOnFatalError: false,
+    reportOnSignal: false, reportOnUncaughtException: false, excludeEnv: false,
+  };
+  let sourceMaps = false;
+  Object.defineProperties(process, {
+    report: { get: () => report, enumerable: true, configurable: true },
+    sourceMapsEnabled: { get: () => sourceMaps, enumerable: true, configurable: true },
+  });
+  process.setSourceMapsEnabled = function setSourceMapsEnabled(value) {
+    if (typeof value !== 'boolean') throw invalid(TypeError, 'ERR_INVALID_ARG_TYPE', `The "enabled" argument must be of type boolean.${received(value)}`);
+    sourceMaps = value;
+  };
 }
 // `process` events; the host emits `exit`, `uncaughtException` and `unhandledRejection`.
 {
